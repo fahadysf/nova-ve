@@ -3036,6 +3036,31 @@ class NodeRuntimeService:
                 return False
         return False
 
+    def attach_tap_interface(
+        self,
+        lab_id: str,
+        node_id: int,
+        interface_index: int,
+        bridge: str,
+        *,
+        driver: str | None = None,
+    ) -> bool:
+        """Plug a running process-runtime node's TAP (IOL, Dynamips) into
+        ``bridge`` and bring it up; the inverse of :meth:`detach_tap_interface`.
+
+        Only a TAP created at boot can be plugged: these runtimes cannot add
+        a NIC while running. Returns False (and does nothing) when the TAP
+        does not exist, so the interface waits for the next start.
+        """
+        tap = host_net.tap_name(lab_id, int(node_id), int(interface_index))
+        exists, master, _admin_up = host_net.link_state(tap)
+        if not exists:
+            return False
+        if master != bridge:
+            host_net.link_master_any(tap, bridge, driver=driver)
+        host_net.link_up(tap)
+        return True
+
     def detach_tap_interface(
         self, lab_id: str, node_id: int, interface_index: int, bridge: str
     ) -> bool:
