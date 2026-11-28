@@ -38,7 +38,9 @@ Canvas changes are saved automatically. Every change you make on the canvas — 
 
 Save the device configuration into native NVRAM before stopping the node. Then choose **Save snapshot** in its right-click menu. This captures the last stopped run and replaces any snapshot previously saved for that node.
 
-Saved startup mode uses a fresh copy of this snapshot. Ordinary startup continues to preserve the node's native IOL NVRAM, so returning to a saved state requires an explicit snapshot and Saved mode. **Wipe** removes the node's saved snapshot.
+**Saved** startup mode uses a fresh copy of this snapshot. **Unconfigured** preserves the node's native IOL NVRAM. Older labs with the **Exported** startup setting now use **Unconfigured** behavior.
+
+Choose **Export snapshot** in the node's right-click menu to download the existing snapshot as a TAR archive. The action is available while the node is running or stopped. The archive can contain private device configuration, so store and share it accordingly. **Wipe** removes the node's saved snapshot.
 
 ## Deleting a lab
 

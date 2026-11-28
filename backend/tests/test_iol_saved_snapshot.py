@@ -1,11 +1,15 @@
+import asyncio
 import json
 import os
-from pathlib import Path
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
 import pytest
+from anyio import Event
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from app.routers import labs
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
@@ -138,7 +142,14 @@ def saved_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(IolLauncher, "_free_tcp_port", staticmethod(lambda: 18000))
     monkeypatch.setattr(IolLauncher, "resolve_iourc", staticmethod(lambda image_path: None))
     monkeypatch.setattr("app.services.runtime.iol.os.openpty", lambda: (101, 102))
-    monkeypatch.setattr("app.services.runtime.iol.os.close", lambda fd: None)
+
+    close_fd = os.close
+
+    def close_except_fake_pty(fd):
+        if fd not in (101, 102):
+            close_fd(fd)
+
+    monkeypatch.setattr("app.services.runtime.iol.os.close", close_except_fake_pty)
     monkeypatch.setattr("app.services.runtime.iol.time.sleep", lambda seconds: None)
     monkeypatch.setattr("psutil.Process", FakePsutilProcess)
     monkeypatch.setattr(IolLauncher, "_processes", {})
@@ -925,3 +936,156 @@ async def test_iol_snapshot_route_post_contract_auth_and_audit(
     assert audit_events[-1].event == "node.iol_snapshot"
     assert "contents" not in response
     assert os.path.basename(route.endpoint.__name__) == "capture_iol_snapshot"
+
+
+@pytest.fixture
+def snapshot_client(saved_runtime, monkeypatch):
+    lab_path = saved_runtime.settings.LABS_DIR / "trainee" / "nested" / "sample.json"
+    lab_path.parent.mkdir(parents=True)
+    lab_path.write_text(json.dumps(saved_runtime.lab_data))
+    app = FastAPI()
+    app.include_router(labs.router)
+    app.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
+    app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
+        username="trainee", role="user", folder="/trainee"
+    )
+    async def missing_lab(_service, _path):
+        return None
+
+    monkeypatch.setattr(labs.LabService, "get_lab_by_filename", missing_lab)
+    app.dependency_overrides[labs.get_db] = lambda: None
+    with TestClient(app) as client:
+        yield client, lab_path
+
+
+@pytest.mark.parametrize("node_type", ["iol", "iou"])
+def test_iol_snapshot_download_exact_archive_for_running_node(saved_runtime, snapshot_client, node_type):
+    client, lab_path = snapshot_client
+    saved_runtime.lab_data["nodes"]["7"]["type"] = node_type
+    lab_path.write_text(json.dumps(saved_runtime.lab_data))
+    saved_runtime.service.capture_iol_snapshot(saved_runtime.lab_data, 7)
+    expected = (saved_runtime.work_dir / "iol-snapshot.tar").read_bytes()
+    saved_runtime.service.start_node(saved_runtime.lab_data, 7)
+
+    response = client.get("/api/labs/trainee/nested/sample.json/nodes/7/iol-snapshot")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/x-tar"
+    assert response.headers["content-disposition"] == 'attachment; filename="node-7-iol-snapshot.tar"'
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.content == expected
+
+
+def test_iol_snapshot_download_enforces_lab_access_before_lookup(snapshot_client, monkeypatch):
+    client, _ = snapshot_client
+
+    def fail_if_read(_path):
+        pytest.fail("denied download attempted to read a lab")
+
+    monkeypatch.setattr(labs, "_read_lab_data", fail_if_read)
+    response = client.get("/api/labs/other/nested/sample.json/nodes/7/iol-snapshot")
+
+    assert response.status_code == 403
+    assert response.json()["code"] == 403
+
+
+@pytest.mark.parametrize("archive", ["missing", "corrupt", "symlink", "public", "directory"])
+def test_iol_snapshot_download_rejects_invalid_archive(saved_runtime, snapshot_client, archive):
+    client, _ = snapshot_client
+    path = saved_runtime.work_dir / "iol-snapshot.tar"
+    if archive == "corrupt":
+        path.write_bytes(b"invalid archive")
+        path.chmod(0o600)
+    elif archive == "symlink":
+        target = saved_runtime.work_dir / "other.tar"
+        saved_runtime.service.capture_iol_snapshot(saved_runtime.lab_data, 7)
+        path.rename(target)
+        path.symlink_to(target)
+    elif archive == "public":
+        saved_runtime.service.capture_iol_snapshot(saved_runtime.lab_data, 7)
+        path.chmod(0o644)
+    elif archive == "directory":
+        path.mkdir()
+
+    response = client.get("/api/labs/trainee/nested/sample.json/nodes/7/iol-snapshot")
+
+    assert response.status_code == 400
+    assert "Capture" in response.json()["message"]
+    assert str(saved_runtime.work_dir) not in response.text
+
+
+def test_iol_snapshot_download_rejects_wrong_node_type(saved_runtime, snapshot_client):
+    client, lab_path = snapshot_client
+    saved_runtime.service.capture_iol_snapshot(saved_runtime.lab_data, 7)
+    saved_runtime.lab_data["nodes"]["7"]["type"] = "qemu"
+    lab_path.write_text(json.dumps(saved_runtime.lab_data))
+
+    response = client.get("/api/labs/trainee/nested/sample.json/nodes/7/iol-snapshot")
+
+    assert response.status_code == 400
+    assert "IOL/IOU" in response.json()["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", [None, "disconnect", "send failure", "cancelled open"])
+async def test_iol_snapshot_download_pins_archive_and_closes(
+    saved_runtime, monkeypatch, interruption
+):
+    fixture = saved_runtime
+    path = fixture.work_dir / "iol-snapshot.tar"
+    fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
+    expected = path.read_bytes()
+    opened = []
+    headers_sent = Event()
+    received = bytearray()
+    open_snapshot = NodeRuntimeService.open_iol_snapshot
+
+    def track_open(service, data, node_id):
+        archive = open_snapshot(service, data, node_id)
+        opened.append(archive)
+        return archive
+
+    monkeypatch.setattr(NodeRuntimeService, "open_iol_snapshot", track_open)
+
+    async def receive():
+        await headers_sent.wait()
+        if interruption == "disconnect":
+            return {"type": "http.disconnect"}
+        await Event().wait()
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert not opened[0].closed
+            if interruption == "send failure":
+                raise OSError("send failed")
+            if interruption is None:
+                fixture.native_path.write_bytes(b"new snapshot")
+                fixture.service.capture_iol_snapshot(fixture.lab_data, 7)
+                assert path.read_bytes() != expected
+            headers_sent.set()
+        else:
+            received.extend(message["body"])
+            if interruption == "disconnect":
+                await Event().wait()
+
+    response = labs._IolSnapshotDownload(fixture.lab_data, 7)
+    scope = {"type": "http"}
+    if interruption == "cancelled open":
+        async def cancel_after_open(open_archive):
+            return open_archive(), True
+
+        monkeypatch.setattr(labs, "run_mutation", cancel_after_open)
+        with pytest.raises(asyncio.CancelledError):
+            await response(scope, receive, send)
+        assert not headers_sent.is_set()
+    elif interruption == "send failure":
+        with pytest.raises(ExceptionGroup) as exc_info:
+            await response(scope, receive, send)
+        assert any(isinstance(error, OSError) for error in exc_info.value.exceptions)
+    else:
+        await response(scope, receive, send)
+        if interruption is None:
+            assert received == expected
+
+    assert len(opened) == 1
+    assert opened[0].closed

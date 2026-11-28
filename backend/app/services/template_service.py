@@ -436,7 +436,6 @@ DOCKER_RESTART_OPTIONS = [
 IOL_CONFIG_OPTIONS = [
     {"value": "Unconfigured", "label": "Unconfigured"},
     {"value": "Saved", "label": "Saved"},
-    {"value": "Exported", "label": "Exported"},
 ]
 
 DYNAMIPS_NPE_OPTIONS = [

@@ -30,7 +30,8 @@ vi.mock('@xyflow/svelte', async () => {
   };
 });
 
-vi.mock('$lib/api', () => {
+vi.mock('$lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('$lib/api')>();
   const emptyCatalog: NodeCatalog = {
     templates: [],
     icon_options: [],
@@ -40,6 +41,7 @@ vi.mock('$lib/api', () => {
   };
 
   return {
+    ...original,
     ApiError: class ApiError extends Error {},
     apiRequest: vi.fn(async (path: string) => {
       if (path.endsWith('/node-catalog')) {
@@ -539,6 +541,105 @@ describe('TopologyCanvas lab controls', () => {
     } finally {
       finishSnapshot();
       toast.mockRestore();
+    }
+  });
+
+  it.each([
+    { type: 'iou' as const, status: 2 as const },
+    { type: 'iol' as const, status: 0 as const },
+  ])('downloads one snapshot for $type status $status in a nested lab', async ({ type, status }) => {
+    const view = renderCanvas({ '1': { ...makeNode(1, 'edge-a', status, capabilities), type } });
+    await view.rerender({ labId: 'Shared/folder/nested' });
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    let finish!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+    const createUrl = vi.fn(() => 'blob:mock-snapshot');
+    const revokeUrl = vi.fn();
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, {
+      createObjectURL: createUrl,
+      revokeObjectURL: revokeUrl,
+    }));
+    const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const openMenu = () => fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    const response = new Response('archive', { headers: { 'Content-Type': 'application/x-tar' } });
+
+    try {
+      await openMenu();
+      await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Export snapshot' }));
+      await openMenu();
+      const exporting = within(screen.getByRole('menu')).getByRole('button', { name: 'Exporting snapshot…' });
+      expect(exporting).toBeDisabled();
+      await fireEvent.click(exporting);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledWith('/api/labs/Shared/folder/nested/nodes/1/iol-snapshot', expect.objectContaining({
+        credentials: 'include',
+      }));
+
+      finish(response);
+      await waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+      expect(download.mock.contexts[0]).toMatchObject({
+        href: 'blob:mock-snapshot',
+        download: 'node-1-iol-snapshot.tar',
+      });
+      expect(createUrl).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(revokeUrl).toHaveBeenCalledWith('blob:mock-snapshot'));
+    } finally {
+      finish(response);
+      fetchMock.mockRestore();
+      download.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('cancels a snapshot download when the canvas switches labs', async () => {
+    const view = renderCanvas({ '1': { ...makeNode(1, 'edge-a', 0, capabilities), type: 'iol' } });
+    let finish!: (response: Response) => void;
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+    const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const response = new Response('archive', { headers: { 'Content-Type': 'application/x-tar' } });
+    const archiveRead = vi.spyOn(response, 'blob');
+
+    try {
+      await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+        detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+      }));
+      await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Export snapshot' }));
+      const signal = fetchMock.mock.calls[0][1]?.signal;
+      await view.rerender({ labId: 'another-lab' });
+      expect(signal?.aborted).toBe(true);
+      finish(response);
+      await waitFor(() => expect(archiveRead).toHaveBeenCalledTimes(1));
+      expect(download).not.toHaveBeenCalled();
+    } finally {
+      finish(response);
+      fetchMock.mockRestore();
+      download.mockRestore();
+    }
+  });
+
+  it('shows the server error for an unavailable snapshot without downloading', async () => {
+    renderCanvas({ '1': { ...makeNode(1, 'edge-a', 0, capabilities), type: 'iol' } });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({
+      code: 404,
+      status: 'fail',
+      message: 'Capture a snapshot first.',
+    }, { status: 404 }));
+    const toast = vi.spyOn(toastStore, 'push').mockImplementation(() => {});
+    const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+        detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+      }));
+      await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Export snapshot' }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('Capture a snapshot first.', 'error'));
+      expect(download).not.toHaveBeenCalled();
+    } finally {
+      fetchMock.mockRestore();
+      toast.mockRestore();
+      download.mockRestore();
     }
   });
 

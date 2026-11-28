@@ -351,7 +351,9 @@
     if (mode === 'edit' && node) {
       const matchingTemplate = catalog.templates.find(
         (template) => template.type === node.type && template.key === node.template
-      );
+      ) ?? (node.type === 'iou' ? catalog.templates.find(
+        (template) => template.type === 'iol' && template.key === node.template
+      ) : undefined);
       selectedType = node.type;
       selectedTemplateId = matchingTemplate ? templateId(matchingTemplate) : firstTemplateIdOfType(node.type);
       name = node.name;
@@ -370,6 +372,9 @@
       const baseExtras = defaultExtrasFromTemplate(matchingTemplate);
       const persistedExtras = ((node as unknown as { extras?: ExtrasMap }).extras ?? {}) as ExtrasMap;
       extras = { ...baseExtras, ...persistedExtras };
+      if ((node.type === 'iol' || node.type === 'iou') && extras.config === 'Exported') {
+        extras.config = 'Unconfigured';
+      }
       resetDirty();
       applyImageConsoleDefaults(matchingTemplate, {
         overrideExisting: !Object.prototype.hasOwnProperty.call(persistedExtras, 'vnc_port'),
@@ -537,6 +542,13 @@
     if (!pairedActive && interfaceNamingError) return;
     if (mode === 'edit' && node) {
       const changedExtras = Object.fromEntries(Object.entries(extras).filter(([key]) => dirty[`extras.${key}`]));
+      // The server rejects extras changes while running. A rename should not
+      // persist the legacy setting's display normalization until stopped.
+      const deferLegacyConfigUpdate = node.status === 2 && (node.type === 'iol' || node.type === 'iou')
+        && node.extras?.config === 'Exported';
+      const editExtras = node.type === 'dynamips'
+        ? (Object.keys(changedExtras).length ? changedExtras : undefined)
+        : extras;
       dispatch('submit', {
         mode: 'edit',
         nodeId: node.id,
@@ -550,9 +562,7 @@
           console: fallbackConsoleModeForType(node.type, consoleMode),
           second_console: secondaryConsoleValue(),
           delay,
-          extras: node.type === 'dynamips'
-            ? (Object.keys(changedExtras).length ? changedExtras : undefined)
-            : extras,
+          extras: deferLegacyConfigUpdate ? undefined : editExtras,
           interface_naming_scheme: normalizedInterfaceNamingScheme(),
         },
       });

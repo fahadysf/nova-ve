@@ -303,6 +303,56 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
     expect(screen.queryByTestId('capabilities-banner')).toBeNull();
   });
 
+  it.each([
+    { type: 'iol' as const, config: 'Exported', expected: 'Unconfigured' },
+    { type: 'iou' as const, config: 'Exported', expected: 'Unconfigured' },
+    { type: 'iol' as const, config: 'Saved', expected: 'Saved' },
+  ])('presents $type startup $config as $expected and retains other extras', async ({ type, config, expected }) => {
+    const template = makeIolTemplate();
+    template.extras_schema = [{
+      key: 'config',
+      label: 'Config',
+      type: 'select',
+      default: 'Unconfigured',
+      options: [{ value: 'Unconfigured' }, { value: 'Saved' }],
+    }];
+    const catalog = makeCatalog(template);
+    const node = makeNode({ type, template: template.key, image: template.defaults.image, extras: { config, nvram: 512 } });
+    render(NodeConfigModalHarness, { props: { open: true, mode: 'edit', catalog, node } });
+
+    await tick();
+    const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Config' });
+    expect(select).toHaveValue(expected);
+    expect(Array.from(select.options, (option) => option.value)).toEqual(['Unconfigured', 'Saved']);
+    await fireEvent.submit(screen.getByRole('dialog').querySelector('form')!);
+    expect(JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null')).toMatchObject({
+      payload: { extras: { config: expected, nvram: 512 } },
+    });
+  });
+
+  it('can rename a running legacy IOL node without changing its stored config', async () => {
+    const template = makeIolTemplate();
+    template.extras_schema = [{
+      key: 'config',
+      label: 'Config',
+      type: 'select',
+      default: 'Unconfigured',
+      options: [{ value: 'Unconfigured' }, { value: 'Saved' }],
+      stoppedOnly: true,
+    }];
+    const node = makeNode({
+      type: 'iol', status: 2, template: template.key, image: template.defaults.image,
+      extras: { config: 'Exported', nvram: 512 },
+    });
+    render(NodeConfigModalHarness, { props: { open: true, mode: 'edit', catalog: makeCatalog(template), node } });
+
+    await tick();
+    expect(screen.getByRole('combobox', { name: 'Config' })).toHaveValue('Unconfigured');
+    expect(screen.getByRole('combobox', { name: 'Config' })).toBeDisabled();
+    await fireEvent.submit(screen.getByRole('dialog').querySelector('form')!);
+    expect(JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null').payload).not.toHaveProperty('extras');
+  });
+
   it('shows IOL as restart-required even if the catalog marks hotplug true', async () => {
     const catalog = makeCatalog(makeIolTemplate({ hotplug: true, max_nics: 8, machine: null }));
     vi.mocked(apiGetData).mockResolvedValueOnce({

@@ -41,7 +41,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Iterator, Optional
+from typing import Any, BinaryIO, Callable, Coroutine, Iterator, Optional
 
 import psutil
 
@@ -1362,6 +1362,22 @@ class NodeRuntimeService:
                 IolLauncher.capture_snapshot(work_dir, source)
             except IolError as exc:
                 raise NodeRuntimeError(str(exc)) from exc
+
+    def open_iol_snapshot(self, lab_data: dict[str, Any], node_id: int) -> BinaryIO:
+        from app.services.runtime.iol import IolError, IolLauncher
+
+        lab_id = self._lab_id(lab_data)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            node = self._node_data(lab_data, node_id)
+            if node.get("type") not in ("iol", "iou"):
+                raise NodeRuntimeError("IOL snapshots are available only for IOL/IOU nodes.")
+            try:
+                handle, _ = IolLauncher.open_snapshot(self._work_dir(lab_id, node_id))
+                return handle
+            except IolError as exc:
+                raise NodeRuntimeError(
+                    "No valid IOL snapshot is available. Capture a snapshot while the node is stopped."
+                ) from exc
 
     def _ensure_iol_capture_stopped(
         self, pid: int | None, expected_create_time: float | None

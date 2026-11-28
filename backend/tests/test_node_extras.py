@@ -182,6 +182,8 @@ def test_catalog_surfaces_extras_schema_per_type(populated_templates):
     iol_template = by_type[("iol", "iol")]
     iol_keys = {field["key"] for field in iol_template["extras_schema"]}
     assert {"serial", "nvram", "config", "idle_pc"} <= iol_keys
+    config = next(field for field in iol_template["extras_schema"] if field["key"] == "config")
+    assert [option["value"] for option in config["options"]] == ["Unconfigured", "Saved"]
 
     dynamips_template = by_type[("dynamips", "c7200")]
     dynamips_keys = {field["key"] for field in dynamips_template["extras_schema"]}

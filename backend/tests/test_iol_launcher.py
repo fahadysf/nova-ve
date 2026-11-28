@@ -387,19 +387,18 @@ def test_iol_unconfigured_multiple_native_files_are_ambiguous(monkeypatch, tmp_p
     assert historical_path.read_bytes() == b"historical-state"
 
 
-def test_iol_exported_collisions_keep_alternate_id_behavior(monkeypatch, tmp_path):
+def test_iol_legacy_exported_preserves_native_application_id(monkeypatch, tmp_path):
     fixture = _native_iol_fixture(monkeypatch, tmp_path)
-    fixture.native_path.write_bytes(b"native-state")
     alternate_id = fixture.preferred_id % 512 + 1
     historical_path = fixture.work_dir / f"nvram_{alternate_id:05d}"
     historical_path.write_bytes(b"historical-state")
 
-    record = fixture.start({fixture.preferred_id}, config="Exported")
+    record = fixture.start(set(), config="Exported")
 
-    assert record.application_id != fixture.preferred_id
-    assert record.command[-1] == str(record.application_id)
-    assert fixture.native_path.read_bytes() == b"native-state"
+    assert record.application_id == alternate_id
+    assert record.command[-1] == str(alternate_id)
     assert historical_path.read_bytes() == b"historical-state"
+    assert not fixture.native_path.exists()
 
 
 def test_iol_unconfigured_collision_without_native_file_keeps_alternate_id_behavior(

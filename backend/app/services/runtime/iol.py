@@ -28,7 +28,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from app.services import iourc_service
 
@@ -802,28 +802,59 @@ class IolLauncher:
         )
 
     @classmethod
-    def _read_saved_snapshot(cls, work_dir: Path, active_ids: set[int]) -> _SavedSnapshot:
-        path = work_dir / _SNAPSHOT_NAME
+    def open_snapshot(cls, work_dir: Path) -> tuple[BinaryIO, int]:
+        """Open and validate one snapshot. The caller owns the returned file."""
+        handle = None
         try:
-            mode = path.lstat().st_mode
+            directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            lab_fd = os.open(work_dir.parent, directory_flags)
+            try:
+                work_fd = os.open(work_dir.name, directory_flags, dir_fd=lab_fd)
+                try:
+                    handle = open(
+                        _SNAPSHOT_NAME,
+                        "rb",
+                        opener=lambda name, flags: os.open(
+                            name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=work_fd
+                        ),
+                    )
+                finally:
+                    os.close(work_fd)
+            finally:
+                os.close(lab_fd)
+            mode = os.fstat(handle.fileno()).st_mode
             if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & 0o077:
                 raise ValueError("invalid snapshot file")
-            with path.open("rb") as handle, tarfile.open(fileobj=handle, mode="r:") as archive:
-                members = archive.getmembers()
-                if len(members) != 1 or not members[0].isreg() or members[0].size <= 0:
+            with tarfile.open(fileobj=handle, mode="r:") as archive:
+                member = archive.next()
+                if member is None or not member.isreg() or member.size <= 0:
                     raise ValueError("invalid snapshot member")
-                member = members[0]
                 application_id = cls.native_application_id(member.name)
+                if archive.next() is not None:
+                    raise ValueError("invalid snapshot member count")
                 extracted = archive.extractfile(member)
                 if extracted is None:
                     raise ValueError("missing snapshot payload")
-                payload_size = 0
-                while chunk := extracted.read(1024 * 1024):
-                    payload_size += len(chunk)
+                with extracted:
+                    payload_size = 0
+                    while chunk := extracted.read(1024 * 1024):
+                        payload_size += len(chunk)
             if payload_size != member.size:
                 raise ValueError("invalid snapshot payload")
+            handle.seek(0)
+            result = handle, application_id
+            handle = None
+            return result
         except (OSError, ValueError, tarfile.TarError) as exc:
             raise cls._invalid_saved_snapshot() from exc
+        finally:
+            if handle is not None:
+                handle.close()
+
+    @classmethod
+    def _read_saved_snapshot(cls, work_dir: Path, active_ids: set[int]) -> _SavedSnapshot:
+        handle, application_id = cls.open_snapshot(work_dir)
+        handle.close()
         if application_id in active_ids:
             raise IolError(
                 f"saved snapshot requires IOL application ID {application_id}, which is in use. "
@@ -1118,8 +1149,6 @@ class IolLauncher:
         extras = node.get("extras") if isinstance(node.get("extras"), dict) else {}
         if extras.get("config") == "Saved":
             return cls._read_saved_snapshot(work_dir, active_ids).application_id
-        if extras.get("config") == "Exported":
-            return cls.application_id(lab_id, node_id, active_ids)
         native = cls._canonical_native_file(work_dir)
         if native is None:
             return cls.application_id(lab_id, node_id, active_ids)
