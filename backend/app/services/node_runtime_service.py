@@ -3036,6 +3036,27 @@ class NodeRuntimeService:
                 return False
         return False
 
+    def detach_tap_interface(
+        self, lab_id: str, node_id: int, interface_index: int, bridge: str
+    ) -> bool:
+        """Unplug a process-runtime node's TAP (IOL, Dynamips) from ``bridge``.
+
+        These runtimes cannot drop a NIC while running: the TAP stays bound
+        to the emulator until the node stops. Taking it off the bridge is
+        their hot-detach — the interface still exists but no longer reaches
+        the network, like a pulled cable. Only a TAP whose master is
+        ``bridge`` is touched. Returns True when the TAP was unplugged.
+        """
+        tap = host_net.tap_name(lab_id, int(node_id), int(interface_index))
+        exists, master, _admin_up = host_net.link_state(tap)
+        if not exists or master != bridge:
+            return False
+        try:
+            host_net.link_set_nomaster(tap)
+        except host_net.HostNetEINVAL:
+            return False  # removed or unplugged concurrently
+        return True
+
     def _ensure_attachment_bridges(
         self, lab_data: dict[str, Any], attachments: list[dict[str, Any]]
     ) -> None:
