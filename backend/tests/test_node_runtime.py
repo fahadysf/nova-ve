@@ -4846,3 +4846,37 @@ def test_detach_tap_interface_tolerates_concurrent_removal(
     monkeypatch.setattr(host_net, "link_set_nomaster", gone)
 
     assert NodeRuntimeService().detach_tap_interface("lab-tap", 4, 1, "novebridge") is False
+
+
+@pytest.mark.parametrize(
+    "state, expect_master, expected",
+    [
+        ((True, None, False), True, True),  # unplugged TAP → plugged + up
+        ((True, "novebridge", False), False, True),  # already on it → just up
+        ((True, "other-bridge", True), True, True),  # moved to this bridge
+        ((False, None, False), False, False),  # no TAP → wait for restart
+    ],
+)
+def test_attach_tap_interface_plugs_boot_time_tap(
+    monkeypatch, patched_settings, _us203_instance_id, state, expect_master, expected
+):
+    from app.services import host_net
+
+    tap = host_net.tap_name("lab-tap", 4, 1)
+    mastered: list[tuple] = []
+    raised: list[str] = []
+    monkeypatch.setattr(host_net, "link_state", lambda name: state)
+    monkeypatch.setattr(
+        host_net,
+        "link_master_any",
+        lambda name, bridge, *, driver=None: mastered.append((name, bridge, driver)),
+    )
+    monkeypatch.setattr(host_net, "link_up", lambda name: raised.append(name))
+
+    result = NodeRuntimeService().attach_tap_interface(
+        "lab-tap", 4, 1, "novebridge", driver="linux_bridge"
+    )
+
+    assert result is expected
+    assert mastered == ([(tap, "novebridge", "linux_bridge")] if expect_master else [])
+    assert raised == ([tap] if expected else [])
