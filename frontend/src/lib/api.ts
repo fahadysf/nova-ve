@@ -143,6 +143,20 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
   throw new ApiError('Request failed.');
 }
 
+export async function apiGetBlob(path: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await fetch(buildUrl(path), { credentials: 'include', signal });
+  if (response.ok) return response.blob();
+
+  const payload = await response.json().catch(() => null) as Partial<ApiResponse<unknown>> | null;
+  const unauthorized = response.status === 401;
+  if (unauthorized && !signal?.aborted) await redirectToLogin();
+  throw new ApiError(payload?.message || 'Download failed.', {
+    statusCode: response.status,
+    responseCode: payload?.code,
+    unauthorized,
+  });
+}
+
 export async function apiGetData<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
   const response = await apiRequest<T>(path, { ...options, method: options.method ?? 'GET' });
   return response.data;

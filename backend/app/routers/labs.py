@@ -12,12 +12,14 @@ import shutil
 import subprocess
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from app.database import get_db
 from app.config import get_settings
@@ -2209,6 +2211,111 @@ async def stop_node(
         "status": "success",
         "message": "Node stopped (80050).",
     }
+
+
+@router.post("/{lab_path:path}/nodes/{node_id}/iol-snapshot", dependencies=[LAB_ACCESS])
+async def capture_iol_snapshot(
+    lab_path: str,
+    node_id: int,
+    current_user: UserRead = Depends(get_current_user),
+):
+    try:
+        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        data = _read_lab_data(scoped_path)
+        _, cancelled = await run_mutation(
+            lambda: NodeRuntimeService().capture_iol_snapshot(data, node_id)
+        )
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except FileNotFoundError:
+        return {
+            "code": 404,
+            "status": "fail",
+            "message": "Lab does not exist (60038).",
+        }
+    except NodeRuntimeError as e:
+        return {
+            "code": 400,
+            "status": "fail",
+            "message": str(e),
+        }
+    except PermissionError as e:
+        return {
+            "code": 403,
+            "status": "fail",
+            "message": str(e),
+        }
+
+    await notify_after_mutation(
+        audit_service.record(
+            "node.iol_snapshot",
+            actor=current_user.username,
+            **audit_service.node_context(data, node_id, scoped_path),
+        ),
+        cancelled,
+    )
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "IOL snapshot captured.",
+    }
+
+
+class _IolSnapshotDownload(Response):
+    media_type = "application/x-tar"
+
+    def __init__(self, lab_data: dict, node_id: int):
+        super().__init__()
+        self.lab_data = lab_data
+        self.node_id = node_id
+
+    async def __call__(self, scope, receive, send):
+        # Acquire the descriptor inside the ASGI response lifetime, so cancellation
+        # between the route returning and the response starting cannot leak it.
+        try:
+            archive, cancelled = await run_mutation(
+                lambda: NodeRuntimeService().open_iol_snapshot(self.lab_data, self.node_id)
+            )
+        except NodeRuntimeError as exc:
+            error = _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+            await error(scope, receive, send)
+            return
+        with archive:
+            if cancelled:
+                raise asyncio.CancelledError
+            response = StreamingResponse(
+                iter(partial(archive.read, 64 * 1024), b""),
+                media_type=self.media_type,
+                headers={
+                    "Content-Disposition": f'attachment; filename="node-{self.node_id}-iol-snapshot.tar"',
+                    "Cache-Control": "private, no-store",
+                },
+            )
+            await response(scope, receive, send)
+
+
+@router.get(
+    "/{lab_path:path}/nodes/{node_id}/iol-snapshot",
+    dependencies=[LAB_ACCESS],
+    response_class=_IolSnapshotDownload,
+    status_code=200,
+    responses={200: {"content": {"application/x-tar": {"schema": {"type": "string", "format": "binary"}}}}},
+)
+async def download_iol_snapshot(
+    lab_path: str,
+    node_id: int,
+    current_user: UserRead = Depends(get_current_user),
+):
+    try:
+        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+    except LegacyLabSchemaError as exc:
+        return _json_error(422, _legacy_schema_response(exc))
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+    except PermissionError:
+        return _json_error(403, {"code": 403, "status": "fail", "message": "Access denied."})
+    return _IolSnapshotDownload(data, node_id)
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/wipe", dependencies=[LAB_ACCESS])

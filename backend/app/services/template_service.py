@@ -436,7 +436,6 @@ DOCKER_RESTART_OPTIONS = [
 IOL_CONFIG_OPTIONS = [
     {"value": "Unconfigured", "label": "Unconfigured"},
     {"value": "Saved", "label": "Saved"},
-    {"value": "Exported", "label": "Exported"},
 ]
 
 DYNAMIPS_NPE_OPTIONS = [
@@ -1525,7 +1524,7 @@ class TemplateService:
             images = list(self._list_images(template, docker_images).values())
             default_image = images[0]["image"] if images else ""
             extras_schema = _extras_schema_for(template.type, template.extras)
-            defaults_extras = self._compose_extras(extras_schema, template.extras)
+            defaults_extras = self._compose_extras(template.type, extras_schema, template.extras)
             templates.append(
                 {
                     "key": template.key,
@@ -1673,7 +1672,7 @@ class TemplateService:
         """Return the merged default extras (schema defaults + YAML overrides) for a template."""
         template = self.get_template(template_type, template_key)
         return self._compose_extras(
-            _extras_schema_for(template_type, template.extras), template.extras
+            template.type, _extras_schema_for(template_type, template.extras), template.extras
         )
 
     def interface_naming(self, template_type: str, template_key: str) -> dict[str, Any]:
@@ -1682,12 +1681,15 @@ class TemplateService:
         return dict(template.interface_naming or {})
 
     @staticmethod
-    def _compose_extras(schema: list[dict[str, Any]], yaml_overrides: dict[str, Any]) -> dict[str, Any]:
+    def _compose_extras(
+        template_type: str, schema: list[dict[str, Any]], yaml_overrides: dict[str, Any]
+    ) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for field in schema:
             result[field["key"]] = field.get("default")
-        for key, value in (yaml_overrides or {}).items():
-            result[key] = value
+        result.update(yaml_overrides or {})
+        if template_type in ("iol", "iou") and result.get("config") == "Exported":
+            result["config"] = "Unconfigured"
         return result
 
     async def upload_image(

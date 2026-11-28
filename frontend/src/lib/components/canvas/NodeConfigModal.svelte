@@ -102,6 +102,7 @@
       { value: 'rdp', label: 'RDP' },
     ],
     iol: [{ value: 'telnet', label: 'telnet' }],
+    iou: [{ value: 'telnet', label: 'telnet' }],
     dynamips: [{ value: 'telnet', label: 'telnet' }],
   };
   const DEFAULT_INTERFACE_NAMING = '';
@@ -322,6 +323,13 @@
     markDirty('interfaceNamingScheme');
   }
 
+  function normalizeIolConfig(type: NodeTypeKey | undefined, values: ExtrasMap): ExtrasMap {
+    if ((type === 'iol' || type === 'iou') && values.config === 'Exported') {
+      return { ...values, config: 'Unconfigured' };
+    }
+    return values;
+  }
+
   function defaultExtrasFromTemplate(template: NodeCatalogTemplate | undefined): ExtrasMap {
     const result: ExtrasMap = {};
     for (const field of extrasSchemaFor(template)) {
@@ -331,7 +339,7 @@
     for (const [key, value] of Object.entries(declared)) {
       result[key] = value;
     }
-    return result;
+    return normalizeIolConfig(template?.type, result);
   }
 
   function resetDirty() {
@@ -350,7 +358,9 @@
     if (mode === 'edit' && node) {
       const matchingTemplate = catalog.templates.find(
         (template) => template.type === node.type && template.key === node.template
-      );
+      ) ?? (node.type === 'iou' ? catalog.templates.find(
+        (template) => template.type === 'iol' && template.key === node.template
+      ) : undefined);
       selectedType = node.type;
       selectedTemplateId = matchingTemplate ? templateId(matchingTemplate) : firstTemplateIdOfType(node.type);
       name = node.name;
@@ -368,7 +378,7 @@
       interfaceNamingScheme = node.interface_naming_scheme ?? DEFAULT_INTERFACE_NAMING;
       const baseExtras = defaultExtrasFromTemplate(matchingTemplate);
       const persistedExtras = ((node as unknown as { extras?: ExtrasMap }).extras ?? {}) as ExtrasMap;
-      extras = { ...baseExtras, ...persistedExtras };
+      extras = normalizeIolConfig(node.type, { ...baseExtras, ...persistedExtras });
       resetDirty();
       applyImageConsoleDefaults(matchingTemplate, {
         overrideExisting: !Object.prototype.hasOwnProperty.call(persistedExtras, 'vnc_port'),
@@ -536,6 +546,13 @@
     if (!pairedActive && interfaceNamingError) return;
     if (mode === 'edit' && node) {
       const changedExtras = Object.fromEntries(Object.entries(extras).filter(([key]) => dirty[`extras.${key}`]));
+      // The server rejects extras changes while running. A rename should not
+      // persist the legacy setting's display normalization until stopped.
+      const deferLegacyConfigUpdate = node.status === 2 && (node.type === 'iol' || node.type === 'iou')
+        && node.extras?.config === 'Exported';
+      const editExtras = node.type === 'dynamips'
+        ? (Object.keys(changedExtras).length ? changedExtras : undefined)
+        : extras;
       dispatch('submit', {
         mode: 'edit',
         nodeId: node.id,
@@ -549,9 +566,7 @@
           console: fallbackConsoleModeForType(node.type, consoleMode),
           second_console: secondaryConsoleValue(),
           delay,
-          extras: node.type === 'dynamips'
-            ? (Object.keys(changedExtras).length ? changedExtras : undefined)
-            : extras,
+          extras: deferLegacyConfigUpdate ? undefined : editExtras,
           interface_naming_scheme: normalizedInterfaceNamingScheme(),
         },
       });

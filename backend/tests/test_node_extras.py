@@ -182,10 +182,41 @@ def test_catalog_surfaces_extras_schema_per_type(populated_templates):
     iol_template = by_type[("iol", "iol")]
     iol_keys = {field["key"] for field in iol_template["extras_schema"]}
     assert {"serial", "nvram", "config", "idle_pc"} <= iol_keys
+    config = next(field for field in iol_template["extras_schema"] if field["key"] == "config")
+    assert [option["value"] for option in config["options"]] == ["Unconfigured", "Saved"]
 
     dynamips_template = by_type[("dynamips", "c7200")]
     dynamips_keys = {field["key"] for field in dynamips_template["extras_schema"]}
     assert {"slot0", "slot1", "slot6", "nvram", "npe", "midplane", "idlepc"} <= dynamips_keys
+
+
+@pytest.mark.parametrize("surface", ["catalog", "defaults"])
+@pytest.mark.parametrize(
+    ("template_type", "yaml_config", "expected_config"),
+    [("iol", "Exported", "Unconfigured"), ("iol", "Saved", "Saved"), ("qemu", "Exported", "Exported")],
+)
+def test_template_defaults_normalize_legacy_iol_config(
+    patched_extras_settings, surface, template_type, yaml_config, expected_config
+):
+    _write_text(
+        patched_extras_settings.TEMPLATES_DIR / template_type / "vendor.yml",
+        f"""type: {template_type}
+name: Vendor node
+extras:
+  config: {yaml_config}
+  vendor_setting: preserve
+""",
+    )
+    service = TemplateService()
+    if surface == "catalog":
+        catalog = service.build_node_catalog(discover_docker_images=False)
+        entry = next(template for template in catalog["templates"] if template["key"] == "vendor")
+        extras = entry["defaults"]["extras"]
+    else:
+        extras = service.template_extras(template_type, "vendor")
+
+    assert extras["config"] == expected_config
+    assert extras["vendor_setting"] == "preserve"
 
 
 @pytest.mark.asyncio

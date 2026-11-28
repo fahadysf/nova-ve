@@ -8,6 +8,7 @@
   import {
     Check,
     ChevronLeft,
+    Download,
     Eraser,
     Info,
     ListVideo,
@@ -25,6 +26,7 @@
     Play,
     Plus,
     RotateCcw,
+    Save,
     Share2,
     Square,
     Trash2,
@@ -41,7 +43,7 @@
     type Node
   } from '@xyflow/svelte';
   import '@xyflow/svelte/dist/style.css';
-  import { apiRequest, ApiError } from '$lib/api';
+  import { apiGetBlob, apiRequest, ApiError } from '$lib/api';
   import { anchoredMenu } from '$lib/services/menuPlacement';
   import { nodeIconSources } from '$lib/services/nodeIcons';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
@@ -378,6 +380,13 @@
   const nodeActionPollSchedule = [0, 250, 500, 1000, 2000];
   let canvasDestroyed = false;
   let labNodeAction: { action: LabNodeAction; completed: number; total: number } | null = null;
+  let iolSnapshotPending: Record<number, boolean> = {};
+  let iolExportPending: Partial<Record<number, AbortController>> = {};
+  let iolExportLabId = labId;
+  $: if (iolExportLabId !== labId) {
+    iolExportLabId = labId;
+    cancelIolExports();
+  }
   const labControlButtonClass = 'inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition enabled:hover:border-blue-500/40 enabled:hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
 
   $: canStartLabNodes = Object.values($labState.nodes).some((node) => isEligibleForLabAction(node, 'start'));
@@ -1538,6 +1547,14 @@
     return node.status === (action === 'start' ? 0 : 2) && !node.transientStatus;
   }
 
+  function supportsIolSnapshots(node: NodeData) {
+    return node.type === 'iol' || node.type === 'iou';
+  }
+
+  function isEligibleForIolSnapshot(node: NodeData) {
+    return supportsIolSnapshots(node) && node.status === 0 && !node.transientStatus;
+  }
+
   async function runLabNodeAction(action: LabNodeAction) {
     if (labNodeAction) return;
     const candidates = Object.values($labState.nodes).filter((node) => isEligibleForLabAction(node, action));
@@ -1615,8 +1632,75 @@
     }
   }
 
+  async function runIolSnapshot(node: NodeData) {
+    const { id: nodeId } = node;
+    if (!isEligibleForIolSnapshot(node) || nodeActionTokens.has(nodeId)) return;
+    const actionLabId = labId;
+    const token = ++nodeActionSequence;
+    const actionIsCurrent = () => !canvasDestroyed && labId === actionLabId && nodeActionTokens.get(nodeId) === token;
+
+    nodeActionTokens.set(nodeId, token);
+    iolSnapshotPending = { ...iolSnapshotPending, [nodeId]: true };
+    try {
+      const response = await apiRequest(`/labs/${actionLabId}/nodes/${nodeId}/iol-snapshot`, { method: 'POST' });
+      if (actionIsCurrent()) toastStore.push(response.message || 'Snapshot saved.', 'success');
+    } catch (_error) {
+      // apiRequest already surfaced a toast; nothing else to do here.
+    } finally {
+      if (nodeActionTokens.get(nodeId) === token) {
+        nodeActionTokens.delete(nodeId);
+        const pending = { ...iolSnapshotPending };
+        delete pending[nodeId];
+        iolSnapshotPending = pending;
+      }
+    }
+  }
+
+  function cancelIolExports() {
+    for (const controller of Object.values(iolExportPending)) controller?.abort();
+    iolExportPending = {};
+  }
+
+  async function exportIolSnapshot(node: NodeData) {
+    const { id: nodeId } = node;
+    if (!supportsIolSnapshots(node) || iolExportPending[nodeId]) return;
+
+    const actionLabId = labId;
+    const controller = new AbortController();
+    const actionIsCurrent = () => !canvasDestroyed && labId === actionLabId && !controller.signal.aborted;
+    iolExportPending = { ...iolExportPending, [nodeId]: controller };
+
+    try {
+      const archive = await apiGetBlob(`/labs/${actionLabId}/nodes/${nodeId}/iol-snapshot`, controller.signal);
+      if (!actionIsCurrent()) return;
+      if (archive.type !== 'application/x-tar') throw new Error('The server did not return an IOL snapshot.');
+
+      const url = URL.createObjectURL(archive);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `node-${nodeId}-iol-snapshot.tar`;
+      document.body.appendChild(link);
+      try {
+        link.click();
+      } finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+    } catch (error) {
+      if (actionIsCurrent()) {
+        toastStore.push(error instanceof Error ? error.message : 'Unable to export the snapshot.', 'error');
+      }
+    } finally {
+      if (iolExportPending[nodeId] === controller) {
+        const pending = { ...iolExportPending };
+        delete pending[nodeId];
+        iolExportPending = pending;
+      }
+    }
+  }
+
   async function handleNodeAction(
-    action: NodeLifecycleAction | 'delete' | 'console' | 'recordings',
+    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'delete' | 'console' | 'recordings',
     targetId: string,
     consoleMode: 'primary' | 'second' = 'primary'
   ) {
@@ -1644,6 +1728,16 @@
     if (action === 'delete') {
       // #338: confirm first — the backend deletes disks/data immediately.
       nodeDeleteConfirm = { id: decoded.id, name: node.name || `node ${decoded.id}` };
+      return;
+    }
+
+    if (action === 'iol-snapshot') {
+      await runIolSnapshot(node);
+      return;
+    }
+
+    if (action === 'iol-export') {
+      await exportIolSnapshot(node);
       return;
     }
 
@@ -2277,6 +2371,7 @@
 
   onDestroy(() => {
     canvasDestroyed = true;
+    cancelIolExports();
     finishNodeDrag();
     clearTopologyChangeBanner();
   });
@@ -2860,6 +2955,40 @@
         <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleNodeAction('stop', menu?.targetId ?? '')}>
           <span>Stop</span><Square class="h-3.5 w-3.5 text-gray-400" />
         </button>
+        {#if menuNode && isEligibleForIolSnapshot(menuNode)}
+          <button
+            type="button"
+            class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
+            data-testid="node-menu-iol-snapshot"
+            disabled={iolSnapshotPending[menuNode.id] === true}
+            aria-busy={iolSnapshotPending[menuNode.id] === true}
+            on:click|preventDefault|stopPropagation={() => handleNodeAction('iol-snapshot', menu?.targetId ?? '')}
+          >
+            <span>{iolSnapshotPending[menuNode.id] === true ? 'Saving snapshot…' : 'Save snapshot'}</span>
+            {#if iolSnapshotPending[menuNode.id] === true}
+              <LoaderCircle class="h-3.5 w-3.5 animate-spin text-gray-400" aria-hidden="true" />
+            {:else}
+              <Save class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+            {/if}
+          </button>
+        {/if}
+        {#if menuNode && supportsIolSnapshots(menuNode)}
+          <button
+            type="button"
+            class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
+            data-testid="node-menu-iol-export"
+            disabled={Boolean(iolExportPending[menuNode.id])}
+            aria-busy={Boolean(iolExportPending[menuNode.id])}
+            on:click|preventDefault|stopPropagation={() => handleNodeAction('iol-export', menu?.targetId ?? '')}
+          >
+            <span>{iolExportPending[menuNode.id] ? 'Exporting snapshot…' : 'Export snapshot'}</span>
+            {#if iolExportPending[menuNode.id]}
+              <LoaderCircle class="h-3.5 w-3.5 animate-spin text-gray-400" aria-hidden="true" />
+            {:else}
+              <Download class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+            {/if}
+          </button>
+        {/if}
         <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleNodeAction('wipe', menu?.targetId ?? '')}>
           <span>Wipe</span><Eraser class="h-3.5 w-3.5 text-gray-400" />
         </button>
