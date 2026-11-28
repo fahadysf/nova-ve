@@ -330,6 +330,31 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
     });
   });
 
+  it.each([
+    { config: 'Exported', expected: 'Unconfigured' },
+    { config: 'Saved', expected: 'Saved' },
+  ])('creates IOL nodes with $expected when the catalog defaults to $config', async ({ config, expected }) => {
+    const template = makeIolTemplate();
+    template.defaults.extras = { config, nvram: 512 };
+    template.extras_schema = [{
+      key: 'config',
+      label: 'Config',
+      type: 'select',
+      default: 'Unconfigured',
+      options: [{ value: 'Unconfigured' }, { value: 'Saved' }],
+    }];
+    render(NodeConfigModalHarness, { props: { open: true, mode: 'create', catalog: makeCatalog(template) } });
+
+    await tick();
+    const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Config' });
+    expect(select).toHaveValue(expected);
+    expect(Array.from(select.options, (option) => option.value)).toEqual(['Unconfigured', 'Saved']);
+    await fireEvent.submit(screen.getByRole('dialog').querySelector('form')!);
+    expect(JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null')).toMatchObject({
+      payload: { extras: { config: expected, nvram: 512 } },
+    });
+  });
+
   it('can rename a running legacy IOL node without changing its stored config', async () => {
     const template = makeIolTemplate();
     template.extras_schema = [{

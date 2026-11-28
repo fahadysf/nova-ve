@@ -323,6 +323,13 @@
     markDirty('interfaceNamingScheme');
   }
 
+  function normalizeIolConfig(type: NodeTypeKey | undefined, values: ExtrasMap): ExtrasMap {
+    if ((type === 'iol' || type === 'iou') && values.config === 'Exported') {
+      return { ...values, config: 'Unconfigured' };
+    }
+    return values;
+  }
+
   function defaultExtrasFromTemplate(template: NodeCatalogTemplate | undefined): ExtrasMap {
     const result: ExtrasMap = {};
     for (const field of extrasSchemaFor(template)) {
@@ -332,7 +339,7 @@
     for (const [key, value] of Object.entries(declared)) {
       result[key] = value;
     }
-    return result;
+    return normalizeIolConfig(template?.type, result);
   }
 
   function resetDirty() {
@@ -371,10 +378,7 @@
       interfaceNamingScheme = node.interface_naming_scheme ?? DEFAULT_INTERFACE_NAMING;
       const baseExtras = defaultExtrasFromTemplate(matchingTemplate);
       const persistedExtras = ((node as unknown as { extras?: ExtrasMap }).extras ?? {}) as ExtrasMap;
-      extras = { ...baseExtras, ...persistedExtras };
-      if ((node.type === 'iol' || node.type === 'iou') && extras.config === 'Exported') {
-        extras.config = 'Unconfigured';
-      }
+      extras = normalizeIolConfig(node.type, { ...baseExtras, ...persistedExtras });
       resetDirty();
       applyImageConsoleDefaults(matchingTemplate, {
         overrideExisting: !Object.prototype.hasOwnProperty.call(persistedExtras, 'vnc_port'),
