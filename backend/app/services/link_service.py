@@ -1476,8 +1476,36 @@ class LinkService:
                                 iface_idx,
                                 primary_error,
                             )
-                # Any other runtime kind (iol, dynamips, vpcs) — no
-                # hot-detach path yet; fall through to JSON cleanup.
+                elif kind in ("iol", "dynamips") and paired_net_id is not None:
+                    # Process runtimes cannot drop a NIC while running; unplug
+                    # the TAP from this link's bridge so the deleted link
+                    # stops forwarding (the interface is left unconnected).
+                    try:
+                        bridge = self._resolve_bridge_name(
+                            lab_id=mutex_lab_id,
+                            network_id=int(paired_net_id),
+                            networks=probe.get("networks") or {},
+                            implicit_bridge=None,
+                        )
+                        runtime_service.detach_tap_interface(
+                            mutex_lab_id, int(node_id), int(iface_idx), bridge
+                        )
+                    except (host_net.HostNetError, host_net.HostNetInstanceIdMissing, OSError) as exc:
+                        if primary_error is None:
+                            primary_error = exc
+                        else:
+                            _logger.exception(
+                                "delete_link: secondary %s detach failed "
+                                "(lab=%s node=%s iface=%s) — primary error already "
+                                "raised: %s",
+                                kind,
+                                mutex_lab_id,
+                                node_id,
+                                iface_idx,
+                                primary_error,
+                            )
+                # Any other runtime kind (vpcs) — no hot-detach path yet;
+                # fall through to JSON cleanup.
             if primary_error is not None:
                 raise primary_error
 
