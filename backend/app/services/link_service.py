@@ -812,9 +812,19 @@ class LinkService:
             if runtime is None:
                 continue
             kind = str(runtime.get("kind") or "")
-            if kind not in ("docker", "qemu"):
-                # Other runtime kinds (iol, dynamips, vpcs) have no hot-add
-                # path yet — initial-attach at start time covers them.
+            if kind in ("iol", "dynamips"):
+                # Process runtimes cannot add a NIC while running, but an
+                # interface wired at boot keeps its TAP after its link is
+                # deleted (it is only unplugged), so it can be re-plugged.
+                # An interface with no TAP waits for the next start.
+                tap_present, _master, _up = host_net.link_state(
+                    host_net.tap_name(lab_id, node_id, interface_index)
+                )
+                if not tap_present:
+                    continue
+            elif kind not in ("docker", "qemu"):
+                # Other runtime kinds (vpcs) have no hot-add path yet —
+                # initial-attach at start time covers them.
                 continue
 
             pending.append((node_id, interface_index, network_id, kind))
@@ -932,6 +942,8 @@ class LinkService:
         # JSON. The per-(lab, node, iface) mutex held by ``create_link``
         # also satisfies the precondition of ``_detach_*_interface_locked``.
         for node_id, interface_index, network_id, _bridge, kind in attach_targets:
+            if kind not in ("docker", "qemu"):
+                continue  # TAP-only runtimes keep no interface_attachments
             runtime_record = runtime_service._runtime_record(
                 lab_id, node_id, include_stopped=True
             )
@@ -981,9 +993,30 @@ class LinkService:
         # ``attached`` carries the kind so rollback can pick the matching
         # cleanup path (veth host-end for docker, TAP for qemu).
         attached: List[Tuple[int, int, str]] = []
+        # Re-plugged IOL/Dynamips TAPs. They carry no attach generation, so
+        # they are tracked apart from ``attached`` (which drives stamping).
+        plugged_taps: List[str] = []
         bridges_to_raise: List[str] = []
+        networks = lab_data.get("networks") or {}
         try:
             for node_id, interface_index, network_id, bridge, kind in attach_targets:
+                if kind in ("iol", "dynamips"):
+                    net_runtime = (networks.get(str(network_id)) or {}).get("runtime") or {}
+                    tap = host_net.tap_name(lab_id, node_id, interface_index)
+                    _present, previous_master, _up = host_net.link_state(tap)
+                    if runtime_service.attach_tap_interface(
+                        lab_id,
+                        node_id,
+                        interface_index,
+                        bridge,
+                        driver=net_runtime.get("driver"),
+                    ):
+                        # Roll back only what this call changed.
+                        if previous_master != bridge:
+                            plugged_taps.append(tap)
+                        if bridge not in bridges_to_raise:
+                            bridges_to_raise.append(bridge)
+                    continue
                 # US-204b: the per-(lab, node, iface) mutex is held by the
                 # caller (``create_link``). Call the PRIVATE locked helper
                 # directly to avoid double-acquiring the same mutex.
@@ -1044,6 +1077,11 @@ class LinkService:
             # redundant, but we list it explicitly so multi-endpoint
             # rollback intent is grep-able. A raw transport timeout on
             # endpoint B MUST roll back endpoint A's successful attach.
+            for tap in plugged_taps:
+                try:
+                    host_net.link_set_nomaster(tap)
+                except host_net.HostNetError:
+                    pass
             for node_id, interface_index, kind in attached:
                 if kind == "docker":
                     host_end = host_net.veth_host_name(lab_id, node_id, interface_index)

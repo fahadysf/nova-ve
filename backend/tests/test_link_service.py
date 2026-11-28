@@ -919,3 +919,132 @@ async def test_delete_link_keeps_link_when_tap_unplug_fails(
 
     data = json.loads((link_settings.LABS_DIR / lab_name).read_text())
     assert [link["id"] for link in data["links"]] == ["lnk_001"]
+
+
+def _iol_node(node_id: int) -> dict:
+    node = _node(node_id)
+    node.update({"type": "iol", "template": "iol", "image": "i86bi-linux-l3"})
+    return node
+
+
+@pytest.mark.parametrize("kind", ["iol", "dynamips"])
+@pytest.mark.parametrize("tap_exists", [True, False])
+@pytest.mark.asyncio
+async def test_create_link_replugs_running_process_runtime_tap(
+    link_settings, monkeypatch, tmp_path, kind, tap_exists,
+):
+    """A new link to a running IOL/Dynamips interface plugs its boot-time
+    TAP into the network's bridge. Without a TAP (the interface was not
+    wired at boot) the link is saved and the interface waits for a start."""
+    from app.services import host_net, node_runtime_service
+
+    _instance_id_fixture(monkeypatch, tmp_path)
+    helper = _patch_host_net_for_attach(monkeypatch)
+    network = _explicit_network(5, "lan")
+    network["runtime"] = {"bridge_name": "novetestn5", "driver": "linux_bridge"}
+    lab_name = _seed_lab(
+        link_settings.LABS_DIR,
+        "lab.json",
+        nodes={"1": _iol_node(1)},
+        networks={"5": network},
+    )
+    tap = host_net.tap_name("lab", 1, 1)
+    plugged: list[tuple] = []
+    monkeypatch.setattr(
+        host_net, "link_state", lambda name: (tap_exists and name == tap, None, False)
+    )
+    monkeypatch.setattr(
+        node_runtime_service.NodeRuntimeService,
+        "_runtime_record",
+        lambda _self, _lab_id, _node_id, include_stopped=False, **_kw: {"kind": kind},
+    )
+    monkeypatch.setattr(
+        node_runtime_service.NodeRuntimeService,
+        "attach_tap_interface",
+        lambda _self, lab_id, node_id, iface, bridge, *, driver=None: plugged.append(
+            (lab_id, node_id, iface, bridge, driver)
+        ) or True,
+    )
+
+    async def _noop_publish(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("app.services.ws_hub.ws_hub.publish", _noop_publish)
+
+    link, _net, _replayed = await LinkService().create_link(
+        lab_name, {"node_id": 1, "interface_index": 1}, {"network_id": 5}
+    )
+
+    assert link["id"]
+    if tap_exists:
+        assert plugged == [("lab", 1, 1, "novetestn5", "linux_bridge")]
+        assert "novetestn5" in helper["link_up"]
+    else:
+        assert plugged == []
+    data = json.loads((link_settings.LABS_DIR / lab_name).read_text())
+    assert [l["id"] for l in data["links"]] == [link["id"]]
+
+
+@pytest.mark.parametrize("already_on_bridge", [False, True])
+@pytest.mark.asyncio
+async def test_create_link_unplugs_replugged_tap_when_peer_attach_fails(
+    link_settings, monkeypatch, tmp_path, already_on_bridge,
+):
+    """Node-to-node link between a running IOL node and a running docker
+    node: if the docker attach fails, the IOL TAP is unplugged again and
+    lab.json rolls back. A TAP that was already on the bridge is left as
+    it was."""
+    from app.services import host_net, node_runtime_service
+    from app.services.node_runtime_service import NodeRuntimeError
+
+    _instance_id_fixture(monkeypatch, tmp_path)
+    _patch_host_net_for_attach(monkeypatch)
+    lab_name = _seed_lab(
+        link_settings.LABS_DIR,
+        "lab.json",
+        nodes={"1": _iol_node(1), "2": _node(2)},
+    )
+    tap = host_net.tap_name("lab", 1, 0)
+    implicit_bridge = host_net.bridge_name("lab", 1)
+    unplugged: list[str] = []
+    monkeypatch.setattr(
+        host_net,
+        "link_state",
+        lambda name: (name == tap, implicit_bridge if already_on_bridge else None, False),
+    )
+    monkeypatch.setattr(host_net, "link_set_nomaster", lambda name: unplugged.append(name))
+    monkeypatch.setattr(
+        node_runtime_service.NodeRuntimeService,
+        "_runtime_record",
+        lambda _self, _lab_id, node_id, include_stopped=False, **_kw: (
+            {"kind": "iol"} if int(node_id) == 1 else {"kind": "docker", "pid": 0, "container_name": "c2"}
+        ),
+    )
+    monkeypatch.setattr(
+        node_runtime_service.NodeRuntimeService,
+        "attach_tap_interface",
+        lambda _self, *_args, **_kwargs: True,
+    )
+
+    def docker_fails(_self, *_args, **_kwargs):
+        raise NodeRuntimeError("veth failed")
+
+    monkeypatch.setattr(
+        node_runtime_service.NodeRuntimeService, "_attach_docker_interface_locked", docker_fails
+    )
+
+    async def _noop_publish(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("app.services.ws_hub.ws_hub.publish", _noop_publish)
+
+    with pytest.raises(NodeRuntimeError):
+        await LinkService().create_link(
+            lab_name,
+            {"node_id": 1, "interface_index": 0},
+            {"node_id": 2, "interface_index": 0},
+        )
+
+    assert unplugged == ([] if already_on_bridge else [tap])
+    data = json.loads((link_settings.LABS_DIR / lab_name).read_text())
+    assert data["links"] == []
