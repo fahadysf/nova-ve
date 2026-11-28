@@ -834,3 +834,88 @@ async def test_create_link_with_attach_stamp_bumps_revision_once(
     assert link_payload["runtime"]["attach_generation"] == 1
     assert saved["links"][0]["runtime"]["attach_generation"] == 1
     assert saved["meta"]["revision"] == 8
+
+
+@pytest.mark.parametrize("kind", ["iol", "dynamips"])
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.asyncio
+async def test_delete_link_unplugs_process_runtime_tap(
+    link_settings, monkeypatch, tmp_path, kind, running,
+):
+    """IOL/Dynamips have no hot-detach, so deleting a link must take the
+    node's TAP off the link's bridge or the deleted link keeps forwarding.
+    A stopped node has no TAP and needs no host work."""
+    from app.services import host_net, node_runtime_service
+
+    _instance_id_fixture(monkeypatch, tmp_path)
+    network = _explicit_network(5, "lan")
+    network["runtime"] = {"bridge_name": "novetestn5"}
+    lab_name = _seed_lab(
+        link_settings.LABS_DIR,
+        "lab.json",
+        nodes={"1": _node(1)},
+        networks={"5": network},
+        links=[{"id": "lnk_001", "from": {"node_id": 1, "interface_index": 1}, "to": {"network_id": 5}}],
+    )
+    detached: list[tuple] = []
+    monkeypatch.setattr(
+        node_runtime_service.NodeRuntimeService,
+        "_runtime_record",
+        lambda _self, _lab_id, _node_id, *, include_stopped=False: (
+            {"kind": kind, "lab_id": "lab", "node_id": 1} if running else None
+        ),
+    )
+    monkeypatch.setattr(
+        node_runtime_service.NodeRuntimeService,
+        "detach_tap_interface",
+        lambda _self, lab_id, node_id, iface, bridge: detached.append(
+            (lab_id, node_id, iface, bridge)
+        ) or True,
+    )
+    monkeypatch.setattr(host_net, "bridge_exists", lambda name: False)
+
+    async def _noop_publish(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("app.services.ws_hub.ws_hub.publish", _noop_publish)
+
+    already_noop, _implicit = await LinkService().delete_link(lab_name, "lnk_001")
+
+    assert already_noop is False
+    assert detached == ([("lab", 1, 1, "novetestn5")] if running else [])
+    data = json.loads((link_settings.LABS_DIR / lab_name).read_text())
+    assert data["links"] == []
+
+
+@pytest.mark.asyncio
+async def test_delete_link_keeps_link_when_tap_unplug_fails(
+    link_settings, monkeypatch, tmp_path,
+):
+    """Like the docker/qemu paths, a failed host detach leaves lab.json
+    intact so the link is not silently left forwarding."""
+    from app.services import host_net, node_runtime_service
+
+    _instance_id_fixture(monkeypatch, tmp_path)
+    lab_name = _seed_lab(
+        link_settings.LABS_DIR,
+        "lab.json",
+        nodes={"1": _node(1)},
+        networks={"5": _explicit_network(5, "lan")},
+        links=[{"id": "lnk_001", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 5}}],
+    )
+    monkeypatch.setattr(
+        node_runtime_service.NodeRuntimeService,
+        "_runtime_record",
+        lambda _self, _lab_id, _node_id, *, include_stopped=False: {"kind": "iol"},
+    )
+
+    def refuse(_self, *_args):
+        raise host_net.HostNetError("helper refused")
+
+    monkeypatch.setattr(node_runtime_service.NodeRuntimeService, "detach_tap_interface", refuse)
+
+    with pytest.raises(host_net.HostNetError):
+        await LinkService().delete_link(lab_name, "lnk_001")
+
+    data = json.loads((link_settings.LABS_DIR / lab_name).read_text())
+    assert [link["id"] for link in data["links"]] == ["lnk_001"]

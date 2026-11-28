@@ -4805,3 +4805,44 @@ async def test_guacamole_telnet_font_params_follow_settings(runtime_settings):
     # Non-terminal protocols never carry font parameters.
     params = service._connection_parameters(host="h", port=1, protocol="vnc")
     assert "font-name" not in params
+
+
+@pytest.mark.parametrize(
+    "state, expected",
+    [
+        ((True, "novebridge", True), True),  # on this link's bridge → unplugged
+        ((True, "other-bridge", True), False),  # on another bridge → untouched
+        ((True, None, True), False),  # already unplugged
+        ((False, None, False), False),  # TAP gone (node stopped)
+    ],
+)
+def test_detach_tap_interface_only_unplugs_from_the_links_bridge(
+    monkeypatch, patched_settings, _us203_instance_id, state, expected
+):
+    from app.services import host_net
+
+    tap = host_net.tap_name("lab-tap", 4, 1)
+    seen: list[str] = []
+    unplugged: list[str] = []
+    monkeypatch.setattr(host_net, "link_state", lambda name: seen.append(name) or state)
+    monkeypatch.setattr(host_net, "link_set_nomaster", lambda name: unplugged.append(name))
+
+    result = NodeRuntimeService().detach_tap_interface("lab-tap", 4, 1, "novebridge")
+
+    assert result is expected
+    assert seen == [tap]
+    assert unplugged == ([tap] if expected else [])
+
+
+def test_detach_tap_interface_tolerates_concurrent_removal(
+    monkeypatch, patched_settings, _us203_instance_id
+):
+    from app.services import host_net
+
+    def gone(name):
+        raise host_net.HostNetEINVAL("no such device", returncode=1, stderr="")
+
+    monkeypatch.setattr(host_net, "link_state", lambda name: (True, "novebridge", True))
+    monkeypatch.setattr(host_net, "link_set_nomaster", gone)
+
+    assert NodeRuntimeService().detach_tap_interface("lab-tap", 4, 1, "novebridge") is False
