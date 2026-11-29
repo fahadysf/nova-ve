@@ -123,6 +123,7 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
           field?: string;
           conflicting_cidr?: string;
           source?: string;
+          reason?: string;
           data?: { reason?: string } & Record<string, unknown> | null;
         };
         throw new ApiError(payload.message || 'Request failed.', {
@@ -131,7 +132,9 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
           field: detail.field,
           conflictingCidr: detail.conflicting_cidr,
           source: detail.source,
-          reason: detail.data?.reason,
+          // #436 F7: ClusterError.envelope() puts `reason` at the top
+          // level; some older routes nest it under `data`. Read both.
+          reason: detail.reason ?? detail.data?.reason,
           data: detail.data ?? undefined
         });
       }

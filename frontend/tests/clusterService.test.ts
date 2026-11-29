@@ -15,8 +15,10 @@ vi.mock('$lib/api', async (importOriginal) => {
   return { ...actual, apiGetData: vi.fn(), apiRequest: vi.fn() };
 });
 
+import { get } from 'svelte/store';
 import { ApiError, apiGetData, apiRequest } from '$lib/api';
 import {
+  cancelEnrollment,
   checkHost,
   clusterTotals,
   createEnrollment,
@@ -29,7 +31,10 @@ import {
   hostDisplayName,
   hostHealth,
   hostNameFor,
+  hostCaptureStore,
+  hostNamesStore,
   hostRoleLabel,
+  hostRunningNodes,
   isClusterUnavailable,
   loadCluster,
   loadClusterHost,
@@ -118,7 +123,12 @@ describe('host health (#436)', () => {
   it('downgrades ready without a fresh sample — missing means unknown, never free capacity', () => {
     expect(hostHealth(host({ sample_time: null, stale: null }), NOW).label).toBe('No telemetry');
     expect(hostHealth(host({ stale: true }), NOW).label).toBe('Stale telemetry');
-    const aged = host({ sample_time: '2026-11-29T16:00:00Z', stale: false });
+    // F9 — the server's stale flag wins over the browser clock: a host the
+    // controller reports current reads Ready even with clock skew.
+    const skewed = host({ sample_time: '2026-11-29T16:00:00Z', stale: false });
+    expect(hostHealth(skewed, NOW).label).toBe('Ready');
+    // Without a server flag (older backends) the browser clock decides.
+    const aged = host({ sample_time: '2026-11-29T16:00:00Z', stale: null });
     expect(hostHealth(aged, NOW).label).toBe('Stale telemetry');
   });
 
@@ -132,6 +142,13 @@ describe('host health (#436)', () => {
     const failed = host({ status: 'pending', checks: [{ id: 'runtime', state: 'failed', message: 'no KVM' }] });
     expect(hostHealth(failed, NOW).label).toBe('Enrollment failed');
     expect(hasFailedCheck(failed)).toBe(true);
+  });
+
+  it('F9 — a lost connection or failing checks is not repainted as a healthy amber Drained', () => {
+    expect(hostHealth(host({ status: 'unreachable', drained: true }), NOW).label).toBe('Unreachable');
+    expect(hostHealth(host({ status: 'degraded', drained: true }), NOW).label).toBe('Degraded');
+    // Drained still reads as Drained while the host is otherwise fine.
+    expect(hostHealth(host({ status: 'ready', drained: true }), NOW).label).toBe('Drained');
   });
 
   it('labels roles and runtimes from the contract shapes', () => {
@@ -203,13 +220,22 @@ describe('placement payload (#436)', () => {
 });
 
 describe('cluster totals (#436)', () => {
-  it('sums only fresh samples and reports how many hosts contributed', () => {
+  it('keeps reservations from stale hosts but counts only fresh observations (F9)', () => {
     const totals = clusterTotals([
       host(),
-      host({ id: 'host-a', name: 'Host A', sample_time: '2026-11-29T15:00:00Z', resources: { ...host().resources!, running_nodes: 5, cpu_reserved: 4, ram_reserved_mb: 2048 } }),
+      host({ id: 'host-a', name: 'Host A', stale: true, resources: { ...host().resources!, running_nodes: 5, cpu_reserved: 4, ram_reserved_mb: 2048 } }),
       host({ id: 'host-c', sample_time: null, resources: { ...host().resources!, running_nodes: 7 } })
     ], NOW);
-    expect(totals).toMatchObject({ hosts: 3, hostsReporting: 2, hostsStale: 1, runningNodes: 3, cpuReserved: 2, ramReservedMb: 4096 });
+    expect(totals).toMatchObject({
+      hosts: 3, hostsReporting: 1, hostsStale: 1,
+      runningNodes: 3, cpuReserved: 6, ramReservedMb: 6144
+    });
+  });
+
+  it('reads running nodes as unknown when the sample is not fresh (F9)', () => {
+    expect(hostRunningNodes(host(), NOW)).toBe(3);
+    expect(hostRunningNodes(host({ stale: true }), NOW)).toBeNull();
+    expect(hostRunningNodes(host({ sample_time: null, stale: null }), NOW)).toBeNull();
   });
 });
 
@@ -250,6 +276,9 @@ describe('API wrappers (#436 contract routes)', () => {
     await createEnrollment();
     expect(apiRequestMock).toHaveBeenCalledWith('/cluster/enrollment', { method: 'POST', body: null });
 
+    await cancelEnrollment('enr-9');
+    expect(apiRequestMock).toHaveBeenCalledWith('/cluster/enrollment/enr-9', { method: 'DELETE' });
+
     await drainHost('host-b');
     expect(apiRequestMock).toHaveBeenCalledWith('/cluster/hosts/host-b/drain', { method: 'POST', body: null });
     await resumeHost('host-b');
@@ -278,12 +307,55 @@ describe('host-name cache (#436)', () => {
     expect(snapshotHostNames().get('host-a')).toBe('Alpha');
   });
 
+  it('records which hosts report packet capture; an absent flag stays unknown', async () => {
+    apiGetDataMock.mockResolvedValue({
+      hosts: [
+        { id: 'host-a', name: 'Alpha', capabilities: { capture: true } },
+        { id: 'host-b', name: 'Beta', capabilities: { capture: false } },
+        { id: 'host-c', name: 'Gamma', capabilities: {} }
+      ],
+      cluster_enabled: true
+    });
+    await primeHostNames();
+    const capture = get(hostCaptureStore);
+    expect(capture.get('host-a')).toBe(true);
+    expect(capture.get('host-b')).toBe(false);
+    expect(capture.has('host-c')).toBe(false);
+  });
+
   it('keeps the cache untouched when the placement probe fails', async () => {
     apiGetDataMock.mockResolvedValue({ hosts: [{ id: 'host-a', name: 'Alpha' }], cluster_enabled: true });
     await primeHostNames();
     apiGetDataMock.mockRejectedValue(new ApiError('down', { statusCode: 503 }));
     await primeHostNames();
     expect(hostNameFor('host-a')).toBe('Alpha');
+  });
+
+  it('re-primes on an unknown id after the TTL so a new host resolves without a remount (F13)', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(NOW));
+      apiGetDataMock.mockResolvedValue({ hosts: [{ id: 'host-a', name: 'Alpha' }], cluster_enabled: true });
+      await primeHostNames();
+      expect(hostNameFor('host-a')).toBe('Alpha');
+
+      // A newly enrolled host id is unknown; past the TTL window a lookup
+      // schedules a re-prime and the store notifies its subscribers.
+      vi.setSystemTime(new Date(NOW + 61_000));
+      apiGetDataMock.mockResolvedValue({
+        hosts: [{ id: 'host-a', name: 'Alpha' }, { id: 'host-b', name: 'Beta' }],
+        cluster_enabled: true
+      });
+      let notified = false;
+      const unsubscribe = hostNamesStore.subscribe(() => { notified = true; });
+      expect(hostNameFor('host-b')).toBeUndefined();
+      await vi.waitFor(() => expect(apiGetDataMock).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(hostNameFor('host-b')).toBe('Beta'));
+      expect(notified).toBe(true);
+      unsubscribe();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
