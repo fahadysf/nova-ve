@@ -618,15 +618,17 @@ class ClusterService:
         if entry["state"] not in ACTIVE_STATES:
             # Reconciliation found it stopped: its relay must not stay open.
             console_relay.close(key)
+        changed = previous["state"] != entry["state"]
+        if changed and defer:
+            # Queued first: a failed flush must not lose the transition, which
+            # later passes no longer see as a change.
+            self._announcements.add(key)
+            self._spawn(("announce",), self._announce_pending)
         await self.flush(db)
-        if previous["state"] != entry["state"]:
-            if defer:
-                self._announcements.add(key)
-                self._spawn(("announce",), self._announce_pending)
-            else:
-                # Publish what holds now: another task may have changed it.
-                latest = cluster_registry.get(*key) or entry
-                await self._publish(latest, message=latest.get("error"))
+        if changed and not defer:
+            # Publish what holds now: another task may have changed it.
+            latest = cluster_registry.get(*key) or entry
+            await self._publish(latest, message=latest.get("error"))
         return entry
 
     async def _announce_pending(self) -> None:

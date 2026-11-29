@@ -286,3 +286,31 @@ def test_a_host_removed_during_adoption_gets_no_placement(cluster_env, monkeypat
             assert not [k for k, e in cluster_registry.placements.items() if e["host_id"] == peer]
 
     run(cluster_env, scenario, [SimpleNamespace(release=resume)])
+
+
+def test_a_failed_flush_does_not_lose_the_host_loss_event(cluster_env, monkeypatch):
+    """The placement is already unknown in memory, so nothing would announce it again."""
+    sent = []
+
+    async def publish(_path, _event, payload):
+        sent.append(payload)
+
+    monkeypatch.setattr(service_module.ws_hub, "publish", publish)
+
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        await start(db, write_lab(cluster_env, [node(1, placement_host_id=peer)]))
+        sent.clear()
+
+        async def broken(_db):
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(cluster_service, "flush", broken)
+        cluster_env.hosts[peer].reachable = False
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await cluster_service.refresh_host(db, peer)
+        assert cluster_registry.get(*KEY)["state"] == "unknown"
+        await asyncio.wait_for(cluster_service._announce_pending(), 2)
+        assert [p["state"] for p in sent] == ["unknown"]
+
+    run(cluster_env, scenario, [])
