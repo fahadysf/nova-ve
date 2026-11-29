@@ -54,7 +54,22 @@ SECOND_SEGMENT_ONLY = "198.18.0.200"
 
 MIN_CPUS = 4
 MIN_MEM_KIB = int(11.2 * 1024 * 1024)
-MIN_FREE_DISK_KIB = 20 * 1024 * 1024
+# Free space under /var/lib. The old 20 GiB was an arbitrary constant; the
+# default is now derived and the floor configurable per run through the
+# inventory's min_free_disk_kib. APP_MIN_FREE_DISK_KIB is the shipped
+# application's own runtime storage admission: /api/system/status and
+# /api/system/poll report mindisk (10 GiB) next to the free space they
+# measure, so a host below it is one the product itself refuses to run
+# labs on. A run may tighten or relax its floor, but never below that:
+# the harness must not qualify a host the application would reject.
+# The headroom rounds up what a qualification stages on top of the
+# installed product — the product smoke's docker node image (alpine,
+# ~13 MiB) plus writable layers and logs — to a conservative 1 GiB. Runs
+# staging licensed multi-GiB vendor images raise their floor instead.
+APP_MIN_FREE_DISK_KIB = 10 * 1024 * 1024
+TEST_IMAGE_HEADROOM_KIB = 1 * 1024 * 1024
+DEFAULT_MIN_FREE_DISK_KIB = APP_MIN_FREE_DISK_KIB + TEST_IMAGE_HEADROOM_KIB
+MAX_MIN_FREE_DISK_KIB = 1024**3  # 1 TiB in KiB; catches byte/KiB mix-ups
 MAX_CLOCK_SKEW_SECONDS = 5
 
 _RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{5,31}")
@@ -83,6 +98,7 @@ class Inventory:
     underlay_mtu: int
     vxlan_port: int = 4789
     ssh_config: str | None = None
+    min_free_disk_kib: int = DEFAULT_MIN_FREE_DISK_KIB
 
     @property
     def tag(self) -> str:
@@ -121,6 +137,7 @@ def parse_inventory(data: dict) -> Inventory:
         mtu = data["underlay_mtu"]
         port = data.get("vxlan_port", 4789)
         ssh_config = data.get("ssh_config")
+        min_free_disk = data.get("min_free_disk_kib", DEFAULT_MIN_FREE_DISK_KIB)
         hosts = tuple(
             Host(h["id"], h["ssh"], str(ipaddress.IPv4Address(h["underlay_ip"])))
             for h in data["hosts"]
@@ -147,8 +164,22 @@ def parse_inventory(data: dict) -> Inventory:
         raise HarnessError("vxlan_port must be a UDP port number")
     if ssh_config is not None and not isinstance(ssh_config, str):
         raise HarnessError("ssh_config must be a path")
+    if type(min_free_disk) is not int or not (
+        APP_MIN_FREE_DISK_KIB <= min_free_disk <= MAX_MIN_FREE_DISK_KIB
+    ):
+        raise HarnessError(
+            f"min_free_disk_kib must be an integer from {APP_MIN_FREE_DISK_KIB} "
+            f"to {MAX_MIN_FREE_DISK_KIB} KiB: the product's own runtime "
+            f"storage admission is {APP_MIN_FREE_DISK_KIB // 1024**2} GiB "
+            "free, so a run may set a different floor but never a lower one"
+        )
     return Inventory(
-        run_id, tuple(sorted(hosts, key=lambda h: h.id)), mtu, port, ssh_config
+        run_id,
+        tuple(sorted(hosts, key=lambda h: h.id)),
+        mtu,
+        port,
+        ssh_config,
+        min_free_disk,
     )
 
 
@@ -216,7 +247,9 @@ def collect_facts(runner: Runner, host: Host) -> dict[str, str]:
     return parse_facts(runner.run(host, ["sh", "-c", FACTS_SCRIPT]).stdout)
 
 
-def host_problems(facts: dict[str, str], host: Host) -> list[str]:
+def host_problems(
+    facts: dict[str, str], host: Host, min_free_disk_kib: int = DEFAULT_MIN_FREE_DISK_KIB
+) -> list[str]:
     """Return every unmet requirement. A missing fact counts as unmet."""
 
     def number(key: str) -> int:
@@ -238,8 +271,10 @@ def host_problems(facts: dict[str, str], host: Host) -> list[str]:
         problems.append(f"fewer than {MIN_CPUS} CPUs")
     if number("mem_kib") < MIN_MEM_KIB:
         problems.append("less than 12 GiB class memory")
-    if number("disk_free_kib") < MIN_FREE_DISK_KIB:
-        problems.append("less than 20 GiB free under /var/lib")
+    if number("disk_free_kib") < min_free_disk_kib:
+        problems.append(
+            f"less than {min_free_disk_kib / 1024**2:g} GiB free under /var/lib"
+        )
     problems += [f"{k[8:]} is not installed" for k in facts if k.startswith("missing_")]
     if host.underlay_ip not in facts.get("addresses", "").split():
         problems.append("underlay address is not configured on the host")

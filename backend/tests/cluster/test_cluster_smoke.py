@@ -44,7 +44,10 @@ def _pairs(runner):
 @pytest.mark.parametrize("host_id", harness.HOST_IDS)
 def test_host_meets_requirements(runner, facts, host_id):
     host = runner.inventory.host(host_id)
-    assert harness.host_problems(facts[host_id], host) == []
+    problems = harness.host_problems(
+        facts[host_id], host, runner.inventory.min_free_disk_kib
+    )
+    assert problems == []
 
 
 def test_hosts_have_distinct_machine_ids(facts):

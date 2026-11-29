@@ -89,6 +89,62 @@ def test_underlay_mtu_from_the_derived_minimum_up_is_accepted(mtu):
     assert inventory(underlay_mtu=mtu).underlay_mtu == mtu
 
 
+def test_free_disk_default_is_derived_from_the_product_admission():
+    # 10 GiB is the application's own runtime storage admission (mindisk,
+    # reported by /api/system/status and /api/system/poll against the free
+    # space they measure); the headroom rounds up the ~13 MiB test-image
+    # staging need. The earlier floor was an arbitrary 20 GiB.
+    assert harness.APP_MIN_FREE_DISK_KIB == 10 * 1024 * 1024
+    assert harness.DEFAULT_MIN_FREE_DISK_KIB == (
+        harness.APP_MIN_FREE_DISK_KIB + harness.TEST_IMAGE_HEADROOM_KIB
+    )
+
+
+def test_free_disk_minimum_is_configurable_per_run():
+    assert inventory().min_free_disk_kib == harness.DEFAULT_MIN_FREE_DISK_KIB
+    assert (
+        inventory(min_free_disk_kib=16 * 1024 * 1024).min_free_disk_kib
+        == 16 * 1024 * 1024
+    )
+
+
+def test_free_disk_minimum_below_the_product_admission_is_rejected():
+    # Lowering the run floor cannot bypass the product's own storage
+    # validation: a host the application itself would refuse is never
+    # qualified.
+    with pytest.raises(harness.HarnessError, match="storage admission"):
+        inventory(min_free_disk_kib=harness.APP_MIN_FREE_DISK_KIB - 1)
+
+
+@pytest.mark.parametrize(
+    "value", ["11534336", 20 * 1024**3]
+)  # fmt: skip
+def test_unsafe_free_disk_minimum_is_rejected(value):
+    # A string, or 20 GiB expressed in bytes instead of KiB.
+    with pytest.raises(harness.HarnessError, match="min_free_disk_kib"):
+        inventory(min_free_disk_kib=value)
+
+
+def test_host_problems_reports_the_run_minimum_not_a_hardcoded_floor():
+    host = inventory().host("a")
+    base = (
+        "arch=x86_64\nos=ubuntu 26.04\nkvm=1\nnested=Y\nvirt_flags=4\ncpus=4\n"
+        f"mem_kib=12200000\naddresses=127.0.0.1 {host.underlay_ip} \n"
+    )
+    # 15 GiB free: above the derived default, below a tightened 16 GiB run.
+    facts = harness.parse_facts(base + f"disk_free_kib={15 * 1024 * 1024}\n")
+    assert harness.host_problems(facts, host) == []
+    assert harness.host_problems(facts, host, 16 * 1024 * 1024) == [
+        "less than 16 GiB free under /var/lib"
+    ]
+    low = harness.parse_facts(
+        base + f"disk_free_kib={harness.DEFAULT_MIN_FREE_DISK_KIB - 1}\n"
+    )
+    assert harness.host_problems(low, host) == [
+        "less than 11 GiB free under /var/lib"
+    ]
+
+
 def test_generated_names_fit_linux_limits_and_depend_on_run_id():
     first, second = inventory(), inventory(run_id="another-run")
     for segment in harness.SEGMENTS:

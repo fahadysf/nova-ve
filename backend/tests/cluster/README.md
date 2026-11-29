@@ -119,6 +119,23 @@ separate run with its own inventory: it proves nothing about a tunnel
 between the same hosts, and neither run covers a path the inventory does
 not name.
 
+### Free-space floor
+
+The disk check compares the free space under `/var/lib` with the run's
+floor, `min_free_disk_kib` in the inventory. The default is derived, not
+arbitrary: 10 GiB is the shipped application's own runtime storage
+admission — `mindisk`, the number `/api/system/status` and
+`/api/system/poll` report next to the free space they measure, so a host
+below it is one the product itself refuses to run labs on — plus a 1 GiB
+round-up of what a qualification stages on top of the installed product
+(the product smoke's docker node image, alpine, is ~13 MiB, with writable
+layers and logs inside the round-up). The floor is configurable per run,
+but values below the product's 10 GiB admission are rejected: the harness
+must not qualify a host the application itself would refuse, so lowering
+the harness number never bypasses the product's storage validation. Raise
+the floor — don't lower it — when a run stages licensed multi-GiB vendor
+images; the preflight message always names the floor it applied.
+
 ## Run (underlay checks)
 
 Copy `inventory.example.json` **outside the repository** and edit it. Use a new
