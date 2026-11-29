@@ -1,0 +1,10 @@
+{
+  "run_id": "example-run-01",
+  "underlay_mtu": 1500,
+  "vxlan_port": 4789,
+  "hosts": [
+    {"id": "a", "ssh": "tester@host-a.example", "underlay_ip": "192.0.2.11"},
+    {"id": "b", "ssh": "tester@host-b.example", "underlay_ip": "192.0.2.12"},
+    {"id": "c", "ssh": "tester@host-c.example", "underlay_ip": "192.0.2.13"}
+  ]
+}

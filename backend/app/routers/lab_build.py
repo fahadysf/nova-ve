@@ -24,15 +24,22 @@ from app.schemas.lab import LabMetaCreate
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services.async_utils import notify_after_mutation, wait_for_mutation
+from app.services.cluster import networks as cluster_networks
+from app.services.cluster.protocol import ClusterError
+from app.services.cluster.registry import cluster_registry
 from app.services.host_net import HostNetError, HostNetInstanceIdMissing
 from app.services.lab_build_nodes import BuildNodeSpec, build_nodes
 from app.services.lab_build_store import persist_lab_build
 from app.services.lab_build_wiring import BuildLink, BuildNetwork, build_wiring
 from app.services.lab_service import LabService, _empty_lab_json, _lab_file_path, _labs_dir, _validate_lab_membership_path
+from app.services.network_service import LINUX_BRIDGE_TYPE, NAT_CLOUD_TYPE, declared_service_host
 from app.services.ws_hub import ws_hub
 
 logger = logging.getLogger(__name__)
 MAX_BUILD_BYTES = 1024 * 1024
+# Total time for asking service hosts about their networks. The lab-creation
+# locks wait only 5 seconds for each other, so this must stay short.
+SERVICE_HOST_PREFLIGHT_SECONDS = 15.0
 
 
 class BuildRoute(APIRoute):
@@ -176,6 +183,51 @@ def _assemble(design: LabBuild, user: UserRead) -> tuple[dict, dict]:
                   "resources": resources.model_dump()}
 
 
+async def _preflight_service_hosts(data: dict) -> None:
+    """Ask each remote service host whether it can serve its network (#436).
+
+    Network creation does this before saving; a build must not accept a design
+    that creation would refuse. Runs once, on the assembled lab, and only
+    contacts hosts other than the controller's. The probes run together under
+    one deadline: they happen while the lab-creation locks are held, which a
+    host that never answers must not keep.
+    """
+    local = cluster_registry.local_id
+    if local is None:
+        return
+    probes = {}
+    for network in data["networks"].values():
+        config = network["config"]
+        owner = declared_service_host(network)
+        if (
+            owner and owner != local and network["type"] in (NAT_CLOUD_TYPE, LINUX_BRIDGE_TYPE)
+            and not config.get("shared_cloud_id") and not config.get("shared_network_id")
+        ):
+            probes[asyncio.ensure_future(cluster_networks.preflight_service_host(
+                data["id"], network["id"], config, network["type"], network
+            ))] = owner
+    if not probes:
+        return
+    try:
+        done, pending = await asyncio.wait(
+            probes, timeout=SERVICE_HOST_PREFLIGHT_SECONDS, return_when=asyncio.FIRST_EXCEPTION
+        )
+    finally:
+        for probe in probes:
+            probe.cancel()
+    for probe in done:
+        if not probe.cancelled() and probe.exception() is not None:
+            raise probe.exception()
+    if pending:
+        names = ", ".join(sorted({cluster_registry.host_name(probes[probe]) for probe in pending}))
+        raise ClusterError(
+            "service_host_unreachable",
+            f"{names}: no answer within {SERVICE_HOST_PREFLIGHT_SECONDS:g} seconds. "
+            "Retry when the service host is reachable.",
+            status=503,
+        )
+
+
 def _failure(code: int, message: str) -> JSONResponse:
     return JSONResponse(status_code=code, content={"code": code, "status": "fail", "message": message})
 
@@ -212,14 +264,16 @@ async def build_lab(
         if mode == "validate":
             if LabService.file_exists(filename) or await LabService(db).get_lab_by_filename(filename):
                 raise FileExistsError("A lab already exists at the requested path.")
-            _, result = await asyncio.to_thread(assemble)
+            data, result = await asyncio.to_thread(assemble)
+            await _preflight_service_hosts(data)
             lab = BuildTarget(filename=filename, path="/" + filename)
             revision = None
         else:
             digest = hashlib.sha256(encoded.encode()).hexdigest()
             (result, replayed), cancelled = await wait_for_mutation(asyncio.create_task(
                 persist_lab_build(db, owner=current_user.username, filename=filename,
-                                  request_digest=digest, idempotency_key=idempotency_key, assemble=assemble)
+                                  request_digest=digest, idempotency_key=idempotency_key, assemble=assemble,
+                                  preflight=_preflight_service_hosts)
             ))
             lab = BuildTarget(id=result["id"], path=result["path"], filename=result["filename"])
             revision = result["revision"]
@@ -230,6 +284,8 @@ async def build_lab(
     except (HostNetError, HostNetInstanceIdMissing):
         logger.exception("Network inventory unavailable during lab build")
         return _failure(503, "Unable to verify host networking. Retry when the network service is available.")
+    except ClusterError as exc:
+        return _failure(exc.status, exc.message)
     except PermissionError:
         return _failure(403, "Access denied.")
     except (FileExistsError, NotADirectoryError, IsADirectoryError):

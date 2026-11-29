@@ -7,6 +7,8 @@
   import InfoFields from './InfoFields.svelte';
   import { dhcpStatus, leaseRemaining, type DhcpInfo } from '$lib/services/dhcpStatus';
   import { dhcpEnabled } from '$lib/services/networkDhcp';
+  import { hostNameFor, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
+  import { networkRuntime } from '$lib/stores/labWs';
   import type { NetworkData, NetworkInfo } from '$lib/types';
 
   export let labId: string;
@@ -21,6 +23,8 @@
   let requestId = 0;
   let mounted = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  /** #436: unsubscribe handle for the network runtime event store. */
+  let runtimeUnsub: (() => void) | null = null;
 
   async function load() {
     if (!active) return;
@@ -57,7 +61,28 @@
 
   onMount(() => {
     mounted = true;
-    return () => updatePolling(false);
+    void primeHostNames().then(() => {
+      hostNames = snapshotHostNames();
+    });
+    // #436: cluster convergence publishes a ``network_runtime`` observation
+    // per host after each converge cycle. The info endpoint is the read
+    // model for the cluster section — an observation for THIS network means
+    // the cross-host state may have changed, so re-read it immediately
+    // instead of waiting for the 10s poll. Skip the synchronous first
+    // emission (no event has arrived before mount).
+    let primedRuntime = false;
+    runtimeUnsub = networkRuntime.subscribe((map) => {
+      if (!primedRuntime) {
+        primedRuntime = true;
+        return;
+      }
+      if (map[network.id]) void load();
+    });
+    return () => {
+      updatePolling(false);
+      runtimeUnsub?.();
+      runtimeUnsub = null;
+    };
   });
 
   function when(value: string | null): string {
@@ -122,6 +147,58 @@
     ]);
   }
 
+  // ── #436 cluster view ─────────────────────────────────────────────────────
+  // Follows the network lane's observation dict (network-contract.md) as
+  // surfaced on the info payload. Everything is optional: the section only
+  // appears when the network actually spans hosts or owns services.
+
+  function overlayLabel(state: string | null | undefined): string {
+    switch (state) {
+      case 'ready': return 'Layer 2 connected';
+      case 'degraded': return 'Layer 2 degraded';
+      case 'absent': return 'Not attached on this host';
+      case 'sandbox': return 'Local sandbox';
+      default: return state ? `Overlay ${state}` : 'Overlay state unknown';
+    }
+  }
+
+  function serviceLabel(state: string | null | undefined): { text: string; level: 'ok' | 'warn' | 'error' | 'unknown' } {
+    switch (state) {
+      case 'healthy': return { text: 'Service healthy', level: 'ok' };
+      case 'degraded': return { text: 'Service unavailable', level: 'error' };
+      case 'disabled': return { text: 'Service disabled', level: 'warn' };
+      case 'remote': return { text: 'Served by another host', level: 'ok' };
+      case 'none': return { text: 'No managed service', level: 'unknown' };
+      default: return { text: 'Service state unknown', level: 'unknown' };
+    }
+  }
+
+  const SERVICE_DOT: Record<string, string> = {
+    ok: 'bg-emerald-400',
+    warn: 'bg-amber-400',
+    error: 'bg-red-400',
+    unknown: 'bg-gray-500'
+  };
+
+  function clusterHostLabel(hostId: string | null | undefined, names: ReadonlyMap<string, string>): string {
+    if (!hostId) return '—';
+    return names.get(hostId) ?? hostNameFor(hostId) ?? hostId;
+  }
+
+  // #436 — host display names; threaded through the template so a late
+  // prime re-renders the labels.
+  let hostNames: ReadonlyMap<string, string> = new Map();
+
+  function peerProblemCount(peers: NonNullable<NonNullable<NetworkInfo['cluster']>['peers']>): number {
+    return (peers ?? []).filter((peer) => peer.state && peer.state !== 'ok').length;
+  }
+
+  $: cluster = info?.cluster ?? null;
+  $: clusterService = cluster?.service ?? null;
+  $: clusterServiceHealth = serviceLabel(clusterService?.state);
+  $: clusterPeers = cluster?.peers ?? [];
+  $: clusterPeerIssues = peerProblemCount(clusterPeers);
+
   // Shown at once, and kept if the details cannot be loaded.
   $: savedCidr = typeof network.config?.cidr === 'string' ? network.config.cidr : '';
   $: fallback = compact([
@@ -167,6 +244,56 @@
         <InfoFields fields={section.fields} />
       </section>
     {/each}
+
+    {#if cluster && (cluster.participating_hosts?.length || cluster.service_host_id || cluster.vni != null || cluster.mtu != null)}
+      <!-- #436 — cross-host view: overlay/link health, service host, and the
+           effective guest MTU (must be configured on statically addressed
+           guests). Reads from the network observation payload. -->
+      <section data-testid="network-info-cluster" aria-labelledby="network-info-cluster-title">
+        <h3 class="section-title" id="network-info-cluster-title">Cluster</h3>
+        <div class="mb-1 flex items-center gap-1.5 text-gray-100" data-testid="network-info-cluster-summary">
+          <span
+            class={`h-2 w-2 rounded-full ${cluster.overlay?.state === 'ready' ? 'bg-emerald-400' : cluster.overlay?.state === 'degraded' ? 'bg-red-400' : 'bg-gray-500'}`}
+            aria-hidden="true"
+          ></span>
+          <span>
+            {overlayLabel(cluster.overlay?.state)}
+            {#if clusterService && clusterService.state !== 'none'}
+              · {clusterServiceHealth.text.toLowerCase()}
+              {#if cluster.service_host_id}
+                on {clusterHostLabel(cluster.service_host_id, hostNames)}
+              {/if}
+            {/if}
+          </span>
+        </div>
+        {#if (clusterService?.issues ?? []).length > 0 || (cluster.overlay?.issues ?? []).length > 0 || clusterPeerIssues > 0}
+          <p class="mb-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200" role="alert" data-testid="network-info-cluster-issues">
+            {(clusterService?.issues ?? []).join(' ')}
+            {(cluster.overlay?.issues ?? []).join(' ')}
+            {#if clusterPeerIssues > 0}
+              {clusterPeerIssues} peer{clusterPeerIssues === 1 ? '' : 's'} not reachable
+              ({clusterPeers.filter((peer) => peer.state && peer.state !== 'ok').map((peer) => `${clusterHostLabel(peer.host_id, hostNames)}: ${peer.state}`).join(', ')}).
+            {/if}
+            L2 forwarding between surviving peers continues.
+          </p>
+        {/if}
+        <InfoFields
+          fields={compact([
+            cluster.service_host_id ? { label: 'Service host', value: clusterHostLabel(cluster.service_host_id, hostNames) } : null,
+            cluster.vni != null ? { label: 'VNI', value: String(cluster.vni) } : null,
+            cluster.mtu != null ? { label: 'Effective MTU', value: String(cluster.mtu) } : null,
+            cluster.participating_hosts?.length
+              ? { label: 'Participating hosts', value: (cluster.participating_hosts ?? []).map((id) => clusterHostLabel(id, hostNames)).join(', ') }
+              : null
+          ])}
+        />
+        {#if cluster.mtu != null && cluster.mtu < 1500}
+          <p class="mt-1 text-[11px] text-gray-400">
+            Statically addressed guests must be configured with this MTU; DHCP guests advertise it automatically.
+          </p>
+        {/if}
+      </section>
+    {/if}
 
     {#if dhcp && status}
       <section data-testid="network-info-dhcp">

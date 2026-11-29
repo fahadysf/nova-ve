@@ -12,11 +12,14 @@ legacy PUT.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database import get_db
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
 from app.routers.labs import LAB_ACCESS, _scoped_lab_path
@@ -29,13 +32,77 @@ from app.schemas.network import (
 )
 from app.schemas.user import UserRead
 from app.services import audit_service
+from app.services.cluster import networks as cluster_networks
+from app.services.cluster.protocol import ClusterError
+from app.services.cluster.registry import cluster_registry
 from app.services.host_net import HostNetBridgeOwnershipError
 from app.services.lab_service import LEGACY_SCHEMA_ERROR, LabService
 from app.services.network_info_service import build_network_info
-from app.services.network_service import NetworkServiceError, network_service
+from app.services.network_service import (
+    LINUX_BRIDGE_TYPE,
+    NAT_CLOUD_TYPE,
+    NetworkServiceError,
+    declared_service_host,
+    network_service,
+)
 
 
 router = APIRouter(prefix="/api/labs", tags=["networks"], responses=COMMON_RESPONSES)
+_logger = logging.getLogger("nova-ve.networks")
+
+
+def _cluster_error_response(exc: ClusterError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content=exc.envelope())
+
+
+async def _preflight_remote_owner(
+    lab_path: str,
+    data: dict,
+    network_type: str,
+    config: dict,
+    *,
+    network_id: int | None,
+    current_user: UserRead,
+) -> None:
+    """Check uplink and subnet on a service host other than the controller's."""
+    network = (data.get("networks") or {}).get(str(network_id)) or {}
+    owner = declared_service_host(network) or str(config.get("service_host_id") or "")
+    if (
+        not owner
+        or owner == cluster_registry.local_id
+        or network_type not in (NAT_CLOUD_TYPE, LINUX_BRIDGE_TYPE)
+        or config.get("shared_cloud_id")
+        or config.get("shared_network_id")
+    ):
+        return
+    normalized = await asyncio.to_thread(
+        network_service.validate_network_config,
+        lab_path,
+        network_type,
+        config,
+        network_id=network_id,
+        can_open=lambda other: _can_open(current_user, other),
+    )
+    await cluster_networks.preflight_service_host(
+        str(data.get("id") or ""), int(network_id or 0), normalized, network_type, network
+    )
+
+
+async def _applied(operation) -> dict | None:
+    """The saved change stands; a host failure is reported next to it."""
+    try:
+        return await operation
+    except Exception:  # noqa: BLE001 - the background cycle retries
+        _logger.warning("cluster network update failed", exc_info=True)
+        return {
+            "applied": False,
+            "reason": "network_unavailable",
+            "message": "The change is saved but could not be applied to the hosts yet.",
+        }
+
+
+def _with_cluster(body: dict, cluster: dict | None) -> dict:
+    return body if cluster is None else {**body, "cluster": cluster}
 
 
 def _legacy_schema_response(lab_path: str) -> dict:
@@ -99,12 +166,18 @@ async def create_network(
     lab_path: str,
     request: NetworkCreate,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     data, err = _read_lab_or_error(lab_path)
     if err is not None:
         return err
 
     try:
+        await _preflight_remote_owner(
+            lab_path, data, request.type,
+            request.config.model_dump(exclude_none=True) if request.config else {},
+            network_id=None, current_user=current_user,
+        )
         payload = await network_service.create_network(
             lab_path,
             request.model_dump(),
@@ -129,22 +202,25 @@ async def create_network(
         }
         body.update(exc.extra)
         return JSONResponse(status_code=exc.code, content=body)
+    except ClusterError as exc:
+        return _cluster_error_response(exc)
     # #297: the lab was read before the network existed — pass its record.
     await audit_service.record(
         "network.create",
         actor=current_user.username,
         **audit_service.network_context(data, payload, lab_path),
     )
+    cluster = await _applied(cluster_networks.apply_edit(db, lab_path, int(payload["id"])))
     return JSONResponse(
         status_code=201,
-        content={
+        content=_with_cluster({
             "code": 201,
             "status": "success",
             "message": "Network created successfully.",
             "network": payload,
             # #248: post-write revision for the editor's next If-Match write.
             "revision": LabService.read_meta_revision_static(lab_path),
-        },
+        }, cluster),
     )
 
 
@@ -154,10 +230,14 @@ async def validate_nat_cloud_config(
     request: NATCloudValidate,
     current_user: UserRead = Depends(get_current_user),
 ):
-    _data, err = _read_lab_or_error(lab_path)
+    data, err = _read_lab_or_error(lab_path)
     if err is not None:
         return err
     try:
+        await _preflight_remote_owner(
+            lab_path, data, NAT_CLOUD_TYPE, request.config,
+            network_id=request.network_id, current_user=current_user,
+        )
         normalized = await asyncio.to_thread(
             network_service.validate_nat_cloud_config,
             lab_path,
@@ -173,6 +253,8 @@ async def validate_nat_cloud_config(
         }
         body.update(exc.extra)
         return JSONResponse(status_code=exc.code, content=body)
+    except ClusterError as exc:
+        return _cluster_error_response(exc)
     return {
         "code": 200,
         "status": "success",
@@ -187,10 +269,14 @@ async def validate_network_config(
     current_user: UserRead = Depends(get_current_user),
 ):
     """Settings a create (or, with ``network_id``, an edit) would store (#325)."""
-    _data, err = _read_lab_or_error(lab_path)
+    data, err = _read_lab_or_error(lab_path)
     if err is not None:
         return err
     try:
+        await _preflight_remote_owner(
+            lab_path, data, request.type, request.config,
+            network_id=request.network_id, current_user=current_user,
+        )
         normalized = await asyncio.to_thread(
             network_service.validate_network_config,
             lab_path,
@@ -201,6 +287,8 @@ async def validate_network_config(
         )
     except NetworkServiceError as exc:
         return _service_error_response(exc)
+    except ClusterError as exc:
+        return _cluster_error_response(exc)
     return {"code": 200, "status": "success", "data": {"config": normalized}}
 
 
@@ -209,6 +297,7 @@ async def delete_network(
     lab_path: str,
     network_id: int,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     data, err = _read_lab_or_error(lab_path)
     if err is not None:
@@ -232,13 +321,17 @@ async def delete_network(
         **audit_service.network_context(data, network_id, lab_path),
     )
 
-    return {
+    removed = (data.get("networks") or {}).get(str(network_id)) or {}
+    cluster = await _applied(
+        cluster_networks.apply_delete(db, str(data.get("id") or ""), network_id, removed)
+    )
+    return _with_cluster({
         "code": 200,
         "status": "success",
         "message": "Network deleted successfully.",
         # #248: post-write revision for the editor's next If-Match write.
         "revision": LabService.read_meta_revision_static(lab_path),
-    }
+    }, cluster)
 
 
 @router.patch("/{lab_path:path}/networks/{network_id}", dependencies=[LAB_ACCESS])
@@ -247,12 +340,19 @@ async def patch_network(
     network_id: int,
     request: NetworkUpdate,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     data, err = _read_lab_or_error(lab_path)
     if err is not None:
         return err
 
     try:
+        stored = (data.get("networks") or {}).get(str(network_id))
+        if stored is not None and request.config is not None:
+            await _preflight_remote_owner(
+                lab_path, data, request.type or str(stored.get("type") or LINUX_BRIDGE_TYPE),
+                request.config, network_id=network_id, current_user=current_user,
+            )
         payload, event_type = await network_service.patch_network(
             lab_path,
             network_id,
@@ -267,6 +367,8 @@ async def patch_network(
         }
         body.update(exc.extra)
         return JSONResponse(status_code=exc.code, content=body)
+    except ClusterError as exc:
+        return _cluster_error_response(exc)
 
     # #297: ``data`` still holds the pre-patch network record. A patch that
     # changed nothing is not an event worth a row. The event describes the
@@ -283,7 +385,12 @@ async def patch_network(
             ),
         )
 
-    return {
+    cluster = None
+    if request.config is not None or request.type is not None:
+        # #436: settings saved here reach a cross-host network's hosts only
+        # through convergence.
+        cluster = await _applied(cluster_networks.apply_edit(db, lab_path, network_id))
+    return _with_cluster({
         "code": 200,
         "status": "success",
         "message": "Network updated successfully.",
@@ -291,7 +398,7 @@ async def patch_network(
         "network": payload,
         # #248: post-write revision for the editor's next If-Match write.
         "revision": LabService.read_meta_revision_static(lab_path),
-    }
+    }, cluster)
 
 
 def _service_error_response(exc: NetworkServiceError) -> JSONResponse:

@@ -50,6 +50,10 @@ class NetworkConfig(BaseModel):
     # #319: opaque ID returned by /api/system/shared-networks. The new record
     # joins that network; its type and settings come from the owner.
     shared_network_id: Optional[str] = None
+    # #436: the compute host that runs a managed network's services, chosen at
+    # creation and then fixed. The network service validates it against the
+    # enrolled hosts.
+    service_host_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class NetworkRuntime(BaseModel):

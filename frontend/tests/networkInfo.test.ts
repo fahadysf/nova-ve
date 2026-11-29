@@ -9,6 +9,7 @@ const { apiGetData } = vi.hoisted(() => ({ apiGetData: vi.fn() }));
 vi.mock('$lib/api', () => ({ apiGetData }));
 
 import InfoPanelStack from '$lib/components/canvas/InfoPanelStack.svelte';
+import { applyNetworkRuntimeEvent, resetNetworkRuntimeStore } from '$lib/stores/labWs';
 import NetworkConfigModal from '$lib/components/canvas/NetworkConfigModal.svelte';
 import NetworkInfoContent from '$lib/components/canvas/NetworkInfoContent.svelte';
 import { networkSharing } from '$lib/services/networkSharing';
@@ -332,5 +333,53 @@ describe('NetworkConfigModal shared networks (#319)', () => {
     expect(await screen.findByText(/No other lab offers a network/)).toBeInTheDocument();
     expect(screen.getByTestId('network-confirm-button')).toBeDisabled();
     expect(within(screen.getByTestId('network-type-select')).getByText(/Shared network/)).toBeInTheDocument();
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────────────
+// #436 — cluster network runtime events. The controller publishes a
+// network_runtime observation after each convergence pass; the panel's
+// cluster section is the read model, so an observation for THIS network
+// triggers an immediate re-read instead of waiting for the 10s poll.
+// ──────────────────────────────────────────────────────────────────────────
+
+describe('NetworkInfoContent cluster runtime events (#436)', () => {
+  beforeEach(() => resetNetworkRuntimeStore());
+  afterEach(() => resetNetworkRuntimeStore());
+
+  it('re-reads the info payload when this network gets a runtime observation', async () => {
+    const view = render(NetworkInfoContent, { labId: 'a.json', network: network() });
+    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(1));
+
+    applyNetworkRuntimeEvent({
+      network_id: 3, network_uid: 'a.json.3', host_id: 'host-b',
+      observation: { ready: true, overlay: { state: 'ready' } },
+    });
+    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(2));
+
+    view.unmount();
+  });
+
+  it('ignores observations for other networks and stops after unmount', async () => {
+    const view = render(NetworkInfoContent, { labId: 'a.json', network: network() });
+    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(1));
+
+    applyNetworkRuntimeEvent({
+      network_id: 7, network_uid: 'a.json.7', host_id: 'host-b', observation: {},
+    });
+    await tick();
+    expect(apiGetData).toHaveBeenCalledTimes(1);
+
+    applyNetworkRuntimeEvent({
+      network_id: 3, network_uid: 'a.json.3', host_id: 'host-a', observation: {},
+    });
+    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(2));
+
+    view.unmount();
+    applyNetworkRuntimeEvent({
+      network_id: 3, network_uid: 'a.json.3', host_id: 'host-b', observation: {},
+    });
+    await tick();
+    expect(apiGetData).toHaveBeenCalledTimes(2);
   });
 });

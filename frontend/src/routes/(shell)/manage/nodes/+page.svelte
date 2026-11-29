@@ -14,6 +14,7 @@
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
   import { apiRequest } from '$lib/api';
   import { toastStore } from '$lib/stores/toasts';
+  import { hostNameFor, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
 
   interface ManagedNode {
     lab_path: string;
@@ -25,6 +26,10 @@
     image: string;
     status: number;
     state: 'running' | 'stopped';
+    /** #436 — host the controller placed the node on; absent on local nodes. */
+    assigned_host_id?: string | null;
+    /** #436 — controller-owned observed state (`unknown`, `reserved`, …). */
+    runtime_state?: string | null;
     console: string;
     url: string | null;
     cpu_allocated: number | null;
@@ -41,6 +46,8 @@
   let labFilter = '';
   let templateFilter = '';
   let typeFilter = '';
+  // #436 — host column filter, applied client-side to the host label.
+  let hostFilter = '';
   let stopTarget: ManagedNode | null = null;
   let recordingsTarget: ManagedNode | null = null;
   // #429: the node whose snippet run history is open (node-scoped list).
@@ -85,6 +92,29 @@
     return `${Number(value ?? 0).toFixed(0)}%`;
   }
 
+  /**
+   * #436 — host label for the column: display name when known, else the id.
+   * The names map is passed in (not read from module state) so the template
+   * re-renders when the session prime lands.
+   */
+  function hostLabel(node: ManagedNode, names: ReadonlyMap<string, string>): string {
+    if (!node.assigned_host_id) return '\u2014';
+    return names.get(node.assigned_host_id) ?? hostNameFor(node.assigned_host_id) ?? node.assigned_host_id;
+  }
+
+  // #436 — session-wide host display names.
+  let hostNames: ReadonlyMap<string, string> = new Map();
+
+  // #436 — the host filter matches the displayed label (name or raw id), so
+  // it stays consistent with what the operator sees in the column.
+  $: visibleNodes = hostFilter.trim()
+    ? nodes.filter((node) => {
+        const needle = hostFilter.trim().toLowerCase();
+        return hostLabel(node, hostNames).toLowerCase().includes(needle)
+          || (node.assigned_host_id ?? '').toLowerCase().includes(needle);
+      })
+    : nodes;
+
   async function stopNode() {
     const node = stopTarget;
     stopTarget = null;
@@ -107,6 +137,10 @@
   onMount(() => {
     void refresh();
     autoRefresh = setInterval(() => void refresh(), REFRESH_MS);
+    // #436 — resolve assigned host ids to display names (best-effort).
+    void primeHostNames().then(() => {
+      hostNames = snapshotHostNames();
+    });
   });
 
   onDestroy(() => {
@@ -189,6 +223,14 @@
           <option value={option}>{option}</option>
         {/each}
       </select>
+      <input
+        class="w-44 rounded-lg border border-gray-700 bg-gray-950 px-3 py-1.5 text-[12px] text-gray-200 placeholder-gray-600 focus:border-blue-500 focus:outline-none"
+        placeholder="Filter by host…"
+        bind:value={hostFilter}
+        aria-label="Filter by host"
+        title="Filters the Host column locally (name or host id)"
+        data-testid="nodes-host-filter"
+      />
     </div>
 
     {#if loading && !nodes.length}
@@ -197,6 +239,11 @@
       </div>
     {:else}
       <section class="overflow-x-auto rounded-2xl border border-gray-800 bg-gray-900/95" data-testid="nodes-table">
+        {#if hostFilter.trim()}
+          <p class="border-b border-gray-800 px-5 py-2 text-[11px] text-gray-500" data-testid="nodes-host-filter-note">
+            Showing {visibleNodes.length} of {nodes.length} listed nodes — the host filter applies locally.
+          </p>
+        {/if}
         <table class="w-full text-left text-sm">
           <thead>
             <tr class="border-b border-gray-800 text-[10px] uppercase tracking-[0.05em] text-gray-500">
@@ -204,6 +251,7 @@
               <th class="px-3 py-2.5">Lab</th>
               <th class="px-3 py-2.5">Type</th>
               <th class="px-3 py-2.5">State</th>
+              <th class="px-3 py-2.5">Host</th>
               <th class="px-3 py-2.5">CPU</th>
               <th class="px-3 py-2.5">RAM</th>
               <th class="px-3 py-2.5">Disk</th>
@@ -211,7 +259,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each nodes as node (`${node.lab_path}:${node.node_id}`)}
+            {#each visibleNodes as node (`${node.lab_path}:${node.node_id}`)}
               <tr class="border-b border-gray-800/60 last:border-0 hover:bg-gray-800/40" data-testid={`node-row-${node.name}`}>
                 <td class="px-5 py-3">
                   <div class="font-medium text-gray-100">{node.name}</div>
@@ -226,6 +274,16 @@
                     <span class={`h-1.5 w-1.5 rounded-full ${node.state === 'running' ? 'bg-emerald-400' : 'bg-gray-600'}`}></span>
                     <span class={node.state === 'running' ? 'text-gray-300' : 'text-gray-500'}>{node.state}</span>
                   </span>
+                  {#if node.runtime_state && node.runtime_state !== node.state}
+                    <span
+                      class="ml-1 rounded-full border border-amber-500/40 px-1.5 py-px text-[9px] uppercase tracking-[0.05em] text-amber-300"
+                      title={`Controller reports runtime state ${node.runtime_state}`}
+                      data-testid={`node-runtime-state-${node.name}`}
+                    >{node.runtime_state}</span>
+                  {/if}
+                </td>
+                <td class="px-3 py-3 text-[12px] text-gray-300" title={node.assigned_host_id ?? undefined} data-testid={`node-host-${node.name}`}>
+                  {hostLabel(node, hostNames)}
                 </td>
                 <td class="px-3 py-3 text-[12px] text-gray-300">{fmtCpu(node.cpu_usage)}</td>
                 <td class="px-3 py-3 text-[12px] text-gray-300">{ramGb(node.ram_allocated_mb)}</td>

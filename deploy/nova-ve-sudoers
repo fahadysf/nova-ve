@@ -21,3 +21,7 @@
 # Therefore the only thing the ``*`` controls is sudo's own argv
 # splitting; the helper closes the shell-injection class structurally.
 __APP_OWNER__ ALL=(root) NOPASSWD: /opt/nova-ve/bin/nova-ve-net.py *
+
+# Packet capture (#436): the helper accepts only node TAP/veth names with a matching ifindex,
+# fixed tcpdump argv and bounded limits; PCAP goes to stdout. Lab ownership is checked by the backend.
+__APP_OWNER__ ALL=(root) NOPASSWD: /opt/nova-ve/bin/nova-ve-capture.py *

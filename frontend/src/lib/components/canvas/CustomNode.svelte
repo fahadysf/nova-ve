@@ -4,7 +4,7 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import { Handle, Position } from '@xyflow/svelte';
-  import { Info, Play, Square } from 'lucide-svelte';
+  import { Info, Play, Server, Square } from 'lucide-svelte';
   import PortLayer from './PortLayer.svelte';
   import NodeGlyphIcon from '$lib/components/NodeGlyphIcon.svelte';
   import { isNodeGlyph, packGlyph } from '$lib/services/nodeIcons';
@@ -25,6 +25,13 @@
     iconColors?: NodeIconColors;
     status?: number;
     transientStatus?: 'starting' | 'stopping';
+    /**
+     * #436 — assigned compute host display name, resolved by the canvas
+     * from the node read model (`assigned_host_id`/`assigned_host_name`).
+     * Only present when the user opted into host badges AND the node is
+     * cluster-placed; standalone nodes never carry it.
+     */
+    hostLabel?: string | null;
     onLifecycleAction?: (nodeId: number, action: 'start' | 'stop') => void;
     type?: string;
     template?: string;
@@ -156,8 +163,22 @@
           {data.label}
         </span>
       </div>
-      <div class="mt-0.5 whitespace-nowrap text-[11px] font-normal text-[var(--card-canvas-sub-fg)]">
+      <div class="mt-0.5 overflow-hidden whitespace-nowrap text-[11px] font-normal text-[var(--card-canvas-sub-fg)]">
         {interfaces.length} NIC{interfaces.length === 1 ? '' : 's'} · {data.console ?? 'telnet'}
+        {#if data.hostLabel}
+          <!-- #436 — opt-in host badge: which compute host runs this device.
+               Text label (not color-only) so it stays readable in every
+               theme and for color-blind users; tooltip carries the full
+               "Compute host" wording. -->
+          <span
+            class="ml-1 inline-flex max-w-[5.5rem] items-center gap-1 truncate rounded border border-[var(--card-canvas-border)] px-1 align-middle text-[10px] text-sky-300"
+            title={`Compute host: ${data.hostLabel}`}
+            data-testid="node-host-badge"
+          >
+            <Server class="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+            <span class="truncate">{data.hostLabel}</span>
+          </span>
+        {/if}
       </div>
     </div>
   </div>

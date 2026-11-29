@@ -62,6 +62,7 @@ def helper(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "IP_FORWARD_PATH", tmp_path / "ip_forward", raising=True)
     monkeypatch.setattr(mod, "IPV4_CONF_ROOT", tmp_path / "ipv4-conf", raising=True)
     monkeypatch.setattr(mod, "GUARD_LOCK_PATH", tmp_path / "guard.lock", raising=True)
+    monkeypatch.setattr(mod, "OVERLAY_STATE_DIR", tmp_path / "overlay-state", raising=True)
     # The tree is this test user's own; production keeps the default of root.
     monkeypatch.setattr(mod, "_TRUSTED_UID", os.geteuid(), raising=True)
 
@@ -1212,6 +1213,8 @@ for name in ("user", "net", "mnt"):
     (namespaces / name).write_text(f"host {name} namespace fixture")
 mod.RUNTIME_ROOT = Path(scratch) / "runtime"
 mod.DNSMASQ_ROOT = Path(scratch) / "run" / "dnsmasq"
+mod.GUARD_LOCK_PATH = Path(scratch) / "guard.lock"
+mod.OVERLAY_STATE_DIR = Path(scratch) / "overlay-state"
 sys.exit(mod.main(argv))
 """
 

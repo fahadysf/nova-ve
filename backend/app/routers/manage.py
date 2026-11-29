@@ -26,13 +26,18 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.lab_paths import iter_lab_json_files
+from app.database import get_db
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services.async_utils import notify_after_mutation, run_mutation
+from app.services.cluster.protocol import ClusterError
+from app.services.cluster.registry import cluster_registry
+from app.services.cluster.service import cluster_service
 from app.services.lab_lock import LabLockTimeout, lab_lock
 from app.services.lab_service import LabService
 from app.services.node_runtime_service import NodeRuntimeService
@@ -247,6 +252,12 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
                     status = 0
                 if not wipe and status != 2:
                     continue
+                lab_id = str(data.get("id", ""))
+                if cluster_service.is_starting(lab_id, node_id) and (
+                    wipe or cluster_registry.remote(lab_id, node_id) is None
+                ):
+                    failed.append({"node_id": node_id, "error": "The node is still starting."})
+                    continue
                 try:
                     if wipe:
                         runtime.wipe_node(data, node_id)
@@ -297,12 +308,20 @@ async def _audit_lab_action(event: str, result: dict, current_user: UserRead) ->
     return result
 
 
-async def _lab_action(event: str, lab_path: str, wipe: bool, current_user: UserRead) -> dict:
+async def _lab_action(
+    event: str, lab_path: str, wipe: bool, current_user: UserRead, db: AsyncSession,
+) -> dict:
     if current_user.role != "admin":
         return _fail("Admin role required.", code=403)
+    try:
+        await cluster_service.require_state(db)
+    except ClusterError as exc:
+        return exc.envelope()
     # #331: the action waits for the lab lock and stops every node, both of
     # which block, so it runs in a worker thread rather than on the event loop.
     result, cancelled = await run_mutation(_stop_or_wipe, lab_path, wipe=wipe)
+    if cluster_registry.dirty:
+        await cluster_service.flush(db)
     return await notify_after_mutation(_audit_lab_action(event, result, current_user), cancelled)
 
 
@@ -310,16 +329,18 @@ async def _lab_action(event: str, lab_path: str, wipe: bool, current_user: UserR
 async def stop_lab(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    return await _lab_action("lab.stop", lab_path, False, current_user)
+    return await _lab_action("lab.stop", lab_path, False, current_user, db)
 
 
 @router.post("/{lab_path:path}/wipe")
 async def wipe_lab(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    return await _lab_action("lab.wipe", lab_path, True, current_user)
+    return await _lab_action("lab.wipe", lab_path, True, current_user, db)
 
 
 # ----------------------------------------------------------------------

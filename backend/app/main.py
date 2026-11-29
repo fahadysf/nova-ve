@@ -8,8 +8,11 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from app.services.lab_paths import iter_lab_json_files
+from app.services.cluster.protocol import RELEASE_VERSION, ClusterError
 from app.routers import (
     auth,
+    capture,
+    cluster,
     docker_images,
     dynamips,
     folders,
@@ -40,7 +43,7 @@ from app.services.lab_lock import LabLockTimeout
 from app.services.host_net import HostNetInstanceIdMissing, get_instance_id
 
 
-VERSION = "0.1.0-alpha"
+VERSION = RELEASE_VERSION
 
 
 def lab_lock_timeout_handler(request: Request, exc: LabLockTimeout) -> JSONResponse:
@@ -89,6 +92,9 @@ app.add_middleware(
 app.add_middleware(RequestContextMiddleware)
 
 app.include_router(auth.router)
+app.include_router(cluster.router)
+# #436: the capture suffix route must precede the labs catch-all.
+app.include_router(capture.router)
 app.include_router(docker_images.router)
 app.include_router(dynamips.router)
 app.include_router(folders.router)
@@ -114,6 +120,7 @@ app.include_router(users.router)
 app.include_router(ws.router)
 
 app.add_exception_handler(LabLockTimeout, lab_lock_timeout_handler)
+app.add_exception_handler(ClusterError, cluster.cluster_error_handler)
 app.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
 app.add_exception_handler(labs.LabMembershipPathError, labs.lab_access_denied_handler)
 
@@ -260,11 +267,34 @@ async def start_recording_retention():
         )
 
 
+@app.on_event("startup")
+async def start_cluster():
+    """#436: load cluster state and reconcile hosts in the background.
+
+    A standalone installation has no cluster rows, so the cycle does nothing.
+    Database or migration problems are logged and retried, never fatal.
+    """
+    from app.database import async_session_maker
+    from app.services.cluster.service import cluster_service
+
+    try:
+        async with async_session_maker() as session:
+            await asyncio.wait_for(cluster_service.load(session), timeout=10)
+    except Exception:
+        import logging
+
+        logging.getLogger("nova-ve").warning("cluster state could not be loaded", exc_info=True)
+    cluster_service.start_background()
+
+
 @app.on_event("shutdown")
 async def shutdown():
     from app.services.console_recording import get_console_recorder
     from app.services.console_snippets import get_snippet_runner
 
+    from app.services.cluster.service import cluster_service
+
+    await cluster_service.stop_background()
     await labs.node_catalog_service.close()
     retention_task = getattr(app.state, "recording_retention_task", None)
     if retention_task is not None:

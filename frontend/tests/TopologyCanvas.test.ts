@@ -105,6 +105,12 @@ vi.mock('$lib/services/wsClient', () => ({
   }),
 }));
 
+// #436: the cluster runtime feed mock keeps the onNodeRuntime listener so
+// tests can drive node_runtime events into the canvas (Start All progress).
+const { nodeRuntimeListeners } = vi.hoisted(() => ({
+  nodeRuntimeListeners: new Set<(event: { node_id: number; host_id?: string | null; state: string; message?: string | null }) => void>(),
+}));
+
 vi.mock('$lib/stores/labWs', () => ({
   createLabWsStores: () => ({
     liveMacs: writable({}),
@@ -113,6 +119,11 @@ vi.mock('$lib/stores/labWs', () => ({
     linkReconciliation: writable({}),
     connected: writable(false),
     onLinkChange: vi.fn(() => vi.fn()),
+    nodeRuntime: writable({}),
+    onNodeRuntime: vi.fn((cb: (event: never) => void) => {
+      nodeRuntimeListeners.add(cb as never);
+      return () => nodeRuntimeListeners.delete(cb as never);
+    }),
   }),
 }));
 
@@ -121,6 +132,7 @@ import CanvasChangedHarness from './mocks/CanvasChangedHarness.svelte';
 import { apiRequest } from '$lib/api';
 import { infoPanels } from '$lib/stores/infoPanels';
 import { labState } from '$lib/stores/labState';
+import { canvasPrefs } from '$lib/stores/canvasPrefs';
 import { toastStore } from '$lib/stores/toasts';
 import { appearance } from '$lib/stores/appearance';
 import { tick } from 'svelte';
@@ -257,6 +269,8 @@ afterEach(() => {
   selectedPortInfoStore.set(null);
   labState.reset();
   wsHandlers.clear();
+  nodeRuntimeListeners.clear();
+  canvasPrefs.setHostBadges(false);
   cleanup();
 });
 
@@ -453,6 +467,185 @@ describe('TopologyCanvas lab controls', () => {
     } finally {
       toast.mockRestore();
       vi.useRealTimers();
+    }
+  });
+
+  // ── #436: cluster runtime surfaces ────────────────────────────────────
+
+  function emitNodeRuntime(event: {
+    node_id: number;
+    host_id?: string | null;
+    state: string;
+    message?: string | null;
+  }) {
+    for (const listener of nodeRuntimeListeners) listener(event);
+  }
+
+  function flowHosts(): Array<{ id: string; host: string | null }> {
+    return JSON.parse(
+      screen.getByTestId('svelte-flow-mock').getAttribute('data-flow-hosts') ?? '[]'
+    );
+  }
+
+  it('stays free of cluster chrome on standalone labs (no toggle, no badges)', async () => {
+    renderCanvas({ '1': makeNode(1, 'edge-a', 0, capabilities) });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    expect(screen.queryByTestId('host-badges-toggle')).toBeNull();
+    expect(flowHosts()).toEqual([{ id: 'node1', host: null }]);
+  });
+
+  it('shows host badges only after the opt-in toggle, with resolved names', async () => {
+    const node = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      assigned_host_id: 'host-b',
+      assigned_host_name: 'Host B',
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    const toggle = screen.getByTestId('host-badges-toggle');
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(flowHosts()).toEqual([{ id: 'node1', host: null }]);
+
+    await fireEvent.click(toggle);
+    expect(flowHosts()).toEqual([{ id: 'node1', host: 'Host B' }]);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+
+    await fireEvent.click(toggle);
+    expect(flowHosts()).toEqual([{ id: 'node1', host: null }]);
+  });
+
+  it('resolves host badges through the name cache, falling back to the raw id', async () => {
+    // No assigned_host_name: the placement-name cache (empty here — the
+    // probe fails offline in jsdom) must yield the raw host id.
+    const node = { ...makeNode(1, 'edge-a', 0, capabilities), assigned_host_id: 'host-9' };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+    await fireEvent.click(screen.getByTestId('host-badges-toggle'));
+    expect(flowHosts()).toEqual([{ id: 'node1', host: 'host-9' }]);
+  });
+
+  it('re-snapshots (throttled) when node_runtime cluster events arrive', async () => {
+    vi.useFakeTimers();
+    try {
+      labState.reset();
+      labState.applySnapshot({
+        nodes: { '1': makeNode(1, 'edge-a', 0, capabilities) },
+        networks: {},
+        topology: [],
+        links: [],
+        defaults: { link_style: 'orthogonal' },
+      });
+      let snapshots = 0;
+      render(CanvasChangedHarness, {
+        props: { labId: 'lab-hotplug', snapshotNeeded: () => { snapshots += 1; } },
+      });
+
+      // A burst of placement transitions coalesces into one re-snapshot.
+      emitNodeRuntime({ node_id: 1, host_id: 'host-b', state: 'reserved', message: 'Assigned to Host B.' });
+      emitNodeRuntime({ node_id: 1, host_id: 'host-b', state: 'running' });
+      expect(snapshots).toBe(0);
+      await vi.advanceTimersByTimeAsync(260);
+      expect(snapshots).toBe(1);
+
+      emitNodeRuntime({ node_id: 1, state: 'stopped' });
+      await vi.advanceTimersByTimeAsync(260);
+      expect(snapshots).toBe(2);
+    } finally {
+      vi.useRealTimers();
+      cleanup();
+    }
+  });
+
+  it('Start All reports each device host from read model and runtime events, and retries a failed device individually', async () => {
+    // Node 1 carries its placement in the node read model; node 2 is placed
+    // live by the controller, whose node_runtime event reports the host.
+    const first = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      assigned_host_id: 'host-a',
+      assigned_host_name: 'Host A',
+    };
+    const second = makeNode(2, 'edge-b', 0, capabilities);
+    renderCanvas({ '1': first, '2': second });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    const toast = vi.spyOn(toastStore, 'push').mockImplementation(() => {});
+    let finishFirst!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { finishFirst = resolve; });
+    apiMock
+      .mockImplementationOnce(async () => {
+        await firstStarted;
+        return { code: 200, status: 'success', message: '', data: {} };
+      })
+      .mockResolvedValueOnce({ code: 200, status: 'success', message: '', data: { ...first, status: 2 } })
+      .mockRejectedValueOnce(new Error('Image unavailable.'))
+      // Retry of the failed device: start + non-bulk full-node-list poll.
+      .mockResolvedValueOnce({ code: 200, status: 'success', message: '', data: {} })
+      .mockResolvedValueOnce({
+        code: 200, status: 'success', message: '',
+        data: { '1': { ...first, status: 2 }, '2': { ...second, status: 2 } },
+      });
+
+    try {
+      const start = screen.getByRole('button', { name: 'Start all nodes' });
+      await fireEvent.click(start);
+      expect(screen.getByRole('status')).toHaveTextContent('Starting nodes (0/2)');
+      // Read-model host (node 1) + not-yet-placed node 2.
+      expect(screen.getByRole('status')).toHaveTextContent('Host A: 0/1');
+      expect(screen.getByRole('status')).toHaveTextContent('placing…: 0/1');
+
+      // The controller assigns node 2 while the bulk run is in flight.
+      emitNodeRuntime({ node_id: 2, host_id: 'host-b', state: 'reserved', message: 'Assigned to Host B.' });
+      await tick();
+      expect(screen.getByRole('status')).toHaveTextContent('host-b: 0/1');
+
+      finishFirst();
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(
+        'Started 1 node. Failed to start edge-b. Image unavailable.', 'error',
+      ));
+
+      // The failed device is listed with its host and reason; retry targets
+      // only that device — node 1 stays running and untouched.
+      const panel = screen.getByTestId('lab-node-action-failures');
+      const failedRow = within(panel).getByTestId('lab-node-action-failure');
+      expect(failedRow).toHaveTextContent('edge-b');
+      expect(failedRow).toHaveTextContent('host-b');
+      expect(failedRow).toHaveTextContent('Image unavailable.');
+      expect(get(labState).nodes['1']).toMatchObject({ status: 2 });
+
+      await fireEvent.click(within(panel).getByRole('button', { name: 'Retry start for edge-b' }));
+      await waitFor(() => expect(apiMock.mock.calls.map(([path]) => path)).toContain(`${nodesPath}/2/start`));
+      await waitFor(() => expect(screen.queryByTestId('lab-node-action-failures')).toBeNull());
+      expect(get(labState).nodes['2']).toMatchObject({ status: 2 });
+      // Both devices now run: a new Start All is correctly unavailable, and
+      // Stop All remains usable for the whole lab.
+      expect(start).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Stop all nodes' })).toBeEnabled();
+    } finally {
+      finishFirst();
+      toast.mockRestore();
+    }
+  });
+
+  it('dismisses the Start All failure panel without retrying', async () => {
+    const node = makeNode(1, 'edge-a', 0, capabilities);
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    const toast = vi.spyOn(toastStore, 'push').mockImplementation(() => {});
+    apiMock.mockRejectedValueOnce(new Error('Image unavailable.'));
+    try {
+      await fireEvent.click(screen.getByRole('button', { name: 'Start all nodes' }));
+      await waitFor(() => expect(screen.getByTestId('lab-node-action-failures')).toBeInTheDocument());
+      const startCalls = () => apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/start`).length;
+      expect(startCalls()).toBe(1);
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Dismiss failed devices' }));
+      expect(screen.queryByTestId('lab-node-action-failures')).toBeNull();
+      expect(startCalls()).toBe(1);
+    } finally {
+      toast.mockRestore();
     }
   });
 
@@ -1198,7 +1391,7 @@ describe('TopologyCanvas minimap collapse (#273)', () => {
     expect(screen.queryByTestId('minimap-toggle')).toBeNull();
     const minimize = screen.getByTestId('minimap-minimize');
     expect(minimize.getAttribute('aria-label')).toBe('Hide minimap');
-    expect(JSON.parse(window.localStorage.getItem('nova-ve.canvas-prefs') ?? '{}')).toEqual({
+    expect(JSON.parse(window.localStorage.getItem('nova-ve.canvas-prefs') ?? '{}')).toMatchObject({
       minimapExpanded: true
     });
 
@@ -1206,7 +1399,7 @@ describe('TopologyCanvas minimap collapse (#273)', () => {
     await tick();
     expect(screen.queryByTestId('minimap-frame')).toBeNull();
     expect(screen.getByTestId('minimap-toggle').getAttribute('aria-label')).toBe('Show minimap');
-    expect(JSON.parse(window.localStorage.getItem('nova-ve.canvas-prefs') ?? '{}')).toEqual({
+    expect(JSON.parse(window.localStorage.getItem('nova-ve.canvas-prefs') ?? '{}')).toMatchObject({
       minimapExpanded: false
     });
   });

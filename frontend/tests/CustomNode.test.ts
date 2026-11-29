@@ -395,3 +395,52 @@ describe('CustomNode icon-container run-state outline (#274)', () => {
     expect(card.className).toContain('border-[var(--card-canvas-border)]');
   });
 });
+
+// ──────────────────────────────────────────────────────────────────────────
+// #436 — opt-in host badge. The canvas passes hostLabel only when the user
+// asked for badges and the node read model carries a cluster placement;
+// standalone nodes never get one.
+// ──────────────────────────────────────────────────────────────────────────
+
+describe('CustomNode host badge (#436)', () => {
+  it('renders the assigned compute host label with a tooltip', () => {
+    render(CustomNode, {
+      props: {
+        data: { label: 'edge-a', nodeId: 1, status: 2, interfaces: [], hostLabel: 'Host B' },
+      },
+    });
+
+    const badge = screen.getByTestId('node-host-badge');
+    expect(badge).toHaveTextContent('Host B');
+    expect(badge).toHaveAttribute('title', 'Compute host: Host B');
+    // Badge is text + icon, never color alone.
+    expect(badge.querySelector('svg')).not.toBeNull();
+  });
+
+  it('shows no badge without a host label (standalone / opt-in off)', () => {
+    render(CustomNode, {
+      props: {
+        data: { label: 'edge-a', nodeId: 1, status: 0, interfaces: [], hostLabel: null },
+      },
+    });
+
+    expect(screen.queryByTestId('node-host-badge')).toBeNull();
+    expect(screen.getByText('0 NICs · telnet')).toBeInTheDocument();
+  });
+
+  it('keeps the NIC · console line readable with a long host name', () => {
+    render(CustomNode, {
+      props: {
+        data: {
+          label: 'edge-a', nodeId: 1, status: 2, interfaces: [],
+          hostLabel: 'a-very-long-compute-host-name',
+        },
+      },
+    });
+
+    const badge = screen.getByTestId('node-host-badge');
+    const label = badge.querySelector('span')!;
+    expect(label).toHaveClass('truncate');
+    expect(badge.closest('div')).toHaveClass('overflow-hidden');
+  });
+});

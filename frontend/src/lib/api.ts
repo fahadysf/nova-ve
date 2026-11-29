@@ -22,6 +22,8 @@ export class ApiError extends Error {
   source?: string;
   /** Stable machine code the server attaches to a refusal, e.g. `stale_revision` (#429). */
   reason?: string;
+  /** Raw error payload body (#436), e.g. dependency lists on 409 refusals. */
+  data?: unknown;
 
   constructor(
     message: string,
@@ -33,6 +35,7 @@ export class ApiError extends Error {
       conflictingCidr?: string;
       source?: string;
       reason?: string;
+      data?: unknown;
     }
   ) {
     super(message);
@@ -40,6 +43,7 @@ export class ApiError extends Error {
     this.conflictingCidr = options?.conflictingCidr;
     this.source = options?.source;
     this.reason = options?.reason;
+    this.data = options?.data;
     this.name = 'ApiError';
     this.statusCode = options?.statusCode ?? 0;
     this.responseCode = options?.responseCode;
@@ -119,7 +123,7 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
           field?: string;
           conflicting_cidr?: string;
           source?: string;
-          data?: { reason?: string } | null;
+          data?: { reason?: string } & Record<string, unknown> | null;
         };
         throw new ApiError(payload.message || 'Request failed.', {
           statusCode: response.status,
@@ -127,7 +131,8 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
           field: detail.field,
           conflictingCidr: detail.conflicting_cidr,
           source: detail.source,
-          reason: detail.data?.reason
+          reason: detail.data?.reason,
+          data: detail.data ?? undefined
         });
       }
 
@@ -163,6 +168,35 @@ export async function apiGetBlob(path: string, signal?: AbortSignal): Promise<Bl
   throw new ApiError(payload?.message || 'Download failed.', {
     statusCode: response.status,
     responseCode: payload?.code,
+    unauthorized,
+  });
+}
+
+/**
+ * POST for a blob download (e.g. the interface packet capture, #436) and
+ * return the successful `Response` so the caller can read headers (filename,
+ * capture metadata) before calling `.blob()`. Auth and failure handling
+ * mirror `apiGetBlob`; the structured refusal envelope's `reason` is kept
+ * on the thrown `ApiError`. A caller-initiated abort propagates untouched.
+ */
+export async function apiPostDownload(path: string, signal?: AbortSignal): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(buildUrl(path), { method: 'POST', credentials: 'include', signal });
+  } catch (error) {
+    // Keep a caller-initiated abort distinguishable from a backend outage.
+    if (signal?.aborted) throw error;
+    throw new ApiError('Unable to reach the API. Check the backend connection and try again.');
+  }
+  if (response.ok) return response;
+
+  const payload = await response.json().catch(() => null) as (Partial<ApiResponse<unknown>> & { reason?: string }) | null;
+  const unauthorized = response.status === 401;
+  if (unauthorized && !signal?.aborted) await redirectToLogin();
+  throw new ApiError(payload?.message || 'Download failed.', {
+    statusCode: response.status,
+    responseCode: payload?.code,
+    reason: payload?.reason,
     unauthorized,
   });
 }

@@ -78,6 +78,8 @@ vi.mock('$lib/stores/labWs', () => ({
     linkReconciliation: writable({}),
     connected: writable(false),
     onLinkChange: vi.fn(() => vi.fn()),
+    nodeRuntime: writable({}),
+    onNodeRuntime: vi.fn(() => vi.fn()),
   }),
 }));
 

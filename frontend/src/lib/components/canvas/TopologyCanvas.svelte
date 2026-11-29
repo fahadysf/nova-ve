@@ -23,11 +23,12 @@
     Pencil,
     Power,
     PowerOff,
+    RotateCcw,
+    Save,
+    Server,
     Settings2,
     Play,
     Plus,
-    RotateCcw,
-    Save,
     Share2,
     Square,
     SquareTerminal,
@@ -48,6 +49,7 @@
   import { apiGetBlob, apiRequest, ApiError } from '$lib/api';
   import { anchoredMenu } from '$lib/services/menuPlacement';
   import { resolveNodeIcon } from '$lib/services/nodeIcons';
+  import { nodeHostBadgeLabel, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
   import { appearance, type SavedTheme } from '$lib/stores/appearance';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
@@ -89,7 +91,12 @@
   import type { Obstacle } from '$lib/services/router';
   import { createWsClient, type WsClient, type WsMessage } from '$lib/services/wsClient';
   import { labState, type LabEditorState } from '$lib/stores/labState';
-  import { createLabWsStores, type LabWsStores, type LinkChangeEvent } from '$lib/stores/labWs';
+  import {
+    createLabWsStores,
+    type LabWsStores,
+    type LinkChangeEvent,
+    type NodeRuntimeEvent,
+  } from '$lib/stores/labWs';
   import { createNodeCatalogLoader, type NodeCatalogLoader } from '$lib/services/nodeCatalogLoader';
   import { deriveEdges, attachRouteObstacles, slotPosition } from '$lib/services/canvasEdges';
   import { createdFromLinkResponse, type LinkCreateResponse } from '$lib/services/linkCreate';
@@ -390,10 +397,48 @@
   const nodeActionTokens = new Map<number, number>();
   const nodeActionPollSchedule = [0, 250, 500, 1000, 2000];
   let canvasDestroyed = false;
-  let labNodeAction: { action: LabNodeAction; completed: number; total: number } | null = null;
+  let labNodeAction: LabNodeActionState | null = null;
+  /**
+   * #436 — devices whose last bulk lab action failed, kept after the run so
+   * each can be retried individually. Cleared on retry, dismissal, lab
+   * change, and a fresh bulk run.
+   */
+  let labNodeFailures: { action: LabNodeAction; entries: LabNodeActionEntry[] } | null = null;
   let iolSnapshotPending: Record<number, boolean> = {};
   let iolExportPending: Partial<Record<number, AbortController>> = {};
   let iolExportLabId = labId;
+
+  /**
+   * #436 — per-device report of one bulk lab action: the assigned host,
+   * live state, and the failure reason once known. Host labels resolve from
+   * the node read model (`assigned_host_id`/`assigned_host_name`) and from
+   * `node_runtime` events (which carry `host_id`), so a Start All started
+   * before placement still reports the host the controller chose.
+   */
+  type LabNodeActionEntry = {
+    nodeId: number;
+    name: string;
+    /** Host display name once placement is known; null while placing. */
+    host: string | null;
+    state: 'pending' | 'active' | 'done' | 'failed';
+    /** Live progress message or the failure reason. */
+    message: string | null;
+  };
+
+  type LabNodeActionState = {
+    action: LabNodeAction;
+    completed: number;
+    total: number;
+    entries: LabNodeActionEntry[];
+  };
+
+  // #436 — host display names for badges and Start All reporting; the
+  // placement-name cache primes once per session (see services/cluster.ts).
+  let hostNames: ReadonlyMap<string, string> = new Map();
+  /** #436: trailing-edge throttle for cluster-runtime-driven re-snapshots. */
+  let runtimeResnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Unsubscribe handle for the cluster node_runtime event feed. */
+  let nodeRuntimeUnsub: (() => void) | null = null;
   $: if (iolExportLabId !== labId) {
     iolExportLabId = labId;
     cancelIolExports();
@@ -759,6 +804,47 @@
   }
 
   $: projectLabChanges($labState, !!activeNodeDrag);
+
+  // #436: host badges re-derive when the opt-in preference flips or a late
+  // host-name prime lands — both change only the projected node data, never
+  // the lab state itself. publishFlowState defers during a node drag and is
+  // replayed by projectLabChanges when the drag ends.
+  $: hostBadgesProjection($canvasPrefs.showHostBadges, hostNames);
+  function hostBadgesProjection(enabled: boolean, names: ReadonlyMap<string, string>) {
+    void enabled;
+    void names;
+    publishFlowState();
+  }
+
+  /** #436 — the lab is cluster-aware when any node carries a placement. */
+  $: labHasClusterNodes = Object.values($labState.nodes).some((node) => node.assigned_host_id);
+
+  /**
+   * #436 — a ``node_runtime`` cluster event means a placement changed on the
+   * controller (state, assigned host, status). Re-adopt the server snapshot
+   * through the existing page path so the node read models — the display
+   * source of truth — refresh; the event itself only feeds live progress.
+   */
+  function scheduleRuntimeResnapshot() {
+    if (canvasDestroyed || runtimeResnapshotTimer !== null) return;
+    // Trailing-edge coalescing: a Start All on N nodes emits several events
+    // in quick succession and one refresh per burst is enough.
+    runtimeResnapshotTimer = setTimeout(() => {
+      runtimeResnapshotTimer = null;
+      if (canvasDestroyed) return;
+      dispatch('snapshot-needed');
+    }, 250);
+  }
+
+  function handleNodeRuntimeEvent(event: NodeRuntimeEvent) {
+    scheduleRuntimeResnapshot();
+    if (!labNodeAction) return;
+    const patch: Partial<LabNodeActionEntry> = {};
+    if (event.host_id) patch.host = runtimeHostLabel(event.host_id);
+    const message = typeof event.message === 'string' ? event.message.trim() : '';
+    if (message) patch.message = message;
+    if (Object.keys(patch).length > 0) markEntry(event.node_id, patch);
+  }
 
   $: networkPaletteItems = paletteItems.filter(
     (item): item is PaletteNetworkItem => item.kind === 'network'
@@ -1130,6 +1216,9 @@
           label: node.name,
           status: node.status,
           transientStatus: node.transientStatus,
+          // #436 — opt-in host badge label; null unless the preference is
+          // on and the node read model carries a cluster placement.
+          hostLabel: $canvasPrefs.showHostBadges ? nodeHostBadgeLabel(node, hostNames) : null,
           onLifecycleAction: handleCardLifecycle,
           type: node.type,
           template: node.template,
@@ -1614,6 +1703,53 @@
     return supportsIolSnapshots(node) && node.status === 0 && !node.transientStatus;
   }
 
+  /** Patch one per-device entry of the active bulk run (no-op when absent). */
+  function markEntry(nodeId: number, patch: Partial<LabNodeActionEntry>) {
+    if (!labNodeAction) return;
+    labNodeAction = {
+      ...labNodeAction,
+      entries: labNodeAction.entries.map((entry) =>
+        entry.nodeId === nodeId ? { ...entry, ...patch } : entry
+      ),
+    };
+  }
+
+  /** Host display name for a runtime event's host id (cache, then raw id). */
+  function runtimeHostLabel(hostId: string): string {
+    return hostNames.get(hostId) ?? hostId;
+  }
+
+  /**
+   * #436 — per-host progress lines for the bulk action chip. Only cluster
+   * runs report hosts: a run with no placement yet (standalone labs) keeps
+   * the plain completed/total count.
+   */
+  function labActionHostGroups(action: LabNodeActionState): Array<{ host: string; done: number; total: number }> {
+    if (!action.entries.some((entry) => entry.host)) return [];
+    const groups = new Map<string, { done: number; total: number }>();
+    for (const entry of action.entries) {
+      const key = entry.host ?? 'placing…';
+      const group = groups.get(key) ?? { done: 0, total: 0 };
+      group.total += 1;
+      if (entry.state === 'done' || entry.state === 'failed') group.done += 1;
+      groups.set(key, group);
+    }
+    return Array.from(groups.entries(), ([host, counts]) => ({ host, ...counts }));
+  }
+
+  /** #436 — retry one failed device from the last bulk run, individually. */
+  function retryFailedLabNode(nodeId: number) {
+    const failures = labNodeFailures;
+    if (!failures) return;
+    const entry = failures.entries.find((failed) => failed.nodeId === nodeId);
+    if (!entry) return;
+    const remaining = failures.entries.filter((failed) => failed.nodeId !== nodeId);
+    labNodeFailures = remaining.length ? { ...failures, entries: remaining } : null;
+    const node = $labState.nodes[String(nodeId)];
+    if (!node || !isEligibleForLabAction(node, failures.action)) return;
+    void runNodeLifecycle(failures.action, node);
+  }
+
   async function runLabNodeAction(action: LabNodeAction) {
     if (labNodeAction) return;
     const candidates = Object.values($labState.nodes).filter((node) => isEligibleForLabAction(node, action));
@@ -1623,7 +1759,21 @@
     const stillInLab = () => !canvasDestroyed && labId === actionLabId;
     const failures: Array<{ name: string; message: string }> = [];
     let succeeded = 0;
-    labNodeAction = { action, completed: 0, total: candidates.length };
+    labNodeFailures = null;
+    labNodeAction = {
+      action,
+      completed: 0,
+      total: candidates.length,
+      // #436: one entry per device so the run can report its host, live
+      // progress, and failure reason (node_runtime events fill these in).
+      entries: candidates.map((candidate) => ({
+        nodeId: candidate.id,
+        name: candidate.name,
+        host: nodeHostBadgeLabel(candidate, hostNames),
+        state: 'pending',
+        message: null,
+      })),
+    };
     try {
       // Run one lifecycle operation at a time so large labs don't flood the
       // runtime with concurrent image copies, launches, or status requests.
@@ -1631,21 +1781,35 @@
         if (!stillInLab()) return;
         const currentNode = $labState.nodes[String(candidate.id)];
         if (currentNode && isEligibleForLabAction(currentNode, action) && !nodeActionTokens.has(currentNode.id)) {
+          // The read model may have refreshed since the run was queued. A
+          // cluster event may already have reported this device's host —
+          // only override it when the read model actually carries one.
+          const readModelHost = nodeHostBadgeLabel(currentNode, hostNames);
+          markEntry(candidate.id, {
+            state: 'active',
+            ...(readModelHost ? { host: readModelHost } : {}),
+          });
           try {
             const settled = await runNodeLifecycle(action, currentNode, true);
             if (settled) {
               succeeded += 1;
+              markEntry(candidate.id, { state: 'done' });
             } else {
-              failures.push({ name: currentNode.name, message: 'Node did not reach the requested state.' });
+              const message = 'Node did not reach the requested state.';
+              failures.push({ name: currentNode.name, message });
+              markEntry(candidate.id, { state: 'failed', message });
             }
           } catch (error) {
-            failures.push({
-              name: currentNode.name,
-              message: error instanceof Error ? error.message : 'The lifecycle request failed.',
-            });
+            const message = error instanceof Error ? error.message : 'The lifecycle request failed.';
+            failures.push({ name: currentNode.name, message });
+            markEntry(candidate.id, { state: 'failed', message });
           }
+        } else if (currentNode) {
+          // Became ineligible mid-run (another session reached the target
+          // first, or a transition is in flight): report it as settled.
+          markEntry(candidate.id, { state: 'done' });
         }
-        labNodeAction = { action, completed: index + 1, total: candidates.length };
+        labNodeAction = { ...labNodeAction!, completed: index + 1 };
       }
 
       if (!stillInLab()) return;
@@ -1655,6 +1819,12 @@
         const [first, ...remaining] = failures;
         const more = remaining.length ? ` and ${remaining.length} more` : '';
         toastStore.push(`${success} Failed to ${action} ${first.name}${more}. ${first.message}`, 'error');
+        // #436: keep the failed devices listed with their host and reason so
+        // each can be retried individually; working devices stay untouched.
+        labNodeFailures = {
+          action,
+          entries: (labNodeAction?.entries ?? []).filter((entry) => entry.state === 'failed'),
+        };
       } else {
         toastStore.push(success, 'success');
       }
@@ -2405,6 +2575,14 @@
       linkChangeUnsub = labWsStores.onLinkChange((event) => {
         dispatch('link-change', event);
       });
+      // #436: cluster runtime feed — placement transitions re-adopt the
+      // server snapshot (node read models), and progress events update the
+      // Start All per-device report.
+      nodeRuntimeUnsub = labWsStores.onNodeRuntime(handleNodeRuntimeEvent);
+      void primeHostNames().then(() => {
+        if (canvasDestroyed) return;
+        hostNames = snapshotHostNames();
+      });
       if (import.meta.env.DEV) {
         (window as unknown as { __novaWsClient?: WsClient }).__novaWsClient = client;
       }
@@ -2427,6 +2605,10 @@
         linkChangeUnsub();
         linkChangeUnsub = null;
       }
+      if (nodeRuntimeUnsub) {
+        nodeRuntimeUnsub();
+        nodeRuntimeUnsub = null;
+      }
       if (wsClient) {
         wsClient.close();
         if (typeof window !== 'undefined' && import.meta.env.DEV) {
@@ -2443,6 +2625,10 @@
     cancelIolExports();
     finishNodeDrag();
     clearTopologyChangeBanner();
+    if (runtimeResnapshotTimer !== null) {
+      clearTimeout(runtimeResnapshotTimer);
+      runtimeResnapshotTimer = null;
+    }
   });
 
   export async function flushPendingLayout(): Promise<void> {
@@ -2481,6 +2667,8 @@
             second_console: NonNullable<NodeData['secondConsole']> | null;
             delay: number;
             extras: Record<string, unknown>;
+            /** #436 — null = Automatic; undefined = omit (legacy local). */
+            placement_host_id?: string | null;
           };
         }
       | {
@@ -2504,6 +2692,8 @@
             second_console: NonNullable<NodeData['secondConsole']> | null;
             delay: number;
             extras?: Record<string, unknown>;
+            /** #436 — null = Automatic; undefined = omit (legacy local). */
+            placement_host_id?: string | null;
           };
         }
     >
@@ -2720,6 +2910,26 @@
             <span class="h-2.5 w-2.5 rounded-full bg-blue-500"></span>
             <span class="text-gray-200">Network</span>
           </div>
+          {#if labHasClusterNodes}
+            <!-- #436 — opt-in host badges: only cluster-aware labs offer the
+                 toggle, so single-host canvases stay free of cluster chrome. -->
+            <button
+              type="button"
+              class={`mt-1 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-normal transition ${
+                $canvasPrefs.showHostBadges
+                  ? 'border-sky-400/60 bg-sky-500/15 text-sky-300'
+                  : 'border-gray-700 bg-gray-950/80 text-gray-300 hover:border-blue-500/40 hover:text-white'
+              }`}
+              aria-pressed={$canvasPrefs.showHostBadges}
+              aria-label="Show host badges"
+              title="Show which compute host runs each device"
+              data-testid="host-badges-toggle"
+              on:click={() => canvasPrefs.toggleHostBadges()}
+            >
+              <Server class="h-3 w-3" aria-hidden="true" />
+              <span>Host badges</span>
+            </button>
+          {/if}
         </div>
         {#if consoleSelectorWindows.length}
           <div class="rounded-xl border border-gray-700 bg-gray-900/95 px-2.5 py-2 text-xs shadow-lg shadow-black/20 backdrop-blur">
@@ -2831,12 +3041,69 @@
           class="pointer-events-none absolute left-full ml-2 whitespace-nowrap"
         >
           {#if labNodeAction}
-            <span class="rounded-xl border border-gray-700 bg-gray-900/95 px-2.5 py-2 text-xs text-gray-200 shadow-lg">
+            <span
+              class="rounded-xl border border-gray-700 bg-gray-900/95 px-2.5 py-2 text-xs text-gray-200 shadow-lg"
+              data-testid="lab-node-action-progress"
+            >
               {labNodeAction.action === 'start' ? 'Starting' : 'Stopping'} nodes
               ({labNodeAction.completed}/{labNodeAction.total})
+              {#each labActionHostGroups(labNodeAction) as group}
+                <span class="text-gray-400">· {group.host}: {group.done}/{group.total}</span>
+              {/each}
             </span>
           {/if}
         </div>
+        {#if labNodeFailures}
+          <!-- #436 — partial Start All failure: list the failed devices with
+               their host and reason; retry each individually. Working devices
+               and their consoles are untouched by this panel. -->
+          <div
+            role="alert"
+            aria-label="Failed lab action devices"
+            class="absolute left-full top-0 ml-2 w-64 rounded-xl border border-red-500/40 bg-gray-900/95 p-2.5 text-xs text-gray-200 shadow-lg shadow-black/30 backdrop-blur"
+            data-testid="lab-node-action-failures"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium text-red-200">
+                Failed to {labNodeFailures.action} {labNodeFailures.entries.length}
+                {labNodeFailures.entries.length === 1 ? 'device' : 'devices'}
+              </span>
+              <button
+                type="button"
+                class="inline-flex h-5 w-5 items-center justify-center rounded-md border border-gray-700 text-xs text-gray-400 transition hover:border-red-400/50 hover:text-white"
+                aria-label="Dismiss failed devices"
+                title="Dismiss"
+                on:click={() => (labNodeFailures = null)}
+              >
+                ×
+              </button>
+            </div>
+            <ul class="mt-1.5 space-y-1.5">
+              {#each labNodeFailures.entries as entry (entry.nodeId)}
+                <li class="flex items-start justify-between gap-2" data-testid="lab-node-action-failure" data-node-id={entry.nodeId}>
+                  <div class="min-w-0">
+                    <span class="text-gray-100">{entry.name}</span>
+                    {#if entry.host}
+                      <span class="text-gray-400"> · {entry.host}</span>
+                    {/if}
+                    {#if entry.message}
+                      <div class="truncate text-[10px] text-gray-400" title={entry.message}>{entry.message}</div>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    class="shrink-0 rounded-md border border-gray-700 px-2 py-0.5 text-[10px] text-gray-200 transition hover:border-blue-500/40 hover:text-white"
+                    aria-label={`Retry ${labNodeFailures.action} for ${entry.name}`}
+                    title={`Retry ${labNodeFailures.action} for ${entry.name}`}
+                    on:click={() => retryFailedLabNode(entry.nodeId)}
+                  >
+                    Retry
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
       </div>
     </Panel>
 

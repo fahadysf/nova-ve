@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -46,7 +47,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -67,6 +68,18 @@ PROC_ROOT = Path(os.environ.get("NOVA_VE_PROC_ROOT", "/proc"))
 # Allow tests to inject a fake ``ip`` / ``nsenter`` binary.  Production
 # leaves these as None so we use $PATH.
 IP_BIN = os.environ.get("NOVA_VE_IP_BIN") or "ip"
+BRIDGE_BIN = os.environ.get("NOVA_VE_BRIDGE_BIN") or "bridge"
+SYSFS_NET_ROOT = Path(os.environ.get("NOVA_VE_SYSFS_NET", "/sys/class/net"))
+IPV6_CONF_ROOT = Path(os.environ.get("NOVA_VE_IPV6_CONF_ROOT", "/proc/sys/net/ipv6/conf"))
+# #436: the durable per-bridge cross-host fence. Root-owned (the service
+# account only reads it) and on disk, so it survives agent restarts and reboots.
+OVERLAY_STATE_DIR = Path(
+    os.environ.get("NOVA_VE_OVERLAY_STATE_DIR", "/var/lib/nova-ve-net/overlay")
+)
+# Optional root-written allow list of underlay interfaces and peer networks.
+OVERLAY_TRUST_PATH = Path(
+    os.environ.get("NOVA_VE_OVERLAY_TRUST", "/etc/nova-ve/overlay-trust.json")
+)
 NSENTER_BIN = os.environ.get("NOVA_VE_NSENTER_BIN") or "nsenter"
 NFT_BIN = os.environ.get("NOVA_VE_NFT_BIN") or "nft"
 DNSMASQ_BIN = os.environ.get("NOVA_VE_DNSMASQ_BIN") or "/usr/sbin/dnsmasq"
@@ -126,6 +139,7 @@ RE_PID = re.compile(r"^[0-9]{1,7}$")
 
 # TCP port (numeric, 1-65535).
 RE_PORT = re.compile(r"^[0-9]{1,5}$")
+RE_MAC = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}\Z")
 RE_HOST_IFACE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 
 # Path to the bundled console TCP forwarder.  Test override via env var.
@@ -516,7 +530,8 @@ def cmd_bridge_add(args: argparse.Namespace) -> int:
 
 def cmd_bridge_del(args: argparse.Namespace) -> int:
     name = validate_bridge_name(args.name)
-    return _ip("link", "del", name)
+    # A cross-host bridge goes away only through ``overlay-remove``.
+    return _gated(name, None, (), lambda: _ip("link", "del", name))
 
 
 def cmd_tap_add(args: argparse.Namespace) -> int:
@@ -644,7 +659,10 @@ def cmd_reconcile_taps(_args: argparse.Namespace) -> int:
 def cmd_bridge_addr_add(args: argparse.Namespace) -> int:
     bridge = validate_bridge_name(args.bridge)
     cidr = validate_cidr(args.cidr)
-    return _ip("addr", "replace", cidr, "dev", bridge)
+    return _gated(
+        bridge, args.revision, ("nat", "dhcp"),
+        lambda: _ip("addr", "replace", cidr, "dev", bridge),
+    )
 
 
 def cmd_bridge_addr_del(args: argparse.Namespace) -> int:
@@ -771,6 +789,10 @@ def cmd_nat_apply(args: argparse.Namespace) -> int:
     bridge = validate_bridge_name(args.bridge)
     cidr = validate_network_cidr(args.cidr)
     egress = validate_host_iface(args.egress_iface)
+    return _gated(bridge, args.revision, ("nat",), lambda: _nat_apply(bridge, cidr, egress))
+
+
+def _nat_apply(bridge: str, cidr: str, egress: str) -> int:
     chain = _nat_chain_name(bridge)
     _nft_quiet("add", "table", "ip", "nova_ve")
     _nft_quiet("flush", "chain", "ip", "nova_ve", chain)
@@ -814,6 +836,12 @@ def cmd_forward_apply(args: argparse.Namespace) -> int:
     bridge = validate_bridge_name(args.bridge)
     cidr = validate_network_cidr(args.cidr)
     egress = validate_host_iface(args.egress_iface)
+    return _gated(
+        bridge, args.revision, ("nat",), lambda: _forward_apply(bridge, cidr, egress)
+    )
+
+
+def _forward_apply(bridge: str, cidr: str, egress: str) -> int:
     specs = _forward_rule_specs(bridge, cidr, egress)
 
     if _docker_user_chain_exists():
@@ -957,7 +985,7 @@ def _guard_apply(bridge: str) -> int:
 
 def _guard_remove(bridge: str) -> int:
     table = f"inet {GUARD_TABLE}"
-    rc = _set_arp_ignore(bridge, "0", missing_ok=True)
+    rc = _set_arp_ignore(bridge, _claimed_arp_ignore(bridge), missing_ok=True)
     if rc != 0:
         return rc
     for chain in _guard_chains(bridge):
@@ -983,6 +1011,934 @@ def cmd_bridge_guard_apply(args: argparse.Namespace) -> int:
 def cmd_bridge_guard_remove(args: argparse.Namespace) -> int:
     bridge = validate_network_bridge_name(args.bridge)
     return _guard_locked(_guard_remove, bridge)
+
+
+# Cross-host overlay (#436). One VXLAN device per virtual network identifier
+# (VNI) is attached to the lab network bridge, with one all-zero FDB entry per
+# peer (head-end replication; unicast destinations are learned). Both devices
+# carry an interface alias naming the owning logical network, so a bridge-name
+# or VNI collision is refused instead of joining two unrelated segments.
+#
+# Every bridge that was ever part of such a network also has a root-owned fence
+# record on disk: owner, desired revision, state and the service this host may
+# run. Older revisions are refused, a removal outlives restarts as a tombstone,
+# and the service verbs refuse a fenced bridge unless the caller names the
+# current revision, so standalone and delayed callers cannot start a second
+# DHCP server or gateway on a shared segment.
+OVERLAY_PORT = 4789
+# Outer IPv4 + UDP + VXLAN + inner Ethernet, plus one guest 802.1Q tag.
+OVERLAY_OVERHEAD = 54
+OVERLAY_MIN_MTU = 576
+OVERLAY_MAX_MTU = 9000
+OVERLAY_MAX_PEERS = 64  # argv bound only; the release host limit is the controller's
+OVERLAY_ALIAS_PREFIX = "nova-ve-overlay:"
+OVERLAY_GUARD_TABLE = "nova_ve_overlay_guard"
+# Ordered: at one revision a state may only move to the right.
+OVERLAY_STATES = ("active", "left", "released")
+OVERLAY_SERVICES = ("none", "nat", "dhcp")
+RE_OVERLAY_OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+RE_VNI = re.compile(r"^[1-9][0-9]{0,7}\Z")
+RE_MTU = re.compile(r"^[0-9]{3,4}\Z")
+RE_REVISION = re.compile(r"^[1-9][0-9]{0,18}\Z")
+RE_DIGEST = re.compile(r"^[a-f0-9]{0,64}\Z")
+RE_MANAGED_IFACE = re.compile(r"^(nove|nve|novx)")
+ZERO_MAC = "00:00:00:00:00:00"
+# Ubuntu's iproute2 (6.1, "fan map" patch) prints this bare text inside the JSON
+# of every VXLAN device, right after the VNI.
+RE_FAN_MAP_NOISE = re.compile(r'("id":[0-9]+)fan-map\s*(?=[,}])')
+
+
+class _OverlayError(Exception):
+    """A refused or failed overlay operation; ``kind`` prefixes the diagnostic."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+def validate_vni(value: str) -> int:
+    _check_regex(value, RE_VNI, "vni")
+    if int(value) > 0xFFFFFF:
+        raise _ValidationError("vni")
+    return int(value)
+
+
+def validate_overlay_mtu(value: str) -> int:
+    _check_regex(value, RE_MTU, "mtu")
+    if not OVERLAY_MIN_MTU <= int(value) <= OVERLAY_MAX_MTU:
+        raise _ValidationError("mtu")
+    return int(value)
+
+
+def validate_revision(value: str) -> int:
+    _check_regex(value, RE_REVISION, "revision")
+    return int(value)
+
+
+def validate_unicast_ipv4(value: str, *, label: str) -> str:
+    address = ipaddress.IPv4Address(validate_ipv4(value, label=label))
+    if address.is_multicast or address.is_unspecified or address.is_loopback or address.is_reserved:
+        raise _ValidationError(label)
+    return str(address)
+
+
+def validate_underlay_iface(value: str) -> str:
+    validate_host_iface(value)
+    if value.startswith("-") or value in {".", "..", "lo"} or RE_MANAGED_IFACE.match(value):
+        raise _ValidationError("underlay_iface")
+    return value
+
+
+def _vxlan_name(vni: int) -> str:
+    return f"novx{vni}"
+
+
+@contextmanager
+def _root_lock(path: Path):
+    """Hold an exclusive lock on a root-owned file, never following a link."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _overlay_lock():
+    return _root_lock(GUARD_LOCK_PATH.with_name("nova-ve-overlay.lock"))
+
+
+# -- fence records -----------------------------------------------------------
+
+
+def _record_path(bridge: str) -> Path:
+    return OVERLAY_STATE_DIR / f"{bridge}.json"
+
+
+def _read_record(bridge: str) -> dict | None:
+    """The fence of ``bridge``; unreadable or malformed state is an error."""
+    path = _record_path(bridge)
+    if not os.path.lexists(path):
+        return None
+    _check_trusted_dir(OVERLAY_STATE_DIR)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        try:
+            record = json.loads(handle.read(65536))
+        except ValueError as exc:
+            raise OSError(f"fence record {path} is malformed") from exc
+    if (
+        not isinstance(record, dict)
+        or record.get("state") not in OVERLAY_STATES
+        or record.get("service") not in OVERLAY_SERVICES
+        or type(record.get("revision")) is not int
+        or not isinstance(record.get("owner"), str)
+    ):
+        raise OSError(f"fence record {path} is malformed")
+    return record
+
+
+def _write_record(bridge: str, record: Mapping) -> None:
+    for directory in (OVERLAY_STATE_DIR.parent, OVERLAY_STATE_DIR):
+        if not os.path.lexists(directory):
+            os.mkdir(directory, 0o755)
+        _check_trusted_dir(directory)
+    path = _record_path(bridge)
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.unlink(missing_ok=True)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    directory_fd = os.open(OVERLAY_STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _gated(bridge: str, revision: str | None, services: Sequence[str], action: Callable[[], int]) -> int:
+    """Run ``action`` unless the cross-host fence of ``bridge`` forbids it.
+
+    An unfenced (or released) bridge is standalone and takes no revision. A
+    fenced one needs the current revision and a service this host owns. The
+    lock is held throughout, so a newer fence cannot land mid-action.
+    """
+    wanted = validate_revision(revision) if revision is not None else None
+    try:
+        with _overlay_lock():
+            record = _read_record(bridge)
+            if record is None or record["state"] == "released":
+                if wanted is None:
+                    return action()
+                reason = "is not part of a cross-host network"
+            elif (
+                record["state"] == "active"
+                and wanted == record["revision"]
+                and record["service"] in services
+            ):
+                return action()
+            else:
+                reason = (
+                    f"is managed by cross-host network {record['owner']} "
+                    f"(revision {record['revision']}, {record['state']}, service {record['service']})"
+                )
+    except OSError as exc:
+        print(f"overlay failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"overlay stale: bridge {bridge} {reason}", file=sys.stderr)
+    return 1
+
+
+def _claimed_arp_ignore(bridge: str) -> str:
+    """The ``arp_ignore`` a bridge keeps once the standalone guard is gone."""
+    try:
+        record = _read_record(bridge)
+    except OSError:
+        return "8"
+    if record is None or record["state"] == "released":
+        return "0"
+    return "1" if record["state"] == "active" and record["service"] != "none" else "8"
+
+
+def _overlay_fence(spec: argparse.Namespace) -> dict:
+    current = _read_record(spec.bridge)
+    if current is not None:
+        if current["owner"] != spec.owner:
+            if current["state"] != "released":
+                raise _OverlayError("conflict", f"bridge {spec.bridge} belongs to another network")
+        else:
+            if spec.revision < current["revision"]:
+                raise _OverlayError(
+                    "stale",
+                    f"revision {spec.revision} is older than {current['revision']}",
+                )
+            if spec.revision == current["revision"]:
+                old = OVERLAY_STATES.index(current["state"])
+                new = OVERLAY_STATES.index(spec.state)
+                same = (current.get("digest"), current["service"], current.get("vni")) == (
+                    spec.digest, spec.service, spec.vni,
+                )
+                if new < old or (new == old and spec.state == "active" and not same):
+                    raise _OverlayError(
+                        "stale", f"revision {spec.revision} was already used for different state"
+                    )
+    if spec.state == "active":
+        for other in sorted(OVERLAY_STATE_DIR.glob("nove*.json")) if OVERLAY_STATE_DIR.is_dir() else []:
+            if other.stem == spec.bridge or not RE_NETWORK_BRIDGE_NAME.fullmatch(other.stem):
+                continue
+            record = _read_record(other.stem)
+            if record and record["state"] == "active" and record.get("vni") == spec.vni:
+                raise _OverlayError("conflict", f"VNI {spec.vni} is claimed by bridge {other.stem}")
+    record = {
+        "owner": spec.owner, "vni": spec.vni, "revision": spec.revision, "state": spec.state,
+        "service": spec.service if spec.state == "active" else "none",
+        "mtu": spec.mtu if spec.mtu is not None else (current or {}).get("mtu"),
+        "digest": spec.digest,
+    }
+    _write_record(spec.bridge, record)
+    return record
+
+
+def _require_fence(spec: argparse.Namespace, states: Sequence[str]) -> dict:
+    record = _read_record(spec.bridge)
+    if (
+        record is None
+        or record["owner"] != spec.owner
+        or record.get("vni") != spec.vni
+        or record["revision"] != spec.revision
+        or record["state"] not in states
+    ):
+        raise _OverlayError("stale", f"revision {spec.revision} is not the current desired state")
+    return record
+
+
+def _check_trust(spec: argparse.Namespace) -> None:
+    """Apply the root-written underlay allow list, when the host has one."""
+    if not os.path.lexists(OVERLAY_TRUST_PATH):
+        return
+    info = os.stat(OVERLAY_TRUST_PATH, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != _TRUSTED_UID or info.st_mode & 0o022:
+        raise _OverlayError("untrusted", f"{OVERLAY_TRUST_PATH} is not a root-owned file")
+    try:
+        policy = json.loads(OVERLAY_TRUST_PATH.read_text(encoding="utf-8"))
+        underlays = set(policy["underlays"])
+        networks = [ipaddress.IPv4Network(item) for item in policy["peers"]]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise _OverlayError("untrusted", f"{OVERLAY_TRUST_PATH} is malformed") from exc
+    if spec.underlay not in underlays:
+        raise _OverlayError("untrusted", f"underlay {spec.underlay} is not allowed on this host")
+    for address in sorted({spec.local, *spec.peers}):
+        if not any(ipaddress.IPv4Address(address) in network for network in networks):
+            raise _OverlayError("untrusted", f"address {address} is not an allowed overlay peer")
+
+
+# -- kernel queries and edits ------------------------------------------------
+
+
+def _query(argv: list[str], *, missing_ok: bool = False) -> list[dict]:
+    """Run an iproute2 ``-j`` query; ``[]`` for an absent device when allowed."""
+    proc = _run_capture(argv)
+    if proc.returncode != 0:
+        if missing_ok and "does not exist" in (proc.stderr or ""):
+            return []
+        raise _OverlayError("failed", (proc.stderr or "").strip()[:512] or "host query failed")
+    try:
+        data = json.loads(RE_FAN_MAP_NOISE.sub(r"\1", proc.stdout or "[]"))
+    except ValueError as exc:
+        raise _OverlayError("failed", "host query returned invalid JSON") from exc
+    if not isinstance(data, list):
+        raise _OverlayError("failed", "host query returned an unexpected shape")
+    return [item for item in data if isinstance(item, dict) and item]
+
+
+def _link_show(name: str) -> dict | None:
+    found = _query([IP_BIN, "-j", "-d", "link", "show", "dev", name], missing_ok=True)
+    return found[0] if found else None
+
+
+def _bridge_addresses(name: str) -> list[str]:
+    found = _query([IP_BIN, "-j", "-4", "addr", "show", "dev", name], missing_ok=True)
+    return [
+        f"{info['local']}/{info.get('prefixlen')}"
+        for item in found
+        for info in item.get("addr_info") or []
+        if info.get("local")
+    ]
+
+
+def _mutate(*argv: str) -> None:
+    proc = _run_capture(list(argv))
+    if proc.returncode != 0:
+        raise _OverlayError("failed", (proc.stderr or "").strip()[:512] or "host command failed")
+
+
+def _link_kind(link: Mapping) -> str | None:
+    return (link.get("linkinfo") or {}).get("info_kind")
+
+
+def _vxlan_data(link: Mapping) -> Mapping:
+    return (link.get("linkinfo") or {}).get("info_data") or {}
+
+
+def _link_is_up(link: Mapping) -> bool:
+    return "UP" in (link.get("flags") or [])
+
+
+def _ipv6_setting(name: str) -> Path | None:
+    """``disable_ipv6`` of a link, or ``None`` on a host without IPv6."""
+    return IPV6_CONF_ROOT / name / "disable_ipv6" if IPV6_CONF_ROOT.is_dir() else None
+
+
+def _set_ipv6_disabled(name: str, value: str) -> None:
+    path = _ipv6_setting(name)
+    # A link with an MTU below 1280 has no IPv6 settings, and no IPv6.
+    if path is not None and path.parent.is_dir():
+        path.write_text(f"{value}\n")
+
+
+def _clear_alias(name: str) -> None:
+    """Remove an interface alias; iproute2 cannot send the empty value."""
+    (SYSFS_NET_ROOT / name / "ifalias").write_text("\n")
+
+
+def _underlay_state(underlay: str, local: str, mtu: int) -> tuple[int | None, tuple[str, str] | None]:
+    """``(underlay MTU, problem)`` where a problem is ``(kind, message)``."""
+    link = _link_show(underlay)
+    if link is None:
+        return None, ("underlay", f"underlay interface {underlay} does not exist")
+    underlay_mtu = int(link.get("mtu") or 0)
+    if not _link_is_up(link) or link.get("operstate") == "DOWN":
+        return underlay_mtu, ("underlay", f"underlay interface {underlay} is down")
+    addresses = _query([IP_BIN, "-j", "-4", "addr", "show", "dev", underlay], missing_ok=True)
+    if not any(
+        info.get("local") == local for item in addresses for info in item.get("addr_info") or []
+    ):
+        return underlay_mtu, ("underlay", f"{local} is not assigned to {underlay}")
+    if underlay_mtu < mtu + OVERLAY_OVERHEAD:
+        return underlay_mtu, (
+            "mtu",
+            f"underlay MTU {underlay_mtu} cannot carry guest MTU {mtu} "
+            f"plus {OVERLAY_OVERHEAD} bytes of VXLAN and VLAN overhead",
+        )
+    return underlay_mtu, None
+
+
+def _vxlan_matches(link: Mapping, underlay: str, local: str) -> bool:
+    data = _vxlan_data(link)
+    return (
+        data.get("local") == local
+        and data.get("link") == underlay
+        and data.get("port") == OVERLAY_PORT
+    )
+
+
+def _fdb_entries(device: str) -> list[tuple[str, str]]:
+    """``(mac, destination)`` of every remote entry on a VXLAN device."""
+    return [
+        (str(item.get("mac") or ""), str(item["dst"]))
+        for item in _query([BRIDGE_BIN, "-j", "fdb", "show", "dev", device])
+        if item.get("dst")
+    ]
+
+
+def _flood_peers(device: str) -> set[str]:
+    return {dst for mac, dst in _fdb_entries(device) if mac == ZERO_MAC}
+
+
+def _reconcile_fdb(device: str, peers: set[str]) -> None:
+    present: set[str] = set()
+    for mac, dst in _fdb_entries(device):
+        if mac == ZERO_MAC and dst in peers:
+            present.add(dst)
+            continue
+        if dst in peers:
+            continue  # a learned address behind a current peer
+        if mac != ZERO_MAC and not RE_MAC.match(mac):
+            raise _OverlayError("failed", "unexpected forwarding entry")
+        proc = _run_capture([BRIDGE_BIN, "fdb", "del", mac, "dev", device, "dst", dst, "self"])
+        # A learned entry can age out between the listing and its removal.
+        if proc.returncode != 0 and "No such file" not in (proc.stderr or ""):
+            raise _OverlayError("failed", (proc.stderr or "").strip()[:512] or "FDB removal failed")
+    for peer in sorted(peers - present):
+        _mutate(BRIDGE_BIN, "fdb", "append", ZERO_MAC, "dev", device, "dst", peer, "self", "permanent")
+
+
+# -- packet filters ----------------------------------------------------------
+
+
+def _nft_apply(lines: Sequence[str]) -> None:
+    if _run_input([NFT_BIN, "-f", "-"], "\n".join([*lines, ""])) != 0:
+        raise _OverlayError("failed", "could not install the overlay packet filter")
+
+
+def _nft_listing(family: str, table: str, chain: str) -> str | None:
+    proc = _run_capture([NFT_BIN, "list", "chain", family, table, chain])
+    return (proc.stdout or "") if proc.returncode == 0 else None
+
+
+def _overlay_guard_apply(spec: argparse.Namespace, service: str) -> None:
+    """Isolate the host from the segment, opening only what its service needs.
+
+    Without a service nothing from the bridge reaches the host (IPv4, IPv6 and
+    routed traffic alike); bridged frames between guests are never filtered.
+    """
+    bridge = spec.bridge
+    table = f"inet {OVERLAY_GUARD_TABLE}"
+    chain_in, chain_fwd = _guard_chains(bridge)
+    quoted = f'"{bridge}"'
+    inbound = f"add rule {table} {chain_in} iifname {quoted}"
+    forward = f"add rule {table} {chain_fwd}"
+    lines = [
+        f"add table {table}",
+        f"add chain {table} {chain_in} {{ type filter hook input priority {GUARD_PRIORITY}; policy accept; }}",
+        f"add chain {table} {chain_fwd} {{ type filter hook forward priority {GUARD_PRIORITY}; policy accept; }}",
+        f"flush chain {table} {chain_in}",
+        f"flush chain {table} {chain_fwd}",
+    ]
+    if service != "none":
+        lines += [
+            f"{inbound} meta nfproto ipv4 udp sport 68 udp dport 67 accept",
+            f"{inbound} icmp type echo-reply accept",
+        ]
+    if service == "nat" and spec.gateway:
+        lines.append(f"{inbound} ip daddr {spec.gateway} icmp type echo-request accept")
+    lines += [f"{inbound} drop", f"{forward} iifname {quoted} oifname {quoted} accept"]
+    if service == "nat" and spec.egress and spec.cidr:
+        lines += [
+            f'{forward} iifname {quoted} oifname "{spec.egress}" ip saddr {spec.cidr} accept',
+            f'{forward} iifname "{spec.egress}" oifname {quoted} ip daddr {spec.cidr} '
+            "ct state established,related accept",
+        ]
+    lines += [f"{forward} iifname {quoted} drop", f"{forward} oifname {quoted} drop"]
+    _nft_apply(lines)
+    _set_ipv6_disabled(bridge, "1")
+    if _set_arp_ignore(bridge, "8" if service == "none" else "1", missing_ok=False) != 0:
+        raise _OverlayError("failed", f"could not restrict ARP on {bridge}")
+
+
+def _filter_chain(vni: int) -> str:
+    return f"vx{vni}"
+
+
+def _filter_signature(spec: argparse.Namespace) -> str:
+    text = " ".join([str(spec.vni), spec.underlay, spec.local, *sorted(spec.peers)])
+    return hashlib.sha256(text.encode()).hexdigest()[:32]
+
+
+def _overlay_filter_apply(spec: argparse.Namespace) -> None:
+    """Accept this VNI only from current peers, on the underlay, to this host.
+
+    An unchanged chain is left alone so its per-peer packet counters, which
+    prove that encapsulated traffic arrives, keep counting.
+    """
+    chain = _filter_chain(spec.vni)
+    signature = _filter_signature(spec)
+    listing = _nft_listing("inet", OVERLAY_GUARD_TABLE, chain)
+    if listing is not None and f'"nova-ve sig {signature}"' in listing:
+        return
+    table = f"inet {OVERLAY_GUARD_TABLE}"
+    # VXLAN header: the VNI is the 24 bits that follow UDP (8 bytes) and flags (4).
+    match = f"udp dport {OVERLAY_PORT} @th,96,24 {spec.vni}"
+    lines = [
+        f"add table {table}",
+        f"add chain {table} {chain} {{ type filter hook input priority {GUARD_PRIORITY}; policy accept; }}",
+        f"flush chain {table} {chain}",
+    ]
+    for peer in sorted(spec.peers):
+        lines.append(
+            f'add rule {table} {chain} iifname "{spec.underlay}" ip saddr {peer} '
+            f'ip daddr {spec.local} {match} counter accept comment "nova-ve peer {peer}"'
+        )
+    lines.append(f'add rule {table} {chain} {match} drop comment "nova-ve sig {signature}"')
+    _nft_apply(lines)
+
+
+def _filter_counters(listing: str) -> dict[str, int]:
+    counters: dict[str, int] = {}
+    for line in listing.splitlines():
+        found = re.search(r'counter packets ([0-9]+) .*comment "nova-ve peer ([0-9.]+)"', line)
+        if found:
+            counters[found.group(2)] = int(found.group(1))
+    return counters
+
+
+def _overlay_chains_remove(chains: Sequence[str]) -> None:
+    table = f"inet {OVERLAY_GUARD_TABLE}"
+    for chain in chains:
+        if _nft_listing("inet", OVERLAY_GUARD_TABLE, chain) is None:
+            continue
+        _nft_apply([f"flush chain {table} {chain}", f"delete chain {table} {chain}"])
+
+
+# -- managed service state ---------------------------------------------------
+
+
+def _nat_facts(bridge: str) -> dict | None:
+    listing = _nft_listing("ip", "nova_ve", _nat_chain_name(bridge))
+    if listing is None:
+        return None
+    cidr = re.search(r"ip saddr (\S+)", listing)
+    egress = re.search(r'oifname "?([^"\s]+)"?', listing)
+    masquerade = "masquerade" in listing
+    return {
+        "cidr": cidr.group(1) if cidr and masquerade else None,
+        "egress": egress.group(1) if egress and masquerade else None,
+    }
+
+
+def _forward_facts(bridge: str) -> list[dict]:
+    listings = (
+        _nft_listing("ip", "filter", "DOCKER-USER"),
+        _nft_listing("ip", "nova_ve_filter", _forward_chain_name(bridge)),
+    )
+    rules: list[dict] = []
+    for line in "\n".join(item for item in listings if item).splitlines():
+        for direction, device, field in (("out", "oifname", "saddr"), ("in", "iifname", "daddr")):
+            if f'comment "nova-ve {bridge} forward-{direction}"' not in line:
+                continue
+            egress = re.search(rf'{device} "?([^"\s]+)"?', line)
+            cidr = re.search(rf"ip {field} (\S+)", line)
+            rules.append({
+                "direction": direction,
+                "egress": egress.group(1) if egress else None,
+                "cidr": cidr.group(1) if cidr else None,
+            })
+    return rules
+
+
+def _service_facts(bridge: str) -> dict:
+    """What the kernel and process table say this host serves on ``bridge``."""
+    try:
+        text = _dnsmasq_paths(bridge)[0].read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    advertised = re.search(r"^dhcp-option=26,([0-9]+)$", text, re.M)
+    try:
+        forwarding = IP_FORWARD_PATH.read_text().strip() == "1"
+    except OSError:
+        forwarding = False
+    return {
+        "addresses": _bridge_addresses(bridge),
+        "dhcp": bool(_dnsmasq_candidates(_dnsmasq_config_arguments(bridge))),
+        "dhcp_mtu": int(advertised.group(1)) if advertised else None,
+        "nat": _nat_facts(bridge),
+        "forward": _forward_facts(bridge),
+        "ip_forward": forwarding,
+    }
+
+
+def _clear_services(bridge: str, keep: str, address: str | None) -> None:
+    """Remove the L3 state this host must not have, judged from the host itself.
+
+    ``keep`` is the service this host still owns on ``bridge`` and ``address``
+    its only allowed IPv4 address. Nothing is derived from saved settings, so
+    state left by an older configuration is found too. The standalone guard
+    comes off only after the addresses are verifiably gone.
+    """
+    if keep == "none":
+        with _dnsmasq_turn():
+            if not _dnsmasq_stop_bridge(bridge):
+                raise _OverlayError("service", f"could not stop the DHCP server on {bridge}")
+            _remove_pidfiles(bridge)
+    if keep != "nat":
+        arguments = argparse.Namespace(bridge=bridge, cidr=None, egress_iface=None)
+        if cmd_nat_remove(arguments) != 0 or cmd_forward_remove(arguments) != 0:
+            raise _OverlayError("service", f"could not remove NAT rules of {bridge}")
+        if _nat_facts(bridge) is not None or _forward_facts(bridge):
+            raise _OverlayError("service", f"NAT rules of {bridge} are still present")
+    for current in _bridge_addresses(bridge):
+        if current != address:
+            # Removing a primary address may already have taken its secondaries.
+            _run_capture([IP_BIN, "addr", "del", current, "dev", bridge])
+    stale = [item for item in _bridge_addresses(bridge) if item != address]
+    if stale:
+        raise _OverlayError("service", f"{bridge} still carries {', '.join(stale)}")
+    if keep != "dhcp" and _guard_locked(_guard_remove, bridge) != 0:
+        raise _OverlayError("service", f"could not remove the DHCP guard of {bridge}")
+
+
+# -- overlay verbs -----------------------------------------------------------
+
+
+def _overlay_preflight(bridge: str, vni: int, tag: str, underlay: str, local: str) -> tuple[dict | None, dict | None]:
+    """Refuse every collision before anything on the host changes."""
+    device = _vxlan_name(vni)
+    master = _link_show(bridge)
+    if master is not None:
+        if _link_kind(master) != "bridge":
+            raise _OverlayError("conflict", f"{bridge} exists and is not a bridge")
+        if master.get("ifalias") not in (None, "", tag):
+            raise _OverlayError("conflict", f"bridge {bridge} belongs to another network")
+    tunnel = _link_show(device)
+    if tunnel is not None:
+        if _link_kind(tunnel) != "vxlan" or _vxlan_data(tunnel).get("id") != vni:
+            raise _OverlayError("conflict", f"{device} exists and is not the VXLAN device for VNI {vni}")
+        if tunnel.get("master") not in (None, bridge):
+            raise _OverlayError("conflict", f"VNI {vni} is attached to another bridge")
+        alias = tunnel.get("ifalias")
+        # Without an alias only an interrupted create of this very device is adopted.
+        if alias not in (None, "", tag) or (not alias and not _vxlan_matches(tunnel, underlay, local)):
+            raise _OverlayError("conflict", f"VNI {vni} belongs to another network")
+    for other in _query([IP_BIN, "-j", "-d", "link", "show", "type", "vxlan"]):
+        if other.get("ifname") != device and _vxlan_data(other).get("id") == vni:
+            raise _OverlayError("conflict", f"VNI {vni} is already used by {other.get('ifname')}")
+    if master is not None:
+        for port in _query([IP_BIN, "-j", "-d", "link", "show", "master", bridge]):
+            if port.get("ifname") != device and (
+                _link_kind(port) == "vxlan" or str(port.get("ifname", "")).startswith("novx")
+            ):
+                raise _OverlayError("conflict", f"bridge {bridge} already carries another VXLAN device")
+    return master, tunnel
+
+
+def _vxlan_add(device: str, vni: int, local: str, underlay: str, port: int) -> None:
+    _mutate(
+        IP_BIN, "link", "add", device, "type", "vxlan", "id", str(vni),
+        "local", local, "dev", underlay, "dstport", str(port),
+    )
+
+
+def _restore_standalone(bridge: str, mtu: int) -> None:
+    """Return a converted bridge to standalone use; it carries no address."""
+    _clear_alias(bridge)
+    _mutate(IP_BIN, "link", "set", "dev", bridge, "mtu", str(mtu))
+    _set_ipv6_disabled(bridge, "0")
+    _set_arp_ignore(bridge, "0", missing_ok=True)
+    _overlay_chains_remove(_guard_chains(bridge))
+
+
+def _overlay_ensure(spec: argparse.Namespace) -> None:
+    """Converge local state first; the tunnel only runs on a sound underlay."""
+    device = _vxlan_name(spec.vni)
+    tag = OVERLAY_ALIAS_PREFIX + spec.owner
+    record = _require_fence(spec, ("active",))
+    if record["service"] != spec.service or record.get("mtu") != spec.mtu:
+        raise _OverlayError("stale", "service or MTU differs from the fenced desired state")
+    _check_trust(spec)
+    _, problem = _underlay_state(spec.underlay, spec.local, spec.mtu)
+    master, tunnel = _overlay_preflight(spec.bridge, spec.vni, tag, spec.underlay, spec.local)
+    converting = master is not None and not master.get("ifalias")
+    created: list[str] = []
+    replaced: Mapping | None = None
+    try:
+        if master is None:
+            _mutate(IP_BIN, "link", "add", spec.bridge, "type", "bridge")
+            created.append(spec.bridge)
+        _mutate(IP_BIN, "link", "set", "dev", spec.bridge, "alias", tag)
+        # Isolation and cleanup come before anything can join the segment.
+        _overlay_guard_apply(spec, spec.service)
+        try:
+            _clear_services(spec.bridge, spec.service, spec.address)
+        except _OverlayError:
+            if tunnel is not None:
+                _run_capture([IP_BIN, "link", "del", device])
+            raise
+        _overlay_filter_apply(spec)
+        # An explicit bridge MTU stays put when 1500-byte guest ports join.
+        if problem:
+            # Local guests and services keep working; the tunnel waits.
+            _mutate(IP_BIN, "link", "set", "dev", spec.bridge, "mtu", str(spec.mtu))
+            _mutate(IP_BIN, "link", "set", spec.bridge, "up")
+            if tunnel is not None:
+                _mutate(IP_BIN, "link", "set", device, "down")
+                _reconcile_fdb(device, spec.peers)
+            return
+        if tunnel is not None and not _vxlan_matches(tunnel, spec.underlay, spec.local):
+            _mutate(IP_BIN, "link", "del", device)  # our own device, with a stale underlay
+            replaced, tunnel = tunnel, None
+        if tunnel is None:
+            _vxlan_add(device, spec.vni, spec.local, spec.underlay, OVERLAY_PORT)
+            created.append(device)
+        _mutate(IP_BIN, "link", "set", "dev", device, "alias", tag)
+        _set_ipv6_disabled(device, "1")
+        _mutate(IP_BIN, "link", "set", "dev", device, "mtu", str(spec.mtu))
+        _mutate(IP_BIN, "link", "set", device, "master", spec.bridge)
+        _mutate(IP_BIN, "link", "set", "dev", spec.bridge, "mtu", str(spec.mtu))
+        # Peers go in before the device comes up; stale ones never carry a frame.
+        _reconcile_fdb(device, spec.peers)
+        _mutate(IP_BIN, "link", "set", spec.bridge, "up")
+        _mutate(IP_BIN, "link", "set", device, "up")
+    except (_OverlayError, OSError) as exc:
+        # Undo what this call created; existing devices keep forwarding.
+        for name in reversed(created):
+            _run_capture([IP_BIN, "link", "del", name])
+        if replaced is not None:
+            _restore_tunnel(device, spec.bridge, replaced)
+        # A failed conversion leaves the standalone bridge as it was found,
+        # unless old services could not be removed: then it stays isolated.
+        if converting and getattr(exc, "kind", None) != "service":
+            try:
+                _restore_standalone(spec.bridge, int(master.get("mtu") or 1500))
+            except (_OverlayError, OSError) as restore:
+                print(f"could not restore {spec.bridge}: {restore}", file=sys.stderr)
+        raise
+
+
+def _restore_tunnel(device: str, bridge: str, old: Mapping) -> None:
+    """Best effort: put a replaced VXLAN device back; its peers follow on retry."""
+    data = _vxlan_data(old)
+    try:
+        _run_capture([IP_BIN, "link", "del", device])
+        _vxlan_add(device, int(data["id"]), str(data["local"]), str(data["link"]), int(data["port"]))
+        if old.get("ifalias"):
+            _mutate(IP_BIN, "link", "set", "dev", device, "alias", str(old["ifalias"]))
+        _mutate(IP_BIN, "link", "set", "dev", device, "mtu", str(old["mtu"]))
+        _mutate(IP_BIN, "link", "set", device, "master", bridge)
+        if _link_is_up(old):
+            _mutate(IP_BIN, "link", "set", device, "up")
+    except (_OverlayError, KeyError, ValueError, TypeError) as exc:
+        print(f"could not restore {device}: {exc}", file=sys.stderr)
+
+
+def _overlay_status(spec: argparse.Namespace) -> dict:
+    """Compare the host with the desired overlay without changing anything."""
+    device = _vxlan_name(spec.vni)
+    tag = OVERLAY_ALIAS_PREFIX + spec.owner
+    underlay_mtu, problem = _underlay_state(spec.underlay, spec.local, spec.mtu)
+    issues = [problem[1]] if problem else []
+    record = _read_record(spec.bridge)
+    try:
+        _require_fence(spec, ("active",))
+    except _OverlayError as exc:
+        issues.append(str(exc))
+    master = _link_show(spec.bridge)
+    tunnel = _link_show(device)
+    peers: set[str] = set()
+    for name, link, kind in ((spec.bridge, master, "bridge"), (device, tunnel, "vxlan")):
+        if link is None:
+            issues.append(f"{name} is absent")
+            continue
+        if _link_kind(link) != kind or link.get("ifalias") != tag:
+            issues.append(f"{name} is not owned by this network")
+        if not _link_is_up(link):
+            issues.append(f"{name} is down")
+        if link.get("mtu") != spec.mtu:
+            issues.append(f"{name} MTU is {link.get('mtu')}, expected {spec.mtu}")
+    if tunnel is not None and _link_kind(tunnel) == "vxlan":
+        if tunnel.get("master") != spec.bridge:
+            issues.append(f"{device} is not attached to {spec.bridge}")
+        if _vxlan_data(tunnel).get("id") != spec.vni or not _vxlan_matches(tunnel, spec.underlay, spec.local):
+            issues.append(f"{device} settings differ from the desired overlay")
+        peers = _flood_peers(device)
+        if peers != spec.peers:
+            issues.append("peer forwarding entries differ from the desired membership")
+    if master is not None:
+        inbound = _nft_listing("inet", OVERLAY_GUARD_TABLE, _guard_chains(spec.bridge)[0])
+        forward = _nft_listing("inet", OVERLAY_GUARD_TABLE, _guard_chains(spec.bridge)[1])
+        if inbound is None or forward is None or " drop" not in inbound or " drop" not in forward:
+            issues.append(f"host isolation rules of {spec.bridge} are missing")
+        ipv6 = _ipv6_setting(spec.bridge)
+        if ipv6 is not None and ipv6.exists() and ipv6.read_text().strip() != "1":
+            issues.append(f"IPv6 is enabled on {spec.bridge}")
+        try:
+            arp = (IPV4_CONF_ROOT / spec.bridge / "arp_ignore").read_text().strip()
+        except OSError:
+            arp = ""
+        if arp != ("8" if spec.service == "none" else "1"):
+            issues.append(f"ARP on {spec.bridge} is not restricted")
+    listing = _nft_listing("inet", OVERLAY_GUARD_TABLE, _filter_chain(spec.vni))
+    if listing is None or f'"nova-ve sig {_filter_signature(spec)}"' not in listing:
+        issues.append("VXLAN source filter differs from the desired membership")
+    state = "absent" if tunnel is None else "degraded" if issues else "ready"
+    return {
+        "state": state,
+        "issues": issues,
+        "fault": problem[0] if problem else None,
+        "revision": record["revision"] if record else None,
+        "peers": sorted(peers),
+        "received": _filter_counters(listing or ""),
+        "mtu": master.get("mtu") if master else None,
+        "underlay_mtu": underlay_mtu,
+        "host": _service_facts(spec.bridge),
+    }
+
+
+def _overlay_remove(spec: argparse.Namespace) -> dict:
+    """Leave the segment, then remove services; the guard goes last."""
+    device = _vxlan_name(spec.vni)
+    tag = OVERLAY_ALIAS_PREFIX + spec.owner
+    record = _require_fence(spec, ("left", "released"))
+    tunnel = _link_show(device)
+    if tunnel is not None:
+        alias = tunnel.get("ifalias")
+        if (
+            _link_kind(tunnel) != "vxlan"
+            or _vxlan_data(tunnel).get("id") != spec.vni
+            or alias not in (None, "", tag)
+            or (not alias and tunnel.get("master") not in (None, spec.bridge))
+        ):
+            raise _OverlayError("conflict", f"{device} belongs to another network")
+    master = _link_show(spec.bridge)
+    if master is not None:
+        alias = str(master.get("ifalias") or "")
+        if alias.startswith(OVERLAY_ALIAS_PREFIX) and alias != tag:
+            raise _OverlayError("conflict", f"bridge {spec.bridge} belongs to another network")
+    owned = master is not None and master.get("ifalias") == tag
+    removed = False
+    if tunnel is not None:
+        _mutate(IP_BIN, "link", "del", device)
+        removed = True
+    _overlay_chains_remove([_filter_chain(spec.vni)])
+    if owned:
+        spec.gateway = spec.egress = spec.cidr = None
+        _overlay_guard_apply(spec, "none")
+    _clear_services(spec.bridge, "none", None)
+    bridge_removed = restored = False
+    retained = None
+    if master is None:
+        _overlay_chains_remove(_guard_chains(spec.bridge))
+    elif not owned:
+        retained = "not_owned"
+    else:
+        ports = _query([IP_BIN, "-j", "link", "show", "master", spec.bridge])
+        if spec.delete_bridge and not ports:
+            _mutate(IP_BIN, "link", "del", spec.bridge)
+            _overlay_chains_remove(_guard_chains(spec.bridge))
+            bridge_removed = True
+        else:
+            retained = "ports_attached" if ports else "not_requested"
+            if record["state"] == "released":
+                _restore_standalone(spec.bridge, 1500)
+                restored = True
+    return {
+        "vxlan_removed": removed,
+        "bridge_removed": bridge_removed,
+        "bridge_restored": restored,
+        "bridge_retained_reason": retained,
+    }
+
+
+def _overlay_spec(args: argparse.Namespace) -> argparse.Namespace:
+    """Validate the whole desired state before any subprocess runs."""
+    local = validate_unicast_ipv4(args.local_ip, label="local_ip")
+    if len(args.peer) > OVERLAY_MAX_PEERS:
+        raise _ValidationError("too many peers")
+    peers = {validate_unicast_ipv4(peer, label="peer") for peer in args.peer}
+    if local in peers:
+        raise _ValidationError("peer==local_ip")
+    return argparse.Namespace(
+        bridge=validate_network_bridge_name(args.bridge),
+        vni=validate_vni(args.vni),
+        owner=_check_regex(args.owner, RE_OVERLAY_OWNER, "owner"),
+        mtu=validate_overlay_mtu(args.mtu),
+        underlay=validate_underlay_iface(args.underlay_iface),
+        local=local,
+        peers=peers,
+        revision=validate_revision(args.revision),
+        service=args.service,
+        address=validate_cidr(args.address) if args.address else None,
+        gateway=validate_ipv4(args.gateway, label="gateway") if args.gateway else None,
+        cidr=validate_network_cidr(args.cidr) if args.cidr else None,
+        egress=validate_underlay_iface(args.egress) if args.egress else None,
+    )
+
+
+def _overlay_command(action: Callable[[], dict], *, lock: bool = True) -> int:
+    try:
+        if lock:
+            with _overlay_lock():
+                result = action()
+        else:
+            result = action()
+    except _OverlayError as exc:
+        print(f"overlay {exc.kind}: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"overlay failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+def cmd_overlay_fence(args: argparse.Namespace) -> int:
+    spec = argparse.Namespace(
+        bridge=validate_network_bridge_name(args.bridge),
+        vni=validate_vni(args.vni),
+        owner=_check_regex(args.owner, RE_OVERLAY_OWNER, "owner"),
+        revision=validate_revision(args.revision),
+        state=args.state,
+        service=args.service,
+        mtu=validate_overlay_mtu(args.mtu) if args.mtu is not None else None,
+        digest=_check_regex(args.digest, RE_DIGEST, "digest"),
+    )
+    if spec.state == "active" and spec.mtu is None:
+        raise _ValidationError("mtu")
+    return _overlay_command(lambda: _overlay_fence(spec))
+
+
+def cmd_overlay_ensure(args: argparse.Namespace) -> int:
+    spec = _overlay_spec(args)
+
+    def action() -> dict:
+        _overlay_ensure(spec)
+        return _overlay_status(spec)
+
+    return _overlay_command(action)
+
+
+def cmd_overlay_status(args: argparse.Namespace) -> int:
+    spec = _overlay_spec(args)
+    return _overlay_command(lambda: _overlay_status(spec), lock=False)
+
+
+def cmd_overlay_remove(args: argparse.Namespace) -> int:
+    spec = argparse.Namespace(
+        bridge=validate_network_bridge_name(args.bridge),
+        vni=validate_vni(args.vni),
+        owner=_check_regex(args.owner, RE_OVERLAY_OWNER, "owner"),
+        revision=validate_revision(args.revision),
+        delete_bridge=args.delete_bridge,
+    )
+    return _overlay_command(lambda: _overlay_remove(spec))
+
+
+def cmd_overlay_version(args: argparse.Namespace) -> int:
+    """Report overlay support without touching host state."""
+    print("vxlan-v2")
+    return 0
 
 
 def _write_private_file(
@@ -1348,6 +2304,18 @@ def _dnsmasq_options(gateway: str, dhcp_start: str, dhcp_end: str, *, no_router:
     ]
 
 
+def _overlay_mtu_option(bridge: str) -> list[str]:
+    """DHCP option 26 for an overlay bridge below 1500; nothing for other bridges."""
+    try:
+        alias = (SYSFS_NET_ROOT / bridge / "ifalias").read_text().strip()
+        mtu = int((SYSFS_NET_ROOT / bridge / "mtu").read_text().strip())
+    except (OSError, ValueError):
+        return []
+    if alias.startswith(OVERLAY_ALIAS_PREFIX) and OVERLAY_MIN_MTU <= mtu < 1500:
+        return [f"dhcp-option=26,{mtu}"]
+    return []
+
+
 def _write_dnsmasq_conf(
     conf: Path,
     pidfile: Path,
@@ -1370,6 +2338,7 @@ def _write_dnsmasq_conf(
                 "port=0",
                 f"user={DNSMASQ_USER}",
                 *_dnsmasq_options(gateway, dhcp_start, dhcp_end, no_router=no_router),
+                *_overlay_mtu_option(bridge),
                 f"dhcp-leasefile={leases}",
                 f"pid-file={pidfile}",
                 "",
@@ -1495,6 +2464,26 @@ def _finish_legacy_leases(bridge: str) -> None:
     note.unlink(missing_ok=True)
 
 
+@contextmanager
+def _dnsmasq_turn():
+    """Concurrent starts and stops take turns, so a bridge ends with one server.
+
+    The lock file lives in the dnsmasq tree and is only made once that tree
+    passed the trust check; a refused tree is left untouched, and stopping a
+    server there still works.
+    """
+    try:
+        _check_dnsmasq_root()
+        trusted = DNSMASQ_ROOT.is_dir()
+    except OSError:
+        trusted = False
+    if not trusted:
+        yield
+        return
+    with _root_lock(DNSMASQ_ROOT / ".lock"):
+        yield
+
+
 def cmd_dnsmasq_start(args: argparse.Namespace) -> int:
     no_router = bool(getattr(args, "no_router", False))
     bridge = (validate_network_bridge_name if no_router else validate_bridge_name)(args.bridge)
@@ -1522,6 +2511,28 @@ def cmd_dnsmasq_start(args: argparse.Namespace) -> int:
         print(exc, file=sys.stderr)
         return 1
 
+    def replace() -> int:
+        with _dnsmasq_turn():
+            return _dnsmasq_replace(
+                bridge, gateway, dhcp_start, dhcp_end, no_router, executable, allowed_uids
+            )
+
+    try:
+        return _gated(bridge, args.revision, ("dhcp",) if no_router else ("nat",), replace)
+    except OSError as exc:
+        print(f"dnsmasq operation failed for {bridge}: {exc}", file=sys.stderr)
+        return 1
+
+
+def _dnsmasq_replace(
+    bridge: str,
+    gateway: str,
+    dhcp_start: str,
+    dhcp_end: str,
+    no_router: bool,
+    executable: Path,
+    allowed_uids: set[int],
+) -> int:
     if not _dnsmasq_stop_bridge(bridge):
         return 1
     _remove_pidfiles(bridge)
@@ -1556,11 +2567,17 @@ def cmd_dnsmasq_start(args: argparse.Namespace) -> int:
 
 def cmd_dnsmasq_stop(args: argparse.Namespace) -> int:
     bridge = validate_bridge_name(args.bridge)
-    if not _dnsmasq_stop_bridge(bridge):
+
+    try:
+        with _dnsmasq_turn():
+            if not _dnsmasq_stop_bridge(bridge):
+                return 1
+            # The server is gone either way; a tree the helper refuses still
+            # needs an operator, so the verb must not look like a clean stop.
+            return 0 if _remove_pidfiles(bridge) else 1
+    except OSError as exc:
+        print(f"dnsmasq operation failed for {bridge}: {exc}", file=sys.stderr)
         return 1
-    # The server is gone either way; a tree the helper refuses still needs
-    # an operator, so the verb must not look like a clean stop.
-    return 0 if _remove_pidfiles(bridge) else 1
 
 
 def cmd_dnsmasq_layout_version(args: argparse.Namespace) -> int:
@@ -1592,6 +2609,14 @@ def cmd_addr_up_in_netns(args: argparse.Namespace) -> int:
     pid = authorize_pid(args.pid)
     iface = validate_netns_iface(args.iface)
     return _nsenter_ip_netns(pid, "link", "set", iface, "up")
+
+
+def cmd_link_mtu_in_netns(args: argparse.Namespace) -> int:
+    """Set a container interface's MTU to a cross-host network's guest MTU."""
+    pid = authorize_pid(args.pid)
+    iface = validate_netns_iface(args.iface)
+    mtu = validate_overlay_mtu(args.mtu)
+    return _nsenter_ip_netns(pid, "link", "set", "dev", iface, "mtu", str(mtu))
 
 
 def cmd_list_ipv4_addrs(args: argparse.Namespace) -> int:
@@ -1824,6 +2849,12 @@ VERB_TABLE: Mapping[str, Callable[[argparse.Namespace], int]] = {
     "addr-up-in-netns": cmd_addr_up_in_netns,
     "list-ipv4-addrs": cmd_list_ipv4_addrs,
     "read-iface-mac": cmd_read_iface_mac,
+    "overlay-version": cmd_overlay_version,
+    "overlay-fence": cmd_overlay_fence,
+    "link-mtu-in-netns": cmd_link_mtu_in_netns,
+    "overlay-ensure": cmd_overlay_ensure,
+    "overlay-status": cmd_overlay_status,
+    "overlay-remove": cmd_overlay_remove,
     "console-proxy-start": cmd_console_proxy_start,
     "console-proxy-stop": cmd_console_proxy_stop,
     "qemu-process-signal": cmd_qemu_process_signal,
@@ -2002,6 +3033,46 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("pid")
     p.add_argument("signal", choices=("term", "kill"))
+
+    sub.add_parser("overlay-version", help="report the supported overlay layout")
+
+    p = sub.add_parser("overlay-fence", help="record the newest desired revision of a network")
+    for name in ("bridge", "vni", "owner"):
+        p.add_argument(name)
+    p.add_argument("--revision", required=True)
+    p.add_argument("--state", required=True, choices=OVERLAY_STATES)
+    p.add_argument("--service", default="none", choices=OVERLAY_SERVICES)
+    p.add_argument("--mtu", default=None)
+    p.add_argument("--digest", default="")
+
+    for verb, text in (
+        ("overlay-ensure", "converge a bridge, its guard, VXLAN device and peers"),
+        ("overlay-status", "compare the host with a desired overlay (read-only)"),
+    ):
+        p = sub.add_parser(verb, help=text)
+        for name in ("bridge", "vni", "owner", "mtu", "underlay_iface", "local_ip"):
+            p.add_argument(name)
+        p.add_argument("--peer", action="append", default=[], help="peer IPv4 (repeatable)")
+        p.add_argument("--revision", required=True)
+        p.add_argument("--service", default="none", choices=OVERLAY_SERVICES)
+        for name in ("--address", "--gateway", "--cidr", "--egress"):
+            p.add_argument(name, default=None)
+
+    p = sub.add_parser("overlay-remove", help="detach this host from a network (idempotent)")
+    for name in ("bridge", "vni", "owner"):
+        p.add_argument(name)
+    p.add_argument("--revision", required=True)
+    p.add_argument(
+        "--delete-bridge", action="store_true", help="also delete the owned bridge once it has no ports"
+    )
+
+    p = sub.add_parser("link-mtu-in-netns", help="set a container interface MTU")
+    for name in ("pid", "iface", "mtu"):
+        p.add_argument(name)
+
+    # #436: service verbs on a cross-host bridge must name the current revision.
+    for verb in ("bridge-addr-add", "nat-apply", "forward-apply", "dnsmasq-start"):
+        sub.choices[verb].add_argument("--revision", default=None)
 
     return parser
 

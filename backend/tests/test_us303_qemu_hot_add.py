@@ -1744,3 +1744,29 @@ async def test_us303_link_service_create_link_409_on_mutex_contention(
     finally:
         proceed.set()
         holder.join(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("model", "claim", "expected"),
+    [("virtio-net-pci", 1446, 1446), ("e1000", 1446, None), ("virtio-net-pci", None, None)],
+)
+def test_hot_add_advertises_the_cluster_mtu(
+    monkeypatch, lab_settings, _instance_id, model, claim, expected
+):
+    """#436: only a virtio NIC on a cross-host bridge gets ``host_mtu``."""
+    _patch_host_net(monkeypatch)
+    monkeypatch.setattr(host_net, "cluster_guest_mtu", lambda bridge: claim)
+    _seed_lab(
+        lab_settings.LABS_DIR, "mtu.json",
+        nodes={"1": _qemu_node(1, ethernet=5, qemu_nic=model)}, networks={"1": _network(1)},
+    )
+    service = NodeRuntimeService()
+    _seed_qemu_runtime(service, lab_id="mtu", node_id=1, monkeypatch=monkeypatch)
+    qmp = _FakeQmp()
+    qmp.responses["query-pci"] = _query_pci_response([0, 1, 2, 3])
+    service._qmp_client = qmp
+
+    service.attach_qemu_interface("mtu", 1, 1, 4, bridge_name="novebr0001", nic_model=model)
+
+    added = next(args for _, command, args in qmp.calls if command == "device_add")
+    assert added.get("host_mtu") == expected

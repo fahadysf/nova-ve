@@ -2,10 +2,12 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <script lang="ts">
+  import { onMount } from 'svelte';
   import InfoFields from './InfoFields.svelte';
   import InfoPanel from './InfoPanel.svelte';
   import NetworkInfoContent from './NetworkInfoContent.svelte';
   import { infoPanels, type InfoPanelEntry } from '$lib/stores/infoPanels';
+  import { describePlacement, hostNameFor, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
   import type { NodeData, NetworkData } from '$lib/types';
 
   export let nodesById: Record<string, NodeData> = {};
@@ -13,7 +15,18 @@
   export let labId = '';
   export let zenMode = false;
 
-  function nodeFields(node: NodeData): Array<{ label: string; value: string }> {
+  // #436 — host display names, resolved once for the session. Passed into
+  // nodeFields explicitly so the template expression tracks the map and
+  // re-renders when the prime lands.
+  let hostNames: ReadonlyMap<string, string> = new Map();
+
+  onMount(() => {
+    void primeHostNames().then(() => {
+      hostNames = snapshotHostNames();
+    });
+  });
+
+  function nodeFields(node: NodeData, names: ReadonlyMap<string, string>): Array<{ label: string; value: string }> {
     const runtime = (node as unknown as Record<string, unknown>).runtime as
       | Record<string, unknown>
       | undefined;
@@ -22,6 +35,13 @@
     const ips = Array.isArray(ipsRaw)
       ? (ipsRaw as unknown[]).map((entry) => String(entry)).join(', ')
       : '';
+    const placement = describePlacement(node, names);
+    const assignedHost = node.assigned_host_id
+      ? names.get(node.assigned_host_id) ?? node.assigned_host_id
+      : null;
+    const dataHost = node.data_host_id
+      ? names.get(node.data_host_id) ?? node.data_host_id
+      : null;
     return [
       { label: 'ID', value: String(node.id) },
       { label: 'Type', value: String(node.type ?? '—') },
@@ -31,6 +51,14 @@
       { label: 'CPU', value: `${node.cpu ?? 0} vCPU` },
       { label: 'RAM', value: `${node.ram ?? 0} MB` },
       { label: 'NICs', value: String(node.interfaces?.length ?? node.ethernet ?? 0) },
+      // #436 — controller-owned observed state; `status` may show the last
+      // known value while this says unknown or reserved.
+      ...(node.runtime_state ? [{ label: 'Runtime', value: String(node.runtime_state) }] : []),
+      ...(placement ? [{ label: 'Placement', value: placement }] : []),
+      ...(assignedHost ? [{ label: 'Host', value: assignedHost }] : []),
+      ...(dataHost && (!assignedHost || dataHost !== assignedHost)
+        ? [{ label: 'Data host', value: dataHost }]
+        : []),
       { label: 'Status', value: node.status === 2 ? 'running' : 'stopped' },
       ...(pid != null ? [{ label: 'PID', value: String(pid) }] : []),
       ...(ips ? [{ label: 'IPs', value: ips }] : []),
@@ -76,7 +104,7 @@
         {#if entry.kind === 'node'}
           {@const node = nodesById[String(entry.refId)]}
           {#if node}
-            <InfoFields fields={nodeFields(node)} />
+            <InfoFields fields={nodeFields(node, hostNames)} />
           {:else}
             <div class="text-gray-500">Node no longer exists.</div>
           {/if}

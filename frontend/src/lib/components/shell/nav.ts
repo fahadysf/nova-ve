@@ -11,6 +11,7 @@ import {
   Gauge,
   HardDrive,
   ScrollText,
+  Server,
   Settings,
   Shapes,
   SquareTerminal,
@@ -66,6 +67,8 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     title: 'System',
     adminOnly: true,
     items: [
+      // #436 — multi-host cluster administration (enrollment, maintenance).
+      { label: 'Cluster', href: '/system/cluster', icon: Server },
       { label: 'Status', href: '/system/status', icon: Gauge },
       { label: 'Logs', href: '/system/logs', icon: ScrollText },
       { label: 'Settings', href: '/system/settings', icon: Settings },
