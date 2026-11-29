@@ -11,7 +11,7 @@
   /hosts/{id}/check, /drain, /resume, DELETE /hosts/{id}).
 -->
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { Copy, Check, Plus, RefreshCw } from 'lucide-svelte';
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
   import { ApiError } from '$lib/api';
@@ -261,8 +261,35 @@
   // opened them.
   let drainOpener: HTMLElement | null = null;
   let removeOpener: HTMLElement | null = null;
+  // The opener can be replaced by the action itself (Drain becomes Resume,
+  // a removed host's row disappears). Fall back to the row's primary action,
+  // the row, then the page's Add host button, so focus never drops to body.
+  let drainOpenerHostId: string | null = null;
+  let removeOpenerHostId: string | null = null;
 
-  function focusTrap(node: HTMLElement, opener: HTMLElement | null) {
+  function restoreFocus(opener: HTMLElement | null, hostId: string | null) {
+    // Another dialog took over (confirm -> result): leave focus with it.
+    if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+    if (opener && document.contains(opener)) {
+      opener.focus();
+      return;
+    }
+    const selectors = [
+      hostId && `[data-testid="cluster-host-resume-${hostId}"]`,
+      hostId && `[data-testid="cluster-host-drain-${hostId}"]`,
+      hostId && `[data-testid="cluster-host-${hostId}"]`,
+      '[data-testid="cluster-add-host"]',
+    ].filter((selector): selector is string => Boolean(selector));
+    for (const selector of selectors) {
+      const target = document.querySelector<HTMLElement>(selector);
+      if (target) {
+        target.focus();
+        return;
+      }
+    }
+  }
+
+  function focusTrap(node: HTMLElement, params: { opener: HTMLElement | null; hostId: string | null }) {
     const focusables = () => Array.from(
       node.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')
     );
@@ -271,7 +298,8 @@
     });
     return {
       destroy() {
-        if (opener && document.contains(opener)) opener.focus();
+        // After the DOM update so a swapped control (Resume) already exists.
+        void tick().then(() => restoreFocus(params.opener, params.hostId));
       }
     };
   }
@@ -304,6 +332,7 @@
 
   function openDrain(host: ClusterHost) {
     drainOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    drainOpenerHostId = host.id;
     drainTarget = host;
     drainDetail = null;
     drainDetailError = '';
@@ -359,6 +388,7 @@
 
   function openRemove(host: ClusterHost) {
     removeOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    removeOpenerHostId = host.id;
     removeTarget = host;
     removeDetail = null;
     removeDetailError = '';
@@ -553,6 +583,11 @@
           <div class="mt-1 text-xl font-semibold text-gray-100" data-testid="cluster-kpi-hosts">
             {limit > 0 ? `${hosts.length} / ${limit}` : hosts.length}
           </div>
+          {#if limit > 0}
+            <div class="text-[10px] text-gray-500" data-testid="cluster-kpi-hosts-label">
+              {hosts.length} of {limit} hosts enrolled
+            </div>
+          {/if}
           {#if pendingEnrollments.length > 0}
             <div class="text-[10px] text-gray-500" data-testid="cluster-kpi-pending">
               {pendingEnrollments.length} pending command{pendingEnrollments.length === 1 ? '' : 's'}
@@ -809,7 +844,7 @@
                 {@const resources = host.resources}
                 {@const chip = telemetryChip(host)}
                 {@const runtimes = runtimesLabel(host.capabilities)}
-                <tr class="border-b border-gray-800/60 last:border-0 hover:bg-gray-800/40" data-testid={`cluster-host-${host.id}`}>
+                <tr class="border-b border-gray-800/60 last:border-0 hover:bg-gray-800/40" tabindex="-1" data-testid={`cluster-host-${host.id}`}>
                   <td class="px-5 py-3">
                     <div class="flex items-center gap-1.5 font-medium text-gray-100">
                       {hostDisplayName(host)}
@@ -933,7 +968,7 @@
       tabindex="-1"
       aria-labelledby="cluster-drain-title"
       aria-describedby="cluster-drain-message"
-      use:focusTrap={drainOpener}
+      use:focusTrap={{ opener: drainOpener, hostId: drainOpenerHostId }}
       on:keydown={(event) => trapKeydown(event, () => (drainTarget = null))}
     >
       <h2 id="cluster-drain-title" class="text-sm font-semibold text-gray-100">Drain {hostDisplayName(drainTarget)}?</h2>
@@ -999,7 +1034,7 @@
       aria-modal="true"
       tabindex="-1"
       aria-labelledby="cluster-drain-result-title"
-      use:focusTrap={drainOpener}
+      use:focusTrap={{ opener: drainOpener, hostId: drainOpenerHostId }}
       on:keydown={(event) => trapKeydown(event, () => (drainResult = null))}
     >
       <h2 id="cluster-drain-result-title" class="text-sm font-semibold text-gray-100">
@@ -1042,7 +1077,7 @@
       tabindex="-1"
       aria-labelledby="cluster-remove-title"
       aria-describedby="cluster-remove-message"
-      use:focusTrap={removeOpener}
+      use:focusTrap={{ opener: removeOpener, hostId: removeOpenerHostId }}
       on:keydown={(event) => trapKeydown(event, () => (removeTarget = null))}
     >
       <h2 id="cluster-remove-title" class="text-sm font-semibold text-gray-100">Remove {hostDisplayName(removeTarget)}?</h2>

@@ -182,6 +182,12 @@ describe('System → Cluster page (#436)', () => {
     await waitFor(() => expect(screen.getByTestId('cluster-kpi-hosts')).toBeInTheDocument());
   });
 
+  it('labels the Hosts tile so the fraction is readable', async () => {
+    render(ClusterPage);
+    await screen.findByTestId('cluster-kpi-hosts');
+    expect(screen.getByTestId('cluster-kpi-hosts-label')).toHaveTextContent(/^\s*\d+ of \d+ hosts enrolled\s*$/);
+  });
+
   it('keeps the loaded inventory with a banner when a later poll fails, without toasting', async () => {
     render(ClusterPage);
     await screen.findByTestId('cluster-kpi-hosts');
@@ -291,6 +297,25 @@ describe('System → Cluster page (#436)', () => {
     expect(within(result).getByTestId('cluster-drain-result-dependencies')).toHaveTextContent('Running devices: #3 (a.json)');
     await fireEvent.click(within(result).getByTestId('cluster-drain-result-done'));
     expect(screen.queryByTestId('cluster-drain-result')).toBeNull();
+  });
+
+  it('returns focus to the row after a drain replaced the opener with Resume (F14)', async () => {
+    loadClusterHost.mockResolvedValue({ ...host(), dependencies: null });
+    drainHost.mockResolvedValue({ host: { ...host(), drained: true }, dependencies: null });
+
+    render(ClusterPage);
+    const drain = await screen.findByTestId('cluster-host-drain-host-b');
+    drain.focus();
+    await fireEvent.click(drain);
+    // After the drain the inventory reports the host drained: Drain is gone.
+    loadCluster.mockResolvedValue(status({ hosts: [host({ drained: true })] }));
+    await fireEvent.click(await screen.findByTestId('cluster-drain-confirm-button'));
+
+    const result = await screen.findByTestId('cluster-drain-result');
+    await waitFor(() => expect(screen.queryByTestId('cluster-host-drain-host-b')).toBeNull());
+    await fireEvent.click(within(result).getByTestId('cluster-drain-result-done'));
+
+    await waitFor(() => expect(screen.getByTestId('cluster-host-resume-host-b')).toHaveFocus());
   });
 
   it('a failed dependency lookup shows an error with retry instead of "no dependencies" (F5)', async () => {
