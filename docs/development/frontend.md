@@ -9,19 +9,26 @@ frontend/
 ├── src/
 │   ├── routes/
 │   │   ├── labs/[...id]/+page.svelte    # The lab editor — top bar, canvas, console workspace
-│   │   └── (shell)/                     # Shell-group routes: labs index, profile, admin, library, system settings
+│   │   └── (shell)/                     # App-shell routes (top bar + left nav): labs, manage/{labs,nodes,users},
+│   │                                   #   library/{images,icons,snippets}, system/{status,logs,settings}, profile, admin/docker-images
 │   └── lib/
 │       ├── api.ts                       # Typed wrappers over the backend REST API
 │       ├── components/
+│       │   ├── shell/                   # AppShell.svelte (top bar + left nav), nav.ts (NAV_SECTIONS), PageHeader.svelte
+│       │   ├── canvas/                  # Every editor component (see below)
+│       │   ├── labs/ manage/ profile/ system/   # Per-route components (labs explorer, dialogs, appearance editor, logs)
+│       │   ├── ThemeToggle.svelte       # Quick Dark/Light switch (nav footer + login page)
 │       │   ├── ToastStack.svelte        # Top-level toast renderer
-│       │   ├── NodeConfigModal.svelte   # Add/edit node modal (see canvas/)
-│       │   └── canvas/                  # Every editor component (see below)
-│       ├── stores/                      # Svelte writables (auth/session, labState, ws, info panels, drag state, toasts)
-│       ├── services/                    # Pure-TS helpers (port layout, edge routing, naming, etc.)
+│       │   └── BrandMark.svelte NodeGlyphIcon.svelte DeleteConfirmDialog.svelte
+│       ├── icons/                       # Built-in icon library (glyph names, vendor marks)
+│       ├── stores/                      # Svelte stores (session/auth, labState, labWs, appearance, canvasPrefs, info panels, drag state, toasts)
+│       ├── services/                    # Pure-TS helpers (port layout, edge routing, naming, forms, snippets, wsClient, …)
 │       └── types/                       # Hand-rolled TS types mirroring backend Pydantic models
-├── tests/                               # Vitest unit tests for components + stores
+├── tests/                               # Vitest: components, stores, services; tests/router benches, tests/shell pages; tests/e2e = Playwright
 └── package.json
 ```
+
+The shell navigation is declared once in `src/lib/components/shell/nav.ts` (`NAV_SECTIONS`); add a page there. Sections marked `adminOnly` are hidden from non-administrators.
 
 ## Canvas components
 
@@ -30,8 +37,8 @@ The canvas lives entirely under `src/lib/components/canvas/`. Key files:
 | File | What it does |
 |---|---|
 | `TopologyCanvas.svelte` | Top-level canvas orchestrator. Owns the Svelte Flow viewport, applies layout, drives edges from links. |
-| `CustomNode.svelte` | One node card (Docker / QEMU / IOL). Renders status badge, template, console handle, the bottom-left info `(i)` button, and the opt-in compute-host badge (#436). |
-| `NetworkNode.svelte` | One network pill. Renders count badge and the `(i)` button next to it. |
+| `CustomNode.svelte` | One node card (Docker / QEMU / IOL / Dynamips). Icon glyph or image, status dot, name, the `N NICs · console` subtitle, the hover-revealed Start/Stop control (top-right) and the info `(i)` button (bottom-right). On cluster installs the card also shows the opt-in compute-host badge (#436). |
+| `NetworkNode.svelte` | One network pill. Name + connection count, N + 1 `NetworkPort` slots, the connections frame toggle (`+` / `−`, up to six rows), the shared-network badge and the info `(i)` button (bottom-right). |
 | `Port.svelte` | One port handle on a node card. Owns hover tooltip, click-vs-drag detection, and the pinned label for connected ports. |
 | `PortLayer.svelte` | Positions ports around a node card's perimeter and dispatches port events to the canvas. |
 | `NetworkPort.svelte` | One connection slot on a network pill (N + 1 slots: linked + always-open). |
@@ -41,13 +48,18 @@ The canvas lives entirely under `src/lib/components/canvas/`. Key files:
 | `PortTooltip.svelte` | Floating hover tooltip with planned + live MAC. |
 | `PortInfoPopover.svelte` | Per-port info popover (single-click on a port). |
 | `NodeConfigModal.svelte` | Add / edit a node — type tabs, template picker, image picker, NIC count, interface naming, extras (NIC model, QEMU version, …). |
-| `NetworkConfigModal.svelte` | Add / edit a network — type (bridge / NAT-Cloud), display name, CIDR / DHCP fields for NAT-Cloud. |
+| `NetworkConfigModal.svelte` | Add / edit a network — type (bridge / NAT-Cloud / Bridge-Cloud / shared network joined from another lab), display name, subnet + DHCP fields for bridges, CIDR / DHCP / egress fields for NAT-Cloud, and the shared-network picker. |
+| `NetworkInfoContent.svelte` / `InfoFields.svelte` | Body of the network info panel (members, live DHCP state, sharing). |
+| `RecordButton.svelte` / `RecordingsPanel.svelte` / `RecordingPlayback.svelte` | Console recording control, recording list and asciinema playback. |
+| `SnippetRunner.svelte` / `SnippetRunButton.svelte` / `SnippetRunsPanel.svelte` | Template-gated console snippets: picker, per-console run control and run history. |
 | `InfoPanel.svelte` | One floating draggable info panel. Pointer-capture drag + viewport clamp. |
 | `InfoPanelStack.svelte` | Renders the up-to-4 open info panels in a stack. |
 
 ## Canvas interaction rules
 
-The canvas keeps its graph and interface positions in the lab state. Port
+The canvas keeps its graph in the lab state. Connection points are not stored
+anywhere: the canvas recomputes each port's perimeter position from the link's
+peer on every render, and the legacy `port_position` field is ignored. Port
 visibility is presentation only: do not remove or move the invisible Svelte
 Flow handles when hiding the visible affordances, or connected edges will
 change their attachment points.
@@ -55,8 +67,8 @@ change their attachment points.
 | Interaction | Behavior |
 |---|---|
 | Hover or keyboard-focus a node or network | Reveal its port markers. Connected interface names remain visible at rest. A link drag reveals eligible targets across the canvas; touch devices keep them available without hover. |
-| Drag a connection point | The `dragLink` store tracks the press, drag, target, and cancellation. Escape cancels the drag; a valid drop opens the existing confirmation flow. |
-| Right-click a node | Open its context menu for lifecycle, console, configuration, information, deletion, and focus actions. Destructive actions use their normal confirmations. |
+| Drag a connection point | The `dragLinkStore` store tracks the press, drag, target, and cancellation. Escape cancels the drag; a valid drop opens the existing confirmation flow. |
+| Right-click a node | Open its context menu for lifecycle, console (primary and secondary), IOL snapshot, recordings, snippets, configuration, information, deletion, and focus actions. Destructive actions use their normal confirmations. |
 | Select Focus from a context menu | Keep the focused element and its connected neighborhood visible and dim unrelated elements. Exit explicitly with the focus control or Escape. Ordinary clicks do not enter focus. |
 | Hover a node | Pulse its connected neighborhood without dimming the rest of the graph. This lightweight hover feedback is separate from explicit Focus mode. |
 | Use an in-card lifecycle control | Run the same start/stop path as the context menu; pending transitions prevent duplicate requests. |
@@ -74,24 +86,28 @@ change a live lab. For a local browser run, start the frontend and run
 | Store | Lives in | Purpose |
 |---|---|---|
 | `authStore` | `src/lib/stores/session.ts` (re-exported by `auth.ts`) | Current-user + role/session state. |
-| `labState` | `src/lib/stores/labState.ts` | Single owner of lab editor state (nodes/networks/topology/links + revision If-Match guard) — the canvas and lab page both read it (#245). |
+| `labState` | `src/lib/stores/labState.ts` | Single owner of lab editor state (nodes/networks/topology/links + revision If-Match guard) — the canvas and lab page both read it. |
 | `canvasPrefs` | `src/lib/stores/canvasPrefs.ts` | Per-browser canvas preferences (minimap expanded state), persisted to localStorage. |
+| `appearance` | `src/lib/stores/appearance.ts` | Saved appearance themes: active theme + custom themes, per browser in localStorage (`nova-ve.appearance`); `activate` / `saveTheme` / `removeTheme` / `preview` / `reload`. Dark is the default; the inline boot script in `app.html` applies the saved theme before first paint. |
 | `externalConsoleStore` | `src/lib/stores/externalConsole.ts` | Per-browser external-console toggle (emit `telnet://` / `vnc://` / `rdp://` links vs in-browser console). |
-| `labWs` | `src/lib/stores/labWs.ts` | WebSocket subscription to the backend runtime feed. Cluster installs additionally feed `node_runtime` / `network_runtime` events (#436): placement transitions trigger the page's re-snapshot path, progress updates the Start All per-host report, and network observations nudge the network info panels to re-read. Standalone installs never see these events. |
-| `dragLink` | `src/lib/stores/dragLink.ts` | Active link-drag state machine. |
-| `portInfo` | `src/lib/stores/portInfo.ts` | Per-port popover state. |
+| `createLabWsStores(client)` | `src/lib/stores/labWs.ts` | Stores derived from a `WsClient` (`src/lib/services/wsClient.ts`, `/ws/labs/{labId}?last_seq=`): `liveMacs`, `linkStates`, `nodeStates`, `linkReconciliation`, `onLinkChange`, `connected`. Cluster installs additionally feed `node_runtime` / `network_runtime` events (#436): placement transitions trigger the page's re-snapshot path, progress updates the Start All per-host report, and network observations nudge the network info panels to re-read. Standalone installs never see these events. |
+| `dragLinkStore` | `src/lib/stores/dragLink.ts` | Active link-drag state machine; also exports `isLegalEndpointPair`. |
+| `selectedPortInfoStore` | `src/lib/stores/portInfo.ts` | Per-port popover state (`togglePortInfo`). |
 | `infoPanels` | `src/lib/stores/infoPanels.ts` | Open info panel list (max 4, LRU drop, drag positions). |
-| `toasts` | `src/lib/stores/toasts.ts` | Toast notification queue. |
+| `toastStore` | `src/lib/stores/toasts.ts` | Toast notification queue. |
 
 ## Building
 
 ```bash
-# Dev server with hot reload (proxies API + WS to a local backend on :8000)
+# Dev server with hot reload. Proxies /api, /ws and /VERSION to NOVA_VE_BACKEND_ORIGIN
+# (default http://127.0.0.1:8000) and /html5 to NOVA_VE_HTML5_ORIGIN (default http://127.0.0.1:18081);
+# the port comes from NOVA_VE_FRONTEND_PORT (default 5173).
 cd frontend && npm run dev
 
-# Production build (used by install.sh)
+# Production build (used by install.sh through deploy/scripts/build-frontend.sh)
 npm run build
-# Output: frontend/build/ — gets rsync'd into /var/lib/nova-ve/www/
+# Output: frontend/build/ — build-frontend.sh copies it into /var/lib/nova-ve/www/
+# (NOVA_VE_FRONTEND_ROOT overrides the destination)
 ```
 
 ## Type checking & tests
@@ -101,8 +117,12 @@ npm run check    # svelte-kit sync + svelte-check (what CI runs)
 npm test         # vitest suite
 ```
 
-Vitest tests render components with `@testing-library/svelte` against the JSDOM environment. End-to-end tests under `tests/e2e/` run with Playwright and need a live backend.
+Vitest tests render components with `@testing-library/svelte` against the JSDOM environment. `npm test` also runs the routing benchmarks in `tests/e2e/bench/` (Vitest-only; Playwright ignores `bench/`): the 200-node fixture must route with a p95 of at most 150 ms over 10 runs and at most 0.5 crossings per edge, and the 500-node fixture with a p95 of at most 300 ms. The `router-tripwires` workflow (`.github/workflows/router-tripwires.yml`) reruns them on pull requests that touch the orthogonal router and guards its size (1,500 lines).
+
+End-to-end tests under `tests/e2e/*.spec.ts` run with Playwright (`npm run test:e2e`, from `frontend/`, against a dev server you started yourself). `canvas_interactions`, `floating_console`, `recordings` and `live_topology_refresh` mock every API and WebSocket call and need only the frontend. `drag_to_connect`, `layout_debounce`, `port_drag`, `ws_reconnect_resync` and `lab_v1_rejection` need a live backend and skip themselves when `BACKEND_URL` (default `http://127.0.0.1:8000`) or `FRONTEND_URL` (default `http://127.0.0.1:5173`) is unreachable.
 
 ## Design system
 
 A Tailwind-based component set with a small token palette. See [Design system adoption](design-system.md) for the architectural notes around how it was wired in.
+
+Theme-aware styling: do not hard-code palette colors in new components. Tailwind's default palettes are bound to per-shade channel variables (`--gray-800-rgb`) in `tailwind.config.js`, so `bg-gray-800/70` follows the active theme; use the semantic variables from `src/app.css` (`--accent`, `--primary-action`, `--card-canvas-*`) for anything that must follow the user's accent.

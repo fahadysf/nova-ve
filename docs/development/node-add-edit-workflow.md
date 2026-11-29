@@ -261,7 +261,7 @@ Now implemented (see the status banner): the runtime honors per-node `qemu_nic`,
 
 Primary lab route:
 
-- `/labs/ui-reactivity-check.json`
+- any lab opened in the editor (`/labs/<lab>`)
 
 Core scenarios:
 

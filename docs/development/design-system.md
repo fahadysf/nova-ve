@@ -1,21 +1,29 @@
 # nova-ve Design System Adoption Architecture
 
+!!! note "Status: implemented — historical design record"
+    The adoption this document planned has shipped, and the frontend has
+    moved on since: Dark stays the default, but saved appearance themes
+    now add a Light preset and per-browser custom themes (see
+    [Appearance themes](../user-guides/appearance.md)). The token values
+    live in `frontend/src/app.css` and `frontend/tailwind.config.js`. The
+    strategy, work breakdown and verification plan below are kept as the
+    historical record.
+
 ## Purpose
 
-This document turns the handoff bundle in `./tmp/nova-ve Design System-handoff.zip`
-into an implementation-facing architecture for aligning the current frontend with the
-handed-off design system while preserving later accepted UI decisions already merged
-after the handoff was exported.
+This document turned a design handoff into an implementation-facing
+architecture for aligning the frontend with the handed-off design system
+while preserving later accepted UI decisions already merged after the
+handoff was exported.
 
 ## Source Bundle
 
-Primary source files:
-- `tmp/nova-ve-design-system/project/README.md`
-- `tmp/nova-ve-design-system/project/colors_and_type.css`
-- `tmp/nova-ve-design-system/project/ui_kits/topology-editor/*`
-- `tmp/nova-ve-design-system/project/preview/*`
+The visual system came from a design handoff: token and typography
+specimens and a topology-editor UI kit. The bundle itself is not part of
+the repository; its values were translated into `frontend/src/app.css`
+(see [Token And Font Mapping](#token-and-font-mapping)).
 
-The handoff is authoritative for:
+The handoff was authoritative for:
 - visual tokens
 - typography rules
 - spacing/radius/shadow vocabulary
@@ -34,7 +42,7 @@ Use this ledger to resolve conflicts without re-litigating the handoff during ex
 | Lab editor overall shell structure | Live product | Preserve the merged single rail rather than restoring the older three-pane shell. |
 | Add launcher position and affordance | Live product | Preserve the separate large circular `+` beside the bottom-left controls. |
 | Canvas lock semantics | Live product | Preserve the explicit lock behavior that disables pan, zoom, dragging, and selection/connect interactions. |
-| Light mode scope | Live product planning decision | Defer light mode; this adoption pass is dark-mode only. |
+| Light mode scope | Live product planning decision | Deferred during this adoption pass (dark-mode only). Superseded afterwards: saved appearance themes added a Light preset. |
 | Add launcher wording conflict | Live product planning decision | Any older bottom-right wording in legacy issue artifacts is superseded by the current bottom-left launcher requirement. |
 
 ## Token And Font Mapping
@@ -43,7 +51,7 @@ Use this ledger to resolve conflicts without re-litigating the handoff during ex
 - UI sans: `Inter Tight`
 - UI mono: `JetBrains Mono`
 - Keep existing fallback stacks behind the self-hosted variable fonts.
-- Planned asset destination for execution:
+- Self-hosted variable fonts:
   - `frontend/static/fonts/design-system/InterTight-Variable.woff2`
   - `frontend/static/fonts/design-system/JetBrainsMono-Variable.woff2`
 
@@ -169,7 +177,7 @@ Required checks for the implementation phase:
 - route-level browser validation for:
   - `/login`
   - `/labs`
-  - `/labs/ui-reactivity-check.json`
+  - a lab opened in the editor (`/labs/<lab>`)
 - visual verification for:
   - left rail
   - inventory items

@@ -23,6 +23,7 @@ The normative frontend topology for this phase is:
 
 - Caddy serves the built static frontend from `/var/lib/nova-ve/www`
 - Caddy reverse-proxies `/api/*` to FastAPI on `127.0.0.1:8000`
+- Caddy reverse-proxies `/ws/*` (the lab event WebSocket) to FastAPI on `127.0.0.1:8000`
 - Caddy reverse-proxies `/html5/*` to the Guacamole web application on `127.0.0.1:8081`
 - The frontend uses same-origin relative `/api` requests and browser-managed cookies
 
@@ -51,13 +52,15 @@ No `nova-ve-frontend.service` exists in this lane because the frontend is served
 Route ownership:
 
 - `/` and browser routes such as `/login`, `/labs`, `/labs/...`: static SPA from Caddy with history fallback to `/index.html`
-- `/api/*`: FastAPI
+- `/api/*`: FastAPI (REST plus the API browsers at `/api/docs` and `/api/redoc`)
+- `/ws/*`: FastAPI WebSocket endpoints
 - `/html5/*`: Guacamole HTML5 console UI and tunnel endpoints
 
 ## Cookie And CORS Expectations
 
 - Browser/API traffic is same-origin in this lane, so cross-origin CORS is not required for production traffic.
-- Auth cookies remain scoped to `/api/`.
+- Both session cookies (`nova_session` and `nova_user`) are set with `path=/`: the
+  WebSocket endpoint under `/ws/*` authenticates from them too.
 - `COOKIE_SECURE=False` is permitted for an initial isolated control-plane validation lane because the initial contract does not require TLS termination.
 - When the deployment is moved behind trusted HTTPS with a stable hostname, `COOKIE_SECURE` should be flipped to `True`.
 
@@ -121,14 +124,16 @@ This is **not suitable for production** — provisioning writes the canonical fi
 - Python runtime for the backend is the host-native Ubuntu `26.04` `python3` toolchain
 - Node and npm are required only to build the static frontend assets during provisioning
 - Docker Engine and Compose are required for Docker node runtime plus Guacamole support services
-- `dnsmasq` and `nftables` are required for NAT-Cloud networks
+- `dnsmasq` and `nftables` are required for NAT-Cloud networks and for bridge subnets with DHCP
 - The provisioning lane must not assume a separately packaged legacy Python version on Ubuntu `26.04`
 
 ## Runtime Tunables
 
-The backend reads optional environment variables from its environment file
-to tune long-running reconciliation behavior. All values have safe defaults; set
-them only when an operator has a specific reason to deviate.
+The backend reads its environment file, `/etc/nova-ve/backend.env`, which the
+provisioner generates from `deploy/env/backend.env.example`. The `NOVA_VE_KSM_*`
+knobs are the exception: the KSM tuner script reads them from
+`/etc/nova-ve/nova-ve.env`. All values have safe defaults; set them only when an
+operator has a specific reason to deviate.
 
 | Variable | Default | Range | Effect |
 | --- | --- | --- | --- |
@@ -166,7 +171,8 @@ private copy. Stock Ubuntu ships the daemon off, so provisioning turns it on.
 
 ## Health And Smoke Checks
 
-Minimum checks for Pass A:
+Minimum checks after provisioning — `deploy/scripts/smoke-check.sh` automates the
+service, HTTP and KSM items:
 
 - PostgreSQL service is enabled, active, and reachable
 - Alembic current revision equals head
@@ -176,10 +182,11 @@ Minimum checks for Pass A:
 - `curl http://127.0.0.1/api/health` succeeds through Caddy
 - `curl http://127.0.0.1/` returns application HTML
 - `curl http://127.0.0.1/html5/` returns the Guacamole HTML shell through Caddy
+- KSM is scanning when the kernel exposes it (`/sys/kernel/mm/ksm/run` is `1`)
 - Services remain healthy after reboot
 
 ## Deferred Items
 
 - TLS issuance and `COOKIE_SECURE=True` as the default
-- nested virtualization and QEMU runtime validation beyond Pass B runbook execution
-- non-ESXi primary runbooks
+- nested virtualization and QEMU runtime validation beyond the smoke checks
+- runbooks for hypervisors other than VMware ESXi

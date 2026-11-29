@@ -5,7 +5,7 @@ Contributor and architecture content. If you are an operator running labs, the r
 ## Start here
 
 - [Architecture overview](architecture.md) — the big picture: services, data flow, where state lives.
-- [Backend](backend.md) — FastAPI app structure, services, the EVE-NG importer module.
+- [Backend](backend.md) — FastAPI app structure, HTTP API conventions, services, the EVE-NG importer module.
 - [Frontend](frontend.md) — SvelteKit app structure, the canvas, design system.
 
 ## Specific subsystems
@@ -13,6 +13,7 @@ Contributor and architecture content. If you are an operator running labs, the r
 - [Node add/edit workflow](node-add-edit-workflow.md) — modal + backend contract for creating and editing nodes.
 - [NAT-Cloud network](nat-cloud-network.md) — routed lab network design with DHCP and outbound NAT.
 - [Design system adoption](design-system.md) — how the bundled design tokens propagated through the app.
+- [Isolated bridge DHCP](bridge-dhcp.md) — how bridge subnets and their DHCP servers are wired on the host.
 - [Deployment contract](deployment-contract.md) — what every host-side install must satisfy, what may not change without a contract bump.
 
 ## CI

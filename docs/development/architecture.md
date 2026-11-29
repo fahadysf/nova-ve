@@ -4,7 +4,7 @@
 
 ```
                       ┌────────────────────────────┐
-   Browser ────────►  │  Caddy (TLS, reverse proxy)│
+   Browser ────────►  │  Caddy (reverse proxy)     │
                       └─────────────┬──────────────┘
                                     │
                   ┌─────────────────┴───────────────┐
@@ -48,11 +48,11 @@ The FastAPI backend is the only writer to lab JSON. The frontend treats the lab 
 | Concern | Source of truth |
 |---|---|
 | Lab topology (nodes / networks / links / per-node config) | `<lab>.json` |
-| Runtime state (running PIDs, live MACs, interface attachments) | In-memory runtime tracker in the backend, persisted to `tmp/node-runtime/` + `runtime/pids.json` |
-| Per-node disk overlays | `tmp/<lab>/<node-id>/` on the host filesystem |
+| Runtime state (running PIDs, live MACs, interface attachments) | In-memory runtime tracker in the backend, persisted to `/var/lib/nova-ve/tmp/node-runtime/` + `/var/lib/nova-ve/runtime/pids.json` |
+| Per-node disk overlays and logs | `/var/lib/nova-ve/tmp/<lab>/<node-id>/` on the host filesystem |
 | User accounts, sessions, audit log | Postgres `novadb` |
-| Vendor base images | `/var/lib/nova-ve/images/<kind>/<key>/` |
-| Templates | `/var/lib/nova-ve/templates/<vendor>/<key>.json` |
+| Node images | `/var/lib/nova-ve/images/<type>/<image>/` |
+| Templates | Built in: `backend/templates/<type>/<key>.yml`. Imported and user-created: `/var/lib/nova-ve/templates/` (`*.yml`, legacy `*.json`), which shadows a built-in of the same type and key |
 
 ## Process model
 
@@ -75,3 +75,4 @@ The FastAPI backend is the only writer to lab JSON. The frontend treats the lab 
 - [Backend](backend.md) — module layout.
 - [Frontend](frontend.md) — Svelte app layout and the canvas.
 - [Deployment contract](deployment-contract.md) — the formal version of the contracts above.
+- [Isolated bridge DHCP](bridge-dhcp.md) — how bridge subnets and their DHCP servers are wired on the host.
