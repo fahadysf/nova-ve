@@ -10,6 +10,9 @@ vi.mock('$lib/api', () => ({ apiGetData }));
 
 import InfoPanelStack from '$lib/components/canvas/InfoPanelStack.svelte';
 import { applyNetworkRuntimeEvent, resetNetworkRuntimeStore } from '$lib/stores/labWs';
+import { resetNetworkRuntimeCache } from '$lib/services/networkRuntime';
+import { clusterEnabledStore, resetHostNameCache } from '$lib/services/cluster';
+import { get } from 'svelte/store';
 import NetworkConfigModal from '$lib/components/canvas/NetworkConfigModal.svelte';
 import NetworkInfoContent from '$lib/components/canvas/NetworkInfoContent.svelte';
 import { networkSharing } from '$lib/services/networkSharing';
@@ -50,7 +53,18 @@ function info(overrides: Partial<NetworkInfo> = {}): NetworkInfo {
   };
 }
 
+/** Info-endpoint reads only: the panel also reads `/network-runtime` (#436 F3). */
+function infoCalls(): number {
+  return apiGetData.mock.calls.filter(([path]) => String(path).endsWith('/info')).length;
+}
+
+function runtimeCalls(): number {
+  return apiGetData.mock.calls.filter(([path]) => String(path).endsWith('/network-runtime')).length;
+}
+
 beforeEach(() => {
+  resetNetworkRuntimeCache();
+  resetHostNameCache();
   apiGetData.mockReset();
   apiGetData.mockResolvedValue(info());
 });
@@ -121,9 +135,9 @@ describe('NetworkInfoContent (#318)', () => {
     apiGetData.mockResolvedValue(data);
     const view = render(NetworkInfoContent, { labId: 'a.json', network: network({ config: { dhcp: true } }) });
     expect(await screen.findByText('No addresses leased yet.')).toBeInTheDocument();
-    expect(apiGetData).toHaveBeenCalledTimes(1);
+    expect(infoCalls()).toBe(1);
     await view.rerender({ network: network({ config: { dhcp: false } }) });
-    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(infoCalls()).toBe(2));
   });
 
   it('omits addressing for a layer 2 bridge', async () => {
@@ -179,7 +193,7 @@ describe('NetworkInfoContent (#318)', () => {
     await view.rerender({
       network: network({ type: 'linux_bridge', config: { ...servedBridge, dhcp_server: '10.1.2.1' } })
     });
-    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(infoCalls()).toBe(2));
   });
 
   it('shows a bare dhcp: true from before #325 as off (#325)', async () => {
@@ -219,14 +233,14 @@ describe('NetworkInfoContent (#318)', () => {
 
   it('reloads when the network changes and stops after unmount', async () => {
     const view = render(NetworkInfoContent, { labId: 'a.json', network: network() });
-    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(infoCalls()).toBe(1));
     await view.rerender({ network: network({ count: 2 }) });
-    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(infoCalls()).toBe(2));
     vi.useFakeTimers();
     view.unmount();
     vi.advanceTimersByTime(60_000);
     vi.useRealTimers();
-    expect(apiGetData).toHaveBeenCalledTimes(2);
+    expect(infoCalls()).toBe(2);
   });
 
   it('pauses hidden polling and refreshes once when shown', async () => {
@@ -235,18 +249,20 @@ describe('NetworkInfoContent (#318)', () => {
     try {
       await tick();
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(apiGetData).not.toHaveBeenCalled();
+      // Nothing polls while hidden (the mount-time host-name prime is not a poll).
+      expect(infoCalls()).toBe(0);
+      expect(runtimeCalls()).toBe(0);
 
       await view.rerender({ active: true });
-      expect(apiGetData).toHaveBeenCalledTimes(1);
+      expect(infoCalls()).toBe(1);
       await vi.advanceTimersByTimeAsync(10_000);
-      expect(apiGetData).toHaveBeenCalledTimes(2);
+      expect(infoCalls()).toBe(2);
 
       await view.rerender({ active: false, network: network({ count: 2 }) });
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(apiGetData).toHaveBeenCalledTimes(2);
+      expect(infoCalls()).toBe(2);
       await view.rerender({ active: true });
-      expect(apiGetData).toHaveBeenCalledTimes(3);
+      expect(infoCalls()).toBe(3);
     } finally {
       view.unmount();
       vi.useRealTimers();
@@ -348,38 +364,61 @@ describe('NetworkInfoContent cluster runtime events (#436)', () => {
   afterEach(() => resetNetworkRuntimeStore());
 
   it('re-reads the info payload when this network gets a runtime observation', async () => {
+    apiGetData.mockImplementation(async (path: string) =>
+      path === '/cluster/placement'
+        ? { hosts: [], cluster_enabled: true }
+        : String(path).endsWith('/network-runtime') ? { networks: [] } : info());
     const view = render(NetworkInfoContent, { labId: 'a.json', network: network() });
-    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(infoCalls()).toBe(1));
 
     applyNetworkRuntimeEvent({
       network_id: 3, network_uid: 'a.json.3', host_id: 'host-b',
       observation: { ready: true, overlay: { state: 'ready' } },
     });
-    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(infoCalls()).toBe(2));
+    // The shared runtime cache is dropped, so the cluster section re-reads too.
+    await waitFor(() => expect(runtimeCalls()).toBe(2));
+
+    view.unmount();
+  });
+
+  it('stops reading the runtime endpoint on a standalone install', async () => {
+    apiGetData.mockImplementation(async (path: string) =>
+      path === '/cluster/placement'
+        ? { hosts: [], cluster_enabled: false }
+        : String(path).endsWith('/network-runtime') ? { networks: [] } : info());
+    const view = render(NetworkInfoContent, { labId: 'a.json', network: network() });
+    // The first load runs before the probe answers; once it has, polls skip it.
+    await waitFor(() => expect(get(clusterEnabledStore)).toBe(false));
+    await waitFor(() => expect(infoCalls()).toBe(1));
+    const before = runtimeCalls();
+    await view.rerender({ network: network({ count: 2 }) });
+    await waitFor(() => expect(infoCalls()).toBe(2));
+    expect(runtimeCalls()).toBe(before);
 
     view.unmount();
   });
 
   it('ignores observations for other networks and stops after unmount', async () => {
     const view = render(NetworkInfoContent, { labId: 'a.json', network: network() });
-    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(infoCalls()).toBe(1));
 
     applyNetworkRuntimeEvent({
       network_id: 7, network_uid: 'a.json.7', host_id: 'host-b', observation: {},
     });
     await tick();
-    expect(apiGetData).toHaveBeenCalledTimes(1);
+    expect(infoCalls()).toBe(1);
 
     applyNetworkRuntimeEvent({
       network_id: 3, network_uid: 'a.json.3', host_id: 'host-a', observation: {},
     });
-    await waitFor(() => expect(apiGetData).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(infoCalls()).toBe(2));
 
     view.unmount();
     applyNetworkRuntimeEvent({
       network_id: 3, network_uid: 'a.json.3', host_id: 'host-b', observation: {},
     });
     await tick();
-    expect(apiGetData).toHaveBeenCalledTimes(2);
+    expect(infoCalls()).toBe(2);
   });
 });

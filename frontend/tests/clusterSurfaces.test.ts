@@ -38,6 +38,9 @@ import NetworkInfoContent from '$lib/components/canvas/NetworkInfoContent.svelte
 import InfoPanelStack from '$lib/components/canvas/InfoPanelStack.svelte';
 import ManageNodesPage from '../src/routes/(shell)/manage/nodes/+page.svelte';
 import StatusPage from '../src/routes/(shell)/system/status/+page.svelte';
+import { resetNetworkRuntimeCache } from '$lib/services/networkRuntime';
+import { applyNetworkRuntimeEvent, resetNetworkRuntimeStore } from '$lib/stores/labWs';
+import { resetHostNameCache } from '$lib/services/cluster';
 import { infoPanels } from '$lib/stores/infoPanels';
 import type { NetworkData, NetworkInfo, NodeData } from '$lib/types';
 
@@ -47,11 +50,20 @@ const PLACEMENT_HOSTS = {
     { id: 'host-b', name: 'Host B', eligible: true }
   ],
   cluster_enabled: true,
-  limit: 3
+  limit: 3,
+  service_host_id: 'host-a'
 };
 
 /** Current network-info payload; tests override before rendering. */
 let currentInfo: NetworkInfo = info();
+
+/**
+ * F3 — the real cross-host contract is GET /labs/{lab}/network-runtime:
+ * `{networks: [{network_id, vni, mtu, service_host_id, participants,
+ * deleting, hosts: {id: {name, health, observation}}}]}`. The info
+ * endpoint never carries a `cluster` payload.
+ */
+let currentRuntime: { networks: unknown[] } = { networks: [] };
 
 function network(overrides: Partial<NetworkData> = {}): NetworkData {
   return {
@@ -77,22 +89,35 @@ function info(overrides: Partial<NetworkInfo> = {}): NetworkInfo {
   };
 }
 
-function clusterInfo(): Partial<NetworkInfo> {
+function clusterRuntime(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    cluster: {
-      network_uid: 'a.json.3',
-      vni: 4103,
-      mtu: 1450,
-      ready: false,
-      participating_hosts: ['host-a', 'host-b'],
-      service_host_id: 'host-a',
-      overlay: { state: 'ready', issues: [] },
-      peers: [
-        { host_id: 'host-b', address: '10.0.0.2', state: 'ok' },
-        { host_id: 'host-c', address: '10.0.0.3', state: 'mtu_failure' }
-      ],
-      service: { role: 'owner', state: 'degraded', issues: ['DHCP probe failed'] }
-    }
+    network_id: 3,
+    network_uid: 'a.json.3',
+    scope: 'cross_host',
+    vni: 4103,
+    mtu: 1450,
+    service_host_id: 'host-a',
+    participants: ['host-a', 'host-b'],
+    deleting: false,
+    hosts: {
+      'host-a': {
+        name: 'Host A',
+        health: 'ready',
+        observation: {
+          overlay: { state: 'ready', issues: [] },
+          service: { role: 'owner', state: 'healthy', issues: [] }
+        }
+      },
+      'host-b': {
+        name: 'Host B',
+        health: 'degraded',
+        observation: {
+          overlay: { state: 'degraded', issues: ['vxlan not proven'] },
+          service: { role: 'remote', state: 'remote' }
+        }
+      }
+    },
+    ...overrides
   };
 }
 
@@ -110,53 +135,94 @@ beforeEach(() => {
   apiRequest.mockReset();
   loadClusterSummary.mockReset();
   currentInfo = info();
-  // Route the data probe: lab network info hits its endpoint; the host-name
-  // prime hits the placement endpoint.
+  currentRuntime = { networks: [] };
+  resetNetworkRuntimeCache();
+  resetHostNameCache();
+  // Route the data probe: lab network info hits its endpoint, the cluster
+  // view hits /network-runtime, and the host-name prime hits placement.
   apiGetData.mockImplementation(async (path: string) => {
     if (path === '/cluster/placement') return PLACEMENT_HOSTS;
+    if (path === '/labs/a.json/network-runtime') return currentRuntime;
     return currentInfo;
   });
 });
 
-afterEach(() => infoPanels.reset());
+afterEach(() => {
+  infoPanels.reset();
+  resetNetworkRuntimeStore();
+});
 
-describe('Network Info cluster section (#436)', () => {
-  it('summarizes link and service health, names the service host, and shows the effective MTU', async () => {
-    currentInfo = info(clusterInfo());
+describe('Network Info cluster section (#436 F3)', () => {
+  it('renders the real /network-runtime contract: VNI, MTU, service host, hosts, health', async () => {
+    currentRuntime = { networks: [clusterRuntime()] };
 
     render(NetworkInfoContent, { labId: 'a.json', network: network() });
 
     const section = await screen.findByTestId('network-info-cluster');
-    // The service-host label resolves once the name prime lands.
-    await waitFor(() => expect(screen.getByTestId('network-info-cluster-summary')).toHaveTextContent('on Host A'));
-    expect(screen.getByTestId('network-info-cluster-summary')).toHaveTextContent('Layer 2 connected');
-    expect(screen.getByTestId('network-info-cluster-summary')).toHaveTextContent('service unavailable');
-    expect(within(section).getByText('Host A')).toBeInTheDocument();
+    expect(apiGetData).toHaveBeenCalledWith('/labs/a.json/network-runtime', expect.anything());
+    const summary = await screen.findByTestId('network-info-cluster-summary');
+    // Host B is degraded → overall degraded, and the service host is named
+    // from the payload's own hosts map.
+    expect(summary).toHaveTextContent('Degraded');
+    expect(summary).toHaveTextContent('services on Host A');
     expect(within(section).getByText('4103')).toBeInTheDocument();
     expect(within(section).getByText('1450')).toBeInTheDocument();
     expect(within(section).getByText('Host A, Host B')).toBeInTheDocument();
+    // Per-host rows map health explicitly.
+    expect(within(section).getAllByText('Host B').length).toBeGreaterThan(0);
+    expect(within(section).getByText('degraded')).toBeInTheDocument();
+    expect(within(section).getByText(/overlay degraded/)).toBeInTheDocument();
     // The effective MTU is below 1500: guests must be configured with it.
     expect(within(section).getByText(/Statically addressed guests/i)).toBeInTheDocument();
+    // No unconditional forwarding claim without evidence (F3).
+    expect(within(section).queryByText(/L2 forwarding between surviving peers/i)).toBeNull();
   });
 
-  it('announces service and peer problems while noting L2 keeps forwarding', async () => {
-    currentInfo = info(clusterInfo());
+  it('renders unknown host health and a deleting network explicitly (F3)', async () => {
+    currentRuntime = {
+      networks: [
+        clusterRuntime({
+          deleting: true,
+          hosts: {
+            'host-a': { name: 'Host A', health: 'unknown', observation: null }
+          }
+        })
+      ]
+    };
 
     render(NetworkInfoContent, { labId: 'a.json', network: network() });
 
-    const issues = await screen.findByTestId('network-info-cluster-issues');
-    expect(issues).toHaveAttribute('role', 'alert');
-    expect(issues).toHaveTextContent('DHCP probe failed');
-    expect(issues).toHaveTextContent('1 peer not reachable');
-    expect(issues).toHaveTextContent('host-c: mtu_failure');
-    expect(issues).toHaveTextContent(/L2 forwarding between surviving peers continues/i);
+    expect(await screen.findByTestId('network-info-cluster-deleting')).toHaveTextContent(/being removed/i);
+    const rows = screen.getByTestId('network-info-cluster-hosts');
+    expect(within(rows).getByText('unknown')).toBeInTheDocument();
+    const summary = screen.getByTestId('network-info-cluster-summary');
+    expect(summary).toHaveTextContent('Partially unknown');
   });
 
-  it('stays hidden for single-host networks without a cluster view', async () => {
+  it('stays hidden for single-host networks without a runtime record (F3)', async () => {
     render(NetworkInfoContent, { labId: 'a.json', network: network() });
     await screen.findByTestId('network-info-content');
 
     expect(screen.queryByTestId('network-info-cluster')).toBeNull();
+  });
+
+  it('keeps the last runtime while a refresh fails, without toasting (F3)', async () => {
+    currentRuntime = { networks: [clusterRuntime()] };
+    render(NetworkInfoContent, { labId: 'a.json', network: network() });
+    await screen.findByTestId('network-info-cluster');
+
+    apiGetData.mockImplementation(async (path: string) => {
+      if (path === '/labs/a.json/network-runtime') throw new Error('offline');
+      if (path === '/cluster/placement') return PLACEMENT_HOSTS;
+      return currentInfo;
+    });
+    // A convergence observation for this network re-reads the runtime.
+    applyNetworkRuntimeEvent({
+      network_id: 3, network_uid: 'a.json.3', host_id: 'host-b', observation: {}
+    });
+    await screen.findByTestId('network-info-cluster-stale');
+    // The section stays with its data.
+    expect(screen.getByTestId('network-info-cluster-summary')).toHaveTextContent('Degraded');
   });
 });
 
@@ -188,6 +254,9 @@ describe('Node Info cluster fields (#436)', () => {
     expect(screen.getByText('Host')).toBeInTheDocument();
     expect(screen.getByText('Runtime')).toBeInTheDocument();
     expect(screen.getByText('unknown')).toBeInTheDocument();
+    // F12 — unknown runtime state must not read as a plain green running.
+    expect(screen.getByText('Status')).toBeInTheDocument();
+    expect(screen.getByText(/unknown \(last known: running\)/)).toBeInTheDocument();
     // Data host equals the assigned host — not duplicated as its own row.
     expect(screen.queryByText('Data host')).toBeNull();
   });
@@ -261,6 +330,21 @@ describe('Manage → Nodes host column (#436)', () => {
     expect(screen.queryByTestId('node-host-edge-1')).toBeNull();
   });
 
+  it('hides the Host column and filter on a single host (cluster not enabled)', async () => {
+    apiGetData.mockImplementation(async (path: string) =>
+      path === '/cluster/placement' ? { ...PLACEMENT_HOSTS, cluster_enabled: false } : currentInfo);
+    apiRequest.mockResolvedValue(nodesPayload());
+
+    render(ManageNodesPage);
+
+    await screen.findByText('edge-1');
+    await waitFor(() => expect(apiGetData).toHaveBeenCalledWith('/cluster/placement', expect.anything()));
+    await tick();
+    expect(screen.queryByTestId('nodes-host-filter')).toBeNull();
+    expect(screen.queryByTestId('node-host-edge-1')).toBeNull();
+    expect(screen.queryByRole('columnheader', { name: 'Host' })).toBeNull();
+  });
+
   it('leaves the column blank for local nodes', async () => {
     const payload = nodesPayload();
     payload.data.nodes[0].assigned_host_id = null;
@@ -323,7 +407,7 @@ describe('System → Status cluster section (#436)', () => {
     expect(within(screen.getByTestId('status-cluster-host-host-a')).getByText('local')).toBeInTheDocument();
     expect(within(screen.getByTestId('status-cluster-host-host-b')).getByText('Host B')).toBeInTheDocument();
     // Stale sample on host-b is called out, not silently shown as data.
-    expect(within(screen.getByTestId('status-cluster-host-host-b')).getByText('(stale)')).toBeInTheDocument();
+    expect(within(screen.getByTestId('status-cluster-host-host-b')).getByText('unknown (stale)')).toBeInTheDocument();
   });
 
   it('hides the section on single-host deployments and controller-less backends', async () => {

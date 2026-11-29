@@ -15,7 +15,7 @@
     PlacementOptions,
   } from '$lib/types';
   import { apiGetData, apiRequest } from '$lib/api';
-  import { loadPlacementOptions, placementHostIdPayload, placementReasonLines } from '$lib/services/cluster';
+  import { clusterEnabledStore, loadPlacementOptions, placementHostIdPayload, placementReasonLines, isClusterUnavailable } from '$lib/services/cluster';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
 
   export let open = false;
@@ -165,6 +165,18 @@
   // control stays hidden and the payload omits the placement field.
   let placementOptions: PlacementOptions | null = null;
   let computeHostChoice = '';
+  // F1 — the three states of the wire field: an absent field (legacy local
+  // nodes), `null` (Automatic), and a pinned host id. A sentinel keeps the
+  // absent state visible in the select; it never reaches the payload.
+  const PLACEMENT_LOCAL_DEFAULT = '__local_default__';
+  /** F1 — only a user change to the select ever writes the field. */
+  let placementTouched = false;
+  /** F11 — transient placement-probe failure; the control stays with a retry. */
+  let placementError = '';
+  /** The user chose to create with the controller-local default after a failed probe. */
+  let placementLocalConfirmed = false;
+  /** True once the probe proved there is no cluster controller (hide). */
+  let placementUnavailable = false;
   let lastIourcStatusSignature = '';
   let showIourcUpload = false;
   let iourcUploadFile: File | null = null;
@@ -389,9 +401,13 @@
       secondConsoleChoice = node.secondConsole ?? '';
       delay = node.delay ?? 0;
       interfaceNamingScheme = node.interface_naming_scheme ?? DEFAULT_INTERFACE_NAMING;
-      // #436 — requested placement host: null reads as Automatic, an absent
-      // field reads as the legacy local default (select shows Automatic).
-      computeHostChoice = node.placement_host_id ?? '';
+      // #436 F1 — requested placement host: null reads as Automatic; an
+      // absent field stays the legacy local default (its own select entry,
+      // never written back unless the user changes it).
+      computeHostChoice = node.placement_host_id === undefined
+        ? PLACEMENT_LOCAL_DEFAULT
+        : (node.placement_host_id ?? '');
+      placementTouched = false;
       const baseExtras = defaultExtrasFromTemplate(matchingTemplate);
       const persistedExtras = ((node as unknown as { extras?: ExtrasMap }).extras ?? {}) as ExtrasMap;
       extras = normalizeIolConfig(node.type, { ...baseExtras, ...persistedExtras });
@@ -412,6 +428,8 @@
     placement = 'grid';
     interfaceNamingScheme = DEFAULT_INTERFACE_NAMING;
     computeHostChoice = '';
+    placementTouched = false;
+    placementLocalConfirmed = false;
     resetDirty();
     applyTemplateDefaults(templateForId(templateValue), { force: true });
   }
@@ -562,18 +580,34 @@
     return host.is_local === true ? `${name} (local)` : name;
   }
 
-  /** Resolve a host id using the loaded choices; the raw id is the fallback. */
+  /** Resolve a host id using the loaded choices; the raw id is the fallback.
+   * F13 — for the node's assigned host, the controller-resolved name wins. */
   function resolveHostName(hostId: string): string {
+    if (mode === 'edit' && node && node.assigned_host_id === hostId && node.assigned_host_name?.trim()) {
+      return node.assigned_host_name.trim();
+    }
     return placementHosts.find((host) => host.id === hostId)?.name?.trim() || hostId;
   }
 
   /**
-   * #436 — normalize the host choice into the wire field. When placement
-   * options never loaded (single-host / no controller) the field is omitted
-   * so legacy labs stay legacy; an edit of an already-pinned node echoes the
-   * existing pin back rather than silently clearing it.
+   * #436 F1 — normalize the host choice into the wire field, preserving the
+   * three states. In edit mode an *unchanged* field is echoed exactly: a
+   * legacy node without the field keeps it absent (a rename must not turn
+   * it into Automatic placement), a pin stays a pin, null stays null. Only
+   * when the user changes the select is a new value written: Automatic
+   * (`null`) or a host id.
+   *
+   * When placement options never loaded (single-host / no controller) the
+   * field is omitted so legacy labs stay legacy; an edit of an already
+   * pinned node echoes the existing pin back rather than silently clearing
+   * it (F11).
    */
   function placementFieldForSubmit(): string | null | undefined {
+    // "Local (default)" — chosen or untouched — keeps the field absent.
+    if (computeHostChoice === PLACEMENT_LOCAL_DEFAULT) return undefined;
+    if (mode === 'edit' && node && !placementTouched) {
+      return node.placement_host_id;
+    }
     const normalized = placementHostIdPayload(computeHostChoice, placementOptions);
     if (normalized !== undefined) return normalized;
     if (mode === 'edit' && node && node.placement_host_id !== undefined) return node.placement_host_id;
@@ -585,6 +619,7 @@
     // paired-template path doesn't surface the freeform interface-naming
     // input, so a stale validation error there must NOT block submission.
     if (!pairedActive && interfaceNamingError) return;
+    if (placementCreateBlocked) return;
     if (mode === 'edit' && node) {
       const changedExtras = Object.fromEntries(Object.entries(extras).filter(([key]) => dirty[`extras.${key}`]));
       // The server rejects extras changes while running. A rename should not
@@ -751,16 +786,46 @@
         },
         { suppressToast: true }
       );
-      if (current === placementRequestId) placementOptions = options;
-    } catch {
-      // No cluster controller / single-host backend: keep the control hidden.
-      if (current === placementRequestId) placementOptions = null;
+      if (current === placementRequestId) {
+        placementOptions = options;
+        placementError = '';
+        placementUnavailable = false;
+        placementLocalConfirmed = false;
+      }
+    } catch (error) {
+      if (current !== placementRequestId) return;
+      if (isClusterUnavailable(error)) {
+        // No cluster controller / single-host backend: keep the control
+        // hidden and the field omitted.
+        placementOptions = null;
+        placementError = '';
+        placementUnavailable = true;
+        return;
+      }
+      // F11 — a transient failure (backend briefly down, 5xx, network):
+      // keep the last choices so an in-progress pin or Automatic choice
+      // survives, and offer an explicit retry instead of hiding the control.
+      placementError = error instanceof Error ? error.message : 'Could not load placement choices.';
     }
   }
 
   /** Host choices shown in the select: Automatic + named hosts. */
   $: placementHosts = placementOptions?.hosts ?? [];
   $: placementControlVisible = (placementOptions?.cluster_enabled ?? false) && placementHosts.length > 0 && !pairedActive;
+  /** F11 — keep the box (error + retry) when a loaded control fails to refresh. */
+  $: placementBoxVisible = placementControlVisible
+    || (placementError !== '' && !placementUnavailable && !pairedActive);
+  /**
+   * A create whose very first placement probe failed would silently produce
+   * a controller-local node on a clustered install. Block it until the probe
+   * succeeds or the user explicitly continues with the local default. A
+   * known standalone install (`cluster_enabled === false`) is never blocked.
+   */
+  $: placementCreateBlocked = mode === 'create' && !pairedActive
+    && placementError !== '' && placementOptions === null && !placementUnavailable
+    && !placementLocalConfirmed && $clusterEnabledStore !== false;
+  /** F11 — the select is locked while the node's data pins its host. */
+  $: placementLockedByDataHost = mode === 'edit' && node?.data_host_id != null;
 
   /** Edit mode: keep a pinned host whose record no longer appears (host
    * drained or removed) visible instead of silently dropping the value. */
@@ -771,6 +836,28 @@
   $: ineligibleHosts = placementControlVisible
     ? placementHosts.filter((host) => host.eligible === false)
     : [];
+
+  /**
+   * F11 — the placement query counts the node's own reservation, so the
+   * node's current host can read "unavailable" purely because of it. In
+   * edit mode that host stays selectable when capacity is the only reason.
+   */
+  function hostOptionDisabled(host: PlacementHost): boolean {
+    if (host.eligible !== false) return false;
+    if (mode === 'edit' && node && host.id === node.assigned_host_id) {
+      const reasons = (host.reasons ?? []).map((reason) =>
+        typeof reason === 'string' ? reason : reason.reason
+      );
+      return !(reasons.length > 0
+        && reasons.every((reason) => reason === 'insufficient_cpu' || reason === 'insufficient_ram'));
+    }
+    return true;
+  }
+
+  function onPlacementHostChange() {
+    placementTouched = true;
+    placementError = '';
+  }
   $: imageConsoleDefaultsSignature = `${open}:${selectedTemplate?.type ?? ''}:${selectedTemplate?.key ?? ''}:${image}:${selectedImageOption?.vnc_port ?? ''}`;
   $: if (open && catalog && imageConsoleDefaultsSignature !== lastImageConsoleDefaultsSignature) {
     lastImageConsoleDefaultsSignature = imageConsoleDefaultsSignature;
@@ -1272,50 +1359,94 @@
               {/if}
             </div>
 
-            {#if placementControlVisible}
-              <!-- #436 — cluster compute host: Automatic balances CPU, RAM,
-                   image locality, and network requirements; named hosts pin
-                   the node. Ineligible hosts stay listed with their reasons. -->
+            {#if placementBoxVisible}
+              <!-- #436 — cluster compute host. Three states (F1): an absent
+                   field on a legacy node is Local (default) and is never
+                   rewritten by an unrelated edit; null is Automatic; a host
+                   id pins the node. Ineligible hosts stay listed with their
+                   reasons; a transient lookup failure keeps the last choices
+                   with an explicit retry (F11). -->
               <div class="space-y-2 rounded-2xl border border-slate-800 bg-slate-900/40 p-4">
-                <label class="block" for="node-config-host">
-                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Compute host</div>
-                  <select
-                    id="node-config-host"
-                    bind:value={computeHostChoice}
-                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
-                    data-testid="node-config-host"
-                  >
-                    <option value="">Automatic</option>
-                    {#each placementHosts as host (host.id)}
-                      <option
-                        value={host.id}
-                        disabled={host.eligible === false}
-                        title={host.eligible === false ? placementReasonLines(host).join(' · ') : undefined}
-                      >
-                        {placementHostLabel(host)}{host.eligible === false ? ' — unavailable' : ''}
-                      </option>
-                    {/each}
-                    {#if pinnedHostMissing}
-                      <option value={pinnedHostMissing}>{pinnedHostMissing} (no longer available)</option>
-                    {/if}
-                  </select>
-                </label>
-                {#if mode === 'edit' && node?.assigned_host_id}
-                  <p class="text-[11px] text-slate-500" data-testid="node-config-assigned-host">
-                    Currently running on {resolveHostName(node.assigned_host_id)}.
-                    {#if node.data_host_id && node.data_host_id !== node.assigned_host_id}
-                      Device data is held by {resolveHostName(node.data_host_id)} — starts pin there.
-                    {:else if node.data_host_id}
-                      Starts are pinned to {resolveHostName(node.data_host_id)} where the device data lives.
+                {#if placementControlVisible}
+                  <label class="block" for="node-config-host">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Compute host</div>
+                    <select
+                      id="node-config-host"
+                      bind:value={computeHostChoice}
+                      on:change={onPlacementHostChange}
+                      disabled={placementLockedByDataHost}
+                      title={placementLockedByDataHost
+                        ? `Placement is fixed while the device data lives on ${resolveHostName(node?.data_host_id ?? '')}.`
+                        : undefined}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                      data-testid="node-config-host"
+                    >
+                      {#if mode === 'edit' && node && node.placement_host_id === undefined}
+                        <option value={PLACEMENT_LOCAL_DEFAULT}>Local (default)</option>
+                      {/if}
+                      <option value="">Automatic</option>
+                      {#each placementHosts as host (host.id)}
+                        <option
+                          value={host.id}
+                          disabled={hostOptionDisabled(host)}
+                          title={host.eligible === false ? placementReasonLines(host).join(' · ') : undefined}
+                        >
+                          {placementHostLabel(host)}{host.eligible === false ? ' — unavailable' : ''}
+                        </option>
+                      {/each}
+                      {#if pinnedHostMissing}
+                        <option value={pinnedHostMissing}>{pinnedHostMissing} (no longer available)</option>
+                      {/if}
+                    </select>
+                  </label>
+                  {#if placementLockedByDataHost}
+                    <p class="text-[11px] text-slate-500" data-testid="node-config-placement-locked">
+                      Placement is fixed while the device data lives on {resolveHostName(node?.data_host_id ?? '')}.
+                    </p>
+                  {/if}
+                {/if}
+                {#if placementError}
+                  <p class="text-[11px] text-amber-300" role="alert" data-testid="node-config-placement-error">
+                    {placementError}
+                    <button
+                      type="button"
+                      class="ml-1 underline underline-offset-2 hover:text-amber-200"
+                      on:click={() => void fetchPlacementChoices()}
+                      data-testid="node-config-placement-retry"
+                    >Retry</button>
+                    {#if placementCreateBlocked}
+                      <button
+                        type="button"
+                        class="ml-2 underline underline-offset-2 hover:text-amber-200"
+                        on:click={() => (placementLocalConfirmed = true)}
+                        data-testid="node-config-placement-continue-local"
+                      >Continue with the local default</button>
                     {/if}
                   </p>
                 {/if}
-                <p class="text-[11px] leading-relaxed text-slate-500">
-                  Automatic balances available CPU, RAM, image locality, and network requirements across eligible hosts.
-                  {#if ineligibleHosts.length > 0}
-                    Unavailable: {ineligibleHosts.map((host) => `${placementHostLabel(host)} (${placementReasonLines(host).join('; ') || 'not eligible'})`).join(' · ')}.
-                  {/if}
-                </p>
+                {#if mode === 'edit' && node?.assigned_host_id}
+                  <p class="text-[11px] text-slate-500" data-testid="node-config-assigned-host">
+                    {#if node.status === 2}
+                      Currently running on {resolveHostName(node.assigned_host_id)}.
+                    {:else}
+                      Last placed on {resolveHostName(node.assigned_host_id)} (stopped).
+                    {/if}
+                    {#if node.data_host_id && node.data_host_id !== node.assigned_host_id}
+                      Device data is held by {resolveHostName(node.data_host_id)} — starts pin there.
+                    {/if}
+                  </p>
+                {/if}
+                {#if placementControlVisible}
+                  <p class="text-[11px] leading-relaxed text-slate-500">
+                    Automatic balances available CPU, RAM, and image locality across eligible hosts.
+                    {#if mode === 'edit' && node && node.placement_host_id === undefined}
+                      Local (default) keeps this node on the local host unless you change it.
+                    {/if}
+                    {#if ineligibleHosts.length > 0}
+                      Unavailable: {ineligibleHosts.map((host) => `${placementHostLabel(host)} (${placementReasonLines(host).join('; ') || 'not eligible'})`).join(' · ')}.
+                    {/if}
+                  </p>
+                {/if}
               </div>
             {/if}
 
@@ -1505,7 +1636,7 @@
             </button>
             <button
               type="submit"
-              disabled={submitting || (pairedActive
+              disabled={submitting || placementCreateBlocked || (pairedActive
                 ? !selectedPairedTemplate || selectedPairedTemplate.valid === false
                 : !selectedTemplate || !image || !!interfaceNamingError)}
               class="rounded-full border border-blue-500/40 bg-blue-500/15 px-4 py-2 text-sm text-blue-100 transition hover:bg-blue-500/25 disabled:cursor-not-allowed disabled:opacity-60"

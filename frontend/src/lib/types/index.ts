@@ -536,6 +536,19 @@ export interface ClusterStatus {
   /** Enforced release host limit (three in the first release). */
   limit: number;
   cluster_enabled: boolean;
+  /**
+   * #436 F8 — unused, unexpired enrollment commands (`GET /hosts`).
+   * Each one holds a host slot until it is used, expires, or is cancelled.
+   */
+  pending_enrollments?: ClusterPendingEnrollment[] | null;
+}
+
+/** One unused enrollment command holding a slot (F8). */
+export interface ClusterPendingEnrollment {
+  enrollment_id: string;
+  name?: string | null;
+  expires_at?: string | number | null;
+  created_by?: string | null;
 }
 
 /** Dependency lists the controller attaches to host detail / drain and to
@@ -590,6 +603,11 @@ export interface PlacementOptions {
   /** False on single-host deployments — placement controls stay hidden. */
   cluster_enabled: boolean;
   limit?: number | null;
+  /**
+   * #436 — the controller's own host id, from the placement response; the
+   * default owner for a managed network's services (F2).
+   */
+  service_host_id?: string | null;
 }
 
 /** Host row of `GET /api/cluster/status` (authenticated): a placement
@@ -852,8 +870,8 @@ export interface NodeData {
   assigned_host_id?: string | null;
   /**
    * #436 — display name of `assigned_host_id` as resolved by the controller
-   * (it owns the host inventory). Absent on older backends; the UI falls
-   * back to the placement host-name cache, then the raw id.
+   * (it owns the host inventory). Preferred over the placement host-name
+   * cache (F13); falls back to the raw id.
    */
   assigned_host_name?: string | null;
   /**
@@ -1050,40 +1068,6 @@ export interface NetworkInfo {
     ports: number | null;
   };
   host_bridge: string | null;
-  /**
-   * #436 — cluster view of this network, following the network lane's
-   * observation dict (network-contract.md) as surfaced through the lab
-   * info endpoint. Absent on single-host deployments and backends without
-   * the cluster controller; every field renders defensively.
-   */
-  cluster?: {
-    network_uid?: string | null;
-    /** Allocated VXLAN network identifier for cross-host segments. */
-    vni?: number | null;
-    /** Effective guest MTU after overlay encapsulation. */
-    mtu?: number | null;
-    /** Overlay ok AND all probes ok AND (service host) service ok. */
-    ready?: boolean | null;
-    /** Hosts carrying a bridge attachment for this network. */
-    participating_hosts?: string[] | null;
-    /** Host that owns the managed services (DHCP, NAT gateway). */
-    service_host_id?: string | null;
-    overlay?: {
-      state?: string | null;
-      issues?: string[] | null;
-    } | null;
-    peers?: Array<{
-      host_id?: string | null;
-      address?: string | null;
-      state?: string | null;
-    }> | null;
-    service?: {
-      role?: string | null;
-      /** `healthy`, `degraded`, `disabled`, `remote`, or `none`. */
-      state?: string | null;
-      issues?: string[] | null;
-    } | null;
-  } | null;
   ip: {
     cidr: string;
     gateway: string | null;

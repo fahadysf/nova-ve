@@ -642,9 +642,21 @@
           status: refreshedNode.status,
           cpu_usage: refreshedNode.cpu_usage,
           ram_usage: refreshedNode.ram_usage,
+          // #436 F12: placement and the controller's runtime truth move with
+          // the status; copy them or the node keeps a stale host and state.
+          runtime_state: refreshedNode.runtime_state,
+          runtime_error: refreshedNode.runtime_error,
+          assigned_host_id: refreshedNode.assigned_host_id,
+          assigned_host_name: refreshedNode.assigned_host_name,
+          data_host_id: refreshedNode.data_host_id,
         }
         : { ...refreshedNode };
-      if (refreshedNode.status === targetStatus) {
+      // #436 F12: `status` stays 2 while the controller reports `unknown` or
+      // `reserved`; only an observed `running` settles a start.
+      const observedRunning = action !== 'start'
+        || !refreshedNode.runtime_state
+        || refreshedNode.runtime_state === 'running';
+      if (refreshedNode.status === targetStatus && observedRunning) {
         delete nextNode.transientStatus;
         publishNodeAction(nextNode, `node-${action}`);
         return true;

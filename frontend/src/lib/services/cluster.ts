@@ -52,6 +52,16 @@ export async function loadCluster(options: { suppressToast?: boolean } = {}): Pr
   return apiGetData<ClusterStatus>(HOSTS_PATH, options);
 }
 
+/**
+ * Cancel an unused enrollment command (`DELETE /api/cluster/enrollment/{id}`)
+ * so it stops holding one of the release's host slots (#436 F8).
+ */
+export async function cancelEnrollment(enrollmentId: string): Promise<void> {
+  await apiRequest(`${CLUSTER_BASE}/enrollment/${encodeURIComponent(enrollmentId)}`, {
+    method: 'DELETE'
+  });
+}
+
 /** One host plus the dependencies that block its removal (`admin`). */
 export async function loadClusterHost(hostId: string): Promise<ClusterHostDetail> {
   return apiGetData<ClusterHostDetail>(`${HOSTS_PATH}/${encodeURIComponent(hostId)}`, {
@@ -275,11 +285,20 @@ export function hostHealth(host: HostHealthInput, nowMs = Date.now()): HostHealt
     level, label, detail, ...HEALTH_STYLES[level]
   });
 
+  const status = host.status?.toLowerCase();
+
+  // #436 F9: a lost connection or failing checks is the truth — a drained
+  // flag must not repaint an unreachable host as a healthy amber "Drained".
+  if (status === 'unreachable') {
+    return style('error', 'Unreachable', 'No recent management contact; state may be unknown.');
+  }
+  if (status === 'degraded') {
+    return style('warn', 'Degraded', 'Reachable, but one or more checks or services are failing.');
+  }
   if (host.drained === true) {
     return style('warn', 'Drained', 'Not accepting new placements.');
   }
 
-  const status = host.status?.toLowerCase();
   switch (status) {
     case 'ready': {
       const staleness = sampleStaleness(host, nowMs);
@@ -298,10 +317,6 @@ export function hostHealth(host: HostHealthInput, nowMs = Date.now()): HostHealt
         return style('error', 'Enrollment failed', 'Enrollment checks failed; retry the checks or re-enroll the host.');
       }
       return style('warn', 'Enrolling', 'Running enrollment checks.');
-    case 'degraded':
-      return style('warn', 'Degraded', 'Reachable, but one or more checks or services are failing.');
-    case 'unreachable':
-      return style('error', 'Unreachable', 'No recent management contact; state may be unknown.');
     default:
       return style('unknown', 'Unknown', 'The controller has not reported a state for this host.');
   }
@@ -319,6 +334,13 @@ export function sampleStaleness(
   nowMs = Date.now()
 ): TelemetryStaleness {
   if (host.stale === true) return 'stale';
+  // #436 F9: the controller already compared its clocks — its flag wins.
+  // Comparing the agent's sample_time with the browser clock instead marks
+  // healthy hosts stale whenever the two clocks skew by >90 s.
+  if (host.stale === false) {
+    const sampled = parseTimestamp(host.sample_time, nowMs);
+    return sampled === null ? 'missing' : 'fresh';
+  }
   const sampled = parseTimestamp(host.sample_time, nowMs);
   // No sample timestamp means no sample — never trusted as fresh capacity,
   // whatever a stale=false default might imply.
@@ -458,19 +480,60 @@ export function nodeHostBadgeLabel(
 
 // --- Host-name cache ---------------------------------------------------------
 
-const hostNames = new Map<string, string>();
+import { get, writable } from 'svelte/store';
+import type { Readable } from 'svelte/store';
+
+const hostNamesSource = writable<ReadonlyMap<string, string>>(new Map());
+/**
+ * #436 — live id → display-name map as a store, so a re-prime (a newly
+ * enrolled host) re-renders every consumer without a remount (F13).
+ */
+export const hostNamesStore: Readable<ReadonlyMap<string, string>> = {
+  subscribe: hostNamesSource.subscribe
+};
+const hostCaptureSource = writable<ReadonlyMap<string, boolean>>(new Map());
+/**
+ * #436 — id → `capabilities.capture` as the host reported it. Only hosts
+ * that reported a boolean appear, so an absent id means "unknown", never
+ * "unsupported".
+ */
+export const hostCaptureStore: Readable<ReadonlyMap<string, boolean>> = {
+  subscribe: hostCaptureSource.subscribe
+};
+const clusterEnabledSource = writable<boolean | null>(null);
+/**
+ * #436 — `cluster_enabled` from the last successful placement probe: `true`
+ * once a second host is enrolled, `false` on a standalone install, `null`
+ * until known (or when the probe is unavailable). Host-only UI shows on
+ * `true` and background host polling stops on `false`.
+ */
+export const clusterEnabledStore: Readable<boolean | null> = {
+  subscribe: clusterEnabledSource.subscribe
+};
 let hostNamesPrimed = false;
 let hostNamesExpiresAt = 0;
 let primeInFlight: Promise<void> | null = null;
+let unknownReprimeAt = 0;
+
+function hostNames(): Map<string, string> {
+  return get(hostNamesSource) as Map<string, string>;
+}
 
 /**
  * Resolve a host id to its display name once placement options have been
  * fetched. Returns undefined when the id is unknown (the raw id is the
- * fallback at the call site).
+ * fallback at the call site). An unknown id past the TTL window schedules
+ * a re-prime (F13: a newly enrolled host resolves without a remount).
  */
 export function hostNameFor(hostId: string | null | undefined): string | undefined {
   if (!hostId) return undefined;
-  return hostNames.get(hostId);
+  const known = hostNames().get(hostId);
+  if (known) return known;
+  if (hostNamesPrimed && Date.now() >= hostNamesExpiresAt && Date.now() >= unknownReprimeAt) {
+    unknownReprimeAt = Date.now() + HOST_NAME_TTL_MS;
+    void primeHostNames();
+  }
+  return undefined;
 }
 
 async function doPrimeHostNames(): Promise<void> {
@@ -479,14 +542,22 @@ async function doPrimeHostNames(): Promise<void> {
     // backend, offline) must stay silent — surface errors through the
     // surfaces that actually need placement options, not every mount.
     const options = await loadPlacementOptions({}, { suppressToast: true });
-    hostNames.clear();
+    const next = new Map<string, string>();
+    const capture = new Map<string, boolean>();
     for (const host of options.hosts ?? []) {
-      hostNames.set(host.id, host.name?.trim() || host.id);
+      next.set(host.id, host.name?.trim() || host.id);
+      if (typeof host.capabilities?.capture === 'boolean') {
+        capture.set(host.id, host.capabilities.capture);
+      }
     }
+    hostNamesSource.set(next);
+    hostCaptureSource.set(capture);
+    clusterEnabledSource.set(options.cluster_enabled === true);
     hostNamesPrimed = true;
     hostNamesExpiresAt = Date.now() + HOST_NAME_TTL_MS;
   } catch {
-    // Unavailable backend or single-host deployment: keep whatever we had.
+    // Unavailable backend or single-host deployment: keep whatever we had
+    // (F13: silently — a best-effort prime must not toast on every mount).
   }
 }
 
@@ -507,15 +578,18 @@ export function primeHostNames(): Promise<void> {
 
 /** Test hook: reset the module-level name cache between cases. */
 export function resetHostNameCache(): void {
-  hostNames.clear();
+  hostNamesSource.set(new Map());
+  hostCaptureSource.set(new Map());
+  clusterEnabledSource.set(null);
   hostNamesPrimed = false;
   hostNamesExpiresAt = 0;
   primeInFlight = null;
+  unknownReprimeAt = 0;
 }
 
 /** Snapshot of the id → display-name cache for reactive recompute. */
 export function snapshotHostNames(): ReadonlyMap<string, string> {
-  return new Map(hostNames);
+  return hostNames();
 }
 
 /** Whether a prime has succeeded at least once (diagnostics/tests). */
@@ -535,9 +609,11 @@ export interface ClusterTotals {
 }
 
 /**
- * Sum per-host resources into cluster totals. Hosts without a fresh sample
- * are counted but never contribute to the sums — the UI says how many hosts
- * reported rather than guessing capacity.
+ * Sum per-host resources into cluster totals. Reservations are promises the
+ * controller still holds, so a host with a stale sample keeps contributing
+ * to `cpuReserved`/`ramReservedMb` — a lost sample must not read as freed
+ * capacity (F9). Running nodes are an observation and only fresh samples
+ * count. Hosts without any sample are counted but never contribute.
  */
 export function clusterTotals(hosts: ClusterHost[], nowMs = Date.now()): ClusterTotals {
   let hostsReporting = 0;
@@ -550,22 +626,36 @@ export function clusterTotals(hosts: ClusterHost[], nowMs = Date.now()): Cluster
     const staleness = sampleStaleness(host, nowMs);
     if (staleness === 'stale') hostsStale += 1;
     if (staleness === 'missing') continue;
-    // Stale hosts still count as contributing, but their numbers are not
-    // trusted — only fresh samples add to the totals.
-    hostsReporting += 1;
-    if (staleness !== 'fresh') continue;
+    // Only hosts with a fresh sample are "reporting"; a stale host still
+    // contributes its reservations (a promise outlives the sample) but
+    // never its observations (F9).
+    if (staleness === 'fresh') hostsReporting += 1;
     const resources = host.resources;
     if (!resources) continue;
-    if (typeof resources.running_nodes === 'number') {
-      runningNodes = (runningNodes ?? 0) + resources.running_nodes;
-    }
+    // Reservations outlive the sample: a promise stays a promise (F9).
     if (typeof resources.cpu_reserved === 'number') {
       cpuReserved = (cpuReserved ?? 0) + resources.cpu_reserved;
     }
     if (typeof resources.ram_reserved_mb === 'number') {
       ramReservedMb = (ramReservedMb ?? 0) + resources.ram_reserved_mb;
     }
+    if (staleness !== 'fresh') continue;
+    if (typeof resources.running_nodes === 'number') {
+      runningNodes = (runningNodes ?? 0) + resources.running_nodes;
+    }
   }
 
   return { hosts: hosts.length, hostsReporting, hostsStale, runningNodes, cpuReserved, ramReservedMb };
+}
+
+/** #436 F9 — running-node count for a host row: an unreadable sample is
+ * unknown, never a real zero (unreachable hosts have their inventory
+ * cleared server-side). */
+export function hostRunningNodes(
+  host: Pick<ClusterHost, 'resources' | 'stale' | 'sample_time'>,
+  nowMs = Date.now()
+): number | null {
+  if (sampleStaleness(host, nowMs) !== 'fresh') return null;
+  const value = host.resources?.running_nodes;
+  return typeof value === 'number' ? value : null;
 }

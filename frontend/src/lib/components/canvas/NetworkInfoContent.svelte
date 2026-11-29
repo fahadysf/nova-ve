@@ -7,8 +7,18 @@
   import InfoFields from './InfoFields.svelte';
   import { dhcpStatus, leaseRemaining, type DhcpInfo } from '$lib/services/dhcpStatus';
   import { dhcpEnabled } from '$lib/services/networkDhcp';
-  import { hostNameFor, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
+  import { clusterEnabledStore, hostNamesStore, primeHostNames } from '$lib/services/cluster';
   import { networkRuntime } from '$lib/stores/labWs';
+  import {
+    loadNetworkRuntime,
+    networkRuntimeStore,
+    refreshNetworkRuntime,
+    RUNTIME_HEALTH_STYLES,
+    runtimeHostHealth,
+    runtimeOverallHealth,
+    runtimeOverlayState,
+    runtimeServiceState,
+  } from '$lib/services/networkRuntime';
   import type { NetworkData, NetworkInfo } from '$lib/types';
 
   export let labId: string;
@@ -29,6 +39,12 @@
   async function load() {
     if (!active) return;
     const current = ++requestId;
+    // F3: the cluster section reads the real /network-runtime contract —
+    // the info endpoint never carries a `cluster` payload. Shared per lab
+    // (TTL-cached), so several panels cost one request.
+    // A standalone install has no cluster runtime: once the placement probe
+    // says so, stop reading the endpoint every poll.
+    if ($clusterEnabledStore !== false) void loadNetworkRuntime(labId);
     try {
       const next = await apiGetData<NetworkInfo>(`/labs/${labId}/networks/${network.id}/info`, {
         suppressToast: true,
@@ -61,22 +77,24 @@
 
   onMount(() => {
     mounted = true;
-    void primeHostNames().then(() => {
-      hostNames = snapshotHostNames();
-    });
+    // #436 — best-effort host-name prime; results flow through the store.
+    void primeHostNames();
     // #436: cluster convergence publishes a ``network_runtime`` observation
-    // per host after each converge cycle. The info endpoint is the read
-    // model for the cluster section — an observation for THIS network means
-    // the cross-host state may have changed, so re-read it immediately
-    // instead of waiting for the 10s poll. Skip the synchronous first
-    // emission (no event has arrived before mount).
+    // per host after each converge cycle. An observation for THIS network
+    // means the cross-host state may have changed, so drop the shared
+    // runtime cache and re-read at once instead of waiting for the 10s
+    // poll. Skip the synchronous first emission (no event has arrived
+    // before mount).
     let primedRuntime = false;
     runtimeUnsub = networkRuntime.subscribe((map) => {
       if (!primedRuntime) {
         primedRuntime = true;
         return;
       }
-      if (map[network.id]) void load();
+      if (map[network.id]) {
+        refreshNetworkRuntime();
+        void load();
+      }
     });
     return () => {
       updatePolling(false);
@@ -147,57 +165,22 @@
     ]);
   }
 
-  // ── #436 cluster view ─────────────────────────────────────────────────────
-  // Follows the network lane's observation dict (network-contract.md) as
-  // surfaced on the info payload. Everything is optional: the section only
-  // appears when the network actually spans hosts or owns services.
+  // ── #436 cluster view (F3) ─────────────────────────────────────────────────
+  // The real read model is GET /labs/{lab}/network-runtime: per-network
+  // membership, VNI, MTU, service host, and per-host health with explicit
+  // `unknown` and `deleting` states. The old `info.cluster` shape never
+  // existed on the backend and is gone. Host names come with the payload
+  // (`hosts.{id}.name`), so no name prime is needed for this section.
 
-  function overlayLabel(state: string | null | undefined): string {
-    switch (state) {
-      case 'ready': return 'Layer 2 connected';
-      case 'degraded': return 'Layer 2 degraded';
-      case 'absent': return 'Not attached on this host';
-      case 'sandbox': return 'Local sandbox';
-      default: return state ? `Overlay ${state}` : 'Overlay state unknown';
-    }
-  }
-
-  function serviceLabel(state: string | null | undefined): { text: string; level: 'ok' | 'warn' | 'error' | 'unknown' } {
-    switch (state) {
-      case 'healthy': return { text: 'Service healthy', level: 'ok' };
-      case 'degraded': return { text: 'Service unavailable', level: 'error' };
-      case 'disabled': return { text: 'Service disabled', level: 'warn' };
-      case 'remote': return { text: 'Served by another host', level: 'ok' };
-      case 'none': return { text: 'No managed service', level: 'unknown' };
-      default: return { text: 'Service state unknown', level: 'unknown' };
-    }
-  }
-
-  const SERVICE_DOT: Record<string, string> = {
-    ok: 'bg-emerald-400',
-    warn: 'bg-amber-400',
-    error: 'bg-red-400',
-    unknown: 'bg-gray-500'
-  };
-
-  function clusterHostLabel(hostId: string | null | undefined, names: ReadonlyMap<string, string>): string {
-    if (!hostId) return '—';
-    return names.get(hostId) ?? hostNameFor(hostId) ?? hostId;
-  }
-
-  // #436 — host display names; threaded through the template so a late
-  // prime re-renders the labels.
-  let hostNames: ReadonlyMap<string, string> = new Map();
-
-  function peerProblemCount(peers: NonNullable<NonNullable<NetworkInfo['cluster']>['peers']>): number {
-    return (peers ?? []).filter((peer) => peer.state && peer.state !== 'ok').length;
-  }
-
-  $: cluster = info?.cluster ?? null;
-  $: clusterService = cluster?.service ?? null;
-  $: clusterServiceHealth = serviceLabel(clusterService?.state);
-  $: clusterPeers = cluster?.peers ?? [];
-  $: clusterPeerIssues = peerProblemCount(clusterPeers);
+  /** This network's runtime record, when the lab has cross-host networks. */
+  $: runtimeNetwork = $networkRuntimeStore.labPath === labId
+    ? $networkRuntimeStore.networks.find((entry) => entry.network_id === network.id) ?? null
+    : null;
+  $: runtimeOverall = runtimeNetwork ? runtimeOverallHealth(runtimeNetwork) : null;
+  $: runtimeHosts = runtimeNetwork
+    ? Object.entries(runtimeNetwork.hosts ?? {})
+    : [];
+  $: runtimeServiceHostId = runtimeNetwork?.service_host_id ?? null;
 
   // Shown at once, and kept if the details cannot be loaded.
   $: savedCidr = typeof network.config?.cidr === 'string' ? network.config.cidr : '';
@@ -245,49 +228,75 @@
       </section>
     {/each}
 
-    {#if cluster && (cluster.participating_hosts?.length || cluster.service_host_id || cluster.vni != null || cluster.mtu != null)}
-      <!-- #436 — cross-host view: overlay/link health, service host, and the
-           effective guest MTU (must be configured on statically addressed
-           guests). Reads from the network observation payload. -->
+    {#if runtimeNetwork && runtimeOverall}
+      <!-- #436 F3 — cross-host view from GET /labs/{lab}/network-runtime:
+           membership, VNI, effective guest MTU, service host, and per-host
+           health. `unknown` and `deleting` are rendered explicitly — a
+           missing observation is never silently healthy, and no forwarding
+           claim is made without evidence. -->
       <section data-testid="network-info-cluster" aria-labelledby="network-info-cluster-title">
         <h3 class="section-title" id="network-info-cluster-title">Cluster</h3>
+        {#if runtimeNetwork.deleting === true}
+          <p class="mb-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200" role="alert" data-testid="network-info-cluster-deleting">
+            This network is being removed from its hosts. Detach the remaining devices to finish the removal.
+          </p>
+        {/if}
+        {#if $networkRuntimeStore.error}
+          <p class="mb-1 text-[10px] text-gray-500" role="status" data-testid="network-info-cluster-stale">
+            Could not refresh the cluster state — showing the last known runtime.
+          </p>
+        {/if}
         <div class="mb-1 flex items-center gap-1.5 text-gray-100" data-testid="network-info-cluster-summary">
           <span
-            class={`h-2 w-2 rounded-full ${cluster.overlay?.state === 'ready' ? 'bg-emerald-400' : cluster.overlay?.state === 'degraded' ? 'bg-red-400' : 'bg-gray-500'}`}
+            class={`h-2 w-2 rounded-full ${RUNTIME_HEALTH_STYLES[runtimeOverall.level].dot}`}
             aria-hidden="true"
           ></span>
-          <span>
-            {overlayLabel(cluster.overlay?.state)}
-            {#if clusterService && clusterService.state !== 'none'}
-              · {clusterServiceHealth.text.toLowerCase()}
-              {#if cluster.service_host_id}
-                on {clusterHostLabel(cluster.service_host_id, hostNames)}
-              {/if}
+          <span title={runtimeOverall.detail}>
+            {runtimeOverall.label}
+            {#if runtimeServiceHostId}
+              · services on {runtimeNetwork.hosts?.[runtimeServiceHostId]?.name?.trim() || runtimeServiceHostId}
             {/if}
           </span>
         </div>
-        {#if (clusterService?.issues ?? []).length > 0 || (cluster.overlay?.issues ?? []).length > 0 || clusterPeerIssues > 0}
-          <p class="mb-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200" role="alert" data-testid="network-info-cluster-issues">
-            {(clusterService?.issues ?? []).join(' ')}
-            {(cluster.overlay?.issues ?? []).join(' ')}
-            {#if clusterPeerIssues > 0}
-              {clusterPeerIssues} peer{clusterPeerIssues === 1 ? '' : 's'} not reachable
-              ({clusterPeers.filter((peer) => peer.state && peer.state !== 'ok').map((peer) => `${clusterHostLabel(peer.host_id, hostNames)}: ${peer.state}`).join(', ')}).
-            {/if}
-            L2 forwarding between surviving peers continues.
-          </p>
-        {/if}
         <InfoFields
           fields={compact([
-            cluster.service_host_id ? { label: 'Service host', value: clusterHostLabel(cluster.service_host_id, hostNames) } : null,
-            cluster.vni != null ? { label: 'VNI', value: String(cluster.vni) } : null,
-            cluster.mtu != null ? { label: 'Effective MTU', value: String(cluster.mtu) } : null,
-            cluster.participating_hosts?.length
-              ? { label: 'Participating hosts', value: (cluster.participating_hosts ?? []).map((id) => clusterHostLabel(id, hostNames)).join(', ') }
+            runtimeNetwork.vni != null ? { label: 'VNI', value: String(runtimeNetwork.vni) } : null,
+            runtimeNetwork.mtu != null ? { label: 'Effective MTU', value: String(runtimeNetwork.mtu) } : null,
+            runtimeServiceHostId
+              ? { label: 'Service host', value: runtimeNetwork.hosts?.[runtimeServiceHostId]?.name?.trim() || runtimeServiceHostId }
+              : null,
+            (runtimeNetwork.participants ?? []).length > 0
+              ? { label: 'Participating hosts', value: (runtimeNetwork.participants ?? []).map((id) => runtimeNetwork.hosts?.[id]?.name?.trim() || id).join(', ') }
               : null
           ])}
         />
-        {#if cluster.mtu != null && cluster.mtu < 1500}
+        {#if runtimeHosts.length > 0}
+          <ul class="mt-1 space-y-1" data-testid="network-info-cluster-hosts">
+            {#each runtimeHosts as [hostId, host] (hostId)}
+              {@const health = runtimeHostHealth(host)}
+              {@const overlay = runtimeOverlayState(host)}
+              {@const service = hostId === runtimeServiceHostId ? runtimeServiceState(host) : null}
+              <li class="flex items-baseline gap-1.5 text-[11px]" title={health.detail}>
+                <span
+                  class={`h-1.5 w-1.5 shrink-0 rounded-full ${RUNTIME_HEALTH_STYLES[health.level].dot}`}
+                  aria-hidden="true"
+                ></span>
+                <span class="text-gray-200">{host.name?.trim() || hostId}</span>
+                <span class={RUNTIME_HEALTH_STYLES[health.level].text}>{health.label.toLowerCase()}</span>
+                {#if overlay.state && overlay.state !== 'ready'}
+                  <span class="text-amber-300">overlay {overlay.state}</span>
+                {/if}
+                {#if overlay.issues.length > 0}
+                  <span class="truncate text-gray-500" title={overlay.issues.join('; ')}>{overlay.issues.join('; ')}</span>
+                {/if}
+                {#if service && service !== 'healthy'}
+                  <span class="text-amber-300">service {service}</span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if runtimeNetwork.mtu != null && runtimeNetwork.mtu < 1500}
           <p class="mt-1 text-[11px] text-gray-400">
             Statically addressed guests must be configured with this MTU; DHCP guests advertise it automatically.
           </p>

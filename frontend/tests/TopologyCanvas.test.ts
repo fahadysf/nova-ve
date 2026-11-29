@@ -470,6 +470,63 @@ describe('TopologyCanvas lab controls', () => {
     }
   });
 
+  it('does not settle a start while the controller reports unknown or reserved (#436 F12)', async () => {
+    const node = makeNode(1, 'edge-a', 0, capabilities);
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    vi.useFakeTimers();
+    const toast = vi.spyOn(toastStore, 'push').mockImplementation(() => {});
+    apiMock.mockResolvedValueOnce({ code: 200, status: 'success', message: '', data: {} });
+    // `status` stays 2 (last known) while the truth is `unknown`.
+    for (let poll = 0; poll < 5; poll += 1) {
+      apiMock.mockResolvedValueOnce({
+        code: 200, status: 'success', message: '',
+        data: { ...node, status: 2, runtime_state: 'unknown', assigned_host_id: 'host-b', assigned_host_name: 'Host B' },
+      });
+    }
+    try {
+      await fireEvent.click(screen.getByRole('button', { name: 'Start all nodes' }));
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(toast).toHaveBeenCalledWith(
+        'Started 0 nodes. Failed to start edge-a. Node did not reach the requested state.', 'error',
+      );
+      // The refreshed placement and runtime truth were adopted, not dropped.
+      expect(get(labState).nodes['1']).toMatchObject({
+        runtime_state: 'unknown', assigned_host_id: 'host-b', assigned_host_name: 'Host B',
+      });
+    } finally {
+      toast.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('copies the placement and runtime state of a settled bulk start (#436 F12)', async () => {
+    const node = makeNode(1, 'edge-a', 0, capabilities);
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    const toast = vi.spyOn(toastStore, 'push').mockImplementation(() => {});
+    apiMock.mockResolvedValueOnce({ code: 200, status: 'success', message: '', data: {} });
+    apiMock.mockResolvedValueOnce({
+      code: 200, status: 'success', message: '',
+      data: {
+        ...node, status: 2, runtime_state: 'running',
+        assigned_host_id: 'host-b', assigned_host_name: 'Host B', data_host_id: 'host-b',
+      },
+    });
+    try {
+      await fireEvent.click(screen.getByRole('button', { name: 'Start all nodes' }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('Started 1 node.', 'success'));
+      expect(get(labState).nodes['1']).toMatchObject({
+        status: 2, runtime_state: 'running', assigned_host_id: 'host-b',
+        assigned_host_name: 'Host B', data_host_id: 'host-b',
+      });
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
   // ── #436: cluster runtime surfaces ────────────────────────────────────
 
   function emitNodeRuntime(event: {

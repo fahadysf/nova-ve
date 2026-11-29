@@ -7,7 +7,7 @@
   import InfoPanel from './InfoPanel.svelte';
   import NetworkInfoContent from './NetworkInfoContent.svelte';
   import { infoPanels, type InfoPanelEntry } from '$lib/stores/infoPanels';
-  import { describePlacement, hostNameFor, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
+  import { describePlacement, hostNamesStore, primeHostNames } from '$lib/services/cluster';
   import type { NodeData, NetworkData } from '$lib/types';
 
   export let nodesById: Record<string, NodeData> = {};
@@ -15,16 +15,28 @@
   export let labId = '';
   export let zenMode = false;
 
-  // #436 — host display names, resolved once for the session. Passed into
-  // nodeFields explicitly so the template expression tracks the map and
-  // re-renders when the prime lands.
-  let hostNames: ReadonlyMap<string, string> = new Map();
+  // #436 — live host display-name map: a re-prime (a newly enrolled host)
+  // re-renders the labels without a remount (F13).
+  $: hostNames = $hostNamesStore;
 
   onMount(() => {
-    void primeHostNames().then(() => {
-      hostNames = snapshotHostNames();
-    });
+    // Best-effort prime; results flow through the store (F13).
+    void primeHostNames();
   });
+
+  function statusValue(node: NodeData): string {
+    // F12 — `status` keeps the last known value while the controller's
+    // `runtime_state` tells the truth; unknown/reserved must not read as
+    // a green "running".
+    if (node.runtime_state) {
+      const state = String(node.runtime_state);
+      if (node.status === 2 && state !== 'running') {
+        return `${state} (last known: running)`;
+      }
+      return state;
+    }
+    return node.status === 2 ? 'running' : 'stopped';
+  }
 
   function nodeFields(node: NodeData, names: ReadonlyMap<string, string>): Array<{ label: string; value: string }> {
     const runtime = (node as unknown as Record<string, unknown>).runtime as
@@ -36,8 +48,9 @@
       ? (ipsRaw as unknown[]).map((entry) => String(entry)).join(', ')
       : '';
     const placement = describePlacement(node, names);
+    // F13 — the controller-resolved name wins; the cache and raw id follow.
     const assignedHost = node.assigned_host_id
-      ? names.get(node.assigned_host_id) ?? node.assigned_host_id
+      ? node.assigned_host_name?.trim() || names.get(node.assigned_host_id) || node.assigned_host_id
       : null;
     const dataHost = node.data_host_id
       ? names.get(node.data_host_id) ?? node.data_host_id
@@ -59,7 +72,7 @@
       ...(dataHost && (!assignedHost || dataHost !== assignedHost)
         ? [{ label: 'Data host', value: dataHost }]
         : []),
-      { label: 'Status', value: node.status === 2 ? 'running' : 'stopped' },
+      { label: 'Status', value: statusValue(node) },
       ...(pid != null ? [{ label: 'PID', value: String(pid) }] : []),
       ...(ips ? [{ label: 'IPs', value: ips }] : []),
     ];
