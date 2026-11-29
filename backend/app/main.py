@@ -13,6 +13,7 @@ from app.routers import (
     docker_images,
     dynamips,
     folders,
+    lab_build,
     labs,
     library,
     links,
@@ -99,6 +100,7 @@ app.include_router(networks.router)
 app.include_router(recordings.router)
 # #429: same for /snippets (eligible, preview, runs) before the labs catch-all.
 app.include_router(snippets.router)
+app.include_router(lab_build.router)
 app.include_router(labs.router)
 app.include_router(listing.router)
 # #429: the snippet definition library (/api/library/snippets) precedes the
@@ -170,8 +172,10 @@ async def startup():
     try:
         from app.database import async_session_maker
         from app.services.lab_service import LabService
+        from app.services.lab_build_store import recover_pending_builds
 
         async with async_session_maker() as session:
+            await recover_pending_builds(session)
             removed = await LabService(session).reconcile_missing_lab_files()
         if removed:
             _logger.info(

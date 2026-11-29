@@ -11,7 +11,7 @@ const frontend = process.env.FRONTEND_URL ?? 'http://127.0.0.1:5173';
 
 test.use({ viewport: { width: 1440, height: 900 }, hasTouch: false });
 
-async function openLab(page: Page) {
+async function openLab(page: Page, view?: { viewport_authored: boolean; viewport: { x: number; y: number; zoom: number } }) {
   const node = (id: number, left: number, top: number) => ({
     id, name: `Node ${id}`, type: 'qemu', template: 'linux', image: 'linux',
     status: 0, console: 'telnet', cpu: 1, ram: 256, ethernet: 2, delay: 0,
@@ -24,7 +24,7 @@ async function openLab(page: Page) {
     const { pathname } = new URL(route.request().url());
     const ok = (data: unknown) => route.fulfill({ json: { code: 200, status: 'success', data } });
     if (pathname === '/api/auth') return ok({ username: 'admin', role: 'admin', html5: true });
-    if (pathname === labApi) return ok({ id: 'canvas-interactions', name: 'Canvas interactions', path: labPath });
+    if (pathname === labApi) return ok({ id: 'canvas-interactions', name: 'Canvas interactions', path: labPath, ...view });
     if (pathname === `${labApi}/nodes/1/start`) {
       await new Promise((resolve) => setTimeout(resolve, 500));
       nodes['1'].status = 2;
@@ -39,6 +39,23 @@ async function openLab(page: Page) {
   await page.routeWebSocket('**/ws/labs/**', () => {});
   await page.goto(`${frontend}/labs${labPath}`);
   await expect(page.locator('.svelte-flow__node[data-id="node1"]')).toBeVisible();
+}
+
+for (const authored of [true, false]) {
+  test(`opening a lab with viewport_authored=${authored} selects the intended initial view`, async ({ page }) => {
+    await openLab(page, { viewport_authored: authored, viewport: { x: 37, y: 43, zoom: 1.25 } });
+    const viewport = page.locator('.svelte-flow__viewport');
+    const authoredTransform = 'matrix(1.25, 0, 0, 1.25, 37, 43)';
+    if (authored) {
+      await expect(viewport).toHaveCSS('transform', authoredTransform);
+      await page.getByRole('button', { name: 'zoom out' }).click();
+      await expect(viewport).not.toHaveCSS('transform', authoredTransform);
+    } else {
+      // With this non-centered fixture, auto-fit changes the initial identity transform.
+      await expect(viewport).not.toHaveCSS('transform', 'matrix(1, 0, 0, 1, 0, 0)');
+      await expect(viewport).not.toHaveCSS('transform', authoredTransform);
+    }
+  });
 }
 
 test('ports reveal on hover and while a connection is being dragged', async ({ page }) => {
