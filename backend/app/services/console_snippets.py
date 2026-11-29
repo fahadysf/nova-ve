@@ -372,21 +372,26 @@ class _Matcher:
             pager=re.compile(definition.pager) if definition.pager else None,
         )
 
-    def classify(self, line: str) -> str | None:
+    def classify(self, line: str, *, prefer_modes: bool = False) -> str | None:
         """``"prompt"``, a mode name, ``"pager"``, or ``None`` for an unknown line."""
         if len(line) > MAX_LINE_FOR_PATTERN:
             return None
-        if self.prompt.fullmatch(line):
+        if not prefer_modes and self.prompt.fullmatch(line):
             return PROMPT_MODE
         if self.pager is not None and self.pager.fullmatch(line):
             return "pager"
         for name, pattern in self.modes.items():
             if pattern.fullmatch(line):
                 return name
-        return None
+        return PROMPT_MODE if prefer_modes and self.prompt.fullmatch(line) else None
 
     def error_in(self, line: str) -> bool:
         return len(line) <= MAX_LINE_FOR_PATTERN and any(pattern.fullmatch(line) for pattern in self.errors)
+
+
+#: The definition's compiled patterns under a public name (#438): a headless
+#: attachment classifies console lines with exactly the matcher a run uses.
+ConsoleMatcher = _Matcher
 
 
 @dataclass
@@ -413,6 +418,7 @@ class _Run:
     scanned: int = 0
     task: asyncio.Task | None = None
     finalized: bool = False
+    config_write: bool = False
 
     @property
     def directory(self) -> Path:
@@ -520,6 +526,10 @@ class SnippetRunService:
             if show_all or not issues:
                 offered.append((definition, issues))
         return sorted(offered, key=lambda item: bool(item[1]))  # stable within each group
+
+    def _applicable(self, node: Mapping[str, Any], console: str, library: Any) -> list[SnippetDefinition]:
+        """Strict template and image eligibility for headless callers."""
+        return [definition for definition, _ in self._offered(node, console, library)]
 
     @staticmethod
     def _ineligible(
@@ -656,7 +666,8 @@ class SnippetRunService:
 
     # -- starting ------------------------------------------------------------
 
-    def _arming_mode(self, session: RecordingSession, matcher: _Matcher, settle: float) -> str:
+    def _arming_mode(self, session: RecordingSession, matcher: _Matcher, settle: float,
+                     *, config_write: bool = False) -> str:
         """Classify the console's idle prompt without writing to it.
 
         The relay's tail must end in a recognized prompt, no keystroke may be
@@ -667,7 +678,7 @@ class SnippetRunService:
         age = session.console_output_age
         if line is None or session.console_input_pending or age is None or age < settle:
             raise SnippetStartError("console_not_idle")
-        kind = matcher.classify(line)
+        kind = matcher.classify(line, prefer_modes=config_write)
         if kind is None:
             raise SnippetStartError("console_not_idle")
         if kind == "pager":
@@ -695,6 +706,8 @@ class SnippetRunService:
         recorder: ConsoleRecordingService,
         audit: Mapping[str, Any],
         show_all: bool = False,
+        headless: bool = False,
+        config_write: bool = False,
     ) -> dict[str, Any]:
         """Validate everything, then take the console and start the run.
 
@@ -703,7 +716,9 @@ class SnippetRunService:
 
         Synchronous on purpose: from the last check to the acquisition of the
         console input there is no await, so nothing can slip in between.
+        ``headless`` only marks the record (#438): every check is the same.
         """
+        show_all = show_all and not headless
         # One library state for the whole decision: what was checked is what runs.
         library = self.definitions()
         summary = self.eligible(
@@ -724,7 +739,7 @@ class SnippetRunService:
             session.username == username and session.mode == console
             and session.lab_file == lab_file and session.lab_id == lab_id and session.node_id == node_id
         )
-        if not session.ready or not bound:
+        if not session.ready or not bound or getattr(session, "headless", False) != headless:
             raise SnippetStartError("console_not_attached")
 
         # Busy through this relay, or through any other relay to the same
@@ -746,7 +761,7 @@ class SnippetRunService:
             raise SnippetStartError("runtime_changed")
 
         matcher = _Matcher.for_definition(definition)
-        mode = self._arming_mode(session, matcher, definition.limits.settle_seconds)
+        mode = self._arming_mode(session, matcher, definition.limits.settle_seconds, config_write=config_write)
         run = _Run(
             id=uuid.uuid4().hex,
             lab_id=lab_id,
@@ -760,7 +775,7 @@ class SnippetRunService:
             matcher=matcher,
             runtime=runtime,
             audit=dict(audit),
-            mode=mode,
+            mode=mode, config_write=config_write,
         )
         if not session.acquire_console(run.owner):
             raise SnippetStartError("console_busy")
@@ -799,6 +814,9 @@ class SnippetRunService:
         }
         run.started = time.monotonic()
         run.deadline = run.started + definition.limits.run_timeout
+        if headless:
+            # Absent on browser runs, so their records stay byte-identical.
+            run.record["headless"] = True
         self._runs[run.id] = run
         try:
             self._persist(run)
@@ -847,6 +865,15 @@ class SnippetRunService:
             return self._active_run(lab_file, lab_id, run_id) is not None
         run = self._runs.get(run_id) if isinstance(run_id, str) else None
         return run is not None and run.task is not None and not run.task.done()
+
+    def run_task(self, *, lab_file: Path, lab_id: str, run_id: str) -> asyncio.Task | None:
+        """The live run's task in this lab, to await its end (#438).
+
+        ``None`` for a run that is not live in the lab named — it already
+        ended, or belongs to another lab and is nobody else's business here.
+        """
+        run = self._active_run(lab_file, lab_id, run_id)
+        return run.task if run is not None else None
 
     def cancel_all(self) -> None:
         """End every running snippet (backend shutdown)."""
@@ -921,7 +948,7 @@ class SnippetRunService:
             self._check(run)
             age = session.console_output_age
             if age is not None and age >= settle and not session.console_input_pending:
-                kind = matcher.classify(tail_line(session.console_tail) or "")
+                kind = matcher.classify(tail_line(session.console_tail) or "", prefer_modes=run.config_write)
                 if kind == run.mode:
                     return
                 raise self._prompt_failure(kind, f"{what} was not sent")
@@ -961,7 +988,8 @@ class SnippetRunService:
         self._persist(run)
         return entry
 
-    async def _read_until_prompt(self, run: _Run, step: RenderedStep | None, timeout: float) -> str:
+    async def _read_until_prompt(self, run: _Run, step: RenderedStep | None, timeout: float,
+                                 *, expected: str = PROMPT_MODE) -> str:
         """Wait for a validated prompt and return the response before it.
 
         A prompt at the end of the output is a boundary only once the console
@@ -998,10 +1026,10 @@ class SnippetRunService:
                         "command_error", f"{what} reported an error: {_sanitize_line(line)}"
                     )
             run.scanned = len(complete)
-            kind = matcher.classify(tail)
-            if kind is not None and kind != PROMPT_MODE:
+            kind = matcher.classify(tail, prefer_modes=run.config_write)
+            if kind is not None and kind != expected:
                 raise self._prompt_failure(kind, what)
-            if kind == PROMPT_MODE:
+            if kind == expected:
                 if deadline - now < limits.settle_seconds:
                     raise RunFailure(
                         "prompt_timeout",
@@ -1037,8 +1065,11 @@ class SnippetRunService:
                 record["pending_capture"] = step.capture
                 entry = self._dispatch(run, record["sent"], step.index)
                 try:
+                    expected = PROMPT_MODE
+                    if run.config_write and step.command != "end":
+                        expected = "config"
                     await session.send_console(run.owner, step.command + "\r")
-                    response = await self._read_until_prompt(run, step, limits.step_timeout)
+                    response = await self._read_until_prompt(run, step, limits.step_timeout, expected=expected)
                     # A capture is still "pending" until it is published: a
                     # response that stops early fails here and is never saved.
                     text = self._capture(run, step, response) if step.capture else None
@@ -1056,7 +1087,7 @@ class SnippetRunService:
                 if step.capture:
                     self._publish(run, step.capture, text)
                     record["pending_capture"] = None
-                run.mode = PROMPT_MODE
+                run.mode = expected
                 self._persist(run)
             # Restore only from a verified prompt after a clean run.
             record["unresolved_settings"] = await self._restore(run)

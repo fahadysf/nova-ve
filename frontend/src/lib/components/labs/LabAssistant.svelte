@@ -1,0 +1,698 @@
+<!-- Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com> -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+<!--
+  Lab assistant (#438). A panel beside the canvas that turns a request into a
+  reviewed lab:
+
+  1. it says where the request will go and what is left of today's usage
+     before anything is sent;
+  2. it follows one model turn over the server's event stream (reconnecting
+     by itself, with a bounded poll as the fallback) and can cancel it;
+  3. a design the server validated becomes a plan: the exact target and
+     effects, a keyboard-readable text diff and a ghost topology on the canvas;
+  4. only an explicit confirmation applies the stored plan — by id, never by
+     content — and nothing is sent to the model for that.
+
+  The panel never builds a URL for the model: the server names the endpoint.
+-->
+<script lang="ts">
+  import { onDestroy, onMount, tick } from 'svelte';
+  import { CircleStop, LoaderCircle, LocateFixed, RefreshCw, Trash2, X } from 'lucide-svelte';
+  import {
+    applyAssistantPlan,
+    cancelAssistantTurn,
+    describeApplyError,
+    describeBlockedReason,
+    describeDesignErrors,
+    describePlanEffects,
+    planLabName,
+    planOutlivedRevision,
+    planTargetPath,
+    describeTurnFailure,
+    describeUsage,
+    discardAssistantPlan,
+    formatCountdown,
+    loadAssistantConversation,
+    loadAssistantPlan,
+    loadAssistantTurn,
+    loadLabAssistantStatus,
+    planIsApplicable,
+    planSecondsLeft,
+    readStoredConversation,
+    refreshAssistantPlan,
+    startAssistantTurn,
+    storeConversation,
+    subscribeAssistantTurn,
+    type AssistantApplyResult,
+    type AssistantConversation,
+    type AssistantMessage,
+    type AssistantPlan,
+    type AssistantProgress,
+    type AssistantStatus,
+    type AssistantTurn,
+    type AssistantTurnEvent,
+    type AssistantUsage
+  } from '$lib/services/labAssistant';
+
+  /** Lab the assistant is open in, or null for the labs index. */
+  export let labId: string | null = null;
+  export let labName: string = '';
+  export let onClose: () => void = () => {};
+  /**
+   * Revision of the open lab as the canvas currently holds it. A layout plan
+   * was reviewed at one revision; when the lab moves on, the preview is stale.
+   */
+  export let labRevision: number | null = null;
+  /** The plan on review (null once discarded or applied), for the canvas overlay. */
+  export let onPlan: (plan: AssistantPlan | null) => void = () => {};
+  /** The user finished reviewing the outcome of an apply. */
+  export let onApplied: (result: AssistantApplyResult) => void = () => {};
+  /** The user asked the canvas to bring the proposed topology into view. */
+  export let onShowPlan: () => void = () => {};
+
+  // The event stream is the normal path; a refused or unreachable stream falls
+  // back to reading the conversation a bounded number of times.
+  const RESTORE_POLL_MS = 1000;
+  const RESTORE_POLL_LIMIT = 8;
+  const EXPIRY_TICK_MS = 1000;
+
+  const buttonClass =
+    'inline-flex items-center gap-1.5 rounded-md border border-gray-700 px-2 py-1 text-xs text-gray-300 hover:border-blue-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
+  const primaryButtonClass =
+    'rounded-md bg-[var(--primary-action)] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--primary-action-hover)] disabled:cursor-not-allowed disabled:opacity-40';
+
+  let sectionElement: HTMLElement;
+  let logElement: HTMLElement;
+  let planElement: HTMLElement;
+  let confirmButton: HTMLButtonElement;
+  let inputElement: HTMLTextAreaElement;
+  let destroyed = false;
+
+  let status: AssistantStatus | null = null;
+  let statusError = '';
+  let usage: AssistantUsage | null = null;
+  let conversation: AssistantConversation | null = null;
+  let messages: AssistantMessage[] = [];
+  let plan: AssistantPlan | null = null;
+  let turn: AssistantTurn | null = null;
+  let progress: AssistantProgress | null = null;
+  let draft = '';
+  let sending = false;
+  let cancelling = false;
+  let error = '';
+  let confirming = false;
+  let applying = false;
+  let applyError = '';
+  let applied: AssistantApplyResult | null = null;
+  let refreshing = false;
+  let now = Date.now();
+
+  let expiryTimer: ReturnType<typeof setInterval> | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let restorePolls = 0;
+  let unsubscribe: (() => void) | null = null;
+  let restoreRequest: AbortController | null = null;
+
+  $: running = turn?.status === 'running';
+  $: canSend =
+    !!status?.can_send && !running && !sending && !applied && draft.trim().length > 0 && draft.length <= (status?.limits.max_request_chars ?? 0);
+  $: expiresLeft = plan ? planSecondsLeft(plan, now) : 0;
+  // Someone edited the open lab after a layout plan was reviewed.
+  $: revisionStale = planOutlivedRevision(plan, labRevision);
+  $: planUsable = planIsApplicable(plan, now) && !revisionStale && !applying && !applied;
+  $: blockedText = status && !status.can_send ? describeBlockedReason(status.blocked_reason) : '';
+
+  function messageOf(failure: unknown, fallback: string): string {
+    return failure instanceof Error && failure.message ? failure.message : fallback;
+  }
+
+  function startExpiryTicker() {
+    stopExpiryTicker();
+    expiryTimer = setInterval(() => {
+      now = Date.now();
+    }, EXPIRY_TICK_MS);
+  }
+
+  function stopExpiryTicker() {
+    if (expiryTimer !== null) clearInterval(expiryTimer);
+    expiryTimer = null;
+  }
+
+  async function scrollLog() {
+    await tick();
+    if (destroyed || !logElement) return;
+    logElement.scrollTop = logElement.scrollHeight;
+  }
+
+  // -------------------------------------------------------------------------
+  // Status and conversation
+  // -------------------------------------------------------------------------
+
+  async function loadStatus() {
+    try {
+      status = await loadLabAssistantStatus(labId);
+      usage = status.usage;
+      statusError = '';
+    } catch (failure) {
+      if (destroyed) return;
+      statusError = messageOf(failure, 'Could not reach the lab assistant.');
+    }
+  }
+
+  function adoptPlan(next: AssistantPlan | null) {
+    plan = next;
+    onPlan(next);
+    if (next && next.status === 'proposed') startExpiryTicker();
+    else stopExpiryTicker();
+  }
+
+  function adoptConversation(data: AssistantConversation) {
+    conversation = data;
+    messages = data.messages;
+    usage = data.usage ?? usage;
+    if (data.plan && (!plan || plan.id !== data.plan.id || plan.status !== data.plan.status)) {
+      adoptPlan(data.plan);
+    } else if (!data.plan && plan && plan.status === 'proposed') {
+      // The server dropped it (expired, or a newer turn replaced it).
+      adoptPlan(null);
+    }
+    storeConversation(window.sessionStorage, labId, data.id);
+    void scrollLog();
+  }
+
+  function adoptTurn(snapshot: AssistantTurn) {
+    turn = snapshot;
+    if (snapshot.status !== 'running') {
+      progress = null;
+      stopFollowing();
+      if (snapshot.status === 'failed') error = describeTurnFailure(snapshot);
+    }
+  }
+
+  /** Bring back the conversation this lab had, and follow a turn still running. */
+  async function restore() {
+    const stored = readStoredConversation(window.sessionStorage, labId);
+    if (!stored) return;
+    restoreRequest?.abort();
+    const request = new AbortController();
+    restoreRequest = request;
+    try {
+      const data = await loadAssistantConversation(stored, request.signal);
+      if (request.signal.aborted || destroyed) return;
+      adoptConversation(data);
+      if (data.active_turn_id) follow(data.active_turn_id);
+    } catch {
+      if (!request.signal.aborted) storeConversation(window.sessionStorage, labId, null);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // One turn
+  // -------------------------------------------------------------------------
+
+  function follow(turnId: string) {
+    stopFollowing();
+    turn = { id: turnId, conversation_id: conversation?.id ?? '', status: 'running', reason: null, message: null,
+      reply: null, plan_id: null, design_error: null, usage: null, created_at: null, finished_at: null };
+    progress = null;
+    restorePolls = 0;
+    unsubscribe = subscribeAssistantTurn(turnId, { onEvent: handleEvent, onClosed: handleClosed });
+  }
+
+  function stopFollowing() {
+    unsubscribe?.();
+    unsubscribe = null;
+  }
+
+  function handleEvent(event: AssistantTurnEvent) {
+    const data = event.data as Record<string, unknown>;
+    switch (event.event) {
+      case 'reset':
+        if (data && typeof data === 'object' && 'status' in data) adoptTurn(data as unknown as AssistantTurn);
+        break;
+      case 'progress':
+        progress = data as unknown as AssistantProgress;
+        break;
+      case 'message': {
+        const entry = (data as { message: AssistantMessage }).message;
+        const index = messages.findIndex((message) => message.id === entry.id);
+        messages = index === -1 ? [...messages, entry] : messages.map((message) => (message.id === entry.id ? entry : message));
+        void scrollLog();
+        break;
+      }
+      case 'plan':
+        adoptPlan((data as { plan: AssistantPlan }).plan);
+        void focusPlan();
+        break;
+      case 'design_error': {
+        const failure = data as { errors: AssistantMessage['design_error'] };
+        messages = messages.map((message, index) =>
+          index === messages.length - 1 && message.role === 'assistant' ? { ...message, design_error: failure.errors } : message
+        );
+        void scrollLog();
+        break;
+      }
+      case 'usage':
+        if (data && typeof data === 'object' && 'today' in data) usage = (data as { today: AssistantUsage }).today;
+        break;
+      case 'done':
+        if (turn) {
+          adoptTurn({ ...turn, status: (data as { status: AssistantTurn['status'] }).status,
+            reason: (data as { reason?: string }).reason ?? null, message: (data as { message?: string }).message ?? null });
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** The stream is gone for good: read the conversation instead, a bounded number of times. */
+  async function handleClosed() {
+    if (destroyed || !conversation) return;
+    stopFollowing();
+    await resync();
+  }
+
+  async function resync() {
+    if (pollTimer !== null) clearTimeout(pollTimer);
+    pollTimer = null;
+    if (destroyed || !conversation) return;
+    try {
+      const data = await loadAssistantConversation(conversation.id);
+      if (destroyed) return;
+      adoptConversation(data);
+      if (!data.active_turn_id) {
+        const finished = await loadFinishedTurn();
+        if (finished) adoptTurn(finished);
+        return;
+      }
+    } catch {
+      // Fall through to the bounded retry.
+    }
+    restorePolls += 1;
+    if (restorePolls >= RESTORE_POLL_LIMIT) {
+      progress = null;
+      error = 'Lost contact with the assistant. Check the connection, then try again.';
+      return;
+    }
+    pollTimer = setTimeout(() => void resync(), RESTORE_POLL_MS);
+  }
+
+  async function loadFinishedTurn(): Promise<AssistantTurn | null> {
+    if (!turn) return null;
+    try {
+      return await loadAssistantTurn(turn.id);
+    } catch {
+      return null;
+    }
+  }
+
+  async function focusPlan() {
+    await tick();
+    if (!destroyed && planElement && document.activeElement !== planElement) planElement.focus();
+  }
+
+  async function send() {
+    if (!canSend || !status) return;
+    const text = draft.trim();
+    sending = true;
+    error = '';
+    applied = null;
+    applyError = '';
+    confirming = false;
+    try {
+      const started = await startAssistantTurn({
+        message: text,
+        conversation_id: conversation?.id ?? readStoredConversation(window.sessionStorage, labId),
+        lab: labId
+      });
+      if (destroyed) return;
+      draft = '';
+      if (!conversation) {
+        conversation = {
+          id: started.conversation_id, target: { kind: 'none' }, messages: [], plan: null, active_turn_id: started.id,
+          turns_used: 1, max_turns: status.limits.max_turns_per_conversation, usage: usage as AssistantUsage, limits: status.limits
+        };
+        storeConversation(window.sessionStorage, labId, started.conversation_id);
+      }
+      messages = [...messages, { id: `local-${Date.now()}`, role: 'user', text, at: null }];
+      follow(started.id);
+      void scrollLog();
+      await tick();
+      inputElement?.focus();
+    } catch (failure) {
+      if (destroyed) return;
+      error = messageOf(failure, 'The request could not be sent.');
+    } finally {
+      if (!destroyed) sending = false;
+    }
+  }
+
+  async function cancel() {
+    if (!turn || turn.status !== 'running' || cancelling) return;
+    cancelling = true;
+    try {
+      const updated = await cancelAssistantTurn(turn.id);
+      if (destroyed) return;
+      adoptTurn(updated);
+      usage = (updated as AssistantTurn & { today?: AssistantUsage }).today ?? usage;
+    } catch (failure) {
+      if (!destroyed) error = messageOf(failure, 'Could not cancel the request.');
+    } finally {
+      if (!destroyed) cancelling = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Plan review
+  // -------------------------------------------------------------------------
+
+  async function askApply() {
+    if (!planUsable) return;
+    confirming = true;
+    applyError = '';
+    await tick();
+    if (!destroyed && confirmButton) confirmButton.focus();
+  }
+
+  async function apply() {
+    if (!plan || !planUsable || applying) return;
+    applying = true;
+    applyError = '';
+    try {
+      const result = await applyAssistantPlan(plan.id);
+      if (destroyed) return;
+      applied = result;
+      // Applying replays the stored plan: no model call, so the usage is unchanged.
+      plan = { ...plan, status: 'applied', valid: false };
+      stopExpiryTicker();
+      // The canvas shows the saved result itself; the ghosts have done their job.
+      onPlan(null);
+      confirming = false;
+      error = '';
+    } catch (failure) {
+      if (destroyed) return;
+      applyError = describeApplyError(failure);
+      confirming = false;
+      if ((failure as { reason?: string }).reason === 'plan_expired' || (failure as { reason?: string }).reason === 'plan_stale') {
+        await reloadPlan();
+      }
+    } finally {
+      if (!destroyed) applying = false;
+    }
+  }
+
+  async function reloadPlan() {
+    if (!plan) return;
+    try {
+      adoptPlan(await loadAssistantPlan(plan.id));
+    } catch {
+      adoptPlan(null);
+    }
+  }
+
+  async function refresh() {
+    if (!plan || refreshing || applying) return;
+    refreshing = true;
+    try {
+      adoptPlan(await refreshAssistantPlan(plan.id));
+    } catch (failure) {
+      if (!destroyed) applyError = messageOf(failure, 'Could not check the plan again.');
+    } finally {
+      if (!destroyed) refreshing = false;
+    }
+  }
+
+  async function discard() {
+    if (!plan || applying) return;
+    try {
+      await discardAssistantPlan(plan.id);
+    } catch {
+      // The plan is already gone server-side.
+    }
+    if (destroyed) return;
+    adoptPlan(null);
+    confirming = false;
+    applyError = '';
+    applied = null;
+    await tick();
+    inputElement?.focus();
+  }
+
+  function finishApplied() {
+    if (applied) onApplied(applied);
+  }
+
+  function startOver() {
+    conversation = null;
+    messages = [];
+    adoptPlan(null);
+    applied = null;
+    error = '';
+    applyError = '';
+    confirming = false;
+    storeConversation(window.sessionStorage, labId, null);
+    inputElement?.focus();
+  }
+
+  function requestClose() {
+    // A running request keeps costing usage; it must be cancellable first.
+    if (running && !cancelling) {
+      void cancel();
+    }
+    onClose();
+  }
+
+  function formatTime(at: string | null): string {
+    if (!at) return '';
+    const parsed = Date.parse(at);
+    return Number.isFinite(parsed) ? new Date(parsed).toLocaleTimeString() : '';
+  }
+
+  onMount(() => {
+    void loadStatus().then(() => void restore());
+    inputElement?.focus();
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    stopFollowing();
+    stopExpiryTicker();
+    if (pollTimer !== null) clearTimeout(pollTimer);
+    restoreRequest?.abort();
+  });
+</script>
+
+<section
+  bind:this={sectionElement}
+  aria-labelledby="lab-assistant-heading"
+  class="flex h-full w-full min-h-0 flex-col bg-gray-900 text-gray-200"
+  data-testid="lab-assistant"
+>
+  <header class="flex shrink-0 items-start justify-between gap-2 border-b border-gray-800 px-3 py-2">
+    <div class="min-w-0">
+      <h2 id="lab-assistant-heading" class="text-sm font-semibold text-gray-100">Lab assistant</h2>
+      <p class="truncate text-[11px] text-gray-400" data-testid="assistant-context">
+        {#if labId}{labName || labId}{:else}Labs index{/if}
+      </p>
+    </div>
+    <button type="button" class={buttonClass} aria-label="Close the lab assistant" title="Close" on:click={requestClose} data-testid="assistant-close">
+      <X class="h-4 w-4" aria-hidden="true" />
+    </button>
+  </header>
+
+  {#if statusError}
+    <div class="px-3 py-3">
+      <p role="alert" class="text-xs text-red-300" data-testid="assistant-status-error">{statusError}</p>
+      <button type="button" class={`${buttonClass} mt-2`} on:click={loadStatus}>Try again</button>
+    </div>
+  {:else if !status}
+    <p role="status" class="px-3 py-3 text-xs text-gray-400">Checking the assistant…</p>
+  {:else}
+    <div class="shrink-0 space-y-1 border-b border-gray-800 px-3 py-2 text-[11px] text-gray-400">
+      {#if status.provider}
+        <p class="break-all" data-testid="assistant-provider">
+          Requests go to <span class="font-mono text-gray-300">{status.provider.url}</span>
+          · model <span class="font-mono text-gray-300">{status.provider.model}</span>
+        </p>
+      {/if}
+      <p data-testid="assistant-usage">{describeUsage(usage)}</p>
+      {#if blockedText}
+        <p role="status" class="text-amber-300" data-testid="assistant-blocked">{blockedText}</p>
+      {/if}
+    </div>
+
+    <div
+      bind:this={logElement}
+      role="log"
+      aria-live="polite"
+      aria-relevant="additions"
+      aria-label="Conversation"
+      class="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3"
+      data-testid="assistant-log"
+    >
+      {#if !messages.length}
+        <p class="text-xs text-gray-400" data-testid="assistant-intro">
+          Describe the lab you need. The assistant proposes a design; you review every node, network and link before anything is created.
+        </p>
+      {/if}
+      {#each messages as message (message.id)}
+        <div class={`flex flex-col ${message.role === 'user' ? 'items-end' : 'items-start'}`} data-testid="assistant-message" data-role={message.role}>
+          <div class={`max-w-[92%] whitespace-pre-wrap break-words rounded-lg px-3 py-2 text-xs leading-relaxed ${
+            message.role === 'user' ? 'bg-blue-500/15 text-gray-100' : 'bg-gray-800 text-gray-100'
+          }`}>{message.text}</div>
+          {#if message.role === 'user' && message.at}
+            <span class="mt-0.5 text-[10px] text-gray-500">{formatTime(message.at)}</span>
+          {/if}
+          {#if message.design_error}
+            <div role="note" class="mt-1 max-w-[92%] rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-100" data-testid="assistant-design-error">
+              <span class="font-medium">The proposed design was not valid:</span>
+              <span class="whitespace-pre-wrap break-words">{describeDesignErrors(message.design_error)}</span>
+            </div>
+          {/if}
+        </div>
+      {/each}
+
+      {#if running}
+        <div role="status" class="flex items-center gap-2 text-xs text-blue-300" data-testid="assistant-progress">
+          <LoaderCircle class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          <span>
+            {#if progress}
+              {cancelling ? 'Cancelling…' : `Thinking… ${progress.received_chars.toLocaleString('en-US')} characters received`}
+            {:else}
+              {cancelling ? 'Cancelling…' : 'Waiting for the model…'}
+            {/if}
+          </span>
+        </div>
+      {/if}
+
+      {#if error}
+        <p role="alert" class="text-xs text-red-300" data-testid="assistant-error">{error}</p>
+      {/if}
+    </div>
+
+    {#if plan}
+      <section
+        bind:this={planElement}
+        tabindex="-1"
+        aria-labelledby="assistant-plan-heading"
+        class="max-h-[55%] shrink-0 overflow-y-auto border-t border-gray-800 bg-gray-950/60 px-3 py-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+        data-testid="assistant-plan"
+        data-status={plan.status}
+        data-kind={plan.kind}
+      >
+        <div class="flex items-start justify-between gap-2">
+          <h3 id="assistant-plan-heading" class="text-xs font-semibold text-gray-100">
+            {#if plan.kind === 'layout'}Proposed layout changes: {planLabName(plan)}{:else}Proposed lab: {planLabName(plan)}{/if}
+          </h3>
+          {#if plan.status === 'proposed'}
+            <span class={`shrink-0 text-[11px] ${planUsable ? 'text-gray-400' : 'text-amber-300'}`} data-testid="assistant-plan-expiry">
+              {#if plan.stale || revisionStale}Stale{:else if expiresLeft === 0}Expired{:else}Expires in {formatCountdown(expiresLeft)}{/if}
+            </span>
+          {/if}
+        </div>
+        <p class="mt-1 break-all text-[11px] text-gray-300" data-testid="assistant-plan-target">
+          {planTargetPath(plan)}{#if plan.kind === 'layout'}{' · reviewed at revision '}{plan.lab.revision}{/if}
+        </p>
+
+        {#if revisionStale && plan.status === 'proposed'}
+          <p role="status" class="mt-1 text-[11px] text-amber-200" data-testid="assistant-plan-stale-revision">
+            The lab changed after this plan was reviewed (now at revision {labRevision}). Check it again before applying.
+          </p>
+        {/if}
+        {#if plan.errors.length}
+          <ul class="mt-1 list-disc pl-4 text-[11px] text-amber-200" data-testid="assistant-plan-errors">
+            {#each plan.errors as entry, index (index)}
+              <li>{describeDesignErrors([entry])}</li>
+            {/each}
+          </ul>
+        {/if}
+
+        <!-- A scrollable region must be focusable so keyboard users can scroll the diff. -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div
+          role="region"
+          aria-label={plan.kind === 'layout' ? 'Text diff of the proposed layout changes' : 'Text diff of the proposed lab'}
+          tabindex="0"
+          class="mt-2 max-h-40 overflow-auto rounded-md border border-gray-800 bg-gray-950 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+          data-testid="assistant-plan-text"
+        ><pre class="p-2 font-mono text-[11px] leading-relaxed text-gray-200">{plan.preview.text}</pre></div>
+
+        {#if confirming}
+          <div role="group" aria-labelledby="assistant-confirm-heading" class="mt-2 rounded-md border border-blue-500/40 bg-blue-500/10 p-2" data-testid="assistant-confirm">
+            <p id="assistant-confirm-heading" class="text-xs text-blue-100">{describePlanEffects(plan)}</p>
+            <div class="mt-2 flex flex-wrap justify-end gap-2">
+              <button type="button" class={buttonClass} on:click={() => (confirming = false)} disabled={applying} data-testid="assistant-confirm-back">Back</button>
+              <button type="button" bind:this={confirmButton} class={primaryButtonClass} on:click={apply} disabled={applying || !planUsable} data-testid="assistant-confirm-apply">
+                {applying ? 'Applying…' : plan.kind === 'layout' ? 'Confirm and move the objects' : 'Confirm and create the lab'}
+              </button>
+            </div>
+          </div>
+        {:else if applied}
+          <p role="status" class="mt-2 text-xs text-emerald-300" data-testid="assistant-applied">
+            {#if applied.kind === 'layout'}
+              Layout updated: revision {plan.kind === 'layout' ? plan.lab.revision : ''} → {applied.layout.revision}{applied.replayed ? ' (already saved by an earlier confirmation)' : ''}.
+            {:else}
+              Lab created at {applied.build.lab.path}{applied.replayed ? ' (already created by an earlier confirmation)' : ''}. Nodes are stopped.
+            {/if}
+          </p>
+          <div class="mt-2 flex flex-wrap justify-end gap-2">
+            <button type="button" class={primaryButtonClass} on:click={finishApplied} data-testid="assistant-finish">
+              {applied.kind === 'layout' ? 'Done' : 'Open the new lab'}
+            </button>
+          </div>
+        {:else if plan.status === 'proposed'}
+          <div class="mt-2 flex flex-wrap justify-end gap-2">
+            <button type="button" class={buttonClass} title="Bring the proposed changes into view" on:click={onShowPlan} data-testid="assistant-show-plan">
+              <LocateFixed class="h-3.5 w-3.5" aria-hidden="true" />Show on canvas
+            </button>
+            <button type="button" class={buttonClass} title="Check the plan against the server as it is now" on:click={refresh} disabled={refreshing || applying} data-testid="assistant-refresh">
+              <RefreshCw class={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />Check again
+            </button>
+            <button type="button" class={buttonClass} title="Discard the proposal; nothing was changed" on:click={discard} disabled={applying} data-testid="assistant-discard">
+              <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />Discard
+            </button>
+            <button type="button" class={primaryButtonClass} on:click={askApply} disabled={!planUsable} data-testid="assistant-apply">
+              Apply plan
+            </button>
+          </div>
+        {/if}
+        {#if applyError}
+          <p role="alert" class="mt-2 text-xs text-red-300" data-testid="assistant-apply-error">{applyError}</p>
+        {/if}
+      </section>
+    {/if}
+
+    <form class="shrink-0 border-t border-gray-800 p-2" on:submit|preventDefault={send} data-testid="assistant-form">
+      <label for="assistant-input" class="sr-only">Ask the lab assistant</label>
+      <textarea
+        id="assistant-input"
+        bind:this={inputElement}
+        bind:value={draft}
+        rows="3"
+        maxlength={status.limits.max_request_chars}
+        placeholder={status.can_send || running ? 'Describe the lab you need…' : describeBlockedReason(status.blocked_reason)}
+        disabled={!status.can_send && !running}
+        class="w-full resize-none rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5 text-xs text-gray-100 outline-none focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
+        data-testid="assistant-input"
+      ></textarea>
+      <div class="mt-1.5 flex items-center justify-between gap-2">
+        <span class="text-[10px] text-gray-500" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
+        <div class="flex gap-2">
+          {#if conversation && !running && !applied}
+            <button type="button" class={buttonClass} on:click={startOver} data-testid="assistant-new">New conversation</button>
+          {/if}
+          {#if running}
+            <button type="button" class="inline-flex items-center gap-1.5 rounded-md border border-red-500/40 px-2 py-1 text-xs text-red-200 hover:bg-red-500/15 disabled:opacity-40"
+              on:click={cancel} disabled={cancelling} data-testid="assistant-cancel">
+              <CircleStop class="h-3.5 w-3.5" aria-hidden="true" />{cancelling ? 'Cancelling…' : 'Cancel'}
+            </button>
+          {:else}
+            <button type="submit" class={primaryButtonClass} disabled={!canSend} data-testid="assistant-send">Send</button>
+          {/if}
+        </div>
+      </div>
+    </form>
+  {/if}
+</section>

@@ -39,6 +39,28 @@ def _guard_dnsmasq_capability_probe(monkeypatch):
     monkeypatch.setattr(host_net, "_invoke_helper", guarded)
 
 
+@pytest.fixture(autouse=True)
+def _guard_link_shaping_helper(monkeypatch):
+    """#438: link-shaping helper verbs must be stubbed before a test can reach them.
+
+    The start and reconcile paths shape a TAP whenever a link carries a
+    control record or a TAP survived an earlier run. A test that gets there
+    without its own fake would otherwise spawn ``sudo``; this guard fails
+    fast instead: quietly inside the best-effort hook, loudly on a direct call.
+    Tests of the wrappers replace ``_invoke_helper`` themselves.
+    """
+    from app.services import host_net
+
+    invoke = host_net._invoke_helper
+
+    def shaped(verb, *args, **kwargs):
+        if verb in ("tap-shape-set", "tap-shape-show", "link-shape-version"):
+            raise AssertionError(f"link-shaping verb {verb!r} must be stubbed in tests")
+        return invoke(verb, *args, **kwargs)
+
+    monkeypatch.setattr(host_net, "_invoke_helper", shaped)
+
+
 def _unregistered_lab_db():
     """Model an imported lab with no registered owner."""
     from unittest.mock import AsyncMock, Mock

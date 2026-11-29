@@ -19,6 +19,12 @@ cat > "${CADDYFILE}" <<EOF
   root * ${BUILD_DIR}
   encode zstd gzip
 
+  handle /mcp {
+    reverse_proxy ${BACKEND_ORIGIN} {
+      flush_interval -1
+    }
+  }
+
   handle /api/* {
     reverse_proxy ${BACKEND_ORIGIN}
   }

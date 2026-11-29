@@ -21,7 +21,8 @@
     Monitor,
     Network as NetworkIcon,
     RefreshCw,
-    Server
+    Server,
+    Sparkles
   } from 'lucide-svelte';
   import { authStore } from '$lib/stores/auth';
   import { apiGetData, apiRequest, ApiError } from '$lib/api';
@@ -32,6 +33,10 @@
   import { isSnippetConsole } from '$lib/services/consoleSnippetUi';
   import { SvelteFlowProvider } from '@xyflow/svelte';
   import TopologyCanvas from '$lib/components/canvas/TopologyCanvas.svelte';
+  // #438: the opt-in lab assistant and its canvas preview.
+  import LabAssistant from '$lib/components/labs/LabAssistant.svelte';
+  import LabAssistantOverlay from '$lib/components/labs/LabAssistantOverlay.svelte';
+  import { loadLabAssistantStatus, type AssistantPlan, type AssistantStatus } from '$lib/services/labAssistant';
   import RecordingsPanel from '$lib/components/canvas/RecordingsPanel.svelte';
   import RecordButton from '$lib/components/canvas/RecordButton.svelte';
   import SnippetRunButton from '$lib/components/canvas/SnippetRunButton.svelte';
@@ -170,6 +175,11 @@
   let routeEpoch = 0;
   let labRefreshQueue: ReturnType<typeof createLabRefreshQueue> | undefined;
   let refreshFailureReported = false;
+  // #438: the lab assistant stays hidden until the server reports it enabled.
+  let assistantStatus: AssistantStatus | null = null;
+  let assistantOpen = false;
+  let assistantPlan: AssistantPlan | null = null;
+  let assistantOverlay: LabAssistantOverlay | null = null;
 
   const compactIconButtonClass =
     'inline-flex h-7 w-7 items-center justify-center rounded-md border border-gray-800 bg-gray-950/80 text-gray-300 transition hover:border-blue-500/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
@@ -314,6 +324,10 @@
     if (!$authStore.authenticated) {
       goto('/login');
     }
+    // Best-effort: a failed status check keeps the assistant hidden.
+    loadLabAssistantStatus(null)
+      .then((status) => (assistantStatus = status))
+      .catch(() => {});
   });
 
   $: {
@@ -331,6 +345,7 @@
       recordingsTarget = null;
       snippetRunsTarget = null;
       snippetRunnerTabId = null;
+      assistantPlan = null;
       void (isLabIndexRoute ? loadLabIndex() : loadLab());
     }
   }
@@ -1323,7 +1338,22 @@
         <button on:click={() => goto('/labs')} class="text-gray-400 hover:text-white">← Back</button>
         <span class="font-bold">Labs</span>
       </div>
-      <div class="text-sm text-gray-400">{rootLabs.length} labs</div>
+      <div class="flex items-center gap-3">
+        {#if assistantStatus?.enabled}
+          <button
+            type="button"
+            class={compactActionButtonClass}
+            aria-pressed={assistantOpen}
+            aria-controls="lab-assistant-panel"
+            title="Design a lab with the assistant"
+            on:click={() => (assistantOpen = !assistantOpen)}
+            data-testid="toggle-lab-assistant"
+          >
+            <Sparkles class="h-4 w-4" aria-hidden="true" />Assistant
+          </button>
+        {/if}
+        <div class="text-sm text-gray-400">{rootLabs.length} labs</div>
+      </div>
     </header>
   {:else}
     <header id="lab-editor-top-bar" hidden={zenMode} class="shrink-0 px-3 pt-2">
@@ -1377,6 +1407,20 @@
           </span>
         </div>
 
+        {#if assistantStatus?.enabled}
+          <button
+            type="button"
+            class={`${compactActionButtonClass} shrink-0 gap-1.5 self-center`}
+            aria-pressed={assistantOpen}
+            aria-controls="lab-assistant-panel"
+            title="Design a lab with the assistant"
+            on:click={() => (assistantOpen = !assistantOpen)}
+            data-testid="toggle-lab-assistant"
+          >
+            <Sparkles class="h-4 w-4" aria-hidden="true" />
+            <span class="hidden md:inline">Assistant</span>
+          </button>
+        {/if}
         <button
           type="button"
           data-testid="open-recordings"
@@ -1486,24 +1530,45 @@
       </div>
     </div>
   {:else if isLabIndexRoute}
-    <div class="flex-1 overflow-auto p-6">
-      {#if rootLabs.length === 0}
-        <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 text-sm text-gray-400">
-          No labs were returned by the backend yet.
-        </div>
-      {:else}
-        <div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-          {#each rootLabs as lab}
-            <button
-              on:click={() => openLabFromIndex(lab)}
-              class="rounded-lg border border-gray-700 bg-gray-800 p-4 text-left transition hover:border-blue-500 hover:bg-gray-700"
-            >
-              <div class="font-medium">{lab.file.replace('.json', '').replace('.unl', '')}</div>
-              <div class="mt-2 text-xs uppercase tracking-[0.05em] text-gray-500">{lab.path}</div>
-              <div class="mt-3 text-sm text-gray-500">{lab.mtime}</div>
-            </button>
-          {/each}
-        </div>
+    <div class="flex min-h-0 flex-1">
+      <div class="flex-1 overflow-auto p-6">
+        {#if rootLabs.length === 0}
+          <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 text-sm text-gray-400">
+            No labs were returned by the backend yet.
+          </div>
+        {:else}
+          <div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+            {#each rootLabs as lab}
+              <button
+                on:click={() => openLabFromIndex(lab)}
+                class="rounded-lg border border-gray-700 bg-gray-800 p-4 text-left transition hover:border-blue-500 hover:bg-gray-700"
+              >
+                <div class="font-medium">{lab.file.replace('.json', '').replace('.unl', '')}</div>
+                <div class="mt-2 text-xs uppercase tracking-[0.05em] text-gray-500">{lab.path}</div>
+                <div class="mt-3 text-sm text-gray-500">{lab.mtime}</div>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+      {#if assistantOpen && assistantStatus?.enabled}
+        <aside
+          id="lab-assistant-panel"
+          class="m-6 ml-0 w-[24rem] shrink-0 overflow-hidden rounded-2xl border border-gray-800 bg-gray-900/95"
+          aria-label="Lab assistant"
+          data-testid="lab-assistant-panel"
+        >
+          <LabAssistant
+            labId={null}
+            labName=""
+            onClose={() => (assistantOpen = false)}
+            onPlan={(plan) => (assistantPlan = plan)}
+            onApplied={(result) => {
+              assistantOpen = false;
+              if (result.kind === 'build') goto(`/labs${result.build.lab.path}`);
+            }}
+          />
+        </aside>
       {/if}
     </div>
   {:else}
@@ -1526,7 +1591,7 @@
         nodesById={$labState.nodes}
         networksById={$labState.networks}
       />
-      <div bind:this={canvasContainerEl} class="min-w-0 flex-1 overflow-hidden rounded-2xl border border-gray-800 bg-gray-900/70">
+      <div bind:this={canvasContainerEl} class="relative min-w-0 flex-1 overflow-hidden rounded-2xl border border-gray-800 bg-gray-900/70">
         <SvelteFlowProvider>
           {#key labId}
           <TopologyCanvas
@@ -1549,8 +1614,45 @@
             on:snapshot-needed={() => void loadLab({ blocking: false, reconcileRuntime: false })}
           />
           {/key}
+          {#if assistantPlan}
+            <LabAssistantOverlay
+              bind:this={assistantOverlay}
+              plan={assistantPlan}
+              currentNodes={Object.values($labState.nodes)}
+              currentNetworks={Object.values($labState.networks)}
+            />
+          {/if}
         </SvelteFlowProvider>
       </div>
+
+      {#if assistantOpen && assistantStatus?.enabled}
+        <aside
+          id="lab-assistant-panel"
+          class="w-[24rem] shrink-0 overflow-hidden rounded-2xl border border-gray-800 bg-gray-900/95"
+          aria-label="Lab assistant"
+          data-testid="lab-assistant-panel"
+        >
+          {#key labId}
+            <LabAssistant
+              labId={isLabIndexRoute ? null : labId}
+              labName={$labState.meta?.name || labId}
+              labRevision={$labState.revision}
+              onClose={() => (assistantOpen = false)}
+              onPlan={(plan) => (assistantPlan = plan)}
+              onApplied={(result) => {
+                if (result.kind === 'layout') {
+                  // The open lab moved: pick up the saved layout where it is.
+                  void loadLab({ blocking: false });
+                  return;
+                }
+                assistantOpen = false;
+                goto(`/labs${result.build.lab.path}`);
+              }}
+              onShowPlan={() => void assistantOverlay?.focus()}
+            />
+          {/key}
+        </aside>
+      {/if}
 
       {#if consoleWorkspace && consoleWorkspace.mode === 'tabbed'}
         <div

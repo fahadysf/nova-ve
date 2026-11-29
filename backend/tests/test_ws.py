@@ -511,3 +511,79 @@ async def test_catalog_fanout_sends_to_subscribers_concurrently():
     finally:
         release.set()
         await publish_task
+
+
+def _event_credential(monkeypatch, *, prefix="lanes/alpha", scopes=("labs:read",)):
+    from app.routers import ws as router
+
+    def grant(path):
+        return path == prefix or path.startswith(prefix + "/")
+
+    async def authenticate(token):
+        if token != "valid-event-token":
+            return None
+        return SimpleNamespace(id=token, user=_scoped_user(), scopes=scopes, permits_lab=grant)
+
+    monkeypatch.setattr(router, "_lab_event_principal", authenticate)
+    monkeypatch.setattr(router, "_lookup_event_principal", authenticate)
+
+
+def test_token_event_stream_uses_bearer_and_sends_only_cursor(monkeypatch, lab_files):
+    hub = _fresh_hub()
+    _event_credential(monkeypatch)
+    path = "lanes/alpha/lab.json"
+    lab_files(path)
+    _publish(hub, path, "topology_updated", {"startup_config": "private"})
+    client = TestClient(app)
+    with client.websocket_connect(
+        f"/ws/labs/{path}", headers={"Authorization": "Bearer valid-event-token"}
+    ) as ws:
+        assert ws.receive_json() == {"type": "hello", "seq": 1}
+        assert ws.receive_json() == {"type": "topology_updated", "seq": 1}
+
+
+@pytest.mark.parametrize("credential,path", [
+    ("bad-token", "lanes/alpha/lab.json"),
+    ("valid-event-token", "Shared/lab.json"),
+])
+def test_invalid_or_restricted_bearer_cannot_borrow_cookie(monkeypatch, lab_files, credential, path):
+    _fresh_hub()
+    _patch_auth_ok(monkeypatch)
+    _event_credential(monkeypatch)
+    lab_files(path)
+    client = TestClient(app)
+    with pytest.raises(WebSocketDisconnect) as failure:
+        with client.websocket_connect(
+            f"/ws/labs/{path}", headers={"Authorization": f"Bearer {credential}"}, cookies=_cookies_with_session()
+        ):
+            pass
+    assert failure.value.code == 1008
+
+
+def test_revoked_token_closes_during_replay(monkeypatch, lab_files):
+    from app.routers import ws as router
+
+    hub = _fresh_hub()
+    path = "lanes/alpha/lab.json"
+    lab_files(path)
+    _publish(hub, path, "topology_updated", {})
+    calls = 0
+
+    async def authenticate(_token):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return SimpleNamespace(
+                id="test-token", user=_scoped_user(), scopes=("labs:read",), permits_lab=lambda path: True,
+            )
+        return None
+
+    monkeypatch.setattr(router, "_lab_event_principal", authenticate)
+    monkeypatch.setattr(router, "_lookup_event_principal", authenticate)
+    with TestClient(app).websocket_connect(
+        f"/ws/labs/{path}", headers={"Authorization": "Bearer revoked-during-replay"}
+    ) as ws:
+        assert ws.receive_json()["type"] == "hello"
+        with pytest.raises(WebSocketDisconnect) as failure:
+            ws.receive_json()
+        assert failure.value.code == 1008

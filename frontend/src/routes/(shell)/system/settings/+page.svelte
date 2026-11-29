@@ -37,6 +37,13 @@
       terminal_font_options: string[];
       terminal_font_size: number;
     };
+    lab_automation?: {
+      mcp_enabled: boolean;
+      mcp_effective: boolean;
+      assistant_enabled: boolean;
+      assistant_effective: boolean;
+      assistant_configured: boolean;
+    };
     paths: Record<string, string>;
     overrides: string[];
     restart_required: boolean;
@@ -50,6 +57,8 @@
   let sessionMaxAge = 14400;
   let externalConsoleHost = '';
   let terminalFont = '';
+  let mcpEnabled = false;
+  let assistantEnabled = false;
   let saving = false;
 
   function readOnlyGroups(data: SettingsData): { title: string; rows: [string, string][] }[] {
@@ -85,6 +94,8 @@
     sessionMaxAge = data.data.auth.session_max_age;
     externalConsoleHost = data.data.networking.external_console_host;
     terminalFont = data.data.console.terminal_font_name;
+    mcpEnabled = data.data.lab_automation?.mcp_enabled ?? false;
+    assistantEnabled = data.data.lab_automation?.assistant_enabled ?? false;
     await loadClusterInfo();
   }
 
@@ -108,7 +119,10 @@
           NAT_CLOUD_POOL: natPool,
           SESSION_MAX_AGE: sessionMaxAge,
           EXTERNAL_CONSOLE_HOST: externalConsoleHost,
-          GUACAMOLE_TERMINAL_FONT_NAME: terminalFont
+          GUACAMOLE_TERMINAL_FONT_NAME: terminalFont,
+          ...(settings?.lab_automation
+            ? { MCP_ENABLED: mcpEnabled, LAB_ASSISTANT_ENABLED: assistantEnabled }
+            : {})
         }
       });
       toastStore.push('Settings persisted. Restart the backend to apply.', 'success');
@@ -210,6 +224,26 @@
                 data-testid="settings-session-max-age"
               />
             </label>
+            {#if settings.lab_automation}
+              <fieldset class="space-y-2 border-t border-gray-800 pt-3">
+                <legend class="sr-only">Lab automation</legend>
+                <label class="flex items-center gap-2 text-sm text-gray-200">
+                  <input type="checkbox" bind:checked={mcpEnabled} />
+                  Enable remote MCP access
+                </label>
+                <p class="text-xs text-gray-400">
+                  Endpoint <code>/mcp</code>. Currently {settings.lab_automation.mcp_effective ? 'enabled' : 'disabled'}.
+                </p>
+                <label class="flex items-center gap-2 text-sm text-gray-200">
+                  <input type="checkbox" bind:checked={assistantEnabled} />
+                  Enable the canvas assistant
+                </label>
+                <p class="text-xs text-gray-400">
+                  Currently {settings.lab_automation.assistant_effective ? 'enabled' : 'disabled'}.
+                  {#if !settings.lab_automation.assistant_configured}A model provider must be configured on the backend.{/if}
+                </p>
+              </fieldset>
+            {/if}
           </div>
           <div class="mt-4 flex justify-end">
             <button

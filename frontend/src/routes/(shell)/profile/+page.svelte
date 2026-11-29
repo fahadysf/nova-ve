@@ -5,10 +5,14 @@
   Self-service profile (#261): every signed-in user may edit their own
   email, display name, password, and console preference. Role/quotas/
   tenancy are admin-managed (the backend PATCH guard rejects them here).
+  API tokens (#438) for the MCP endpoint and appearance (#421) are
+  independent of the profile load, so they mount either way.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
+  import ApiTokens from '$lib/components/profile/ApiTokens.svelte';
+  import LabApprovalPanel from '$lib/components/profile/LabApprovalPanel.svelte';
   import AppearanceSettings from '$lib/components/profile/AppearanceSettings.svelte';
   import { apiRequest } from '$lib/api';
   import { authStore } from '$lib/stores/session';
@@ -162,6 +166,11 @@
         Loading profile…
       </div>
     {/if}
+
+    <!-- #438: personal access tokens for the MCP endpoint; loads on its own. -->
+    <ApiTokens />
+    <LabApprovalPanel />
+    <LabApprovalPanel operation="console" />
 
     <!-- #421: per-browser appearance themes; independent of the profile load. -->
     <AppearanceSettings />

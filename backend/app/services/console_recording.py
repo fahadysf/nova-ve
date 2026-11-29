@@ -28,6 +28,13 @@ nonce the canvas generated for one console launch, so two windows of the
 same account resolve to their own relay and never to each other's. The relay
 also exists when recording is disabled but snippets are enabled; in that
 case the session refuses to record.
+
+#438 reuses the same relay for *headless* console automation: the service
+opens a relay bound to loopback only and attaches to it itself. Such a relay
+is marked ``headless`` so a browser client never resolves to it, the
+upstream connect is bounded (``UPSTREAM_CONNECT_TIMEOUT``) and
+``endpoint_attached`` tells a caller that a browser already sits on a
+console.
 """
 
 import asyncio
@@ -85,6 +92,11 @@ class ConsoleStalled(ConsoleUnavailable):
 # #429 — upper bound on one console write. A device that stops reading its
 # console must not hold a snippet run (and its cancel) hostage.
 CONSOLE_SEND_TIMEOUT = 5.0
+# #438 — upper bound on the relay's own connect to the node console. A
+# console port that never answers (or is already serving another client)
+# is reported to the attached client instead of leaving the relay half-open.
+UPSTREAM_CONNECT_TIMEOUT = 5.0
+RELAY_CLOSE_TIMEOUT = 2.0
 
 
 def _slug(text: object) -> str:
@@ -175,6 +187,7 @@ class RecordingSession:
         mode: str,
         recording_allowed: bool = True,
         attachment: str | None = None,
+        headless: bool = False,
     ) -> None:
         self.service = service
         self.lab_id = lab_id
@@ -190,6 +203,9 @@ class RecordingSession:
         self.recording_allowed = recording_allowed
         # #429 — nonce of the one console launch this relay serves.
         self.attachment = attachment
+        # #438 — a relay that serves a headless console automation instead
+        # of a browser. It is never handed to a browser client.
+        self.headless = headless
         self.session_id = uuid.uuid4().hex[:8]
         self.listen_port = 0
         self._server: asyncio.AbstractServer | None = None
@@ -197,6 +213,8 @@ class RecordingSession:
         self._attached = False
         self._up_ready = False
         self._up_writer = None
+        self._client_writer = None
+        self._relay_task: asyncio.Task | None = None
         self._recording = False
         self._cycle = 0
         self._cast_path: Path | None = None
@@ -439,7 +457,9 @@ class RecordingSession:
                     tmp_path.unlink(missing_ok=True)
 
     async def close(self) -> None:
-        """Stop any active cycle, close the listener and files (idempotent)."""
+        """Stop any active cycle and close the relay, listener and files."""
+        if self._closed:
+            return
         if self._recording:
             try:
                 self.stop_recording()
@@ -448,7 +468,8 @@ class RecordingSession:
         self._closed = True
         self._up_ready = False
         watchers, self._close_watchers = self._close_watchers, []
-        if self._pending_task is not None:
+        current = asyncio.current_task()
+        if self._pending_task is not None and self._pending_task is not current:
             self._pending_task.cancel()
         if self._server is not None:
             self._server.close()
@@ -459,6 +480,19 @@ class RecordingSession:
                 watcher()
             except Exception:  # noqa: BLE001 — one watcher must not block the others
                 _logger.exception("Console close watcher failed.")
+        for writer in (self._client_writer, self._up_writer):
+            if writer is not None:
+                try:
+                    writer.close()
+                except (OSError, RuntimeError):
+                    pass
+        task = self._relay_task
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), RELAY_CLOSE_TIMEOUT)
+            except TimeoutError:
+                _logger.warning("Console relay %s took too long to close", self.session_id)
 
     async def _expire_if_unattached(self) -> None:
         await asyncio.sleep(PENDING_ATTACH_TIMEOUT)
@@ -469,11 +503,16 @@ class RecordingSession:
     async def _shell(self, reader, writer) -> None:
         # One relay per proxy: the node console (QEMU telnet chardev) serves a
         # single client, so a second guacd attachment cannot be multiplexed.
+        if self._closed:
+            writer.close()
+            return
         if self._attached:
             writer.write("\r\nConsole session already attached.\r\n")
             writer.close()
             return
         self._attached = True
+        self._client_writer = writer
+        self._relay_task = asyncio.current_task()
         if self._pending_task is not None:
             self._pending_task.cancel()
 
@@ -482,6 +521,7 @@ class RecordingSession:
                 host=self.target_host,
                 port=self.target_port,
                 term="xterm",
+                connect_timeout=UPSTREAM_CONNECT_TIMEOUT,
             )
         except Exception as exc:
             _logger.warning("proxy %s: upstream connect failed: %s", self.session_id, exc)
@@ -498,11 +538,12 @@ class RecordingSession:
             asyncio.create_task(self._pump_input(reader, up_writer)),
         ]
         try:
-            done, pending = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pumps, return_exceptions=True)
+            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            for task in pumps:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
             self._up_ready = False
             for w in (up_writer, writer):
                 try:
@@ -588,12 +629,14 @@ class ConsoleRecordingService:
         mode: str = "primary",
         listen_host: str = "0.0.0.0",
         attachment: str | None = None,
+        headless: bool = False,
     ) -> RecordingSession | None:
         """Start the console relay (recording off until explicitly started).
 
         ``attachment`` is the nonce the canvas generated for this console
         launch (#429); it lets the eligible-snippets lookup resolve exactly
-        this relay among a user's windows.
+        this relay among a user's windows. ``headless`` marks a relay that
+        serves console automation (#438); browsers never resolve to it.
         """
         settings = get_settings()
         if not self.relay_required(settings):
@@ -611,6 +654,7 @@ class ConsoleRecordingService:
             mode=mode,
             recording_allowed=bool(settings.RECORDINGS_ENABLED),
             attachment=attachment,
+            headless=headless,
         )
         # Track the relay while the listener binds so a concurrent lab move
         # can update its storage location before it becomes controllable.
@@ -624,7 +668,8 @@ class ConsoleRecordingService:
             _logger.warning("console recording proxy failed to start, using direct console: %s", exc)
             await session.close()
             return None
-        self._by_key[self._key(session)] = session
+        if not headless:
+            self._by_key[self._key(session)] = session
         _logger.info(
             "console proxy %s: %s/%s port %d -> %s:%d",
             session.session_id, lab_name, node_name, session.listen_port, target_host, target_port,
@@ -650,16 +695,37 @@ class ConsoleRecordingService:
         With ``attachment`` only the relay launched with that nonce is
         returned, so same-account windows never resolve to each other's
         console. Without it (older clients) the latest session for the
-        user/node/mode is used, as the recording controls do.
+        user/node/mode is used, as the recording controls do. A headless
+        relay (#438) is never returned: it belongs to the automation that
+        opened it, not to a browser.
         """
         key = (lab_file, lab_id, node_id, mode, username)
         if attachment is not None:
             for session in self._sessions.values():
-                if session.attachment == attachment and self._key(session) == key and session.ready:
+                if (
+                    session.attachment == attachment and self._key(session) == key
+                    and session.ready and not session.headless
+                ):
                     return session
             return None
         session = self._by_key.get(key)
-        return session if session is not None and session.ready else None
+        return session if session is not None and session.ready and not session.headless else None
+
+    def endpoint_attached(self, host: str, port: int, *, exclude: RecordingSession | None = None) -> RecordingSession | None:
+        """The ready relay already attached to the console at ``host:port``.
+
+        A node console serves one client, so while a browser sits on it no
+        other attachment can reach it (#438). ``exclude`` leaves one relay
+        (the caller's own) out of the answer.
+        """
+        return next(
+            (
+                other
+                for other in self._sessions.values()
+                if other is not exclude and (other.target_host, other.target_port) == (host, port) and other.ready
+            ),
+            None,
+        )
 
     def session_by_id(self, session_id: str) -> RecordingSession | None:
         """The relay with exactly this id, or ``None`` when it has ended."""

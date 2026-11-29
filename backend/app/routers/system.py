@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
@@ -58,6 +59,8 @@ def _load_settings_overrides() -> dict:
 
 
 def _validate_override(key: str, value) -> object:
+    if key in {"MCP_ENABLED", "LAB_ASSISTANT_ENABLED"}:
+        return value
     if key == "DISCOVERY_CADENCE_SECONDS":
         ivalue = int(value)
         if not 5 <= ivalue <= 300:
@@ -224,7 +227,7 @@ async def get_status(
             "mem_total_gb": round(mem.total / 1024**3, 2),
             "disk_used_gb": round(disk.used / 1024**3, 2),
             "disk_total_gb": round(disk.total / 1024**3, 2),
-            "server_id": get_settings().SECRET_KEY[:8],
+            "server_id": hashlib.sha256(f"nova-ve server id:{get_settings().SECRET_KEY}".encode()).hexdigest()[:8],
             "labs_dir": str(settings.LABS_DIR),
             "images_dir": str(settings.IMAGES_DIR),
         },
@@ -303,6 +306,13 @@ async def get_settings_route(
                 "terminal_font_options": list(CONSOLE_TERMINAL_FONT_OPTIONS),
                 "terminal_font_size": settings.GUACAMOLE_TERMINAL_FONT_SIZE,
             },
+            "lab_automation": {
+                "mcp_enabled": overrides.get("MCP_ENABLED", settings.MCP_ENABLED),
+                "mcp_effective": settings.MCP_ENABLED,
+                "assistant_enabled": overrides.get("LAB_ASSISTANT_ENABLED", settings.LAB_ASSISTANT_ENABLED),
+                "assistant_effective": settings.LAB_ASSISTANT_ENABLED,
+                "assistant_configured": bool(settings.LAB_ASSISTANT_BASE_URL and settings.LAB_ASSISTANT_MODEL),
+            },
             "paths": {
                 "labs_dir": str(settings.LABS_DIR),
                 "images_dir": str(settings.IMAGES_DIR),
@@ -318,6 +328,8 @@ async def get_settings_route(
 
 
 class SettingsUpdateBody(BaseModel):
+    MCP_ENABLED: bool | None = None
+    LAB_ASSISTANT_ENABLED: bool | None = None
     DISCOVERY_CADENCE_SECONDS: int | None = None
     NAT_CLOUD_POOL: str | None = None
     SESSION_MAX_AGE: int | None = None

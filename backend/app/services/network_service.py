@@ -1358,8 +1358,12 @@ def _reconcile_qemu_nic_link_state(
             host_failures = dict.fromkeys(range(ethernet), "Host TAP reconciliation failed.")
 
         node_connected = connected.get(node_id, set())
+        # #438: a link's control record can hold a connected NIC's carrier down.
+        from app.services.lab_link_runtime import held_down_interfaces
+
+        held_down = held_down_interfaces(lab_data, node_id)
         for index in range(ethernet):
-            up = index in node_connected
+            up = index in node_connected and index not in held_down
             reason = host_failures.get(index)
             if reason:
                 ok = False

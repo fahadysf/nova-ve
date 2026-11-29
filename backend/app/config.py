@@ -103,6 +103,17 @@ class Settings(BaseSettings):
     COOKIE_SECURE: bool = False  # Set True in production with HTTPS
     COOKIE_SAMESITE: str = "lax"
 
+    # Lab automation (#438). Browser origins are explicit and both services
+    # require independent opt-in.
+    MCP_ENABLED: bool = False
+    MCP_ALLOWED_ORIGINS: list[str] = []
+    MCP_ALLOWED_ROLES: list[str] = ["admin", "editor", "user"]
+    LAB_ASSISTANT_ENABLED: bool = False
+    LAB_ASSISTANT_BASE_URL: str = ""
+    LAB_ASSISTANT_MODEL: str = ""
+    LAB_ASSISTANT_API_KEY: str = ""
+    LAB_ASSISTANT_DAILY_LIMIT: int = 100_000
+
     # QEMU / System
     QEMU_BINARY: str = "/usr/bin/qemu-system-x86_64"
     QEMU_IMG_BINARY: str = "/usr/bin/qemu-img"
@@ -412,6 +423,8 @@ EDITABLE_SETTING_KEYS = (
     "SESSION_MAX_AGE",
     "EXTERNAL_CONSOLE_HOST",
     "GUACAMOLE_TERMINAL_FONT_NAME",
+    "MCP_ENABLED",
+    "LAB_ASSISTANT_ENABLED",
 )
 
 # Terminal font families shipped with nova-ve (deploy/guacamole/fonts,

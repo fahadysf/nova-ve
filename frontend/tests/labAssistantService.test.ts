@@ -1,0 +1,372 @@
+// Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * Lab assistant service (#438): the typed client of `/api/lab-assistant`, its
+ * event stream, and the presentation helpers the panel and the canvas
+ * overlay share.
+ *
+ * 1. every call is same-origin and quiet, an apply sends only the plan id, and
+ *    no function accepts a model endpoint;
+ * 2. the stream hands parsed events to the panel, reports a refused stream
+ *    once and stops cleanly;
+ * 3. a plan is applicable only while proposed, fresh and not stale; the
+ *    overlay geometry places a new lab beside the one on screen and draws a
+ *    layout plan's moves where they land.
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+import { ApiError } from '$lib/api';
+import { layoutPlan, plan, status, turn, usage } from './labAssistantFixtures';
+
+const apiRequest = vi.fn();
+
+vi.mock('$lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('$lib/api')>();
+  return { ...actual, apiRequest: (...args: unknown[]) => apiRequest(...args) };
+});
+
+import {
+  ASSISTANT_NODE_HEIGHT,
+  ASSISTANT_NODE_WIDTH,
+  ASSISTANT_PREVIEW_GAP,
+  applyAssistantPlan,
+  cancelAssistantTurn,
+  describeApplyError,
+  describeBlockedReason,
+  describeDesignErrors,
+  describePlanEffects,
+  describeTurnFailure,
+  describeUsage,
+  discardAssistantPlan,
+  formatCountdown,
+  loadAssistantConversation,
+  loadLabAssistantStatus,
+  loadAssistantPlan,
+  planIsApplicable,
+  planIsExpired,
+  planLabName,
+  planOutlivedRevision,
+  planSecondsLeft,
+  planOverlayGeometry,
+  planOverlayOrigin,
+  planTargetPath,
+  readStoredConversation,
+  refreshAssistantPlan,
+  startAssistantTurn,
+  storeConversation,
+  subscribeAssistantTurn,
+  type AssistantEventHandlers,
+  type EventSourceLike
+} from '$lib/services/labAssistant';
+
+function reply<T>(data: T) {
+  return { code: 200, status: 'success', message: 'ok', data };
+}
+
+class FakeEventSource implements EventSourceLike {
+  readyState = 0;
+  lastEventId = '';
+  closed = false;
+  onerror: ((this: unknown, event: Event) => void) | null = null;
+  private listeners = new Map<string, Array<(event: MessageEvent) => void>>();
+
+  constructor(public url: string) {}
+
+  addEventListener(type: string, listener: (event: MessageEvent) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 2;
+  }
+
+  emit(type: string, data: unknown, id = '1'): void {
+    this.lastEventId = id;
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener({ data: JSON.stringify(data) } as MessageEvent);
+    }
+  }
+
+  listenerCount(type: string): number {
+    return (this.listeners.get(type) ?? []).length;
+  }
+}
+
+beforeEach(() => {
+  apiRequest.mockReset();
+  apiRequest.mockResolvedValue(reply({}));
+});
+
+describe('labAssistant client', () => {
+  it('reads the status for the selected lab quietly', async () => {
+    apiRequest.mockResolvedValue(reply(status()));
+    const controller = new AbortController();
+    const data = await loadLabAssistantStatus('team/existing.json', controller.signal);
+    expect(data.enabled).toBe(true);
+    expect(apiRequest).toHaveBeenCalledWith(
+      '/api/lab-assistant/status?lab=team%2Fexisting.json',
+      expect.objectContaining({ signal: controller.signal, retry: 0, suppressToast: true })
+    );
+  });
+
+  it('starts a turn with the message, the conversation and the lab', async () => {
+    apiRequest.mockResolvedValue(reply(turn()));
+    const started = await startAssistantTurn({ message: 'Build a lab', conversation_id: 'c', lab: 'team/existing.json' });
+    expect(started.id).toBe(turn().id);
+    expect(apiRequest).toHaveBeenCalledWith('/api/lab-assistant/turns', {
+      method: 'POST',
+      body: { message: 'Build a lab', conversation_id: 'c', lab: 'team/existing.json' },
+      suppressToast: true
+    });
+  });
+
+  it('applies a plan by id only and sends no content', async () => {
+    const build = {
+      plan_id: 'a'.repeat(32),
+      replayed: false,
+      build: {
+        mode: 'apply', lab: { id: 'x', filename: 'f', path: '/f' }, revision: 1, refs: {}, resources: { cpu: 1, ram_mb: 1 },
+        provisioning: 'deferred', replayed: false
+      }
+    };
+    apiRequest.mockResolvedValue(reply({ ...build, kind: 'build' }));
+    const result = await applyAssistantPlan('a'.repeat(32));
+    expect(result).toEqual({ ...build, kind: 'build' });
+    const [path, options] = apiRequest.mock.calls[0];
+    expect(path).toBe(`/api/lab-assistant/plans/${'a'.repeat(32)}/apply`);
+    expect(options).toEqual({ method: 'POST', suppressToast: true });
+    expect('body' in options).toBe(false);
+  });
+
+  it('refuses malformed identifiers before any request', async () => {
+    await expect(applyAssistantPlan('../evil')).rejects.toThrow('Invalid assistant identifier');
+    await expect(loadAssistantPlan('')).rejects.toThrow('Invalid assistant identifier');
+    expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it('reaches every plan and turn route on the same origin', async () => {
+    const id = 'a'.repeat(32);
+    await cancelAssistantTurn('ab');
+    await loadAssistantConversation('cd');
+    await loadAssistantPlan(id);
+    await refreshAssistantPlan(id);
+    await discardAssistantPlan(id);
+    expect(apiRequest.mock.calls.map(([path]) => path)).toEqual([
+      '/api/lab-assistant/turns/ab/cancel',
+      '/api/lab-assistant/conversations/cd',
+      `/api/lab-assistant/plans/${id}`,
+      `/api/lab-assistant/plans/${id}/refresh`,
+      `/api/lab-assistant/plans/${id}`
+    ]);
+    expect(apiRequest.mock.calls[0][1].method).toBe('POST');
+    expect(apiRequest.mock.calls[4][1].method).toBe('DELETE');
+    expect(apiRequest.mock.calls.every(([, options]) => options.suppressToast)).toBe(true);
+  });
+
+  it('surfaces the stable refusal reason of a failed apply', async () => {
+    apiRequest.mockRejectedValue(new ApiError('This plan expired.', { statusCode: 410, reason: 'plan_expired' }));
+    await expect(applyAssistantPlan('a'.repeat(32))).rejects.toMatchObject({ reason: 'plan_expired' });
+  });
+});
+
+describe('labAssistant event stream', () => {
+  function setup(handlers: Partial<AssistantEventHandlers> = {}) {
+    const sources: FakeEventSource[] = [];
+    const onEvent = vi.fn();
+    const onClosed = vi.fn();
+    const stop = subscribeAssistantTurn(
+      'abc',
+      { onEvent, onClosed, ...handlers },
+      (url) => {
+        const source = new FakeEventSource(url);
+        sources.push(source);
+        return source;
+      }
+    );
+    return { source: sources[0], onEvent, onClosed, stop };
+  }
+
+  it('subscribes same-origin with cookies and no credential in the URL', () => {
+    const { source } = setup();
+    expect(source.url).toBe('/api/lab-assistant/turns/abc/events');
+    expect(source.url).not.toContain('token');
+    for (const name of ['accepted', 'reset', 'progress', 'message', 'plan', 'design_error', 'usage', 'done']) {
+      expect(source.listenerCount(name)).toBe(1);
+    }
+  });
+
+  it('hands each named event to the panel with its id and parsed data', () => {
+    const { source, onEvent } = setup();
+    source.emit('progress', { received_chars: 12, elapsed_ms: 300 }, '4');
+    source.emit('plan', { plan: plan() }, '5');
+    expect(onEvent).toHaveBeenCalledTimes(2);
+    expect(onEvent.mock.calls[0][0]).toEqual({ id: 4, event: 'progress', data: { received_chars: 12, elapsed_ms: 300 } });
+    expect(onEvent.mock.calls[1][0]).toMatchObject({ id: 5, event: 'plan', data: { plan: { kind: 'build' } } });
+  });
+
+  it('reports a refused stream once and ignores a reconnecting one', () => {
+    const { source, onClosed } = setup();
+    source.readyState = 0;
+    source.onerror?.(new Event('error'));
+    expect(onClosed).not.toHaveBeenCalled();
+    source.readyState = 2;
+    source.onerror?.(new Event('error'));
+    source.onerror?.(new Event('error'));
+    expect(onClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops delivering and closes the stream on unsubscribe', () => {
+    const { source, onEvent, stop } = setup();
+    stop();
+    expect(source.closed).toBe(true);
+    source.emit('done', { status: 'succeeded' }, '9');
+    expect(onEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('labAssistant presentation', () => {
+  it('names the exact target and effects of a plan', () => {
+    expect(describePlanEffects(plan())).toBe(
+      'Creates lab “Routing exercise” at /team/Routing-exercise.json with 2 nodes, 1 network and 2 links (4 vCPU, 512 MB). Nodes are created stopped.'
+    );
+  });
+
+  it('lists design errors with their location', () => {
+    expect(describeDesignErrors([{ loc: ['nodes', '0', 'image'], message: 'not installed' }, { message: 'bare' }])).toBe(
+      'nodes.0.image: not installed\nbare'
+    );
+  });
+
+  it('allows a plan only while proposed, fresh and not stale', () => {
+    const now = Date.parse('2026-11-29T12:00:00Z');
+    const live = plan({ expires_at: '2026-11-29T12:05:00Z' });
+    expect(planIsApplicable(live, now)).toBe(true);
+    expect(planSecondsLeft(live, now)).toBe(300);
+    expect(formatCountdown(300)).toBe('5:00');
+    expect(planIsApplicable(plan({ expires_at: '2026-11-29T11:59:00Z' }), now)).toBe(false);
+    expect(planIsExpired(plan({ expires_at: '2026-11-29T11:59:00Z' }), now)).toBe(true);
+    expect(planIsApplicable(plan({ stale: true }), now)).toBe(false);
+    expect(planIsApplicable(plan({ status: 'applied' }), now)).toBe(false);
+    expect(planIsApplicable(null, now)).toBe(false);
+  });
+
+  it('describes usage, blocked reasons, turn failures and apply refusals in words', () => {
+    expect(describeUsage(usage())).toBe('1,234 of 100,000 tokens used today');
+    expect(describeUsage(usage({ reserved: 700 }))).toBe('1,234 (+700 reserved) of 100,000 tokens used today');
+    expect(describeUsage(usage({ unlimited: true, limit: -1, remaining: null }))).toBe('1,234 tokens used today · no daily limit');
+    expect(describeUsage(null)).toBe('');
+    expect(describeBlockedReason('usage_limit')).toBe('You reached today’s assistant usage limit.');
+    expect(describeBlockedReason('something_else')).toBe('something else');
+    expect(describeTurnFailure({ reason: 'provider_unreachable', message: null })).toContain('could not be reached');
+    expect(describeTurnFailure({ reason: 'x', message: 'Server words' })).toBe('Server words');
+    expect(describeApplyError(new ApiError('x', { reason: 'plan_stale' }))).toContain('Check it again');
+    expect(describeApplyError(new Error('boom'))).toBe('boom');
+    expect(describeApplyError(null)).toBe('The plan could not be applied.');
+  });
+
+  it('places a proposed lab beside the lab on screen and at the origin on an empty canvas', () => {
+    expect(planOverlayOrigin(plan(), [], [])).toEqual({ x: 0, y: 0 });
+    // Positions of the open lab are already in the canvas' coordinates.
+    expect(planOverlayOrigin(layoutPlan(), [{ left: 600, top: 40 }], [])).toEqual({ x: 0, y: 0 });
+    const origin = planOverlayOrigin(
+      plan(),
+      [{ left: 100, top: 50, width: '0' }, { left: 400, top: 300, width: '180' }],
+      [{ left: 50, top: 20, width: 130 }]
+    );
+    expect(origin).toEqual({ x: 400 + 180 + ASSISTANT_PREVIEW_GAP, y: 0 });
+  });
+
+  it('builds overlay geometry in flow coordinates around node and network centres', () => {
+    const geometry = planOverlayGeometry(plan(), { x: 0, y: 0 });
+    expect(geometry.title).toBe('Proposed new lab: Routing exercise');
+    expect(geometry.items.map((item) => [item.kind, item.title, item.x, item.y])).toEqual([
+      ['node', 'Router A', 48, 96],
+      ['node', 'Router B', 240, 96],
+      // The hidden bridge is not drawn; the visible network is.
+      ['network', 'Student LAN', 180, 220]
+    ]);
+    expect(geometry.links).toEqual([
+      {
+        id: 'lnk_001',
+        label: 'Router A eth0 ↔ Router B eth0',
+        x1: 48 + ASSISTANT_NODE_WIDTH / 2,
+        y1: 96 + ASSISTANT_NODE_HEIGHT / 2,
+        x2: 240 + ASSISTANT_NODE_WIDTH / 2,
+        y2: 96 + ASSISTANT_NODE_HEIGHT / 2
+      },
+      {
+        id: 'lnk_003',
+        label: 'Router A eth1 ↔ "Student LAN"',
+        x1: 48 + ASSISTANT_NODE_WIDTH / 2,
+        y1: 96 + ASSISTANT_NODE_HEIGHT / 2,
+        x2: 180 + 28,
+        y2: 220 + 28
+      }
+    ]);
+    expect(geometry.trails).toEqual([]);
+    expect(geometry.bounds).toEqual({ x: 48, y: 96, width: 240 + ASSISTANT_NODE_WIDTH - 48, height: 220 + 56 - 96 });
+
+    const shifted = planOverlayGeometry(plan(), { x: 1000, y: 500 });
+    expect(shifted.items[0]).toMatchObject({ x: 1048, y: 596 });
+    expect(shifted.bounds.x).toBe(1000 + 48);
+  });
+
+  it('draws a layout plan where each moved object goes, with a trail from where it is', () => {
+    const geometry = planOverlayGeometry(layoutPlan(), { x: 0, y: 0 });
+    expect(geometry.title).toBe('Proposed layout changes: Existing');
+    expect(geometry.items.map((item) => [item.kind, item.title, item.x, item.y, item.detail])).toEqual([
+      ['node', 'R1', 240, 120, 'from 10,10'],
+      ['network', 'LAN', 400, 400, 'from 150,200']
+    ]);
+    expect(geometry.links).toEqual([]);
+    expect(geometry.trails).toEqual([
+      {
+        id: 'node-1',
+        label: 'R1: 10,10 → 240,120',
+        x1: 10 + ASSISTANT_NODE_WIDTH / 2,
+        y1: 10 + ASSISTANT_NODE_HEIGHT / 2,
+        x2: 240 + ASSISTANT_NODE_WIDTH / 2,
+        y2: 120 + ASSISTANT_NODE_HEIGHT / 2
+      },
+      { id: 'network-3', label: 'LAN: 150,200 → 400,400', x1: 150 + 28, y1: 200 + 28, x2: 400 + 28, y2: 400 + 28 }
+    ]);
+    // The bounds cover where the objects are and where they go.
+    expect(geometry.bounds).toEqual({ x: 10, y: 10, width: 400 + 56 - 10, height: 400 + 56 - 10 });
+  });
+
+  it('names the target and effects of a layout plan and notices when the lab moved on', () => {
+    expect(planTargetPath(layoutPlan())).toBe('/team/existing.json');
+    expect(planLabName(layoutPlan())).toBe('Existing');
+    expect(describePlanEffects(layoutPlan())).toBe(
+      'Moves 1 node and 1 network in lab “Existing” (/team/existing.json, revision 4): R1 10,10 → 240,120; “LAN” 150,200 → 400,400.'
+      + ' Nothing is added, removed, renamed or connected.'
+    );
+    expect(planOutlivedRevision(layoutPlan(), 4)).toBe(false);
+    expect(planOutlivedRevision(layoutPlan(), 5)).toBe(true);
+    expect(planOutlivedRevision(layoutPlan(), null)).toBe(false);
+    expect(planOutlivedRevision(plan(), 5)).toBe(false);
+    expect(planOutlivedRevision(null, 5)).toBe(false);
+  });
+
+  it('remembers one conversation per lab in session storage', () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => void store.set(key, value),
+      removeItem: (key: string) => void store.delete(key)
+    } as unknown as Storage;
+    expect(readStoredConversation(storage, null)).toBeNull();
+    storeConversation(storage, null, 'c1');
+    storeConversation(storage, 'team/x.json', 'c2');
+    expect(readStoredConversation(storage, null)).toBe('c1');
+    expect(readStoredConversation(storage, 'team/x.json')).toBe('c2');
+    storeConversation(storage, null, null);
+    expect(readStoredConversation(storage, null)).toBeNull();
+    // A storage that throws (private mode) never breaks the panel.
+    const refusing = { getItem: () => { throw new Error('no'); } } as unknown as Storage;
+    expect(readStoredConversation(refusing, null)).toBeNull();
+    expect(() => storeConversation({ setItem: () => { throw new Error('no'); } } as unknown as Storage, null, 'c')).not.toThrow();
+  });
+});

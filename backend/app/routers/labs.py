@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.database import get_db
 from app.config import get_settings
-from app.dependencies import get_current_user
+from app.dependencies import get_current_user, require_permitted_destination
 from app.routers.folders import _scoped_folder_path
 from app.schemas.lab import LabMetaCreate, LabMetaUpdate, LabMoveRequest
 from app.schemas.network import NetworkCreate, NetworkUpdate
@@ -728,10 +728,13 @@ async def create_lab(
     request: LabMetaCreate,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    http_request: Request = None,
 ):
     lab_service = LabService(db)
     try:
         filename = _new_lab_filename(current_user, request)
+        if http_request is not None:
+            require_permitted_destination(http_request, filename)
         async with lab_membership_lock(filename):
             lab, cancelled = await wait_for_mutation(asyncio.create_task(lab_service.create_lab(
                 owner=current_user.username,
@@ -2347,7 +2350,7 @@ async def _start_admission(db: AsyncSession, scoped_path: str, node_id: int):
 
 
 async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession) -> None:
-    """Run a stop or wipe; another host's reply is awaited off the event loop."""
+    """Run a stop or wipe without blocking the event loop on runtime I/O."""
     await cluster_service.require_state(db)
     lab_id = str(data.get("id", ""))
     try:
@@ -2357,10 +2360,10 @@ async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession) -> N
                 raise ClusterError(
                     "operation_pending", "The node is still starting. Retry when it finishes."
                 )
-            operation(data, node_id)
+            await run_mutation(operation, data, node_id)
         else:
             try:
-                await run_mutation(lambda: operation(data, node_id))
+                await run_mutation(operation, data, node_id)
             finally:
                 await cluster_service.announce(lab_id, node_id)
     finally:
@@ -3763,6 +3766,12 @@ async def put_layout(
         if error is not None:
             return error
         data = lab.data
+        expected_lab_id = request.headers.get("x-nova-lab-id")
+        if expected_lab_id is not None and expected_lab_id != str(data.get("id") or ""):
+            return JSONResponse(status_code=412, content={
+                "code": 412, "status": "fail", "reason": "lab_identity_changed",
+                "message": "A different lab now occupies this path.",
+            })
 
         # #245: optimistic concurrency — a stale client (racing reload or a
         # second tab) must get 412 instead of silently reverting newer state.
@@ -4040,6 +4049,7 @@ async def move_lab(
     request: LabMoveRequest,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    http_request: Request = None,
 ):
     lab_service = LabService(db)
     try:
@@ -4055,6 +4065,8 @@ async def move_lab(
     try:
         source = _lab_file_path(scoped_path)
         new_relative = "/".join(part for part in [scoped_target, Path(scoped_path).name] if part)
+        if http_request is not None:
+            require_permitted_destination(http_request, new_relative)
         target = _lab_file_path(new_relative)
     except ValueError as e:
         return {
@@ -4169,3 +4181,10 @@ async def move_lab(
         "message": "Lab has been moved (60039).",
         "data": {"path": f"/{new_relative}"},
     }
+
+
+# #438: the POST lifecycle routes (single-node aliases and scoped bulk
+# start/stop) live in lab_operations and reuse the handlers and helpers
+# above. Keep this import last in the module: that module mounts its router
+# here and reads names defined above while it is being imported.
+import app.routers.lab_operations  # noqa: E402,F401

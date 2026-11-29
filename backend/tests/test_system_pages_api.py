@@ -35,6 +35,10 @@ def sys_settings(tmp_path, monkeypatch):
         GUACAMOLE_TERMINAL_FONT_NAME="Roboto Mono",
         GUACAMOLE_TERMINAL_FONT_SIZE=10,
         SECRET_KEY="abcdefgh-very-secret-value-for-tests-000",
+        MCP_ENABLED=False,
+        LAB_ASSISTANT_ENABLED=False,
+        LAB_ASSISTANT_BASE_URL="",
+        LAB_ASSISTANT_MODEL="",
     )
     settings.TMP_DIR.mkdir(parents=True)
     settings.BASE_DATA_DIR.mkdir(parents=True)
@@ -390,3 +394,19 @@ async def test_settings_put_rejects_absurd_terminal_font(client, sys_settings):
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_automation_switches_are_independent_and_wait_for_restart(client, sys_settings):
+    _as("admin")
+    saved = await client.put("/api/system/settings", json={"MCP_ENABLED": True})
+    assert saved.status_code == 200
+    automation = (await client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert automation == {
+        "mcp_enabled": True, "mcp_effective": False,
+        "assistant_enabled": False, "assistant_effective": False, "assistant_configured": False,
+    }
+
+    _as("user")
+    denied = await client.put("/api/system/settings", json={"LAB_ASSISTANT_ENABLED": True})
+    assert denied.status_code == 403
