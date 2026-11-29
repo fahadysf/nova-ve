@@ -851,11 +851,19 @@ export interface NodeData {
    */
   assigned_host_id?: string | null;
   /**
+   * #436 — display name of `assigned_host_id` as resolved by the controller
+   * (it owns the host inventory). Absent on older backends; the UI falls
+   * back to the placement host-name cache, then the raw id.
+   */
+  assigned_host_name?: string | null;
+  /**
    * #436 — controller-owned observed runtime state: `running`, `stopped`,
    * `unknown`, `reserved`, or `failed`. `status` keeps its 0|2 meaning
    * (2 while unknown/reserved = last known) — this field tells the truth.
    */
   runtime_state?: string | null;
+  /** #436 — controller-reported failure detail behind `runtime_state`. */
+  runtime_error?: string | null;
   /** #436 — host holding this node's mutable disks/config; starts are pinned
    * to it and reassignment is disabled. */
   data_host_id?: string | null;

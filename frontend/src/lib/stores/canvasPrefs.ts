@@ -8,14 +8,17 @@ import { browser } from '$app/environment';
 
 // Canvas UI preferences, persisted per browser profile. The minimap
 // (#273) is collapsed to a small floating box by default and only shown
-// when the user expands it from that box.
+// when the user expands it from that box. Host badges (#436) are opt-in:
+// the canvas shows which compute host runs each device only when asked.
 export interface CanvasPrefs {
   minimapExpanded: boolean;
+  showHostBadges: boolean;
 }
 
 const STORAGE_KEY = 'nova-ve.canvas-prefs';
 const DEFAULT_PREFS: CanvasPrefs = {
-  minimapExpanded: false
+  minimapExpanded: false,
+  showHostBadges: false
 };
 
 function readStoredPrefs(): CanvasPrefs {
@@ -28,7 +31,11 @@ function readStoredPrefs(): CanvasPrefs {
       minimapExpanded:
         typeof parsed.minimapExpanded === 'boolean'
           ? parsed.minimapExpanded
-          : DEFAULT_PREFS.minimapExpanded
+          : DEFAULT_PREFS.minimapExpanded,
+      showHostBadges:
+        typeof parsed.showHostBadges === 'boolean'
+          ? parsed.showHostBadges
+          : DEFAULT_PREFS.showHostBadges
     };
   } catch {
     return { ...DEFAULT_PREFS };
@@ -65,6 +72,24 @@ function createCanvasPrefsStore() {
         return updated;
       });
       return next;
+    },
+    /** #436: opt-in host badges on node cards. Returns the new value. */
+    toggleHostBadges(): boolean {
+      let next = false;
+      update((prefs) => {
+        next = !prefs.showHostBadges;
+        const updated = { ...prefs, showHostBadges: next };
+        persistPrefs(updated);
+        return updated;
+      });
+      return next;
+    },
+    setHostBadges(enabled: boolean) {
+      update((prefs) => {
+        const updated = { ...prefs, showHostBadges: enabled };
+        persistPrefs(updated);
+        return updated;
+      });
     }
   };
 }

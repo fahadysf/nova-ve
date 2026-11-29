@@ -439,6 +439,23 @@ export function describePlacement(
   return hostNames.get(node.placement_host_id) ?? node.placement_host_id;
 }
 
+/**
+ * #436 — label for a node's assigned compute host, for the canvas host
+ * badge. Only cluster-placed nodes opt in: a node without
+ * `assigned_host_id` (every standalone/local node) yields null and no
+ * badge is rendered. Resolution order: the controller-resolved
+ * `assigned_host_name` from the node read model, the placement host-name
+ * cache, then the raw host id.
+ */
+export function nodeHostBadgeLabel(
+  node: { assigned_host_id?: string | null; assigned_host_name?: string | null },
+  hostNames: ReadonlyMap<string, string>
+): string | null {
+  const hostId = node.assigned_host_id;
+  if (!hostId) return null;
+  return node.assigned_host_name?.trim() || hostNames.get(hostId) || hostId;
+}
+
 // --- Host-name cache ---------------------------------------------------------
 
 const hostNames = new Map<string, string>();
@@ -458,7 +475,10 @@ export function hostNameFor(hostId: string | null | undefined): string | undefin
 
 async function doPrimeHostNames(): Promise<void> {
   try {
-    const options = await loadPlacementOptions();
+    // Background, best-effort: a probe failure (standalone install, older
+    // backend, offline) must stay silent — surface errors through the
+    // surfaces that actually need placement options, not every mount.
+    const options = await loadPlacementOptions({}, { suppressToast: true });
     hostNames.clear();
     for (const host of options.hosts ?? []) {
       hostNames.set(host.id, host.name?.trim() || host.id);

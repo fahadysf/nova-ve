@@ -56,12 +56,25 @@
     );
   }
 
+  // #436: host badge projection (id → assigned host label) so tests can
+  // follow the opt-in toggle and late host-name primes through node data.
+  function summarizeHosts(items: unknown) {
+    const list = Array.isArray(items) ? items : [];
+    return JSON.stringify(
+      list.map((item: { id: string; data?: { hostLabel?: string | null } }) => ({
+        id: item.id,
+        host: item.data?.hostLabel ?? null
+      }))
+    );
+  }
+
   // $state: the mock is runes mode — plain ``let`` assignments in
   // the subscribe callbacks below would not invalidate the template.
   let nodeSummary = $state('[]');
   let edgeSummary = $state('[]');
   let iconSummary = $state('[]');
   let iconStyleSummary = $state('[]');
+  let hostSummary = $state('[]');
   let nodePublications = $state(0);
   let edgePublications = $state(0);
   if (typeof (rest.nodes as { subscribe?: unknown } | undefined)?.subscribe === 'function') {
@@ -69,12 +82,14 @@
       nodeSummary = summarize(items);
       iconSummary = summarizeIcons(items);
       iconStyleSummary = summarizeIconStyles(items);
+      hostSummary = summarizeHosts(items);
       nodePublications += 1;
     });
   } else {
     nodeSummary = summarize(rest.nodes);
     iconSummary = summarizeIcons(rest.nodes);
     iconStyleSummary = summarizeIconStyles(rest.nodes);
+    hostSummary = summarizeHosts(rest.nodes);
   }
   if (typeof (rest.edges as { subscribe?: unknown } | undefined)?.subscribe === 'function') {
     (rest.edges as { subscribe: (run: (value: unknown) => void) => void }).subscribe((items) => {
@@ -91,6 +106,7 @@
   data-flow-nodes={nodeSummary}
   data-flow-icons={iconSummary}
   data-flow-icon-styles={iconStyleSummary}
+  data-flow-hosts={hostSummary}
   data-flow-edges={edgeSummary}
   data-node-publications={nodePublications}
   data-edge-publications={edgePublications}

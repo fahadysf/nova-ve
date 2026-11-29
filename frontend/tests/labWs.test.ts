@@ -1,10 +1,14 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { get } from 'svelte/store';
 
-import { createLabWsStores } from '$lib/stores/labWs';
+import {
+  createLabWsStores,
+  networkRuntime,
+  resetNetworkRuntimeStore,
+} from '$lib/stores/labWs';
 import type { WsClient, WsHandler, WsMessage } from '$lib/services/wsClient';
 
 interface FakeClient extends WsClient {
@@ -394,5 +398,140 @@ describe('labWs.createLabWsStores — linkReconciliation (US-404)', () => {
     client.emit('link_deleted', { type: 'link_deleted', payload: { link_id: 'lnk_001' } });
 
     expect(collected).toEqual([{ kind: 'deleted', link_id: 'lnk_001' }]);
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────────────
+// #436 — cluster runtime feed (node_runtime / network_runtime).
+// The controller's cluster service publishes node_runtime on placement
+// state changes and network_runtime after each network convergence pass.
+// Both must populate their stores, notify arrival-order subscribers, reset
+// on lab_topology, and tolerate malformed payloads — standalone installs
+// never emit them at all.
+// ──────────────────────────────────────────────────────────────────────────
+
+describe('labWs.createLabWsStores — cluster runtime feed (#436)', () => {
+  beforeEach(() => resetNetworkRuntimeStore());
+  afterEach(() => resetNetworkRuntimeStore());
+
+  it('node_runtime events update the nodeRuntime store (last write wins per node)', () => {
+    const client = makeFakeClient();
+    const stores = createLabWsStores(client);
+
+    client.emit('node_runtime', {
+      type: 'node_runtime',
+      payload: { node_id: 4, host_id: 'host-b', operation_id: 'op-1', state: 'reserved', message: 'Assigned to Host B.' },
+    });
+    client.emit('node_runtime', {
+      type: 'node_runtime',
+      payload: { node_id: 4, host_id: 'host-b', operation_id: 'op-1', state: 'running' },
+    });
+    client.emit('node_runtime', {
+      type: 'node_runtime',
+      payload: { node_id: 5, host_id: 'host-a', operation_id: 'op-2', state: 'failed', message: 'Image missing.' },
+    });
+
+    expect(get(stores.nodeRuntime)).toEqual({
+      4: { node_id: 4, host_id: 'host-b', operation_id: 'op-1', state: 'running' },
+      5: {
+        node_id: 5, host_id: 'host-a', operation_id: 'op-2', state: 'failed',
+        message: 'Image missing.',
+      },
+    });
+  });
+
+  it('onNodeRuntime delivers every event in arrival order', () => {
+    const client = makeFakeClient();
+    const stores = createLabWsStores(client);
+    const seen: string[] = [];
+    const unsub = stores.onNodeRuntime((event) => seen.push(`${event.node_id}:${event.state}`));
+
+    client.emit('node_runtime', { type: 'node_runtime', payload: { node_id: 1, state: 'reserved' } });
+    client.emit('node_runtime', { type: 'node_runtime', payload: { node_id: 1, state: 'running' } });
+    client.emit('node_runtime', { type: 'node_runtime', payload: { node_id: 2, state: 'failed' } });
+    unsub();
+    client.emit('node_runtime', { type: 'node_runtime', payload: { node_id: 2, state: 'stopped' } });
+
+    expect(seen).toEqual(['1:reserved', '1:running', '2:failed']);
+  });
+
+  it('node_runtime events tolerate missing host/operation ids and drop malformed payloads', () => {
+    const client = makeFakeClient();
+    const stores = createLabWsStores(client);
+
+    client.emit('node_runtime', { type: 'node_runtime', payload: { node_id: 7, state: 'unknown' } });
+    client.emit('node_runtime', { type: 'node_runtime', payload: { node_id: 'seven', state: 'running' } });
+    client.emit('node_runtime', { type: 'node_runtime', payload: { state: 'running' } });
+    client.emit('node_runtime', { type: 'node_runtime', payload: 'not-an-object' });
+
+    expect(get(stores.nodeRuntime)).toEqual({
+      7: { node_id: 7, host_id: null, operation_id: null, state: 'unknown' },
+    });
+  });
+
+  it('network_runtime events update the module-level store per network and host', () => {
+    const client = makeFakeClient();
+    createLabWsStores(client);
+
+    client.emit('network_runtime', {
+      type: 'network_runtime',
+      payload: {
+        network_id: 3, network_uid: 'lab.3', host_id: 'host-a',
+        observation: { ready: true, overlay: { state: 'ready' } },
+      },
+    });
+    client.emit('network_runtime', {
+      type: 'network_runtime',
+      payload: {
+        network_id: 3, network_uid: 'lab.3', host_id: 'host-b',
+        observation: { ready: false, overlay: { state: 'degraded', issues: ['peer unreachable'] } },
+      },
+    });
+    client.emit('network_runtime', {
+      type: 'network_runtime',
+      payload: { network_id: 3, network_uid: 'lab.3', host_id: 'host-a' },
+    });
+
+    expect(get(networkRuntime)).toEqual({
+      3: {
+        'host-a': { network_id: 3, network_uid: 'lab.3', host_id: 'host-a', observation: null },
+        'host-b': {
+          network_id: 3, network_uid: 'lab.3', host_id: 'host-b',
+          observation: { ready: false, overlay: { state: 'degraded', issues: ['peer unreachable'] } },
+        },
+      },
+    });
+  });
+
+  it('lab_topology clears the nodeRuntime store and the networkRuntime module store', () => {
+    const client = makeFakeClient();
+    const stores = createLabWsStores(client);
+
+    client.emit('node_runtime', { type: 'node_runtime', payload: { node_id: 1, state: 'running' } });
+    client.emit('network_runtime', {
+      type: 'network_runtime',
+      payload: { network_id: 3, network_uid: 'lab.3', host_id: 'host-a', observation: { ready: true } },
+    });
+    expect(Object.keys(get(stores.nodeRuntime))).toHaveLength(1);
+    expect(Object.keys(get(networkRuntime))).toHaveLength(1);
+
+    client.emit('lab_topology', { type: 'lab_topology', seq: 9, payload: {} });
+    expect(get(stores.nodeRuntime)).toEqual({});
+    expect(get(networkRuntime)).toEqual({});
+  });
+
+  it('node_runtime events after a snapshot repopulate from scratch (reconnect replay)', () => {
+    const client = makeFakeClient();
+    const stores = createLabWsStores(client);
+
+    client.emit('node_runtime', { type: 'node_runtime', payload: { node_id: 1, state: 'reserved' } });
+    client.emit('lab_topology', { type: 'lab_topology', seq: 10, payload: {} });
+    // The WS reconnect path replays events after last_seq — or the world
+    // simply stays empty on a standalone install.
+    client.emit('node_runtime', { type: 'node_runtime', payload: { node_id: 1, state: 'running' } });
+
+    expect(get(stores.nodeRuntime)).toEqual({
+      1: { node_id: 1, host_id: null, operation_id: null, state: 'running' },
+    });
   });
 });

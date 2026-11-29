@@ -30,7 +30,7 @@ The canvas lives entirely under `src/lib/components/canvas/`. Key files:
 | File | What it does |
 |---|---|
 | `TopologyCanvas.svelte` | Top-level canvas orchestrator. Owns the Svelte Flow viewport, applies layout, drives edges from links. |
-| `CustomNode.svelte` | One node card (Docker / QEMU / IOL). Renders status badge, template, console handle, and the bottom-left info `(i)` button. |
+| `CustomNode.svelte` | One node card (Docker / QEMU / IOL). Renders status badge, template, console handle, the bottom-left info `(i)` button, and the opt-in compute-host badge (#436). |
 | `NetworkNode.svelte` | One network pill. Renders count badge and the `(i)` button next to it. |
 | `Port.svelte` | One port handle on a node card. Owns hover tooltip, click-vs-drag detection, and the pinned label for connected ports. |
 | `PortLayer.svelte` | Positions ports around a node card's perimeter and dispatches port events to the canvas. |
@@ -77,7 +77,7 @@ change a live lab. For a local browser run, start the frontend and run
 | `labState` | `src/lib/stores/labState.ts` | Single owner of lab editor state (nodes/networks/topology/links + revision If-Match guard) — the canvas and lab page both read it (#245). |
 | `canvasPrefs` | `src/lib/stores/canvasPrefs.ts` | Per-browser canvas preferences (minimap expanded state), persisted to localStorage. |
 | `externalConsoleStore` | `src/lib/stores/externalConsole.ts` | Per-browser external-console toggle (emit `telnet://` / `vnc://` / `rdp://` links vs in-browser console). |
-| `labWs` | `src/lib/stores/labWs.ts` | WebSocket subscription to the backend runtime feed. |
+| `labWs` | `src/lib/stores/labWs.ts` | WebSocket subscription to the backend runtime feed. Cluster installs additionally feed `node_runtime` / `network_runtime` events (#436): placement transitions trigger the page's re-snapshot path, progress updates the Start All per-host report, and network observations nudge the network info panels to re-read. Standalone installs never see these events. |
 | `dragLink` | `src/lib/stores/dragLink.ts` | Active link-drag state machine. |
 | `portInfo` | `src/lib/stores/portInfo.ts` | Per-port popover state. |
 | `infoPanels` | `src/lib/stores/infoPanels.ts` | Open info panel list (max 4, LRU drop, drag positions). |

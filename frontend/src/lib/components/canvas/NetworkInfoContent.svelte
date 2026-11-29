@@ -8,6 +8,7 @@
   import { dhcpStatus, leaseRemaining, type DhcpInfo } from '$lib/services/dhcpStatus';
   import { dhcpEnabled } from '$lib/services/networkDhcp';
   import { hostNameFor, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
+  import { networkRuntime } from '$lib/stores/labWs';
   import type { NetworkData, NetworkInfo } from '$lib/types';
 
   export let labId: string;
@@ -22,6 +23,8 @@
   let requestId = 0;
   let mounted = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  /** #436: unsubscribe handle for the network runtime event store. */
+  let runtimeUnsub: (() => void) | null = null;
 
   async function load() {
     if (!active) return;
@@ -61,7 +64,25 @@
     void primeHostNames().then(() => {
       hostNames = snapshotHostNames();
     });
-    return () => updatePolling(false);
+    // #436: cluster convergence publishes a ``network_runtime`` observation
+    // per host after each converge cycle. The info endpoint is the read
+    // model for the cluster section — an observation for THIS network means
+    // the cross-host state may have changed, so re-read it immediately
+    // instead of waiting for the 10s poll. Skip the synchronous first
+    // emission (no event has arrived before mount).
+    let primedRuntime = false;
+    runtimeUnsub = networkRuntime.subscribe((map) => {
+      if (!primedRuntime) {
+        primedRuntime = true;
+        return;
+      }
+      if (map[network.id]) void load();
+    });
+    return () => {
+      updatePolling(false);
+      runtimeUnsub?.();
+      runtimeUnsub = null;
+    };
   });
 
   function when(value: string | null): string {

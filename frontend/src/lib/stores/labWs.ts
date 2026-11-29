@@ -16,6 +16,16 @@
  *                            events (removed by ``link_divergence_cleared``).
  *                            Entries are {@link LinkReconciliation} records
  *                            and drive the canvas red divergent overlay.
+ *  - ``nodeRuntime``        #436: keyed by ``node_id`` from ``node_runtime``
+ *                            cluster events — the controller's placement /
+ *                            operation progress for cluster-placed nodes.
+ *                            Absent entirely on standalone installs.
+ *  - ``networkRuntime``     #436: module-level store keyed by
+ *                            ``network_id`` → per-host observation map from
+ *                            ``network_runtime`` cluster events. Module-level
+ *                            because the network info panels render outside
+ *                            the canvas (the ``labState`` singleton pattern:
+ *                            one lab editor is mounted at a time).
  *  - ``connected``          reflects ``client.isOpen``; updated on every event.
  *
  * On ``lab_topology`` snapshots ALL derived stores are cleared — the snapshot
@@ -59,6 +69,18 @@ export type LabWsStores = {
    * both events to the subscriber.
    */
   onLinkChange: (cb: (event: LinkChangeEvent) => void) => () => void;
+  /**
+   * #436: latest ``node_runtime`` cluster event per node id. Standalone
+   * installs never emit the event, so the map stays empty.
+   */
+  nodeRuntime: Readable<Record<number, NodeRuntimeEvent>>;
+  /**
+   * #436: subscribe to ``node_runtime`` cluster events in arrival order
+   * (one callback per event, like ``onLinkChange``). The store above is
+   * coalesced last-write-wins; this delivers every step of a placement
+   * (assigned → images → running / failed).
+   */
+  onNodeRuntime: (cb: (event: NodeRuntimeEvent) => void) => () => void;
   connected: Readable<boolean>;
 };
 
@@ -89,8 +111,106 @@ interface LinkDivergentPayload {
   generation?: number;
 }
 
+/**
+ * #436 — ``node_runtime`` cluster event payload, published by the
+ * controller's cluster service whenever a placement's state or progress
+ * changes (``app/services/cluster/service.py``):
+ * ``ws_hub.publish(lab_path, "node_runtime", {node_id, host_id,
+ * operation_id, state, message?, reason?, progress?})``.
+ */
+export interface NodeRuntimeEvent {
+  node_id: number;
+  /** Compute host the node is placed on; null until placement resolves. */
+  host_id: string | null;
+  /** Controller operation id (durable; retries resume the same operation). */
+  operation_id: string | null;
+  /** Placement state: ``reserved`` | ``running`` | ``stopped`` | ``failed`` | ``unknown``. */
+  state: string;
+  /** Progress or failure detail (e.g. "Preparing images on Host B."). */
+  message?: string | null;
+  /** Structured failure reason on reconciliation failures. */
+  reason?: string | null;
+  /** Transfer phase marker, e.g. ``images`` while an image is copied. */
+  progress?: string | null;
+}
+
+/**
+ * #436 — ``network_runtime`` cluster event payload: the controller's
+ * per-host observation of one cross-host network after convergence
+ * (``ws_hub.publish(lab_path, "network_runtime", {network_id,
+ * network_uid, host_id, observation})``). The observation follows the
+ * network lane's contract dict (``ready``, ``overlay`` {state, issues},
+ * ``service``, ``peers``, ``removed`` …) and is rendered defensively.
+ */
+export interface NetworkRuntimeEvent {
+  network_id: number;
+  network_uid: string;
+  host_id: string;
+  observation: Record<string, unknown> | null;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+// ── #436: cluster runtime feed ──────────────────────────────────────────────
+//
+// ``network_runtime`` state lives at module level (not inside the per-client
+// factory) because its consumer — the network info panels — render from the
+// lab page, outside the canvas that owns the WsClient. Same single-editor
+// assumption the ``labState`` singleton is built on; ``lab_topology``
+// snapshots and the factory reset clear it, and tests get an explicit hook.
+
+const networkRuntimeSource = writable<Record<number, Record<string, NetworkRuntimeEvent>>>({});
+/** #436: latest ``network_runtime`` observation per network id × host id. */
+export const networkRuntime: Readable<Record<number, Record<string, NetworkRuntimeEvent>>> = {
+  subscribe: networkRuntimeSource.subscribe
+};
+
+/** Test hook: clear the module-level network runtime store between cases. */
+export function resetNetworkRuntimeStore(): void {
+  networkRuntimeSource.set({});
+}
+
+/**
+ * Validate and apply one ``network_runtime`` payload to the module store
+ * (last observation per network × host wins). Returns the normalized event
+ * or null when the payload is malformed. Exported for tests.
+ */
+export function applyNetworkRuntimeEvent(
+  payload: Partial<NetworkRuntimeEvent>
+): NetworkRuntimeEvent | null {
+  if (typeof payload.network_id !== 'number' || typeof payload.host_id !== 'string') return null;
+  const event: NetworkRuntimeEvent = {
+    network_id: payload.network_id,
+    network_uid: typeof payload.network_uid === 'string' ? payload.network_uid : '',
+    host_id: payload.host_id,
+    observation: isObject(payload.observation) ? payload.observation : null,
+  };
+  networkRuntimeSource.update((current) => {
+    const perHost = { ...(current[event.network_id] ?? {}) };
+    perHost[event.host_id] = event;
+    return { ...current, [event.network_id]: perHost };
+  });
+  return event;
+}
+
+function applyNodeRuntimeEvent(
+  payload: Partial<NodeRuntimeEvent>,
+  lastByNode: Record<number, NodeRuntimeEvent>
+): NodeRuntimeEvent | null {
+  if (typeof payload.node_id !== 'number' || typeof payload.state !== 'string') return null;
+  const event: NodeRuntimeEvent = {
+    node_id: payload.node_id,
+    host_id: typeof payload.host_id === 'string' ? payload.host_id : null,
+    operation_id: typeof payload.operation_id === 'string' ? payload.operation_id : null,
+    state: payload.state,
+  };
+  if (typeof payload.message === 'string') event.message = payload.message;
+  if (typeof payload.reason === 'string') event.reason = payload.reason;
+  if (typeof payload.progress === 'string') event.progress = payload.progress;
+  lastByNode[event.node_id] = event;
+  return event;
 }
 
 export function createLabWsStores(client: WsClient): LabWsStores {
@@ -219,6 +339,40 @@ export function createLabWsStores(client: WsClient): LabWsStores {
     }));
   });
 
+  // ── #436: cluster runtime feed ──────────────────────────────────────────
+  // The controller's cluster service publishes ``node_runtime`` whenever a
+  // placement's state or progress changes. Each event updates the coalesced
+  // last-write-wins store and notifies ``onNodeRuntime`` subscribers in
+  // arrival order. Standalone installs never emit it: stores stay empty and
+  // every consumer must tolerate that.
+  const nodeRuntime = writable<Record<number, NodeRuntimeEvent>>({});
+  let lastByNode: Record<number, NodeRuntimeEvent> = {};
+  const nodeRuntimeListeners = new Set<(event: NodeRuntimeEvent) => void>();
+  const emitNodeRuntime = (event: NodeRuntimeEvent) => {
+    for (const listener of nodeRuntimeListeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        // A buggy subscriber must not break the WS hub for every other store.
+        // eslint-disable-next-line no-console
+        console.error('labWs.onNodeRuntime listener threw', err);
+      }
+    }
+  };
+
+  client.on('node_runtime', (msg: WsMessage) => {
+    if (!isObject(msg.payload)) return;
+    const event = applyNodeRuntimeEvent(msg.payload as Partial<NodeRuntimeEvent>, lastByNode);
+    if (!event) return;
+    nodeRuntime.set({ ...lastByNode });
+    emitNodeRuntime(event);
+  });
+
+  client.on('network_runtime', (msg: WsMessage) => {
+    if (!isObject(msg.payload)) return;
+    applyNetworkRuntimeEvent(msg.payload as Partial<NetworkRuntimeEvent>);
+  });
+
   // US-404: declared link with no matching kernel veth/TAP → red dashed overlay.
   // MEDIUM-3: producer-side gen-token gate + epoch defense-in-depth.
   client.on('link_divergent', (msg: WsMessage) => {
@@ -280,6 +434,12 @@ export function createLabWsStores(client: WsClient): LabWsStores {
     linkStates.set({});
     nodeStates.set({});
     linkReconciliation.set({});
+    // #436: the snapshot also resets the cluster runtime overlay — a fresh
+    // replay of ``node_runtime`` / ``network_runtime`` events (or nothing,
+    // on a standalone install) repopulates them afterwards.
+    nodeRuntime.set({});
+    lastByNode = {};
+    resetNetworkRuntimeStore();
   });
 
   return {
@@ -291,6 +451,13 @@ export function createLabWsStores(client: WsClient): LabWsStores {
       linkChangeListeners.add(cb);
       return () => {
         linkChangeListeners.delete(cb);
+      };
+    },
+    nodeRuntime: { subscribe: nodeRuntime.subscribe },
+    onNodeRuntime(cb: (event: NodeRuntimeEvent) => void) {
+      nodeRuntimeListeners.add(cb);
+      return () => {
+        nodeRuntimeListeners.delete(cb);
       };
     },
     connected,
