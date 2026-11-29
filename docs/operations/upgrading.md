@@ -52,14 +52,12 @@ cd backend
 .venv/bin/pip install -r requirements.txt
 .venv/bin/alembic upgrade head
 
-# Frontend
-cd ../frontend
-npm ci
-npm run build
-rsync -a --delete build/ /var/lib/nova-ve/www/
+# Frontend: install dependencies, build, and publish /var/lib/nova-ve/www
+cd ..
+sudo bash deploy/scripts/build-frontend.sh
 ```
 
-Restart the backend from the administrator account after the application update:
+`build-frontend.sh` uses `npm ci` only when a lockfile is tracked (none is), so it runs `npm install`, and it sets the file modes Caddy needs. Restart the backend from the administrator account after the application update:
 
 ```bash
 sudo systemctl restart nova-ve-backend

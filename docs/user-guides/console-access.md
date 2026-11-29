@@ -69,4 +69,4 @@ A few common causes:
 - **Telnet console: the container has not bound its telnet server yet.** Give it 1–2 seconds after start; the bundled alpine-telnet image takes a moment.
 - **VNC console: the guest has not produced display output yet.** Give the appliance or OS installer time to boot; if it stays blank, verify the template is using a VNC console.
 - **Docker RDP console: the container is not serving RDP on port `3389`.** Use a VNC/telnet console instead, or use an image that actually starts an RDP service.
-- **Guacamole-side issue.** Check `docker logs guacamole` on the host. See [Troubleshooting](../operations/troubleshooting.md).
+- **Guacamole-side issue.** Check the Guacamole container log on the host: `sudo docker compose -f /var/lib/nova-ve/nova-ve-git/deploy/compose/guacamole-compose.yml logs --tail 100 guacamole`. See [Troubleshooting](../operations/troubleshooting.md).
