@@ -10,6 +10,7 @@
   import { LogOut } from 'lucide-svelte';
   import { authStore, logout } from '$lib/stores/auth';
   import BrandMark from '$lib/components/BrandMark.svelte';
+  import ThemeToggle from '$lib/components/ThemeToggle.svelte';
   import { NAV_SECTIONS, isNavActive } from './nav';
 
   /** Current route pathname (drives the active-nav state). */
@@ -74,6 +75,16 @@
           </ul>
         </div>
       {/each}
+    </div>
+
+    <!-- Quick appearance toggle (#430): bottom-left of the main menu, one
+         click to flip Dark/Light without a trip to profile settings. -->
+    <div
+      class="flex h-12 shrink-0 items-center justify-between gap-2 border-t border-gray-800 px-4"
+      data-testid="app-nav-footer"
+    >
+      <span class="text-[10px] uppercase tracking-[0.08em] text-gray-600">Theme</span>
+      <ThemeToggle />
     </div>
   </nav>
 

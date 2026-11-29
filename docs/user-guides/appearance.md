@@ -4,8 +4,14 @@ The lab canvas and the app shell follow an **appearance theme**. Two presets are
 
 ## Switching themes
 
+For a quick flip between the **Dark** and **Light** palettes, use the theme slider at the bottom of the main menu (bottom-left of every screen) — the login page has the same slider in its top-right corner. The slider switches between the two built-in presets in one click and follows the accent of the active theme.
+
+For everything beyond the two presets:
+
 1. Open **Profile** (click your name in the top bar).
 2. Under **Appearance**, pick a theme with **Use** (or click the row). The switch is immediate and survives a reload.
+
+The slider mirrors that selection: with a custom theme active, flipping it jumps to the opposite built-in preset (Dark or Light), and your saved themes stay in the list for Profile.
 
 The **Preview** panel next to the list shows the theme that is currently being applied — a miniature of the shell, a form and three node cards.
 

@@ -3,6 +3,7 @@
   import { goto } from '$app/navigation';
   import { page } from '$app/stores';
   import BrandMark from '$lib/components/BrandMark.svelte';
+  import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 
   let username = '';
   let password = '';
@@ -28,7 +29,11 @@
   }
 </script>
 
-<div class="flex flex-1 items-center justify-center bg-gray-900 px-4 py-10">
+<div class="relative flex flex-1 items-center justify-center bg-gray-900 px-4 py-10">
+  <!-- #430: quick appearance switch, usable before signing in. -->
+  <div class="absolute right-4 top-4 z-10" data-testid="login-theme-toggle">
+    <ThemeToggle />
+  </div>
   <div class="w-full max-w-sm rounded-xl border border-gray-700 bg-gray-800 px-8 py-8 shadow-2xl shadow-black/30">
     <div class="text-center">
       <div class="flex items-center justify-center gap-3">
