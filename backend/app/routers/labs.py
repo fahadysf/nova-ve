@@ -14,9 +14,10 @@ import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -47,7 +48,7 @@ from app.services.console_recording import (
 )
 from app.services.docker_image_service import DockerImageError
 from app.services import audit_service
-from app.services.html5_service import Html5SessionError, Html5SessionService
+from app.services.html5_service import Html5SessionError, Html5SessionService, terminal_color_scheme
 from app.services.lab_paths import find_runtime_lab_path, publish_runtime_event
 from app.services.lab_service import (
     HIGH_WATER_FIELDS,
@@ -2966,6 +2967,9 @@ async def node_html5(
     console: str = "primary",
     attachment: str | None = None,
     current_user: UserRead = Depends(get_current_user),
+    *,
+    foreground: Annotated[str | None, Query(pattern=r"^#[0-9a-fA-F]{6}$")] = None,
+    background: Annotated[str | None, Query(pattern=r"^#[0-9a-fA-F]{6}$")] = None,
 ):
     # #268 — ``console`` selects which declared console session to open:
     # ``primary`` (default) or ``second`` when the node exposes one.
@@ -3045,6 +3049,7 @@ async def node_html5(
         rdp_password = None
         if console_info["console"] == "rdp":
             rdp_password = await asyncio.to_thread(runtime_service.platform_rdp_password, data, node_id)
+        color_scheme = terminal_color_scheme(foreground, background)
         if settings.GUACAMOLE_DATABASE_URL.strip():
             # The secondary session gets its own stable connection key so the
             # two consoles of one node never share a Guacamole connection.
@@ -3059,6 +3064,7 @@ async def node_html5(
                 connection_name=console_info["name"],
                 connection_key=connection_key,
                 rdp_password=rdp_password,
+                color_scheme=color_scheme,
             )
         else:
             html5_url = await Html5SessionService().create_console_url(
@@ -3068,6 +3074,7 @@ async def node_html5(
                 protocol=console_info["console"],
                 connection_name=console_info["name"],
                 rdp_password=rdp_password,
+                color_scheme=color_scheme,
             )
     except (Html5SessionError, GuacamoleDatabaseError, NodeRuntimeError) as exc:
         return {

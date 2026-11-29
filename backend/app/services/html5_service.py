@@ -14,6 +14,19 @@ from app.config import get_settings
 from app.schemas.user import UserRead
 
 
+def terminal_color_scheme(foreground: str | None = None, background: str | None = None) -> str:
+    """Convert validated #RRGGBB terminal colors to Guacamole's Xterm format."""
+    fg = foreground or "#f5f5f5"
+    bg = background or "#000000"
+    return (
+        f"foreground: rgb:{fg[1:3]}/{fg[3:5]}/{fg[5:7]}; "
+        f"background: rgb:{bg[1:3]}/{bg[3:5]}/{bg[5:7]}"
+    ).lower()
+
+
+DEFAULT_TERMINAL_COLOR_SCHEME = terminal_color_scheme()
+
+
 class Html5SessionError(Exception):
     pass
 
@@ -31,6 +44,7 @@ class Html5SessionService:
         protocol: str,
         connection_name: str,
         rdp_password: str | None = None,
+        color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
     ) -> str:
         encrypted_payload = self._encrypted_payload(
             current_user=current_user,
@@ -39,6 +53,7 @@ class Html5SessionService:
             protocol=protocol,
             connection_name=connection_name,
             rdp_password=rdp_password,
+            color_scheme=color_scheme,
         )
         auth_token, data_source = await self._request_auth_token(encrypted_payload)
         connection_identifier = await self._connection_identifier(auth_token, data_source, connection_name)
@@ -54,6 +69,7 @@ class Html5SessionService:
         protocol: str,
         connection_name: str,
         rdp_password: str | None = None,
+        color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
     ) -> str:
         secret_key = self.settings.GUACAMOLE_JSON_SECRET_KEY.strip().lower()
         if not secret_key:
@@ -69,7 +85,9 @@ class Html5SessionService:
                     connection_name: {
                         "id": self._connection_id(connection_name, host, port, protocol),
                         "protocol": self._guacamole_protocol(protocol),
-                        "parameters": self._connection_parameters(host, port, protocol, rdp_password),
+                        "parameters": self._connection_parameters(
+                            host, port, protocol, rdp_password, color_scheme=color_scheme,
+                        ),
                     }
                 },
             },
@@ -193,6 +211,7 @@ class Html5SessionService:
     @staticmethod
     def _connection_parameters(
         host: str, port: int, protocol: str, rdp_password: str | None = None,
+        *, color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
     ) -> dict[str, str]:
         parameters = {
             "hostname": host,
@@ -204,6 +223,7 @@ class Html5SessionService:
             settings = get_settings()
             parameters["font-name"] = settings.GUACAMOLE_TERMINAL_FONT_NAME
             parameters["font-size"] = str(settings.GUACAMOLE_TERMINAL_FONT_SIZE)
+            parameters["color-scheme"] = color_scheme
         return parameters
 
 

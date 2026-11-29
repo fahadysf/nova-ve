@@ -2,6 +2,8 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <script lang="ts">
+  import { appearance } from '$lib/stores/appearance';
+  import { resolveConsoleColors } from '$lib/services/consoleColors';
   import { onDestroy, onMount, tick } from 'svelte';
   import { page } from '$app/stores';
   import { goto } from '$app/navigation';
@@ -883,7 +885,10 @@
   function buildHtml5ConsoleUrl(nodeId: number, mode: ConsoleTab['mode'], attachment: string): string {
     // ``attachment`` (#429) names the relay session this launch creates; the
     // snippet runner presents it back so a run lands on this console only.
-    return `/api/labs/${labId}/nodes/${nodeId}/html5?ts=${Date.now()}${mode === 'second' ? '&console=second' : ''}&attachment=${attachment}`;
+    const { foreground, background } = resolveConsoleColors($appearance.activeTheme);
+    const query = new URLSearchParams({ ts: String(Date.now()), attachment, foreground, background });
+    if (mode === 'second') query.set('console', mode);
+    return `/api/labs/${labId}/nodes/${nodeId}/html5?${query}`;
   }
 
   /** A console reload: a new relay session, so a new attachment nonce. */

@@ -7,12 +7,15 @@ import json
 import os
 import secrets
 import subprocess
+from unittest.mock import AsyncMock
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import psutil
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from app.routers import labs
 from app.services.guacamole_db_service import GuacamoleDatabaseService, _AUTH_TOKEN_CACHE
@@ -703,6 +706,41 @@ async def test_html5_route_prefers_db_backed_service_when_configured(monkeypatch
         await recorder.close_all()
 
 
+@pytest.mark.parametrize("database_url", ["", "postgresql://configured"])
+def test_html5_route_validates_and_passes_terminal_colors(monkeypatch, database_url):
+    app = FastAPI()
+    app.add_api_route("/{lab_path:path}/nodes/{node_id}/html5", labs.node_html5)
+    app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(username="admin", html5=True)
+    monkeypatch.setattr(labs, "_scoped_lab_path", lambda *_args, **_kwargs: "sample.json")
+    monkeypatch.setattr(labs, "_read_lab_data", lambda _: {"id": "lab-123"})
+    monkeypatch.setattr(labs, "_console_relay_needed", lambda *_: False)
+    monkeypatch.setattr(labs, "get_settings", lambda: SimpleNamespace(GUACAMOLE_DATABASE_URL=database_url))
+    monkeypatch.setattr(labs, "NodeRuntimeService", lambda: SimpleNamespace(
+        console_info=lambda *_args, **_kwargs: {
+            "name": "router", "console": "telnet", "host": "127.0.0.1", "port": 2323,
+        },
+    ))
+    create_url = AsyncMock(return_value="/html5/#/client/test")
+    service = "GuacamoleDatabaseService" if database_url else "Html5SessionService"
+    monkeypatch.setattr(labs, service, lambda: SimpleNamespace(create_console_url=create_url))
+    monkeypatch.setattr(labs.audit_service, "record_console_open", AsyncMock())
+    endpoint = "/sample.json/nodes/1/html5"
+
+    client = TestClient(app, follow_redirects=False)
+    result = client.get(endpoint, params={"foreground": "#000000", "background": "#F5F5F5"})
+    assert result.status_code == 307
+    assert create_url.await_args.kwargs["color_scheme"] == "foreground: rgb:00/00/00; background: rgb:f5/f5/f5"
+
+    create_url.reset_mock()
+    for params in (
+        {"foreground": "#fff"},
+        {"foreground": "#ffffff; color9: rgb:00/00/00"},
+        {"background": "#abcdef\n"},
+    ):
+        assert client.get(endpoint, params=params).status_code == 422
+    create_url.assert_not_awaited()
+
+
 def test_guacamole_connection_name_ignores_transient_host_and_port():
     service = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
     user = SimpleNamespace(username="admin")
@@ -740,6 +778,7 @@ def test_guacamole_db_connection_parameters_include_terminal_font_defaults():
     assert params["disable-auth"] == "true"
     assert params["font-name"] == "Roboto Mono"
     assert params["font-size"] == "10"
+    assert params["color-scheme"] == "foreground: rgb:f5/f5/f5; background: rgb:00/00/00"
 
 
 def test_html5_connection_parameters_include_terminal_font_defaults(monkeypatch):
@@ -757,6 +796,21 @@ def test_html5_connection_parameters_include_terminal_font_defaults(monkeypatch)
     assert params["port"] == "2323"
     assert params["font-name"] == "Roboto Mono"
     assert params["font-size"] == "10"
+    assert params["color-scheme"] == "foreground: rgb:f5/f5/f5; background: rgb:00/00/00"
+
+
+@pytest.mark.parametrize("protocol", ["telnet", "vnc", "rdp"])
+def test_guacamole_terminal_scheme_applies_only_to_telnet(patched_settings, protocol):
+    scheme = "foreground: rgb:aa/ff/99; background: rgb:00/11/00"
+    service = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
+    service.settings = patched_settings
+    db_params = service._connection_parameters(host="target", port=2323, protocol=protocol, color_scheme=scheme)
+    json_params = Html5SessionService._connection_parameters("target", 2323, protocol, color_scheme=scheme)
+    for params in (db_params, json_params):
+        if protocol == "telnet":
+            assert params["color-scheme"] == scheme
+        else:
+            assert "color-scheme" not in params
 
 
 @pytest.mark.asyncio

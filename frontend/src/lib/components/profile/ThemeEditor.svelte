@@ -23,16 +23,24 @@
   } from '$lib/services/nodeIcons';
   import { LIBRARY_ICONS, LIBRARY_ICON_IDS, type NodeIconColors, type NodeIconStyle } from '$lib/icons/library';
   import NodeGlyphIcon from '$lib/components/NodeGlyphIcon.svelte';
+  import { CONSOLE_COLOR_PRESETS, resolveConsoleColors, type ConsoleColors } from '$lib/services/consoleColors';
   import { ACCENT_SWATCHES, normalizeAccentHex } from '$lib/services/themeAccent';
   import { fetchAppearanceIconAssets, type AppearanceIconAsset } from '$lib/services/appearanceIconAssets';
 
   const dispatch = createEventDispatcher<{ saved: SavedTheme; cancelled: void }>();
 
-  /** Seed: a blank new theme, a copy to edit, or a built-in to duplicate. */
+  /** Seed: a blank new theme, a copy to edit, or a theme to clone. */
   export let theme: SavedTheme;
 
   // The draft is a copy: editing never touches the stored theme before Save.
   let draft: SavedTheme = { ...theme, templateIcons: { ...theme.templateIcons } };
+  $: consoleColors = resolveConsoleColors(draft);
+  $: consolePreset = draft.consoleColors
+    ? CONSOLE_COLOR_PRESETS.find(({ colors }) =>
+        colors.foreground === consoleColors.foreground && colors.background === consoleColors.background
+      )?.label ?? 'Custom'
+    : 'Follow appearance';
+
   let nameInput: HTMLInputElement | null = null;
   let customAccentInput: HTMLInputElement | null = null;
   /** Why the last Save was refused (empty name, or the store's own message). */
@@ -273,6 +281,11 @@
     syncPreview();
   }
 
+  function setConsoleColors(value: ConsoleColors | undefined) {
+    draft = { ...draft, consoleColors: value };
+    syncPreview();
+  }
+
   function setIconPack(value: string) {
     draft = { ...draft, iconPack: value };
     syncPreview();
@@ -502,6 +515,52 @@
         <p id="theme-editor-accent-custom-help" class="mt-1.5 text-[11px] {customAccentError ? 'text-red-300' : 'text-[var(--fg-4)]'}" data-testid="theme-editor-accent-custom-help">
           {customAccentError || 'Any color as #RRGGBB. Buttons, links and focus rings stay readable.'}
         </p>
+      </fieldset>
+
+      <fieldset>
+        <legend class="block text-[11px] uppercase tracking-[0.05em] text-[var(--fg-4)]">Serial / Telnet console</legend>
+        <label class="mt-2 block text-[12px] text-[var(--fg-2)]">
+          Console palette
+          <select
+            value={consolePreset}
+            on:change={(event) => setConsoleColors(
+              CONSOLE_COLOR_PRESETS.find(({ label }) => label === event.currentTarget.value)?.colors
+            )}
+            class="mt-1 block w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--fg-1)]"
+          >
+            <option>Follow appearance</option>
+            {#each CONSOLE_COLOR_PRESETS as { label } (label)}
+              <option>{label}</option>
+            {/each}
+            <option disabled>Custom</option>
+          </select>
+        </label>
+        <div class="mt-2 flex flex-wrap gap-x-4 gap-y-2 text-[12px] text-[var(--fg-2)]">
+          <label class="inline-flex items-center gap-2">
+            <input
+              type="color"
+              value={consoleColors.foreground}
+              on:input={(event) => setConsoleColors({ ...consoleColors, foreground: event.currentTarget.value })}
+              class="h-7 w-9 cursor-pointer rounded border border-[var(--border-default)] bg-[var(--surface-2)] p-0.5"
+            />
+            Foreground
+          </label>
+          <label class="inline-flex items-center gap-2">
+            <input
+              type="color"
+              value={consoleColors.background}
+              on:input={(event) => setConsoleColors({ ...consoleColors, background: event.currentTarget.value })}
+              class="h-7 w-9 cursor-pointer rounded border border-[var(--border-default)] bg-[var(--surface-2)] p-0.5"
+            />
+            Background
+          </label>
+        </div>
+        <div
+          class="mt-2 rounded-lg border border-[var(--border-default)] px-3 py-2 font-mono text-sm"
+          style:color={consoleColors.foreground}
+          style:background-color={consoleColors.background}
+        >Router&gt; show version</div>
+        <p class="mt-1.5 text-[11px] text-[var(--fg-4)]">Save the theme, then open or reload the console to apply the colors.</p>
       </fieldset>
 
       <fieldset>
