@@ -4,6 +4,7 @@
 import asyncio
 import threading
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 
@@ -222,3 +223,34 @@ def test_an_older_poll_never_overrides_a_newer_failure(cluster_env):
         assert status_of(peer) == "unreachable"
 
     run(cluster_env, scenario, [])
+
+
+def test_a_blocked_subscriber_cannot_hold_a_host_lock(cluster_env, monkeypatch):
+    """Publishing a loss waits for the lock to be released, on request paths too."""
+    unblock = asyncio.Event()
+    sent, blocking = [], []
+
+    async def blocked_publish(_path, _event, payload):
+        sent.append(payload)
+        if blocking:
+            await unblock.wait()
+
+    monkeypatch.setattr(service_module.ws_hub, "publish", blocked_publish)
+
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        await start(db, write_lab(cluster_env, [node(1, placement_host_id=peer)]))
+        sent.clear()
+        blocking.append(True)
+        cluster_env.hosts[peer].reachable = False
+        await asyncio.wait_for(cluster_service.refresh_host(db, peer), 2)
+        assert status_of(peer) == "unreachable"
+        assert cluster_registry.get(*KEY)["state"] == "unknown"
+        # The host lock is free, so draining is not held behind the subscriber.
+        await asyncio.wait_for(cluster_service.set_drained(db, peer, True, actor="admin"), 2)
+        # The loss is still announced, once the subscriber returns.
+        unblock.set()
+        await asyncio.wait_for(cluster_service._announce_pending(), 2)
+        assert any(p["state"] == "unknown" for p in sent)
+
+    run(cluster_env, scenario, [SimpleNamespace(release=unblock)])

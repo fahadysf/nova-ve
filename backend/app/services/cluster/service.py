@@ -543,9 +543,12 @@ class ClusterService:
             await self._recover(db, host_id, sample, failures)
 
     async def _apply_health(
-        self, db: AsyncSession, host_id: str, sample: HostSample, *, defer: bool = False,
+        self, db: AsyncSession, host_id: str, sample: HostSample,
     ) -> int | None:
-        """Publish one poll's verdict on a host. Never calls a host.
+        """Record one poll's verdict on a host. Never calls a host.
+
+        Events are always sent after the host lock is released: a slow
+        subscriber must not hold up this host's polls or its drain.
 
         Returns the host's failure count when the sample is healthy and may be
         reconciled, else ``None``. An older poll never overrides a newer one.
@@ -577,7 +580,7 @@ class ClusterService:
             # Last sample is kept for display; it is stale, and says so.
             cluster_registry.hosts[host_id]["last_seen"] = None
             self._surveyed.add(host_id)
-            await self._mark_unreachable(db, host_id, defer=defer)
+            await self._mark_unreachable(db, host_id, defer=True)
             return None
 
     async def _recover(
@@ -1674,7 +1677,7 @@ class ClusterService:
                 sample = await self._sample(host_id, self._pool)
                 if sample is not None:
                     async with async_session_maker() as db:
-                        failures = await self._apply_health(db, host_id, sample, defer=True)
+                        failures = await self._apply_health(db, host_id, sample)
                     if failures is not None:
                         self._queue_recovery(host_id, sample, failures)
             except Exception:  # noqa: BLE001 - the loop outlives database outages
