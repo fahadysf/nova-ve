@@ -36,6 +36,7 @@ import yaml
 from app.services.lab_paths import iter_lab_json_files
 from app.config import get_settings
 from app.schemas.node import validate_console_mode_for_type
+from app.services.icon_library_service import is_registered_icon
 from app.services.template_service import (
     ICON_TYPE_TO_FILENAME,
     TemplateDefinition,
@@ -54,6 +55,7 @@ TEMPLATE_EDITABLE_FIELDS = {
     "name",
     "description",
     "icon_type",
+    "icon",
     "cpu",
     "ram",
     "ethernet",
@@ -72,6 +74,7 @@ _TEMPLATE_CAPABILITY_FIELDS = {"hotplug", "max_nics", "machine"}
 _TEMPLATE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 MAX_TEMPLATE_YAML_BYTES = 256 * 1024
 _template_edit_lock = Lock()
+_ICON_UNREGISTERED = "icon must be a PNG or SVG uploaded to the icon library, or null to use the category default."
 
 
 class ImageLibraryError(Exception):
@@ -252,7 +255,12 @@ def _read_template_yaml(content: bytes) -> dict[str, Any]:
 
 
 def _validate_new_template(
-    service: TemplateService, template_type: str, target: Path, payload: dict[str, Any]
+    service: TemplateService,
+    template_type: str,
+    target: Path,
+    payload: dict[str, Any],
+    *,
+    icon_must_be_registered: bool,
 ) -> TemplateDefinition:
     for field in ("name", "description", "icon_type", "console_type"):
         if field in payload and not isinstance(payload[field], str):
@@ -261,6 +269,13 @@ def _validate_new_template(
             raise TemplateUpdateInvalid(f"{field} must not be blank.")
     if "extras" in payload and not isinstance(payload["extras"], dict):
         raise TemplateUpdateInvalid("extras must be an object.")
+    if (
+        icon_must_be_registered
+        and "icon" in payload
+        and payload["icon"] is not None
+        and not is_registered_icon(payload["icon"])
+    ):
+        raise TemplateUpdateInvalid(_ICON_UNREGISTERED)
 
     for field in _TEMPLATE_INT_FIELDS:
         if field in payload and (
@@ -291,6 +306,16 @@ def _patched_template_payload(
     for field, value in updates.items():
         if field == "extras":
             _patch_engine_extras(payload, template.type, template.extras, value)
+            continue
+        if field == "icon":
+            # #422 — null drops the assignment so the template falls back to
+            # its category default; a name must be a registered icon.
+            if value is None:
+                payload.pop("icon", None)
+            elif not is_registered_icon(value):
+                raise TemplateUpdateInvalid(_ICON_UNREGISTERED)
+            else:
+                payload["icon"] = value
             continue
         if field == "capabilities":
             if not isinstance(value, dict) or set(value) - _TEMPLATE_CAPABILITY_FIELDS:
@@ -693,8 +718,16 @@ class ImageLibraryService:
     # Template management
     # ------------------------------------------------------------------
     def create_template(
-        self, template_type: str, key: str, payload: dict[str, Any]
+        self, template_type: str, key: str, payload: dict[str, Any], *, icon_must_be_registered: bool = True
     ) -> dict[str, Any]:
+        """Write a new user template.
+
+        ``icon_must_be_registered`` separates an explicit assignment made in
+        the form or picker (the icon must exist) from a YAML import, which
+        keeps its historical behaviour: a reference to artwork that is
+        missing or installed later is stored as-is, and nodes fall back to
+        the built-in glyph until the file turns up (#422).
+        """
         key = key.strip()
         if not _TEMPLATE_KEY.fullmatch(key):
             raise TemplateUpdateInvalid(
@@ -712,6 +745,8 @@ class ImageLibraryService:
             raise ImageLibraryError("USER_TEMPLATES_DIR is not configured.")
         target = user_dir / template_type / f"{key}.yml"
         payload = {**payload, "type": template_type}
+        if payload.get("icon") is None:
+            payload.pop("icon", None)
 
         with _template_edit_lock:
             _validate_template_path(target, template_service)
@@ -720,7 +755,9 @@ class ImageLibraryService:
                 for template in template_service._load_templates()
             ):
                 raise TemplateConflict(f"Template {key} ({template_type}) already exists.")
-            validated = _validate_new_template(template_service, template_type, target, payload)
+            validated = _validate_new_template(
+                template_service, template_type, target, payload, icon_must_be_registered=icon_must_be_registered
+            )
             try:
                 _write_template_atomically(target, payload, create=True)
             except FileExistsError as exc:
@@ -739,7 +776,7 @@ class ImageLibraryService:
         template_type = payload.get("type") or payload.get("kind")
         if not isinstance(template_type, str) or not template_type.strip():
             raise TemplateUpdateInvalid("Template YAML must declare a template type.")
-        return self.create_template(template_type, path.stem, payload)
+        return self.create_template(template_type, path.stem, payload, icon_must_be_registered=False)
 
     def update_template(
         self, template_type: str, key: str, updates: dict[str, Any]

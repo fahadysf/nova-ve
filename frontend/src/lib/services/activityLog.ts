@@ -317,6 +317,8 @@ export function activityPredicate(entry: ActivityEntry): string {
       return `made the docker image ${target} available to labs`;
     case 'image.unmark':
       return `removed the docker image ${target} from lab use`;
+    case 'icon.upload':
+      return `uploaded the icon ${target}`;
     case 'image.calibrate': {
       const idlePc = text(detail.idle_pc);
       const seconds = typeof detail.seconds === 'number' ? `, took ${detail.seconds}s` : '';
