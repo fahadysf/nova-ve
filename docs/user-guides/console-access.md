@@ -21,6 +21,8 @@ nova-ve ships three Nerd Font families for in-browser console sessions (plus Rob
 - **Default**: pick one in System → Settings → *Terminal font* — applies to new console sessions after the backend restarts.
 - **Per session**: open the Guacamole client menu (Ctrl+Shift+Alt) → Terminal behavior → **Font name** — the field offers the shipped fonts as dropdown suggestions, and accepts any font family installed in guacd.
 
+The text and background colors of a console come from the active appearance theme; see [Appearance themes](appearance.md).
+
 ## Layout modes
 
 The top bar has a **Console layout** selector with two modes:

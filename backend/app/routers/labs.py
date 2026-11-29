@@ -2959,7 +2959,11 @@ async def node_external_console(
     "/{lab_path:path}/nodes/{node_id}/html5",
     dependencies=[LAB_ACCESS],
     summary="Open the HTML5 console",
-    description="Redirects (`307`) to the in-browser console URL.",
+    description=(
+        "Redirects (`307`) to the in-browser console URL. Optional `foreground` and "
+        "`background` query parameters (`#RRGGBB`) override the terminal colors of the "
+        "active appearance theme for this session."
+    ),
 )
 async def node_html5(
     lab_path: str,

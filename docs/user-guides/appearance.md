@@ -17,17 +17,18 @@ The **Preview** panel next to the list shows the theme that is currently being a
 
 ## Creating a theme
 
-Choose **New theme**, or **Duplicate** a preset to start from its settings. The editor applies every change live to the whole page while it is open; nothing is saved until you choose **Save theme**.
+Choose **New theme**, or **Clone** any theme to start from its settings. The editor applies every change live to the whole page while it is open; nothing is saved until you choose **Save theme**.
 
 - **Name** — what the theme is called in the list.
 - **Appearance** — the base palette: **Dark** or **Light**.
+- **Serial / Telnet console** — the text and background colors of in-browser serial and telnet consoles. **Follow appearance** (the default) uses soft white on black with Dark and black on soft white with Light. The presets **Green on black** and **Amber on charcoal**, or your own **Foreground** and **Background** colors, select **Custom**, and a preview below the pickers shows the result. The colors apply when a console is opened or reloaded.
 - **Accent** — the color of primary buttons, links, focus rings and the active navigation item. **Default** keeps the base palette's accent; the swatches and the **Custom** field (`#RRGGBB`) replace it. Buttons, links and focus rings stay readable for any accent you pick.
 - **Icon pack**: the built-in icons for nodes that have no artwork of their own. **Vendor library** (the default) gives each template a themeable vendor or device icon. See the [built-in node icon library](../reference/node-icon-library.md). **Classic**, **Network**, and **Hardware** use line glyphs by node type.
 - **Library icon style**: flat two-tone or gradient fills for library icons.
 - **Library icon colors**: the theme's colors (default) or each vendor's brand color.
 - **Template icons**: an icon for every node created from a template: a vendor or device icon from the library, a line glyph, or uploaded artwork.
 
-**Cancel** drops the draft and returns to the active theme. Custom themes have **Edit** and **Remove**; the two presets can only be duplicated.
+**Cancel** drops the draft and returns to the active theme. Custom themes have **Edit** and **Remove**; the two presets can only be cloned.
 
 ## Node artwork precedence
 
