@@ -54,8 +54,8 @@ failure must not resurrect the deleted network record.
 ## Privilege Boundary
 
 The backend never invokes `ip`, `nft`, `dnsmasq`, or sysctl paths directly.
-All host networking goes through `/opt/nova-ve/bin/nova-ve-net.py` fixed
-verbs with regex/shape validation:
+All host networking goes through `/opt/nova-ve/bin/nova-ve-net.py`, whose
+verbs validate their arguments by shape. The NAT-Cloud verbs are:
 
 - `bridge-addr-add`
 - `default-egress`
@@ -73,9 +73,15 @@ veth links.
 ## UI Contract
 
 The canvas network palette exposes NAT-Cloud as a network type. Its create
-modal provides advanced fields for CIDR, gateway, DHCP range, and optional
-egress interface. Blank fields use backend defaults so operators can create
-a working NAT-Cloud without knowing the host route table.
+modal provides fields for CIDR, gateway, DHCP range, and optional egress
+interface. Blank fields use backend defaults so operators can create a
+working NAT-Cloud without knowing the host route table. **Configure…**
+reopens the modal in edit mode: DHCP and its range can change, while the
+CIDR, gateway and egress are locked with the reason shown. The server
+validates create and edit (and a side-effect-free preflight through
+`validate-nat-cloud`), rejecting subnets that overlap a host interface or
+another NAT-Cloud, and the modal and the network info panel show the live
+DHCP server state and leases.
 
 ## Installer Upgrade Contract
 
@@ -96,6 +102,5 @@ installer handles host package/helper drift and runtime firewall/DHCP state
 that can be lost during Docker or service restarts.
 
 Forwarding cleanup uses nft rule handles selected by nova-ve comments. Do not
-switch this back to expression deletion: deployment validation showed that
-expression-based deletion did not reliably remove duplicate `DOCKER-USER`
-rules on the target host.
+switch this back to expression deletion: in deployment testing it did not
+reliably remove duplicate `DOCKER-USER` rules.

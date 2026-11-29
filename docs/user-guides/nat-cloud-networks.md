@@ -14,7 +14,8 @@ bridge when the segment should only connect nodes inside the lab.
 
 1. Open a lab in the canvas.
 2. Add a network and choose **NAT-Cloud** as the network type.
-3. Leave the advanced fields blank for the default behavior.
+3. Leave **CIDR**, **Gateway**, **Egress** and the DHCP range blank for the
+   default behavior, or set them.
 4. Attach node interfaces to the NAT-Cloud network the same way you attach
    them to an isolated network.
 5. Start or restart the attached node so it can request a DHCP lease.
@@ -23,6 +24,23 @@ By default nova-ve allocates a `/24` from `10.255.0.0/16`, assigns the bridge
 gateway as `.1`, and serves DHCP from `.100` through the last usable address.
 For example, a default NAT-Cloud subnet can lease addresses such as
 `10.255.0.144` to attached clients.
+
+A subnet that overlaps a host interface or another NAT-Cloud is rejected;
+the dialog shows the reason next to the field and keeps what you typed.
+An isolated bridge may share the subnet only while it does not run DHCP
+(see [Bridge subnets and DHCP](bridge-dhcp.md)).
+
+## Editing a NAT-Cloud
+
+Choose **Configure…** in the network's context menu to reopen the dialog
+in edit mode. DHCP and its range can be changed; the CIDR, gateway and
+egress interface are fixed once the network exists, and the dialog says
+so. Members of a shared NAT-Cloud cannot change the owner's settings.
+
+The dialog shows the live state of the DHCP server and how many leases it
+has handed out, and warns when the server's real state differs from the
+setting; a server that has drifted can be started or stopped from there.
+**Network Info** shows the same status together with the current leases.
 
 ## Turning DHCP on or off
 
@@ -52,7 +70,7 @@ lab clients.
 
 ## Upgrade behavior
 
-Re-running `install.sh` on an older host now deploys the NAT-Cloud helper
+Re-running `install.sh` on a host deployed by an earlier release deploys the NAT-Cloud helper
 verbs and reconciles existing NAT-Cloud bridges after Docker and the backend
 restart. The reconciliation is intentionally conservative: it re-applies DHCP,
 NAT, and forwarding state only for NAT-Cloud bridges that already exist, and it

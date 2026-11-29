@@ -60,14 +60,14 @@ The FastAPI backend is the only writer to lab JSON. The frontend treats the lab 
 |---|---|---|---|
 | `nova-ve-backend` (uvicorn) | systemd unit | dedicated `nova-ve` service user by default | Unprivileged; shells out to the helper for net ops |
 | `caddy` | systemd unit | caddy user | CAP_NET_BIND_SERVICE for ports 80/443 |
-| `nova-ve-net` (privileged helper) | invoked per call | root (via sudoers fragment) | Bridge / veth / TAP create-and-attach |
+| `nova-ve-net.py` (privileged helper) | invoked per call | root (via sudoers fragment) | Bridge / veth / TAP create-and-attach, NAT-Cloud and bridge DHCP |
 | `guacd` + `guacamole` + `guacdb` | Docker compose | Docker | Console proxy |
 | QEMU / Docker children | per-node | service user or root depending on runtime path | Per-process; cleaned up on node stop |
 
 ## Key contracts
 
 - **The backend does not self-migrate.** Alembic migrations are operator-driven (`alembic upgrade head` then restart). The contract lets the unit fail fast on missing migrations rather than silently mutate the schema.
-- **The privileged helper is the only path to host networking.** The backend never calls `ip link` or `brctl` directly; everything goes through `/opt/nova-ve/bin/nova-ve-net` via the sudoers fragment.
+- **The privileged helper is the only path to host networking.** The backend never calls `ip link` or `brctl` directly; everything goes through `/opt/nova-ve/bin/nova-ve-net.py` via the sudoers fragment.
 - **Lab JSON is the topology source of truth.** Runtime state is derived, not authoritative. After a restart, the backend rebuilds runtime state from the lab JSON **plus** process re-adoption: orphan QEMU processes that survived the restart are identified and re-registered from their argv and the persisted PID/runtime records.
 
 ## Further reading
