@@ -28,16 +28,16 @@
   aria-label={light ? 'Switch to dark theme' : 'Switch to light theme'}
   title={light ? 'Switch to dark theme' : 'Switch to light theme'}
   data-testid="theme-toggle"
-  class="relative inline-flex h-5 w-[44px] shrink-0 cursor-pointer items-center rounded-full border border-gray-700 bg-gray-800 transition-colors hover:border-gray-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+  class="inline-grid shrink-0 cursor-pointer grid-cols-[repeat(2,1rem)] place-items-center rounded-full border border-gray-700 bg-gray-800 p-px transition-colors hover:border-gray-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
   on:click={toggle}
 >
   <!-- Track hints: the mode you would switch to stays visible; the knob
        carries the active one and slides over its side of the track. -->
-  <Sun class="absolute left-[3px] h-3 w-3 text-amber-300" aria-hidden="true" />
-  <Moon class="absolute right-[3px] h-3 w-3 text-blue-200" aria-hidden="true" />
+  <Sun class="col-start-1 row-start-1 h-3 w-3 text-amber-300" aria-hidden="true" />
+  <Moon class="col-start-2 row-start-1 h-3 w-3 text-blue-200" aria-hidden="true" />
   <span
-    class="absolute left-[2px] top-[2px] z-10 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--primary-action)] text-white shadow transition-transform duration-200"
-    style="transform: translateX({light ? 0 : 24}px)"
+    class="z-10 col-start-1 row-start-1 flex h-4 w-4 items-center justify-center rounded-full bg-[var(--primary-action)] text-white shadow transition-transform duration-200"
+    class:translate-x-full={!light}
   >
     {#if light}
       <Sun class="h-2.5 w-2.5" aria-hidden="true" />
