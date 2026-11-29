@@ -2,24 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * PortInfoPopover capture action (#436):
+ * PortInfoPopover capture action (#436, F6/F14):
  *
  * 1. the capture controls appear only for the interface kind when the store
  *    context (lab path + node + interface) is present;
- * 2. Start issues the exact bounded POST with same-origin auth, downloads
- *    the PCAP, and reports the outcome;
+ * 2. Start hands the capture to the captureSession service — the exact
+ *    bounded POST with same-origin auth is issued, the PCAP downloads, and
+ *    the outcome reports;
  * 3. Cancel aborts the in-flight request (the backend cancels the capture
- *    on disconnect) and closing the popover aborts it too;
- * 4. structured refusals surface their server message.
+ *    on disconnect);
+ * 4. closing the popover does NOT abort a running capture — the session
+ *    outlives the popover (F6);
+ * 5. structured refusals surface their server message.
  */
 
 import { fireEvent, render, waitFor } from '@testing-library/svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
 import PortInfoPopover from '$lib/components/canvas/PortInfoPopover.svelte';
 import { labState } from '$lib/stores/labState';
 import { selectedPortInfoStore } from '$lib/stores/portInfo';
-import { toastStore } from '$lib/stores/toasts';
+import { resetCaptureSession } from '$lib/services/captureSession';
+import { resetHostNameCache } from '$lib/services/cluster';
 import { CAPTURE_DURATION_DEFAULT_S, PCAP_MEDIA_TYPE } from '$lib/services/interfaceCapture';
 
 const PCAP_FILENAME = 'node3-if2-20261129T170500.pcap';
@@ -87,12 +91,30 @@ function stubDownload() {
   return { click };
 }
 
+function pendingFetchCapture() {
+  let signal: AbortSignal | undefined;
+  const fetchMock = vi.fn(
+    (_url: string, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        signal = init.signal;
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      })
+  );
+  vi.stubGlobal('fetch', fetchMock);
+  return { fetchMock, signal: () => signal };
+}
+
+beforeEach(() => {
+  resetCaptureSession();
+});
+
 afterEach(async () => {
   // Let downloadPcap's deferred revoke fire while the URL stub is still in
   // place (jsdom has no createObjectURL/revokeObjectURL of its own).
   await new Promise((resolve) => setTimeout(resolve, 5));
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  resetCaptureSession();
   selectedPortInfoStore.set(null);
   labState.setLabId('');
   // The popover portals to document.body; clean up between cases.
@@ -146,8 +168,6 @@ describe('PortInfoPopover capture action (#436)', () => {
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(click).toHaveBeenCalledTimes(1);
 
-    const toasts = get(toastStore);
-    expect(toasts.some((toast) => toast.kind === 'success' && toast.message.includes(PCAP_FILENAME))).toBe(true);
     // Done, not busy: the Start control is back.
     expect(document.querySelector('[data-testid="popover-capture-start"]')).not.toBeNull();
   });
@@ -174,15 +194,7 @@ describe('PortInfoPopover capture action (#436)', () => {
 
   it('cancel aborts the in-flight request and reports the cancellation', async () => {
     setStoreContext();
-    let signal: AbortSignal | undefined;
-    const fetchMock = vi.fn(
-      (_url: string, init: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          signal = init.signal;
-          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
-        })
-    );
-    vi.stubGlobal('fetch', fetchMock);
+    const { signal } = pendingFetchCapture();
     render(PortInfoPopover, { props: popoverProps() });
 
     await fireEvent.click(document.querySelector('[data-testid="popover-capture-start"]')!);
@@ -193,30 +205,32 @@ describe('PortInfoPopover capture action (#436)', () => {
       expect(document.querySelector('[data-testid="popover-capture-status"]')?.textContent)
         .toContain('Capture cancelled.');
     });
-    expect(signal?.aborted).toBe(true);
+    expect(signal()?.aborted).toBe(true);
     // The row is interactive again after cancelling.
     expect(document.querySelector('[data-testid="popover-capture-start"]')).not.toBeNull();
   });
 
-  it('aborting on close: unmounting the popover cancels the capture', async () => {
+  it('F6: unmounting the popover does NOT abort the running capture', async () => {
     setStoreContext();
-    let signal: AbortSignal | undefined;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        (_url: string, init: RequestInit) =>
-          new Promise<Response>((_resolve, reject) => {
-            signal = init.signal;
-            signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
-          })
-      )
-    );
+    const { signal } = pendingFetchCapture();
     const view = render(PortInfoPopover, { props: popoverProps() });
 
     await fireEvent.click(document.querySelector('[data-testid="popover-capture-start"]')!);
     view.unmount();
 
-    await waitFor(() => expect(signal?.aborted).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(signal()?.aborted).toBe(false);
+  });
+
+  it('F6: switching labs aborts the running capture', async () => {
+    setStoreContext('a.json');
+    const { signal } = pendingFetchCapture();
+    render(PortInfoPopover, { props: popoverProps() });
+
+    await fireEvent.click(document.querySelector('[data-testid="popover-capture-start"]')!);
+    labState.setLabId('b.json');
+
+    await waitFor(() => expect(signal()?.aborted).toBe(true));
   });
 
   it('surfaces a structured refusal with its server message', async () => {
@@ -243,7 +257,54 @@ describe('PortInfoPopover capture action (#436)', () => {
       expect(document.querySelector('[data-testid="popover-capture-status"]')?.textContent)
         .toContain('The node is stopped.');
     });
+    const { toastStore } = await import('$lib/stores/toasts');
     const toasts = get(toastStore);
     expect(toasts.some((toast) => toast.kind === 'error' && toast.message.includes('The node is stopped.'))).toBe(true);
+  });
+});
+
+describe('PortInfoPopover capture gating (#436)', () => {
+  function setNode(overrides: Record<string, unknown>) {
+    labState.setNodes({
+      '3': {
+        id: 3, name: 'edge-3', type: 'qemu', template: 'vyos', image: 'vyos', console: 'telnet',
+        status: 2, delay: 0, cpu: 1, ram: 1024, ethernet: 2, left: 0, top: 0, icon: 'Router.png',
+        interfaces: [], ...overrides,
+      },
+    } as never);
+  }
+
+  afterEach(() => {
+    labState.setNodes({});
+    resetHostNameCache();
+  });
+
+  it('disables Start and says why for a stopped device', () => {
+    setStoreContext();
+    setNode({ status: 0 });
+    render(PortInfoPopover, { props: popoverProps() });
+
+    expect(document.querySelector<HTMLButtonElement>('[data-testid="popover-capture-start"]')).toBeDisabled();
+    expect(document.querySelector('[data-testid="popover-capture-unavailable"]')?.textContent)
+      .toContain('Start the device');
+  });
+
+  it('disables Start while the controller reports the device unknown', () => {
+    setStoreContext();
+    setNode({ status: 2, runtime_state: 'unknown' });
+    render(PortInfoPopover, { props: popoverProps() });
+
+    expect(document.querySelector<HTMLButtonElement>('[data-testid="popover-capture-start"]')).toBeDisabled();
+    expect(document.querySelector('[data-testid="popover-capture-unavailable"]')?.textContent)
+      .toContain('unknown');
+  });
+
+  it('enables Start for a running device with no capture restriction', () => {
+    setStoreContext();
+    setNode({ status: 2, runtime_state: 'running' });
+    render(PortInfoPopover, { props: popoverProps() });
+
+    expect(document.querySelector<HTMLButtonElement>('[data-testid="popover-capture-start"]')).toBeEnabled();
+    expect(document.querySelector('[data-testid="popover-capture-unavailable"]')).toBeNull();
   });
 });

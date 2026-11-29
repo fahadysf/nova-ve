@@ -2,20 +2,17 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import type { LiveMacState } from '$lib/types';
   import { labState } from '$lib/stores/labState';
   import { selectedPortInfoStore } from '$lib/stores/portInfo';
-  import { toastStore } from '$lib/stores/toasts';
   import {
     CAPTURE_DURATION_CHOICES_S,
     CAPTURE_DURATION_DEFAULT_S,
-    captureInterface,
-    describeCaptureOutcome,
-    downloadPcap,
-    isCaptureCancelled,
     type InterfaceCaptureTarget,
   } from '$lib/services/interfaceCapture';
+  import { captureSession, startCapture, cancelCapture } from '$lib/services/captureSession';
+  import { hostCaptureStore } from '$lib/services/cluster';
 
   export let kind: 'interface' | 'network' = 'interface';
   export let interfaceName: string;
@@ -111,10 +108,16 @@
       window.addEventListener('mousedown', handleWindowMouseDown);
     }, 0);
     window.addEventListener('keydown', handleWindowKeyDown);
+    // F14: the popover takes focus on open and returns it on close.
+    returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    popoverEl?.focus();
     return () => {
       clearTimeout(timer);
       window.removeEventListener('mousedown', handleWindowMouseDown);
       window.removeEventListener('keydown', handleWindowKeyDown);
+      if (returnFocusEl && document.contains(returnFocusEl)) {
+        returnFocusEl.focus();
+      }
     };
   });
 
@@ -140,6 +143,11 @@
   // The canvas renders this popover from `selectedPortInfoStore`, so the
   // capture context (node, interface, lab) is read from the stores instead
   // of threading new props through the runtime canvas.
+  //
+  // F6: the capture itself is owned by the captureSession service — closing
+  // this popover (outside mousedown, Escape, Zen mode) no longer aborts a
+  // running capture; only an explicit Cancel, a lab switch, or logout does.
+  // The persistent progress/Cancel control lives in CaptureStatusBar.
 
   $: captureTarget = (() => {
     if (kind !== 'interface') return null;
@@ -151,45 +159,41 @@
   })();
 
   let captureDurationS: number = CAPTURE_DURATION_DEFAULT_S;
-  let captureBusy = false;
-  let captureStatus = '';
-  let captureStatusTone: 'done' | 'error' = 'done';
-  let captureController: AbortController | null = null;
-  let popoverDisposed = false;
 
-  async function startCapture() {
+  $: session = $captureSession;
+  /** The running (or finished) session for THIS interface, if any. */
+  $: ownSession = session && session.target.nodeId === captureTarget?.nodeId
+      && session.target.interfaceIndex === captureTarget?.interfaceIndex
+    ? session
+    : null;
+  $: captureBusy = session?.status === 'capturing';
+  $: captureBlockedElsewhere = captureBusy && !ownSession;
+
+  // The canvas primes the host list (names and capabilities) on mount.
+  // Capture needs a running device on a host that can capture. Anything the
+  // read model does not prove (stopped, unknown/reserved, a host reporting
+  // `capture: false`) is explained up front instead of failing after Start.
+  $: captureNode = captureTarget ? $labState?.nodes?.[String(captureTarget.nodeId)] : null;
+  $: captureUnavailable = (() => {
+    if (!captureNode) return '';
+    if (captureNode.status !== 2) return 'Start the device to capture packets.';
+    const state = captureNode.runtime_state;
+    if (state && state !== 'running') return `The device is ${state}; capture needs it running.`;
+    const hostId = captureNode.assigned_host_id;
+    if (hostId && $hostCaptureStore.get(hostId) === false) {
+      return 'Packet capture is not available on the host running this device.';
+    }
+    return '';
+  })();
+
+  function startPopoverCapture() {
     const target = captureTarget;
     if (!target || captureBusy) return;
-    const controller = new AbortController();
-    captureController = controller;
-    captureBusy = true;
-    captureStatus = `Capturing for ${clamp()}s…`;
-    captureStatusTone = 'done';
-    try {
-      const result = await captureInterface(target, {
-        durationS: captureDurationS,
-        signal: controller.signal,
-      });
-      downloadPcap(result.blob, result.filename);
-      captureStatus = describeCaptureOutcome(result);
-      toastStore.push(`Packet capture saved: ${result.filename}`, 'success');
-    } catch (error) {
-      if (isCaptureCancelled(error)) {
-        captureStatus = 'Capture cancelled.';
-      } else if (!popoverDisposed) {
-        captureStatus = error instanceof Error ? error.message : 'The packet capture failed.';
-        captureStatusTone = 'error';
-        toastStore.push(captureStatus, 'error');
-      }
-    } finally {
-      if (captureController === controller) captureController = null;
-      captureBusy = false;
-    }
-  }
-
-  /** The backend cancels the capture when this request disconnects. */
-  function cancelCapture() {
-    captureController?.abort();
+    startCapture(target, {
+      durationS: captureDurationS,
+      interfaceName,
+      nodeName: $labState?.nodes?.[String(target.nodeId)]?.name ?? null
+    });
   }
 
   function clamp(): number {
@@ -198,10 +202,26 @@
     return Number.isFinite(value) ? value : CAPTURE_DURATION_DEFAULT_S;
   }
 
-  onDestroy(() => {
-    popoverDisposed = true;
-    captureController?.abort();
-  });
+  // --- Focus management (#436 F14) ---------------------------------------------
+  // The popover takes focus on open, keeps it through the Start/Cancel swap
+  // while a capture runs, and returns it to the port when it closes.
+  let returnFocusEl: HTMLElement | null = null;
+  let startButton: HTMLButtonElement | null = null;
+  let cancelButton: HTMLButtonElement | null = null;
+
+  function focusActiveControl() {
+    const active = document.activeElement;
+    const inside = popoverEl && active instanceof Node && popoverEl.contains(active);
+    if (!inside) return;
+    (captureBusy ? cancelButton : startButton)?.focus();
+  }
+
+  // Re-runs when the popover mounts and whenever the Start/Cancel control
+  // swaps, so focus never lands on a removed button (F14).
+  $: captureControlSwap = `${popoverEl ? 'el' : 'none'}:${captureBusy}`;
+  $: if (captureControlSwap) {
+    void tick().then(() => focusActiveControl());
+  }
 </script>
 
 <div
@@ -214,6 +234,7 @@
   data-testid="port-info-popover"
   role="dialog"
   aria-label={`Port info for ${interfaceName}`}
+  tabindex="-1"
 >
   <div class="space-y-1.5">
     <div class="font-mono text-[12px] font-semibold text-gray-100" data-testid="popover-interface-name">
@@ -270,9 +291,10 @@
       <div class="mt-1.5 space-y-1 border-t border-gray-700 pt-1.5" data-testid="popover-capture">
         <div class="flex items-center justify-between gap-3">
           <span class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Packet capture</span>
-          {#if captureBusy}
+          {#if ownSession?.status === 'capturing'}
             <button
               type="button"
+              bind:this={cancelButton}
               class="rounded border border-gray-600 px-1.5 py-0.5 text-[11px] text-gray-200 transition-colors hover:border-red-400 hover:text-red-300"
               data-testid="popover-capture-cancel"
               on:click={cancelCapture}
@@ -293,22 +315,37 @@
               </select>
               <button
                 type="button"
-                class="rounded border border-gray-600 px-1.5 py-0.5 text-[11px] text-gray-100 transition-colors hover:border-emerald-400 hover:text-emerald-300"
+                bind:this={startButton}
+                class="rounded border border-gray-600 px-1.5 py-0.5 text-[11px] text-gray-100 transition-colors hover:border-emerald-400 hover:text-emerald-300 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={captureBlockedElsewhere || captureUnavailable !== ''}
+                title={captureBlockedElsewhere ? 'Another packet capture is already running.' : captureUnavailable || undefined}
                 data-testid="popover-capture-start"
-                on:click={startCapture}
+                on:click={startPopoverCapture}
               >
                 Start
               </button>
             </span>
           {/if}
         </div>
-        {#if captureStatus}
+        {#if ownSession}
           <div
-            class={captureStatusTone === 'error' ? 'text-red-300' : 'text-gray-300'}
+            class={ownSession.status === 'failed' ? 'text-red-300' : 'text-gray-300'}
             data-testid="popover-capture-status"
             role="status"
           >
-            {captureStatus}
+            {#if ownSession.status === 'capturing'}
+              Capturing for {clamp()}s… (keeps running if this closes)
+            {:else}
+              {ownSession.message}
+            {/if}
+          </div>
+        {:else if captureUnavailable}
+          <div class="text-gray-400" data-testid="popover-capture-unavailable" role="status">
+            {captureUnavailable}
+          </div>
+        {:else if captureBlockedElsewhere}
+          <div class="text-gray-400" data-testid="popover-capture-status" role="status">
+            Another capture is running — cancel it first.
           </div>
         {/if}
       </div>

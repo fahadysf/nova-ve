@@ -7,6 +7,7 @@
   import { browser } from '$app/environment';
   import { authStore, checkAuth } from '$lib/stores/auth';
   import ToastStack from '$lib/components/ToastStack.svelte';
+  import CaptureStatusBar from '$lib/components/CaptureStatusBar.svelte';
   import { appearance, applyThemeToDocument, APPEARANCE_STORAGE_KEY } from '$lib/stores/appearance';
 
   onMount(() => {
@@ -38,3 +39,9 @@
 </div>
 
 <ToastStack />
+
+<!-- #436 F6: the packet-capture session outlives the port popover; its
+     progress/Cancel control is rendered here so canvas clicks, Zen mode
+     and popover close cannot discard a running capture. -->
+<CaptureStatusBar />
+

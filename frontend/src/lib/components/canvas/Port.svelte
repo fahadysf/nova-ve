@@ -356,6 +356,26 @@
   onDestroy(() => {
     unsubscribeCurrentNode?.();
   });
+
+  // #436 F14: keyboard entry to the port info popover (and from there to
+  // packet capture) — the port is a real tab stop and Enter/Space toggles
+  // the same popover a click does.
+  function handleKeyDown(event: KeyboardEvent) {
+    if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return;
+    event.preventDefault();
+    if (newConnectionSlot) return;
+    captureAnchorRect();
+    const rect = anchorRect;
+    dispatch('port:click', { nodeId, interfaceIndex, anchorRect: rect });
+    togglePortInfo({
+      kind: 'interface',
+      nodeId,
+      interfaceIndex,
+      anchorRect: rect,
+      interfaceName: renderedInterfaceName,
+      plannedMac: interfaceData.planned_mac ?? null,
+    });
+  }
 </script>
 
 <div
@@ -370,10 +390,11 @@
   data-port-offset={position.offset.toFixed(4)}
   data-port-live-state={liveMac?.state ?? ''}
   role="button"
-  tabindex="-1"
+  tabindex="0"
   aria-label={newConnectionSlot ? `New connection for ${nodeName ?? `node ${nodeId}`}` : `Port ${renderedInterfaceName}`}
   on:mousedown={handleMouseDown}
   on:mouseup={handleMouseUp}
+  on:keydown={handleKeyDown}
   on:contextmenu={handleContextMenu}
   on:mouseenter={handleMouseEnter}
   on:mouseleave={handleMouseLeave}
