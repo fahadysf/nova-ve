@@ -14,7 +14,7 @@
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
   import { apiRequest } from '$lib/api';
   import { toastStore } from '$lib/stores/toasts';
-  import { hostNameFor, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
+  import { hostNameFor, hostNamesStore, primeHostNames } from '$lib/services/cluster';
 
   interface ManagedNode {
     lab_path: string;
@@ -28,6 +28,8 @@
     state: 'running' | 'stopped';
     /** #436 — host the controller placed the node on; absent on local nodes. */
     assigned_host_id?: string | null;
+    /** #436 F13 — controller-resolved display name of the assigned host. */
+    assigned_host_name?: string | null;
     /** #436 — controller-owned observed state (`unknown`, `reserved`, …). */
     runtime_state?: string | null;
     console: string;
@@ -93,17 +95,19 @@
   }
 
   /**
-   * #436 — host label for the column: display name when known, else the id.
-   * The names map is passed in (not read from module state) so the template
-   * re-renders when the session prime lands.
+   * #436 F13 — host label for the column: the controller-resolved name
+   * wins, then the live host-name map (a re-prime re-renders it), then the
+   * raw id.
    */
   function hostLabel(node: ManagedNode, names: ReadonlyMap<string, string>): string {
     if (!node.assigned_host_id) return '\u2014';
-    return names.get(node.assigned_host_id) ?? hostNameFor(node.assigned_host_id) ?? node.assigned_host_id;
+    return node.assigned_host_name?.trim()
+      || names.get(node.assigned_host_id)
+      || (hostNameFor(node.assigned_host_id) ?? node.assigned_host_id);
   }
 
-  // #436 — session-wide host display names.
-  let hostNames: ReadonlyMap<string, string> = new Map();
+  // #436 — live host display names (F13: re-primes re-render).
+  $: hostNames = $hostNamesStore;
 
   // #436 — the host filter matches the displayed label (name or raw id), so
   // it stays consistent with what the operator sees in the column.
@@ -137,10 +141,8 @@
   onMount(() => {
     void refresh();
     autoRefresh = setInterval(() => void refresh(), REFRESH_MS);
-    // #436 — resolve assigned host ids to display names (best-effort).
-    void primeHostNames().then(() => {
-      hostNames = snapshotHostNames();
-    });
+    // #436 — best-effort host-name prime; results flow through the store.
+    void primeHostNames();
   });
 
   onDestroy(() => {

@@ -25,12 +25,17 @@ vi.mock('$lib/services/cluster', async (importOriginal) => {
   };
 });
 
-vi.mock('$lib/api', () => ({
-  apiGetData: vi.fn(),
-  apiRequest: vi.fn(),
-}));
+vi.mock('$lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('$lib/api')>();
+  return {
+    ...actual,
+    apiGetData: vi.fn(),
+    apiRequest: vi.fn(),
+  };
+});
 
 import NodeConfigModalHarness from './NodeConfigModalHarness.svelte';
+import { ApiError } from '$lib/api';
 import type { NodeCatalog, NodeCatalogTemplate, NodeData, PlacementOptions } from '$lib/types';
 
 function makeTemplate(): NodeCatalogTemplate {
@@ -186,7 +191,7 @@ describe('node form placement controls (#436)', () => {
         open: true,
         mode: 'edit',
         catalog: makeCatalog(makeTemplate()),
-        node: makeNode({ placement_host_id: 'host-a', assigned_host_id: 'host-b' }),
+        node: makeNode({ status: 2, placement_host_id: 'host-a', assigned_host_id: 'host-b' }),
       },
     });
 
@@ -233,15 +238,109 @@ describe('node form placement controls (#436)', () => {
     expect((select as HTMLSelectElement).value).toBe('host-zz');
   });
 
-  it('submits Automatic when a legacy node never had the field', async () => {
+  it('submits the three placement states distinctly for a legacy node (F1)', async () => {
     loadPlacementOptions.mockResolvedValue(options());
 
     render(NodeConfigModalHarness, {
       props: { open: true, mode: 'edit', catalog: makeCatalog(makeTemplate()), node: makeNode() },
     });
 
-    await screen.findByTestId('node-config-host');
+    const select = await screen.findByTestId('node-config-host');
+    // An absent field reads as the legacy local default, NOT Automatic.
+    expect((select as HTMLSelectElement).value).toBe('__local_default__');
+    expect(select.querySelector('option[value="__local_default__"]')).toHaveTextContent('Local (default)');
+
+    // Unchanged (e.g. a rename): the field stays absent — a legacy local
+    // node must not silently become Automatic placement.
+    let payload = await submitCreate();
+    expect(payload.payload).not.toHaveProperty('placement_host_id');
+
+    // An explicit change to Automatic writes null.
+    await fireEvent.change(select, { target: { value: '' } });
+    payload = await submitCreate();
+    expect(payload.payload).toMatchObject({ placement_host_id: null });
+
+    // Changing back to Local (default) keeps the field absent.
+    await fireEvent.change(select, { target: { value: '__local_default__' } });
+    payload = await submitCreate();
+    expect(payload.payload).not.toHaveProperty('placement_host_id');
+  });
+
+  it('preserves an explicit null (Automatic) on edit without a user change', async () => {
+    loadPlacementOptions.mockResolvedValue(options());
+
+    render(NodeConfigModalHarness, {
+      props: { open: true, mode: 'edit', catalog: makeCatalog(makeTemplate()), node: makeNode({ placement_host_id: null }) },
+    });
+
+    const select = await screen.findByTestId('node-config-host');
+    expect((select as HTMLSelectElement).value).toBe('');
     const payload = await submitCreate();
     expect(payload.payload).toMatchObject({ placement_host_id: null });
+  });
+
+  it('keeps the control, the chosen pin, and offers a retry on a transient probe failure (F11)', async () => {
+    loadPlacementOptions.mockResolvedValueOnce(options());
+    render(NodeConfigModalHarness, {
+      props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) }
+    });
+
+    const select = await screen.findByTestId('node-config-host');
+    await fireEvent.change(select, { target: { value: 'host-a' } });
+
+    // cpu/ram edits re-run the debounced probe; this one fails transiently.
+    loadPlacementOptions.mockRejectedValueOnce(new ApiError('backend down', { statusCode: 502 }));
+    const cpuInput = screen.getByLabelText('CPU');
+    await fireEvent.input(cpuInput, { target: { value: '2' } });
+    await waitFor(() => expect(loadPlacementOptions).toHaveBeenCalledTimes(2));
+
+    // The control (and the pin) survive; the error shows a Retry.
+    await waitFor(() => expect(screen.getByTestId('node-config-placement-error')).toHaveTextContent('backend down'));
+    expect(screen.getByTestId('node-config-host')).toBeInTheDocument();
+    expect((screen.getByTestId('node-config-host') as HTMLSelectElement).value).toBe('host-a');
+
+    const payload = await submitCreate();
+    expect(payload.payload).toMatchObject({ placement_host_id: 'host-a' });
+
+    // Retry recovers.
+    loadPlacementOptions.mockResolvedValue(options());
+    await fireEvent.click(screen.getByTestId('node-config-placement-retry'));
+    await waitFor(() => expect(screen.queryByTestId('node-config-placement-error')).toBeNull());
+  });
+
+  it('locks the select while the node data pins its host and drops the network-requirements claim (F11)', async () => {
+    loadPlacementOptions.mockResolvedValue(options());
+
+    render(NodeConfigModalHarness, {
+      props: {
+        open: true,
+        mode: 'edit',
+        catalog: makeCatalog(makeTemplate()),
+        node: makeNode({ placement_host_id: 'host-a', assigned_host_id: 'host-b', data_host_id: 'host-b' }),
+      },
+    });
+
+    const select = await screen.findByTestId('node-config-host');
+    await waitFor(() => expect(select).toBeDisabled());
+    expect(screen.getByTestId('node-config-placement-locked')).toHaveTextContent(/Placement is fixed/i);
+    // The placement query does not evaluate network requirements.
+    expect(screen.queryByText(/network requirements/i)).toBeNull();
+  });
+
+  it('labels the assigned host by node status, not any assigned_host_id (F11)', async () => {
+    loadPlacementOptions.mockResolvedValue(options());
+
+    render(NodeConfigModalHarness, {
+      props: {
+        open: true,
+        mode: 'edit',
+        catalog: makeCatalog(makeTemplate()),
+        node: makeNode({ status: 0, assigned_host_id: 'host-b' }),
+      },
+    });
+
+    const note = await screen.findByTestId('node-config-assigned-host');
+    expect(note).toHaveTextContent('Last placed on Host B (stopped).');
+    expect(note).not.toHaveTextContent('Currently running');
   });
 });
