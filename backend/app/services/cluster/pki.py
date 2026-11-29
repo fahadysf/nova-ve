@@ -7,24 +7,50 @@ The controller holds the CA. An agent certificate is valid for server
 authentication only and names exactly its host id; the controller certificate
 is valid for client authentication only. An agent therefore cannot act as a
 client against another agent, and one agent cannot impersonate another.
+
+Keys and certificates are produced by the host's OpenSSL, always with a fixed
+argument list and a private configuration file, never through a shell.
 """
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
-import ipaddress
 import os
+import secrets
+import shutil
 import ssl
+import subprocess
+import tempfile
 from pathlib import Path
-
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 AGENT_DOMAIN = "agent.nova-ve.internal"
 CONTROLLER_NAME = "nova-ve-controller"
+CSR_SUBJECT = "nova-ve-agent"
+
+_CA_DAYS = 3650
+_LEAF_DAYS = 1650
+_MAX_PEM = 8192
+
+# Only what is listed here ends up in a certificate; the system configuration
+# and anything requested by a CSR are ignored.
+_CONFIG = """\
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = {common_name}
+[ca]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,digitalSignature,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+[leaf]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = {usage}
+subjectAltName = DNS:{common_name}
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+"""
 
 
 def agent_server_name(host_id: str) -> str:
@@ -42,43 +68,48 @@ def write_private(path: Path, data: bytes) -> None:
     os.replace(temporary, path)
 
 
-def _name(common_name: str) -> x509.Name:
-    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-
-
-def new_key() -> ec.EllipticCurvePrivateKey:
-    return ec.generate_private_key(ec.SECP256R1())
-
-
-def key_pem(key: ec.EllipticCurvePrivateKey) -> bytes:
-    return key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
+def _openssl(*args: str) -> subprocess.CompletedProcess[bytes]:
+    binary = shutil.which("openssl")
+    if not binary:
+        raise RuntimeError("OpenSSL is required for cluster certificates and was not found.")
+    result = subprocess.run(
+        [binary, *args], capture_output=True, timeout=60, stdin=subprocess.DEVNULL, check=False
     )
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip().splitlines()
+        raise ValueError(f"openssl {args[0]} failed: {detail[-1] if detail else result.returncode}")
+    return result
 
 
-def cert_pem(cert: x509.Certificate) -> bytes:
-    return cert.public_bytes(serialization.Encoding.PEM)
+def _config(directory: Path, common_name: str, usage: str = "serverAuth") -> str:
+    path = directory / "openssl.cnf"
+    path.write_text(_CONFIG.format(common_name=common_name, usage=usage), encoding="ascii")
+    return str(path)
+
+
+def new_key() -> bytes:
+    """A fresh P-256 private key (PEM)."""
+    # Name the curve: some builds otherwise write explicit parameters, which
+    # TLS peers refuse.
+    return _openssl(
+        "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-pkeyopt", "ec_param_enc:named_curve",
+    ).stdout
+
+
+def new_csr(key: bytes) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="nova-ve-pki-") as name:
+        directory = Path(name)
+        write_private(directory / "key.pem", key)
+        return _openssl(
+            "req", "-new", "-sha256", "-key", str(directory / "key.pem"),
+            "-config", _config(directory, CSR_SUBJECT),
+        ).stdout
 
 
 def fingerprint(pem: bytes) -> str:
-    cert = x509.load_pem_x509_certificate(pem)
-    return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
-
-
-def _builder(subject: x509.Name, issuer: x509.Name, public_key, days: int) -> x509.CertificateBuilder:
-    now = dt.datetime.now(dt.timezone.utc)
-    return (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(issuer)
-        .public_key(public_key)
-        .serial_number(x509.random_serial_number())
-        # Tolerate clock skew between freshly installed hosts.
-        .not_valid_before(now - dt.timedelta(days=1))
-        .not_valid_after(now + dt.timedelta(days=days))
-    )
+    """SHA-256 of the certificate's DER encoding."""
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode("ascii").strip())).hexdigest()
 
 
 class ControllerPki:
@@ -94,56 +125,64 @@ class ControllerPki:
     def ensure(self) -> None:
         if not (self.ca_cert_path.exists() and self.ca_key_path.exists()):
             key = new_key()
-            name = _name("nova-ve cluster CA")
-            cert = (
-                _builder(name, name, key.public_key(), 3650)
-                .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-                .add_extension(
-                    x509.KeyUsage(
-                        digital_signature=True, key_cert_sign=True, crl_sign=True,
-                        content_commitment=False, key_encipherment=False,
-                        data_encipherment=False, key_agreement=False,
-                        encipher_only=False, decipher_only=False,
-                    ),
-                    critical=True,
-                )
-                .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
-                .sign(key, hashes.SHA256())
-            )
-            write_private(self.ca_key_path, key_pem(key))
-            write_private(self.ca_cert_path, cert_pem(cert))
+            with tempfile.TemporaryDirectory(prefix="nova-ve-pki-") as name:
+                directory = Path(name)
+                write_private(directory / "ca.key", key)
+                cert = _openssl(
+                    "req", "-new", "-x509", "-sha256", "-key", str(directory / "ca.key"),
+                    "-days", str(_CA_DAYS), "-set_serial", self._serial(),
+                    "-config", _config(directory, "nova-ve cluster CA"), "-extensions", "ca",
+                ).stdout
+            write_private(self.ca_key_path, key)
+            write_private(self.ca_cert_path, cert)
         if not (self.client_cert_path.exists() and self.client_key_path.exists()):
             key = new_key()
-            cert = self._issue(CONTROLLER_NAME, key.public_key(), ExtendedKeyUsageOID.CLIENT_AUTH)
-            write_private(self.client_key_path, key_pem(key))
+            cert = self._issue(new_csr(key), CONTROLLER_NAME, "clientAuth")
+            write_private(self.client_key_path, key)
             write_private(self.client_cert_path, cert)
 
-    def _issue(self, common_name: str, public_key, usage) -> bytes:
-        ca = x509.load_pem_x509_certificate(self.ca_cert_path.read_bytes())
-        ca_key = serialization.load_pem_private_key(self.ca_key_path.read_bytes(), password=None)
-        builder = (
-            _builder(_name(common_name), ca.subject, public_key, 825 * 2)
-            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
-            .add_extension(x509.SubjectAlternativeName([x509.DNSName(common_name)]), critical=False)
-            .add_extension(
-                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
-                critical=False,
-            )
-        )
-        return cert_pem(builder.sign(ca_key, hashes.SHA256()))
+    @staticmethod
+    def _serial() -> str:
+        return f"0x{secrets.randbits(127) | 1 << 126:x}"
+
+    def _issue(self, csr: bytes, common_name: str, usage: str) -> bytes:
+        with tempfile.TemporaryDirectory(prefix="nova-ve-pki-") as name:
+            directory = Path(name)
+            request = directory / "request.csr"
+            request.write_bytes(csr)
+            return _openssl(
+                "x509", "-req", "-sha256", "-in", str(request),
+                "-CA", str(self.ca_cert_path), "-CAkey", str(self.ca_key_path),
+                "-set_serial", self._serial(), "-days", str(_LEAF_DAYS),
+                "-extfile", _config(directory, common_name, usage), "-extensions", "leaf",
+            ).stdout
 
     def ca_pem(self) -> bytes:
         self.ensure()
         return self.ca_cert_path.read_bytes()
 
     def sign_agent(self, csr_pem: bytes, host_id: str) -> bytes:
-        """Sign an agent CSR. Only the public key is taken from the request."""
+        """Sign an agent CSR for ``host_id``.
+
+        The request contributes its public key. Its subject must be the fixed
+        agent subject, so a requester cannot choose any name, and requested
+        extensions are never copied.
+        """
         self.ensure()
-        csr = x509.load_pem_x509_csr(csr_pem)
-        if not csr.is_signature_valid:
-            raise ValueError("certificate request signature is invalid")
-        return self._issue(agent_server_name(host_id), csr.public_key(), ExtendedKeyUsageOID.SERVER_AUTH)
+        if len(csr_pem) > _MAX_PEM or csr_pem.count(b"-----BEGIN") != 1:
+            raise ValueError("certificate request is not a single PEM request")
+        with tempfile.TemporaryDirectory(prefix="nova-ve-pki-") as name:
+            directory = Path(name)
+            request = directory / "request.csr"
+            request.write_bytes(csr_pem)
+            subject = _openssl(
+                "req", "-in", str(request), "-noout", "-subject", "-nameopt", "RFC2253",
+                "-config", _config(directory, CSR_SUBJECT),
+            ).stdout.decode(errors="replace").strip()
+        if subject.replace("subject=", "", 1).strip() != f"CN={CSR_SUBJECT}":
+            raise ValueError("certificate request has an unexpected subject")
+        # Signing fails unless the request's self-signature verifies.
+        return self._issue(csr_pem, agent_server_name(host_id), "serverAuth")
 
     def client_context(self) -> ssl.SSLContext:
         self.ensure()
@@ -151,12 +190,3 @@ class ControllerPki:
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(self.client_cert_path, self.client_key_path)
         return context
-
-
-def new_csr(key: ec.EllipticCurvePrivateKey) -> bytes:
-    csr = (
-        x509.CertificateSigningRequestBuilder()
-        .subject_name(_name("nova-ve-agent"))
-        .sign(key, hashes.SHA256())
-    )
-    return csr.public_bytes(serialization.Encoding.PEM)

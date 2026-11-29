@@ -103,7 +103,7 @@ def enroll(args: argparse.Namespace, *, transport: httpx.BaseTransport | None = 
         "port": args.port,
         "tunnel_port": args.tunnel_port,
     }
-    pki.write_private(directory / "agent.key", pki.key_pem(private))
+    pki.write_private(directory / "agent.key", private)
     pki.write_private(directory / "agent.crt", data["certificate"].encode())
     pki.write_private(directory / "ca.crt", ca)
     pki.write_private(directory / "config.json", json.dumps(config).encode())

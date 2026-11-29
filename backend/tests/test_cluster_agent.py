@@ -142,7 +142,7 @@ class _Server:
 
 def _issue(directory, authority, host_id):
     key = pki.new_key()
-    pki.write_private(directory / "agent.key", pki.key_pem(key))
+    pki.write_private(directory / "agent.key", key)
     pki.write_private(directory / "agent.crt", authority.sign_agent(pki.new_csr(key), host_id))
     pki.write_private(directory / "ca.crt", authority.ca_pem())
 

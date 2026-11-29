@@ -8,7 +8,9 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import create_engine
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 import app.services as services_package
@@ -135,6 +137,48 @@ class FakeHost:
         }
 
 
+class AsyncFacade:
+    """The ``AsyncSession`` calls the cluster code makes, over a real SQL
+    session on the standard library's SQLite driver."""
+
+    def __init__(self, engine):
+        self._session = Session(engine, expire_on_commit=False, autoflush=False)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        self._session.close()
+
+    def add(self, row):
+        self._session.add(row)
+
+    async def get(self, *args):
+        return self._session.get(*args)
+
+    async def execute(self, statement):
+        result = self._session.execute(statement)
+        # Like AsyncSession, hand back buffered rows.
+        if isinstance(result, CursorResult) and not result.returns_rows:
+            return result
+        return result.freeze()()
+
+    async def delete(self, row):
+        self._session.delete(row)
+
+    async def commit(self):
+        self._session.commit()
+
+    async def rollback(self):
+        self._session.rollback()
+
+    async def refresh(self, row):
+        self._session.refresh(row)
+
+    async def close(self):
+        self._session.close()
+
+
 def fake_network_module():
     """The published contract of ``app.services.cluster_network``."""
 
@@ -190,13 +234,8 @@ def cluster_env(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "app.services.cluster_network", module)
     monkeypatch.setattr(services_package, "cluster_network", module, raising=False)
 
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'db.sqlite'}", poolclass=NullPool)
-
-    async def create():
-        async with engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all)
-
-    asyncio.run(create())
+    engine = create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}", poolclass=NullPool)
+    Base.metadata.create_all(engine)
     hosts = {}
 
     def factory(host):
@@ -204,7 +243,7 @@ def cluster_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cluster_registry, "agent_factory", factory)
     env = SimpleNamespace(
-        settings=settings, sessions=async_sessionmaker(engine, expire_on_commit=False, autoflush=False),
+        settings=settings, sessions=lambda: AsyncFacade(engine),
         hosts=hosts, tmp=tmp_path,
     )
     yield env
