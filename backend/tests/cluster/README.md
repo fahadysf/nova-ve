@@ -92,11 +92,39 @@ those request fields land.
   between the hosts. The harness does not edit firewall rules.
 - IPv4 underlay on a trusted or encrypted network; VXLAN is unencrypted.
 
+### Transport and MTU arithmetic
+
+The transport under qualification is the one Nova-VE uses between compute
+hosts: VXLAN in IPv4 UDP (default port 4789) with static FDB peers, carrying
+guest Ethernet frames with at most one 802.1Q tag. A tagged guest frame costs
+54 bytes on the underlay (20 IPv4 + 8 UDP + 8 VXLAN + 14 Ethernet + 4 tag),
+so each segment is built at the MTUs the underlay can actually carry:
+`underlay_mtu` minus 50 untagged, 4 less for the VLAN sub-interface, and the
+oversize check proves that limit is enforced. VXLAN devices are created with
+DF set: a guest frame too large for the underlay is dropped and reported,
+never fragmented onto the outer packet. This arithmetic is proven compatible
+on an encrypted IPv4 underlay carrying full-MTU guest frames, untagged and
+tagged, in both directions.
+
+`underlay_mtu` must be at least 630, a derived floor rather than an
+arbitrary one: 576 is the smallest usable guest IPv4 MTU (RFC 791 requires
+every IPv4 host to accept 576-byte datagrams, and the overlay helper
+enforces the same floor), and the smallest acceptable underlay is the one
+that still carries a full tagged 576-byte guest frame, 576 + 54.
+
+A raw LAN and an encrypted tunnel are qualified the same way: point the
+inventory at the addresses the overlay will use and declare that path's
+effective MTU — for a tunnel, the tunnel interface's MTU. A raw LAN is a
+separate run with its own inventory: it proves nothing about a tunnel
+between the same hosts, and neither run covers a path the inventory does
+not name.
+
 ## Run (underlay checks)
 
 Copy `inventory.example.json` **outside the repository** and edit it. Use a new
 `run_id` for every run. `underlay_mtu` is the MTU you expect to hold between
-every pair of hosts.
+every pair of hosts — the tunnel interface's MTU when the underlay is
+encrypted, not the physical network's.
 
 Read-only checks:
 

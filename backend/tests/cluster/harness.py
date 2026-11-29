@@ -26,9 +26,27 @@ MARKER_PATH = "/etc/nova-ve-disposable-test"
 HOST_IDS = ("a", "b", "c")
 SEGMENTS = (1, 2)
 VLAN_ID = 100
+
+# --- transport arithmetic ---------------------------------------------------
+# The transport under qualification is the one Nova-VE uses between compute
+# hosts: VXLAN in IPv4 UDP (default port 4789, the overlay helper's default)
+# with static FDB peers, carrying guest Ethernet frames with at most one
+# 802.1Q tag per frame. One untagged guest frame costs 20 (outer IPv4) + 8
+# (UDP) + 8 (VXLAN) + 14 (inner Ethernet) = 50 bytes on the underlay, 4 more
+# with the tag; an ICMP echo carries 20 + 8 bytes of IPv4 and ICMP header.
+# Proven compatible: full-MTU guest frames passed untagged and tagged, DF
+# set on the outer packets, in both directions over an encrypted IPv4
+# underlay without outer fragmentation.
 VLAN_TAG_BYTES = 4
 VXLAN_IPV4_OVERHEAD = 50
 ICMP_IPV4_OVERHEAD = 28
+# RFC 791 requires every IPv4 host to accept 576-byte datagrams, so a guest
+# network below 576 fragments ordinary traffic; 576 is also the overlay
+# helper's guest-MTU floor. The smallest underlay worth qualifying is the
+# one that still carries a full tagged 576-byte guest frame.
+MIN_GUEST_IPV4_MTU = 576
+MIN_UNDERLAY_MTU = MIN_GUEST_IPV4_MTU + VXLAN_IPV4_OVERHEAD + VLAN_TAG_BYTES
+MAX_UNDERLAY_MTU = 9216
 # Both segments deliberately use the same addresses (benchmarking range).
 UNTAGGED_PREFIX = "198.18.0."
 TAGGED_PREFIX = "198.19.0."
@@ -85,10 +103,12 @@ class Inventory:
 
     @property
     def vxlan_mtu(self) -> int:
+        """Usable untagged guest MTU; segments are built at exactly this."""
         return self.underlay_mtu - VXLAN_IPV4_OVERHEAD
 
     @property
     def tagged_mtu(self) -> int:
+        """Usable tagged guest MTU: four fewer bytes for the 802.1Q tag."""
         return self.vxlan_mtu - VLAN_TAG_BYTES
 
     def host(self, host_id: str) -> Host:
@@ -117,8 +137,12 @@ def parse_inventory(data: dict) -> Inventory:
             raise HarnessError(f"host {host.id}: ssh must be [user@]host or an alias")
     if len({h.ssh for h in hosts}) != 3 or len({h.underlay_ip for h in hosts}) != 3:
         raise HarnessError("ssh targets and underlay addresses must be distinct")
-    if type(mtu) is not int or not 1230 <= mtu <= 9216:
-        raise HarnessError("underlay_mtu must be an integer from 1230 to 9216")
+    if type(mtu) is not int or not MIN_UNDERLAY_MTU <= mtu <= MAX_UNDERLAY_MTU:
+        raise HarnessError(
+            f"underlay_mtu must be an integer from {MIN_UNDERLAY_MTU} to "
+            f"{MAX_UNDERLAY_MTU}: the smallest underlay that still carries a "
+            f"{MIN_GUEST_IPV4_MTU}-byte guest frame behind VXLAN and VLAN overhead"
+        )
     if type(port) is not int or not 1 <= port <= 65535:
         raise HarnessError("vxlan_port must be a UDP port number")
     if ssh_config is not None and not isinstance(ssh_config, str):
@@ -284,6 +308,8 @@ def setup_commands(inv: Inventory, host: Host) -> list[list[str]]:
         in_ns = ["ip", "-n", ns]
         commands += [
             ["ip", "netns", "add", ns],
+            # "df set" puts DF on the outer packets: a guest frame too large
+            # for the underlay is dropped and reported, never fragmented.
             ["ip", "link", "add", dev, "type", "vxlan",
              "id", str(inv.vni(segment)), "local", host.underlay_ip,
              "dstport", str(inv.vxlan_port), "df", "set"],

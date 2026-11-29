@@ -64,6 +64,31 @@ def test_unsafe_inventory_is_rejected(changes):
         inventory(**changes)
 
 
+def test_underlay_mtu_minimum_is_derived_from_the_guest_ipv4_floor():
+    assert harness.MIN_UNDERLAY_MTU == (
+        harness.MIN_GUEST_IPV4_MTU + harness.VXLAN_IPV4_OVERHEAD + harness.VLAN_TAG_BYTES
+    )
+    # At the minimum the tagged guest network still carries the full
+    # 576-byte IPv4 floor unfragmented.
+    smallest = inventory(underlay_mtu=harness.MIN_UNDERLAY_MTU)
+    assert smallest.tagged_mtu == harness.MIN_GUEST_IPV4_MTU
+
+
+@pytest.mark.parametrize(
+    "mtu", [harness.MIN_UNDERLAY_MTU - 1, harness.MIN_GUEST_IPV4_MTU]
+)
+def test_underlay_mtu_below_the_derived_minimum_is_rejected(mtu):
+    with pytest.raises(harness.HarnessError, match="underlay_mtu"):
+        inventory(underlay_mtu=mtu)
+
+
+@pytest.mark.parametrize("mtu", [harness.MIN_UNDERLAY_MTU, 900, 1220])
+def test_underlay_mtu_from_the_derived_minimum_up_is_accepted(mtu):
+    # 900 and an encrypted-underlay 1220 were both refused by the earlier
+    # arbitrary 1230 floor, which qualified no tunnel MTU below it.
+    assert inventory(underlay_mtu=mtu).underlay_mtu == mtu
+
+
 def test_generated_names_fit_linux_limits_and_depend_on_run_id():
     first, second = inventory(), inventory(run_id="another-run")
     for segment in harness.SEGMENTS:
