@@ -240,7 +240,13 @@
                     </td>
                     <td class="px-3 py-2.5 text-[12px] text-gray-400">{describeAge(host.last_seen)}</td>
                     <td class="px-3 py-2.5 text-[12px] text-gray-300">
-                      {resources?.running_nodes ?? '—'}{#if staleness !== 'fresh'}<span class="ml-1 text-[10px] text-amber-300" title="Sample missing or stale — not counted in totals">({staleness})</span>{/if}
+                      <!-- F9 — a stale/missing sample is unknown, never a real
+                           zero (unreachable hosts have their inventory cleared). -->
+                      {#if staleness === 'fresh'}
+                        {resources?.running_nodes ?? '—'}
+                      {:else}
+                        <span class="text-[10px] text-amber-300" title="Sample missing or stale — not counted in totals">unknown ({staleness})</span>
+                      {/if}
                     </td>
                     <td class="px-3 py-2.5 text-[12px] text-gray-300">
                       {resources?.cpu_percent != null ? `${Math.round(resources.cpu_percent)}%` : '—'}

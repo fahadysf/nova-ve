@@ -244,7 +244,7 @@
               <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Cluster (read-only)</div>
               <dl class="mt-3 space-y-2">
                 {#each [
-                  ['Clustering', cluster.cluster_enabled === false ? 'disabled' : 'enabled'],
+                  ['Clustering', cluster.cluster_enabled === false ? 'single host' : 'multi-host'],
                   ['Hosts enrolled', String(cluster.hosts?.length ?? 0)],
                   ['Release limit', cluster.limit ? `up to ${cluster.limit} hosts` : 'unknown'],
                   ['Drained hosts', String((cluster.hosts ?? []).filter((host) => host.drained === true).length)]
