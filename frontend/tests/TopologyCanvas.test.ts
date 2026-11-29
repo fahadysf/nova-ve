@@ -122,6 +122,7 @@ import { apiRequest } from '$lib/api';
 import { infoPanels } from '$lib/stores/infoPanels';
 import { labState } from '$lib/stores/labState';
 import { toastStore } from '$lib/stores/toasts';
+import { appearance } from '$lib/stores/appearance';
 import { tick } from 'svelte';
 
 function makeNode(
@@ -1235,8 +1236,10 @@ describe('TopologyCanvas hover focus (#275)', () => {
       source.indexOf('.canvas-minimap svg', source.indexOf('@keyframes nv-focus-pulse'))
     );
 
-    expect(pulseStyles).toContain('outline-color: #c0c0c0');
-    expect(pulseStyles).toContain('outline-color: #606060');
+    // #421: the pulse reads tokens whose Dark values are the historical literals.
+    expect(pulseStyles).toContain('outline-color: var(--focus-pulse-strong)');
+    expect(pulseStyles).toContain('outline-color: var(--focus-pulse-soft)');
+    expect(pulseStyles).toContain('outline: 2px solid var(--focus-pulse-strong)');
     expect(pulseStyles).toContain('animation: nv-focus-pulse 2s ease-in-out infinite');
     expect(pulseStyles).not.toContain("[data-testid='node-icon-container']");
   });
@@ -1568,5 +1571,120 @@ describe('TopologyCanvas link creation adopts the create response (#306)', () =>
     // The optimistic line stays until the snapshot lands, so the link does
     // not blink out while the lab reloads.
     expect(edgeIds()).toEqual([expect.stringMatching(/^link:tmp_/)]);
+  });
+});
+
+describe('TopologyCanvas theme artwork (#421)', () => {
+  const apiMock = vi.mocked(apiRequest);
+  const hotplug = { hotplug: true, max_nics: 8, machine: 'q35' as const };
+  const themeCatalog: NodeCatalog = {
+    templates: [
+      {
+        key: 'vyos', type: 'qemu', name: 'VyOS', description: '',
+        defaults: { type: 'qemu', template: 'vyos', image: 'vyos-1.4', icon_type: 'router', icon: 'Router.png', cpu: 1, ram: 1024, ethernet: 4, console_type: 'telnet', delay: 0, cpulimit: 1, extras: {} },
+        images: [{ image: 'vyos-1.4', name: 'vyos-1.4' }],
+        icon_options: ['Router.png'],
+      }
+    ],
+    icon_options: ['Router.png'],
+    icon_assets: ['Router.png', 'custom.png'],
+    create_fields: [],
+    edit_fields: [],
+    runtime_editability: { always: [], stopped_only: [], immutable: [] },
+  };
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    appearance.reload();
+    appearance.preview(null);
+    apiMock.mockImplementation(async (path: string) =>
+      path.endsWith('/node-catalog') ? { data: themeCatalog } : { data: {} }
+    );
+  });
+
+  afterEach(() => {
+    appearance.preview(null);
+  });
+
+  type IconSummary = { id: string; glyph: string | null; sources: number };
+  const icons = () =>
+    JSON.parse(screen.getByTestId('svelte-flow-mock').getAttribute('data-flow-icons') ?? '[]') as IconSummary[];
+  const nodeIds = () =>
+    (JSON.parse(screen.getByTestId('svelte-flow-mock').getAttribute('data-flow-nodes') ?? '[]') as Array<{ id: string }>).map((node) => node.id);
+
+  it('re-projects only the artwork when the rendered theme changes', async () => {
+    // An empty node icon means "use template default": the theme choice applies.
+    const inherited = makeNode(1, 'edge-a', 0, hotplug, 2);
+    inherited.icon = '';
+    renderCanvas({ '1': inherited });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith('/labs/lab-hotplug/node-catalog', expect.anything()));
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node1', glyph: 'server', sources: 1 }]));
+    const before = nodeIds();
+
+    appearance.preview({ id: '', name: 'Shield', appearance: 'dark', iconPack: 'network', templateIcons: { 'qemu:vyos': 'glyph:shield' } });
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node1', glyph: 'shield', sources: 0 }]));
+
+    appearance.preview({ id: '', name: 'Hardware', appearance: 'light', iconPack: 'hardware', templateIcons: {} });
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node1', glyph: 'cpu', sources: 1 }]));
+
+    appearance.preview(null);
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node1', glyph: 'server', sources: 1 }]));
+    expect(nodeIds()).toEqual(before);
+  });
+
+  it('keeps explicit per-node artwork above the theme template choice', async () => {
+    const explicit = makeNode(2, 'edge-b', 0, hotplug, 2);
+    explicit.icon = 'custom.png';
+    renderCanvas({ '2': explicit });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith('/labs/lab-hotplug/node-catalog', expect.anything()));
+    // Explicit artwork first, template default as the load-error fallback.
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node2', glyph: 'server', sources: 2 }]));
+
+    appearance.activate('light');
+    appearance.preview({ id: '', name: 'Shield', appearance: 'dark', iconPack: 'network', templateIcons: { 'qemu:vyos': 'glyph:shield' } });
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node2', glyph: 'shield', sources: 1 }]));
+  });
+
+  it('replays a theme change made during a node drag when the drag ends', async () => {
+    const inherited = makeNode(3, 'edge-c', 0, hotplug, 2);
+    inherited.icon = '';
+    renderCanvas({ '3': inherited });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith('/labs/lab-hotplug/node-catalog', expect.anything()));
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node3', glyph: 'server', sources: 1 }]));
+    const flow = screen.getByTestId('svelte-flow-mock');
+    const publications = Number(flow.getAttribute('data-node-publications'));
+    await fireEvent(flow, new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodedragstart', detail: {} },
+    }));
+
+    // The theme changes mid-drag: the nodes stay untouched until the drag ends.
+    appearance.preview({ id: '', name: 'Shield', appearance: 'dark', iconPack: 'network', templateIcons: { 'qemu:vyos': 'glyph:shield' } });
+    await tick();
+    await tick();
+    expect(icons()).toEqual([{ id: 'node3', glyph: 'server', sources: 1 }]);
+    expect(Number(flow.getAttribute('data-node-publications'))).toBe(publications);
+
+    // Drag ends without any lab-data change — the artwork must still follow.
+    await fireEvent(flow, new CustomEvent('mock-flow-event', {
+      detail: {
+        type: 'nodedragstop',
+        detail: { targetNode: { id: 'node3', position: { x: inherited.left, y: inherited.top } } },
+      },
+    }));
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node3', glyph: 'shield', sources: 0 }]));
+
+    // A drag with no theme change does not republish the artwork layer.
+    const settled = Number(flow.getAttribute('data-node-publications'));
+    await fireEvent(flow, new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodedragstart', detail: {} },
+    }));
+    await fireEvent(flow, new CustomEvent('mock-flow-event', {
+      detail: {
+        type: 'nodedragstop',
+        detail: { targetNode: { id: 'node3', position: { x: inherited.left, y: inherited.top } } },
+      },
+    }));
+    await tick();
+    expect(Number(flow.getAttribute('data-node-publications'))).toBe(settled);
   });
 });

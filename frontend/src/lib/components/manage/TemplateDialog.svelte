@@ -463,7 +463,7 @@
         <div class="flex justify-end gap-2">
           <button type="button" class="rounded-lg border border-gray-700 px-4 py-2 text-xs text-gray-300 transition hover:bg-gray-800 disabled:opacity-50"
             disabled={saving} on:click={() => dispatch('close')}>Cancel</button>
-          <button type="submit" class="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
+          <button type="submit" class="rounded-lg bg-[var(--primary-action)] px-4 py-2 text-xs font-medium text-white transition hover:bg-[var(--primary-action-hover)] disabled:opacity-50"
             disabled={saving || Boolean(namingError) || !Object.keys(edit).length} data-testid="template-dialog-save">
             {saving ? 'Saving…' : 'Save template'}
           </button>

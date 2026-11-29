@@ -1343,7 +1343,7 @@
               title="Launch consoles in desktop apps via telnet://, vnc:// or rdp:// links. The OS needs a client registered for the scheme; the first click shows the browser's allow prompt."
               class={`inline-flex items-center justify-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] uppercase tracking-[0.18em] transition ${
                 $externalConsoleStore === 'on'
-                  ? 'border-blue-500/60 bg-blue-500/20 text-white'
+                  ? 'border-blue-500/60 bg-blue-500/20 text-[color:var(--fg-on-accent-soft)]'
                   : 'border-gray-800 bg-gray-900/80 text-gray-400 hover:text-white'
               }`}
               on:click={() => externalConsoleStore.toggle()}
@@ -1357,7 +1357,7 @@
             <div class="inline-flex items-center rounded-md border border-gray-800 bg-gray-900/80 p-0.5">
               <button
                 type="button"
-                class={`rounded px-2 py-0.5 text-[10px] uppercase tracking-[0.18em] transition ${consoleMode === 'tabbed' ? 'bg-blue-500/20 text-white' : 'text-gray-400 hover:text-white'}`}
+                class={`rounded px-2 py-0.5 text-[10px] uppercase tracking-[0.18em] transition ${consoleMode === 'tabbed' ? 'bg-blue-500/20 text-[color:var(--fg-on-accent-soft)]' : 'text-gray-400 hover:text-white'}`}
                 aria-pressed={consoleMode === 'tabbed'}
                 on:click={() => setConsoleMode('tabbed')}
               >
@@ -1365,7 +1365,7 @@
               </button>
               <button
                 type="button"
-                class={`rounded px-2 py-0.5 text-[10px] uppercase tracking-[0.18em] transition ${consoleMode === 'floating' ? 'bg-blue-500/20 text-white' : 'text-gray-400 hover:text-white'}`}
+                class={`rounded px-2 py-0.5 text-[10px] uppercase tracking-[0.18em] transition ${consoleMode === 'floating' ? 'bg-blue-500/20 text-[color:var(--fg-on-accent-soft)]' : 'text-gray-400 hover:text-white'}`}
                 aria-pressed={consoleMode === 'floating'}
                 on:click={() => setConsoleMode('floating')}
               >
@@ -1576,7 +1576,7 @@
             <div class="flex min-h-0 flex-1 flex-col bg-gray-950">
               <div class="flex items-center gap-1 border-b border-gray-800 bg-gray-950/90 px-3 py-1">
                 {#each consoleWorkspace.tabs as tab (tab.id)}
-                  <div class={`flex items-center gap-0.5 rounded-md border ${tab.id === consoleWorkspace.activeTabId ? 'border-blue-500 bg-blue-500/10 text-white' : 'border-gray-700 bg-gray-900 text-gray-300 hover:border-blue-500 hover:text-white'}`}>
+                  <div class={`flex items-center gap-0.5 rounded-md border ${tab.id === consoleWorkspace.activeTabId ? 'border-blue-500 bg-blue-500/10 text-[color:var(--fg-on-accent-soft)]' : 'border-gray-700 bg-gray-900 text-gray-300 hover:border-blue-500 hover:text-white'}`}>
                     <button
                       type="button"
                       class="px-2 py-0.5 text-[10px] uppercase tracking-[0.18em]"

@@ -399,9 +399,9 @@
 
   function fieldClass(error: string | undefined, locked: boolean): string {
     const base = 'w-full rounded-xl border bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:ring-1';
-    if (error) return `${base} border-red-500/60 focus:ring-red-500/30`;
+    if (error) return `${base} border-[color:var(--border-error)] focus:ring-[color:var(--focus-ring-error)]`;
     if (locked) return `${base} border-dashed border-slate-800 text-slate-400 focus:ring-slate-600/40`;
-    return `${base} border-slate-800 focus:border-blue-500/40 focus:ring-blue-500/30`;
+    return `${base} border-slate-800 focus:border-[color:var(--focus-border)] focus:ring-[color:var(--focus-ring)]`;
   }
 
   async function focusName() {
@@ -620,7 +620,7 @@
             bind:this={nameInputEl}
             bind:value={name}
             type="text"
-            class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-blue-500/40 focus:ring-1 focus:ring-blue-500/30"
+            class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-[color:var(--focus-border)] focus:ring-1 focus:ring-[color:var(--focus-ring)]"
             placeholder="net-1"
             data-testid="network-name-input"
           />
@@ -631,7 +631,7 @@
           <span class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Type</span>
           <select
             bind:value={type}
-            class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-blue-500/40 focus:ring-1 focus:ring-blue-500/30"
+            class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-[color:var(--focus-border)] focus:ring-1 focus:ring-[color:var(--focus-ring)]"
             data-testid="network-type-select"
           >
             {#each TYPE_OPTIONS as option}
@@ -680,7 +680,7 @@
                 {:else}
                   <select
                     bind:value={selectedNatCloudId}
-                    class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-blue-500/40 focus:ring-1 focus:ring-blue-500/30"
+                    class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-[color:var(--focus-border)] focus:ring-1 focus:ring-[color:var(--focus-ring)]"
                     data-testid="network-nat-cloud-select"
                   >
                     {#each reusableNatClouds as cloud}
@@ -1039,7 +1039,7 @@
               {:else}
                 <select
                   bind:value={selectedSharedId}
-                  class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-blue-500/40 focus:ring-1 focus:ring-blue-500/30"
+                  class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-[color:var(--focus-border)] focus:ring-1 focus:ring-[color:var(--focus-ring)]"
                   data-testid="network-shared-select"
                 >
                   {#each sharedNetworks as entry}
@@ -1080,7 +1080,7 @@
               {:else}
                 <select
                   bind:value={selectedHostBridge}
-                  class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-blue-500/40 focus:ring-1 focus:ring-blue-500/30"
+                  class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-[color:var(--focus-border)] focus:ring-1 focus:ring-[color:var(--focus-ring)]"
                   data-testid="network-host-bridge-select"
                 >
                   {#each hostBridges as bridge}

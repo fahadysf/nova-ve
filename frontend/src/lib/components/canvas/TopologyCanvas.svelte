@@ -45,7 +45,8 @@
   import '@xyflow/svelte/dist/style.css';
   import { apiGetBlob, apiRequest, ApiError } from '$lib/api';
   import { anchoredMenu } from '$lib/services/menuPlacement';
-  import { nodeIconSources } from '$lib/services/nodeIcons';
+  import { resolveNodeIcon } from '$lib/services/nodeIcons';
+  import { appearance, type SavedTheme } from '$lib/stores/appearance';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
   import NetworkNode from '$lib/components/canvas/NetworkNode.svelte';
@@ -426,10 +427,12 @@
   /** Networks whose right-click DHCP change is in flight (#325). */
   let dhcpPending: Record<number, boolean> = {};
 
+  // #421: minimap node colors read the palette tokens (Dark values are the
+  // historical literals); MinimapNode applies them as an inline `fill`.
   const nodeColor = (node: Node) => {
-    if (node.type === 'network') return '#3b82f6';
-    if (node.data?.status === 2) return '#10b981';
-    return '#4b5563';
+    if (node.type === 'network') return 'var(--status-network-dot)';
+    if (node.data?.status === 2) return 'var(--status-running-dot)';
+    return 'rgb(var(--gray-600-rgb))';
   };
 
   function deepClone<T>(value: T): T {
@@ -1036,7 +1039,9 @@
 
   function projectNodeIcons(flowNodes: Node[]): Node[] {
     const iconAssets = new Set(nodeCatalog?.icon_assets);
-    if (iconAssets.size === 0) return flowNodes;
+    // #421: artwork follows the theme being rendered — the active theme or
+    // the draft previewed from Appearance settings.
+    const theme = get(appearance).effectiveTheme;
     const templateIcons = new Map(
       nodeCatalog?.templates.map((template) => [
         `${template.type}:${template.key}`,
@@ -1046,10 +1051,37 @@
     return flowNodes.map((flowNode) => {
       const node = flowNode.type === 'device' ? $labState.nodes[String(flowNode.data.nodeId)] : undefined;
       if (!node) return flowNode;
-      const templateIcon = templateIcons.get(`${node.type}:${node.template}`);
-      const iconSources = nodeIconSources(node.icon, templateIcon, iconAssets);
-      return { ...flowNode, data: { ...flowNode.data, iconSources } };
+      const templateKey = `${node.type}:${node.template}`;
+      const { sources, fallbackGlyph } = resolveNodeIcon({
+        nodeIcon: node.icon,
+        templateKey,
+        templateIcon: templateIcons.get(templateKey),
+        type: node.type,
+        theme,
+        assets: iconAssets
+      });
+      return { ...flowNode, data: { ...flowNode.data, iconSources: sources, fallbackGlyph } };
     });
+  }
+
+  // #421: a theme change only touches the artwork layer — card geometry,
+  // selection and handles are untouched. During a node drag the nodes are
+  // left alone and the change is replayed when the drag ends or is
+  // cancelled, even when the lab data itself did not change.
+  let iconThemeChangedDuringDrag = false;
+  $: applyIconThemeChange($appearance.effectiveTheme);
+  function applyIconThemeChange(_theme: SavedTheme) {
+    if (activeNodeDrag) {
+      iconThemeChangedDuringDrag = true;
+      return;
+    }
+    nodesStore.update(projectNodeIcons);
+  }
+  $: replayIconThemeChange(!!activeNodeDrag);
+  function replayIconThemeChange(dragging: boolean) {
+    if (dragging || !iconThemeChangedDuringDrag) return;
+    iconThemeChangedDuringDrag = false;
+    nodesStore.update(projectNodeIcons);
   }
 
   function handleCardLifecycle(nodeId: number, action: LabNodeAction) {
@@ -2583,7 +2615,7 @@
       closeAddMenu();
     }}
   >
-    <Background patternColor="#374151" gap={20} />
+    <Background patternColor="var(--canvas-grid)" gap={20} />
     <!-- #273: the minimap starts collapsed to a small floating box (same
          style as the top-right legend). Expanding swaps the minimap INTO
          that corner spot — the box is replaced by the minimap itself,
@@ -2593,7 +2625,7 @@
       <div class="canvas-minimap-anchor" data-testid="minimap-frame">
         <MiniMap
           nodeColor={nodeColor}
-          maskColor="rgba(17, 24, 39, 0.7)"
+          maskColor="var(--overlay)"
           class="canvas-minimap"
         />
         <button
@@ -3294,8 +3326,8 @@
   :global(.canvas-minimap) {
     overflow: hidden;
     border-radius: 0.75rem;
-    border: 1px solid rgb(55 65 81 / 1);
-    background: rgb(17 24 39 / 0.92);
+    border: 1px solid var(--border-default);
+    background: rgb(var(--gray-900-rgb) / 0.92);
     box-shadow: 0 20px 40px -20px rgb(0 0 0 / 0.65);
   }
 
@@ -3331,17 +3363,17 @@
     height: 1.15rem;
     width: 1.15rem;
     border-radius: 0.375rem;
-    border: 1px solid rgb(55 65 81 / 1);
-    background: rgb(17 24 39 / 0.92);
-    color: rgb(209 213 219 / 1);
+    border: 1px solid var(--border-default);
+    background: rgb(var(--gray-900-rgb) / 0.92);
+    color: rgb(var(--gray-300-rgb));
     transition:
       color 120ms,
       border-color 120ms;
   }
 
   :global(.canvas-minimap-minimize:hover) {
-    color: rgb(255 255 255 / 1);
-    border-color: rgb(96 165 250 / 1);
+    color: var(--fg-on-accent);
+    border-color: var(--accent-hover);
   }
 
   /* #275 (revision): hover focus pulses only the related set's outer card
@@ -3351,16 +3383,16 @@
     @keyframes nv-focus-pulse {
       0%,
       100% {
-        outline-color: #c0c0c0;
+        outline-color: var(--focus-pulse-strong);
       }
       50% {
-        outline-color: #606060;
+        outline-color: var(--focus-pulse-soft);
       }
     }
   }
 
   :global(.svelte-flow__node.nv-focus-pulse) :global(.nb-card) {
-    outline: 2px solid #c0c0c0;
+    outline: 2px solid var(--focus-pulse-strong);
     outline-offset: 2px;
     animation: nv-focus-pulse 2s ease-in-out infinite;
   }
@@ -3387,10 +3419,10 @@
     font-size: 0.7rem;
     letter-spacing: 0.05em;
     text-transform: uppercase;
-    color: rgb(229 231 235);
+    color: rgb(var(--gray-200-rgb));
   }
 
   .menu-item:hover {
-    background: rgba(59, 130, 246, 0.12);
+    background: rgb(var(--blue-500-rgb) / 0.12);
   }
 </style>

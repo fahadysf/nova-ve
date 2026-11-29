@@ -35,13 +35,13 @@
     <path
       d={pathD}
       fill="none"
-      stroke={snapshot.state === 'near_target' ? '#34d399' : '#60a5fa'}
+      style={`stroke: ${snapshot.state === 'near_target' ? 'var(--tl-max)' : 'var(--accent-hover)'}`}
       stroke-width="2"
       stroke-dasharray="6 4"
       opacity="0.85"
     />
     {#if snapshot.state === 'near_target' && pointer}
-      <circle cx={pointer.x} cy={pointer.y} r="6" fill="none" stroke="#34d399" stroke-width="2" />
+      <circle cx={pointer.x} cy={pointer.y} r="6" fill="none" style="stroke: var(--tl-max)" stroke-width="2" />
     {/if}
   </svg>
 {/if}

@@ -215,7 +215,7 @@
         >Cancel</button>
         <button
           type="submit"
-          class="rounded-lg bg-blue-600 px-4 py-2 text-[12px] font-medium text-white transition hover:bg-blue-500"
+          class="rounded-lg bg-[var(--primary-action)] px-4 py-2 text-[12px] font-medium text-white transition hover:bg-[var(--primary-action-hover)]"
           data-testid="user-dialog-save"
         >
           {mode === 'create' ? 'Create user' : 'Save changes'}

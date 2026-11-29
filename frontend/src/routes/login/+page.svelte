@@ -51,7 +51,7 @@
           id="username"
           type="text"
           bind:value={username}
-          class="w-full rounded border border-gray-600 bg-gray-700 px-3 py-2 text-sm text-gray-100 outline-none transition focus:border-blue-500"
+          class="w-full rounded border border-gray-600 bg-[var(--field-bg-alt)] px-3 py-2 text-sm text-gray-100 outline-none transition focus:border-blue-500"
           required
         />
       </div>
@@ -62,7 +62,7 @@
           id="password"
           type="password"
           bind:value={password}
-          class="w-full rounded border border-gray-600 bg-gray-700 px-3 py-2 text-sm text-gray-100 outline-none transition focus:border-blue-500"
+          class="w-full rounded border border-gray-600 bg-[var(--field-bg-alt)] px-3 py-2 text-sm text-gray-100 outline-none transition focus:border-blue-500"
           required
         />
       </div>
@@ -75,7 +75,7 @@
 
       <button
         type="submit"
-        class="w-full rounded bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-500"
+        class="w-full rounded bg-[var(--primary-action)] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[var(--primary-action-hover)]"
       >
         Login
       </button>

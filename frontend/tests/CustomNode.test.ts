@@ -63,6 +63,44 @@ describe('CustomNode', () => {
     expect(icon.querySelector('svg')).toHaveClass('h-6', 'w-6');
   });
 
+  it('swaps only the artwork for a theme fallback glyph, keeping card, outline and handles (#421)', async () => {
+    const node = { label: 'sw1', nodeId: 7, type: 'iol', interfaces: [{ index: 0, name: 'eth0', network_id: 9 }] };
+    const before = render(CustomNode, { props: { data: { ...node } } });
+    const reference = before.container.querySelector('[data-testid="custom-node-card"]')!;
+    expect(reference.querySelector('[data-testid="node-icon-container"] svg')!.classList.contains('lucide-router')).toBe(true);
+
+    const { container } = render(CustomNode, { props: { data: {
+      ...node, fallbackGlyph: 'waypoints', iconSources: ['/api/list/icons/missing.png'],
+    } } });
+    const card = screen.getAllByTestId('custom-node-card')[1];
+    const icon = card.querySelector('[data-testid="node-icon-container"]')!;
+    const glyph = icon.querySelector('svg')!;
+    expect(glyph.classList.contains('lucide-waypoints')).toBe(true);
+    expect(glyph).toHaveClass('h-6', 'w-6');
+    // The image still owns the box until it fails; the glyph is the fallback.
+    const image = icon.querySelector('img')!;
+    expect(image).toHaveAttribute('src', '/api/list/icons/missing.png');
+    await fireEvent.error(image);
+    expect(icon.querySelector('img')).toBeNull();
+    expect(icon.querySelector('svg')).toBe(glyph);
+
+    // Card classes, icon-box classes (incl. run-state ring), child structure
+    // and port handles are identical to the untouched card.
+    expect(card.className).toBe(reference.className);
+    expect(icon.className).toBe(reference.querySelector('[data-testid="node-icon-container"]')!.className);
+    expect([...card.children].map((child) => `${child.tagName}:${child.childElementCount}`)).toEqual(
+      [...reference.children].map((child) => `${child.tagName}:${child.childElementCount}`)
+    );
+    expect(container.querySelectorAll('[data-testid="port-handle"]')).toHaveLength(1);
+    expect(before.container.querySelectorAll('[data-testid="port-handle"]')).toHaveLength(1);
+  });
+
+  it('ignores unknown fallback glyphs and keeps the type glyph', () => {
+    render(CustomNode, { props: { data: { label: 'vm', type: 'docker', fallbackGlyph: 'not-a-glyph' } } });
+    const glyph = screen.getByTestId('node-icon-container').querySelector('svg')!;
+    expect(glyph.classList.contains('lucide-container')).toBe(true);
+  });
+
   it('uses the template for inherited or unregistered node icons', () => {
     const assets = new Set(['template.png']);
     const expected = ['/api/list/icons/template.png'];
@@ -310,16 +348,17 @@ describe('CustomNode icon-container run-state outline (#274)', () => {
       props: { data: { label: 'n1', status: 2, nodeId: 1, interfaces: [] } },
     });
 
+    // #421: the ring reads the palette channel (emerald-400 = #34d399 in Dark).
     const icon = screen.getByTestId('node-icon-container');
-    expect(icon).toHaveClass('shadow-[0_0_0_2px_#34d399]');
-    expect(icon).not.toHaveClass('shadow-[0_0_0_2px_#6b7280]');
+    expect(icon).toHaveClass('shadow-[0_0_0_2px_rgb(var(--emerald-400-rgb))]');
+    expect(icon).not.toHaveClass('shadow-[0_0_0_2px_rgb(var(--gray-500-rgb))]');
   });
 
   it('rings grey when stopped and amber while transitioning', () => {
     const stopped = render(CustomNode, {
       props: { data: { label: 'n1', status: 0, nodeId: 1, interfaces: [] } },
     });
-    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_#6b7280]');
+    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_rgb(var(--gray-500-rgb))]');
     stopped.unmount();
 
     render(CustomNode, {
@@ -327,7 +366,7 @@ describe('CustomNode icon-container run-state outline (#274)', () => {
         data: { label: 'n1', status: 0, transientStatus: 'stopping', nodeId: 1, interfaces: [] },
       },
     });
-    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_#fcd34d]');
+    expect(screen.getByTestId('node-icon-container')).toHaveClass('shadow-[0_0_0_2px_rgb(var(--amber-300-rgb))]');
   });
 
   it('keeps the outline off the card border — no layout-bearing status classes on the card', () => {

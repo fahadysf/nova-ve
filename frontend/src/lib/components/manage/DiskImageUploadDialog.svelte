@@ -109,7 +109,7 @@
         >Cancel</button>
         <button
           type="submit"
-          class="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-60"
+          class="rounded-lg bg-[var(--primary-action)] px-4 py-2 text-xs font-medium text-white hover:bg-[var(--primary-action-hover)] disabled:opacity-60"
           disabled={busy || !file?.size}
         >{busy ? 'Uploading…' : 'Upload disk image'}</button>
       </div>

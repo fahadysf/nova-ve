@@ -92,6 +92,7 @@ nav:
       - Shared networks: user-guides/shared-networks.md
       - Lab lifecycle: user-guides/lab-lifecycle.md
       - Dynamips nodes: user-guides/dynamips-nodes.md
+      - Appearance themes: user-guides/appearance.md
   - Importing from EVE-NG:
       - importing-eveng/index.md
       - Overview: importing-eveng/overview.md

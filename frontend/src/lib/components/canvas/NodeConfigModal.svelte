@@ -1298,13 +1298,13 @@
                 <div class="mb-2 flex items-center gap-2">
                   <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Computed command</div>
                   {#if previewRunning}
-                    <span class="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-emerald-400">live</span>
+                    <span class="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-[color:var(--fg-on-success-soft)]">live</span>
                   {/if}
                 </div>
                 {#if previewLoading}
                   <div class="text-[11px] text-slate-600">Loading…</div>
                 {:else if previewError}
-                  <div class="text-[11px] text-red-500/70">Preview unavailable.</div>
+                  <div class="text-[11px] text-[color:var(--fg-danger-muted)]">Preview unavailable.</div>
                 {:else if previewTokens.length > 0}
                   <pre class="flex flex-wrap gap-x-1 gap-y-0.5 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed">{#each previewTokens as tok}<span class={tok.source === 'actual' ? 'text-emerald-400' : tok.source === 'user' ? 'text-slate-200' : 'text-slate-500'}>{tok.token} </span>{/each}</pre>
                 {:else}

@@ -176,7 +176,7 @@
     y={midY}
     text-anchor="middle"
     dominant-baseline="middle"
-    style="fill: #f87171; font-size: 14px; font-weight: bold; pointer-events: all;"
+    style="fill: var(--edge-divergent); font-size: 14px; font-weight: bold; pointer-events: all;"
   >
     {'⚠'}
     <title>{divergentTooltip}</title>
