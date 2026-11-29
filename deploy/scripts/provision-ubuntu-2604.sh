@@ -260,6 +260,7 @@ ensure_backend_env() {
   local expire_seconds
   local base_data_dir
   local iourc_dir
+  local snippets_dir
   local database_url
   local db_host
   local db_name
@@ -303,6 +304,12 @@ ensure_backend_env() {
   iourc_dir="${iourc_dir:-${base_data_dir}/iourc}"
   ensure_env_var "IOURC_DIR" "${iourc_dir}"
   install -d -o "${APP_OWNER}" -g "${APP_GROUP}" -m 0700 "${iourc_dir}"
+  # #429: custom console snippet definitions. Owner-only, like the IOURC
+  # directory: definitions and what they capture are configuration data.
+  snippets_dir="$(awk -F= '/^USER_SNIPPETS_DIR=/{print $2}' "${ENV_FILE}" | tail -n1)"
+  snippets_dir="${snippets_dir:-${base_data_dir}/snippets}"
+  ensure_env_var "USER_SNIPPETS_DIR" "${snippets_dir}"
+  install -d -o "${APP_OWNER}" -g "${APP_GROUP}" -m 0700 "${snippets_dir}"
   if [[ ! -s "${pw_file}" ]]; then
     db_password="$(generate_urlsafe_secret 24)"
     install -m 0600 -o "${APP_OWNER}" -g "${APP_GROUP}" /dev/null "${pw_file}"
@@ -1252,7 +1259,7 @@ install_ubridge
 
 run install -d -o "${APP_OWNER}" -g "${APP_GROUP}" -m 0755 /var/lib/nova-ve
 run install -d -o "${APP_OWNER}" -g "${APP_GROUP}" -m 0755 /var/lib/nova-ve/labs /var/lib/nova-ve/labs/Shared /var/lib/nova-ve/images /var/lib/nova-ve/templates /var/lib/nova-ve/tmp /var/lib/nova-ve/guacamole /var/lib/nova-ve/guacamole/db /var/lib/nova-ve/runtime "${FRONTEND_ROOT}"
-run install -d -o "${APP_OWNER}" -g "${APP_GROUP}" -m 0700 /var/lib/nova-ve/iourc
+run install -d -o "${APP_OWNER}" -g "${APP_GROUP}" -m 0700 /var/lib/nova-ve/iourc /var/lib/nova-ve/snippets
 run chown -R "${APP_OWNER}:${APP_GROUP}" /var/lib/nova-ve
 install_nova_ve_net_helper
 ensure_qemu_kvm_ksm

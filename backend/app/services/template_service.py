@@ -27,6 +27,7 @@ from app.services.icon_assets import (
     read_svg_asset,
 )
 from app.schemas.node import validate_second_console_mode_for_type
+from app.services.snippet_definitions import snippet_id_problem
 
 
 _logger = logging.getLogger("nova-ve.template_service")
@@ -36,6 +37,9 @@ SUPPORTED_TEMPLATE_TYPES = {"qemu", "docker", "iol", "dynamips"}
 _IMAGE_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY
 _IMAGE_COPY_CHUNK_BYTES = 1024 * 1024
 _IMAGE_ACCESS_ACL = "system.posix_acl_access"
+
+# #429 — a template's snippet allowlist names at most this many definitions.
+MAX_TEMPLATE_SNIPPETS = 64
 
 QEMU_MACHINE_OPTIONS = {"q35", "pc"}
 _QEMU_MAX_NICS_DEFAULT = 8
@@ -270,6 +274,7 @@ def validate_paired_template(data: dict[str, Any]) -> str | None:
             _validate_capabilities(
                 child.get("capabilities"), child_kind, source=child_source
             )
+            _validate_console_snippets(child.get("console_snippets"), source=child_source)
         except TemplateError as exc:
             return f"child {child_id!r} {exc}"
 
@@ -1072,6 +1077,39 @@ def _matches_template_image_name(template: "TemplateDefinition", image_name: str
     )
 
 
+def _validate_console_snippets(payload: Any, source: str) -> list[str]:
+    """Normalize + validate a template's optional ``console_snippets`` (#429).
+
+    ``None`` or an empty list leaves console snippets disabled for the
+    template. Every entry must be a well-formed snippet id, ids are unique
+    and at most :data:`MAX_TEMPLATE_SNIPPETS` are accepted. Whether a
+    definition with that id exists is deliberately not checked: definitions
+    are created and deleted independently of the templates naming them, and
+    an allowlist entry without a valid definition never makes anything
+    eligible. Raises :class:`TemplateError` on invalid input.
+    """
+
+    if payload is None:
+        return []
+    if not isinstance(payload, list):
+        raise TemplateError(f"console_snippets on {source} must be a list of snippet ids.")
+    if len(payload) > MAX_TEMPLATE_SNIPPETS:
+        raise TemplateError(
+            f"console_snippets on {source} must list at most {MAX_TEMPLATE_SNIPPETS} snippet ids."
+        )
+    allowed: list[str] = []
+    for item in payload:
+        problem = snippet_id_problem(item)
+        if problem:
+            raise TemplateError(
+                f"console_snippets on {source} has an invalid snippet id {item!r}: {problem}."
+            )
+        if item in allowed:
+            raise TemplateError(f"console_snippets on {source} repeats {item!r}.")
+        allowed.append(item)
+    return allowed
+
+
 _INTERFACE_NAMING_FORMAT_PLACEHOLDERS = ("{n}", "{slot}", "{port}")
 
 
@@ -1221,6 +1259,11 @@ class TemplateDefinition:
     # exclude these from the standalone "Add node" type-tab picker while still
     # resolving them by key for edit-mode lookups and capability gates.
     paired_parent: str | None = None
+    # #429 — snippet ids this template allows on its nodes' consoles (the
+    # opt-in allowlist). Empty means console snippets are disabled. Nodes
+    # never carry this: applicability is resolved from the server-side
+    # template on every request.
+    console_snippets: list[str] = field(default_factory=list)
 
     @property
     def custom_icon(self) -> str | None:
@@ -1258,6 +1301,7 @@ class TemplateDefinition:
             "interface_naming": self.interface_naming,
             "image_aliases": list(self.image_aliases),
             "paired_parent": self.paired_parent,
+            "console_snippets": list(self.console_snippets),
         }
 
 
@@ -1584,6 +1628,8 @@ class TemplateService:
                     "icon_options": icon_options,
                     "extras_schema": extras_schema,
                     "capabilities": dict(template.capabilities),
+                    # Read defensively: callers may pass lightweight template doubles.
+                    "console_snippets": list(getattr(template, "console_snippets", None) or ()),
                     # #206 — set on synthetic per-child entries; frontends should
                     # filter these out of the standalone create-flow type tabs
                     # but still resolve them by key for edit + capability lookups.
@@ -1963,6 +2009,7 @@ class TemplateService:
             image_aliases=aliases,
             inherited_image_aliases=inherited,
             user_template_path=path if user else None,
+            console_snippets=_validate_console_snippets(payload.get("console_snippets"), source=source),
         )
 
     def _load_standalone_templates(
@@ -2179,6 +2226,9 @@ class TemplateService:
                         child_console_type,
                         source=source,
                     )
+                    child_snippets = _validate_console_snippets(
+                        child.get("console_snippets"), source=source
+                    )
                     yaml_extras = (
                         dict(child.get("extras") or {})
                         if isinstance(child.get("extras"), dict)
@@ -2204,6 +2254,7 @@ class TemplateService:
                             interface_naming=child_iface,
                             capabilities=child_caps,
                             paired_parent=paired_key,
+                            console_snippets=child_snippets,
                         )
                     )
                 except (TemplateError, ValueError, TypeError) as exc:

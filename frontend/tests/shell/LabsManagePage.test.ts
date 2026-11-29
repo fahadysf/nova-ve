@@ -13,6 +13,13 @@ vi.mock('$lib/api', () => ({
   apiRequest: (...args: unknown[]) => apiRequest(...args),
 }));
 
+// The shared snippet run history (#429) has its own suite; here only the
+// scope the page opens it with matters.
+vi.mock('$lib/components/canvas/SnippetRunsPanel.svelte', async () => {
+  const Stub = (await import('../mocks/SnippetRunsPanelStub.svelte')).default;
+  return { default: Stub };
+});
+
 const DATA = {
   labs: [
     {
@@ -124,5 +131,27 @@ describe('Lab management page (#262, live)', () => {
 
     expect(screen.queryByTestId('labs-stop-arc-lab.json')).toBeNull();
     expect(screen.getAllByText('view only').length).toBe(DATA.labs.length);
+  });
+
+  it('opens a lab’s whole snippet run history, for administrators and owners alike (#429)', async () => {
+    // No role: the server decides which runs a viewer may see, so the entry
+    // point is offered next to the view-only lifecycle cell.
+    render(LabsPage);
+    await waitFor(() => screen.getByTestId('labs-snippets-arc-lab.json'));
+    expect(screen.queryByTestId('snippet-runs-panel-stub')).toBeNull();
+
+    await fireEvent.click(screen.getByTestId('labs-snippets-arc-lab.json'));
+
+    const history = screen.getByTestId('snippet-runs-panel-stub');
+    expect(history).toHaveAttribute('data-lab-id', '/arc-lab.json');
+    expect(history).toHaveAttribute('data-lab-name', 'arc-lab');
+    // Lab scope: every node, no run preselected.
+    expect(history).toHaveAttribute('data-node-id', '');
+    expect(history).toHaveAttribute('data-run-id', '');
+
+    await fireEvent.click(screen.getByTestId('snippet-runs-panel-stub-close'));
+    expect(screen.queryByTestId('snippet-runs-panel-stub')).toBeNull();
+    // Closing one lab's history does not open another's.
+    expect(screen.queryByTestId('labs-snippets-idle-lab.json')).toBeInTheDocument();
   });
 });

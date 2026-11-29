@@ -42,6 +42,8 @@ sudo bash /var/lib/nova-ve/nova-ve-git/deploy/scripts/smoke-check.sh
 | Link create fails with `interface_index=0 already attached to network N` | Orphan runtime attachment (a previous detach failure). | nova-ve auto-heals on the next link change; if it persists, restart the node. |
 | Network name collision (HTTP 409 on create) | A network with the same display name already exists in the lab. | Pick a different name — the canvas's smart default auto-skips collisions. |
 | Lab editor hangs while loading | Backend WebSocket failed to upgrade. | Check Caddy is forwarding `/ws/*` and that `nova-ve-backend` is reachable on `127.0.0.1:8000`. |
+| No "Run snippet" action on a console | Snippets disabled on the instance, the template has no `console_snippets` allowlist, the definition does not apply to the image, or the user lacks HTML5 console access. | Check `NOVA_VE_CONSOLE_SNIPPETS_ENABLED`, then the template's Console snippets list under Library → Images & Templates. |
+| Snippet refused: "not at an idle command prompt" | The console has a half-typed command line or has not shown a prompt yet. | Press Enter at the console so the prompt shows on its own, then start again. See [Console snippets](../user-guides/console-snippets.md). |
 
 ## Console proxy diagnostics
 

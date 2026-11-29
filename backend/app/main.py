@@ -20,6 +20,8 @@ from app.routers import (
     manage,
     networks,
     recordings,
+    snippet_library,
+    snippets,
     system,
     users,
     ws,
@@ -95,8 +97,13 @@ app.include_router(links.router)
 app.include_router(networks.router)
 # #291: /recordings suffix routes must precede the labs catch-all.
 app.include_router(recordings.router)
+# #429: same for /snippets (eligible, preview, runs) before the labs catch-all.
+app.include_router(snippets.router)
 app.include_router(labs.router)
 app.include_router(listing.router)
+# #429: the snippet definition library (/api/library/snippets) precedes the
+# rest of /api/library so its /snippets prefix is never shadowed.
+app.include_router(snippet_library.router)
 app.include_router(library.router)
 app.include_router(manage.router)
 app.include_router(manage.nodes_router)
@@ -223,21 +230,36 @@ async def startup():
         except Exception:
             _logger.exception("startup orphan-sweep failed (non-fatal)")
 
+    # #429: a backend restart ends every console snippet that was running.
+    # Their records still say "running"; mark them interrupted so history
+    # never shows a run nobody is driving. Best-effort, never blocks startup.
+    try:
+        from app.services.console_snippets import get_snippet_runner
+
+        if settings.LABS_DIR.exists():
+            interrupted = await asyncio.to_thread(get_snippet_runner().reconcile_interrupted, settings.LABS_DIR)
+            if interrupted:
+                _logger.info("startup reconcile: %d snippet run(s) marked interrupted", interrupted)
+    except Exception:
+        _logger.exception("startup reconcile: snippet run sweep failed (non-fatal)")
+
 
 @app.on_event("startup")
 async def start_recording_retention():
     if settings.RECORDINGS_RETENTION_DAYS > 0:
         from app.services.console_recording import get_console_recorder
+        from app.services.console_snippets import get_snippet_runner
         from app.services.recording_retention import run_recording_retention
 
         app.state.recording_retention_task = asyncio.create_task(
-            run_recording_retention(settings, get_console_recorder())
+            run_recording_retention(settings, get_console_recorder(), get_snippet_runner())
         )
 
 
 @app.on_event("shutdown")
 async def shutdown():
     from app.services.console_recording import get_console_recorder
+    from app.services.console_snippets import get_snippet_runner
 
     await labs.node_catalog_service.close()
     retention_task = getattr(app.state, "recording_retention_task", None)
@@ -246,6 +268,8 @@ async def shutdown():
         with suppress(asyncio.CancelledError):
             await retention_task
         del app.state.recording_retention_task
+    # #429: end running snippets before their consoles go away.
+    get_snippet_runner().cancel_all()
     await get_console_recorder().close_all()
     await engine.dispose()
 

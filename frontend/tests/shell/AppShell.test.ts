@@ -42,6 +42,7 @@ describe('AppShell (#260)', () => {
     expect(screen.getByTestId('nav-lab-management')).toBeInTheDocument();
     expect(screen.getByTestId('nav-running-nodes')).toBeInTheDocument();
     expect(screen.getByTestId('nav-images-templates')).toBeInTheDocument();
+    expect(screen.getByTestId('nav-snippets')).toBeInTheDocument();
     expect(screen.getByTestId('nav-status')).toBeInTheDocument();
     expect(screen.getByTestId('nav-logs')).toBeInTheDocument();
     expect(screen.getByTestId('nav-settings')).toBeInTheDocument();
@@ -55,6 +56,8 @@ describe('AppShell (#260)', () => {
     expect(screen.getByTestId('nav-lab-management')).toBeInTheDocument();
     expect(screen.queryByTestId('nav-users')).toBeNull();
     expect(screen.queryByTestId('nav-images-templates')).toBeNull();
+    // The snippet library is administrator-only too (#429).
+    expect(screen.queryByTestId('nav-snippets')).toBeNull();
     expect(screen.queryByTestId('nav-status')).toBeNull();
   });
 
@@ -81,5 +84,9 @@ describe('isNavActive (#260)', () => {
     expect(isNavActive('/manage/users/x', '/manage/users')).toBe(true);
     expect(isNavActive('/manage/users-x', '/manage/users')).toBe(false);
     expect(isNavActive('/system/logs', '/system/status')).toBe(false);
+    // The snippet library lights only its own entry, not its sibling pages.
+    expect(isNavActive('/library/snippets', '/library/snippets')).toBe(true);
+    expect(isNavActive('/library/snippets', '/library/images')).toBe(false);
+    expect(isNavActive('/library/images', '/library/snippets')).toBe(false);
   });
 });

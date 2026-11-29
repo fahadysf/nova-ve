@@ -19,6 +19,15 @@ keystrokes.
 
 Recordings capture everything shown and typed, including echoed passwords;
 read access is gated by the lab's scoped permissions (see routers/recordings).
+
+#429 adds two things to the same relay. (1) Console snippet runs take
+*exclusive ownership of console input* while they execute: the input pump
+drops the browser's keystrokes instead of forwarding or recording them, and
+only the owner may write upstream. (2) Each session remembers the attachment
+nonce the canvas generated for one console launch, so two windows of the
+same account resolve to their own relay and never to each other's. The relay
+also exists when recording is disabled but snippets are enabled; in that
+case the session refuses to record.
 """
 
 import asyncio
@@ -32,7 +41,7 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,6 +57,34 @@ CAST_HEIGHT = 30
 PENDING_ATTACH_TIMEOUT = 120.0
 RECORDINGS_FOLDER = ".recordings"
 RECORDING_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(cast|log)$")
+# #429 — per-launch console attachment nonce (canvas-generated, 128-bit).
+ATTACHMENT_RE = re.compile(r"^[0-9a-f]{32}$")
+ATTACHMENT_PROBLEM = "The attachment parameter must be 32 lower-case hexadecimal characters."
+# #429 — how much recent console output the relay remembers so a snippet run
+# can tell an idle prompt from a half-typed command line.
+CONSOLE_TAIL_CHARS = 4096
+
+
+def attachment_problem(value: object) -> str | None:
+    """Why ``value`` is not a valid attachment nonce, or ``None`` when it is or absent."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not ATTACHMENT_RE.fullmatch(value):
+        return ATTACHMENT_PROBLEM
+    return None
+
+
+class ConsoleUnavailable(Exception):
+    """The console a snippet run owns can no longer be written to."""
+
+
+class ConsoleStalled(ConsoleUnavailable):
+    """A write to the console did not drain in time: the device stopped reading."""
+
+
+# #429 — upper bound on one console write. A device that stops reading its
+# console must not hold a snippet run (and its cancel) hostage.
+CONSOLE_SEND_TIMEOUT = 5.0
 
 
 def _slug(text: object) -> str:
@@ -136,6 +173,8 @@ class RecordingSession:
         target_port: int,
         username: str,
         mode: str,
+        recording_allowed: bool = True,
+        attachment: str | None = None,
     ) -> None:
         self.service = service
         self.lab_id = lab_id
@@ -147,11 +186,17 @@ class RecordingSession:
         self.target_port = target_port
         self.username = username
         self.mode = mode
+        # #429 — False when the relay exists only for console snippets.
+        self.recording_allowed = recording_allowed
+        # #429 — nonce of the one console launch this relay serves.
+        self.attachment = attachment
         self.session_id = uuid.uuid4().hex[:8]
         self.listen_port = 0
         self._server: asyncio.AbstractServer | None = None
         self._pending_task: asyncio.Task | None = None
         self._attached = False
+        self._up_ready = False
+        self._up_writer = None
         self._recording = False
         self._cycle = 0
         self._cast_path: Path | None = None
@@ -160,6 +205,109 @@ class RecordingSession:
         self._t0 = 0.0
         self._cycle_started: datetime | None = None
         self._closed = False
+        # #429 — console input arbitration for snippet runs.
+        self._input_owner: object | None = None
+        self._output_tap: Callable[[str], None] | None = None
+        self._close_watchers: list[Callable[[], None]] = []
+        # #429 — recent console output, whether keystrokes followed it, and
+        # when it last changed. A snippet run arms only from a quiet tail that
+        # ends in a recognized prompt; it never probes the console with a
+        # newline, which could submit a half-typed command.
+        self._tail = ""
+        self._tail_dirty = False
+        self._last_output_at: float | None = None
+
+    @property
+    def ready(self) -> bool:
+        """A browser is attached and the node console is connected."""
+        return not self._closed and self._attached and self._up_ready
+
+    @property
+    def console_busy(self) -> bool:
+        """A snippet run owns this console's input."""
+        return self._input_owner is not None
+
+    @property
+    def console_tail(self) -> str:
+        """Bounded raw console output since this relay attached (#429)."""
+        return self._tail
+
+    @property
+    def console_input_pending(self) -> bool:
+        """Keystrokes reached the console after its last output (#429).
+
+        Cleared by the next output (the device's echo or reply), which then
+        shows in ``console_tail`` — as a prompt line with text after it.
+        """
+        return self._tail_dirty
+
+    @property
+    def console_output_age(self) -> float | None:
+        """Seconds since the console last produced output; ``None`` if never."""
+        return None if self._last_output_at is None else time.monotonic() - self._last_output_at
+
+    def _observe_output(self, data: str) -> None:
+        self._tail = (self._tail + data)[-CONSOLE_TAIL_CHARS:]
+        self._tail_dirty = False
+        self._last_output_at = time.monotonic()
+
+    @property
+    def endpoint_busy(self) -> bool:
+        """The physical console behind this relay is driven by a snippet run.
+
+        One endpoint — the node's console at ``host:port`` — may be reached
+        through more than one relay (another user's session, a console that
+        was reloaded). A run on any of them leases the endpoint for all.
+        """
+        return self.console_busy or self.service.endpoint_leased(self)
+
+    def acquire_console(self, owner: object) -> bool:
+        """Give ``owner`` exclusive console input (#429).
+
+        One owner per endpoint, across every relay that reaches it. From
+        here on the input pump drops the browser's keystrokes — they are
+        neither forwarded nor recorded, so nothing a user types can land
+        inside the macro or replay after it.
+        """
+        if self._input_owner is not None or not self.ready or self.service.endpoint_leased(self):
+            return False
+        self._input_owner = owner
+        return True
+
+    def release_console(self, owner: object) -> None:
+        """Return console input to the browser; idempotent for any owner."""
+        if self._input_owner is owner:
+            self._input_owner = None
+            self._output_tap = None
+
+    def set_output_tap(self, owner: object, tap: Callable[[str], None] | None) -> None:
+        """Receive every chunk read from the node while ``owner`` holds input."""
+        if self._input_owner is not owner:
+            raise ConsoleUnavailable("Console input is not owned by this caller.")
+        self._output_tap = tap
+
+    async def send_console(self, owner: object, text: str) -> None:
+        """Write ``text`` to the node console on the owner's behalf.
+
+        The keystrokes are recorded like a user's, so a whole-session
+        recording keeps matching the output it shows. The drain is bounded:
+        a device that stops reading fails the write instead of stalling.
+        """
+        if self._input_owner is not owner or not self.ready or self._up_writer is None:
+            raise ConsoleUnavailable("The console session has ended.")
+        self._record("i", text)
+        self._up_writer.write(text)
+        try:
+            await asyncio.wait_for(self._up_writer.drain(), CONSOLE_SEND_TIMEOUT)
+        except TimeoutError as exc:
+            raise ConsoleStalled("The console stopped accepting input.") from exc
+
+    def when_closed(self, callback: Callable[[], None]) -> None:
+        """Call ``callback`` once the session ends (immediately when it has)."""
+        if self._closed:
+            callback()
+        else:
+            self._close_watchers.append(callback)
 
     async def start(self, listen_host: str = "0.0.0.0") -> None:
         self._server = await telnetlib3.create_server(
@@ -175,6 +323,8 @@ class RecordingSession:
         return {
             "console_active": not self._closed,
             "recording": self._recording,
+            # #429 — a relay that exists only for snippets never records.
+            "recording_enabled": self.recording_allowed,
             "recording_id": (
                 f"{self.node_id}--{self._cast_path.name}" if self._recording and self._cast_path else None
             ),
@@ -185,6 +335,8 @@ class RecordingSession:
         """Begin a new recording cycle (one file pair per start/stop)."""
         if self._closed:
             raise ValueError("Console session has ended.")
+        if not self.recording_allowed:
+            raise ValueError("Console recording is disabled.")
         if self._recording:
             return self.status()
         cycle = self._cycle + 1
@@ -294,11 +446,19 @@ class RecordingSession:
             except OSError:
                 _logger.exception("Could not stop console recording %s cleanly.", self.session_id)
         self._closed = True
+        self._up_ready = False
+        watchers, self._close_watchers = self._close_watchers, []
         if self._pending_task is not None:
             self._pending_task.cancel()
         if self._server is not None:
             self._server.close()
         self.service._forget(self)
+        # #429 — a snippet run on this console must notice it has ended.
+        for watcher in watchers:
+            try:
+                watcher()
+            except Exception:  # noqa: BLE001 — one watcher must not block the others
+                _logger.exception("Console close watcher failed.")
 
     async def _expire_if_unattached(self) -> None:
         await asyncio.sleep(PENDING_ATTACH_TIMEOUT)
@@ -329,6 +489,9 @@ class RecordingSession:
             writer.close()
             await self.close()
             return
+        # #429 — the single upstream a snippet run reuses while it owns input.
+        self._up_writer = up_writer
+        self._up_ready = True
 
         pumps = [
             asyncio.create_task(self._pump_output(up_reader, writer)),
@@ -340,6 +503,7 @@ class RecordingSession:
                 task.cancel()
             await asyncio.gather(*pumps, return_exceptions=True)
         finally:
+            self._up_ready = False
             for w in (up_writer, writer):
                 try:
                     w.close()
@@ -352,7 +516,12 @@ class RecordingSession:
             data = await up_reader.read(4096)
             if not data:
                 return
+            self._observe_output(data)
             self._record("o", data)
+            # #429 — the snippet run owning this console observes the stream
+            # here; everything the browser sees, it sees too.
+            if self._output_tap is not None:
+                self._output_tap(data)
             down_writer.write(data)
             await down_writer.drain()
 
@@ -361,6 +530,13 @@ class RecordingSession:
             data = await down_reader.read(1024)
             if not data:
                 return
+            # #429 — while a snippet run owns this console, keystrokes from the
+            # browser are dropped: not forwarded, not buffered, not recorded.
+            # The lease is physical: another relay to the same console drops
+            # its input too, so nothing can land inside the macro from there.
+            if self._input_owner is not None or self.service.endpoint_leased(self):
+                continue
+            self._tail_dirty = True
             self._record("i", data)
             up_writer.write(data)
             await up_writer.drain()
@@ -388,6 +564,16 @@ class ConsoleRecordingService:
     def _key(session: RecordingSession) -> tuple[Path, str, int, str, str]:
         return (session.lab_file, session.lab_id, session.node_id, session.mode, session.username)
 
+    @staticmethod
+    def relay_required(settings) -> bool:
+        """Whether HTML5 telnet consoles go through the relay.
+
+        The relay carries recordings and console snippets (#429). With
+        recording disabled it still exists for snippets, and then refuses to
+        record; with both off, guacd connects to the node directly.
+        """
+        return bool(settings.RECORDINGS_ENABLED or settings.CONSOLE_SNIPPETS_ENABLED)
+
     async def start_session(
         self,
         *,
@@ -401,9 +587,16 @@ class ConsoleRecordingService:
         username: str,
         mode: str = "primary",
         listen_host: str = "0.0.0.0",
+        attachment: str | None = None,
     ) -> RecordingSession | None:
-        """Start the console relay (recording off until explicitly started)."""
-        if not get_settings().RECORDINGS_ENABLED:
+        """Start the console relay (recording off until explicitly started).
+
+        ``attachment`` is the nonce the canvas generated for this console
+        launch (#429); it lets the eligible-snippets lookup resolve exactly
+        this relay among a user's windows.
+        """
+        settings = get_settings()
+        if not self.relay_required(settings):
             return None
         session = RecordingSession(
             self,
@@ -416,6 +609,8 @@ class ConsoleRecordingService:
             target_port=target_port,
             username=username,
             mode=mode,
+            recording_allowed=bool(settings.RECORDINGS_ENABLED),
+            attachment=attachment,
         )
         # Track the relay while the listener binds so a concurrent lab move
         # can update its storage location before it becomes controllable.
@@ -440,6 +635,47 @@ class ConsoleRecordingService:
         """Latest open console session for a user/node, if any."""
         session = self._by_key.get((lab_file, lab_id, node_id, mode, username))
         return session if session is not None and not session._closed else None
+
+    def find_attached(
+        self,
+        lab_file: Path,
+        lab_id: str,
+        node_id: int,
+        mode: str,
+        username: str,
+        attachment: str | None = None,
+    ) -> RecordingSession | None:
+        """The user's *ready* console session for a node (#429).
+
+        With ``attachment`` only the relay launched with that nonce is
+        returned, so same-account windows never resolve to each other's
+        console. Without it (older clients) the latest session for the
+        user/node/mode is used, as the recording controls do.
+        """
+        key = (lab_file, lab_id, node_id, mode, username)
+        if attachment is not None:
+            for session in self._sessions.values():
+                if session.attachment == attachment and self._key(session) == key and session.ready:
+                    return session
+            return None
+        session = self._by_key.get(key)
+        return session if session is not None and session.ready else None
+
+    def session_by_id(self, session_id: str) -> RecordingSession | None:
+        """The relay with exactly this id, or ``None`` when it has ended."""
+        session = self._sessions.get(session_id)
+        return session if session is not None and not session._closed else None
+
+    def endpoint_leased(self, session: RecordingSession) -> bool:
+        """Whether a snippet run drives the same physical console through
+        another relay (#429). Consoles nobody is running a snippet on keep
+        their normal, unleased behavior."""
+        endpoint = (session.target_host, session.target_port)
+        return any(
+            other is not session and other._input_owner is not None
+            and (other.target_host, other.target_port) == endpoint
+            for other in self._sessions.values()
+        )
 
     def is_active(self, cast_path: Path) -> bool:
         return any(s._recording and s._cast_path == cast_path for s in self._sessions.values())

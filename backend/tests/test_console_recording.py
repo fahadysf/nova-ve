@@ -156,6 +156,7 @@ async def test_proxy_records_only_between_start_and_stop(lab_file):
 @pytest.mark.asyncio
 async def test_start_session_disabled_returns_none(tmp_path, monkeypatch):
     monkeypatch.setenv("RECORDINGS_ENABLED", "false")
+    monkeypatch.setenv("CONSOLE_SNIPPETS_ENABLED", "false")
     get_settings.cache_clear()
     try:
         service = ConsoleRecordingService()
@@ -672,14 +673,20 @@ async def test_recording_retention_follows_backend_startup_and_shutdown(lab_file
     monkeypatch.setattr(recording_retention, "run_recording_retention", sweep)
     monkeypatch.setattr(main, "engine", SimpleNamespace(dispose=AsyncMock()))
     monkeypatch.setattr(main, "settings", Settings())
+    # Shutdown also closes the process-wide node catalog service; keep that
+    # global out of this test so later catalog tests are not left with a
+    # service that answers "shut down".
+    monkeypatch.setattr(main.labs, "node_catalog_service", SimpleNamespace(close=AsyncMock()))
     await main.start_recording_retention()
     assert not hasattr(app.state, "recording_retention_task")
     sweep.assert_not_awaited()
 
     running = asyncio.Event()
 
-    async def run(settings, recorder):
+    async def run(settings, recorder, runner):
         assert settings.RECORDINGS_RETENTION_DAYS == 1
+        # #429: the sweep also expires console snippet runs.
+        assert runner is not None and hasattr(runner, "is_active")
         running.set()
         await asyncio.Future()
 

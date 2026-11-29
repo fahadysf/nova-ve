@@ -44,6 +44,7 @@ from app.services.template_service import (
     TemplateService,
     _extras_schema_for,
     _matches_template_image_name,
+    _validate_console_snippets,
     invalidate_template_cache,
 )
 
@@ -66,6 +67,7 @@ TEMPLATE_EDITABLE_FIELDS = {
     "interface_naming",
     "capabilities",
     "extras",
+    "console_snippets",
 }
 
 _TEMPLATE_INT_FIELDS = {"cpu", "ram", "ethernet", "cpulimit"}
@@ -316,6 +318,18 @@ def _patched_template_payload(
                 raise TemplateUpdateInvalid(_ICON_UNREGISTERED)
             else:
                 payload["icon"] = value
+            continue
+        if field == "console_snippets":
+            # #429 — the snippet allowlist replaces the template's own; an
+            # empty list (or null) disables console snippets for it.
+            try:
+                snippets = _validate_console_snippets(value, source=f"template {template.key!r}")
+            except TemplateError as exc:
+                raise TemplateUpdateInvalid(str(exc)) from exc
+            if snippets:
+                payload["console_snippets"] = snippets
+            else:
+                payload.pop("console_snippets", None)
             continue
         if field == "capabilities":
             if not isinstance(value, dict) or set(value) - _TEMPLATE_CAPABILITY_FIELDS:

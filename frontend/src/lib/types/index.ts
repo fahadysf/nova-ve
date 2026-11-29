@@ -155,6 +155,9 @@ export interface LibraryTemplate {
   extras_schema?: NodeCatalogExtraField[];
   paired_parent?: string | null;
   images: LibraryTemplateImage[];
+  /** #429 — snippet ids this template allows on its nodes' consoles. Absent or
+   *  empty means console snippets are disabled for the template. */
+  console_snippets?: string[];
 }
 
 export type LibraryTemplateEdit = {
@@ -173,7 +176,248 @@ export type LibraryTemplateEdit = {
   interface_naming?: TemplateInterfaceNaming | null;
   capabilities?: Partial<TemplateCapabilities>;
   extras?: Record<string, unknown>;
+  /** #429 — replaces the template's snippet allowlist; `[]` disables snippets. */
+  console_snippets?: string[];
 };
+
+// --- Console snippets (#429) ----------------------------------------------
+
+/** Console session a snippet runs on. `second` matches the API's `console=second`. */
+export type SnippetConsoleRole = 'primary' | 'second';
+
+export type SnippetVariableType = 'integer' | 'float' | 'string';
+
+/** Typed variable schema the eligible-snippets API returns; drives the runner form. */
+export interface SnippetVariable {
+  name: string;
+  type: SnippetVariableType;
+  description: string | null;
+  /** Value used when the operator leaves the field alone; null when the field is required. */
+  default: string | number | null;
+  required: boolean;
+  min: number | null;
+  max: number | null;
+  min_length: number | null;
+  max_length: number | null;
+  /** Additional anchored pattern a string value must fully match. */
+  pattern: string | null;
+}
+
+export interface SnippetLimits {
+  /** Seconds a single step may take before its prompt must reappear. */
+  step_timeout: number;
+  /** Seconds the whole run may take. */
+  run_timeout: number;
+  /** Per-step response cap in bytes. */
+  max_output_bytes: number;
+  /** Bounded post-prompt read: seconds of silence that validate a prompt. */
+  settle_seconds: number;
+}
+
+/** A definition the node may run, with its revision and typed variable schema. */
+export interface SnippetSummary {
+  id: string;
+  name: string;
+  description: string | null;
+  /** Content revision; preview and start must echo it. */
+  revision: string;
+  console: SnippetConsoleRole;
+  images: string[] | null;
+  /** Names of the capture steps, in order. */
+  captures: string[];
+  variables: SnippetVariable[];
+  limits: SnippetLimits;
+}
+
+export type SnippetUnavailableReason =
+  | 'feature_disabled'
+  | 'node_stopped'
+  | 'console_not_telnet'
+  | 'console_unavailable'
+  | 'no_snippets';
+
+/** GET /api/labs/{lab}/nodes/{node}/snippets — what the caller's console may run. */
+export interface EligibleSnippets {
+  /** Instance-wide feature switch. */
+  enabled: boolean;
+  running: boolean;
+  /** Protocol of the requested console role (`telnet`, `vnc`, `rdp`) or null. */
+  console_type: string | null;
+  /** Id of the caller's attached relay session for this node/console, or null. */
+  console_session: string | null;
+  console_attached: boolean;
+  /** Another snippet owns this console right now. */
+  console_busy: boolean;
+  /** Node runtime generation a start request must echo. */
+  runtime_generation: string | null;
+  /** Why nothing can run; null when snippets are listed. */
+  reason: SnippetUnavailableReason | null;
+  snippets: SnippetSummary[];
+}
+
+/** One step of a rendered plan: `command` or a bounded `wait`. */
+export interface SnippetRunStep {
+  /** 0-based position in the plan. */
+  index: number;
+  kind: 'command' | 'wait';
+  /** Resolved command text (variables substituted); null for waits. */
+  command: string | null;
+  /** Pause length in seconds; null for commands. */
+  seconds: number | null;
+  capture: string | null;
+  when_mode: string | null;
+}
+
+/** POST …/snippets/{id}/preview — the plan exactly as a start would send it. */
+export interface SnippetPreview {
+  id: string;
+  revision: string;
+  steps: SnippetRunStep[];
+  /** Restore commands run after the plan, in order. */
+  restore: string[];
+}
+
+export type SnippetRunStatus = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+
+/**
+ * How far a dispatched command got. `done` and `failed` are confirmed by a
+ * validated prompt. `pending` is recorded before the command leaves and lasts
+ * until it is confirmed (the step in flight). `unknown` means it was dispatched
+ * but the run ended (cancel, disconnect, restart) before anyone confirmed it.
+ */
+export type SnippetDispatchStatus = 'done' | 'failed' | 'pending' | 'unknown';
+
+/** A planned step the run dispatched. */
+export interface SnippetSentStep {
+  index: number;
+  status: SnippetDispatchStatus;
+}
+
+/**
+ * A restore step as resolved, with how far its dispatch got. `not_sent` means
+ * the run never got to it (it failed, was cancelled, or has not reached it).
+ */
+export interface SnippetRestoreDispatch {
+  index: number;
+  /** Resolved restore command text. */
+  command: string;
+  label: string | null;
+  status: SnippetDispatchStatus | 'not_sent';
+}
+
+/** A completed capture published as one downloadable text file. */
+export interface SnippetRunArtifact {
+  /** Capture step name; also the URL segment for download and content. */
+  name: string;
+  filename: string;
+  size: number;
+}
+
+/** A snippet run, as list/detail/start/cancel return it. */
+export interface SnippetRun {
+  /** Server-generated id (32 hex characters). */
+  id: string;
+  /** Stable lab identity — never a filesystem path. */
+  lab_id: string;
+  node_id: number;
+  /** Node name as it was when the run started. */
+  node_name: string;
+  actor: string;
+  snippet_id: string;
+  snippet_name: string;
+  snippet_revision: string;
+  console: SnippetConsoleRole;
+  status: SnippetRunStatus;
+  /** Stable machine code, null on success. */
+  reason: string | null;
+  /** Sanitized, actionable text; never console output. */
+  message: string | null;
+  started_at: string;
+  finished_at: string | null;
+  /** 1-based step being executed; null when the run is not running. */
+  current_step: number | null;
+  step_count: number;
+  /** The rendered plan — what the run intended to send. */
+  plan: SnippetRunStep[];
+  /** What actually reached the console; shorter than the plan when a run ended early. */
+  sent: SnippetSentStep[];
+  /** Restore steps with their dispatch state; absent on records from older backends. */
+  restore?: SnippetRestoreDispatch[];
+  /** Resolved input values. */
+  variables: Record<string, string | number>;
+  /** Completed captures available for download. */
+  artifacts: SnippetRunArtifact[];
+  /** Capture that was in progress when the run ended without publishing it. */
+  pending_capture: string | null;
+  /** Settings the recipe could not restore, as labels. */
+  unresolved_settings: string[];
+}
+
+export type SnippetRunFilter = {
+  node_id?: number | null;
+  snippet_id?: string | null;
+  status?: SnippetRunStatus | null;
+};
+
+export interface SnippetFileContent {
+  name: string;
+  text: string;
+  truncated: boolean;
+}
+
+export interface SnippetLibraryRef {
+  type: string;
+  key: string;
+  name: string;
+}
+
+export interface SnippetLibraryEntry {
+  id: string;
+  name: string;
+  description: string | null;
+  console: SnippetConsoleRole;
+  images: string[] | null;
+  /** `builtin` definitions are read-only. */
+  source: 'builtin' | 'custom';
+  revision: string;
+  variables: SnippetVariable[];
+  captures: string[];
+  step_count: number;
+  read_only: boolean;
+  /** Modification time of the definition file, ISO UTC; null when unknown. */
+  updated_iso: string | null;
+  /** Templates whose allowlist names this snippet. */
+  used_by: SnippetLibraryRef[];
+}
+
+export interface SnippetLibraryInvalid {
+  filename: string;
+  source: 'builtin' | 'custom';
+  reason: string;
+}
+
+export interface SnippetLibraryLimits {
+  max_file_bytes: number;
+  max_definitions: number;
+  max_import_documents: number;
+}
+
+export interface SnippetLibrary {
+  snippets: SnippetLibraryEntry[];
+  /** Definition files that failed validation; they stay unavailable. */
+  invalid: SnippetLibraryInvalid[];
+  limits: SnippetLibraryLimits;
+  schema_version: number;
+}
+
+export interface SnippetLibraryDetail extends SnippetLibraryEntry {
+  /** The definition's YAML source. */
+  yaml: string;
+}
+
+export interface SnippetImportResult {
+  imported: string[];
+}
 
 export type LibraryTemplateCreate = LibraryTemplateEdit & {
   key: string;

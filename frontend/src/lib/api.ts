@@ -20,6 +20,8 @@ export class ApiError extends Error {
   /** Subnet a rejected CIDR overlaps, and what owns it (409 conflicts, #325). */
   conflictingCidr?: string;
   source?: string;
+  /** Stable machine code the server attaches to a refusal, e.g. `stale_revision` (#429). */
+  reason?: string;
 
   constructor(
     message: string,
@@ -30,12 +32,14 @@ export class ApiError extends Error {
       field?: string;
       conflictingCidr?: string;
       source?: string;
+      reason?: string;
     }
   ) {
     super(message);
     this.field = options?.field;
     this.conflictingCidr = options?.conflictingCidr;
     this.source = options?.source;
+    this.reason = options?.reason;
     this.name = 'ApiError';
     this.statusCode = options?.statusCode ?? 0;
     this.responseCode = options?.responseCode;
@@ -111,13 +115,19 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
       }
 
       if (!response.ok || payload.code >= 400 || payload.status === 'fail' || payload.status === 'error') {
-        const detail = payload as { field?: string; conflicting_cidr?: string; source?: string };
+        const detail = payload as {
+          field?: string;
+          conflicting_cidr?: string;
+          source?: string;
+          data?: { reason?: string } | null;
+        };
         throw new ApiError(payload.message || 'Request failed.', {
           statusCode: response.status,
           responseCode: payload.code,
           field: detail.field,
           conflictingCidr: detail.conflicting_cidr,
-          source: detail.source
+          source: detail.source,
+          reason: detail.data?.reason
         });
       }
 

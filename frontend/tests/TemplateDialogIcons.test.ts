@@ -18,6 +18,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { tick } from 'svelte';
 import type { LibraryIcon, LibraryIconsResponse, LibraryTemplate } from '$lib/types';
 
+// #429: the dialog also reads the snippet library for its allowlist editor.
+// Keep the icon tests about icons: that read is doubled with an empty library.
+const listSnippetLibrary = vi.fn();
+
+vi.mock('$lib/services/consoleSnippets', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('$lib/services/consoleSnippets')>();
+  return {
+    ...actual,
+    listSnippetLibrary: (...args: unknown[]) => listSnippetLibrary(...args)
+  };
+});
+
 const loadLibraryIcons = vi.fn();
 
 vi.mock('$lib/services/libraryIcons', async (importOriginal) => {
@@ -87,6 +99,10 @@ function savedEdit(): Record<string, unknown> {
 beforeEach(() => {
   loadLibraryIcons.mockReset();
   loadLibraryIcons.mockResolvedValue(catalog());
+  listSnippetLibrary.mockReset();
+  listSnippetLibrary.mockResolvedValue({
+    snippets: [], invalid: [], limits: { max_file_bytes: 65536, max_definitions: 256, max_import_documents: 64 }, schema_version: 1
+  });
 });
 
 describe('TemplateDialog icon assignment (#422)', () => {

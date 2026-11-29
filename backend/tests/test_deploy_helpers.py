@@ -398,6 +398,42 @@ def test_installer_summary_documents_iourc_dir():
     assert "System IOURC license directory for IOL / IOU nodes" in body
 
 
+def test_provisioner_creates_private_snippets_dir_for_service_account():
+    # #429: custom console snippet definitions live owner-only, like IOURC,
+    # in the directory the backend's environment names.
+    body = PROVISION_SH.read_text()
+    resolved = 'snippets_dir="$(awk -F= \'/^USER_SNIPPETS_DIR=/{print $2}\' "${ENV_FILE}" | tail -n1)"'
+    default = 'snippets_dir="${snippets_dir:-${base_data_dir}/snippets}"'
+    recorded = 'ensure_env_var "USER_SNIPPETS_DIR" "${snippets_dir}"'
+    created = 'install -d -o "${APP_OWNER}" -g "${APP_GROUP}" -m 0700 "${snippets_dir}"'
+    for line in (resolved, default, recorded, created):
+        assert line in body, line
+    # Read the saved location, apply the default, then record and create it.
+    assert body.index(resolved) < body.index(default) < body.index(recorded) < body.index(created)
+    assert (
+        "install -d -o \"${APP_OWNER}\" -g \"${APP_GROUP}\" -m 0700 /var/lib/nova-ve/iourc /var/lib/nova-ve/snippets"
+        in body
+    )
+
+
+def test_installer_summary_documents_snippets_dir():
+    body = INSTALL_SH.read_text()
+    assert 'USER_SNIPPETS_DIR="${USER_SNIPPETS_DIR:-${BASE_DATA_DIR}/snippets}"' in body
+    assert "| \\`USER_SNIPPETS_DIR\\` | \\`${USER_SNIPPETS_DIR}\\` |" in body
+    assert "Custom console snippet definitions" in body
+
+
+def test_console_snippets_off_switch_is_documented_without_being_set():
+    """The shipped environment names the definitions directory and documents
+    the instance-wide off switch; templates opt in on their own."""
+    example = (REPO_ROOT / "deploy" / "env" / "backend.env.example").read_text()
+    assert "USER_SNIPPETS_DIR=/var/lib/nova-ve/snippets\n" in example
+    assert "# NOVA_VE_CONSOLE_SNIPPETS_ENABLED=false" in example
+    assert "\nNOVA_VE_CONSOLE_SNIPPETS_ENABLED=" not in example
+    sandbox = (REPO_ROOT / "docker-compose.yml").read_text()
+    assert "USER_SNIPPETS_DIR: /data/snippets" in sandbox
+
+
 def test_local_rancher_setup_does_not_emit_default_database_url():
     body = (DEPLOY_SCRIPTS / "setup-local-rancher.sh").read_text()
     assert "postgresql+asyncpg://nova:nova" not in body

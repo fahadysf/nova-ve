@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in expiration of saved console recordings (#291)."""
+"""Opt-in expiration of saved console recordings (#291) and snippet runs (#429)."""
 
 import asyncio
 import logging
 import re
+import shutil
 import stat
 import time
 from collections.abc import Iterator
@@ -19,6 +20,15 @@ from app.services.console_recording import (
     ConsoleRecordingService,
     delete_recording_files,
     read_recording_header,
+)
+from app.services.console_snippets import (
+    RUN_RECORD_NAME,
+    SNIPPETS_SUBFOLDER,
+    STATUS_RUNNING,
+    SnippetRunService,
+    get_snippet_runner,
+    read_run_record,
+    run_directories,
 )
 from app.services.lab_paths import FOLDER_DELETIONS
 
@@ -88,10 +98,37 @@ def _expired_candidates(settings: Settings, cutoff: int) -> Iterator[Path]:
                     _logger.warning("Could not inspect a saved console recording", exc_info=True)
 
 
-async def expire_recordings(settings: Settings, recorder: ConsoleRecordingService) -> int:
+def _expired_snippet_candidates(settings: Settings, cutoff: int) -> Iterator[Path]:
+    """Snippet runs whose record is older than ``cutoff`` (#429).
+
+    They live beside the recordings of the same lab identity, so the same
+    retention setting applies. A run still marked running is never expired
+    here: it is either live or waiting to be reconciled as interrupted.
+    """
+    for identity in _recording_directories(settings):
+        runs = identity / SNIPPETS_SUBFOLDER
+        if runs.is_symlink() or not runs.is_dir() or runs.resolve() != runs:
+            continue
+        for run in run_directories(runs):
+            try:
+                info = (run / RUN_RECORD_NAME).lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                _logger.warning("Could not inspect a saved snippet run", exc_info=True)
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_mtime_ns <= cutoff:
+                yield run
+
+
+async def expire_recordings(
+    settings: Settings, recorder: ConsoleRecordingService, runner: SnippetRunService | None = None
+) -> int:
     days = settings.RECORDINGS_RETENTION_DAYS
     if days == 0:
         return 0
+    if runner is None:
+        runner = get_snippet_runner()
     cutoff = time.time_ns() - days * _DAY_NS
     candidates = _expired_candidates(settings, cutoff)
     removed = 0
@@ -110,13 +147,32 @@ async def expire_recordings(settings: Settings, recorder: ConsoleRecordingServic
                 continue
             except (OSError, ValueError, RuntimeError):
                 _logger.warning("Could not expire a saved console recording", exc_info=True)
+
+    runs = _expired_snippet_candidates(settings, cutoff)
+    while batch := await asyncio.to_thread(lambda: list(islice(runs, _SCAN_BATCH_SIZE))):
+        for run in batch:
+            await asyncio.sleep(0)
+            if runner.is_active(run.name):
+                continue
+            record = read_run_record(run)
+            if record is None or record.get("status") == STATUS_RUNNING:
+                continue
+            try:
+                shutil.rmtree(run)
+                removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError:
+                _logger.warning("Could not expire a saved snippet run", exc_info=True)
     return removed
 
 
-async def run_recording_retention(settings: Settings, recorder: ConsoleRecordingService) -> None:
+async def run_recording_retention(
+    settings: Settings, recorder: ConsoleRecordingService, runner: SnippetRunService | None = None
+) -> None:
     while True:
         try:
-            removed = await expire_recordings(settings, recorder)
+            removed = await expire_recordings(settings, recorder, runner)
             if removed:
                 _logger.info("Expired %d saved console recordings", removed)
         except Exception:

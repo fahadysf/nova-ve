@@ -34,6 +34,8 @@ Each module under `routers/` mounts an `APIRouter` at a path prefix:
 | `dynamips.py` | `/api/dynamips` | Idle-PC calibration API. |
 | `docker_images.py` | `/api/docker/images` | Local Docker image inspection for node templates. |
 | `library.py` | `/api/library` | User image, template and icon library management. |
+| `snippet_library.py` | `/api/library/snippets` | Console snippet definition library: list, view, create, edit, delete, import, export (#429). Administrator-only. |
+| `snippets.py` | `/api/labs` | Console snippets per lab (#429): what a node's attached console may run, command preview, start/cancel of a run, run history and capture downloads. Included before `labs.py`, like `recordings.py`. |
 | `manage.py` | `/api/manage` | Lab + node management views. |
 | `ws.py` | `/ws` | WebSocket fan-out for runtime state. |
 
@@ -68,6 +70,9 @@ Each service owns one concern. Routers stay thin and delegate everywhere:
 | `guacamole_db_service` | Wire console connections into the Guacamole DB. |
 | `html5_service` | HTML5 console URL builder. |
 | `ws_hub` | WebSocket fan-out — subscribe-by-lab, broadcast runtime events. |
+| `snippet_definitions` | Strict YAML schema, typed variables and one-pass command rendering for console snippet definitions (#429). No I/O. |
+| `snippet_library` | Definition library storage (#429): shipped read-only definitions, custom ones written atomically owner-only, import/export. |
+| `console_snippets` | Console snippet runs (#429): eligibility, arming from an idle prompt, step execution and capture on the caller's attached relay, durable run history. |
 
 ## EVE-NG importer
 

@@ -6,8 +6,9 @@ A working nova-ve install carries state in three places. A complete backup captu
 
 | Source | What's in it | Frequency |
 |---|---|---|
-| `/var/lib/nova-ve/labs/` | Every lab JSON + per-node runtime state directories | Per change (continuous) or daily |
+| `/var/lib/nova-ve/labs/` | Lab JSON, per-node runtime state, console recordings, and snippet run history | Per change (continuous) or daily |
 | `/var/lib/nova-ve/templates/` | Vendor-converted templates from the EVE-NG importer + any hand-authored templates | After every importer run; otherwise rarely changes |
+| `/var/lib/nova-ve/snippets/` | Custom console snippet definitions (#429) | After every definition change |
 | `/var/lib/nova-ve/images/` | Vendor boot disks (qcow2 / .image / .bin / Docker markers) | Once per major import; large but mostly static |
 | Postgres database `novadb` | User accounts, session state, audit log, app metadata | Daily |
 | Backend configuration | Environment settings and deployment credentials | After installation and after configuration or credential changes |
@@ -23,9 +24,12 @@ The commands below use `rsync`, which is not part of the provisioner's package l
 sudo rsync -a --delete \
   /var/lib/nova-ve/labs/ \
   /var/lib/nova-ve/templates/ \
+  /var/lib/nova-ve/snippets/ \
   /etc/nova-ve/ \
   /backup/dest/nova-ve-state/
 ```
+
+The labs tree includes each lab's hidden `.recordings/` sidecar: session recordings and, since #429, console snippet runs with their captured output. Treat that backup as sensitive — a captured running configuration contains whatever secrets the devices hold.
 
 **B — Postgres dump:**
 
@@ -48,7 +52,7 @@ sudo rsync -a --delete \
 On a freshly-provisioned target host:
 
 1. Run `install.sh` to lay down the runtime, services, and a clean `/var/lib/nova-ve/` tree.
-2. `sudo rsync` your state backup back onto `/var/lib/nova-ve/labs/`, `/var/lib/nova-ve/templates/`, and `/etc/nova-ve/`.
+2. `sudo rsync` your state backup back onto `/var/lib/nova-ve/labs/`, `/var/lib/nova-ve/templates/`, `/var/lib/nova-ve/snippets/`, and `/etc/nova-ve/`.
 3. Re-import the Postgres dump:
    ```bash
    sudo -u postgres pg_restore --clean --if-exists -d novadb /backup/source/novadb-YYYY-MM-DD.dump

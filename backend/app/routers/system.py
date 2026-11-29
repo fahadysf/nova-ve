@@ -296,6 +296,8 @@ async def get_settings_route(
                 "images_dir": str(settings.IMAGES_DIR),
                 "templates_dir": str(settings.TEMPLATES_DIR),
                 "user_templates_dir": str(settings.USER_TEMPLATES_DIR),
+                # #429 — custom console snippet definitions.
+                "user_snippets_dir": str(getattr(settings, "USER_SNIPPETS_DIR", "") or ""),
             },
             "overrides": sorted(overrides.keys()),
             "restart_required": bool(overrides),

@@ -39,7 +39,12 @@ from app.schemas.node import (
 from app.schemas.user import UserRead
 from app.services.async_utils import notify_after_mutation, run_mutation, wait_for_mutation
 from app.services.guacamole_db_service import GuacamoleDatabaseError, GuacamoleDatabaseService
-from app.services.console_recording import get_console_recorder, lab_recordings_dir, recording_lab_id
+from app.services.console_recording import (
+    attachment_problem,
+    get_console_recorder,
+    lab_recordings_dir,
+    recording_lab_id,
+)
 from app.services.docker_image_service import DockerImageError
 from app.services import audit_service
 from app.services.html5_service import Html5SessionError, Html5SessionService
@@ -310,6 +315,39 @@ def _can_open_lab(current_user: UserRead, lab_path: str) -> bool:
     except PermissionError:
         return False
     return True
+
+
+def _snippets_opted_in(lab_data: dict, node_id: int) -> bool:
+    """Whether the node's effective template allows console snippets (#429).
+
+    Only the server-side template decides: node extras and request fields
+    never grant it. A node without a resolvable template is not opted in.
+    """
+    node = (lab_data.get("nodes") or {}).get(str(node_id)) or {}
+    template_key = str(node.get("template") or "")
+    node_type = str(node.get("type") or "")
+    if not template_key or not node_type:
+        return False
+    try:
+        template = TemplateService().get_template(node_type, template_key)
+    except (TemplateError, ValueError, TypeError):
+        return False
+    return bool(getattr(template, "console_snippets", None))
+
+
+def _console_relay_needed(lab_data: dict, node_id: int) -> bool:
+    """Whether an HTML5 telnet launch goes through the recording relay.
+
+    With recording on, every telnet console does. With recording off the
+    relay exists only for console snippets (#429), so only a node whose
+    template opted in gets one; every other console keeps the direct path.
+    """
+    settings = get_settings()
+    if getattr(settings, "RECORDINGS_ENABLED", True):
+        return True
+    if not getattr(settings, "CONSOLE_SNIPPETS_ENABLED", True):
+        return False
+    return _snippets_opted_in(lab_data, node_id)
 
 
 def _recording_lab_file(scoped_path: str) -> Path:
@@ -2712,6 +2750,7 @@ async def node_html5(
     lab_path: str,
     node_id: int,
     console: str = "primary",
+    attachment: str | None = None,
     current_user: UserRead = Depends(get_current_user),
 ):
     # #268 — ``console`` selects which declared console session to open:
@@ -2722,6 +2761,11 @@ async def node_html5(
             "status": "fail",
             "message": f"Unknown console mode {console!r}; expected 'primary' or 'second'.",
         }
+    # #429 — ``attachment`` is the nonce the canvas generated for this one
+    # launch, so a snippet run can later resolve exactly this relay among the
+    # account's windows. Older clients omit it.
+    if (problem := attachment_problem(attachment)) is not None:
+        return {"code": 400, "status": "fail", "message": problem}
 
     if not getattr(current_user, "html5", True):
         return {
@@ -2760,7 +2804,8 @@ async def node_html5(
         settings = get_settings()
         console_host = console_info["host"]
         console_port = int(console_info["port"])
-        if console_info["console"] == "telnet":
+        recording = None
+        if console_info["console"] == "telnet" and _console_relay_needed(data, node_id):
             try:
                 lab_file = _recording_lab_file(scoped_path)
             except (PermissionError, ValueError):
@@ -2776,6 +2821,7 @@ async def node_html5(
                     target_port=console_port,
                     username=current_user.username,
                     mode=console,
+                    attachment=attachment or None,
                 )
             if recording is not None:
                 console_port = recording.listen_port

@@ -13,6 +13,7 @@ import {
   ScrollText,
   Settings,
   Shapes,
+  SquareTerminal,
   Users,
 } from 'lucide-svelte';
 
@@ -57,6 +58,8 @@ export const NAV_SECTIONS: readonly NavSection[] = [
       { label: 'Images & Templates', href: '/library/images', icon: HardDrive },
       // Shared icon library (#422): uploaded PNG/SVG assets templates pick from.
       { label: 'Icons', href: '/library/icons', icon: Shapes },
+      // Console snippet definitions (#429): the YAML macros templates allow.
+      { label: 'Snippets', href: '/library/snippets', icon: SquareTerminal },
     ],
   },
   {

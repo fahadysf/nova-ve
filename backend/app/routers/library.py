@@ -21,6 +21,10 @@ noted:
 * ``GET  /api/library/icons`` — the shared icon library with metadata (#422);
   readable by every signed-in user, like the icon endpoint itself.
 * ``POST /api/library/icons`` — upload a validated PNG or SVG icon (admin).
+ * ``console_snippets`` on a template is its snippet allowlist (#429): read
+   with the template and replaced by ``PATCH`` (``[]`` disables snippets).
+   The snippet definitions themselves live behind ``/api/library/snippets``
+   (``app.routers.snippet_library``).
 """
 
 from __future__ import annotations
@@ -99,6 +103,9 @@ class TemplateEditBody(BaseModel):
     # #422 — a registered icon file name assigns the template's icon; an
     # explicit null clears it so the template uses its category default.
     icon: str | None = None
+    # #429 — replaces the template's snippet allowlist; `[]` (or null)
+    # disables console snippets for the template.
+    console_snippets: list[str] | None = None
     cpulimit: int | None = Field(default=None, ge=0)
     image_aliases: list[str] | None = None
     interface_naming: dict[str, Any] | None = None
@@ -144,6 +151,7 @@ async def list_library_templates(
                 "extras": {field["key"]: extras[field["key"]] for field in extras_schema if field["key"] in extras},
                 "extras_schema": extras_schema,
                 "paired_parent": template.get("paired_parent"),
+                "console_snippets": template["console_snippets"],
                 "images": template["images"],
             }
         )
@@ -251,26 +259,31 @@ _UPLOAD_TOO_LARGE = f"Icon uploads must be {MAX_ICON_UPLOAD_BYTES // 1024} KiB o
 
 
 class _UploadTooLarge(Exception):
+    def __init__(self, message: str = _UPLOAD_TOO_LARGE) -> None:
+        super().__init__(message)
+        self.message = message
+
     def __str__(self) -> str:
-        return _UPLOAD_TOO_LARGE
+        return self.message
 
 
-async def _bounded_icon_form(request: Request):
-    """Read the icon upload's multipart body under a total byte bound.
+async def _bounded_form(request: Request, *, limit: int, too_large: str):
+    """Read a small upload's multipart body under a total byte bound.
 
     Returns the parser's form context manager, as ``request.form()`` would.
     The bound is enforced on the incoming stream itself, before the multipart
     parser — and anything it would spool to disk — sees any of it, so it
-    holds whether or not the client sent a ``Content-Length`` header.
+    holds whether or not the client sent a ``Content-Length`` header. Raises
+    ``_UploadTooLarge(too_large)`` past ``limit`` bytes.
     """
     declared = request.headers.get("content-length")
-    if declared is not None and (not declared.isdigit() or int(declared) > MAX_ICON_UPLOAD_BYTES):
-        raise _UploadTooLarge
+    if declared is not None and (not declared.isdigit() or int(declared) > limit):
+        raise _UploadTooLarge(too_large)
     body = bytearray()
     async for chunk in request.stream():
         body += chunk
-        if len(body) > MAX_ICON_UPLOAD_BYTES:
-            raise _UploadTooLarge
+        if len(body) > limit:
+            raise _UploadTooLarge(too_large)
     delivered = False
 
     async def receive() -> dict[str, Any]:
@@ -285,6 +298,11 @@ async def _bounded_icon_form(request: Request):
     # handler turns into an answer instead of a bare HTTP 400.
     scope = {key: value for key, value in request.scope.items() if key != "app"}
     return Request(scope, receive).form(max_files=1, max_fields=1)
+
+
+async def _bounded_icon_form(request: Request):
+    """The icon upload's form, bounded by :data:`MAX_ICON_UPLOAD_BYTES`."""
+    return await _bounded_form(request, limit=MAX_ICON_UPLOAD_BYTES, too_large=_UPLOAD_TOO_LARGE)
 
 
 @router.post(

@@ -1,0 +1,50 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# Built-in console snippet (#429). Read-only: copy it to a custom definition
+# to adapt it for another image.
+#
+# Saves the running configuration exactly as the CLI shows it. Verified on a
+# Cisco CSR 1000V (IOS-XE) image: from the privileged EXEC prompt,
+# `terminal length 0` followed by `show running-config` returns the
+# configuration ending with the `end` line and the privileged prompt.
+#
+# Requirements on the device:
+#   * the console is at the privileged EXEC prompt (`hostname#`), idle;
+#   * the image answers `show running-config` with a final `end` line.
+# Other IOS-family images (IOSv, IOSvL2, IOL) are deliberately not listed
+# until their output is verified the same way. A run never saves changes.
+version: 1
+id: ios-running-config
+name: Running configuration
+description: Saves the running configuration as shown by show running-config.
+console: primary
+images:
+  - csr1000v*
+# Shared Cisco IOS-XE profile checks. Patterns match one whole console line.
+prompt: '(?m)^[A-Za-z0-9_.-]+#[ \t]*$'
+modes:
+  exec: '(?m)^[A-Za-z0-9_.-]+>[ \t]*$'
+  config: '(?m)^[A-Za-z0-9_.-]+\(config(-[A-Za-z0-9_-]+)?\)#?[ \t]*$'
+  login: '(?im)^[ \t]*(username|user name|password|login)[^\n]*:[ \t]*$'
+errors:
+  - '(?m)^[ \t]*% .*$'
+pager: '(?im)^[ \t]*--more.*$'
+limits:
+  step_timeout: 60
+  run_timeout: 180
+  max_output_bytes: 2097152
+steps:
+  # Leave configuration mode first when the console was left there.
+  - command: end
+    when_mode: config
+  # One continuous response: no `--More--` paging inside the capture.
+  - command: terminal length 0
+  - command: show running-config
+    capture: running-config
+    # The validated completion boundary: a response that stops earlier is
+    # truncated and is not published.
+    ends_with: '^end$'
+restore:
+  - command: terminal length 24
+    label: terminal length

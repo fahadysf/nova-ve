@@ -17,6 +17,7 @@ Each entry names the user, the source address, the time, and the object involved
 | Folders | Created, renamed, deleted |
 | Consoles | Opened, closed (with how long it was open) |
 | Recordings | Recording started, stopped, deleted |
+| Snippets | Snippet run started, finished (with status and failure reason), cancelled, run deleted; definitions created, updated, deleted, imported |
 | Images | Uploaded, deleted, Docker image marked / unmarked / pulled, Dynamips image calibrated |
 | Templates | Edited (with the fields that changed) |
 | System | Settings changed, IOL license replaced |
@@ -39,7 +40,8 @@ A console handed to an external or native client (the `telnet://`, `vnc://` and 
 
 - **Layout.** Node positions, port positions and link styling do not affect what a lab does.
 - **Automatic housekeeping.** The bridge reconciliation the canvas runs when a lab opens, and re-computing an image's checksum, change nothing a user did.
-- **Reading.** Opening or downloading a recording is not recorded.
+- **Reading.** Opening or downloading a recording is not recorded. Viewing or downloading a snippet run's captures is not recorded either.
+- **Console content.** A snippet run is recorded with its snippet, revision, node, status and counts only. The commands it sent, the values the user entered and the output it captured never reach the activity log — they stay with the run, where the same people who may see the run may see them.
 
 ### Limits worth knowing
 
@@ -78,7 +80,7 @@ Entries are stored in the `audit_log` table of the Postgres database, so they ar
 | Parameter | Meaning |
 |---|---|
 | `q` | Free-text search |
-| `category` | `auth`, `user`, `lab`, `node`, `network`, `link`, `folder`, `console`, `recording`, `image`, `template`, `system` |
+| `category` | `auth`, `user`, `lab`, `node`, `network`, `link`, `folder`, `console`, `recording`, `snippet`, `image`, `template`, `system` |
 | `action` | For example `create`, `start`, `open`, `close`, `mark`, `pull`, `settings`, `login_failed` |
 | `actor` | A username |
 | `from`, `to` | Epoch-second bounds, inclusive |
