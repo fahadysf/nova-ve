@@ -13,6 +13,7 @@ from app.dependencies import get_current_admin, get_current_user
 from app.openapi import COMMON_RESPONSES
 from app.schemas.user import UserRead
 from app.services.cluster import hosts as host_rules
+from app.services.cluster import networks as cluster_networks
 from app.services.cluster.protocol import HOST_LIMIT, ClusterError
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import cluster_service
@@ -68,6 +69,7 @@ async def list_hosts(
         "hosts": [host_rules.public_view(h) for h in _sorted_hosts()],
         "limit": HOST_LIMIT,
         "cluster_enabled": cluster_registry.enabled,
+        "pending_enrollments": await cluster_service.pending_enrollments(db),
     })
 
 
@@ -134,6 +136,16 @@ async def create_enrollment(
     ))
 
 
+@router.delete("/enrollment/{enrollment_id}", summary="Cancel an unused enrollment command")
+async def cancel_enrollment(
+    enrollment_id: str,
+    admin: UserRead = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    await cluster_service.cancel_enrollment(db, enrollment_id, actor=admin.username)
+    return _ok(message="Enrollment cancelled.")
+
+
 @router.post("/enroll", summary="Join a compute agent using a one-time token")
 async def enroll(body: AgentEnrollment, db: AsyncSession = Depends(get_db)):
     return _ok(await cluster_service.complete_enrollment(db, body.model_dump()))
@@ -168,7 +180,10 @@ async def placement(
             **host_rules.public_view(host, detail=False),
             "eligible": not reasons, "reasons": reasons,
         })
-    return _ok({"hosts": choices, "cluster_enabled": cluster_registry.enabled, "limit": HOST_LIMIT})
+    return _ok({
+        "hosts": choices, "cluster_enabled": cluster_registry.enabled, "limit": HOST_LIMIT,
+        "network_support": cluster_networks.support(), "service_host_id": cluster_registry.local_id,
+    })
 
 
 @router.get("/status", summary="Cluster totals and per-host measurements")

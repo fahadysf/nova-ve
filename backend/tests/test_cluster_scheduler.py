@@ -14,6 +14,7 @@ from app.models.cluster import (
     ClusterPlacement,
 )
 from app.services.cluster import networks
+from app.services.cluster.agent_core import AgentCore
 from app.services.cluster.protocol import ClusterError, enrollment_proof, token_key
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import cluster_service
@@ -389,5 +390,54 @@ def test_mtu_failure_blocks_the_start(cluster_env):
         await refused(start(db, lab, 1), "mtu_failure")
         assert host.starts == 0
         assert cluster_registry.get(*KEY)["state"] == "failed"
+
+    run(cluster_env, scenario)
+
+
+def test_host_bound_networks_stay_on_the_controller_host(cluster_env):
+    async def scenario(db):
+        b = await join(cluster_env, db, "b")
+        lab = write_lab(
+            cluster_env, [node(1, placement_host_id=b)],
+            networks={"1": {"id": 1, "name": "wan", "type": "bridge_cloud", "config": {}, "runtime": {}}},
+            links=[{"id": "l", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 1}}],
+        )
+        error = await refused(start(db, lab), "pinned_host_unavailable")
+        assert "bound to the controller" in error.message
+        assert cluster_env.hosts[b].starts == 0
+
+    run(cluster_env, scenario)
+
+
+def test_local_placement_uses_the_runtime_through_the_same_contract(cluster_env, monkeypatch):
+    running = set()
+    monkeypatch.setattr(
+        NodeRuntimeService, "start_node", lambda self, lab, node_id, **_: running.add(node_id)
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService, "_stop_node",
+        lambda self, lab, lab_id, node_id, **_: running.discard(node_id),
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService, "is_node_running", lambda self, lab_id, node_id: node_id in running
+    )
+    monkeypatch.setattr(AgentCore, "status", lambda self: report())
+    monkeypatch.setattr(AgentCore, "inventory", lambda self: [
+        {"lab_id": LAB_ID, "node_id": n, "running": True} for n in running
+    ])
+    monkeypatch.setattr(AgentCore, "resolve_image", lambda self, node: {"present": True})
+    monkeypatch.setattr(cluster_registry, "agent_factory", cluster_registry._default_agent)
+
+    async def scenario(db):
+        lab = write_lab(cluster_env, [node(1, placement_host_id=None)])
+        entry = await start(db, lab)
+        assert entry["host_id"] == cluster_registry.local_id and running == {1}
+        # The authoritative lab file is never replaced by an agent copy.
+        assert not (cluster_env.settings.LABS_DIR / f"{LAB_ID}.json").exists()
+        NodeRuntimeService().stop_node(lab, 1)
+        await cluster_service.flush(db)
+        row = await db.get(ClusterPlacement, KEY)
+        await db.refresh(row)
+        assert row.state == "stopped" and not running
 
     run(cluster_env, scenario)

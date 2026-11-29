@@ -120,6 +120,7 @@ nav:
       - Node add/edit workflow: development/node-add-edit-workflow.md
       - NAT-Cloud network internals: development/nat-cloud-network.md
       - Isolated bridge DHCP: development/bridge-dhcp.md
+      - Multi-host clusters: development/cluster.md
       - Design system adoption: development/design-system.md
       - Deployment contract: development/deployment-contract.md
       - CI — self-hosted runner: development/ci/self-hosted-runner.md

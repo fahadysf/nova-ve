@@ -177,11 +177,39 @@ def test_agent_requires_mutual_tls_bound_to_its_host_id_and_tunnels_consoles(
         return {"port": echo.getsockname()[1]}
 
     monkeypatch.setattr(AgentCore, "query", query)
+    monkeypatch.setattr(AgentCore, "_perform", lambda self, *args: {
+        "state": "succeeded", "running": True, "has_data": True,
+    })
+
+    async def capture(self, lab, node_id, interface_index, limits):
+        return {"pcap": b"PCAP", "filename": "n.pcap", "headers": {"X-Capture-Packets": "1"}}
+
+    monkeypatch.setattr(AgentCore, "capture", capture)
     config = {"host_id": HOST_ID, "listen": "127.0.0.1", "port": _free_port(), "tunnel_port": _free_port()}
 
     with _Server(lambda ready, stop: cluster_agent.serve(config, directory, ready, stop)):
         context = authority.client_context()
         assert RemoteAgent(HOST_ID, "127.0.0.1", config["port"], context).status() == {"ok": True}
+        agent = RemoteAgent(HOST_ID, "127.0.0.1", config["port"], context)
+        assert agent.execute(request("op-9", 1))["running"] is True
+        assert agent.operation("op-9")["state"] == "succeeded"
+        captured = asyncio.run(agent.capture({"id": LAB_ID}, 1, 0, {}))
+        assert (captured["pcap"], captured["filename"]) == (b"PCAP", "n.pcap")
+        assert captured["headers"]["x-capture-packets"] == "1"
+        # A streamed upload larger than one chunk arrives intact.
+        payload = bytes(range(256)) * 12000
+        digest = hashlib.sha256(payload).hexdigest()
+        agent._request(
+            "PUT", "/artifacts/images", params={"path": "qemu/up/hda.qcow2", "sha256": digest},
+            content=iter([payload[:1000000], payload[1000000:]]), timeout=30,
+        )
+        assert (cluster_env.settings.IMAGES_DIR / "qemu/up/hda.qcow2").read_bytes() == payload
+        with pytest.raises(ClusterError) as rejected:
+            agent._request(
+                "PUT", "/artifacts/images", params={"path": "../x", "sha256": digest},
+                content=iter([b"x"]),
+            )
+        assert rejected.value.reason == "invalid_request"
         # Another host id: the certificate does not name it.
         with pytest.raises(HostUnreachable):
             RemoteAgent("other", "127.0.0.1", config["port"], context).status()

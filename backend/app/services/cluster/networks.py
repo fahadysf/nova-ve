@@ -96,6 +96,18 @@ def host_bound(network: dict[str, Any]) -> bool:
     return kind == "bridge_cloud" or kind.startswith("pnet")
 
 
+def support() -> list[dict[str, Any]]:
+    """Which network types can span hosts, for editors to explain."""
+    spanning = {"scope": "cross_host", "runtimes": ["qemu", "docker", "iol", "dynamips"]}
+    bound = {"scope": "controller_host", "runtimes": ["qemu", "docker", "iol", "dynamips"]}
+    return [
+        {"type": "linux_bridge", "managed_dhcp": True, **spanning},
+        {"type": NAT_CLOUD_TYPE, "managed_dhcp": True, **spanning},
+        {"type": "bridge_cloud", "managed_dhcp": False, **bound},
+        {"type": "pnet", "managed_dhcp": False, **bound},
+    ]
+
+
 def managed_kind(network: dict[str, Any]) -> str | None:
     if str(network.get("type") or "") == NAT_CLOUD_TYPE:
         return "nat_cloud"
@@ -355,6 +367,12 @@ async def ensure_for_node(
     for network_id in sorted(node_network_ids(lab, node_id)):
         network = lab["networks"][str(network_id)]
         if host_bound(network):
+            if host_id != cluster_registry.local_id:
+                raise ClusterError(
+                    "network_unavailable",
+                    f"Network {network.get('name')} is bound to the controller's physical "
+                    f"networking and cannot reach {cluster_registry.host_name(host_id)}.",
+                )
             continue
         uid = network_uid(str(lab["id"]), network_id, network)[0]
         attached.append(uid)

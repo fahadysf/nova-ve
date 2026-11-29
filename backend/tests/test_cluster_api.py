@@ -81,6 +81,8 @@ def test_enrollment_command_joins_hosts_up_to_the_release_limit(api, cluster_env
     refused = api.post("/api/cluster/enrollment", json={})
     assert refused.status_code == 409
     assert refused.json()["reason"] == "host_limit"
+    pending = api.post("/api/cluster/enrollment", json={})
+    assert pending.status_code == 409
     checked = api.post(f"/api/cluster/hosts/{config['host_id']}/check").json()["data"]
     assert checked["status"] == "ready"
     assert [c["id"] for c in checked["checks"]] == ["identity", "runtime", "overlay", "ready"]
@@ -186,3 +188,15 @@ def test_capture_reports_unavailable_without_the_capture_feature(api, cluster_en
     response = api.post("/api/labs/demo.json/nodes/1/interfaces/0/capture")
     assert response.status_code == 503
     assert response.json()["reason"] == "capture_unavailable"
+
+
+def test_a_pending_enrollment_can_be_cancelled_and_network_support_is_published(api):
+    created = api.post("/api/cluster/enrollment", json={"name": "b"}).json()["data"]
+    [pending] = api.get("/api/cluster/hosts").json()["data"]["pending_enrollments"]
+    assert pending["enrollment_id"] == created["enrollment_id"]
+    assert created["command"].split()[-3] not in json.dumps(pending)
+    assert api.delete(f"/api/cluster/enrollment/{created['enrollment_id']}").status_code == 200
+    assert api.get("/api/cluster/hosts").json()["data"]["pending_enrollments"] == []
+    assert api.delete(f"/api/cluster/enrollment/{created['enrollment_id']}").status_code == 404
+    support = api.get("/api/cluster/placement").json()["data"]["network_support"]
+    assert {s["type"]: s["scope"] for s in support}["bridge_cloud"] == "controller_host"

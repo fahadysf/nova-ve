@@ -212,11 +212,7 @@ class ClusterService:
         async with self._lock("enroll"):
             now = int(time.time())
             # An unused, unexpired command holds one of the release's slots.
-            pending = (await db.execute(
-                select(ClusterEnrollment.id).where(
-                    ClusterEnrollment.used_at.is_(None), ClusterEnrollment.expires_at > now
-                )
-            )).scalars().all()
+            pending = await self.pending_enrollments(db)
             if len(cluster_registry.hosts) + len(pending) >= HOST_LIMIT:
                 raise self._limit_error()
             token_id, secret = secrets.token_hex(8), secrets.token_urlsafe(32)
@@ -242,6 +238,31 @@ class ClusterService:
             "enrollment_id": token_id, "command": command, "expires_at": expires,
             "ca_fingerprint": ca_fingerprint,
         }
+
+    async def pending_enrollments(self, db: AsyncSession) -> list[dict[str, Any]]:
+        rows = (await db.execute(
+            select(ClusterEnrollment).where(
+                ClusterEnrollment.used_at.is_(None),
+                ClusterEnrollment.expires_at > int(time.time()),
+            )
+        )).scalars().all()
+        return [
+            {"enrollment_id": r.id, "name": r.name, "expires_at": r.expires_at,
+             "created_by": r.created_by}
+            for r in rows
+        ]
+
+    async def cancel_enrollment(self, db: AsyncSession, enrollment_id: str, *, actor: str) -> None:
+        async with self._lock("enroll"):
+            row = await db.get(ClusterEnrollment, enrollment_id)
+            if row is None or row.used_at is not None:
+                raise ClusterError("enrollment_missing", "No unused enrollment with that id.", status=404)
+            await db.delete(row)
+            await db.commit()
+        await audit_service.record(
+            "cluster.enrollment_cancel", actor=actor, target_type="cluster_enrollment",
+            target_id=enrollment_id,
+        )
 
     async def complete_enrollment(self, db: AsyncSession, request: dict[str, Any]) -> dict[str, Any]:
         await self.ensure_local_host(db)
@@ -350,11 +371,11 @@ class ClusterService:
                   "Ready." if runtime_ok and overlay_ok else f"{name}: resolve the failed checks and retry."),
         ]
 
-    async def refresh_host(self, db: AsyncSession, host_id: str) -> None:
-        """Sample one host and reconcile the placements it owns."""
+    async def _sample(self, host_id: str) -> tuple | None:
+        """Ask one host for telemetry and inventory. No database access."""
         host = cluster_registry.hosts.get(host_id)
         if host is None:
-            return
+            return None
         with cluster_registry.lock:
             before = {
                 key: entry["revision"] for key, entry in cluster_registry.placements.items()
@@ -363,15 +384,23 @@ class ClusterService:
         try:
             agent = cluster_registry.agent(host_id)
             report = await asyncio.to_thread(agent.status)
-            interfaces = report.pop("interfaces", {})
             inventory = await asyncio.to_thread(agent.inventory)
-            report["interfaces"] = interfaces
             error = None
         except ClusterError as exc:
             report, inventory, error = None, None, exc.message
         except Exception as exc:  # noqa: BLE001 - one host must not stop the cycle
             _logger.exception("sampling host %s failed", host_id)
             report, inventory, error = None, None, type(exc).__name__
+        return host, before, report, inventory, error
+
+    async def refresh_host(self, db: AsyncSession, host_id: str) -> None:
+        """Sample one host and reconcile the placements it owns."""
+        await self._apply_sample(db, host_id, await self._sample(host_id))
+
+    async def _apply_sample(self, db: AsyncSession, host_id: str, sample: tuple | None) -> None:
+        if sample is None:
+            return
+        host, before, report, inventory, error = sample
         row = await db.get(ClusterHost, host_id)
         if row is None:
             return
@@ -472,8 +501,17 @@ class ClusterService:
             return
         # Runtimes the controller has no row for (for example after a restore).
         for key, item in observed.items():
-            if item.get("running") and cluster_registry.get(*key) is None:
+            if not item.get("running"):
+                continue
+            entry = cluster_registry.get(*key)
+            if entry is None:
                 await self._adopt(db, host_id, key, item)
+            elif entry["host_id"] != host_id:
+                # Never remove either copy automatically; an operator decides.
+                _logger.error(
+                    "node %s/%s is also running on host %s, but is assigned to %s",
+                    key[0], key[1], host_id, entry["host_id"],
+                )
 
     def _fence(self, host_id: str, entry: dict[str, Any]) -> None:
         """Make the host reject the unfinished request, and confirm it is stopped."""
@@ -887,10 +925,13 @@ class ClusterService:
             return
         await self.flush(db)
         before = {h: host_rules.is_stale(v) for h, v in cluster_registry.hosts.items()}
-        # Hosts are sampled one at a time on the session; slow hosts are bounded
-        # by the client timeouts.
-        for host_id in list(cluster_registry.hosts):
-            await self.refresh_host(db, host_id)
+        # Hosts are asked concurrently so a slow one cannot make the others
+        # stale; results are applied one at a time on the session.
+        async def one(host_id: str):
+            return host_id, await self._sample(host_id)
+
+        for sample in asyncio.as_completed([one(h) for h in list(cluster_registry.hosts)]):
+            await self._apply_sample(db, *(await sample))
         if not cluster_registry.enabled:
             return
         paths = await self._current_paths(db)
