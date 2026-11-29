@@ -24,6 +24,45 @@ Requirements:
   them reports the runtime as unavailable.
 - IOL licence files are installed per host and are never copied.
 
+## Upgrading an agent
+
+Upgrade the controller first, then one agent at a time. An enrolled agent needs
+no new enrollment command: it keeps its host ID, certificate, key, instance ID
+and `agent.env`, so the controller does not gain a second host.
+
+On the agent host, make a checkout as root of the same commit the controller
+runs. The installer runs with root privileges, so do not use a checkout that a
+service account or another unprivileged user can change.
+
+```bash
+sudo git clone https://github.com/fahadysf/nova-ve.git /root/nova-ve-release
+cd /root/nova-ve-release
+sudo git checkout --detach COMMIT   # the controller's commit
+sudo ./deploy/scripts/install-agent.sh --upgrade --dry-run
+sudo ./deploy/scripts/install-agent.sh --upgrade
+```
+
+Find `COMMIT` with `git rev-parse HEAD` in the controller's application
+checkout. The installer cannot compare it with the controller, and matching
+version strings in the host list do not prove that the commits match.
+
+- `--upgrade` accepts only `--dry-run`. It refuses a controller, and a host whose
+  agent service, settings, instance ID or credentials are missing. The dry run
+  makes the same checks, lists missing system packages and changes nothing.
+- The upgrade replaces the agent code, Python dependencies, privileged helpers,
+  sudoers fragment and service unit, then restarts `nova-ve-agent`. Keep local
+  unit changes in a systemd drop-in.
+- Running nodes stay up across the restart. The host can show as unreachable and
+  its consoles disconnect until the agent is back.
+- Only missing system packages are installed, and installed packages such as
+  Docker and QEMU are left at their versions. If the dry run lists missing
+  packages, apt can still update their dependencies, so review them first:
+  restarting Docker stops its containers.
+- If the upgrade fails, check `journalctl -u nova-ve-agent`, fix the cause and
+  run it again. The agent can be left partly updated until a run succeeds.
+
+Afterwards, check that the host list shows the same host ID as ready.
+
 ## Placement
 
 A node's `placement_host_id` is absent (controller host), `null` (automatic) or
