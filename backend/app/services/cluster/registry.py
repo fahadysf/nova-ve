@@ -135,7 +135,8 @@ class ClusterRegistry:
         try:
             result = agent.execute(
                 {"operation_id": operation_id, "action": action, "lab": lab,
-                 "node_id": entry["node_id"], "revision": revision, **extra}
+                 "node_id": entry["node_id"], "revision": revision,
+                 "expect_known": bool(entry.get("link_digest")), **extra}
             )
         except HostUnreachable as exc:
             if entry["state"] in ACTIVE_STATES:
@@ -151,6 +152,17 @@ class ClusterRegistry:
             changes.update(state="stopped", generation=None, networks=[])
             console_relay.close(key)
         succeeded = result.get("state") == "succeeded"
+        if action in ("stop", "wipe") and result.get("running") is not False:
+            # Teardown without proof is a failure, whatever the host called it.
+            succeeded = False
+            if entry["state"] in ACTIVE_STATES:
+                changes["state"] = "unknown"
+            result = {
+                **result,
+                "reason": result.get("reason") or "host_unknown_state",
+                "error": result.get("error") or "The node could not be confirmed stopped.",
+            }
+            changes["error"] = result["error"]
         if succeeded and action == "wipe" and result.get("has_data") is False:
             changes["data_host_id"] = None
         self.update(key, **changes)

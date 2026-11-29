@@ -61,10 +61,18 @@ class FakeHost:
         self.fail_start = None
         self.has_image = True
         self.network_calls = []
+        self.known = set()
 
     def _check(self):
         if not self.reachable:
             raise HostUnreachable("The compute host did not answer.")
+
+    def reset_data(self):
+        """The agent's data directory is lost; processes may survive."""
+        self.known.clear()
+        self.running.clear()
+        self.journal.clear()
+        self.data.clear()
 
     def status(self):
         self._check()
@@ -76,6 +84,9 @@ class FakeHost:
             {"lab_id": lab, "node_id": node, "running": True, "kind": "qemu",
              "generation": generation, "metrics": {"cpu_usage": 3, "ram_usage": 9}}
             for (lab, node), generation in self.running.items()
+        ] + [
+            {"lab_id": lab, "node_id": node, "running": False}
+            for lab, node in sorted(self.known - set(self.running))
         ]
 
     def operation(self, operation_id):
@@ -91,6 +102,12 @@ class FakeHost:
         key = (request["lab"]["id"], request["node_id"])
         action = request["action"]
         result = {"operation_id": operation_id, "state": "succeeded", "error": None}
+        unprovable = request.get("expect_known") and key not in self.known
+        self.known.add(key)
+        if unprovable:
+            result.update(state="failed", running=None, has_data=False, reason="host_unknown_state")
+            self.journal[operation_id] = result
+            return result
         if action == "start":
             if self.fail_start:
                 result.update(state="failed", error=self.fail_start)

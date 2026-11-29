@@ -168,7 +168,9 @@ class AgentCore:
                     raise ClusterError(
                         "stale_operation", "A newer operation for this node was already accepted."
                     )
-                _write_json(self._revision_path(lab_id, node_id), {"revision": revision})
+                # Asked before this request leaves its own trace in the journal.
+                unprovable = bool(request.get("expect_known")) and not self._knows(lab_id, node_id)
+                self._journal_node(lab_id, node_id, revision)
                 record = {
                     "operation_id": operation_id, "action": action, "lab_id": lab_id,
                     "node_id": node_id, "revision": revision, "state": "running",
@@ -176,6 +178,14 @@ class AgentCore:
                 }
                 _write_json(self._operation_path(operation_id), record)
                 record.update(self._perform(action, lab, lab_id, node_id, request))
+                if unprovable:
+                    # The controller saw this node here, yet nothing here knows
+                    # it: the data directory was reset or replaced. Finding no
+                    # runtime record proves nothing about processes.
+                    record.update(
+                        state="failed", running=None, reason="host_unknown_state",
+                        error="This host has no record of the node and cannot prove it stopped.",
+                    )
                 record["finished_at"] = time.time()
                 _write_json(self._operation_path(operation_id), record)
                 return record
@@ -189,7 +199,11 @@ class AgentCore:
         runtime = NodeRuntimeService()
         outcome: dict[str, Any] = {"state": "succeeded", "error": None}
         try:
-            self.save_lab(lab)
+            # A stop needs no definition on disk, and a reconciliation fence
+            # carries a one-node stub: neither may replace the mirrored lab
+            # that other running nodes depend on.
+            if action != "stop":
+                self.save_lab(lab)
             if action == "start":
                 runtime.start_node(lab, node_id)
             elif action == "stop":
@@ -209,12 +223,48 @@ class AgentCore:
                 "reason": getattr(exc, "reason", None) if isinstance(exc, ClusterError) else None,
             }
         # The observed result, not the requested one.
-        try:
-            outcome["running"] = runtime.is_node_running(lab_id, node_id)
-        except Exception:  # noqa: BLE001
-            outcome["running"] = None
+        outcome["running"] = self._liveness(runtime, lab_id, node_id)
         outcome["has_data"] = runtime._work_dir(lab_id, node_id).exists()
         return outcome
+
+    @staticmethod
+    def _liveness(runtime: NodeRuntimeService, lab_id: str, node_id: int) -> bool | None:
+        """``False`` only when the runtime is proven gone; ``None`` when unsure."""
+        try:
+            if runtime.is_node_running(lab_id, node_id):
+                return True
+            record = runtime._runtime_record(
+                lab_id, node_id, include_stopped=True, require_valid=True
+            )
+            if record is None:
+                return False
+            # A failed ``docker inspect`` or hypervisor query is not a stop.
+            return False if runtime._quota_runtime_liveness(record) is False else None
+        except Exception:  # noqa: BLE001 - an unanswerable probe is "unknown"
+            _logger.warning("could not probe runtime %s/%s", lab_id, node_id, exc_info=True)
+            return None
+
+    def _journaled_nodes(self) -> set[tuple[str, int]]:
+        found = set()
+        for path in self._journal_dir.glob("rev-*.json"):
+            data = _read_json(path) or {}
+            if isinstance(data.get("lab_id"), str) and type(data.get("node_id")) is int:
+                found.add((data["lab_id"], data["node_id"]))
+        return found
+
+    def _journal_node(self, lab_id: str, node_id: int, revision: int) -> None:
+        _write_json(
+            self._revision_path(lab_id, node_id),
+            {"revision": revision, "lab_id": lab_id, "node_id": node_id},
+        )
+
+    def _knows(self, lab_id: str, node_id: int) -> bool:
+        runtime = NodeRuntimeService()
+        return (
+            self._revision_path(lab_id, node_id).exists()
+            or runtime._state_path(lab_id, node_id).exists()
+            or runtime._work_dir(lab_id, node_id).exists()
+        )
 
     def _reconcile_links(
         self, runtime: NodeRuntimeService, lab: dict[str, Any], lab_id: str, node_id: int,
@@ -284,10 +334,16 @@ class AgentCore:
 
     @as_host
     def inventory(self) -> list[dict[str, Any]]:
-        """Every runtime and stored node disk this host knows about."""
+        """Every node this host knows about, with proof of its state.
+
+        A node that is absent here is *unknown* to the controller, not stopped:
+        ``running: False`` is only reported for a node in this host's journal
+        or runtime records whose runtime is proven gone.
+        """
         runtime = NodeRuntimeService()
         runtime._load_registry()
-        keys: set[tuple[str, int]] = set()
+        journaled = self._journaled_nodes()
+        keys: set[tuple[str, int]] = set(journaled)
         with runtime._lock:
             for record in runtime._registry.values():
                 keys.add((str(record.get("lab_id")), int(record.get("node_id"))))
@@ -297,7 +353,7 @@ class AgentCore:
                 keys.add((record["lab_id"], record["node_id"]))
         entries = []
         for lab_id, node_id in sorted(keys):
-            entry: dict[str, Any] = {"lab_id": lab_id, "node_id": node_id, "running": False}
+            entry: dict[str, Any] = {"lab_id": lab_id, "node_id": node_id}
             try:
                 record = runtime._runtime_record(lab_id, node_id)
                 if record:
@@ -307,6 +363,11 @@ class AgentCore:
                         generation=runtime.runtime_generation(lab_id, node_id),
                         metrics=runtime._runtime_metrics(record),
                     )
+                    # Remember it after the runtime record is gone.
+                    if (lab_id, node_id) not in journaled and _SAFE_ID.fullmatch(lab_id):
+                        self._journal_node(lab_id, node_id, 0)
+                else:
+                    entry["running"] = self._liveness(runtime, lab_id, node_id)
             except Exception:  # noqa: BLE001 - one bad record must not hide the rest
                 _logger.warning("could not probe runtime %s/%s", lab_id, node_id, exc_info=True)
                 entry["running"] = None

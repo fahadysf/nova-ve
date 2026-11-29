@@ -70,6 +70,23 @@ _INTERFACE = re.compile(r"[A-Za-z0-9_.@-]{0,15}")
 _UNSEEN_OPERATION_GRACE_S = 60
 # Periodic network re-convergence, in poll cycles.
 _NETWORK_EVERY = 12
+# ``link_digest`` of a runtime seen alive whose links have not been recorded.
+_OBSERVED = "observed"
+
+
+def confirmed_on_host(entry: dict[str, Any]) -> bool:
+    """Whether the controller has seen this placement's runtime alive."""
+    return bool(entry.get("link_digest"))
+
+
+def overlay_uids(lab: dict[str, Any], node_id: int) -> list[str]:
+    """Identities of every network a node could share across hosts."""
+    lab_id = str(lab.get("id") or "")
+    return sorted(
+        networks.network_uid(lab_id, i, lab["networks"][str(i)])[0]
+        for i in networks.node_network_ids(lab, node_id)
+        if not networks.host_bound(lab["networks"][str(i)])
+    )
 
 
 def link_digest(lab: dict[str, Any], node_id: int) -> str:
@@ -457,18 +474,39 @@ class ClusterService:
                 # Anything that changed since sampling began is newer than the sample.
                 if entry is None or entry["revision"] != revision or entry["host_id"] != host_id:
                     continue
-                item = observed.get(key) or {"running": False}
-                if item.get("running") is True:
-                    changes = {
-                        "state": "running", "error": None, "data_host_id": host_id,
-                    }
+                item = observed.get(key)
+                if item is not None and item.get("running") is True:
                     cluster_registry.update(
                         key, generation=item.get("generation"), metrics=item.get("metrics") or {}
                     )
-                    if entry["state"] != "running" or entry.get("data_host_id") != host_id:
+                    changes: dict[str, Any] = {
+                        "state": "running", "error": None, "data_host_id": host_id,
+                    }
+                    if not entry.get("link_digest"):
+                        changes["link_digest"] = _OBSERVED
+                    if not entry.get("networks"):
+                        changes["networks"] = await self._lab_uids(key)
+                    if any(entry.get(name) != value for name, value in changes.items()):
                         await self._set(db, key, **changes)
                     continue
-                if item.get("running") is None or entry["state"] not in ACTIVE_STATES:
+                if entry["state"] not in ACTIVE_STATES:
+                    continue
+                if item is None and confirmed_on_host(entry):
+                    # Seen alive here and now unknown to the host: no proof of a
+                    # stop, so nothing is released.
+                    if entry["state"] != "unknown":
+                        await self._set(
+                            db, key, state="unknown",
+                            error="The compute host no longer knows this node; it cannot be "
+                                  "proven stopped.",
+                        )
+                    continue
+                if item is not None and item.get("running") is None:
+                    if entry["state"] == "running":
+                        await self._set(
+                            db, key, state="unknown",
+                            error="The compute host cannot determine the node's state.",
+                        )
                     continue
                 if entry["state"] in ("reserved", "unknown"):
                     try:
@@ -483,8 +521,9 @@ class ClusterService:
                     age = time.time() - float(entry.get("reserved_at") or 0)
                     if state == "unknown" and age < _UNSEEN_OPERATION_GRACE_S:
                         continue
-                    if state in ("unknown", "interrupted"):
-                        # Fence the old request so a delayed copy cannot start.
+                    # Absence needs a fence: an explicit probe that also keeps a
+                    # delayed copy of the request from starting.
+                    if item is None or state in ("unknown", "interrupted"):
                         try:
                             await asyncio.to_thread(self._fence, host_id, entry)
                         except ClusterError:
@@ -520,11 +559,22 @@ class ClusterService:
         result = cluster_registry.agent(host_id).execute({
             "operation_id": str(uuid.uuid4()), "action": "stop", "revision": revision,
             "node_id": entry["node_id"],
+            "expect_known": confirmed_on_host(entry),
             "lab": {"id": entry["lab_id"], "nodes": {str(entry["node_id"]): {
                 "id": entry["node_id"], "type": entry.get("kind") or "qemu"}}},
         })
         if result.get("running") is not False:
             raise ClusterError("operation_pending", "The node could not be confirmed stopped.")
+
+    async def _lab_uids(self, key: tuple) -> list[str]:
+        path = await find_runtime_lab_path(get_settings().LABS_DIR, key[0])
+        if not path:
+            return []
+        try:
+            lab = await asyncio.to_thread(LabService.read_lab_json_static, path)
+            return overlay_uids(lab, key[1])
+        except (OSError, ValueError, KeyError):
+            return []
 
     async def _adopt(self, db: AsyncSession, host_id: str, key: tuple, item: dict) -> None:
         path = await find_runtime_lab_path(get_settings().LABS_DIR, key[0])
@@ -539,8 +589,8 @@ class ClusterService:
             "lab_id": key[0], "node_id": key[1], "lab_path": path, "owner": None,
             "host_id": host_id, "data_host_id": host_id, "state": "running",
             "kind": item.get("kind") or node.get("type") or "", "cpu": cpu, "ram_mb": ram,
-            "operation_id": str(uuid.uuid4()), "revision": 1, "link_digest": "", "error": None,
-            "networks": [], "generation": item.get("generation"),
+            "operation_id": str(uuid.uuid4()), "revision": 1, "link_digest": _OBSERVED, "error": None,
+            "networks": overlay_uids(data, key[1]), "generation": item.get("generation"),
         }
         cluster_registry.put(entry)
         await self.flush(db)
@@ -842,16 +892,28 @@ class ClusterService:
                 f"{name} is unreachable, so this node may still be running there. A second copy "
                 "will not be started.", status=503,
             ) from exc
-        item = next((i for i in inventory if (i["lab_id"], i["node_id"]) == key), {"running": False})
-        if item.get("running") is True:
-            await self._set(db, key, state="running", error=None, data_host_id=host_id)
+        item = next((i for i in inventory if (i["lab_id"], i["node_id"]) == key), None)
+        if item is not None and item.get("running") is True:
+            await self._set(
+                db, key, state="running", error=None, data_host_id=host_id,
+                link_digest=entry.get("link_digest") or _OBSERVED,
+            )
             return None
-        if item.get("running") is None:
+        if item is None and confirmed_on_host(entry):
+            raise ClusterError(
+                "host_unknown_state",
+                f"{name} no longer knows this node, so it cannot be proven stopped. A second "
+                "copy will not be started. Drain the host and verify it by hand.",
+            )
+        if item is not None and item.get("running") is None:
             raise ClusterError("host_unknown_state", f"{name} cannot determine the node's state.")
         if operation.get("state") == "running":
             raise ClusterError("operation_pending", f"The start is still running on {name}.")
         if operation.get("state") in ("unknown", "interrupted"):
             return entry
+        if item is None:
+            # A finished operation without any trace of the node is not proof.
+            raise ClusterError("host_unknown_state", f"{name} cannot prove the node stopped.")
         # Proven stopped with a finished operation: a new attempt is safe.
         await self._set(db, key, state="stopped", networks=[], error=operation.get("error"))
         return None

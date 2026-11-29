@@ -17,6 +17,8 @@ from app.services.cluster.agent_core import AgentCore
 from app.services.cluster.protocol import ClusterError, HostUnreachable
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.relay import console_relay, tunnel_connect
+from app.services.cluster.registry import cluster_registry
+from app.services.cluster.service import cluster_service
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from tests.cluster_fakes import LAB_ID, cluster_env, node, write_lab  # noqa: F401
 
@@ -247,3 +249,55 @@ def test_agent_requires_mutual_tls_bound_to_its_host_id_and_tunnels_consoles(
         with pytest.raises(OSError, match="not running"):
             asyncio.run(connect(2))
     echo.close()
+
+
+def test_fencing_one_node_keeps_the_mirrored_lab_of_its_running_siblings(
+    cluster_env, runtime, monkeypatch,
+):
+    def console(self, lab, node_id, mode="primary"):
+        return {"node_id": node_id, "name": self._node_data(lab, node_id)["name"], "port": 1}
+
+    monkeypatch.setattr(NodeRuntimeService, "console_info", console)
+    core = AgentCore(mirror_labs=True)
+    lab = {"id": LAB_ID, "nodes": {"1": node(1), "2": node(2)}}
+    for node_id in (1, 2):
+        core.execute({"operation_id": f"op-{node_id}", "revision": 1, "action": "start",
+                      "lab": lab, "node_id": node_id})
+    cluster_registry.put({
+        "lab_id": LAB_ID, "node_id": 1, "host_id": HOST_ID, "state": "unknown", "kind": "qemu",
+        "revision": 1, "link_digest": "observed",
+    })
+    monkeypatch.setattr(cluster_registry, "agent", lambda _host_id: core)
+    cluster_service._fence(HOST_ID, cluster_registry.get(LAB_ID, 1))
+    assert runtime["running"] == {2}
+    assert core.query("console", LAB_ID, 2, {})["name"] == "n2"
+    assert set(core.load_lab(LAB_ID)["nodes"]) == {"1", "2"}
+
+
+def test_a_reset_agent_cannot_prove_a_known_node_stopped(cluster_env, runtime):
+    stop = {**request("op-1", 5, "stop"), "expect_known": True}
+    result = AgentCore(mirror_labs=True).execute(stop)
+    assert (result["state"], result["running"], result["reason"]) == (
+        "failed", None, "host_unknown_state",
+    )
+    # A request that never reached the host can still be fenced.
+    fenced = AgentCore(mirror_labs=True).execute(
+        {**request("op-2", 6, "stop"), "lab": {"id": "other", "nodes": {}}, "expect_known": False}
+    )
+    assert fenced["running"] is False
+
+
+def test_inventory_proves_stops_from_the_journal_and_admits_failed_probes(
+    cluster_env, runtime, monkeypatch,
+):
+    core = AgentCore(mirror_labs=False)
+    assert core.inventory() == []
+    core.execute(request("op-1", 1))
+    core.execute(request("op-2", 2, "stop"))
+    assert core.inventory() == [{"lab_id": LAB_ID, "node_id": 1, "running": False}]
+    record = {"lab_id": LAB_ID, "node_id": 1, "kind": "docker", "container_name": "c"}
+    monkeypatch.setattr(NodeRuntimeService, "_runtime_record",
+                        lambda self, *a, include_stopped=False, **k: record if include_stopped else None)
+    # The container runtime does not answer: neither running nor stopped.
+    monkeypatch.setattr(NodeRuntimeService, "_quota_runtime_liveness", lambda self, item: None)
+    assert core.inventory()[0]["running"] is None

@@ -190,8 +190,7 @@ def test_interrupted_reservation_is_fenced_then_released(cluster_env):
         await refused(start(db, lab), "operation_pending")
         host = cluster_env.hosts[peer]
         # The request never reached the host.
-        host.running.clear()
-        host.journal.clear()
+        host.reset_data()
         cluster_registry.update(KEY, reserved_at=0)
         await cluster_service.run_cycle(db)
         assert cluster_registry.get(*KEY)["state"] == "failed"
@@ -291,6 +290,33 @@ def test_state_survives_a_controller_restart(cluster_env):
         await cluster_service.run_cycle(db)
         assert cluster_registry.remote(*KEY)["state"] == "running"
         assert hosts[peer].starts == 1
+
+    run(cluster_env, scenario)
+
+
+@pytest.mark.parametrize("lose_reply", [False, True])
+def test_a_reset_agent_keeps_the_reservation_of_a_node_seen_running(cluster_env, lose_reply):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        host = cluster_env.hosts[peer]
+        if lose_reply:
+            host.lose_reply = True
+            await refused(start(db, lab), "operation_pending")
+            await cluster_service.run_cycle(db)
+        else:
+            await start(db, lab)
+        assert cluster_registry.get(*KEY)["state"] == "running"
+        host.reset_data()
+        for _ in range(2):
+            await cluster_service.run_cycle(db)
+            assert cluster_registry.get(*KEY)["state"] == "unknown"
+        await refused(start(db, lab), "host_unknown_state")
+        with pytest.raises(NodeRuntimeError, match="cannot|confirmed|no record"):
+            NodeRuntimeService().stop_node(lab, 1)
+        assert cluster_registry.get(*KEY)["state"] == "unknown"
+        assert host.starts == 1
+        await refused(cluster_service.remove_host(db, peer, actor="admin"), "host_has_dependencies")
 
     run(cluster_env, scenario)
 
