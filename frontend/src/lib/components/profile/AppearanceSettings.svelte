@@ -65,17 +65,13 @@
     openEditor({ ...theme, templateIcons: { ...theme.templateIcons } });
   }
 
-  // A duplicate is a custom theme in its own right: no id, no built-in flag.
-  function duplicateTheme(theme: SavedTheme) {
+  function cloneTheme(theme: SavedTheme) {
     openEditor({
+      ...theme,
       id: '',
-      name: `${theme.name} copy`,
-      appearance: theme.appearance,
-      accent: theme.accent,
-      iconPack: theme.iconPack,
-      templateIcons: { ...theme.templateIcons },
-      iconStyle: theme.iconStyle,
-      iconColors: theme.iconColors
+      builtIn: undefined,
+      name: `${theme.name.slice(0, 55)} copy`,
+      templateIcons: { ...theme.templateIcons }
     });
   }
 
@@ -183,7 +179,7 @@
             aria-checked={theme.id === $appearance.activeThemeId}
             tabindex={theme.id === $appearance.activeThemeId ? 0 : -1}
             data-testid="appearance-theme-{theme.id}"
-            class="flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors {theme.id ===
+            class="flex flex-wrap cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors {theme.id ===
             $appearance.activeThemeId
               ? 'border-[var(--border-focus)] bg-[var(--accent-soft)]'
               : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-default)]'}"
@@ -206,7 +202,7 @@
               ></span>
             </span>
 
-            <span class="min-w-0 flex-1">
+            <span class="min-w-24 flex-1">
               <span class="flex items-center gap-2">
                 <span class="truncate text-[13px] font-medium text-[var(--fg-1)]">{theme.name}</span>
                 {#if theme.id === $appearance.activeThemeId}
@@ -234,16 +230,16 @@
                   Use
                 </button>
               {/if}
-              {#if theme.builtIn}
-                <button
-                  type="button"
-                  class={actionButton}
-                  on:click|stopPropagation={() => duplicateTheme(theme)}
-                  data-testid="appearance-duplicate-{theme.id}"
-                >
-                  Duplicate
-                </button>
-              {:else}
+              <button
+                type="button"
+                class={actionButton}
+                on:click|stopPropagation={() => cloneTheme(theme)}
+                aria-label={`Clone ${theme.name}`}
+                data-testid="appearance-clone-{theme.id}"
+              >
+                Clone
+              </button>
+              {#if !theme.builtIn}
                 <button
                   type="button"
                   class={actionButton}

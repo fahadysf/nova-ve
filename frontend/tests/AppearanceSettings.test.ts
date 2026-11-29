@@ -122,8 +122,8 @@ describe('AppearanceSettings (#421)', () => {
     expect(dark).toHaveAttribute('tabindex', '-1');
 
     // Keys pressed on a button inside a row keep that button's own meaning:
-    // Enter on the inactive row's Duplicate button does not activate the row.
-    await fireEvent.keyDown(screen.getByTestId('appearance-duplicate-dark'), { key: 'Enter' });
+    // Enter on the inactive row's Clone button does not activate the row.
+    await fireEvent.keyDown(screen.getByTestId('appearance-clone-dark'), { key: 'Enter' });
     expect(stored().activeThemeId).toBe('light');
     expect(screen.queryByTestId('theme-editor')).toBeNull();
   });
@@ -364,8 +364,8 @@ describe('AppearanceSettings (#421)', () => {
 
   it('cancels an unsaved draft and returns to the active theme', async () => {
     render(AppearanceSettings);
-    screen.getByTestId('appearance-duplicate-light').focus();
-    await fireEvent.click(screen.getByTestId('appearance-duplicate-light'));
+    screen.getByTestId('appearance-clone-light').focus();
+    await fireEvent.click(screen.getByTestId('appearance-clone-light'));
     const editor = screen.getByTestId('theme-editor');
     expect((within(editor).getByLabelText('Name') as HTMLInputElement).value).toBe('Light copy');
     await fireEvent.click(screen.getByTestId('theme-editor-appearance-light'));
@@ -376,7 +376,60 @@ describe('AppearanceSettings (#421)', () => {
     expect(screen.queryByTestId('theme-editor')).toBeNull();
     expect(htmlTheme()).toBe('dark');
     expect(stored()).toBeNull();
-    expect(document.activeElement).toBe(screen.getByTestId('appearance-duplicate-light'));
+    expect(document.activeElement).toBe(screen.getByTestId('appearance-clone-light'));
+  });
+
+  it('clones a custom theme and saves console color edits independently', async () => {
+    const original = {
+      id: '',
+      name: 'Evening',
+      appearance: 'light' as const,
+      accent: '#0ea5e9',
+      iconPack: 'hardware',
+      iconStyle: 'gradient' as const,
+      iconColors: 'brand' as const,
+      templateIcons: { 'qemu:vyos': 'glyph:router' },
+      consoleColors: { foreground: '#fde68a', background: '#101010' }
+    };
+    const id = saveCustom(original);
+    render(AppearanceSettings);
+    await fireEvent.click(screen.getByRole('button', { name: 'Clone Evening' }));
+    expect(screen.getByLabelText('Name')).toHaveValue('Evening copy');
+    expect(screen.getByLabelText('Foreground')).toHaveValue('#fde68a');
+    expect(screen.getByLabelText('Background')).toHaveValue('#101010');
+
+    await fireEvent.change(screen.getByLabelText('Console palette'), { target: { value: 'Green on black' } });
+    expect(screen.getByLabelText('Foreground')).toHaveValue('#86efac');
+    await fireEvent.input(screen.getByLabelText('Background'), { target: { value: '#202020' } });
+    await fireEvent.click(screen.getByTestId('theme-editor-save'));
+    appearance.reload();
+
+    const prefs = stored();
+    expect(prefs.themes).toHaveLength(2);
+    expect(prefs.themes[0]).toMatchObject({ ...original, id });
+    expect(prefs.themes[1]).toMatchObject({
+      ...original,
+      id: prefs.activeThemeId,
+      name: 'Evening copy',
+      consoleColors: { foreground: '#86efac', background: '#202020' }
+    });
+    expect(prefs.activeThemeId).not.toBe(id);
+    expect(screen.getByTestId(`appearance-theme-${prefs.activeThemeId}`)).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('defaults serial console colors to the draft appearance and can reset to it', async () => {
+    render(AppearanceSettings);
+    await fireEvent.click(screen.getByTestId('appearance-new-theme'));
+    expect(screen.getByLabelText('Foreground')).toHaveValue('#f5f5f5');
+    expect(screen.getByLabelText('Background')).toHaveValue('#000000');
+    await fireEvent.click(screen.getByTestId('theme-editor-appearance-light'));
+    expect(screen.getByLabelText('Foreground')).toHaveValue('#000000');
+    expect(screen.getByLabelText('Background')).toHaveValue('#f5f5f5');
+    const palette = screen.getByLabelText('Console palette');
+    await fireEvent.change(palette, { target: { value: 'Green on black' } });
+    await fireEvent.change(palette, { target: { value: 'Follow appearance' } });
+    expect(screen.getByLabelText('Foreground')).toHaveValue('#000000');
+    expect(screen.getByLabelText('Background')).toHaveValue('#f5f5f5');
   });
 
   it('edits a custom theme in place', async () => {

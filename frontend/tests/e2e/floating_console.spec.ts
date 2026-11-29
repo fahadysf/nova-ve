@@ -33,6 +33,7 @@ async function setUpConsoleLab(
       onNodes?.(nodes);
       return ok(nodes);
     }
+    if (pathname === `${labApi}/node-catalog`) return ok({ templates: [], icon_assets: [] });
     if (pathname === `${labApi}/networks`) return ok({});
     if (pathname.startsWith(`${labApi}/nodes/`) && pathname.endsWith('/recording')) return ok({ recording: false });
     if (pathname.startsWith(`${labApi}/nodes/`) && pathname.endsWith('/html5')) return route.fulfill({
@@ -191,6 +192,17 @@ for (const layout of ['Tabbed', 'Floating'] as const) {
   for (const mode of ['primary', 'second'] as const) {
     const modeLabel = mode === 'second' ? 'secondary' : 'primary';
     test(`reloading the ${modeLabel} console in ${layout} mode preserves its target and starts a fresh session`, async ({ page }) => {
+      const activeThemeId = layout === 'Tabbed' ? 'light' : 'custom';
+      const customColors = { foreground: '#fcd34d', background: '#171717' };
+      const expectedColors = activeThemeId === 'light'
+        ? { foreground: '#000000', background: '#f5f5f5' }
+        : customColors;
+      await page.addInitScript(({ activeThemeId, customColors }) => {
+        localStorage.setItem('nova-ve.appearance', JSON.stringify({
+          activeThemeId,
+          themes: [{ id: 'custom', name: 'Amber', appearance: 'dark', consoleColors: customColors }]
+        }));
+      }, { activeThemeId, customColors });
       await setUpConsoleLab(page);
       await page.getByRole('button', { name: layout, exact: true }).click();
       await clickNodeConsole(page, 1, mode);
@@ -213,7 +225,13 @@ for (const layout of ['Tabbed', 'Floating'] as const) {
       expect(reloadedUrl.pathname).toBe(openingUrl.pathname);
       expect(reloadedUrl.searchParams.get('console')).toBe(mode === 'second' ? 'second' : null);
       expect(Number(reloadedUrl.searchParams.get('ts'))).toBeGreaterThan(Number(openingUrl.searchParams.get('ts')));
-      expect([...reloadedUrl.searchParams.keys()].sort()).toEqual(mode === 'second' ? ['console', 'ts'] : ['ts']);
+      expect(openingUrl.searchParams.get('attachment')).toBeTruthy();
+      expect(reloadedUrl.searchParams.get('attachment')).toBeTruthy();
+      expect(reloadedUrl.searchParams.get('attachment')).not.toBe(openingUrl.searchParams.get('attachment'));
+      for (const [key, color] of Object.entries(expectedColors)) {
+        expect(openingUrl.searchParams.get(key)).toBe(color);
+        expect(reloadedUrl.searchParams.get(key)).toBe(color);
+      }
       await expect(container).toBeVisible();
     });
   }

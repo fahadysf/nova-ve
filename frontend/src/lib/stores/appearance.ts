@@ -9,6 +9,8 @@ import { DEFAULT_ICON_PACK_ID, isIconRef } from '$lib/services/nodeIcons';
 import { isNodeIconColors, isNodeIconStyle, type NodeIconColors, type NodeIconStyle } from '$lib/icons/library';
 import { accentVariables, normalizeAccentHex, type ThemeAppearance } from '$lib/services/themeAccent';
 
+import { normalizeConsoleColors, type ConsoleColors } from '$lib/services/consoleColors';
+
 export type { ThemeAppearance };
 
 /*
@@ -25,6 +27,8 @@ export interface SavedTheme {
   appearance: ThemeAppearance;
   /** Accent color as ``#rrggbb``, or null for the base palette's accent. */
   accent: string | null;
+  /** Guacamole terminal colors. When absent, follow the base appearance. */
+  consoleColors?: ConsoleColors;
   /** Icon pack id (see ICON_PACKS); unknown ids resolve to the default pack. */
   iconPack: string;
   /** ``${type}:${template}`` → icon reference (``glyph:<name>`` | ``asset:<file>``). */
@@ -104,8 +108,10 @@ export function sanitizeTheme(value: unknown): SavedTheme | null {
   const id = typeof raw.id === 'string' ? raw.id.trim() : '';
   // Built-in ids are reserved: a stored look-alike is dropped, never merged.
   if (!id || id.length > 100 || BUILTIN_THEMES.some((theme) => theme.id === id)) return null;
+  const consoleColors = normalizeConsoleColors(raw.consoleColors);
   return {
     id,
+    ...(consoleColors ? { consoleColors } : {}),
     name: cleanName(raw.name),
     appearance: isThemeAppearance(raw.appearance) ? raw.appearance : 'dark',
     accent: normalizeAccentHex(raw.accent),

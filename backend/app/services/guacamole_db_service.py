@@ -14,7 +14,7 @@ import httpx
 
 from app.config import get_settings
 from app.schemas.user import UserRead
-from app.services.html5_service import rdp_connection_parameters
+from app.services.html5_service import DEFAULT_TERMINAL_COLOR_SCHEME, rdp_connection_parameters
 
 
 class GuacamoleDatabaseError(Exception):
@@ -106,6 +106,7 @@ class GuacamoleDatabaseService:
         connection_name: str,
         connection_key: str | None = None,
         rdp_password: str | None = None,
+        color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
     ) -> str:
         username = self._guacamole_username(current_user)
         password = self._guacamole_password(current_user)
@@ -130,6 +131,7 @@ class GuacamoleDatabaseService:
                         host=target_host,
                         port=port,
                         rdp_password=rdp_password,
+                        color_scheme=color_scheme,
                     )
                     await self._ensure_connection_permission(conn, entity_id, connection_id)
                 await conn.close()
@@ -304,6 +306,7 @@ class GuacamoleDatabaseService:
         host: str,
         port: int,
         rdp_password: str | None = None,
+        color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
     ) -> int:
         connection_id = await conn.fetchval(
             """
@@ -343,7 +346,9 @@ class GuacamoleDatabaseService:
             connection_id,
         )
 
-        params = self._connection_parameters(host=host, port=port, protocol=protocol, rdp_password=rdp_password)
+        params = self._connection_parameters(
+            host=host, port=port, protocol=protocol, rdp_password=rdp_password, color_scheme=color_scheme,
+        )
 
         for parameter_name, parameter_value in params.items():
             await conn.execute(
@@ -364,6 +369,7 @@ class GuacamoleDatabaseService:
 
     def _connection_parameters(
         self, *, host: str, port: int, protocol: str, rdp_password: str | None = None,
+        color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
     ) -> dict[str, str]:
         params = {
             "hostname": host,
@@ -383,6 +389,7 @@ class GuacamoleDatabaseService:
             if font_name:
                 params["font-name"] = font_name
             params["font-size"] = str(self.settings.GUACAMOLE_TERMINAL_FONT_SIZE)
+            params["color-scheme"] = color_scheme
 
         return params
 
