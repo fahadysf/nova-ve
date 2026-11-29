@@ -1,4 +1,5 @@
 """Assemble stopped nodes and paired appliances in a new, unpublished lab."""
+import uuid
 from functools import cache
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -58,6 +59,9 @@ class BuildNode(BaseModel):
     interface_naming_scheme: str | None = Field(default=None, min_length=1, max_length=1024)
     interfaces: list[BuildInterface] = Field(default_factory=list, max_length=256)
     extras: dict[str, str | int] = Field(default_factory=dict, max_length=64)
+    # #436: omitted keeps the node on the controller's host, null places it
+    # automatically, a host id pins it. Same meaning as node creation.
+    placement_host_id: str | None = Field(default=None, max_length=36)
 
 
 class BuildPairedNode(BaseModel):
@@ -69,6 +73,8 @@ class BuildPairedNode(BaseModel):
     left: int = 0
     top: int = 0
     name_overrides: dict[str, Name] = Field(default_factory=dict)
+    # #436: applies to every child, as for single-node creation.
+    placement_host_id: str | None = Field(default=None, max_length=36)
 
 
 BuildNodeSpec = Annotated[BuildNode | BuildPairedNode, Field(discriminator="type")]
@@ -150,10 +156,15 @@ def _single_node(data: dict, spec: BuildNode, template: TemplateDefinition, extr
     options["console"] = spec.console or template.console_type or "telnet"
     if "second_console" in spec.model_fields_set:
         options["second_console"] = spec.second_console
+    if "placement_host_id" in spec.model_fields_set:
+        options["placement_host_id"] = spec.placement_host_id  # null is automatic placement
     request = NodeCreate(**options)
     error = labs._validate_create_console_request(request, template)
     if error:
         raise ValueError(error)
+    refusal = labs._placement_refusal(request)
+    if refusal:
+        raise ValueError(f"placement_host_id: {refusal['message']}")
     node_id = allocate_node_id(data)
     config = labs._node_create_config(request, template, template_extras=extras)
     node = labs._build_node_payload(
@@ -184,6 +195,14 @@ def _paired_nodes(data: dict, spec: BuildPairedNode, catalog: TemplateService, v
     reason = catalog.paired_template_invalid_reason(spec.template, paired)
     if reason:
         raise ValueError(reason)
+    refusal = labs._placement_refusal(spec)
+    if refusal:
+        raise ValueError(f"placement_host_id: {refusal['message']}")
+    # Same rules as node creation: an explicit host or automatic placement, and
+    # a ``same_host`` template keeps its children together.
+    placement = {"placement_host_id": spec.placement_host_id} if "placement_host_id" in spec.model_fields_set else {}
+    if paired.get("same_host") is True:
+        placement["placement_group"] = str(uuid.uuid4())
     children = {}
     for index, child in enumerate(paired["nodes"]):
         if not isinstance(child, dict):
@@ -199,6 +218,7 @@ def _paired_nodes(data: dict, spec: BuildPairedNode, catalog: TemplateService, v
             child=child, child_id=child_id, name=name, left=left, top=top,
         )
         validate_media(catalog.images_dir, node["type"], node["image"])
+        node.update(placement)
         data["nodes"][str(node_id)] = node
         children[child_id] = (node, child)
     unknown = spec.name_overrides.keys() - children.keys()

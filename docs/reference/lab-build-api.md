@@ -62,6 +62,8 @@ curl --fail-with-body -sS "$NOVA_URL/api/labs/build?mode=apply" \
 
 The request body limit is 1 MiB (1,048,576 bytes), including the optional JSON collections. Send up to 200 node, network, and link definitions combined. A paired appliance takes `type: "paired"`, its template key and a reference. Address children as `pairRef.childId`. Single nodes support per-interface planned MAC, port position, and validated numeric or selectable template options. Links can carry labels, styles and metrics. The API schema lists the supported fields and types for each object.
 
+When compute hosts are enrolled, a build follows the same placement rules as creating nodes and networks one at a time. A node, or a paired appliance, accepts `placement_host_id`: omit it to keep the node on the controller's host, set it to `null` for automatic placement, or set a host ID to pin it. A network with managed DHCP or NAT accepts `config.service_host_id` to choose the host that serves it; when omitted, the controller's host serves it. Hosts that are not enrolled, are draining, or cannot carry the network are refused with a 422 or 409 status, and nothing is created. Without enrolled hosts these fields are not needed.
+
 Use `lab.body` for exercise instructions. The five optional JSON collections retain nested data from authored lab files. The build operation stores those values without executing tasks, applying config sets, or rendering drawings and pictures. Device images must already be installed. Start nodes and run guest configuration steps separately.
 
 ## Results and retries
