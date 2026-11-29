@@ -170,8 +170,8 @@ class AsyncFacade:
     def add(self, row):
         self._session.add(row)
 
-    async def get(self, *args):
-        return self._session.get(*args)
+    async def get(self, *args, **kwargs):
+        return self._session.get(*args, **kwargs)
 
     async def execute(self, statement):
         result = self._session.execute(statement)

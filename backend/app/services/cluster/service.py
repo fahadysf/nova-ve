@@ -18,6 +18,7 @@ import copy
 import hashlib
 import hmac
 import ipaddress
+import itertools
 import json
 import logging
 import re
@@ -25,6 +26,7 @@ import secrets
 import shlex
 import time
 import uuid
+from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,6 +128,19 @@ def launch_definition(node: dict[str, Any]) -> str:
 
 
 @dataclass
+class HostSample:
+    """One poll of one host, ordered by when it began."""
+
+    sequence: int
+    host: dict[str, Any]
+    # Placement revisions when the poll began.
+    before: dict[tuple[str, int], int]
+    report: dict[str, Any] | None
+    inventory: list[dict[str, Any]] | None
+    error: str | None
+
+
+@dataclass
 class StartView:
     """A lab as read under its file and quota locks, for one reservation."""
 
@@ -146,6 +161,23 @@ class ClusterService:
         # Nodes with a start between reservation and the host's answer.
         self._starting: set[tuple[str, int]] = set()
         self._captures: set[tuple[str, int, int]] = set()
+        # Background work: at most one task per name, each with coalesced input.
+        self._tasks: dict[tuple, asyncio.Task] = {}
+        self._closed = False
+        self._pool: ThreadPoolExecutor | None = None
+        self._sequence = itertools.count(1)
+        # Per host: newest poll applied and reconciled, and failed polls so far.
+        self._applied: dict[str, int] = {}
+        self._reconciled: dict[str, int] = {}
+        self._failures: dict[str, int] = {}
+        # Newest healthy poll awaiting reconciliation, one per host.
+        self._pending: dict[str, tuple[HostSample, int]] = {}
+        # Hosts reconciled or found unreachable at least once, and hosts back
+        # from a stale spell whose networks still need repair.
+        self._surveyed: set[str] = set()
+        self._rejoined: set[str] = set()
+        self._converge_due = False
+        self._announcements: set[tuple[str, int]] = set()
 
     def _lock(self, *key: Any) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -247,7 +279,9 @@ class ClusterService:
             return
         try:
             for entry in entries:
-                row = await db.get(ClusterPlacement, (entry["lab_id"], entry["node_id"]))
+                row = await db.get(
+                    ClusterPlacement, (entry["lab_id"], entry["node_id"]), populate_existing=True
+                )
                 if row is None:
                     row = ClusterPlacement(lab_id=entry["lab_id"], node_id=entry["node_id"])
                     db.add(row)
@@ -461,53 +495,109 @@ class ClusterService:
                   "Ready." if runtime_ok and overlay_ok else f"{name}: resolve the failed checks and retry."),
         ]
 
-    async def _sample(self, host_id: str) -> tuple | None:
+    async def _sample(self, host_id: str, executor: Executor | None = None) -> HostSample | None:
         """Ask one host for telemetry and inventory. No database access."""
         host = cluster_registry.hosts.get(host_id)
         if host is None:
             return None
+        sequence = next(self._sequence)
         with cluster_registry.lock:
             before = {
                 key: entry["revision"] for key, entry in cluster_registry.placements.items()
                 if entry["host_id"] == host_id
             }
+
+        async def call(function):
+            if executor is None:
+                return await asyncio.to_thread(function)
+            return await asyncio.get_running_loop().run_in_executor(executor, function)
+
         try:
             agent = cluster_registry.agent(host_id)
-            report = await asyncio.to_thread(agent.status)
-            inventory = await asyncio.to_thread(agent.inventory)
+            report = await call(agent.status)
+            inventory = await call(agent.inventory)
             error = None
         except ClusterError as exc:
             report, inventory, error = None, None, exc.message
-        except Exception as exc:  # noqa: BLE001 - one host must not stop the cycle
+        except Exception as exc:  # noqa: BLE001 - one host must not stop the others
             _logger.exception("sampling host %s failed", host_id)
             report, inventory, error = None, None, type(exc).__name__
-        return host, before, report, inventory, error
+        return HostSample(sequence, host, before, report, inventory, error)
 
     async def refresh_host(self, db: AsyncSession, host_id: str) -> None:
         """Sample one host and reconcile the placements it owns."""
         await self._apply_sample(db, host_id, await self._sample(host_id))
 
-    async def _apply_sample(self, db: AsyncSession, host_id: str, sample: tuple | None) -> None:
+    async def _apply_sample(
+        self, db: AsyncSession, host_id: str, sample: HostSample | None,
+    ) -> None:
         if sample is None:
             return
-        host, before, report, inventory, error = sample
-        row = await db.get(ClusterHost, host_id)
-        if row is None:
+        failures = await self._apply_health(db, host_id, sample)
+        if failures is None:
             return
-        row.checks = self._checks(host, report, error)
-        row.last_error = error
-        if report is not None:
-            row.report = report
-            row.last_seen = int(time.time())
-        await db.commit()
-        self._mirror_host(row)
-        cluster_registry.hosts[host_id]["inventory"] = inventory or []
-        if report is None:
+        if self._lock("reconcile", host_id).locked():
+            # A request must not wait behind slow recovery of this host.
+            self._queue_recovery(host_id, sample, failures)
+        else:
+            await self._recover(db, host_id, sample, failures)
+
+    async def _apply_health(
+        self, db: AsyncSession, host_id: str, sample: HostSample, *, defer: bool = False,
+    ) -> int | None:
+        """Publish one poll's verdict on a host. Never calls a host.
+
+        Returns the host's failure count when the sample is healthy and may be
+        reconciled, else ``None``. An older poll never overrides a newer one.
+        """
+        async with self._lock("host", host_id):
+            if sample.sequence < self._applied.get(host_id, 0):
+                return None
+            row = await db.get(ClusterHost, host_id, populate_existing=True)
+            if row is None:
+                return None
+            self._applied[host_id] = sample.sequence
+            report = sample.report
+            if report is None:
+                # Before any await: recovery from earlier polls is now void.
+                self._failures[host_id] = self._failures.get(host_id, 0) + 1
+                self._pending.pop(host_id, None)
+            elif host_rules.is_stale(cluster_registry.hosts.get(host_id) or {}):
+                self._rejoined.add(host_id)
+            row.checks = self._checks(sample.host, report, sample.error)
+            row.last_error = sample.error
+            if report is not None:
+                row.report = report
+                row.last_seen = int(time.time())
+            await db.commit()
+            self._mirror_host(row)
+            cluster_registry.hosts[host_id]["inventory"] = sample.inventory or []
+            if report is not None:
+                return self._failures.get(host_id, 0)
             # Last sample is kept for display; it is stale, and says so.
             cluster_registry.hosts[host_id]["last_seen"] = None
-            await self._mark_unreachable(db, host_id)
-        else:
-            await self._reconcile_host(db, host_id, inventory, before)
+            self._surveyed.add(host_id)
+            await self._mark_unreachable(db, host_id, defer=defer)
+            return None
+
+    async def _recover(
+        self, db: AsyncSession, host_id: str, sample: HostSample, failures: int,
+    ) -> None:
+        """Reconcile one host's placements from a healthy poll, one at a time."""
+        def current() -> bool:
+            return self._failures.get(host_id, 0) == failures
+
+        async with self._lock("reconcile", host_id):
+            if sample.sequence < self._reconciled.get(host_id, 0) or not current():
+                return
+            self._reconciled[host_id] = sample.sequence
+            try:
+                await self._reconcile_host(db, host_id, sample.inventory, sample.before, current)
+            finally:
+                self._surveyed.add(host_id)
+            if host_id in self._rejoined:
+                self._rejoined.discard(host_id)
+                self._converge_due = True
 
     async def _publish(self, entry: dict[str, Any], **extra: Any) -> None:
         if not entry.get("lab_path"):
@@ -517,7 +607,9 @@ class ClusterService:
             "operation_id": entry["operation_id"], "state": entry["state"], **extra,
         })
 
-    async def _set(self, db: AsyncSession, key: tuple, **changes: Any) -> dict[str, Any]:
+    async def _set(
+        self, db: AsyncSession, key: tuple, *, defer: bool = False, **changes: Any,
+    ) -> dict[str, Any]:
         previous = cluster_registry.get(*key)
         entry = cluster_registry.update(key, **changes)
         if entry["state"] not in ACTIVE_STATES:
@@ -525,20 +617,43 @@ class ClusterService:
             console_relay.close(key)
         await self.flush(db)
         if previous["state"] != entry["state"]:
-            await self._publish(entry, message=entry.get("error"))
+            if defer:
+                self._announcements.add(key)
+                self._spawn(("announce",), self._announce_pending)
+            else:
+                # Publish what holds now: another task may have changed it.
+                latest = cluster_registry.get(*key) or entry
+                await self._publish(latest, message=latest.get("error"))
         return entry
 
-    async def _mark_unreachable(self, db: AsyncSession, host_id: str) -> None:
-        for entry in list(cluster_registry.placements.values()):
-            if entry["host_id"] == host_id and entry["state"] == "running":
+    async def _announce_pending(self) -> None:
+        """Send deferred events, so a slow subscriber cannot delay health polls."""
+        while self._announcements:
+            key = self._announcements.pop()
+            try:
+                await self.announce(*key)
+            except Exception:  # noqa: BLE001 - one event must not drop the rest
+                _logger.warning("node %s/%s was not announced", *key, exc_info=True)
+
+    async def _mark_unreachable(
+        self, db: AsyncSession, host_id: str, *, defer: bool = False,
+    ) -> None:
+        with cluster_registry.lock:
+            keys = list(cluster_registry.placements)
+        for key in keys:
+            # Read again each time: it may have changed while the last was saved.
+            entry = cluster_registry.get(*key)
+            if entry and entry["host_id"] == host_id and entry["state"] == "running":
                 await self._set(
-                    db, (entry["lab_id"], entry["node_id"]), state="unknown",
+                    db, key, defer=defer, state="unknown",
                     error="The compute host stopped answering.",
                 )
 
     async def _reconcile_host(
         self, db: AsyncSession, host_id: str, inventory: list[dict], before: dict,
+        current: Callable[[], bool],
     ) -> None:
+        """``current`` turns false once a later poll of the host has failed."""
         observed = {(item["lab_id"], item["node_id"]): item for item in inventory}
         local = host_id == cluster_registry.local_id
         for key, revision in before.items():
@@ -548,6 +663,8 @@ class ClusterService:
             async with lock:
                 entry = cluster_registry.get(*key)
                 # Anything that changed since sampling began is newer than the sample.
+                if not current():
+                    return
                 if entry is None or entry["revision"] != revision or entry["host_id"] != host_id:
                     continue
                 item = observed.get(key)
@@ -562,6 +679,8 @@ class ClusterService:
                         changes["link_digest"] = _OBSERVED
                     if not entry.get("networks"):
                         changes["networks"] = await self._lab_uids(key)
+                        if not current() or self._moved(key, revision):
+                            continue
                     if any(entry.get(name) != value for name, value in changes.items()):
                         await self._set(db, key, **changes)
                     continue
@@ -591,6 +710,8 @@ class ClusterService:
                         )
                     except ClusterError:
                         continue
+                    if not current() or self._moved(key, revision):
+                        continue
                     state = operation.get("state")
                     if state == "running":
                         continue
@@ -603,6 +724,9 @@ class ClusterService:
                         try:
                             await asyncio.to_thread(self._fence, host_id, entry)
                         except ClusterError:
+                            continue
+                        # The fence itself advanced the revision by one.
+                        if not current() or self._moved(key, revision + 1):
                             continue
                     new_state = "stopped" if state == "succeeded" else "failed"
                     await self._set(
@@ -620,13 +744,20 @@ class ClusterService:
                 continue
             entry = cluster_registry.get(*key)
             if entry is None:
-                await self._adopt(db, host_id, key, item)
+                async with self._lock("adopt"):
+                    await self._adopt(db, host_id, key, item, current)
             elif entry["host_id"] != host_id:
                 # Never remove either copy automatically; an operator decides.
                 _logger.error(
                     "node %s/%s is also running on host %s, but is assigned to %s",
                     key[0], key[1], host_id, entry["host_id"],
                 )
+
+    @staticmethod
+    def _moved(key: tuple, revision: int) -> bool:
+        """Whether a request replaced the placement while a host was asked."""
+        entry = cluster_registry.get(*key)
+        return entry is None or entry["revision"] != revision
 
     def _fence(self, host_id: str, entry: dict[str, Any]) -> None:
         """Make the host reject the unfinished request, and confirm it is stopped."""
@@ -652,7 +783,10 @@ class ClusterService:
         except (OSError, ValueError, KeyError):
             return []
 
-    async def _adopt(self, db: AsyncSession, host_id: str, key: tuple, item: dict) -> None:
+    async def _adopt(
+        self, db: AsyncSession, host_id: str, key: tuple, item: dict,
+        current: Callable[[], bool],
+    ) -> None:
         path = await find_runtime_lab_path(get_settings().LABS_DIR, key[0])
         if not path:
             return
@@ -668,7 +802,10 @@ class ClusterService:
             "operation_id": str(uuid.uuid4()), "revision": 1, "link_digest": _OBSERVED, "error": None,
             "networks": overlay_uids(data, key[1]), "generation": item.get("generation"),
         }
+        if not current() or cluster_registry.get(*key):
+            return
         cluster_registry.put(entry)
+        self._converge_due = True
         await self.flush(db)
 
     # -- placement -------------------------------------------------------
@@ -985,7 +1122,7 @@ class ClusterService:
         found = await asyncio.gather(*(self._agent_has_image(h, need["node"]) for h in wanted))
         return {"definition": launch_definition(need["node"]), "hosts": dict(zip(wanted, found))}
 
-    async def _tagged_sample(self, host_id: str) -> tuple[str, tuple | None]:
+    async def _tagged_sample(self, host_id: str) -> tuple[str, HostSample | None]:
         return host_id, await self._sample(host_id)
 
     async def _reserve(
@@ -1279,7 +1416,11 @@ class ClusterService:
                             cluster_registry.run_operation, "reconcile_links", prepared,
                             cluster_registry.get(*key),
                         )
-                    cluster_registry.update(key, networks=attached, link_digest=digest, error=None)
+                    applied: dict[str, Any] = {"networks": attached, "link_digest": digest}
+                    # Health may have changed meanwhile: keep its explanation.
+                    if cluster_registry.get(*key)["state"] == "running":
+                        applied["error"] = None
+                    cluster_registry.update(key, **applied)
                 except Exception as exc:  # noqa: BLE001 - one node must not stop the others
                     if not isinstance(exc, ClusterError):
                         _logger.exception("link convergence of %s/%s failed", *key)
@@ -1404,18 +1545,25 @@ class ClusterService:
         await db.commit()
 
     async def run_cycle(self, db: AsyncSession) -> None:
+        """One complete pass in order: poll, reconcile, converge.
+
+        The background tasks run the same steps independently of each other.
+        """
         await self.load(db)
         if not cluster_registry.hosts:
             return
         await self.flush(db)
-        before = {h: host_rules.is_stale(v) for h, v in cluster_registry.hosts.items()}
+
         # Hosts are asked concurrently so a slow one cannot make the others
         # stale; results are applied one at a time on the session.
-        async def one(host_id: str):
-            return host_id, await self._sample(host_id)
+        for found in asyncio.as_completed(
+            [self._tagged_sample(h) for h in list(cluster_registry.hosts)]
+        ):
+            await self._apply_sample(db, *(await found))
+        await self._network_pass(db)
 
-        for sample in asyncio.as_completed([one(h) for h in list(cluster_registry.hosts)]):
-            await self._apply_sample(db, *(await sample))
+    async def _network_pass(self, db: AsyncSession) -> None:
+        """Apply link edits, and converge networks when due."""
         if not cluster_registry.enabled:
             # With the last remote host gone, existing networks still have to
             # return to standalone use.
@@ -1428,13 +1576,15 @@ class ClusterService:
         paths = await self._current_paths(db)
         for path in paths:
             await self.sync_lab(db, path)
-        recovered = any(
-            stale and not host_rules.is_stale(cluster_registry.hosts[h])
-            for h, stale in before.items() if h in cluster_registry.hosts
-        )
         edited = await asyncio.to_thread(self._labs_changed, paths)
-        if recovered or edited or self._cycle % _NETWORK_EVERY == 0:
-            await self.converge_networks(db)
+        if self._converge_due or edited or self._cycle % _NETWORK_EVERY == 0:
+            # Cleared first, so a request raised during the pass is kept.
+            self._converge_due = False
+            try:
+                await self.converge_networks(db)
+            except BaseException:
+                self._converge_due = True
+                raise
         self._cycle += 1
 
     async def _current_paths(self, db: AsyncSession) -> set[str]:
@@ -1496,27 +1646,108 @@ class ClusterService:
                 self._captures.discard(selected)
         return await agent.capture(lab, node_id, interface_index, limits)
 
+    # -- background ------------------------------------------------------
+    #
+    # Health polls, placement recovery, network convergence and event delivery
+    # are separate tasks, so slow work in one cannot make healthy hosts stale.
+    # Each name has at most one task, and waiting input is coalesced.
+
+    def _spawn(self, name: tuple, function: Callable[..., Any], *args: Any) -> None:
+        """Start the named task unless it is running or the service is stopping."""
+        if self._closed:
+            return
+        loop = asyncio.get_running_loop()
+        task = self._tasks.get(name)
+        if task is None or task.done() or task.get_loop() is not loop:
+            self._tasks[name] = loop.create_task(function(*args))
+
+    async def _poll_host(self, host_id: str) -> None:
+        """Keep one host's health current. Polls of a host never overlap."""
+        loop = asyncio.get_running_loop()
+        while host_id in cluster_registry.hosts:
+            began = loop.time()
+            try:
+                if self._pool is None:
+                    # Not shared with operations and transfers, which can hold
+                    # every default worker for minutes.
+                    self._pool = ThreadPoolExecutor(HOST_LIMIT, thread_name_prefix="cluster-poll")
+                sample = await self._sample(host_id, self._pool)
+                if sample is not None:
+                    async with async_session_maker() as db:
+                        failures = await self._apply_health(db, host_id, sample, defer=True)
+                    if failures is not None:
+                        self._queue_recovery(host_id, sample, failures)
+            except Exception:  # noqa: BLE001 - the loop outlives database outages
+                _logger.warning("health poll of host %s failed", host_id, exc_info=True)
+            await asyncio.sleep(max(0, get_settings().CLUSTER_POLL_SECONDS - (loop.time() - began)))
+
+    def _queue_recovery(self, host_id: str, sample: HostSample, failures: int) -> None:
+        self._pending[host_id] = (sample, failures)
+        self._spawn(("recover", host_id), self._recover_pending, host_id)
+
+    async def _recover_pending(self, host_id: str) -> None:
+        while host_id in self._pending:
+            sample, failures = self._pending.pop(host_id)
+            try:
+                async with async_session_maker() as db:
+                    await self._recover(db, host_id, sample, failures)
+            except Exception:  # noqa: BLE001 - the next poll retries
+                _logger.warning("recovery of host %s failed", host_id, exc_info=True)
+
+    async def _converge_once(self) -> None:
+        try:
+            async with async_session_maker() as db:
+                await self._network_pass(db)
+        except Exception:  # noqa: BLE001 - the next tick retries
+            _logger.warning("cluster network pass failed", exc_info=True)
+
     async def _background(self) -> None:
+        """Keep one poller per enrolled host and one network pass at a time."""
         while True:
             try:
                 async with async_session_maker() as db:
-                    await self.run_cycle(db)
+                    await self.load(db)
+                    await self.flush(db)
             except Exception:  # noqa: BLE001 - the loop outlives database outages
                 _logger.warning("cluster cycle failed", exc_info=True)
+            hosts = set(cluster_registry.hosts)
+            for name, task in list(self._tasks.items()):
+                if name[0] == "poll" and name[1] not in hosts:
+                    task.cancel()
+                    del self._tasks[name]
+            for host_id in sorted(hosts):
+                self._spawn(("poll", host_id), self._poll_host, host_id)
+            # Membership is only trustworthy once every host has been heard
+            # from (or found unreachable) since this process started.
+            if hosts and hosts <= self._surveyed:
+                self._spawn(("networks",), self._converge_once)
             await asyncio.sleep(get_settings().CLUSTER_POLL_SECONDS)
 
     def start_background(self) -> None:
         if self._task is None or self._task.done():
+            self._closed = False
+            self._surveyed.clear()
             self._task = asyncio.get_running_loop().create_task(self._background())
 
     async def stop_background(self) -> None:
-        task, self._task = self._task, None
-        if task:
+        """Cancel every background task and wait for them to finish."""
+        self._closed = True
+        loop = asyncio.get_running_loop()
+        tasks = [
+            task for task in (self._task, *self._tasks.values())
+            if task is not None and task.get_loop() is loop
+        ]
+        self._task = None
+        self._tasks.clear()
+        for task in tasks:
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._pending.clear()
+        self._announcements.clear()
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            # A poll already on the wire ends at its own request timeout.
+            pool.shutdown(wait=False, cancel_futures=True)
 
     # -- maintenance -----------------------------------------------------
 
@@ -1548,11 +1779,14 @@ class ClusterService:
     async def set_drained(self, db: AsyncSession, host_id: str, drained: bool, *, actor: str) -> dict:
         await self.ensure_local_host(db)
         host = self._host(host_id)
-        async with self._lock("admission"):
-            row = await db.get(ClusterHost, host_id)
+        async with self._lock("admission"), self._lock("host", host_id):
+            row = await db.get(ClusterHost, host_id, populate_existing=True)
             row.drained = drained
             await db.commit()
+            # A failed poll's staleness is held in memory only; keep it.
+            last_seen = cluster_registry.hosts[host_id]["last_seen"]
             self._mirror_host(row)
+            cluster_registry.hosts[host_id]["last_seen"] = last_seen
         await audit_service.record(
             "cluster.host_drain" if drained else "cluster.host_resume", actor=actor,
             target_type="cluster_host", target_id=host_id, target_name=host["name"],
@@ -1575,19 +1809,20 @@ class ClusterService:
                     f"{host['name']} still holds running nodes, node disks or networks. Resolve "
                     "them before removal.", data={"dependencies": found},
                 )
-            with cluster_registry.lock:
-                for key, e in cluster_registry.placements.items():
-                    if e["host_id"] == host_id:
-                        console_relay.close(key)
-                # Finished history rows no longer point anywhere.
-                for key, e in list(cluster_registry.placements.items()):
-                    if e["host_id"] == host_id:
-                        del cluster_registry.placements[key]
-                        cluster_registry.dirty.discard(key)
-            await db.execute(delete(ClusterPlacement).where(ClusterPlacement.host_id == host_id))
-            await db.execute(delete(ClusterHost).where(ClusterHost.id == host_id))
-            await db.commit()
-            cluster_registry.hosts.pop(host_id, None)
+            async with self._lock("host", host_id), self._lock("flush"):
+                with cluster_registry.lock:
+                    for key, e in cluster_registry.placements.items():
+                        if e["host_id"] == host_id:
+                            console_relay.close(key)
+                    # Finished history rows no longer point anywhere.
+                    for key, e in list(cluster_registry.placements.items()):
+                        if e["host_id"] == host_id:
+                            del cluster_registry.placements[key]
+                            cluster_registry.dirty.discard(key)
+                await db.execute(delete(ClusterPlacement).where(ClusterPlacement.host_id == host_id))
+                await db.execute(delete(ClusterHost).where(ClusterHost.id == host_id))
+                await db.commit()
+                cluster_registry.hosts.pop(host_id, None)
         await audit_service.record(
             "cluster.host_remove", actor=actor, target_type="cluster_host",
             target_id=host_id, target_name=host["name"],
