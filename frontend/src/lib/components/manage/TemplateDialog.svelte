@@ -3,13 +3,15 @@
 
 <script lang="ts">
   import { createEventDispatcher, onMount } from 'svelte';
-  import { X } from 'lucide-svelte';
+  import { Box, Network, Router, Server, Shield, X } from 'lucide-svelte';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
+  import { iconAssetUrl, templateIconChange } from '$lib/services/libraryIcons';
   import type {
     LibraryTemplate, LibraryTemplateEdit, NodeCatalogExtraField, TemplateCapabilities,
     TemplateInterfaceNaming
   } from '$lib/types';
   import TemplateExtraField from './TemplateExtraField.svelte';
+  import TemplateIconPicker from './TemplateIconPicker.svelte';
 
   const dispatch = createEventDispatcher<{
     save: { template: LibraryTemplate; edit: LibraryTemplateEdit };
@@ -22,6 +24,9 @@
 
   const control = 'mt-1 block w-full rounded-lg border border-gray-700 bg-gray-950 px-3 py-2 text-sm text-gray-100 focus:border-blue-500 focus:outline-none disabled:opacity-60';
   const iconCategories = ['router', 'switch', 'firewall', 'server', 'host'];
+  // Glyphs shown while a template has no assigned icon (#422) — mirrors the
+  // category defaults the server falls back to.
+  const categoryGlyphs = { router: Router, switch: Network, firewall: Shield, server: Server, host: Server } as const;
   const consolesByType: Record<string, string[]> = {
     qemu: ['telnet', 'vnc'],
     docker: ['telnet', 'vnc', 'rdp'],
@@ -37,6 +42,8 @@
       name: source.name,
       description: source.description,
       icon_type: source.icon_type,
+      // null = the template's category default; never the effective `icon`.
+      icon: source.custom_icon ?? null,
       cpu: source.cpu,
       ram: source.ram,
       ethernet: source.ethernet,
@@ -56,9 +63,13 @@
   let draft: ReturnType<typeof makeDraft>;
   let dialog: HTMLDivElement;
   let extraChanges: Record<string, unknown> = {};
+  let pickerOpen = false;
+  let failedPreviews = new Set<string>();
   $: {
     draft = makeDraft(template);
     extraChanges = {};
+    pickerOpen = false;
+    failedPreviews = new Set<string>();
   }
 
   $: consoles = consolesByType[template.type] ?? ['telnet'];
@@ -163,6 +174,10 @@
       if (Object.keys(capabilities).length) changed.capabilities = capabilities;
     }
 
+    // Icon assignment (#422): unchanged selections produce no field so
+    // unrelated edits never resend the icon; null clears the assignment.
+    Object.assign(changed, templateIconChange(source.custom_icon ?? null, values.icon));
+
     if (Object.keys(extras).length) changed.extras = extras;
     return changed;
   }
@@ -187,6 +202,15 @@
     extraChanges = { ...extraChanges };
     if (key in (template.extras ?? {})) extraChanges[key] = null;
     else delete extraChanges[key];
+  }
+
+  function markPreviewFailed(filename: string) {
+    failedPreviews = new Set([...failedPreviews, filename]);
+  }
+
+  function chooseIcon(filename: string | null) {
+    draft.icon = filename;
+    pickerOpen = false;
   }
 
   function submit() {
@@ -233,6 +257,64 @@
                 {/each}
               </select>
             </label>
+            <div class="sm:col-span-2">
+              <span class="block text-xs text-gray-300">Icon</span>
+              <div class="mt-1 flex flex-wrap items-center gap-3">
+                <div
+                  class="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg border border-gray-700 bg-gray-950 text-gray-500"
+                  aria-hidden="true"
+                  data-testid="template-icon-preview"
+                >
+                  {#if draft.icon && !failedPreviews.has(draft.icon)}
+                    {@const filename = draft.icon}
+                    <img
+                      src={iconAssetUrl(filename)}
+                      alt=""
+                      class="h-10 w-10 object-contain"
+                      on:error={() => markPreviewFailed(filename)}
+                    />
+                  {:else if draft.icon}
+                    <Box class="h-5 w-5" />
+                  {:else}
+                    <svelte:component this={categoryGlyphs[draft.icon_type as keyof typeof categoryGlyphs] ?? Box} class="h-6 w-6" />
+                  {/if}
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="truncate text-sm text-gray-200" data-testid="template-icon-label">
+                    {draft.icon ?? `Category default (${draft.icon_type})`}
+                  </div>
+                  {#if draft.icon && failedPreviews.has(draft.icon)}
+                    <div class="text-[11px] text-amber-300/90" data-testid="template-icon-preview-missing">
+                      This icon can't be previewed. Choose another icon or use the category default.
+                    </div>
+                  {/if}
+                </div>
+                <div class="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    class="rounded-md border border-gray-700 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition enabled:hover:border-blue-500 enabled:hover:text-white"
+                    on:click={() => (pickerOpen = !pickerOpen)}
+                    aria-expanded={pickerOpen}
+                    data-testid="template-icon-choose"
+                  >{pickerOpen ? 'Close' : 'Choose icon…'}</button>
+                  {#if draft.icon}
+                    <button
+                      type="button"
+                      class="rounded-md border border-gray-700 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-gray-400 transition enabled:hover:border-blue-500 enabled:hover:text-white"
+                      on:click={() => chooseIcon(null)}
+                      data-testid="template-icon-default"
+                    >Use category default</button>
+                  {/if}
+                </div>
+              </div>
+              {#if pickerOpen}
+                <TemplateIconPicker
+                  selected={draft.icon}
+                  on:select={(event) => chooseIcon(event.detail)}
+                  on:close={() => (pickerOpen = false)}
+                />
+              {/if}
+            </div>
             <label class="text-xs text-gray-300 sm:col-span-2">
               Description
               <textarea class={control + ' resize-y'} bind:value={draft.description} rows="2"></textarea>

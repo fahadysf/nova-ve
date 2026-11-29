@@ -12,6 +12,7 @@ import {
   HardDrive,
   ScrollText,
   Settings,
+  Shapes,
   Users,
 } from 'lucide-svelte';
 
@@ -52,7 +53,11 @@ export const NAV_SECTIONS: readonly NavSection[] = [
   {
     title: 'Library',
     adminOnly: true,
-    items: [{ label: 'Images & Templates', href: '/library/images', icon: HardDrive }],
+    items: [
+      { label: 'Images & Templates', href: '/library/images', icon: HardDrive },
+      // Shared icon library (#422): uploaded PNG/SVG assets templates pick from.
+      { label: 'Icons', href: '/library/icons', icon: Shapes },
+    ],
   },
   {
     title: 'System',

@@ -101,6 +101,36 @@ export interface LibraryDiskUpload {
   file: File;
 }
 
+// --- Icon library (#422) ---------------------------------------------------
+
+export interface LibraryIconRef {
+  type: string;
+  key: string;
+  name: string;
+}
+
+export interface LibraryIcon {
+  /** Stable reference stored in a template's ``icon`` field. */
+  filename: string;
+  media_type: string;
+  size: number;
+  width: number | null;
+  height: number | null;
+  mtime_iso: string | null;
+  used_by: LibraryIconRef[];
+}
+
+export interface LibraryIconCategory {
+  icon_type: string;
+  filename: string;
+}
+
+export interface LibraryIconsResponse {
+  icons: LibraryIcon[];
+  categories: LibraryIconCategory[];
+  limits: { max_bytes: number; max_dimension: number; formats: string[] };
+}
+
 export interface LibraryTemplate {
   type: string;
   key: string;
@@ -108,6 +138,10 @@ export interface LibraryTemplate {
   name: string;
   description: string;
   icon_type: string;
+  /** Icon the template resolves to: its assigned icon, else the category default. */
+  icon?: string;
+  /** Assigned library icon, or null when the template uses its category default. */
+  custom_icon?: string | null;
   cpu: number;
   ram: number;
   ethernet: number;
@@ -127,6 +161,8 @@ export type LibraryTemplateEdit = {
   name?: string;
   description?: string;
   icon_type?: string;
+  /** Assigned library icon; null clears it so the template uses its category default (#422). */
+  icon?: string | null;
   cpu?: number;
   ram?: number;
   ethernet?: number;

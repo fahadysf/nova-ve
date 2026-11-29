@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from app.dependencies import get_current_admin, get_current_user
 from app.openapi import COMMON_RESPONSES
@@ -9,18 +9,28 @@ from app.services.template_service import ImageUploadConflict, TemplateError, Te
 
 router = APIRouter(prefix="/api/list", tags=["list"], responses=COMMON_RESPONSES)
 
+# An icon is only ever an image. Should a browser be talked into navigating
+# to an SVG directly, it renders as an inert, sandboxed document.
+ICON_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Cache-Control": "private",
+}
+
 
 @router.get("/icons/{filename}", response_class=FileResponse)
 def get_node_icon(filename: str, current_user: UserRead = Depends(get_current_user)):
-    asset = TemplateService().icon_asset(filename)
-    if asset is None:
+    """Serve one registered node icon (PNG, SVG, or a legacy raster format).
+
+    An SVG is served from the exact bytes that were validated during a single
+    no-follow read (#422): only static, local-reference content is ever sent.
+    """
+    icon = TemplateService().read_icon(filename)
+    if icon is None:
         raise HTTPException(status_code=404, detail="Node icon does not exist.")
-    path, media_type = asset
-    return FileResponse(
-        path,
-        media_type=media_type,
-        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private"},
-    )
+    if icon.content is not None:
+        return Response(content=icon.content, media_type=icon.media_type, headers=ICON_SECURITY_HEADERS)
+    return FileResponse(icon.path, media_type=icon.media_type, headers=ICON_SECURITY_HEADERS)
 
 
 @router.get("/templates/{template_type}")

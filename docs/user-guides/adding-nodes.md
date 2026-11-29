@@ -22,16 +22,35 @@ Templates pre-fill all the bits a runtime needs (image path, CPU, RAM, NIC count
 
 ## Canvas icons
 
-Place custom PNG, JPEG, WebP, or GIF files in the `icons/` subdirectory of
-`USER_TEMPLATES_DIR`. On a default install this is
-`/var/lib/nova-ve/templates/icons/`. The service must be able to read the files.
+Icons live in a shared library. An administrator uploads PNG or SVG files
+under **Library → Icons** in the navigation, where every icon is listed with
+a preview, its dimensions, and the templates that use it; other users can
+browse the same list. Uploads are validated: a PNG must be a well-formed,
+single-frame image (colour profiles and text metadata are removed), an SVG
+must be a static drawing made of shapes and gradients (no scripts, links to
+other files, animations, style sheets, or `<use>` symbols), and both must be
+at most 256 KiB and 1024 × 1024 pixels. An upload never replaces an existing
+icon, and the built-in category names (`Router.png`, `Server.png`,
+`Switch.png`, `Firewall.png`) are reserved.
 
-To set a default for nodes created from a template, add `icon: edge-router.png`
-to that template's YAML. Reopen the lab editor to refresh its icon choices. In
-the node settings, select an image under **Icon** to override the template, or
-select **Use template default** to reset the override. The canvas tries the
-template icon when an override is unavailable, then uses its built-in glyph
-if neither image can be displayed.
+To give a template its own icon, open **Library → Images & Templates**,
+click **Edit** on the template, and choose an icon next to **Icon category**.
+Choosing **Use category default** clears it. The template's YAML keeps the
+assignment as `icon: edge-router.svg`; leave the key out to use the category
+default. Editing a built-in template stores the change as an override next to
+the shipped template, like every other template edit.
+
+Files placed by hand in the `icons/` subdirectory of `USER_TEMPLATES_DIR`
+(`/var/lib/nova-ve/templates/icons/` on a default install) join the library
+too, as long as the service can read them. Raster formats installed this way
+(PNG, JPEG, WebP, GIF) keep working; an SVG is only listed and served when it
+passes the same static-content check as an upload.
+
+Reopen the lab editor to refresh its icon choices. In the node settings,
+select an image under **Icon** to override the template, or select **Use
+template default** to reset the override. The canvas tries the node's own
+icon, then the template icon, and falls back to its built-in glyph if
+neither image can be displayed.
 
 ## Custom templates
 

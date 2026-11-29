@@ -29,11 +29,11 @@ Each module under `routers/` mounts an `APIRouter` at a path prefix:
 | `labs.py` | `/api/labs` | Lab CRUD, node start/stop, runtime control, external-console endpoints. |
 | `links.py` | `/api/labs/{lab}/links` | Link create / delete / list. |
 | `networks.py` | `/api/labs/{lab}/networks` | Network create / patch / delete + runtime bridge reconciliation. |
-| `listing.py` | `/api/list` | Vendor template + image listings. |
+| `listing.py` | `/api/list` | Vendor template + image listings, and registered node icons. |
 | `system.py` | `/api/system` | Health, status, editable settings, environment info. |
 | `dynamips.py` | `/api/dynamips` | Idle-PC calibration API. |
 | `docker_images.py` | `/api/docker/images` | Local Docker image inspection for node templates. |
-| `library.py` | `/api/library` | User image library management. |
+| `library.py` | `/api/library` | User image, template and icon library management. |
 | `manage.py` | `/api/manage` | Lab + node management views. |
 | `ws.py` | `/ws` | WebSocket fan-out for runtime state. |
 
@@ -59,6 +59,8 @@ Each service owns one concern. Routers stay thin and delegate everywhere:
 | `qemu_versions` | Side-by-side QEMU version resolution (#278). |
 | `docker_image_service` | Local Docker image listing/inspection. |
 | `image_library_service` | User image library. |
+| `icon_assets` | Pure PNG/SVG validation and the icon naming rules (#422). |
+| `icon_library_service` | Shared icon library: validated, no-overwrite publishing and listing (#422). |
 | `bridge_cloud_service` | Host Bridge-Cloud (`br-eth*`) listing. |
 | `cloud_inventory_service` | NAT-Cloud egress inventory. |
 | `iourc_service` | IOURC license storage/status for IOL nodes. |

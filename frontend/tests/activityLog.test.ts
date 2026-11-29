@@ -275,6 +275,7 @@ describe('activityPredicate (#297)', () => {
         op('image.upload', { target_id: 'csr1000v.qcow2', target_name: 'csr1000v.qcow2', detail: { image_type: 'qemu', template: 'csr' } }),
         'uploaded the qemu image csr1000v.qcow2 for the csr template'
       ],
+      [op('icon.upload', { target_id: 'edge router.svg', target_name: 'edge router.svg', detail: { media_type: 'image/svg+xml', bytes: 412 } }), 'uploaded the icon edge router.svg'],
       [op('image.pull', { target_id: 'alpine:3.22', target_name: 'alpine:3.22', detail: { source: 'docker' } }), 'pulled the docker image alpine:3.22'],
       [op('image.mark', { target_id: 'alpine:3.22', target_name: 'alpine:3.22' }), 'made the docker image alpine:3.22 available to labs'],
       [op('image.unmark', { target_id: 'alpine:3.22', target_name: 'alpine:3.22' }), 'removed the docker image alpine:3.22 from lab use'],
