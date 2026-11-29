@@ -1026,6 +1026,212 @@ def _bridge_ownership_message(bridge: str, lab_id: str, network_id: int) -> str:
     )
 
 
+def prepare_network_record(
+    lab_id: str,
+    data: dict,
+    request: dict,
+    *,
+    allow_unshared_clouds: bool,
+    can_open: Callable[[str], bool] | None,
+) -> tuple[dict, LabNetwork | None]:
+    """Validate network creation and allocate its record in the caller's working copy.
+
+    Host probes and inventory reads are permitted. Callers own subnet locking,
+    inserting the returned record, persistence, and provisioning.
+    """
+    networks = data.setdefault("networks", {})
+    raw_config = request.get("config") or {}
+    if not isinstance(raw_config, dict):
+        raw_config = {}
+    network_type = str(request.get("type", "linux_bridge") or "linux_bridge")
+    cidr_value = raw_config.get("cidr")
+    if cidr_value and network_type not in (NAT_CLOUD_TYPE, LINUX_BRIDGE_TYPE):
+        _validate_cidr(cidr_value)
+
+    raw_name = str(request.get("name") or "").strip()
+    if not raw_name:
+        raise NetworkServiceError(422, "Network name must be non-empty.")
+
+    requested_host = _requested_service_host(raw_config)
+    raw_config = _without_service_host(raw_config)
+    shared_network_id = str(raw_config.get("shared_network_id") or "").strip()
+    requested_cloud_id = str(raw_config.get("shared_cloud_id") or "").strip()
+    # #319: the record becomes a member only of what is resolved below.
+    raw_config = {k: v for k, v in raw_config.items() if k not in MEMBERSHIP_CONFIG_KEYS}
+    if requested_cloud_id and not shared_network_id and network_type != NAT_CLOUD_TYPE:
+        raise NetworkServiceError(
+            422, "config.shared_cloud_id is only valid on nat_cloud networks."
+        )
+    # #325: a joined bridge takes its owner's settings, checked there.
+    bridge_config: dict | None = None
+    if not shared_network_id:
+        if network_type == LINUX_BRIDGE_TYPE:
+            bridge_config = _normalize_bridge_config(raw_config)
+        elif network_type != NAT_CLOUD_TYPE and raw_config.get("dhcp") is True:
+            raise _field_error(
+                "config.dhcp", "DHCP is only available on Linux bridge and NAT-Cloud networks."
+            )
+    bridge_dhcp = bridge_dhcp_config_on(bridge_config)
+    if _network_name_in_use(networks, raw_name):
+        raise NetworkServiceError(
+            409,
+            f"A network named {raw_name!r} already exists in this lab.",
+            extra={"name": raw_name},
+        )
+    shared_owner: Optional[LabNetwork] = None
+    if shared_network_id:
+        # #319: the owner decides type and settings. A NAT-Cloud
+        # is joined through its existing reference path.
+        shared_owner = _joinable_owner(shared_network_id, lab_id, networks)
+        _joined_service_host_check(requested_host, shared_owner.network)
+        network_type = shared_owner.type
+        if network_type == NAT_CLOUD_TYPE:
+            requested_cloud_id = nat_cloud_id(
+                shared_owner.lab_id, shared_owner.network_id
+            )
+        else:
+            requested_cloud_id = ""
+            raw_config = {
+                **(shared_owner.network.get("config") or {}),
+                "shared_network_id": shared_network_id,
+            }
+    elif requested_cloud_id and not allow_unshared_clouds:
+        cloud = find_nat_cloud_owner(requested_cloud_id)
+        if cloud is None or cloud.network.get("shared") is not True:
+            raise NetworkServiceError(
+                404,
+                "NAT-Cloud shared_cloud_id does not reference a shared owner.",
+                extra={"shared_cloud_id": requested_cloud_id},
+            )
+    shared_cloud_id = ""
+    if network_type == NAT_CLOUD_TYPE:
+        shared_cloud_id = requested_cloud_id
+        if shared_cloud_id:
+            normalized_config, owner_runtime = _normalize_shared_nat_cloud_config(shared_cloud_id)
+            if shared_owner is None:
+                _joined_service_host_check(
+                    requested_host,
+                    {"type": NAT_CLOUD_TYPE, "config": _without_membership(normalized_config)},
+                )
+        else:
+            owner = _new_service_host(requested_host, True)
+            extra = {"service_host_id": owner} if owner else {}
+            normalized_config = {
+                **_normalize_new_nat_cloud(
+                    raw_config, lab_id, data, can_open,
+                    local_checks=not remote_service_owner({"config": extra}),
+                ),
+                **extra,
+            }
+            owner_runtime = {}
+    else:
+        normalized_config = (
+            bridge_config if bridge_config is not None else dict(raw_config)
+        )
+        owner_runtime = {}
+        if shared_owner is None:
+            owner = _new_service_host(requested_host, bridge_dhcp)
+            if owner:
+                normalized_config = {**normalized_config, "service_host_id": owner}
+    # #436: another host serves it; provisioning is the cluster's.
+    remote_owner = remote_service_owner(
+        shared_owner.network if shared_owner is not None else {"config": normalized_config}
+    )
+    if bridge_dhcp:
+        _check_bridge_dhcp_overlaps(
+            normalized_config["cidr"],
+            own_bridge=host_net.bridge_name(lab_id, _next_network_id(data)),
+            can_open=can_open,
+            local_checks=not remote_owner,
+        )
+    # Bridge-Cloud: host-owned bridge.  Validate config.host_bridge
+    # name + existence BEFORE allocating an id or persisting state.
+    if network_type == BRIDGE_CLOUD_TYPE:
+        host_bridge = normalized_config.get("host_bridge")
+        if not isinstance(host_bridge, str) or not host_net.RE_HOST_BRIDGE_NAME.fullmatch(host_bridge):
+            raise NetworkServiceError(
+                400,
+                "config.host_bridge must match ^br-eth[0-9]+$",
+                extra={"host_bridge": host_bridge},
+            )
+        if not host_net.bridge_exists(host_bridge):
+            raise NetworkServiceError(
+                404,
+                f"Host bridge {host_bridge!r} not found.  Run "
+                "provision-ubuntu-2604.sh on the host first.",
+                extra={"host_bridge": host_bridge},
+            )
+    try:
+        next_id = allocate_network_id(data)
+    except LabIdExhaustedError as exc:
+        raise _id_exhausted(exc) from exc
+    bridge = (
+        normalized_config["host_bridge"]
+        if network_type == BRIDGE_CLOUD_TYPE
+        else owner_runtime.get("bridge_name")
+        if network_type == NAT_CLOUD_TYPE and shared_cloud_id and owner_runtime.get("bridge_name")
+        else shared_owner.bridge_name
+        or host_net.bridge_name(shared_owner.lab_id, shared_owner.network_id)
+        if shared_owner is not None
+        else host_net.bridge_name(lab_id, next_id)
+    )
+    network = {
+        "id": next_id,
+        "name": raw_name,
+        "type": network_type,
+        "left": int(request.get("left", 0)),
+        "top": int(request.get("top", 0)),
+        "icon": "01-Cloud-Default.svg",
+        "width": 0,
+        "style": "Solid",
+        "linkstyle": "Straight",
+        "color": "",
+        "label": "",
+        "visibility": True,
+        "implicit": False,
+        "smart": -1,
+        "config": normalized_config,
+        "runtime": {
+            "bridge_name": bridge,
+            # US-401: provisioning-backend metadata for the
+            # reconciliation loop (US-402). ``driver`` mirrors
+            # the network's ``type`` vocabulary; ``created_at``
+            # is an ISO-8601 UTC timestamp.  For bridge_cloud
+            # ``driver`` is the discriminator the dispatcher in
+            # ``host_net.link_master_any`` keys off.
+            "driver": (
+                network_type
+                if network_type in (NAT_CLOUD_TYPE, BRIDGE_CLOUD_TYPE)
+                else "linux_bridge"
+            ),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            # US-204c: seed an empty free-list. Counter-based
+            # allocation would exhaust a /24 in 250 cycles even
+            # with one container; the free-list does not.
+            "used_ips": [],
+            "first_offset": (
+                NAT_CLOUD_STATIC_FIRST_OFFSET
+                if network_type == NAT_CLOUD_TYPE
+                else DEFAULT_FIRST_OFFSET
+            ),
+        },
+    }
+    if network_type == NAT_CLOUD_TYPE:
+        network["runtime"].update(
+            {
+                "gateway": normalized_config["gateway"],
+                "dhcp": normalized_config.get("dhcp", True),
+                "dhcp_start": normalized_config["dhcp_start"],
+                "dhcp_end": normalized_config["dhcp_end"],
+                "shared_owner": not bool(shared_cloud_id),
+                "shared_reference": bool(shared_cloud_id),
+            }
+        )
+    if shared_owner is not None:
+        network["runtime"]["shared_reference"] = True
+    return network, shared_owner
+
+
 def _network_name_in_use(
     networks: dict, name: str, *, exclude_id: Optional[int] = None
 ) -> bool:
@@ -1873,208 +2079,35 @@ class NetworkService:
         normalized = _normalize_relative_lab_path(lab_path)
         labs_dir = get_settings().LABS_DIR
 
-        # US-204c: validate CIDR (if any) before touching the lab lock so
-        # invalid input cannot create partial state. ``config`` is the
-        # user-supplied shape from ``NetworkCreate``/``NetworkConfig``.
-        raw_config = request.get("config") or {}
-        if not isinstance(raw_config, dict):
-            raw_config = {}
-        network_type = str(request.get("type", "linux_bridge") or "linux_bridge")
-        cidr_value = raw_config.get("cidr")
-        if cidr_value and network_type not in (NAT_CLOUD_TYPE, LINUX_BRIDGE_TYPE):
-            _validate_cidr(cidr_value)
-
-        raw_name = str(request.get("name") or "").strip()
-        if not raw_name:
-            raise NetworkServiceError(422, "Network name must be non-empty.")
-
-        requested_host = _requested_service_host(raw_config)
-        raw_config = _without_service_host(raw_config)
-        shared_network_id = str(raw_config.get("shared_network_id") or "").strip()
-        requested_cloud_id = str(raw_config.get("shared_cloud_id") or "").strip()
-        # #319: the record becomes a member only of what is resolved below.
-        raw_config = {k: v for k, v in raw_config.items() if k not in MEMBERSHIP_CONFIG_KEYS}
-        if requested_cloud_id and not shared_network_id and network_type != NAT_CLOUD_TYPE:
-            raise NetworkServiceError(
-                422, "config.shared_cloud_id is only valid on nat_cloud networks."
-            )
-        # #325: a joined bridge takes its owner's settings, checked there.
-        bridge_config: dict | None = None
-        if not shared_network_id:
-            if network_type == LINUX_BRIDGE_TYPE:
-                bridge_config = _normalize_bridge_config(raw_config)
-            elif network_type != NAT_CLOUD_TYPE and raw_config.get("dhcp") is True:
-                raise _field_error(
-                    "config.dhcp", "DHCP is only available on Linux bridge and NAT-Cloud networks."
-                )
-        bridge_dhcp = bridge_dhcp_config_on(bridge_config)
-        create_lock = (
-            nat_cloud_ipam_lock()
-            if network_type == NAT_CLOUD_TYPE or shared_network_id or bridge_dhcp
-            else nullcontext()
+        config = request.get("config")
+        if not isinstance(config, dict):
+            config = {}
+        needs_ipam = (
+            request.get("type") == NAT_CLOUD_TYPE
+            or config.get("shared_network_id")
+            or config.get("dhcp") is True
         )
-        with create_lock:
+        with nat_cloud_ipam_lock() if needs_ipam else nullcontext():
             with lab_lock(normalized, labs_dir, create_parent=False):
                 data = LabService.read_lab_json_static(normalized)
                 lab_id = str(data.get("id") or normalized)
                 networks = data.setdefault("networks", {})
-                if _network_name_in_use(networks, raw_name):
-                    raise NetworkServiceError(
-                        409,
-                        f"A network named {raw_name!r} already exists in this lab.",
-                        extra={"name": raw_name},
-                    )
-                shared_owner: Optional[LabNetwork] = None
-                if shared_network_id:
-                    # #319: the owner decides type and settings. A NAT-Cloud
-                    # is joined through its existing reference path.
-                    shared_owner = _joinable_owner(shared_network_id, lab_id, networks)
-                    _joined_service_host_check(requested_host, shared_owner.network)
-                    network_type = shared_owner.type
-                    if network_type == NAT_CLOUD_TYPE:
-                        requested_cloud_id = nat_cloud_id(
-                            shared_owner.lab_id, shared_owner.network_id
-                        )
-                    else:
-                        requested_cloud_id = ""
-                        raw_config = {
-                            **(shared_owner.network.get("config") or {}),
-                            "shared_network_id": shared_network_id,
-                        }
-                elif requested_cloud_id and not allow_unshared_clouds:
-                    cloud = find_nat_cloud_owner(requested_cloud_id)
-                    if cloud is None or cloud.network.get("shared") is not True:
-                        raise NetworkServiceError(
-                            404,
-                            "NAT-Cloud shared_cloud_id does not reference a shared owner.",
-                            extra={"shared_cloud_id": requested_cloud_id},
-                        )
-                shared_cloud_id = ""
-                if network_type == NAT_CLOUD_TYPE:
-                    shared_cloud_id = requested_cloud_id
-                    if shared_cloud_id:
-                        normalized_config, owner_runtime = _normalize_shared_nat_cloud_config(shared_cloud_id)
-                        if shared_owner is None:
-                            _joined_service_host_check(
-                                requested_host,
-                                {"type": NAT_CLOUD_TYPE, "config": _without_membership(normalized_config)},
-                            )
-                    else:
-                        owner = _new_service_host(requested_host, True)
-                        extra = {"service_host_id": owner} if owner else {}
-                        normalized_config = {
-                            **_normalize_new_nat_cloud(
-                                raw_config, lab_id, data, can_open,
-                                local_checks=not remote_service_owner({"config": extra}),
-                            ),
-                            **extra,
-                        }
-                        owner_runtime = {}
-                else:
-                    normalized_config = (
-                        bridge_config if bridge_config is not None else dict(raw_config)
-                    )
-                    owner_runtime = {}
-                    if shared_owner is None:
-                        owner = _new_service_host(requested_host, bridge_dhcp)
-                        if owner:
-                            normalized_config = {**normalized_config, "service_host_id": owner}
-                # #436: another host serves it; provisioning is the cluster's.
+                network, shared_owner = prepare_network_record(
+                    lab_id, data, request,
+                    allow_unshared_clouds=allow_unshared_clouds, can_open=can_open,
+                )
+                next_id = network["id"]
+                network_type = network["type"]
+                normalized_config = network["config"]
+                shared_cloud_id = normalized_config.get("shared_cloud_id")
+                bridge_dhcp = (
+                    network_type == LINUX_BRIDGE_TYPE and shared_owner is None
+                    and bridge_dhcp_config_on(normalized_config)
+                )
+                bridge = network["runtime"]["bridge_name"]
                 remote_owner = remote_service_owner(
-                    shared_owner.network if shared_owner is not None else {"config": normalized_config}
+                    shared_owner.network if shared_owner is not None else network
                 )
-                if bridge_dhcp:
-                    _check_bridge_dhcp_overlaps(
-                        normalized_config["cidr"],
-                        own_bridge=host_net.bridge_name(lab_id, _next_network_id(data)),
-                        can_open=can_open,
-                        local_checks=not remote_owner,
-                    )
-                # Bridge-Cloud: host-owned bridge.  Validate config.host_bridge
-                # name + existence BEFORE allocating an id or persisting state.
-                if network_type == BRIDGE_CLOUD_TYPE:
-                    host_bridge = normalized_config.get("host_bridge")
-                    if not isinstance(host_bridge, str) or not host_net.RE_HOST_BRIDGE_NAME.fullmatch(host_bridge):
-                        raise NetworkServiceError(
-                            400,
-                            "config.host_bridge must match ^br-eth[0-9]+$",
-                            extra={"host_bridge": host_bridge},
-                        )
-                    if not host_net.bridge_exists(host_bridge):
-                        raise NetworkServiceError(
-                            404,
-                            f"Host bridge {host_bridge!r} not found.  Run "
-                            "provision-ubuntu-2604.sh on the host first.",
-                            extra={"host_bridge": host_bridge},
-                        )
-                try:
-                    next_id = allocate_network_id(data)
-                except LabIdExhaustedError as exc:
-                    raise _id_exhausted(exc) from exc
-                bridge = (
-                    normalized_config["host_bridge"]
-                    if network_type == BRIDGE_CLOUD_TYPE
-                    else owner_runtime.get("bridge_name")
-                    if network_type == NAT_CLOUD_TYPE and shared_cloud_id and owner_runtime.get("bridge_name")
-                    else shared_owner.bridge_name
-                    or host_net.bridge_name(shared_owner.lab_id, shared_owner.network_id)
-                    if shared_owner is not None
-                    else host_net.bridge_name(lab_id, next_id)
-                )
-                network = {
-                    "id": next_id,
-                    "name": raw_name,
-                    "type": network_type,
-                    "left": int(request.get("left", 0)),
-                    "top": int(request.get("top", 0)),
-                    "icon": "01-Cloud-Default.svg",
-                    "width": 0,
-                    "style": "Solid",
-                    "linkstyle": "Straight",
-                    "color": "",
-                    "label": "",
-                    "visibility": True,
-                    "implicit": False,
-                    "smart": -1,
-                    "config": normalized_config,
-                    "runtime": {
-                        "bridge_name": bridge,
-                        # US-401: provisioning-backend metadata for the
-                        # reconciliation loop (US-402). ``driver`` mirrors
-                        # the network's ``type`` vocabulary; ``created_at``
-                        # is an ISO-8601 UTC timestamp.  For bridge_cloud
-                        # ``driver`` is the discriminator the dispatcher in
-                        # ``host_net.link_master_any`` keys off.
-                        "driver": (
-                            network_type
-                            if network_type in (NAT_CLOUD_TYPE, BRIDGE_CLOUD_TYPE)
-                            else "linux_bridge"
-                        ),
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                        # US-204c: seed an empty free-list. Counter-based
-                        # allocation would exhaust a /24 in 250 cycles even
-                        # with one container; the free-list does not.
-                        "used_ips": [],
-                        "first_offset": (
-                            NAT_CLOUD_STATIC_FIRST_OFFSET
-                            if network_type == NAT_CLOUD_TYPE
-                            else DEFAULT_FIRST_OFFSET
-                        ),
-                    },
-                }
-                if network_type == NAT_CLOUD_TYPE:
-                    network["runtime"].update(
-                        {
-                            "gateway": normalized_config["gateway"],
-                            "dhcp": normalized_config.get("dhcp", True),
-                            "dhcp_start": normalized_config["dhcp_start"],
-                            "dhcp_end": normalized_config["dhcp_end"],
-                            "shared_owner": not bool(shared_cloud_id),
-                            "shared_reference": bool(shared_cloud_id),
-                        }
-                    )
-                if shared_owner is not None:
-                    network["runtime"]["shared_reference"] = True
                 networks[str(next_id)] = network
                 data.pop("topology", None)
                 # Persist BEFORE provisioning so on-disk state never leads the

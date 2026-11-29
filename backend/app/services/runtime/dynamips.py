@@ -831,7 +831,7 @@ class DynamipsLauncher:
         return platform
 
     @staticmethod
-    def _resolve_image_path(template: dict[str, Any]) -> Path:
+    def _resolve_image_path(template: dict[str, Any], images_root: Path | None = None) -> Path:
         """Resolve a dynamips template's ``image`` field to a real path.
 
         Three input shapes are accepted, all reflecting how the frontend
@@ -868,20 +868,21 @@ class DynamipsLauncher:
         # filename". Instead, probe every plausible layout in order and
         # return the first hit.
         name = path.name
+        images_root = images_root or _IMAGES_ROOT
         candidates: list[Path] = [
             # Input is exactly the filename (flat layout).
-            _IMAGES_ROOT / name,
+            images_root / name,
             # Input is the filename and EVE-NG used a subdir of that
             # filename's stem.
-            _IMAGES_ROOT / path.stem / name,
+            images_root / path.stem / name,
         ]
         # Input might also be a stem (no extension). Probe each known
         # extension in both layouts. ``.image`` comes first because
         # that's what the EVE-NG importer — the most common source of
         # stem-style image labels — produces.
         for ext in (".image", ".bin"):
-            candidates.append(_IMAGES_ROOT / f"{name}{ext}")
-            candidates.append(_IMAGES_ROOT / name / f"{name}{ext}")
+            candidates.append(images_root / f"{name}{ext}")
+            candidates.append(images_root / name / f"{name}{ext}")
 
         for candidate in candidates:
             if candidate.is_file():

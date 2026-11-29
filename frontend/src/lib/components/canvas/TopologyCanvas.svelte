@@ -127,6 +127,9 @@
 
   export let labId: string;
   export let zenMode = false;
+  // Snapshot once per canvas mount; background lab refreshes must preserve local pan/zoom.
+  const openingMeta = get(labState).meta;
+  const initialViewport = openingMeta?.viewport_authored ? openingMeta.viewport ?? undefined : undefined;
   /** v2 links[] — the source of truth for edges (US-082). */
   /** v2 lab defaults (notably ``link_style`` for edge routing). */
   export let consoleSelectorWindows: ConsoleSelectorWindow[] = [];
@@ -2771,7 +2774,8 @@
     edges={edgesStore}
     {nodeTypes}
     {edgeTypes}
-    fitView
+    {initialViewport}
+    fitView={!initialViewport}
     nodesConnectable={!canvasLocked && !zenMode}
     nodesDraggable={!canvasLocked}
     elementsSelectable={!canvasLocked}

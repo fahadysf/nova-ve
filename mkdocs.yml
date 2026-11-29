@@ -108,6 +108,7 @@ nav:
       - Activity log: operations/activity-log.md
   - Reference:
       - reference/index.md
+      - Full-lab build API: reference/lab-build-api.md
       - CLI — import-eveng-templates: reference/cli-import-eveng.md
       - Filesystem layout: reference/filesystem.md
       - Glossary: reference/glossary.md

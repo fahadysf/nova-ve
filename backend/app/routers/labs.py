@@ -555,9 +555,12 @@ def _node_position(index: int, left: int, top: int, placement: str) -> tuple[int
     return left + ((index % columns) * 180), top + ((index // columns) * 140)
 
 
-def _node_create_config(request: NodeCreate | NodeBatchCreate, template) -> tuple[int, dict]:
+def _node_create_config(
+    request: NodeCreate | NodeBatchCreate, template, *, template_extras: dict | None = None,
+) -> tuple[int, dict]:
     ethernet = request.ethernet if "ethernet" in request.model_fields_set else template.ethernet
-    template_extras = TemplateService().template_extras(request.type, request.template)
+    if template_extras is None:
+        template_extras = TemplateService().template_extras(request.type, request.template)
     extras = {**template_extras, **request.extras}
     if request.type == "dynamips":
         platform = str(template_extras.get("platform") or "c7200").lower()
@@ -725,6 +728,19 @@ def _synthetic_paired_child_create_error(template) -> dict | None:
     }
 
 
+def _new_lab_filename(current_user: UserRead, request: LabMetaCreate) -> str:
+    requested_path = request.path or ""
+    scoped = _scoped_lab_path(current_user, requested_path, treat_as_absolute=False)
+    filename = build_relative_lab_path(
+        request.name, path=scoped, filename=request.filename,
+        path_is_folder=not requested_path.strip().strip("/\\"),
+    )
+    parent = filename.rpartition("/")[0]
+    if _scoped_folder_path(current_user, parent, treat_as_absolute=True) != parent:
+        raise PermissionError("Access denied.")
+    return filename
+
+
 @router.post("/")
 async def create_lab(
     request: LabMetaCreate,
@@ -732,25 +748,8 @@ async def create_lab(
     db: AsyncSession = Depends(get_db),
 ):
     lab_service = LabService(db)
-    requested_path = request.path or ""
     try:
-        scoped_path = _scoped_lab_path(current_user, requested_path, treat_as_absolute=False)
-        try:
-            filename = build_relative_lab_path(
-                request.name,
-                path=scoped_path,
-                filename=request.filename,
-                path_is_folder=not requested_path.strip().strip("/\\"),
-            )
-        except ValueError:
-            return _json_error(
-                400,
-                {"code": 400, "status": "fail", "message": "Invalid or absent lab path."},
-            )
-        # Authorize the file's containing folder after applying filename precedence.
-        parent = filename.rpartition("/")[0]
-        if _scoped_folder_path(current_user, parent, treat_as_absolute=True) != parent:
-            raise PermissionError("Access denied.")
+        filename = _new_lab_filename(current_user, request)
         async with lab_membership_lock(filename):
             lab, cancelled = await wait_for_mutation(asyncio.create_task(lab_service.create_lab(
                 owner=current_user.username,
@@ -768,6 +767,8 @@ async def create_lab(
                 lock=request.lock,
                 sat=request.sat,
             )))
+    except ValueError:
+        return _json_error(400, {"code": 400, "status": "fail", "message": "Invalid or absent lab path."})
     except FileExistsError as e:
         return {
             "code": 400,
@@ -3858,7 +3859,11 @@ async def get_lab(
         # (write_lab_json_static bumps meta.revision on every write).
         try:
             file_data = _read_lab_data(scoped_path)
-            file_revision = (file_data.get("meta") or {}).get("revision")
+            file_meta = file_data.get("meta") or {}
+            data["sat"] = file_meta.get("sat", "-1")
+            data["viewport"] = file_data.get("viewport")
+            data["viewport_authored"] = file_meta.get("viewport_authored") is True
+            file_revision = file_meta.get("revision")
             if isinstance(file_revision, int):
                 data["revision"] = file_revision
             data["defaults"] = file_data.get("defaults") or {}
@@ -3897,6 +3902,8 @@ async def get_lab(
     meta["path"] = f"/{relative_path}"
     meta["owner"] = current_user.username
     meta["defaults"] = data.get("defaults") or {}
+    meta["viewport"] = data.get("viewport")
+    meta["viewport_authored"] = meta.get("viewport_authored") is True
     meta.setdefault("shared", [])
 
     return {
