@@ -21,6 +21,7 @@ Standard locations for application state, configuration, and installed component
 | `/var/lib/nova-ve/images/<kind>/<key>/` | `nova-ve` service user | 0755 | Per-image bundle (qemu / dynamips / iol / docker). |
 | `/var/lib/nova-ve/templates/` | `nova-ve` service user | 0755 | Node templates (importer output + hand-authored). |
 | `/var/lib/nova-ve/templates/<vendor>/<key>.json` | `nova-ve` service user | 0644 | One template. |
+| `/var/lib/nova-ve/templates/icons/` | `nova-ve` service user | 0755 (umask) | Shared icon library (PNG/SVG) referenced by templates by file name. Written only by the icon upload endpoint. |
 | `/var/lib/nova-ve/www/` | `nova-ve` service user | 0755 | SvelteKit static build, served by Caddy. |
 | `/var/lib/nova-ve/import-manifest.json` | root | 0644 | Last EVE-NG importer run summary. |
 | `/run/nova-ve/dnsmasq/<bridge>/` | root | 0755 | DHCP server state for a NAT-Cloud or bridge network. The helper writes `dnsmasq.conf` and a one-time legacy lease copy; dnsmasq writes `dnsmasq.pid` and `leases`, which the backend reads. The tree is recreated on start and its leases do not survive a reboot because `/run` is tmpfs. |

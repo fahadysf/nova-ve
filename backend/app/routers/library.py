@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Image & template library API (#264).
 
-Admin-gated endpoints behind the Library nav entry:
+Endpoints behind the Library nav entry, administrator-only except where
+noted:
 
 * ``GET  /api/library/templates``        — catalog with per-template on-box
   image matches (missing-image state is explicit).
@@ -12,10 +13,14 @@ Admin-gated endpoints behind the Library nav entry:
 * ``POST /api/library/images/{t}/{n}/verify`` — force sha256 recompute.
 * ``DELETE /api/library/images/{t}/{n}``  — guarded by lab references.
 * ``PATCH /api/library/templates/{t}/{k}`` — persist editable fields (edits
-  to builtin templates are shadowed under USER_TEMPLATES_DIR).
+  to builtin templates are shadowed under USER_TEMPLATES_DIR). ``icon``
+  assigns a shared icon by its registered file name; ``null`` clears it.
 * ``POST /api/library/templates`` and ``POST /api/library/templates/upload``
   — create a user template from a form or a YAML file.
 * ``DELETE /api/library/templates/{t}/{k}`` — remove an unused user template.
+* ``GET  /api/library/icons`` — the shared icon library with metadata (#422);
+  readable by every signed-in user, like the icon endpoint itself.
+* ``POST /api/library/icons`` — upload a validated PNG or SVG icon (admin).
 """
 
 from __future__ import annotations
@@ -23,14 +28,19 @@ from __future__ import annotations
 import time
 
 from fastapi import APIRouter, Depends, File, Request, UploadFile
+from python_multipart.exceptions import MultipartParseError
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as MultipartUploadFile
+from starlette.formparsers import MultiPartException
 from typing import Any, Literal
 
-from app.dependencies import get_current_admin
+from app.dependencies import get_current_admin, get_current_user
 from app.openapi import COMMON_RESPONSES
 from app.schemas.user import UserRead
 from app.services import audit_service
+from app.services.icon_assets import MAX_ICON_BYTES, MAX_ICON_UPLOAD_BYTES, IconInvalid, IconNameConflict, IconTooLarge
+from app.services.icon_library_service import IconLibraryError, IconLibraryService
 from app.services.image_library_service import (
     FILESYSTEM_IMAGE_TYPES,
     MAX_TEMPLATE_YAML_BYTES,
@@ -86,6 +96,9 @@ class TemplateEditBody(BaseModel):
     # Explicit null clears the secondary console; the edit service re-runs
     # the primary/secondary combination check on save.
     second_console: Literal["telnet", "vnc", "rdp"] | None = None
+    # #422 — a registered icon file name assigns the template's icon; an
+    # explicit null clears it so the template uses its category default.
+    icon: str | None = None
     cpulimit: int | None = Field(default=None, ge=0)
     image_aliases: list[str] | None = None
     interface_naming: dict[str, Any] | None = None
@@ -117,6 +130,8 @@ async def list_library_templates(
                 "name": template["name"],
                 "description": template["description"],
                 "icon_type": template["icon_type"],
+                "icon": template["icon"],
+                "custom_icon": template["custom_icon"],
                 "cpu": template["cpu"],
                 "ram": template["ram"],
                 "ethernet": template["ethernet"],
@@ -212,6 +227,130 @@ async def list_library_images(
             }
         )
     return _ok("Library images listed.", {"images": images})
+
+
+@router.get("/icons")
+def list_library_icons(
+    current_user: UserRead = Depends(get_current_user),
+):
+    """List the shared icon library (#422).
+
+    Open to every signed-in user, like the icon endpoint the canvas loads
+    from: browsing and previewing are read-only. Every registered PNG/SVG
+    icon with its media type, byte size, intrinsic dimensions, modification
+    time and the templates assigned to it, plus the category defaults and
+    the upload limits.
+
+    A synchronous handler on purpose: FastAPI runs it in the thread pool, so
+    the directory scan and SVG validation never block the event loop.
+    """
+    return _ok("Library icons listed.", IconLibraryService().list_icons())
+
+
+_UPLOAD_TOO_LARGE = f"Icon uploads must be {MAX_ICON_UPLOAD_BYTES // 1024} KiB or smaller in total."
+
+
+class _UploadTooLarge(Exception):
+    def __str__(self) -> str:
+        return _UPLOAD_TOO_LARGE
+
+
+async def _bounded_icon_form(request: Request):
+    """Read the icon upload's multipart body under a total byte bound.
+
+    Returns the parser's form context manager, as ``request.form()`` would.
+    The bound is enforced on the incoming stream itself, before the multipart
+    parser — and anything it would spool to disk — sees any of it, so it
+    holds whether or not the client sent a ``Content-Length`` header.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None and (not declared.isdigit() or int(declared) > MAX_ICON_UPLOAD_BYTES):
+        raise _UploadTooLarge
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_ICON_UPLOAD_BYTES:
+            raise _UploadTooLarge
+    delivered = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+    # The parser can only ever pull the bounded bytes above. Without "app"
+    # in the scope it raises its own exception on a bad form, which the
+    # handler turns into an answer instead of a bare HTTP 400.
+    scope = {key: value for key, value in request.scope.items() if key != "app"}
+    return Request(scope, receive).form(max_files=1, max_fields=1)
+
+
+@router.post(
+    "/icons",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {"file": {"type": "string", "format": "binary"}},
+                    },
+                },
+            },
+        },
+    },
+)
+async def upload_library_icon(
+    request: Request,
+    current_user: UserRead = Depends(get_current_admin),
+):
+    """Upload a PNG or SVG icon to the shared icon library (#422).
+
+    The content is validated against its extension (a well-formed PNG with
+    bounded dimensions and a complete decoded image, published without its
+    metadata, or a static SVG without active content, ``<use>`` or external
+    references), then published atomically without ever replacing an
+    existing icon. Built-in category names are reserved. Administrator auth
+    runs first, then the whole request body is bounded before it is parsed;
+    the decoding and the write happen off the event loop.
+    """
+    try:
+        # Administrator auth is the dependency above: it runs before any of
+        # the body is read.
+        async with await _bounded_icon_form(request) as form:
+            file = form.get("file")
+            if not isinstance(file, MultipartUploadFile):
+                return _fail("Choose one PNG or SVG icon file.", code=422)
+            if file.size == 0:
+                return _fail("Choose a non-empty icon file.", code=422)
+            content = await file.read(MAX_ICON_BYTES + 1)
+            icon = await run_in_threadpool(IconLibraryService().upload, file.filename or "", content)
+    except (_UploadTooLarge, IconTooLarge) as exc:
+        return _fail(str(exc), code=413)
+    except (MultiPartException, MultipartParseError):
+        # The parsers' own verdicts (too many parts, invalid framing — the
+        # latter is not translated by Starlette): the body was not one icon
+        # file in a form.
+        return _fail("Upload one PNG or SVG icon file.", code=422)
+    except IconNameConflict as exc:
+        return _fail(str(exc), code=409)
+    except IconInvalid as exc:
+        return _fail(str(exc), code=422)
+    except IconLibraryError as exc:
+        return _fail(str(exc))
+    await audit_service.record(
+        "icon.upload",
+        actor=current_user.username,
+        target_type="icon",
+        target_id=icon["filename"],
+        target_name=icon["filename"],
+        detail={"media_type": icon["media_type"], "bytes": icon["size"]},
+    )
+    return _ok("Icon uploaded.", icon)
 
 
 @router.post(

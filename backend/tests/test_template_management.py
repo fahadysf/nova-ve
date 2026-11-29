@@ -298,6 +298,10 @@ async def test_canvas_icon_catalog_serving_and_override(prepared_template_data, 
     )
     (icons / "default.png").write_bytes(png)
     (icons / "custom node.png").write_bytes(png)
+    # #422: a static SVG is a registered icon; a malformed one is not served.
+    (icons / "vector.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8"/></svg>'
+    )
     (icons / "unsupported.svg").write_text("<svg/>")
     (icons / "linked.png").symlink_to(icons / "default.png")
     template = settings.TEMPLATES_DIR / "qemu" / "csr.yml"
@@ -311,13 +315,17 @@ async def test_canvas_icon_catalog_serving_and_override(prepared_template_data, 
         assert response.content == png
         assert response.headers["content-type"] == "image/png"
         assert response.headers["x-content-type-options"] == "nosniff"
+        vector = await client.get("/api/list/icons/vector.svg")
+        assert vector.status_code == 200
+        assert vector.headers["content-type"] == "image/svg+xml"
+        assert vector.headers["content-security-policy"] == "default-src 'none'; sandbox"
         for filename in ("missing.png", "linked.png", "unsupported.svg"):
             response = await client.get(f"/api/list/icons/{filename}")
             assert response.status_code == 404
 
     catalog = await labs.node_catalog("demo.json", current_user=current_user)
     assert catalog["data"]["templates"][0]["defaults"]["icon"] == "default.png"
-    assert catalog["data"]["icon_assets"] == ["custom node.png", "default.png"]
+    assert catalog["data"]["icon_assets"] == ["custom node.png", "default.png", "vector.svg"]
 
     created = await labs.create_node(
         "demo.json",

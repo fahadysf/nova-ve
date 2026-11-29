@@ -17,6 +17,15 @@ import yaml
 from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
+from app.services.icon_assets import (
+    ICON_MEDIA_TYPES,
+    ICON_TYPE_TO_FILENAME,
+    SVG_MEDIA_TYPE,
+    IconFile,
+    png_dimensions,
+    read_file_prefix,
+    read_svg_asset,
+)
 from app.schemas.node import validate_second_console_mode_for_type
 
 
@@ -375,21 +384,9 @@ def _validate_capabilities(payload: Any, template_type: str, source: str) -> dic
     return result
 
 
-ICON_TYPE_TO_FILENAME = {
-    "router": "Router.png",
-    "server": "Server.png",
-    "switch": "Switch.png",
-    "firewall": "Firewall.png",
-    "host": "Server.png",
-}
-
-ICON_MEDIA_TYPES = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
+# ``ICON_TYPE_TO_FILENAME`` and ``ICON_MEDIA_TYPES`` are imported from
+# ``icon_assets`` above so the registry, the library and the validators share
+# one definition.
 
 
 def _icon_media_type(filename: str) -> str | None:
@@ -1248,6 +1245,8 @@ class TemplateDefinition:
             "description": self.description,
             "icon_type": self.icon_type,
             "icon": self.icon,
+            # #422 — the icon assigned to the template itself (null = category default).
+            "custom_icon": self.custom_icon,
             "cpu": self.cpu,
             "ram": self.ram,
             "ethernet": self.ethernet,
@@ -1472,28 +1471,63 @@ class TemplateService:
         directory = self.user_templates_dir / "icons"
         return None if directory.is_symlink() else directory
 
-    def icon_asset(self, filename: str) -> tuple[Path, str] | None:
+    def icon_directory(self) -> Path | None:
+        """Shared icon assets' directory, or ``None`` when it cannot be trusted."""
+        return self._icon_directory()
+
+    def read_icon(self, filename: str) -> IconFile | None:
+        """A registered icon: a safe name resolving to a regular, non-symlinked
+        file in the icon directory.
+
+        SVGs must also pass static-content validation (#422): the file is
+        read once, without following symlinks, and ``content`` holds the very
+        bytes that were validated so callers serve those. Raster formats keep
+        their previous behaviour and are read by the HTTP layer instead.
+        """
         media_type = _icon_media_type(filename)
         directory = self._icon_directory()
         if media_type is None or directory is None:
             return None
         path = directory / filename
-        if not path.is_symlink() and path.is_file():
-            return path, media_type
-        return None
+        if media_type == SVG_MEDIA_TYPE:
+            validated = read_svg_asset(path)
+            if validated is None:
+                return None
+            content, dimensions, stat = validated
+            return IconFile(path, media_type, stat.st_size, stat.st_mtime, dimensions, content)
+        prefix = read_file_prefix(path, 33)
+        if prefix is None:
+            return None
+        header, stat = prefix
+        return IconFile(path, media_type, stat.st_size, stat.st_mtime, png_dimensions(header), None)
+
+    def icon_asset(self, filename: str) -> tuple[Path, str] | None:
+        """Path and media type of a registered icon (see :meth:`read_icon`)."""
+        icon = self.read_icon(filename)
+        return None if icon is None else (icon.path, icon.media_type)
+
+    def iter_icon_files(self) -> Iterator[IconFile]:
+        """Yield every registered icon, in name order, from one read per file.
+
+        A generator on purpose: a listing or catalog holds at most one icon's
+        validated bytes at a time instead of the whole library's. Each entry
+        carries the stat of its own read, so consumers never look the file
+        up again — it may be gone by then.
+        """
+        directory = self._icon_directory()
+        if directory is None:
+            return
+        try:
+            names = sorted(path.name for path in directory.iterdir())
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return
+        for name in names:
+            icon = self.read_icon(name)
+            if icon is not None:
+                yield icon
 
     def list_icon_assets(self) -> list[str]:
-        try:
-            directory = self._icon_directory()
-            if directory is None:
-                return []
-            return sorted(
-                path.name
-                for path in directory.iterdir()
-                if self.icon_asset(path.name)
-            )
-        except (FileNotFoundError, NotADirectoryError, PermissionError):
-            return []
+        return [icon.path.name for icon in self.iter_icon_files()]
 
     def build_node_catalog(
         self, *, strict_docker: bool = False, discover_docker_images: bool = True,
