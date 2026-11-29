@@ -970,8 +970,10 @@ export interface LabMeta {
    */
   revision?: number;
   defaults?: Partial<LabDefaults>;
+  viewport?: LabViewport | null;
+  viewport_authored?: boolean;
   grid: boolean;
   lock: boolean;
-  sat?: string;
+  sat?: string | null;
   shared?: string[];
 }

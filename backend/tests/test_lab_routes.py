@@ -112,6 +112,8 @@ async def test_get_lab_valid_path_remains_unchanged(monkeypatch, patched_route_s
     assert payload["code"] == 200
     assert payload["data"]["filename"] == "valid.json"
     assert payload["data"]["name"] == "Valid Lab"
+    assert payload["data"]["viewport"] == {"x": 0, "y": 0, "zoom": 1}
+    assert payload["data"]["viewport_authored"] is False
 
 
 @pytest.mark.asyncio
@@ -844,6 +846,10 @@ async def test_get_lab_db_branch_exposes_file_revision(monkeypatch, patched_rout
     unguarded writes."""
     lab_path = patched_route_settings.LABS_DIR / "db-lab.json"
     _seed_revision_lab(lab_path, revision=12)
+    authored = json.loads(lab_path.read_text())
+    authored["meta"].update({"sat": "7", "viewport_authored": True})
+    authored["viewport"] = {"x": -80, "y": 20, "zoom": 1.25}
+    lab_path.write_text(json.dumps(authored))
 
     class _FakeLabRow:
         id = "db-1"
@@ -875,3 +881,6 @@ async def test_get_lab_db_branch_exposes_file_revision(monkeypatch, patched_rout
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     assert data["revision"] == 12
+    assert data["sat"] == "7"
+    assert data["viewport"] == authored["viewport"]
+    assert data["viewport_authored"] is True
