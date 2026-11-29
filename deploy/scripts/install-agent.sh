@@ -18,6 +18,7 @@
 #   sudo ./deploy/scripts/install-agent.sh --upgrade [--dry-run]
 
 set -euo pipefail
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 APP_OWNER="${NOVA_VE_SERVICE_USER:-nova-ve}"
@@ -178,10 +179,11 @@ if [[ "${REPO_ROOT}" != "${AGENT_ROOT}" ]]; then
   tar -C "${REPO_ROOT}" --exclude=.venv --exclude=__pycache__ --exclude=.env \
     -cf - backend/app backend/templates backend/requirements.txt deploy |
     tar -C "${AGENT_ROOT}" --no-same-owner -xf -
-  chmod -R go-w "${AGENT_ROOT}"
+  chmod -R a+rX,go-w "${AGENT_ROOT}"
 fi
 python3 -m venv "${AGENT_ROOT}/backend/.venv"
 "${AGENT_ROOT}/backend/.venv/bin/python" -m pip install -r "${AGENT_ROOT}/backend/requirements.txt"
+chmod -R a+rX,go-w "${AGENT_ROOT}/backend/.venv"
 
 for helper in nova-ve-net.py nova-ve-console-proxy.py nova-ve-capture.py; do
   # Capture ships separately; the agent reports it unavailable when absent.
@@ -232,9 +234,13 @@ fi
 # The unit uses KillMode=process, so running nodes outlive the restart.
 systemctl restart nova-ve-agent
 if [[ "${upgrade}" -eq 1 ]]; then
-  # A simple service counts as started at once; give a broken release time to exit.
+  main_pid="$(systemctl show nova-ve-agent -p MainPID --value)"
+  restarts="$(systemctl show nova-ve-agent -p NRestarts --value)"
+  # A simple service counts as started at once; a crash loop looks active part of the time.
   sleep 10
-  if ! systemctl is-active --quiet nova-ve-agent; then
+  if ! systemctl is-active --quiet nova-ve-agent ||
+    [[ "$(systemctl show nova-ve-agent -p NRestarts --value)" != "${restarts}" ]] ||
+    [[ "$(systemctl show nova-ve-agent -p MainPID --value)" != "${main_pid}" || "${main_pid}" == "0" ]]; then
     echo "The upgraded agent is not running. Check: journalctl -u nova-ve-agent" >&2
     echo "The enrollment is unchanged; fix the cause and run --upgrade again." >&2
     exit 1

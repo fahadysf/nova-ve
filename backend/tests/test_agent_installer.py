@@ -36,11 +36,23 @@ case "${name}" in
     if [[ "$1" == -m ]]; then
       mkdir -p "$3/bin"
       cp "$0" "$3/bin/python"
+      chmod "${VENV_MODE:-755}" "$3/bin" "$3/bin/python"
     else
       exec "${REAL_PYTHON}" "$@"
     fi ;;
   systemd-run) cat >"${STUB_LOG}.stdin" ;;
-  systemctl) if [[ "$1" == is-active ]]; then exit "${AGENT_INACTIVE:-0}"; fi ;;
+  systemctl)
+    if [[ "$1" == is-active ]]; then exit "${AGENT_INACTIVE:-0}"; fi
+    if [[ "$1" == show ]]; then
+      # The first reading of each property is the baseline; later ones may differ.
+      counter="${STUB_LOG}.show.$4"
+      echo >>"${counter}"
+      if [[ "$(wc -l <"${counter}")" -eq 1 ]]; then
+        case "$4" in MainPID) echo "${MAINPID_FIRST:-4242}" ;; NRestarts) echo 0 ;; esac
+      else
+        case "$4" in MainPID) echo "${MAINPID_LATER:-4242}" ;; NRestarts) echo "${NRESTARTS_LATER:-0}" ;; esac
+      fi
+    fi ;;
   install)
     directory=0
     paths=()
@@ -326,6 +338,50 @@ def test_upgrade_reports_an_agent_that_does_not_stay_up(host):
     assert "is not running" in result.stderr
     assert "upgraded." not in result.stdout
     assert host.snapshot(host.etc, host.data) == before
+
+
+@pytest.mark.parametrize("later", [
+    {"NRESTARTS_LATER": "1"},
+    {"MAINPID_LATER": "4300"},
+    {"MAINPID_FIRST": "0", "MAINPID_LATER": "0"},
+], ids=["restarted", "new-main-pid", "no-main-pid"])
+def test_upgrade_rejects_a_crash_looping_agent_that_is_briefly_active(host, later):
+    host.enrolled()
+
+    result = host.run("--upgrade", **later)
+
+    assert result.returncode == 1
+    assert "is not running" in result.stderr
+    assert "upgraded." not in result.stdout
+
+
+def test_upgrade_accepts_a_stable_agent(host):
+    result = host.enrolled().run("--upgrade")
+
+    assert result.returncode == 0, result.stderr
+    commands = host.commands()
+    assert commands.count("systemctl show nova-ve-agent -p MainPID --value") == 2
+    assert commands.count("systemctl show nova-ve-agent -p NRestarts --value") == 2
+
+
+def test_install_makes_code_and_venv_readable_under_a_restrictive_umask(host):
+    host.enrolled()
+    for path in host.release.rglob("*"):
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    previous = os.umask(0o077)
+    try:
+        result = host.run("--upgrade", VENV_MODE="700")
+    finally:
+        os.umask(previous)
+
+    assert result.returncode == 0, result.stderr
+    for tree in (host.app / "backend/app", host.app / "deploy", host.app / "backend/.venv"):
+        for path in [tree, *tree.rglob("*")]:
+            mode = path.stat().st_mode
+            assert mode & 0o044 == 0o044, f"{path} is not world-readable"
+            assert mode & 0o022 == 0, f"{path} is group- or world-writable"
+            if path.is_dir():
+                assert mode & 0o011 == 0o011, f"{path} is not searchable"
 
 
 def test_fresh_enrollment_still_requires_a_token(host):
