@@ -37,6 +37,9 @@ from app.services.ws_hub import ws_hub
 
 logger = logging.getLogger(__name__)
 MAX_BUILD_BYTES = 1024 * 1024
+# Total time for asking service hosts about their networks. The lab-creation
+# locks wait only 5 seconds for each other, so this must stay short.
+SERVICE_HOST_PREFLIGHT_SECONDS = 15.0
 
 
 class BuildRoute(APIRoute):
@@ -185,11 +188,14 @@ async def _preflight_service_hosts(data: dict) -> None:
 
     Network creation does this before saving; a build must not accept a design
     that creation would refuse. Runs once, on the assembled lab, and only
-    contacts hosts other than the controller's.
+    contacts hosts other than the controller's. The probes run together under
+    one deadline: they happen while the lab-creation locks are held, which a
+    host that never answers must not keep.
     """
     local = cluster_registry.local_id
     if local is None:
         return
+    probes = {}
     for network in data["networks"].values():
         config = network["config"]
         owner = declared_service_host(network)
@@ -197,9 +203,29 @@ async def _preflight_service_hosts(data: dict) -> None:
             owner and owner != local and network["type"] in (NAT_CLOUD_TYPE, LINUX_BRIDGE_TYPE)
             and not config.get("shared_cloud_id") and not config.get("shared_network_id")
         ):
-            await cluster_networks.preflight_service_host(
+            probes[asyncio.ensure_future(cluster_networks.preflight_service_host(
                 data["id"], network["id"], config, network["type"], network
-            )
+            ))] = owner
+    if not probes:
+        return
+    try:
+        done, pending = await asyncio.wait(
+            probes, timeout=SERVICE_HOST_PREFLIGHT_SECONDS, return_when=asyncio.FIRST_EXCEPTION
+        )
+    finally:
+        for probe in probes:
+            probe.cancel()
+    for probe in done:
+        if not probe.cancelled() and probe.exception() is not None:
+            raise probe.exception()
+    if pending:
+        names = ", ".join(sorted({cluster_registry.host_name(probes[probe]) for probe in pending}))
+        raise ClusterError(
+            "service_host_unreachable",
+            f"{names}: no answer within {SERVICE_HOST_PREFLIGHT_SECONDS:g} seconds. "
+            "Retry when the service host is reachable.",
+            status=503,
+        )
 
 
 def _failure(code: int, message: str) -> JSONResponse:

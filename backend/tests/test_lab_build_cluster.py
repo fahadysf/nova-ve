@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """#436: full-lab creation follows the cluster rules of node and network creation."""
+import asyncio
 import json
+import time
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.orm import Session
+
+from app.models.lab import LabBuildReceipt
 
 from app.services.cluster.protocol import ClusterError
 from app.services.cluster.registry import cluster_registry
 from app.services.lab_build_nodes import BuildNode, BuildPairedNode, build_nodes
 from app.services.lab_service import _empty_lab_json
-from tests.test_lab_build_api import BUILD, LAB, client, db_engine, design, labs  # noqa: F401
+from tests.test_lab_build_api import BUILD, LAB, client, db_engine, design, labs, registered_labs  # noqa: F401
 from tests.test_lab_build_nodes import catalog, node  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
@@ -211,3 +216,40 @@ async def test_existing_destination_conflicts_before_any_host_is_asked(
         again = await build(client, design, mode)
         assert again.status_code == 409, again.text
     preflight.assert_awaited_once()
+
+
+async def test_unresponsive_service_host_times_out_and_releases_the_locks(
+    client, design, labs, db_engine, cluster, preflight, monkeypatch,
+):
+    monkeypatch.setattr("app.routers.lab_build.SERVICE_HOST_PREFLIGHT_SECONDS", 0.2)
+    cancelled = []
+
+    async def never_answers(*_args):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    preflight.side_effect = never_answers
+    design["networks"][0]["config"] = {**DHCP, "service_host_id": "peer"}
+    design["networks"].append({"ref": "wan", "name": "WAN", "type": "linux_bridge",
+                               "config": {"dhcp": True, "cidr": "10.91.0.0/24", "service_host_id": "peer"}})
+    begun = time.monotonic()
+    response = await apply(client, design)
+    assert time.monotonic() - begun < 5
+    assert response.status_code == 503, response.text
+    assert "peer" in response.json()["message"] and "no answer" in response.json()["message"]
+    # Probed together, and neither left running.
+    assert preflight.await_count == 2 and len(cancelled) == 2
+    assert not list(labs.rglob("*.json"))
+    assert registered_labs(db_engine) == []
+    with Session(db_engine) as db:
+        assert db.query(LabBuildReceipt).count() == 0
+
+    # The locks are free: another lab can be created straight away.
+    preflight.side_effect = None
+    other = {**design, "lab": {**design["lab"], "filename": "team/other.json"},
+             "networks": [], "links": [design["links"][0]]}
+    created = await apply(client, other, key="other")
+    assert created.status_code == 201, created.text
