@@ -110,6 +110,7 @@ nav:
       - CLI — import-eveng-templates: reference/cli-import-eveng.md
       - Filesystem layout: reference/filesystem.md
       - Glossary: reference/glossary.md
+      - Built-in node icon library: reference/node-icon-library.md
   - Development:
       - development/index.md
       - Architecture overview: development/architecture.md

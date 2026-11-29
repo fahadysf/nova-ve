@@ -4,9 +4,11 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import { Handle, Position } from '@xyflow/svelte';
-  import { Container, Info, Play, Router, Server, Square } from 'lucide-svelte';
+  import { Info, Play, Square } from 'lucide-svelte';
   import PortLayer from './PortLayer.svelte';
-  import { NODE_GLYPHS, type NodeGlyph } from '$lib/services/nodeIcons';
+  import NodeGlyphIcon from '$lib/components/NodeGlyphIcon.svelte';
+  import { isNodeGlyph, packGlyph } from '$lib/services/nodeIcons';
+  import type { NodeIconColors, NodeIconStyle } from '$lib/icons/library';
   import { infoPanels } from '$lib/stores/infoPanels';
   import { dragLinkStore } from '$lib/stores/dragLink';
   import type { NodeInterface, PortPosition } from '$lib/types';
@@ -18,6 +20,9 @@
     iconSources?: string[];
     /** Theme fallback glyph (#421); absent → the type glyph as before. */
     fallbackGlyph?: string;
+    /** Library icon rendering of the active theme (#431). */
+    iconStyle?: NodeIconStyle;
+    iconColors?: NodeIconColors;
     status?: number;
     transientStatus?: 'starting' | 'stopping';
     onLifecycleAction?: (nodeId: number, action: 'start' | 'stop') => void;
@@ -58,11 +63,10 @@
 
   // Flat neutral card face (#254): type is carried by the icon glyph only —
   // no type/template text on the node face.
-  const typeIcons = { docker: Container, iol: Router, dynamips: Router } as const;
-  $: typeIcon = (data.type && typeIcons[data.type as keyof typeof typeIcons]) || Server;
   // #421: the active theme resolves one fallback glyph per node (pack or
   // template choice); it replaces only the artwork inside the icon box.
-  $: fallbackGlyph = NODE_GLYPHS[data.fallbackGlyph as NodeGlyph] ?? typeIcon;
+  // #431: the glyph may be a library icon; absent → the classic type glyph.
+  $: fallbackGlyph = isNodeGlyph(data.fallbackGlyph) ? data.fallbackGlyph : packGlyph('default', data.type);
 
   let failedIconSources = new Set<string>();
   let loadedIconSource: string | undefined;
@@ -127,7 +131,13 @@
         {/key}
       {/if}
       {#if !iconSource || loadedIconSource !== iconSource}
-        <svelte:component this={fallbackGlyph} class="h-6 w-6" />
+        <NodeGlyphIcon
+          glyph={fallbackGlyph}
+          class="h-6 w-6"
+          libraryClass="h-9 w-9"
+          iconStyle={data.iconStyle}
+          iconColors={data.iconColors}
+        />
       {/if}
     </div>
     <div class="flex min-w-0 flex-col justify-center leading-tight">

@@ -21,6 +21,8 @@
     resolveNodeIcon,
     type NodeGlyph
   } from '$lib/services/nodeIcons';
+  import { LIBRARY_ICONS, LIBRARY_ICON_IDS, type NodeIconColors, type NodeIconStyle } from '$lib/icons/library';
+  import NodeGlyphIcon from '$lib/components/NodeGlyphIcon.svelte';
   import { ACCENT_SWATCHES, normalizeAccentHex } from '$lib/services/themeAccent';
   import { fetchAppearanceIconAssets, type AppearanceIconAsset } from '$lib/services/appearanceIconAssets';
 
@@ -44,11 +46,13 @@
     id: string;
     type: string;
     name: string;
+    icon_type?: string;
   }
   interface TemplateRow {
     type: string;
     key: string;
     name: string;
+    iconType?: string;
   }
   interface TemplateGroup {
     type: string;
@@ -58,9 +62,26 @@
   const TEMPLATE_TYPES = ['docker', 'dynamips', 'iol', 'qemu'] as const;
   const ASSET_OPTGROUP_LABEL = 'Uploaded artwork';
   const TYPE_LABELS: Record<string, string> = { docker: 'Docker', dynamips: 'Dynamips', iol: 'IOL', qemu: 'QEMU' };
+  const byLabel = (a: { label: string }, b: { label: string }) => a.label.localeCompare(b.label);
   const GLYPH_OPTIONS = (Object.keys(NODE_GLYPHS) as NodeGlyph[])
     .map((glyph) => ({ value: glyphRef(glyph), label: iconRefLabel(glyphRef(glyph)) }))
-    .sort((a, b) => a.label.localeCompare(b.label));
+    .sort(byLabel);
+  // #431: the bundled SVG library, vendor icons first, then generic devices.
+  const libraryOptions = (category: 'vendor' | 'generic') =>
+    LIBRARY_ICON_IDS.filter((id) => LIBRARY_ICONS[id].category === category)
+      .map((id) => ({ value: glyphRef(id), label: LIBRARY_ICONS[id].label }))
+      .sort(byLabel);
+  const VENDOR_OPTIONS = libraryOptions('vendor');
+  const DEVICE_OPTIONS = libraryOptions('generic');
+  const BUILT_IN_OPTIONS = [...GLYPH_OPTIONS, ...VENDOR_OPTIONS, ...DEVICE_OPTIONS];
+  const ICON_STYLES: { value: NodeIconStyle; label: string }[] = [
+    { value: 'flat', label: 'Flat two-tone' },
+    { value: 'gradient', label: 'Gradient' }
+  ];
+  const ICON_COLORS: { value: NodeIconColors; label: string }[] = [
+    { value: 'theme', label: 'Theme colors' },
+    { value: 'brand', label: 'Vendor brand colors' }
+  ];
 
   let templateRows: TemplateRow[] = [];
   let templatesLoading = true;
@@ -101,7 +122,12 @@
       if (!data) return;
       for (const entry of Object.values(data)) {
         if (!entry || typeof entry.id !== 'string' || !entry.id) continue;
-        rows.push({ type: TEMPLATE_TYPES[index], key: entry.id, name: entry.name || entry.id });
+        rows.push({
+          type: TEMPLATE_TYPES[index],
+          key: entry.id,
+          name: entry.name || entry.id,
+          iconType: typeof entry.icon_type === 'string' ? entry.icon_type : undefined
+        });
       }
     });
     templateRows = rows;
@@ -135,7 +161,7 @@
   function extraTemplateOptions(choices: Record<string, string>, icons: AppearanceIconAsset[]): Record<string, string> {
     const extras: Record<string, string> = {};
     for (const [key, ref] of Object.entries(choices)) {
-      if (!ref || GLYPH_OPTIONS.some((option) => option.value === ref)) continue;
+      if (!ref || BUILT_IN_OPTIONS.some((option) => option.value === ref)) continue;
       if (icons.some((icon) => assetRef(icon.filename) === ref)) continue;
       extras[key] = `${iconRefLabel(ref)} (unavailable)`;
     }
@@ -171,7 +197,13 @@
     for (const group of groups) {
       for (const row of group.rows) {
         const templateKey = `${row.type}:${row.key}`;
-        const { sources, fallbackGlyph } = resolveNodeIcon({ type: row.type, templateKey, theme, assets });
+        const { sources, fallbackGlyph } = resolveNodeIcon({
+          type: row.type,
+          templateKey,
+          iconType: row.iconType,
+          theme,
+          assets
+        });
         artwork[templateKey] = { source: sources[0], glyph: fallbackGlyph };
       }
     }
@@ -243,6 +275,16 @@
 
   function setIconPack(value: string) {
     draft = { ...draft, iconPack: value };
+    syncPreview();
+  }
+
+  function setIconStyle(value: NodeIconStyle) {
+    draft = { ...draft, iconStyle: value };
+    syncPreview();
+  }
+
+  function setIconColors(value: NodeIconColors) {
+    draft = { ...draft, iconColors: value };
     syncPreview();
   }
 
@@ -483,13 +525,60 @@
               <span class="ml-auto flex items-center gap-2.5 text-[var(--fg-3)]" aria-hidden="true">
                 {#each Object.entries(pack.glyphs) as [kind, glyph] (kind)}
                   <span title={kind} class="flex">
-                    <svelte:component this={NODE_GLYPHS[glyph]} class="h-4 w-4" />
+                    <NodeGlyphIcon
+                      {glyph}
+                      class="h-4 w-4"
+                      libraryClass="h-6 w-6"
+                      iconStyle={draft.iconStyle}
+                      iconColors={draft.iconColors}
+                    />
                   </span>
                 {/each}
               </span>
             </label>
           {/each}
         </div>
+      </fieldset>
+
+      <fieldset>
+        <legend class="block text-[11px] uppercase tracking-[0.05em] text-[var(--fg-4)]">Library icon style</legend>
+        <div class="mt-2 flex flex-wrap gap-2">
+          {#each ICON_STYLES as option (option.value)}
+            <label class="{optionClass(draft.iconStyle === option.value)} gap-2 px-3 py-2">
+              <input
+                type="radio"
+                name="theme-icon-style"
+                class="h-4 w-4"
+                checked={draft.iconStyle === option.value}
+                on:change={() => setIconStyle(option.value)}
+                data-testid="theme-editor-icon-style-{option.value}"
+              />
+              <span class="text-[12px] text-[var(--fg-1)]">{option.label}</span>
+            </label>
+          {/each}
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend class="block text-[11px] uppercase tracking-[0.05em] text-[var(--fg-4)]">Library icon colors</legend>
+        <div class="mt-2 flex flex-wrap gap-2">
+          {#each ICON_COLORS as option (option.value)}
+            <label class="{optionClass(draft.iconColors === option.value)} gap-2 px-3 py-2">
+              <input
+                type="radio"
+                name="theme-icon-colors"
+                class="h-4 w-4"
+                checked={draft.iconColors === option.value}
+                on:change={() => setIconColors(option.value)}
+                data-testid="theme-editor-icon-colors-{option.value}"
+              />
+              <span class="text-[12px] text-[var(--fg-1)]">{option.label}</span>
+            </label>
+          {/each}
+        </div>
+        <p class="mt-1.5 text-[11px] text-[var(--fg-4)]">
+          Theme colors follow the palette and accent. Brand colors apply to vendor icons only.
+        </p>
       </fieldset>
     </div>
 
@@ -541,7 +630,13 @@
                         {#if artwork.source}
                           <img src={artwork.source} alt="" class="h-4 w-4 select-none object-contain" />
                         {:else}
-                          <svelte:component this={NODE_GLYPHS[artwork.glyph]} class="h-4 w-4" />
+                          <NodeGlyphIcon
+                            glyph={artwork.glyph}
+                            class="h-4 w-4"
+                            libraryClass="h-6 w-6"
+                            iconStyle={draft.iconStyle}
+                            iconColors={draft.iconColors}
+                          />
                         {/if}
                       </span>
                       <span class="min-w-0 flex-1 truncate text-[12px] text-[var(--fg-2)]" title={row.name}>{row.name}</span>
@@ -552,7 +647,17 @@
                         on:change={(event) => setTemplateIcon(rowKey, event.currentTarget.value)}
                       >
                         <option value="">Theme default</option>
-                        <optgroup label="Built-in glyphs">
+                        <optgroup label="Vendor icons">
+                          {#each VENDOR_OPTIONS as option (option.value)}
+                            <option value={option.value}>{option.label}</option>
+                          {/each}
+                        </optgroup>
+                        <optgroup label="Device icons">
+                          {#each DEVICE_OPTIONS as option (option.value)}
+                            <option value={option.value}>{option.label}</option>
+                          {/each}
+                        </optgroup>
+                        <optgroup label="Line glyphs">
                           {#each GLYPH_OPTIONS as option (option.value)}
                             <option value={option.value}>{option.label}</option>
                           {/each}

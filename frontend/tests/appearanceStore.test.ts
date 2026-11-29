@@ -82,7 +82,10 @@ describe('parseAppearancePrefs (#421)', () => {
       appearance: 'light',
       accent: '#8b5cf6',
       iconPack: 'network',
-      templateIcons: { 'iol:iol': 'asset:Router.svg', 'qemu:vyos': 'glyph:router' }
+      templateIcons: { 'iol:iol': 'asset:Router.svg', 'qemu:vyos': 'glyph:router' },
+      // #431: themes saved before the icon library get its defaults.
+      iconStyle: 'flat',
+      iconColors: 'theme'
     });
   });
 
@@ -110,10 +113,10 @@ describe('parseAppearancePrefs (#421)', () => {
     const prefs = parseAppearancePrefs(stored);
     expect(prefs.activeThemeId).toBe('dark');
     expect(prefs.themes.map((theme) => [theme.id, theme.name, theme.appearance, theme.iconPack, theme.accent])).toEqual([
-      ['theme-ok', 'Untitled theme', 'dark', 'default', null],
-      ['theme-refs', 'Refs', 'light', 'default', '#aabbcc'],
-      ['theme-dup', 'First', 'dark', 'default', null],
-      ['theme-active', 'Active', 'dark', 'default', null]
+      ['theme-ok', 'Untitled theme', 'dark', 'library', null],
+      ['theme-refs', 'Refs', 'light', 'library', '#aabbcc'],
+      ['theme-dup', 'First', 'dark', 'library', null],
+      ['theme-active', 'Active', 'dark', 'library', null]
     ]);
     expect(prefs.themes[0].templateIcons).toEqual({});
     expect(prefs.themes[1].templateIcons).toEqual({ ok: 'glyph:router', svg: 'asset:Router.svg' });

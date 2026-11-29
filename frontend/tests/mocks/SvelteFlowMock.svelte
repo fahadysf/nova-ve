@@ -44,22 +44,37 @@
     );
   }
 
+  // #431: library icon rendering the canvas passes to each node.
+  function summarizeIconStyles(items: unknown) {
+    const list = Array.isArray(items) ? items : [];
+    return JSON.stringify(
+      list.map((item: { id: string; data?: { iconStyle?: string; iconColors?: string } }) => ({
+        id: item.id,
+        style: item.data?.iconStyle ?? null,
+        colors: item.data?.iconColors ?? null
+      }))
+    );
+  }
+
   // $state: the mock is runes mode — plain ``let`` assignments in
   // the subscribe callbacks below would not invalidate the template.
   let nodeSummary = $state('[]');
   let edgeSummary = $state('[]');
   let iconSummary = $state('[]');
+  let iconStyleSummary = $state('[]');
   let nodePublications = $state(0);
   let edgePublications = $state(0);
   if (typeof (rest.nodes as { subscribe?: unknown } | undefined)?.subscribe === 'function') {
     (rest.nodes as { subscribe: (run: (value: unknown) => void) => void }).subscribe((items) => {
       nodeSummary = summarize(items);
       iconSummary = summarizeIcons(items);
+      iconStyleSummary = summarizeIconStyles(items);
       nodePublications += 1;
     });
   } else {
     nodeSummary = summarize(rest.nodes);
     iconSummary = summarizeIcons(rest.nodes);
+    iconStyleSummary = summarizeIconStyles(rest.nodes);
   }
   if (typeof (rest.edges as { subscribe?: unknown } | undefined)?.subscribe === 'function') {
     (rest.edges as { subscribe: (run: (value: unknown) => void) => void }).subscribe((items) => {
@@ -75,6 +90,7 @@
   data-testid="svelte-flow-mock"
   data-flow-nodes={nodeSummary}
   data-flow-icons={iconSummary}
+  data-flow-icon-styles={iconStyleSummary}
   data-flow-edges={edgeSummary}
   data-node-publications={nodePublications}
   data-edge-publications={edgePublications}

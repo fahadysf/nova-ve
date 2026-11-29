@@ -6,6 +6,7 @@
 import { derived, get, writable } from 'svelte/store';
 import { browser } from '$app/environment';
 import { DEFAULT_ICON_PACK_ID, isIconRef } from '$lib/services/nodeIcons';
+import { isNodeIconColors, isNodeIconStyle, type NodeIconColors, type NodeIconStyle } from '$lib/icons/library';
 import { accentVariables, normalizeAccentHex, type ThemeAppearance } from '$lib/services/themeAccent';
 
 export type { ThemeAppearance };
@@ -28,13 +29,17 @@ export interface SavedTheme {
   iconPack: string;
   /** ``${type}:${template}`` → icon reference (``glyph:<name>`` | ``asset:<file>``). */
   templateIcons: Record<string, string>;
+  /** Library icon rendering (#431): flat two-tone or gradient fills. */
+  iconStyle: NodeIconStyle;
+  /** Library icon colors (#431): theme tokens or each vendor's brand color. */
+  iconColors: NodeIconColors;
   /** Present on the built-in presets only. */
   builtIn?: true;
 }
 
 export const BUILTIN_THEMES: readonly SavedTheme[] = [
-  { id: 'dark', name: 'Dark', appearance: 'dark', accent: null, iconPack: DEFAULT_ICON_PACK_ID, templateIcons: {}, builtIn: true },
-  { id: 'light', name: 'Light', appearance: 'light', accent: null, iconPack: DEFAULT_ICON_PACK_ID, templateIcons: {}, builtIn: true }
+  { id: 'dark', name: 'Dark', appearance: 'dark', accent: null, iconPack: DEFAULT_ICON_PACK_ID, templateIcons: {}, iconStyle: 'flat', iconColors: 'theme', builtIn: true },
+  { id: 'light', name: 'Light', appearance: 'light', accent: null, iconPack: DEFAULT_ICON_PACK_ID, templateIcons: {}, iconStyle: 'flat', iconColors: 'theme', builtIn: true }
 ];
 
 export const APPEARANCE_STORAGE_KEY = 'nova-ve.appearance';
@@ -105,7 +110,9 @@ export function sanitizeTheme(value: unknown): SavedTheme | null {
     appearance: isThemeAppearance(raw.appearance) ? raw.appearance : 'dark',
     accent: normalizeAccentHex(raw.accent),
     iconPack: typeof raw.iconPack === 'string' && raw.iconPack ? raw.iconPack.slice(0, 60) : DEFAULT_ICON_PACK_ID,
-    templateIcons: cleanTemplateIcons(raw.templateIcons)
+    templateIcons: cleanTemplateIcons(raw.templateIcons),
+    iconStyle: isNodeIconStyle(raw.iconStyle) ? raw.iconStyle : 'flat',
+    iconColors: isNodeIconColors(raw.iconColors) ? raw.iconColors : 'theme'
   };
 }
 
