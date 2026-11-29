@@ -249,11 +249,21 @@
   $: if (needsServiceHosts && !serviceHostsLoaded) {
     void loadServiceHosts();
   }
-  $: serviceHostOptions = serviceHosts.filter((host) => host.eligible !== false);
-  // The controller's local compute agent is the preselected service host
-  // when eligible (#436); otherwise the first eligible host.
+  // The server refuses a remote host that cannot carry cross-host networks
+  // (`capabilities.overlay === false`, 409), so don't offer one.
+  $: serviceHostOptions = serviceHosts.filter(
+    (host) => host.eligible !== false && (host.is_local === true || host.capabilities?.overlay !== false)
+  );
+  // #436 F2 — default service host: the placement response names the
+  // controller's own host (`service_host_id`); preselect it when it is
+  // offered, otherwise the first offered host. The server accepts any
+  // enrolled, non-draining, overlay-capable host and preflights remote ones.
   $: if (serviceHostOptions.length > 0 && !serviceHostOptions.some((host) => host.id === serviceHostChoice)) {
-    serviceHostChoice = (serviceHostOptions.find((host) => host.is_local === true) ?? serviceHostOptions[0]).id;
+    serviceHostChoice = (
+      serviceHostOptions.find((host) => host.id === serviceHostDefaultId)
+      ?? serviceHostOptions.find((host) => host.is_local === true)
+      ?? serviceHostOptions[0]
+    ).id;
   }
   $: serviceHostControlVisible = needsServiceHosts && serviceHostOptions.length > 0
     && (type === 'nat_cloud' || bridgeDhcpOn);
@@ -263,12 +273,16 @@
     return host.is_local === true ? `${label} (local)` : label;
   }
 
+  let serviceHostDefaultId: string | null = null;
+
   async function loadServiceHosts() {
     try {
       const options = await loadPlacementOptions({}, { suppressToast: true });
       serviceHosts = options.cluster_enabled ? options.hosts ?? [] : [];
+      serviceHostDefaultId = options.service_host_id?.trim() || null;
     } catch {
       serviceHosts = []; // No cluster controller: single-host behavior.
+      serviceHostDefaultId = null;
     } finally {
       serviceHostsLoaded = true;
     }
