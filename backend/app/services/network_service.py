@@ -149,6 +149,145 @@ def nat_cloud_dhcp_enabled(config: dict) -> bool:
     return config.get("dhcp") is not False
 
 
+def managed_kind(network: dict) -> str | None:
+    """The managed service a network record asks for, if any."""
+    if str(network.get("type") or "") == NAT_CLOUD_TYPE:
+        return "nat_cloud"
+    if (network.get("config") or {}).get("dhcp") is True:
+        return "isolated_dhcp"
+    return None
+
+
+# -- #436: which compute host owns a network's managed services ----------------
+
+
+def declared_service_host(network: Any) -> str | None:
+    config = network.get("config") if isinstance(network, dict) else None
+    value = config.get("service_host_id") if isinstance(config, dict) else None
+    return str(value) if value else None
+
+
+def remote_service_owner(network: Any) -> bool:
+    """True when another host serves this network: nothing may be served here.
+
+    Also true while cluster state is not loaded, so an unknown owner never
+    gets a second DHCP server or gateway.
+    """
+    owner = declared_service_host(network)
+    if owner is None:
+        return False
+    from app.services.cluster.registry import cluster_registry
+
+    return owner != cluster_registry.local_id
+
+
+def _served_elsewhere(network: Any) -> bool:
+    """A managed network whose bridge this host must leave to the cluster.
+
+    With no managed service there is nothing to duplicate, and nodes here
+    still need the plain bridge.
+    """
+    return remote_service_owner(network) and managed_kind(network) is not None
+
+
+def _cluster_loaded() -> bool:
+    from app.services.cluster.registry import cluster_registry
+
+    return cluster_registry.local_id is not None
+
+
+def _requested_service_host(config: Any) -> str | None:
+    value = config.get("service_host_id") if isinstance(config, dict) else None
+    return str(value).strip() or None if value is not None else None
+
+
+def _without_service_host(config: dict) -> dict:
+    return {key: value for key, value in config.items() if key != "service_host_id"}
+
+
+def _new_service_host(requested: str | None, managed: bool) -> str | None:
+    """The owner to persist for a network that gains its first managed service.
+
+    ``None`` on a single-host installation that did not ask for one.
+    """
+    from app.services.cluster.registry import cluster_registry
+
+    if requested and not managed:
+        raise _field_error(
+            "config.service_host_id",
+            "A service host applies only to NAT-Cloud networks and bridges with DHCP.",
+        )
+    if not managed or not (requested or cluster_registry.enabled):
+        return None
+    owner = requested or cluster_registry.local_id
+    host = cluster_registry.hosts.get(owner)
+    if host is None:
+        raise _field_error("config.service_host_id", "The service host is not an enrolled compute host.")
+    if host.get("drained"):
+        raise _field_error(
+            "config.service_host_id",
+            f"Host {host['name']} is draining; choose another service host.",
+            409,
+        )
+    capabilities = (host.get("report") or {}).get("capabilities") or {}
+    if not host.get("is_local") and capabilities.get("overlay") is False:
+        raise _field_error(
+            "config.service_host_id",
+            f"Host {host['name']} cannot carry cross-host networks.",
+            409,
+        )
+    return owner
+
+
+def _edited_service_host(network: dict, requested: str | None, config: dict, network_type: str) -> dict:
+    """``config`` with the owner an edit must keep. Ownership never moves."""
+    from app.services.cluster.registry import cluster_registry
+
+    declared = declared_service_host(network)
+    if (
+        declared and requested and requested != declared
+        and cluster_registry.local_id and declared not in cluster_registry.hosts
+    ):
+        # An imported lab, or a host that has since been removed: the stored
+        # owner means nothing here, so an explicit new choice replaces it.
+        return {**_without_service_host(config), "service_host_id": _new_service_host(
+            requested, managed_kind({"type": network_type, "config": config}) is not None
+        )}
+    current = declared or (cluster_registry.local_id if managed_kind(network) else None)
+    if current and requested and requested != current:
+        raise NetworkServiceError(
+            409,
+            "The service host of a managed network cannot be changed; "
+            "delete and recreate the network.",
+            extra={"field": "config.service_host_id", "reason": "service_host_immutable"},
+        )
+    if current:
+        owner = current if declared or requested or cluster_registry.enabled else None
+    else:
+        owner = _new_service_host(
+            requested, managed_kind({"type": network_type, "config": config}) is not None
+        )
+    result = _without_service_host(config)
+    if owner:
+        result["service_host_id"] = owner
+    return result
+
+
+def _joined_service_host_check(requested: str | None, owner_network: dict) -> None:
+    from app.services.cluster.registry import cluster_registry
+
+    if requested is None:
+        return
+    owner = declared_service_host(owner_network) or (
+        cluster_registry.local_id if managed_kind(owner_network) else None
+    )
+    if requested != owner:
+        raise _field_error(
+            "config.service_host_id",
+            "A joined network uses the service host of the network that owns it.",
+        )
+
+
 def _reconcile_nat_cloud_dhcp(bridge: str, config: dict) -> int:
     if nat_cloud_dhcp_enabled(config):
         return host_net.dnsmasq_start(
@@ -289,8 +428,14 @@ def _normalize_new_nat_cloud(
     lab_id: str,
     data: dict,
     can_open: Callable[[str], bool] | None,
+    *,
+    local_checks: bool = True,
 ) -> dict:
-    """Full checks for a NAT-Cloud that does not exist yet."""
+    """Full checks for a NAT-Cloud that does not exist yet.
+
+    ``local_checks=False``: another host serves it, and that host checks its
+    own interfaces and subnets.
+    """
     networks = data.get("networks") or {}
     # A bridge left over from a failed delete is reused, so it is no conflict.
     own_bridge = host_net.bridge_name(lab_id, _next_network_id(data))
@@ -301,11 +446,11 @@ def _normalize_new_nat_cloud(
             *_nat_cloud_owner_networks(can_open),
             # #325: a DHCP bridge's subnet is as taken as a NAT-Cloud's.
             *_dhcp_bridge_networks(can_open),
-            *_host_ipv4_networks(exclude_bridge=own_bridge),
+            *(_host_ipv4_networks(exclude_bridge=own_bridge) if local_checks else []),
         ],
     )
     egress = config.get("egress_interface")
-    if egress and not host_net.host_iface_exists(egress):
+    if local_checks and egress and not host_net.host_iface_exists(egress):
         raise _field_error(
             "config.egress_interface", f"Host has no network interface named {egress!r}."
         )
@@ -575,13 +720,14 @@ def _check_bridge_dhcp_overlaps(
     own_bridge: str,
     can_open: Callable[[str], bool] | None,
     exclude: tuple[str, int] | None = None,
+    local_checks: bool = True,
 ) -> None:
     """A bridge that serves DHCP needs a subnet nothing else on the host uses."""
     subnet = ipaddress.ip_network(cidr)
     occupied = [
         *_nat_cloud_owner_networks(can_open),
         *_dhcp_bridge_networks(can_open, exclude=exclude),
-        *_host_ipv4_networks(exclude_bridge=own_bridge),
+        *(_host_ipv4_networks(exclude_bridge=own_bridge) if local_checks else []),
     ]
     for source, existing in occupied:
         if subnet.overlaps(existing):
@@ -630,6 +776,7 @@ def _check_bridge_dhcp_change(
     *,
     own_bridge: str,
     can_open: Callable[[str], bool] | None,
+    local_checks: bool = True,
 ) -> None:
     """Host-wide checks for an edit of bridge ``key`` that leaves DHCP on."""
     if not bridge_dhcp_config_on(config):
@@ -638,7 +785,8 @@ def _check_bridge_dhcp_change(
         raise _field_error("config.dhcp", "DHCP is not available on point-to-point links.")
     if not bridge_dhcp_config_on(current):
         _check_bridge_dhcp_overlaps(
-            config["cidr"], own_bridge=own_bridge, can_open=can_open, exclude=key
+            config["cidr"], own_bridge=own_bridge, can_open=can_open, exclude=key,
+            local_checks=local_checks,
         )
     _check_ipam_outside_dhcp(network, config)
 
@@ -724,6 +872,10 @@ def _record_bridge_dhcp(runtime: dict, config: dict, pid: int) -> bool:
     return changed
 
 
+def _without_membership(config: dict) -> dict:
+    return {key: value for key, value in config.items() if key not in MEMBERSHIP_CONFIG_KEYS}
+
+
 def _normalize_shared_nat_cloud_config(shared_cloud_id: str) -> tuple[dict, dict]:
     owner = find_nat_cloud_owner(shared_cloud_id)
     if owner is None:
@@ -787,7 +939,7 @@ def _ensure_shared_bridge(
     owner: LabNetwork | CloudNetworkRef, bridge: str, *, require_owner: bool = False,
 ) -> None:
     """Provision a shared bridge under its owner's identity if it is missing."""
-    if host_net.cluster_claim(bridge) is not None:
+    if host_net.cluster_claim(bridge) is not None or _served_elsewhere(owner.network):
         return  # #436: the cross-host lifecycle owns this bridge
     if not host_net.bridge_exists(bridge):
         try:
@@ -1167,15 +1319,21 @@ class NetworkService:
         data = LabService.read_lab_json_static(normalized)
         networks = data.get("networks") or {}
         lab_id = str(data.get("id") or normalized)
+        requested = _requested_service_host(raw_config)
+        raw_config = _without_service_host(raw_config)
         if network_id is None:
             config = _normalize_bridge_config(
                 {k: v for k, v in raw_config.items() if k not in MEMBERSHIP_CONFIG_KEYS}
             )
+            owner = _new_service_host(requested, config.get("dhcp") is True)
+            if owner:
+                config["service_host_id"] = owner
             if config.get("dhcp") is True:
                 _check_bridge_dhcp_overlaps(
                     config["cidr"],
                     own_bridge=host_net.bridge_name(lab_id, _next_network_id(data)),
                     can_open=can_open,
+                    local_checks=not remote_service_owner({"config": config}),
                 )
             return config
 
@@ -1190,7 +1348,9 @@ class NetworkService:
                 422, "Shared network settings are managed by the owning lab."
             )
         current = dict(network.get("config") or {})
-        config = _normalize_bridge_edit(current, raw_config)
+        config = _edited_service_host(
+            network, requested, _normalize_bridge_edit(current, raw_config), LINUX_BRIDGE_TYPE
+        )
         runtime = network.get("runtime") or {}
         _check_bridge_dhcp_change(
             (normalized, int(network_id)),
@@ -1199,6 +1359,7 @@ class NetworkService:
             config,
             own_bridge=runtime.get("bridge_name") or host_net.bridge_name(lab_id, int(network_id)),
             can_open=can_open,
+            local_checks=not remote_service_owner({"config": config}),
         )
         return config
 
@@ -1213,9 +1374,17 @@ class NetworkService:
         normalized = _normalize_relative_lab_path(lab_path)
         data = LabService.read_lab_json_static(normalized)
         networks = data.get("networks") or {}
+        requested = _requested_service_host(raw_config)
+        raw_config = _without_service_host(raw_config)
         if network_id is None:
             lab_id = str(data.get("id") or normalized)
-            return _normalize_new_nat_cloud(raw_config, lab_id, data, can_open)
+            owner = _new_service_host(requested, True)
+            extra = {"service_host_id": owner} if owner else {}
+            config = _normalize_new_nat_cloud(
+                raw_config, lab_id, data, can_open,
+                local_checks=not remote_service_owner({"config": extra}),
+            )
+            return {**config, **extra}
 
         network = networks.get(str(network_id))
         if not isinstance(network, dict) or network.get("type") != NAT_CLOUD_TYPE:
@@ -1224,7 +1393,12 @@ class NetworkService:
             raise NetworkServiceError(
                 422, "Shared NAT-Cloud settings are managed by the owning lab."
             )
-        return _normalize_nat_cloud_edit(dict(network.get("config") or {}), raw_config)
+        return _edited_service_host(
+            network,
+            requested,
+            _normalize_nat_cloud_edit(dict(network.get("config") or {}), raw_config),
+            NAT_CLOUD_TYPE,
+        )
 
     def list_networks(self, lab_path: str, *, include_hidden: bool = False) -> Dict[str, dict]:
         """Return networks keyed by string id, mirroring legacy router shape.
@@ -1339,7 +1513,10 @@ class NetworkService:
                     owner_bridge = owner.bridge_name or host_net.bridge_name(
                         owner.lab_id, owner.network_id
                     )
-                    if host_net.cluster_claim(owner_bridge) is not None:
+                    if (
+                        host_net.cluster_claim(owner_bridge) is not None
+                        or _served_elsewhere(owner.network)
+                    ):
                         cluster_managed.append(owner_bridge)
                         continue
                     if owner.lab_path != normalized:
@@ -1394,7 +1571,9 @@ class NetworkService:
                         bridge_lab_id, bridge_network_id
                     )
 
-                if host_net.cluster_claim(bridge) is not None:
+                if host_net.cluster_claim(bridge) is not None or _served_elsewhere(
+                    member_owner.network if member_owner is not None else network
+                ):
                     cluster_managed.append(bridge)
                     continue
 
@@ -1679,6 +1858,8 @@ class NetworkService:
         if not raw_name:
             raise NetworkServiceError(422, "Network name must be non-empty.")
 
+        requested_host = _requested_service_host(raw_config)
+        raw_config = _without_service_host(raw_config)
         shared_network_id = str(raw_config.get("shared_network_id") or "").strip()
         requested_cloud_id = str(raw_config.get("shared_cloud_id") or "").strip()
         # #319: the record becomes a member only of what is resolved below.
@@ -1718,6 +1899,7 @@ class NetworkService:
                     # #319: the owner decides type and settings. A NAT-Cloud
                     # is joined through its existing reference path.
                     shared_owner = _joinable_owner(shared_network_id, lab_id, networks)
+                    _joined_service_host_check(requested_host, shared_owner.network)
                     network_type = shared_owner.type
                     if network_type == NAT_CLOUD_TYPE:
                         requested_cloud_id = nat_cloud_id(
@@ -1742,21 +1924,41 @@ class NetworkService:
                     shared_cloud_id = requested_cloud_id
                     if shared_cloud_id:
                         normalized_config, owner_runtime = _normalize_shared_nat_cloud_config(shared_cloud_id)
+                        if shared_owner is None:
+                            _joined_service_host_check(
+                                requested_host,
+                                {"type": NAT_CLOUD_TYPE, "config": _without_membership(normalized_config)},
+                            )
                     else:
-                        normalized_config = _normalize_new_nat_cloud(
-                            raw_config, lab_id, data, can_open
-                        )
+                        owner = _new_service_host(requested_host, True)
+                        extra = {"service_host_id": owner} if owner else {}
+                        normalized_config = {
+                            **_normalize_new_nat_cloud(
+                                raw_config, lab_id, data, can_open,
+                                local_checks=not remote_service_owner({"config": extra}),
+                            ),
+                            **extra,
+                        }
                         owner_runtime = {}
                 else:
                     normalized_config = (
                         bridge_config if bridge_config is not None else dict(raw_config)
                     )
                     owner_runtime = {}
+                    if shared_owner is None:
+                        owner = _new_service_host(requested_host, bridge_dhcp)
+                        if owner:
+                            normalized_config = {**normalized_config, "service_host_id": owner}
+                # #436: another host serves it; provisioning is the cluster's.
+                remote_owner = remote_service_owner(
+                    shared_owner.network if shared_owner is not None else {"config": normalized_config}
+                )
                 if bridge_dhcp:
                     _check_bridge_dhcp_overlaps(
                         normalized_config["cidr"],
                         own_bridge=host_net.bridge_name(lab_id, _next_network_id(data)),
                         can_open=can_open,
+                        local_checks=not remote_owner,
                     )
                 # Bridge-Cloud: host-owned bridge.  Validate config.host_bridge
                 # name + existence BEFORE allocating an id or persisting state.
@@ -1861,6 +2063,8 @@ class NetworkService:
                         pass
                     elif shared_owner is not None:
                         _ensure_shared_bridge(shared_owner, bridge)
+                    elif remote_owner:
+                        pass
                     elif host_net.bridge_exists(bridge):
                         status = host_net.bridge_fingerprint_check(bridge, lab_id, next_id)
                         if status != "match":
@@ -1884,9 +2088,9 @@ class NetworkService:
                                     rollback_exc,
                                 )
                             raise
-                    if network_type == NAT_CLOUD_TYPE and not shared_cloud_id:
+                    if network_type == NAT_CLOUD_TYPE and not shared_cloud_id and not remote_owner:
                         self._ensure_nat_cloud_runtime(network, bridge, prune_owner=(lab_id, next_id))
-                    if bridge_dhcp:
+                    if bridge_dhcp and not remote_owner:
                         # Rolls its own host steps back when one fails.
                         pid = _switch_bridge_dhcp(bridge, {}, normalized_config)
                         _record_bridge_dhcp(network["runtime"], normalized_config, pid)
@@ -2028,7 +2232,11 @@ class NetworkService:
                             "delete_network: joined network removed; owner bridge %s preserved",
                             bridge,
                         )
-                    elif host_net.cluster_claim(bridge) is not None:
+                    elif host_net.cluster_claim(bridge) is not None or (
+                        # Before cluster state loads the owner is unknown:
+                        # clean up here rather than leak this host's state.
+                        _served_elsewhere(network) and _cluster_loaded()
+                    ):
                         # #436: removed on every host by the cluster lifecycle.
                         logger.info(
                             "delete_network: cross-host bridge %s left to cluster cleanup",
@@ -2364,6 +2572,20 @@ class NetworkService:
                         "PATCH; delete and recreate the network instead.",
                     )
             new_config = patch.get("config")
+            requested_host = _requested_service_host(new_config)
+            if isinstance(new_config, dict):
+                new_config = _without_service_host(new_config)
+                patch = {**patch, "config": new_config}
+            if new_type is not None and new_type != current_type and declared_service_host(network):
+                raise _field_error(
+                    "type", "A network with a service host cannot change type; delete and recreate it."
+                )
+            if requested_host and (new_type or current_type) not in (NAT_CLOUD_TYPE, LINUX_BRIDGE_TYPE):
+                _new_service_host(requested_host, False)
+            if isinstance(new_config, dict) and (new_type or current_type) not in (
+                NAT_CLOUD_TYPE, LINUX_BRIDGE_TYPE,
+            ) and declared_service_host(network):
+                patch["config"] = {**new_config, "service_host_id": declared_service_host(network)}
             if isinstance(new_config, dict) and "host_bridge" in new_config:
                 if current_type != BRIDGE_CLOUD_TYPE:
                     raise NetworkServiceError(
@@ -2403,7 +2625,12 @@ class NetworkService:
             current_nat_config: dict = {}
             if current_type == NAT_CLOUD_TYPE and isinstance(new_config, dict):
                 current_nat_config = dict(network.get("config") or {})
-                normalized_nat_config = _normalize_nat_cloud_edit(current_nat_config, new_config)
+                normalized_nat_config = _edited_service_host(
+                    network,
+                    requested_host,
+                    _normalize_nat_cloud_edit(current_nat_config, new_config),
+                    NAT_CLOUD_TYPE,
+                )
             if new_type is not None and new_type != current_type and bridge_dhcp_enabled(network):
                 raise _field_error("type", "Turn DHCP off before changing the network type.")
             normalized_bridge_config: dict | None = None
@@ -2413,7 +2640,12 @@ class NetworkService:
             if isinstance(new_config, dict) and resulting_type == LINUX_BRIDGE_TYPE:
                 if current_type == LINUX_BRIDGE_TYPE:
                     current_bridge_config = dict(network.get("config") or {})
-                normalized_bridge_config = _normalize_bridge_edit(current_bridge_config, new_config)
+                normalized_bridge_config = _edited_service_host(
+                    network,
+                    requested_host,
+                    _normalize_bridge_edit(current_bridge_config, new_config),
+                    LINUX_BRIDGE_TYPE,
+                )
                 if normalized_bridge_config.get("cidr"):
                     bridge = (network.get("runtime") or {}).get(
                         "bridge_name"
@@ -2425,6 +2657,7 @@ class NetworkService:
                     normalized_bridge_config,
                     own_bridge=bridge,
                     can_open=can_open,
+                    local_checks=not remote_service_owner({"config": normalized_bridge_config}),
                 )
             elif (
                 isinstance(new_config, dict)
@@ -2462,7 +2695,11 @@ class NetworkService:
                     ) != normalized_nat_config["dhcp"]
                 # #436: a cross-host network's service host applies the
                 # saved settings; this host must not.
-                if dhcp_changed and host_net.cluster_claim(bridge) is None:
+                if (
+                    dhcp_changed
+                    and host_net.cluster_claim(bridge) is None
+                    and not remote_service_owner({"config": normalized_nat_config})
+                ):
                     # Fill keys that older records may not carry, so a
                     # rollback always has a complete scope to restore.
                     previous = {**normalized_nat_config, **current_nat_config}
@@ -2502,7 +2739,11 @@ class NetworkService:
                     switch = (dhcp_server_pid(bridge) is not None) != new_on
                     if switch and not new_on:
                         old_state = {**current_bridge_config, "dhcp": True}
-                if switch and host_net.cluster_claim(bridge) is None:
+                if (
+                    switch
+                    and host_net.cluster_claim(bridge) is None
+                    and not remote_service_owner({"config": normalized_bridge_config})
+                ):
                     pid = _switch_bridge_dhcp(bridge, old_state, normalized_bridge_config)
                     _record_bridge_dhcp(network.setdefault("runtime", {}), normalized_bridge_config, pid)
                     bridge_rollback = (bridge, normalized_bridge_config, old_state)

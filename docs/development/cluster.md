@@ -82,7 +82,11 @@ are enrolled, and certificates are not renewed automatically.
 
 ## Current limits
 
-- Managed network services (DHCP, NAT) run on the controller host.
+- A managed network's service host (DHCP, NAT) is chosen when the network is
+  created, defaults to the controller host, and cannot be changed afterwards.
+- On cross-host networks, only virtio-net QEMU NICs and Docker interfaces
+  receive the reduced guest MTU. A QEMU NIC that is not linked when its node
+  starts, and every other NIC model or runtime, must be set inside the guest.
 - Bridge-Cloud and other physically bound networks serve controller-host nodes only.
 - Co-located nodes are placed one at a time; capacity for the whole group is
   not reserved up front.

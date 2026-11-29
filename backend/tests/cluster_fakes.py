@@ -222,7 +222,7 @@ def fake_network_module():
         ManagedService=lambda kind, config, runtime: Record(kind=kind, config=config, runtime=runtime),
         NetworkIntent=Intent,
         allocate_vni=lambda uid, used: max([99, *used]) + 1,
-        effective_mtu=lambda mtus, requested: min(requested, min(mtus) - 50),
+        effective_mtu=lambda mtus, requested: min(requested, min(mtus) - 54),
     )
 
 

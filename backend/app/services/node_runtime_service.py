@@ -2836,6 +2836,17 @@ class NodeRuntimeService:
             return False
         return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
 
+    @staticmethod
+    def _qemu_host_mtu(nic_model: str, bridge: str | None) -> int | None:
+        """#436: MTU to advertise to a guest NIC on a cross-host network.
+
+        Only virtio-net carries it to the guest (``host_mtu``); other NIC
+        models keep their default and must be configured inside the guest.
+        """
+        if not bridge or not str(nic_model).startswith("virtio-net"):
+            return None
+        return host_net.cluster_guest_mtu(bridge)
+
     def _build_qemu_base_cmd(
         self,
         *,
@@ -2935,6 +2946,11 @@ class NodeRuntimeService:
             )
             if machine == "q35" and index < max_nics:
                 device_args += f",bus=rp{index}"
+            mtu = self._qemu_host_mtu(
+                nic_model, (attachment_by_index.get(index) or {}).get("bridge_name")
+            )
+            if mtu is not None:
+                device_args += f",host_mtu={mtu}"
 
             if self._interface_uplink(node_interfaces, index):
                 cmd += ["-netdev", f"user,id=net{index}", "-device", device_args]
@@ -4849,6 +4865,9 @@ class NodeRuntimeService:
                     }
                     if planned_mac:
                         device_args["mac"] = planned_mac
+                    mtu = self._qemu_host_mtu(nic_model, bridge)
+                    if mtu is not None:
+                        device_args["host_mtu"] = mtu
                     try:
                         device_response = self._qmp_command(
                             socket_path, "device_add", device_args
