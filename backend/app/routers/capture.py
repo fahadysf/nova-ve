@@ -122,6 +122,7 @@ async def network_runtime(
             sample = (record.observed or {}).get(host_id) or {}
             # Without a live management connection the last result proves nothing.
             fresh = host is not None and not host_rules.is_stale(host)
+            fresh = fresh and sample.get("reason") != "lab_unresolved"
             observed[host_id] = {
                 "name": cluster_registry.host_name(host_id),
                 "health": ("ready" if sample.get("ready") else "degraded") if fresh and sample else "unknown",

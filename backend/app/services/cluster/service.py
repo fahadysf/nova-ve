@@ -776,6 +776,13 @@ class ClusterService:
                     "is disabled; wipe the node to place it elsewhere.",
                 )
             cpu, ram = runtime.node_quota_resources(node, quota=quota)
+            # Committed with the reservation, so that concurrent convergence
+            # counts this host before anything is sent to it. An unfinished
+            # attempt may have left attachments behind: keep those too.
+            uids = set(overlay_uids(lab, node_id))
+            if resume:
+                uids |= set(resume.get("networks") or [])
+            uids = sorted(uids)
             network_list = [
                 lab["networks"][str(i)] for i in sorted(networks.node_network_ids(lab, node_id))
             ]
@@ -804,7 +811,7 @@ class ClusterService:
                     "host_id": target, "data_host_id": data_host, "state": "reserved",
                     "kind": str(node.get("type") or ""), "cpu": cpu, "ram_mb": ram,
                     "operation_id": operation_id, "revision": revision, "link_digest": "",
-                    "error": None, "networks": [], "reserved_at": time.time(),
+                    "error": None, "networks": uids, "reserved_at": time.time(),
                 })
                 await self.flush(db)
 
@@ -818,13 +825,18 @@ class ClusterService:
                 prepared, attached = await networks.ensure_for_node(
                     db, request_lab, node_id, target, self._network_guests(key)
                 ) if cluster_registry.enabled else (request_lab, [])
-                cluster_registry.update(key, networks=attached)
+                uids = sorted(set(uids) | set(attached))
+                cluster_registry.update(key, networks=uids)
+                await self.flush(db)
                 await self._transfer(target, node, publish)
             except BaseException as exc:
                 # Nothing was sent to start, so the reservation is safe to release
                 # unless an earlier attempt may still be on the host.
                 message = getattr(exc, "message", None) or str(exc)
-                await self._set(db, key, state="unknown" if resume else "failed", error=message, networks=[])
+                await self._set(
+                    db, key, state="unknown" if resume else "failed", error=message,
+                    networks=uids if resume else [],
+                )
                 if isinstance(exc, (OSError, HostNetError)):
                     raise ClusterError("operation_failed", message, status=400) from exc
                 raise
@@ -861,7 +873,7 @@ class ClusterService:
                         state="failed" if result.get("running") is False else "unknown",
                         error=result.get("error"),
                         data_host_id=target if result.get("has_data") else data_host,
-                        networks=[] if result.get("running") is False else attached,
+                        networks=[] if result.get("running") is False else uids,
                     )
                 raise ClusterError(
                     result.get("reason") or "operation_failed",
@@ -935,7 +947,10 @@ class ClusterService:
                 if key[0] == lab_id and e["state"] == "running"
             ]
         for key in keys:
-            async with self._lock("node", *key):
+            lock = self._lock("node", *key)
+            if lock.locked():
+                continue
+            async with lock:
                 entry = cluster_registry.get(*key)
                 if not entry or entry["state"] != "running" or str(key[1]) not in (lab.get("nodes") or {}):
                     continue
@@ -943,32 +958,83 @@ class ClusterService:
                 if digest == entry.get("link_digest"):
                     continue
                 try:
+                    # Old and new memberships both count until the host confirms.
+                    union = sorted(set(entry.get("networks") or []) | set(overlay_uids(lab, key[1])))
+                    cluster_registry.update(key, networks=union)
+                    await self.flush(db)
                     prepared, attached = await networks.ensure_for_node(
                         db, lab, key[1], entry["host_id"], self._network_guests(key)
                     )
-                    cluster_registry.update(key, networks=attached)
                     if entry["host_id"] != cluster_registry.local_id:
                         await asyncio.to_thread(
                             cluster_registry.run_operation, "reconcile_links", prepared,
                             cluster_registry.get(*key),
                         )
-                    cluster_registry.update(key, link_digest=digest, error=None)
-                except ClusterError as exc:
-                    cluster_registry.update(key, error=exc.message)
-                    await self._publish(cluster_registry.get(*key), reason=exc.reason, message=exc.message)
+                    cluster_registry.update(key, networks=attached, link_digest=digest, error=None)
+                except Exception as exc:  # noqa: BLE001 - one node must not stop the others
+                    if not isinstance(exc, ClusterError):
+                        _logger.exception("link convergence of %s/%s failed", *key)
+                    message = getattr(exc, "message", None) or str(exc)
+                    cluster_registry.update(key, error=message)
+                    await self._publish(
+                        cluster_registry.get(*key),
+                        reason=getattr(exc, "reason", "operation_failed"), message=message,
+                    )
                 await self.flush(db)
 
+    @staticmethod
+    def _network_in_use(uid: str) -> bool:
+        """Whether a placement that may be running is attached to the network."""
+        with cluster_registry.lock:
+            return any(
+                entry["state"] in ACTIVE_STATES and uid in (entry.get("networks") or [])
+                for entry in cluster_registry.placements.values()
+            )
+
+    async def _owner_lab(self, lab_id: str) -> tuple[str | None, dict[str, Any] | None]:
+        """The lab file, only when it is unambiguous and readable."""
+        path = await find_runtime_lab_path(get_settings().LABS_DIR, lab_id)
+        if not path:
+            return None, None
+        try:
+            lab = await asyncio.to_thread(LabService.read_lab_json_static, path)
+        except (OSError, ValueError):
+            return path, None
+        if str(lab.get("id")) != lab_id or not isinstance(lab.get("networks"), dict):
+            return path, None
+        return path, lab
+
+    async def tombstone_lab(self, db: AsyncSession, lab_id: str) -> None:
+        """Record that a lab was deleted, so its networks may be removed."""
+        await db.execute(
+            update(ClusterNetworkRecord).where(ClusterNetworkRecord.lab_id == lab_id)
+            .values(deleting=True, updated_at=int(time.time()))
+        )
+        await db.commit()
+
     async def converge_networks(self, db: AsyncSession) -> None:
-        """Repair membership and services, and finish pending removals."""
+        """Repair membership and services, and finish pending removals.
+
+        Removal needs positive proof: a deletion already recorded, or a readable
+        owner lab without the network. A lab that cannot be resolved (missing,
+        unreadable, duplicated id) leaves its networks as they are.
+        """
         records = (await db.execute(select(ClusterNetworkRecord))).scalars().all()
         for uid, lab_id, network_id, deleting in [
             (r.network_uid, r.lab_id, r.network_id, r.deleting) for r in records
         ]:
             try:
-                path = await find_runtime_lab_path(get_settings().LABS_DIR, lab_id)
-                lab = await asyncio.to_thread(LabService.read_lab_json_static, path) if path else None
-                if deleting or lab is None or str(network_id) not in (lab.get("networks") or {}):
+                path, lab = await self._owner_lab(lab_id)
+                if deleting or (lab is not None and str(network_id) not in lab["networks"]):
+                    if self._network_in_use(uid):
+                        _logger.warning(
+                            "network %s is no longer declared but nodes are attached; kept", uid
+                        )
+                        continue
                     await networks.remove(db, uid)
+                    continue
+                if lab is None:
+                    await self._mark_unresolved(db, uid)
                     continue
                 guests = self._network_guests((None, None))(uid, lab, network_id)
                 record = await networks.converge(db, uid, guests, lab=lab, network_id=network_id)
@@ -978,8 +1044,26 @@ class ClusterService:
                             "network_id": network_id, "network_uid": uid, "host_id": host_id,
                             "observation": observation,
                         })
-            except ClusterError as exc:
-                _logger.warning("network %s did not converge: %s", uid, exc.message)
+            except Exception as exc:  # noqa: BLE001 - one bad network must not stop the rest
+                _logger.warning(
+                    "network %s did not converge: %s", uid, getattr(exc, "message", exc),
+                    exc_info=not isinstance(exc, ClusterError),
+                )
+                await db.rollback()
+
+    async def _mark_unresolved(self, db: AsyncSession, uid: str) -> None:
+        record = await db.get(ClusterNetworkRecord, uid)
+        if record is None:
+            return
+        _logger.warning("network %s: its owner lab cannot be resolved; state is unknown", uid)
+        observed = dict(record.observed or {})
+        for host_id in record.participants or []:
+            observed[host_id] = {
+                **(observed.get(host_id) or {}), "ready": False, "reason": "lab_unresolved",
+                "error": "The lab that owns this network cannot be resolved.",
+            }
+        record.observed = observed
+        await db.commit()
 
     async def run_cycle(self, db: AsyncSession) -> None:
         await self.load(db)

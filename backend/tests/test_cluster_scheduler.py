@@ -375,6 +375,11 @@ def test_network_spanning_hosts_keeps_identity_and_releases_after_cleanup(cluste
 
         del lab["networks"]["1"]
         write_lab(cluster_env, list(lab["nodes"].values()))
+        # Attached nodes hold the network until their links are reconciled.
+        await cluster_service.converge_networks(db)
+        await db.refresh(record)
+        assert not record.deleting
+        await cluster_service.sync_lab(db, "demo.json")
         cluster_env.hosts[c].reachable = False
         await cluster_service.converge_networks(db)
         await db.refresh(record)
@@ -400,6 +405,80 @@ def test_network_spanning_hosts_keeps_identity_and_releases_after_cleanup(cluste
         )
         await db.refresh(counter)
         assert counter.revision == removal + 1
+
+    run(cluster_env, scenario)
+
+
+def test_reservation_lists_every_network_before_any_host_is_touched(cluster_env, monkeypatch):
+    seen = []
+
+    async def scenario(db):
+        b = await join(cluster_env, db, "b")
+        lab = _spanning_lab(cluster_env, b, b)
+        uid = networks.network_uid(LAB_ID, 1, lab["networks"]["1"])[0]
+
+        async def ensure(session, data, node_id, host_id, guests_for):
+            row = await session.get(ClusterPlacement, (LAB_ID, node_id))
+            await session.refresh(row)
+            # Committed, and visible to another node's membership computation.
+            seen.append((row.state, row.networks, guests_for(uid, data, 1)))
+            seen.append(cluster_service._network_guests((LAB_ID, 2))(uid, data, 1))
+            raise ClusterError("network_unavailable", "stop here")
+
+        monkeypatch.setattr(networks, "ensure_for_node", ensure)
+        await refused(start(db, lab, 1), "network_unavailable")
+        assert seen == [("reserved", [uid], set()), {b}]
+        assert cluster_registry.get(*KEY)["networks"] == []
+
+    run(cluster_env, scenario)
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "duplicated", "missing"])
+def test_an_unresolved_lab_never_removes_its_networks(cluster_env, damage):
+    async def scenario(db):
+        b = await join(cluster_env, db, "b")
+        lab = _spanning_lab(cluster_env, b, cluster_registry.local_id, {"dhcp": True})
+        await start(db, lab, 1)
+        NodeRuntimeService().stop_node(lab, 1)
+        path = cluster_env.settings.LABS_DIR / "demo.json"
+        if damage == "unreadable":
+            path.write_text("{")
+        elif damage == "duplicated":
+            (path.parent / "copy.json").write_text(path.read_text())
+        else:
+            path.unlink()
+        calls = len(cluster_env.hosts[b].network_calls)
+        await cluster_service.converge_networks(db)
+        [record] = (await db.execute(select(ClusterNetworkRecord))).scalars().all()
+        await db.refresh(record)
+        assert not record.deleting and len(cluster_env.hosts[b].network_calls) == calls
+        assert record.observed[b]["reason"] == "lab_unresolved"
+        # An explicit deletion is proof.
+        await cluster_service.tombstone_lab(db, LAB_ID)
+        await cluster_service.converge_networks(db)
+        assert (await db.execute(select(ClusterNetworkRecord))).scalars().all() == []
+
+    run(cluster_env, scenario)
+
+
+def test_one_broken_network_does_not_stop_convergence_of_the_next(cluster_env, monkeypatch):
+    attempted = []
+
+    async def scenario(db):
+        b = await join(cluster_env, db, "b")
+        lab = _spanning_lab(cluster_env, b, b, {"dhcp": True})
+        lab["networks"]["2"] = {**lab["networks"]["1"], "id": 2, "runtime": {"bridge_name": "novabr2"}}
+        lab["links"].append({"id": "x", "from": {"node_id": 1, "interface_index": 1}, "to": {"network_id": 2}})
+        write_lab(cluster_env, list(lab["nodes"].values()), networks=lab["networks"], links=lab["links"])
+        await start(db, lab, 1)
+
+        async def broken(session, uid, *_args, **_kwargs):
+            attempted.append(uid)
+            raise RuntimeError("helper exploded")
+
+        monkeypatch.setattr(networks, "converge", broken)
+        await cluster_service.converge_networks(db)
+        assert len(attempted) == 2
 
     run(cluster_env, scenario)
 

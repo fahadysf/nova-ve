@@ -3813,6 +3813,12 @@ async def delete_lab(
     except PermissionError as e:
         return {"code": 403, "status": "fail", "message": str(e)}
 
+    # Read before the file goes: network cleanup needs positive proof of deletion.
+    try:
+        deleted_id = str(_read_lab_data(scoped_path).get("id") or "")
+    except (OSError, ValueError, LegacyLabSchemaError):
+        deleted_id = ""
+
     try:
         async with lab_membership_lock(scoped_path, ipam=True):
             lab = await lab_service.get_lab_by_filename(scoped_path)
@@ -3840,6 +3846,9 @@ async def delete_lab(
         }
     except NodeRuntimeError as e:
         return {"code": 409, "status": "fail", "message": str(e)}
+
+    if deleted_id and cluster_registry.enabled and db is not None:
+        await cluster_service.tombstone_lab(db, deleted_id)
 
     await notify_after_mutation(
         audit_service.record(
