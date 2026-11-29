@@ -10,8 +10,8 @@ ID is supplied — runs one unmistakably temporary lab through pinned node
 placement, start, status, an optional remote console lookup and an optional
 managed-network identity check, then stops the node and proves the lab is
 gone. Every request goes to the controller origin; compute hosts are never
-contacted directly, no command is executed anywhere, and nothing outside the
-run's own lab is ever created or deleted.
+contacted directly, the module itself executes nothing, and nothing outside
+the run's own lab is ever created or deleted.
 
 Assertions are bound to the #436 controller contract (JSend envelopes
 ``{code,status,message,data}``, Host/Choice shapes, node
@@ -20,10 +20,22 @@ contract is silent (the remote-console payload beyond a reachable
 controller-origin endpoint, cluster fields on network info) only the
 documented subset is asserted; see the README for the gap list.
 
+Two shipped behaviours the three-host trial surfaced are honoured
+explicitly. A missing lab is answered with the legacy JSend failure
+envelope — HTTP 200 carrying ``{"status": "fail", "code": 404}`` — on the
+lab GET and DELETE routes; exactly that envelope, or a plain HTTP 404, is
+the accepted proof that this run's lab is gone, and a success envelope
+never is, so a lab that still loads is never mistaken for a deleted one.
+And the generic Docker fixture is started with the documented
+``extras.command`` override (``tail -f /dev/null``, the placeholder from
+the product's own Docker extras schema): an image whose default CMD exits
+immediately fails the start before the runtime can resolve a container
+PID.
+
 The offline tests at the bottom validate this module's own guards — opt-in
 gating, run ID and lab-name scoping, base URL validation, secret redaction,
-disposal scoping. They never emulate a successful product run against
-fabricated fixtures.
+disposal scoping, deletion-proof classification and the node fixture shape.
+They never emulate a successful product run against fabricated fixtures.
 
 Usage (details and unsupported cases in tests/cluster/README.md):
 
@@ -87,6 +99,12 @@ DEFAULT_NODE_TEMPLATE = "docker"
 DEFAULT_NODE_IMAGE = "alpine:latest"
 NODE_CPU = 1
 NODE_RAM_MB = 1024
+# A generic image's default CMD (alpine's ``/bin/sh``) exits immediately, so
+# the runtime fails the start with "Could not resolve container PID via
+# docker inspect". The product's Docker extras schema documents the override:
+# ``command`` replaces the image CMD and is appended verbatim when given as a
+# list. Its own placeholder for a container that stays up is used here.
+DOCKER_NODE_COMMAND = ["tail", "-f", "/dev/null"]
 
 
 class ProductSmokeError(RuntimeError):
@@ -130,6 +148,33 @@ def _render_body(body: Any) -> str:
     if isinstance(body, dict):
         return json.dumps(body, sort_keys=True)
     return str(body)
+
+
+def _jsend_success(resp: httpx.Response, body: Any) -> bool:
+    """True only for HTTP 200 carrying a JSend success envelope."""
+    return resp.status_code == 200 and isinstance(body, dict) and body.get("status") == "success"
+
+
+def _lab_gone(resp: httpx.Response, body: Any) -> bool:
+    """True only for the two answers that prove this run's lab is absent.
+
+    The shipped app reports a missing lab on the lab GET and DELETE routes
+    with the legacy JSend failure envelope — HTTP 200 carrying
+    ``{"status": "fail", "code": 404, ...}`` — while other failures reuse the
+    same envelope with a different code. Absence is therefore confirmed by a
+    plain HTTP 404, or by exactly that fail/404 envelope: a success envelope
+    never counts (a lab that still loads is not deleted), and neither does
+    any other status or code, so an authorisation or transport failure can
+    never read as a clean deletion.
+    """
+    if resp.status_code == 404:
+        return True
+    return (
+        resp.status_code == 200
+        and isinstance(body, dict)
+        and body.get("status") == "fail"
+        and body.get("code") == 404
+    )
 
 
 @dataclass(frozen=True)
@@ -307,6 +352,31 @@ class ApiClient:
 # --- live fixtures ----------------------------------------------------------
 
 
+def _node_create_body(name: str, placement_host_id: str | None, config: ProductSmokeConfig) -> dict:
+    """The node-create body the smoke starts, in the product's exact shape.
+
+    ``placement_host_id`` is always sent; an explicit ``None`` means
+    automatic placement and must be stored distinctly from an omitted field.
+    Docker nodes carry the documented ``extras.command`` override so a
+    generic image stays running; the field is Docker-only, so it is not sent
+    for other runtimes.
+    """
+    body: dict[str, Any] = {
+        "name": name,
+        "type": config.node_type,
+        "template": config.node_template,
+        "image": config.node_image,
+        "cpu": NODE_CPU,
+        "ram": NODE_RAM_MB,
+        "ethernet": 1,
+        "console": "telnet",
+        "placement_host_id": placement_host_id,
+    }
+    if config.node_type == "docker":
+        body["extras"] = {"command": DOCKER_NODE_COMMAND}
+    return body
+
+
 @pytest.fixture(scope="module")
 def smoke_config():
     if os.environ.get(PRODUCT_SMOKE_ENV) != "1":
@@ -429,9 +499,10 @@ def _dispose(api: ApiClient, state: dict, run_id: str) -> list[str]:
     """Stop only this run's started nodes, delete only this run's lab.
 
     Idempotent, so the explicit disposal test and the lab fixture teardown
-    can both run it: once the lab answers 404 there is nothing left of this
-    run to stop or delete. Returns every problem; an empty list means the
-    lab and everything in it is gone.
+    can both run it: once the lab answers that it is gone — a plain HTTP 404
+    or the app's legacy HTTP 200 JSend fail ``code:404`` envelope — there is
+    nothing left of this run to stop or delete. Returns every problem; an
+    empty list means the lab and everything in it is gone.
     """
     path = state.get("path")
     if path is None:
@@ -439,10 +510,10 @@ def _dispose(api: ApiClient, state: dict, run_id: str) -> list[str]:
     if not _is_ours(path):
         return [f"refusing to delete {path!r}: it does not match this run's lab guard"]
 
-    resp, _body = api.raw("GET", f"api/labs/{path}")
-    if resp.status_code == 404:
+    resp, body = api.raw("GET", f"api/labs/{path}")
+    if _lab_gone(resp, body):
         return []
-    if resp.status_code != 200:
+    if not _jsend_success(resp, body):
         return [f"unexpected state while disposing: {api._failure('GET', f'api/labs/{path}', resp)}"]
 
     problems: list[str] = []
@@ -452,9 +523,16 @@ def _dispose(api: ApiClient, state: dict, run_id: str) -> list[str]:
         except ProductSmokeError as exc:
             problems.append(f"could not stop node {node_id}: {exc}")
     try:
-        api.jsend("DELETE", f"api/labs/_/{path}", timeout=120)
+        resp, body = api.raw("DELETE", f"api/labs/_/{path}", timeout=120)
     except ProductSmokeError as exc:
         problems.append(f"could not delete the lab: {exc}")
+    else:
+        # A successful deletion, or the same proof that it is already gone:
+        # both leave nothing of this run behind. Anything else is a failure.
+        if not (_jsend_success(resp, body) or _lab_gone(resp, body)):
+            problems.append(
+                f"could not delete the lab: {api._failure('DELETE', f'api/labs/_/{path}', resp)}"
+            )
     return problems
 
 
@@ -507,22 +585,13 @@ def _await_runtime_state(
 @pytest.fixture(scope="module")
 def smoke_nodes(api, lab, smoke_config, pin_host_id):
     """Two nodes: one pinned, one explicitly automatic (null placement)."""
-    common = {
-        "type": smoke_config.node_type,
-        "template": smoke_config.node_template,
-        "image": smoke_config.node_image,
-        "cpu": NODE_CPU,
-        "ram": NODE_RAM_MB,
-        "ethernet": 1,
-        "console": "telnet",
-    }
     pinned = api.jsend(
         "POST", f"api/labs/{lab['path']}/nodes",
-        json={"name": "zz436-smoke-pinned", "placement_host_id": pin_host_id, **common},
+        json=_node_create_body("zz436-smoke-pinned", pin_host_id, smoke_config),
     )["data"]
     auto = api.jsend(
         "POST", f"api/labs/{lab['path']}/nodes",
-        json={"name": "zz436-smoke-auto", "placement_host_id": None, **common},
+        json=_node_create_body("zz436-smoke-auto", None, smoke_config),
     )["data"]
     lab["nodes"] = [pinned.get("id"), auto.get("id")]
     if not all(isinstance(n, int) and n > 0 for n in lab["nodes"]):
@@ -779,8 +848,12 @@ def test_disposal_removes_the_lab(api, lab, lab_scope):
     """Nothing this run created survives it."""
     problems = _dispose(api, lab, lab_scope)
     assert problems == [], f"disposal incomplete: {problems}"
-    resp, _body = api.raw("GET", f"api/labs/{lab['path']}")
-    assert resp.status_code == 404, f"deleted lab must answer 404, got HTTP {resp.status_code}"
+    resp, body = api.raw("GET", f"api/labs/{lab['path']}")
+    assert _lab_gone(resp, body), (
+        "the deleted lab must be proven gone: a plain HTTP 404, or the app's "
+        "legacy HTTP 200 JSend fail envelope with code 404, and nothing else; "
+        f"got HTTP {resp.status_code} {_render_body(body)[:200]}"
+    )
     leftovers = _leftover_labs(api, lab_scope)
     assert leftovers == [], f"labs with this run's name still exist: {leftovers}"
 
@@ -883,3 +956,63 @@ def test_failure_messages_redact_secrets():
     assert "hunter-2" not in message
     assert "***" in message
     client.close()
+
+
+def test_not_found_is_proven_only_by_the_two_shipped_answers():
+    """Only a plain HTTP 404 or the legacy fail/404 envelope means deleted.
+
+    The app answers a missing lab on the lab GET and DELETE routes with
+    HTTP 200 carrying ``{"status": "fail", "code": 404}``. That envelope and
+    a real 404 are the only accepted proofs; a success envelope — a lab
+    that still loads — must never read as gone, nor may any other status or
+    code (authorisation, validation, transport).
+    """
+    request = httpx.Request("GET", "http://127.0.0.1:8000/api/labs/zz-436-product-smoke-run001.json")
+
+    def answer(status: int, body: Any) -> httpx.Response:
+        if isinstance(body, dict):
+            return httpx.Response(status, request=request, json=body)
+        return httpx.Response(status, request=request, text=str(body))
+
+    missing = {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+    legacy = answer(200, missing)  # the shipped legacy answer
+    plain = answer(404, missing)
+    assert _lab_gone(legacy, _parse_body(legacy))
+    assert _lab_gone(plain, _parse_body(plain))
+
+    loaded = answer(200, {"code": 200, "status": "success", "message": "Lab has been loaded (60020)."})
+    denied = answer(200, {"code": 403, "status": "fail", "message": "Access denied."})
+    invalid = answer(200, {"code": 400, "status": "fail", "message": "Invalid or absent lab path."})
+    garbled = answer(200, "not json")
+    unavailable = answer(503, missing)  # a failure to ask is not an absence
+    for response in [loaded, denied, invalid, garbled, unavailable]:
+        assert not _lab_gone(response, _parse_body(response)), response.text
+
+    assert _jsend_success(loaded, _parse_body(loaded))
+    for response in [legacy, plain, denied, unavailable]:
+        assert not _jsend_success(response, _parse_body(response))
+
+
+def test_node_fixture_shape_keeps_a_generic_image_running():
+    """The Docker fixture carries the documented long-running command."""
+    config = ProductSmokeConfig.from_env({
+        "NOVA_VE_API_BASE": "http://127.0.0.1:8000",
+        "NOVA_VE_API_TOKEN": "t",
+    })
+    pinned = _node_create_body("zz436-smoke-pinned", "host-b", config)
+    assert pinned["type"] == DEFAULT_NODE_TYPE
+    assert pinned["image"] == DEFAULT_NODE_IMAGE
+    assert pinned["extras"]["command"] == DOCKER_NODE_COMMAND
+    assert pinned["placement_host_id"] == "host-b"
+    auto = _node_create_body("zz436-smoke-auto", None, config)
+    assert "placement_host_id" in auto and auto["placement_host_id"] is None, (
+        "an explicit null means automatic placement and must be sent distinctly"
+    )
+    qemu = ProductSmokeConfig.from_env({
+        "NOVA_VE_API_BASE": "http://127.0.0.1:8000",
+        "NOVA_VE_API_TOKEN": "t",
+        "NOVA_VE_CLUSTER_NODE_TYPE": "qemu",
+    })
+    assert "extras" not in _node_create_body("zz436-smoke-pinned", "host-b", qemu), (
+        "the container command override is a Docker-only field"
+    )

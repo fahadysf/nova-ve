@@ -19,8 +19,12 @@ in through the real auth route, reads the cluster inventory, and — only when
 a lab run ID is supplied — runs one throwaway lab through pinned node
 placement, start/status, an optional remote console lookup and an optional
 managed-network identity check, then stops the node, deletes the lab and
-verifies it is gone. It never contacts compute hosts, never runs commands,
-and never touches anything outside the one lab it created.
+verifies it is gone. It never contacts compute hosts, executes nothing
+itself, and never touches anything outside the one lab it created. The one
+node it starts runs the product's documented container-command override
+(``tail -f /dev/null``) so a generic image stays up; an image whose default
+CMD exits immediately would fail the start before the app can resolve a
+container PID.
 
 | Check | Changes the app |
 | --- | --- |
@@ -51,7 +55,7 @@ tests always run.
 | `NOVA_VE_API_VERIFY_TLS=0` | Accept a lab-only self-signed certificate |
 | `NOVA_VE_CLUSTER_HOSTS` | Expected enrolled hosts, default 3 |
 | `NOVA_VE_CLUSTER_PIN_HOST` | Pin a specific host id instead of the first ready remote |
-| `NOVA_VE_CLUSTER_NODE_TYPE/TEMPLATE/IMAGE` | Node to start; defaults `docker`/`docker`/`alpine:latest` |
+| `NOVA_VE_CLUSTER_NODE_TYPE/TEMPLATE/IMAGE` | Node to start; defaults `docker`/`docker`/`alpine:latest`, started with the documented `extras.command` override so a generic image stays running |
 | `NOVA_VE_CLUSTER_CONSOLE=1` | Also check the remote primary console endpoint |
 | `NOVA_VE_CLUSTER_NETWORK=1` | Also create a managed network with a service host |
 | `NOVA_VE_CLUSTER_START_TIMEOUT` | Seconds to wait for `running` (default 300) |
@@ -60,8 +64,14 @@ Credentials live only in the environment: failure messages are redacted and
 nothing is committed. The lab is named `zz-436-product-smoke-<run-id>`; the
 tests refuse to stop, delete or report any lab whose path does not match
 that pattern, disposal runs in the fixture teardown even after a failure,
-and the last check verifies the lab answers 404 and no file with this run's
-name remains in the user's tree.
+and the last check verifies the lab is gone and no file with this run's
+name remains in the user's tree. A deleted lab is proven by a plain HTTP
+404 or by the app's legacy missing-lab answer — HTTP 200 carrying a JSend
+failure envelope with `code` 404 — and by nothing else: a success envelope
+never counts, so a lab that still loads is never mistaken for a deleted
+one, and neither is a refusal or an unreachable server. Disposal (and the
+teardown that repeats it) is idempotent: once the lab answers either
+shape, there is nothing left of this run to stop or delete.
 
 ### Unsupported setups
 
@@ -71,7 +81,10 @@ name remains in the user's tree.
 - `GET`-blocked proxies or TLS-terminating proxies that rewrite the API:
   point `NOVA_VE_API_BASE` at the controller origin.
 - The console check needs a started node on a remote host; the network
-  check needs DHCP-capable isolated bridges on the service host.
+  check needs DHCP-capable isolated bridges on the service host. The
+  service host itself must be enrolled, not draining, and able to carry
+  cross-host networks — the product refuses anything else at network
+  create, and the check reports that refusal instead of passing.
 
 ### Contract gaps (asserted anyway, listed for the controller lane)
 
@@ -79,9 +92,11 @@ The assertions follow the #436 controller contract. The payload of a remote
 console beyond host/port/console mode (any token field is checked when
 present), and the cluster fields of network info (scope, participating
 hosts, VNI) are not in the contract; only the documented subset is checked.
-While the controller lane is in progress, expect failures on
-`placement_host_id` and `network.config.service_host_id` round-trips until
-those request fields land.
+Node placement (`placement_host_id`, with an explicit null meaning
+automatic) and a managed network's `config.service_host_id` are in the
+contract and asserted as round-trips: the network check pins the service
+host to the same host as the node placement, so a cluster that silently
+dropped either field fails the run.
 
 ## Requirements (underlay checks)
 
