@@ -161,10 +161,33 @@ def managed_kind(network: dict) -> str | None:
 # -- #436: which compute host owns a network's managed services ----------------
 
 
-def declared_service_host(network: Any) -> str | None:
+def _stored_service_host(network: Any) -> str | None:
     config = network.get("config") if isinstance(network, dict) else None
     value = config.get("service_host_id") if isinstance(config, dict) else None
     return str(value) if value else None
+
+
+def _foreign_standalone_owner(owner: str) -> bool:
+    """An imported owner on an installation with no other compute host.
+
+    Only this host can serve such a network. With another host enrolled the
+    choice is the author's, and before cluster state is loaded it is unknown.
+    """
+    from app.services.cluster.registry import cluster_registry
+
+    return (
+        cluster_registry.loaded
+        and not cluster_registry.enabled
+        and owner not in cluster_registry.hosts
+    )
+
+
+def declared_service_host(network: Any) -> str | None:
+    """The stored owner that still binds the network to a host."""
+    owner = _stored_service_host(network)
+    if owner is None or _foreign_standalone_owner(owner):
+        return None
+    return owner
 
 
 def remote_service_owner(network: Any) -> bool:
@@ -244,6 +267,8 @@ def _edited_service_host(network: dict, requested: str | None, config: dict, net
     from app.services.cluster.registry import cluster_registry
 
     declared = declared_service_host(network)
+    if declared is None and requested == _stored_service_host(network):
+        requested = None  # an editor re-submitting a binding that was dropped
     if (
         declared and requested and requested != declared
         and cluster_registry.local_id and declared not in cluster_registry.hosts
@@ -1494,6 +1519,11 @@ class NetworkService:
                     bridge = host_net.bridge_name(lab_id, network_id)
 
                 config = network.get("config") or {}
+                # #436: persist the rebinding of an imported network, so a
+                # host enrolled later does not find a foreign owner.
+                if _stored_service_host(network) and declared_service_host(network) is None:
+                    config = network["config"] = _without_service_host(config)
+                    dirty = True
                 shared_cloud_id = (
                     str(config.get("shared_cloud_id") or "").strip()
                     if isinstance(config, dict)

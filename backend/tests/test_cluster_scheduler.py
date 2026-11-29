@@ -14,6 +14,8 @@ from app.models.cluster import (
     ClusterNetworkRevision,
     ClusterPlacement,
 )
+from app.routers import labs
+from app.schemas.user import UserRead
 from app.services.cluster import artifacts, networks
 from app.services.cluster.agent_core import AgentCore
 from app.services.cluster.protocol import ClusterError, enrollment_proof, token_key
@@ -35,6 +37,7 @@ from tests.cluster_fakes import (  # noqa: F401 - fixture
 )
 
 KEY = (LAB_ID, 1)
+ADMIN = UserRead(username="admin", role="admin", email="admin@example.com", name="Admin")
 
 
 def run(env, scenario):
@@ -741,5 +744,62 @@ def test_local_placement_uses_the_runtime_through_the_same_contract(cluster_env,
         row = await db.get(ClusterPlacement, KEY)
         await db.refresh(row)
         assert row.state == "stopped" and not running
+
+    run(cluster_env, scenario)
+
+
+@pytest.mark.parametrize("held", ["during_teardown", "at_the_final_write"])
+def test_a_start_queued_during_node_delete_launches_nothing(cluster_env, monkeypatch, held):
+    """The node lock covers the lab write, so a queued start finds no node."""
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        host = cluster_env.hosts[peer]
+        await start(db, lab)
+        queued = []
+
+        @asynccontextmanager
+        async def admission():
+            yield StartView(
+                json.loads((cluster_env.settings.LABS_DIR / "demo.json").read_text()),
+                "demo.json", None,
+            )
+
+        def begin_start():
+            queued.append(asyncio.ensure_future(cluster_service.start_node(
+                db, lab, 1, lab_path="demo.json", quota=None, admission=admission,
+            )))
+
+        locked_lab = labs._locked_lab
+
+        @asynccontextmanager
+        async def contended(path):
+            if held == "at_the_final_write":
+                begin_start()
+            # The lab lock is slow to arrive: the queued start gets every
+            # chance to finish first. It can only if the node lock is free.
+            await asyncio.wait(queued, timeout=0.5)
+            async with locked_lab(path) as found:
+                yield found
+
+        remove_runtime = labs._remove_runtime
+
+        async def teardown(*args):
+            if held == "during_teardown":
+                begin_start()
+                await asyncio.sleep(0)  # it reaches the node lock
+            return await remove_runtime(*args)
+
+        monkeypatch.setattr(labs, "_locked_lab", contended)
+        monkeypatch.setattr(labs, "_remove_runtime", teardown)
+        response = await labs.delete_node("demo.json", 1, current_user=ADMIN, db=db)
+        assert response["code"] == 200, response
+        await asyncio.wait(queued)
+        # Only the start made before the delete ever reached the host.
+        assert [r["action"] for r in host.requests].count("start") == 1
+        assert not host.running
+        await refused(queued[0], "node_missing")
+        entry = cluster_registry.get(*KEY)
+        assert entry["state"] not in ("reserved", "running", "unknown")
 
     run(cluster_env, scenario)

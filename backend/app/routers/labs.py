@@ -2181,7 +2181,8 @@ async def delete_node(
     lab_id = str(data.get("id", ""))
     try:
         await cluster_service.require_state(db)
-        # No start may reserve this node between its cleanup and its removal.
+        # No start may reserve this node between its cleanup and its removal:
+        # a queued start must find the node already gone from the lab file.
         async with cluster_service.exclusive(lab_id, [node_id]):
             # Host teardown runs before the lock: it can take a while and does
             # not write the lab file.
@@ -2189,42 +2190,42 @@ async def delete_node(
             if refusal:
                 return refusal
 
-        # #328: remove the node from the file as it is under the lock, so edits
-        # made while the node was torn down are kept.
-        async with _locked_lab(scoped_path) as (lab, error):
-            if error is not None:
-                return error
-            data = lab.data
-            # Deleted meanwhile, or the id now belongs to a node created since.
-            current = data.get("nodes", {}).get(str(node_id))
-            if not isinstance(current, dict) or _node_identity(current) != _node_identity(nodes[str(node_id)]):
-                return {
-                    "code": 404,
-                    "status": "fail",
-                    "message": "Node does not exist.",
-                }
-            data["nodes"].pop(str(node_id))
-            data["topology"] = [
-                link
-                for link in data.get("topology", [])
-                if link.get("source") != f"node{node_id}" and link.get("destination") != f"node{node_id}"
-            ]
-            # Issue #174 follow-up: write_lab_json_static no longer regenerates
-            # links[] from topology[] for v2 labs (it preserves links[] as
-            # authoritative). Drop links[] entries referencing the deleted node
-            # explicitly so the topology[] filter above doesn't leave stale links.
-            data["links"] = [
-                link
-                for link in data.get("links", []) or []
-                if not (
-                    isinstance(link, dict)
-                    and (
-                        (isinstance(link.get("from"), dict) and link["from"].get("node_id") == node_id)
-                        or (isinstance(link.get("to"), dict) and link["to"].get("node_id") == node_id)
+            # #328: remove the node from the file as it is under the lock, so edits
+            # made while the node was torn down are kept.
+            async with _locked_lab(scoped_path) as (lab, error):
+                if error is not None:
+                    return error
+                data = lab.data
+                # Deleted meanwhile, or the id now belongs to a node created since.
+                current = data.get("nodes", {}).get(str(node_id))
+                if not isinstance(current, dict) or _node_identity(current) != _node_identity(nodes[str(node_id)]):
+                    return {
+                        "code": 404,
+                        "status": "fail",
+                        "message": "Node does not exist.",
+                    }
+                data["nodes"].pop(str(node_id))
+                data["topology"] = [
+                    link
+                    for link in data.get("topology", [])
+                    if link.get("source") != f"node{node_id}" and link.get("destination") != f"node{node_id}"
+                ]
+                # Issue #174 follow-up: write_lab_json_static no longer regenerates
+                # links[] from topology[] for v2 labs (it preserves links[] as
+                # authoritative). Drop links[] entries referencing the deleted node
+                # explicitly so the topology[] filter above doesn't leave stale links.
+                data["links"] = [
+                    link
+                    for link in data.get("links", []) or []
+                    if not (
+                        isinstance(link, dict)
+                        and (
+                            (isinstance(link.get("from"), dict) and link["from"].get("node_id") == node_id)
+                            or (isinstance(link.get("to"), dict) and link["to"].get("node_id") == node_id)
+                        )
                     )
-                )
-            ]
-            lab.save()
+                ]
+                lab.save()
     except ClusterError as exc:
         return exc.envelope()
 

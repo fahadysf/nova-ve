@@ -368,7 +368,8 @@ async def converge(
             if service_host and service_host not in cluster_registry.hosts:
                 raise ClusterError(
                     "service_host_unreachable",
-                    "The network's service host is no longer enrolled.",
+                    f"Network {source.get('name')}: its service host is not enrolled here. "
+                    "Choose a service host in the network settings.",
                 )
             async with _lock(""):
                 with _structured(module):

@@ -30,7 +30,11 @@ from app.services import host_net
 from app.services.cluster import networks
 from app.services.cluster.protocol import ClusterError, HostUnreachable
 from app.services.cluster.registry import cluster_registry
-from app.services.network_service import NetworkServiceError, network_service
+from app.services.network_service import (
+    NetworkServiceError,
+    network_service,
+    remote_service_owner,
+)
 from app.services.node_runtime_service import NodeRuntimeService
 from tests import overlay_fake_kernel
 from tests.cluster_fakes import (  # noqa: F401 - fixture
@@ -671,3 +675,116 @@ def test_qemu_boot_nics_advertise_the_cluster_mtu(monkeypatch, model, claim, exp
     if expected:
         assert f",host_mtu={expected}" in devices["net0"]
     assert "host_mtu" not in devices["net1"]  # not on a network at boot
+
+
+# -- imported service hosts and unapplied networks ----------------------------
+
+FOREIGN = "from-another-cluster"
+
+
+async def standalone(fleet, db, *, clustered_before):
+    """This host alone, with or without a local host record."""
+    from app.services.cluster.service import cluster_service
+
+    if clustered_before:
+        await cluster_service.ensure_local_host(db)
+        return fleet.hosts[cluster_registry.local_id]
+    host = SimHost(fleet, "standalone")
+    fleet.add(host)
+    host.kernel.addresses["eth0"] = ["192.0.2.1/24"]
+    fleet.activate(host)
+    await cluster_service.load(db)
+    assert cluster_registry.local_id is None
+    return host
+
+
+@pytest.mark.parametrize("clustered_before", [False, True], ids=["fresh", "former-cluster"])
+@pytest.mark.parametrize(
+    ("network_type", "config"), [("nat_cloud", NAT), ("linux_bridge", DHCP)], ids=["nat", "dhcp"]
+)
+def test_standalone_import_rebinds_a_foreign_service_host(
+    fleet, clustered_before, network_type, config,
+):
+    async def scenario(db):
+        local = await standalone(fleet, db, clustered_before=clustered_before)
+        write_lab(fleet.env, [])
+        created = await api_create(db, network_type=network_type, config=config)
+        assert created["code"] == 201, created
+        bridge = created["network"]["runtime"]["bridge_name"]
+        # The same lab, as exported by another installation.
+        lab = stored(fleet.env)
+        lab["networks"]["1"]["config"]["service_host_id"] = FOREIGN
+        (fleet.env.settings.LABS_DIR / "demo.json").write_text(json.dumps(lab))
+        local.reboot()
+
+        summary = network_service.ensure_lab_bridges("demo.json")
+        assert bridge in summary["ensured"] + summary["created"], summary
+        assert local.serves(bridge), summary
+        assert "service_host_id" not in stored(fleet.env)["networks"]["1"]["config"]
+        # The check a node start makes on its attachment bridges.
+        NodeRuntimeService()._ensure_attachment_bridges(
+            stored(fleet.env), [{"bridge_name": bridge, "network_id": 1}]
+        )
+
+    run(fleet.env, scenario)
+
+
+@pytest.mark.parametrize("requested", [None, FOREIGN], ids=["omitted", "resubmitted"])
+def test_standalone_edit_drops_a_foreign_service_host(fleet, requested):
+    async def scenario(db):
+        await standalone(fleet, db, clustered_before=False)
+        _linked_lab(fleet.env, {**DHCP, "service_host_id": FOREIGN})
+        config = {"dhcp": False, **({"service_host_id": requested} if requested else {})}
+        edited = await api_patch(db, 1, config)
+        assert edited["code"] == 200, edited
+        assert "service_host_id" not in stored(fleet.env)["networks"]["1"]["config"]
+
+    run(fleet.env, scenario)
+
+
+def test_standalone_refuses_an_explicit_unenrolled_service_host(fleet):
+    async def scenario(db):
+        await standalone(fleet, db, clustered_before=False)
+        write_lab(fleet.env, [])
+        refused = await api_create(db, config={**DHCP, "service_host_id": FOREIGN})
+        assert (refused["code"], refused["field"]) == (422, "config.service_host_id"), refused
+        assert stored(fleet.env)["networks"] == {}
+
+    run(fleet.env, scenario)
+
+
+def test_standalone_keeps_its_own_binding(fleet):
+    async def scenario(db):
+        local = await standalone(fleet, db, clustered_before=True)
+        write_lab(fleet.env, [])
+        await api_create(db, config={**DHCP, "service_host_id": local.host_id})
+        network_service.ensure_lab_bridges("demo.json")
+        config = stored(fleet.env)["networks"]["1"]["config"]
+        assert config["service_host_id"] == local.host_id
+
+    run(fleet.env, scenario)
+
+
+def test_foreign_binding_is_untouched_before_cluster_state_loads(fleet):
+    _linked_lab(fleet.env, {**DHCP, "service_host_id": FOREIGN})
+    network = stored(fleet.env)["networks"]["1"]
+    assert not cluster_registry.loaded
+    assert remote_service_owner(network)
+
+
+def test_unresolved_service_host_in_a_cluster_is_refused_and_kept(fleet):
+    lab = _linked_lab(fleet.env, {**DHCP, "service_host_id": FOREIGN})
+
+    async def scenario(db):
+        local, b = await cluster(fleet, db, "b")
+        fleet.log.clear()
+        network_service.ensure_lab_bridges("demo.json")
+        with pytest.raises(ClusterError) as caught:
+            await networks.ensure_for_node(db, lab, 1, b.host_id, lambda *_: set())
+        assert caught.value.reason == "service_host_unreachable"
+        assert "Choose a service host" in caught.value.message
+        assert await record_of(db, UID) is None and fleet.log == []
+        assert not local.kernel.servers and not b.kernel.servers
+        assert stored(fleet.env)["networks"]["1"]["config"]["service_host_id"] == FOREIGN
+
+    run(fleet.env, scenario)
