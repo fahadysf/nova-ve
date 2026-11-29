@@ -297,7 +297,7 @@
       <span slot="actions" class="flex flex-wrap gap-2">
         {#if tab === 'templates'}
           <button
-            class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-2 text-[10px] font-medium uppercase tracking-[0.05em] text-white transition hover:bg-blue-500"
+            class="inline-flex items-center gap-1.5 rounded-md bg-[var(--primary-action)] px-3 py-2 text-[10px] font-medium uppercase tracking-[0.05em] text-white transition hover:bg-[var(--primary-action-hover)]"
             on:click={() => openTemplateAction({ kind: 'create' })}
           >
             <Plus class="h-3 w-3" />
@@ -312,7 +312,7 @@
           </button>
         {:else}
           <button
-            class="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-2 text-[10px] font-medium uppercase tracking-[0.05em] text-white transition hover:bg-blue-500"
+            class="inline-flex items-center gap-1.5 rounded-md bg-[var(--primary-action)] px-3 py-2 text-[10px] font-medium uppercase tracking-[0.05em] text-white transition hover:bg-[var(--primary-action-hover)]"
             on:click={openDiskUpload}
           >
             <Upload class="h-3 w-3" />

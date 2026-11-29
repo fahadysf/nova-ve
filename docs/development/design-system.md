@@ -124,7 +124,7 @@ Preserve these later decisions:
 - the lab editor uses a single compact left rail instead of separate summary and inventory rails
 - the add launcher is a separate large circular `+` button near the bottom-left canvas controls
 - the canvas lock explicitly disables pan, zoom, dragging, and selection/connect interactions
-- dark mode remains the only in-scope product theme for this adoption pass
+- Dark stays the default product theme; saved appearance themes (#421) add a Light preset and per-browser custom themes (accent color, node icon pack, per-template icons) through the palette-channel and semantic tokens in `frontend/src/app.css` — see `docs/user-guides/appearance.md`
 - any older bottom-right add-launcher wording is obsolete and must not reopen the decision
 
 This means adoption is not a literal copy of the handoff’s topology-editor prototype.

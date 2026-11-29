@@ -48,50 +48,236 @@
   --tracking-wide: 0.05em;
   --tracking-eyebrow: 0.2em;
 
-  /* Surface palette */
-  --gray-50: #f9fafb;
-  --gray-100: #f3f4f6;
-  --gray-200: #e5e7eb;
-  --gray-300: #d1d5db;
-  --gray-400: #9ca3af;
-  --gray-500: #6b7280;
-  --gray-600: #4b5563;
-  --gray-700: #374151;
-  --gray-800: #1f2937;
-  --gray-900: #111827;
-  --gray-950: #030712;
+  /* Palette channels (#421): every Tailwind palette shade used anywhere in
+     src/ is bound to an RGB channel (see tailwind.config.js), so utilities
+     like bg-gray-800/70 resolve to rgb(var(--gray-800-rgb) / 0.7) and can be
+     retuned per theme. Dark values mirror Tailwind's default palette exactly,
+     so Dark stays pixel-identical to the pre-theme build. */
+  /* gray */
+  --gray-50-rgb: 249 250 251;
+  --gray-100-rgb: 243 244 246;
+  --gray-200-rgb: 229 231 235;
+  --gray-300-rgb: 209 213 219;
+  --gray-400-rgb: 156 163 175;
+  --gray-500-rgb: 107 114 128;
+  --gray-600-rgb: 75 85 99;
+  --gray-700-rgb: 55 65 81;
+  --gray-800-rgb: 31 41 55;
+  --gray-900-rgb: 17 24 39;
+  --gray-950-rgb: 3 7 18;
+  /* slate */
+  --slate-50-rgb: 248 250 252;
+  --slate-100-rgb: 241 245 249;
+  --slate-200-rgb: 226 232 240;
+  --slate-300-rgb: 203 213 225;
+  --slate-400-rgb: 148 163 184;
+  --slate-500-rgb: 100 116 139;
+  --slate-600-rgb: 71 85 105;
+  --slate-700-rgb: 51 65 85;
+  --slate-800-rgb: 30 41 59;
+  --slate-900-rgb: 15 23 42;
+  --slate-950-rgb: 2 6 23;
+  /* blue */
+  --blue-50-rgb: 239 246 255;
+  --blue-100-rgb: 219 234 254;
+  --blue-200-rgb: 191 219 254;
+  --blue-300-rgb: 147 197 253;
+  --blue-400-rgb: 96 165 250;
+  --blue-500-rgb: 59 130 246;
+  --blue-600-rgb: 37 99 235;
+  --blue-700-rgb: 29 78 216;
+  --blue-800-rgb: 30 64 175;
+  --blue-900-rgb: 30 58 138;
+  --blue-950-rgb: 23 37 84;
+  /* amber */
+  --amber-50-rgb: 255 251 235;
+  --amber-100-rgb: 254 243 199;
+  --amber-200-rgb: 253 230 138;
+  --amber-300-rgb: 252 211 77;
+  --amber-400-rgb: 251 191 36;
+  --amber-500-rgb: 245 158 11;
+  --amber-600-rgb: 217 119 6;
+  --amber-700-rgb: 180 83 9;
+  --amber-800-rgb: 146 64 14;
+  --amber-900-rgb: 120 53 15;
+  --amber-950-rgb: 69 26 3;
+  /* emerald */
+  --emerald-50-rgb: 236 253 245;
+  --emerald-100-rgb: 209 250 229;
+  --emerald-200-rgb: 167 243 208;
+  --emerald-300-rgb: 110 231 183;
+  --emerald-400-rgb: 52 211 153;
+  --emerald-500-rgb: 16 185 129;
+  --emerald-600-rgb: 5 150 105;
+  --emerald-700-rgb: 4 120 87;
+  --emerald-800-rgb: 6 95 70;
+  --emerald-900-rgb: 6 78 59;
+  --emerald-950-rgb: 2 44 34;
+  /* red */
+  --red-50-rgb: 254 242 242;
+  --red-100-rgb: 254 226 226;
+  --red-200-rgb: 254 202 202;
+  --red-300-rgb: 252 165 165;
+  --red-400-rgb: 248 113 113;
+  --red-500-rgb: 239 68 68;
+  --red-600-rgb: 220 38 38;
+  --red-700-rgb: 185 28 28;
+  --red-800-rgb: 153 27 27;
+  --red-900-rgb: 127 29 29;
+  --red-950-rgb: 69 10 10;
+  /* sky */
+  --sky-50-rgb: 240 249 255;
+  --sky-100-rgb: 224 242 254;
+  --sky-200-rgb: 186 230 253;
+  --sky-300-rgb: 125 211 252;
+  --sky-400-rgb: 56 189 248;
+  --sky-500-rgb: 14 165 233;
+  --sky-600-rgb: 2 132 199;
+  --sky-700-rgb: 3 105 161;
+  --sky-800-rgb: 7 89 133;
+  --sky-900-rgb: 12 74 110;
+  --sky-950-rgb: 8 47 73;
+  /* green */
+  --green-50-rgb: 240 253 244;
+  --green-100-rgb: 220 252 231;
+  --green-200-rgb: 187 247 208;
+  --green-300-rgb: 134 239 172;
+  --green-400-rgb: 74 222 128;
+  --green-500-rgb: 34 197 94;
+  --green-600-rgb: 22 163 74;
+  --green-700-rgb: 21 128 61;
+  --green-800-rgb: 22 101 52;
+  --green-900-rgb: 20 83 45;
+  --green-950-rgb: 5 46 22;
+  /* violet */
+  --violet-50-rgb: 245 243 255;
+  --violet-100-rgb: 237 233 254;
+  --violet-200-rgb: 221 214 254;
+  --violet-300-rgb: 196 181 253;
+  --violet-400-rgb: 167 139 250;
+  --violet-500-rgb: 139 92 246;
+  --violet-600-rgb: 124 58 237;
+  --violet-700-rgb: 109 40 217;
+  --violet-800-rgb: 91 33 182;
+  --violet-900-rgb: 76 29 149;
+  --violet-950-rgb: 46 16 101;
+  /* yellow */
+  --yellow-50-rgb: 254 252 232;
+  --yellow-100-rgb: 254 249 195;
+  --yellow-200-rgb: 254 240 138;
+  --yellow-300-rgb: 253 224 71;
+  --yellow-400-rgb: 250 204 21;
+  --yellow-500-rgb: 234 179 8;
+  --yellow-600-rgb: 202 138 4;
+  --yellow-700-rgb: 161 98 7;
+  --yellow-800-rgb: 133 77 14;
+  --yellow-900-rgb: 113 63 18;
+  --yellow-950-rgb: 66 32 6;
+  /* orange */
+  --orange-50-rgb: 255 247 237;
+  --orange-100-rgb: 255 237 213;
+  --orange-200-rgb: 254 215 170;
+  --orange-300-rgb: 253 186 116;
+  --orange-400-rgb: 251 146 60;
+  --orange-500-rgb: 249 115 22;
+  --orange-600-rgb: 234 88 12;
+  --orange-700-rgb: 194 65 12;
+  --orange-800-rgb: 154 52 18;
+  --orange-900-rgb: 124 45 18;
+  --orange-950-rgb: 67 20 7;
+  /* rose */
+  --rose-50-rgb: 255 241 242;
+  --rose-100-rgb: 255 228 230;
+  --rose-200-rgb: 254 205 211;
+  --rose-300-rgb: 253 164 175;
+  --rose-400-rgb: 251 113 133;
+  --rose-500-rgb: 244 63 94;
+  --rose-600-rgb: 225 29 72;
+  --rose-700-rgb: 190 18 60;
+  --rose-800-rgb: 159 18 57;
+  --rose-900-rgb: 136 19 55;
+  --rose-950-rgb: 76 5 25;
+  /* purple */
+  --purple-50-rgb: 250 245 255;
+  --purple-100-rgb: 243 232 255;
+  --purple-200-rgb: 233 213 255;
+  --purple-300-rgb: 216 180 254;
+  --purple-400-rgb: 192 132 252;
+  --purple-500-rgb: 168 85 247;
+  --purple-600-rgb: 147 51 234;
+  --purple-700-rgb: 126 34 206;
+  --purple-800-rgb: 107 33 168;
+  --purple-900-rgb: 88 28 135;
+  --purple-950-rgb: 59 7 100;
+  /* teal */
+  --teal-50-rgb: 240 253 250;
+  --teal-100-rgb: 204 251 241;
+  --teal-200-rgb: 153 246 228;
+  --teal-300-rgb: 94 234 212;
+  --teal-400-rgb: 45 212 191;
+  --teal-500-rgb: 20 184 166;
+  --teal-600-rgb: 13 148 136;
+  --teal-700-rgb: 15 118 110;
+  --teal-800-rgb: 17 94 89;
+  --teal-900-rgb: 19 78 74;
+  --teal-950-rgb: 4 47 46;
+  /* indigo */
+  --indigo-50-rgb: 238 242 255;
+  --indigo-100-rgb: 224 231 255;
+  --indigo-200-rgb: 199 210 254;
+  --indigo-300-rgb: 165 180 252;
+  --indigo-400-rgb: 129 140 248;
+  --indigo-500-rgb: 99 102 241;
+  --indigo-600-rgb: 79 70 229;
+  --indigo-700-rgb: 67 56 202;
+  --indigo-800-rgb: 55 48 163;
+  --indigo-900-rgb: 49 46 129;
+  --indigo-950-rgb: 30 27 75;
 
-  --blue-200: #bfdbfe;
-  --blue-400: #60a5fa;
-  --blue-500: #3b82f6;
-  --blue-600: #2563eb;
+  /* Palette aliases (unchanged values; they simply follow the channels). */
+  --gray-50: rgb(var(--gray-50-rgb));
+  --gray-100: rgb(var(--gray-100-rgb));
+  --gray-200: rgb(var(--gray-200-rgb));
+  --gray-300: rgb(var(--gray-300-rgb));
+  --gray-400: rgb(var(--gray-400-rgb));
+  --gray-500: rgb(var(--gray-500-rgb));
+  --gray-600: rgb(var(--gray-600-rgb));
+  --gray-700: rgb(var(--gray-700-rgb));
+  --gray-800: rgb(var(--gray-800-rgb));
+  --gray-900: rgb(var(--gray-900-rgb));
+  --gray-950: rgb(var(--gray-950-rgb));
 
-  --emerald-200: #a7f3d0;
-  --emerald-400: #34d399;
-  --emerald-500: #10b981;
+  --blue-200: rgb(var(--blue-200-rgb));
+  --blue-400: rgb(var(--blue-400-rgb));
+  --blue-500: rgb(var(--blue-500-rgb));
+  --blue-600: rgb(var(--blue-600-rgb));
 
-  --amber-300: #fcd34d;
+  --emerald-200: rgb(var(--emerald-200-rgb));
+  --emerald-400: rgb(var(--emerald-400-rgb));
+  --emerald-500: rgb(var(--emerald-500-rgb));
 
-  --red-200: #fecaca;
-  --red-400: #f87171;
-  --red-500: #ef4444;
+  --amber-300: rgb(var(--amber-300-rgb));
 
-  --sky-200: #bae6fd;
-  --sky-500: #0ea5e9;
+  --red-200: rgb(var(--red-200-rgb));
+  --red-400: rgb(var(--red-400-rgb));
+  --red-500: rgb(var(--red-500-rgb));
+
+  --sky-200: rgb(var(--sky-200-rgb));
+  --sky-500: rgb(var(--sky-500-rgb));
 
   /* Semantic tokens */
   --bg-app: var(--gray-900);
   --bg-canvas: var(--gray-950);
   --surface-1: var(--gray-800);
   --surface-2: var(--gray-900);
-  --surface-3: rgb(17 24 39 / 0.95);
-  --overlay: rgb(17 24 39 / 0.7);
+  --surface-3: rgb(var(--gray-900-rgb) / 0.95);
+  --overlay: rgb(var(--gray-900-rgb) / 0.7);
 
   --border-subtle: var(--gray-800);
   --border-default: var(--gray-700);
   --border-strong: var(--gray-600);
   --border-focus: var(--blue-500);
-  --border-danger: rgb(239 68 68 / 0.4);
+  --border-danger: rgb(var(--red-500-rgb) / 0.4);
 
   --fg-1: var(--gray-100);
   --fg-2: var(--gray-300);
@@ -99,36 +285,67 @@
   --fg-4: var(--gray-500);
   --fg-mute: var(--gray-600);
   --fg-on-accent: #ffffff;
+  /* Text on accent-tinted washes (e.g. bg-blue-500/15 + this color). */
+  --fg-on-accent-soft: #ffffff;
+  /* Text on success-tinted washes (bg-emerald-500/20 + this color; was text-emerald-400). */
+  --fg-on-success-soft: rgb(52 211 153);
+  /* Muted destructive text (was text-red-500/70). */
+  --fg-danger-muted: rgb(239 68 68 / 0.7);
 
   --accent: var(--blue-500);
   --accent-hover: var(--blue-400);
   --accent-press: var(--blue-600);
-  --accent-soft: rgb(59 130 246 / 0.1);
-  --accent-ring: rgb(59 130 246 / 0.4);
+  --accent-soft: rgb(var(--blue-500-rgb) / 0.1);
+  --accent-ring: rgb(var(--blue-500-rgb) / 0.4);
+  /* Primary action: white-text buttons (was bg-blue-600 + hover:bg-blue-500).
+     A custom accent re-points the hover to the accent's 700 shade — besides
+     600 the only shade guaranteed to carry white text (#421). */
+  --primary-action: var(--blue-600);
+  --primary-action-hover: var(--blue-500);
+  /* Hover-focus pulse outline on node cards (TopologyCanvas keyframes). */
+  --focus-pulse-strong: #c0c0c0;
+  --focus-pulse-soft: #606060;
+  /* Login form field fill (was bg-gray-700). */
+  --field-bg-alt: var(--gray-700);
+
+  /* Focus affordances for the canvas-modal inputs (were focus:border-blue-500/40
+     and focus:ring-blue-500/30); Dark values are the historical ones. */
+  --focus-border: rgb(59 130 246 / 0.4);
+  --focus-ring: rgb(59 130 246 / 0.3);
+  /* Invalid-field border + focus ring in the same modal (were border-red-500/60
+     and focus:ring-red-500/30). */
+  --border-error: rgb(239 68 68 / 0.6);
+  --focus-ring-error: rgb(239 68 68 / 0.3);
 
   --status-running-fg: var(--emerald-200);
-  --status-running-bg: rgb(16 185 129 / 0.2);
+  --status-running-bg: rgb(var(--emerald-500-rgb) / 0.2);
   --status-running-dot: var(--emerald-500);
   --status-stopped-fg: var(--gray-300);
   --status-stopped-bg: var(--gray-800);
   --status-stopped-dot: var(--gray-500);
   --status-network-fg: var(--blue-200);
-  --status-network-bg: rgb(59 130 246 / 0.2);
+  --status-network-bg: rgb(var(--blue-500-rgb) / 0.2);
   --status-network-dot: var(--blue-500);
 
-  --toast-error-bg: rgb(239 68 68 / 0.1);
-  --toast-error-bd: rgb(239 68 68 / 0.4);
+  --toast-error-bg: rgb(var(--red-500-rgb) / 0.1);
+  --toast-error-bd: rgb(var(--red-500-rgb) / 0.4);
   --toast-error-fg: var(--red-200);
-  --toast-success-bg: rgb(16 185 129 / 0.1);
-  --toast-success-bd: rgb(16 185 129 / 0.4);
+  --toast-success-bg: rgb(var(--emerald-500-rgb) / 0.1);
+  --toast-success-bd: rgb(var(--emerald-500-rgb) / 0.4);
   --toast-success-fg: var(--emerald-200);
-  --toast-info-bg: rgb(14 165 233 / 0.1);
-  --toast-info-bd: rgb(14 165 233 / 0.4);
+  --toast-info-bg: rgb(var(--sky-500-rgb) / 0.1);
+  --toast-info-bd: rgb(var(--sky-500-rgb) / 0.4);
   --toast-info-fg: var(--sky-200);
+  /* Uppercase toast eyebrow label + close affordance (was text-white/70). */
+  --toast-label-fg: rgb(255 255 255 / 0.7);
 
   --canvas-grid: var(--gray-700);
   --edge-default: var(--gray-400);
   --edge-label-fg: var(--gray-300);
+  /* Pending/limbo link style in canvasEdges.ts (was stroke: #fbbf24). */
+  --edge-warning: #fbbf24;
+  /* Divergent-link ⚠ glyph fill (was fill: #f87171 in LinkEdge). */
+  --edge-divergent: rgb(248 113 113);
 
   /* Canvas cards (#254) — neutral flat-card visual language for node cards
      and network pills: flat surface, hairline border, quiet secondary text,
@@ -148,6 +365,11 @@
   --tl-min: var(--amber-300);
   --tl-max: var(--emerald-400);
 
+  /* Folder "something is running" dot (#365); Dark values are the historical
+     emerald-400 ones. */
+  --running-dot: rgb(52 211 153);
+  --running-dot-halo: rgb(52 211 153 / 0.15);
+
   /* Shared sizing */
   --space-1: 4px;
   --space-2: 8px;
@@ -164,6 +386,357 @@
 
   --shadow-card: none;
   --shadow-dialog: 0 25px 50px -12px rgb(0 0 0 / 0.35);
+}
+
+/* #421 Light theme. The attribute selector matches any element, so a nested
+   preview container can opt in without waiting for <html>. Dark stays the
+   default: :root above applies whenever the attribute is absent (or "dark").
+
+   Channel strategy: neutrals invert (950 → white inputs/wells, 900 → gray-50
+   page/popovers, 800 → #d7dbe0 card fills & hairlines, 700 → gray-400 input
+   borders, 100–600 → dark text tiers); light-tint text shades (amber/emerald/
+   red/blue/sky *-100..400) become dark readable shades; 500/600 of the accent
+   shift one step darker so text and focus borders stay readable, while solid
+   button shades (red-600, emerald-600) are kept as-is. Every value is
+   contrast-checked — see the Light table in the #421 report. */
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* gray */
+  --gray-50-rgb: 249 250 251;
+  --gray-100-rgb: 17 24 39;
+  --gray-200-rgb: 31 41 55;
+  --gray-300-rgb: 55 65 81;
+  --gray-400-rgb: 75 85 99;
+  --gray-500-rgb: 87 94 105;
+  --gray-600-rgb: 87 94 105;
+  --gray-700-rgb: 156 163 175;
+  --gray-800-rgb: 215 219 224;
+  --gray-900-rgb: 249 250 251;
+  --gray-950-rgb: 255 255 255;
+  /* slate — mirrors gray so slate-* and gray-* render identically in Light */
+  --slate-50-rgb: 248 250 252;
+  --slate-100-rgb: 17 24 39;
+  --slate-200-rgb: 31 41 55;
+  --slate-300-rgb: 55 65 81;
+  --slate-400-rgb: 75 85 99;
+  --slate-500-rgb: 87 94 105;
+  --slate-600-rgb: 87 94 105;
+  --slate-700-rgb: 156 163 175;
+  --slate-800-rgb: 215 219 224;
+  --slate-900-rgb: 249 250 251;
+  --slate-950-rgb: 255 255 255;
+  /* blue — 500/600 shift one step darker (blue-600 / blue-700) so text-blue-500
+     clears 4.5:1 on every Light surface and the solid focus:border-blue-500
+     clears 3:1 on the #d7dbe0 card fills; bg-blue-600 → hover:bg-blue-500
+     buttons keep a visible lighten on hover. */
+  --blue-50-rgb: 239 246 255;
+  --blue-100-rgb: 30 64 175;
+  --blue-200-rgb: 29 78 216;
+  --blue-300-rgb: 37 99 235;
+  --blue-400-rgb: 29 78 216;
+  --blue-500-rgb: 37 99 235;
+  --blue-600-rgb: 29 78 216;
+  --blue-700-rgb: 29 78 216;
+  --blue-800-rgb: 30 64 175;
+  --blue-900-rgb: 30 58 138;
+  --blue-950-rgb: 239 246 255;
+  /* amber */
+  --amber-50-rgb: 255 251 235;
+  --amber-100-rgb: 146 64 14;
+  --amber-200-rgb: 146 64 14;
+  --amber-300-rgb: 180 83 9;
+  --amber-400-rgb: 180 83 9;
+  --amber-500-rgb: 245 158 11;
+  --amber-600-rgb: 217 119 6;
+  --amber-700-rgb: 180 83 9;
+  --amber-800-rgb: 146 64 14;
+  --amber-900-rgb: 254 243 199;
+  --amber-950-rgb: 255 251 235;
+  /* emerald */
+  --emerald-50-rgb: 236 253 245;
+  --emerald-100-rgb: 6 95 70;
+  --emerald-200-rgb: 4 120 87;
+  --emerald-300-rgb: 4 120 87;
+  --emerald-400-rgb: 4 120 87;
+  --emerald-500-rgb: 16 185 129;
+  --emerald-600-rgb: 5 150 105;
+  --emerald-700-rgb: 4 120 87;
+  --emerald-800-rgb: 6 95 70;
+  --emerald-900-rgb: 236 253 245;
+  --emerald-950-rgb: 236 253 245;
+  /* red */
+  --red-50-rgb: 254 242 242;
+  --red-100-rgb: 127 29 29;
+  --red-200-rgb: 185 28 28;
+  --red-300-rgb: 185 28 28;
+  --red-400-rgb: 185 28 28;
+  --red-500-rgb: 239 68 68;
+  --red-600-rgb: 220 38 38;
+  --red-700-rgb: 185 28 28;
+  --red-800-rgb: 153 27 27;
+  --red-900-rgb: 127 29 29;
+  --red-950-rgb: 254 242 242;
+  /* sky */
+  --sky-50-rgb: 240 249 255;
+  --sky-100-rgb: 224 242 254;
+  --sky-200-rgb: 3 105 161;
+  --sky-300-rgb: 3 105 161;
+  --sky-400-rgb: 3 105 161;
+  --sky-500-rgb: 14 165 233;
+  --sky-600-rgb: 2 132 199;
+  --sky-700-rgb: 3 105 161;
+  --sky-800-rgb: 7 89 133;
+  --sky-900-rgb: 12 74 110;
+  --sky-950-rgb: 240 249 255;
+  /* green (unused in src/ today; mirrored for safety) */
+  --green-50-rgb: 240 253 244;
+  --green-100-rgb: 20 83 45;
+  --green-200-rgb: 21 128 61;
+  --green-300-rgb: 21 128 61;
+  --green-400-rgb: 21 128 61;
+  --green-500-rgb: 34 197 94;
+  --green-600-rgb: 22 163 74;
+  --green-700-rgb: 21 128 61;
+  --green-800-rgb: 22 101 52;
+  --green-900-rgb: 20 83 45;
+  --green-950-rgb: 240 253 244;
+  /* violet */
+  --violet-50-rgb: 245 243 255;
+  --violet-100-rgb: 91 33 182;
+  --violet-200-rgb: 109 40 217;
+  --violet-300-rgb: 109 40 217;
+  --violet-400-rgb: 124 58 237;
+  --violet-500-rgb: 139 92 246;
+  --violet-600-rgb: 124 58 237;
+  --violet-700-rgb: 109 40 217;
+  --violet-800-rgb: 91 33 182;
+  --violet-900-rgb: 76 29 149;
+  --violet-950-rgb: 245 243 255;
+  /* yellow — 100/500 are unused as classes since the black console pane's
+     search highlight was frozen to literal colors (RecordingsPanel). */
+  --yellow-50-rgb: 254 252 232;
+  --yellow-100-rgb: 133 77 14;
+  --yellow-200-rgb: 161 98 7;
+  --yellow-300-rgb: 161 98 7;
+  --yellow-400-rgb: 202 138 4;
+  --yellow-500-rgb: 234 179 8;
+  --yellow-600-rgb: 202 138 4;
+  --yellow-700-rgb: 161 98 7;
+  --yellow-800-rgb: 133 77 14;
+  --yellow-900-rgb: 254 249 195;
+  --yellow-950-rgb: 254 252 232;
+  /* orange */
+  --orange-50-rgb: 255 247 237;
+  --orange-100-rgb: 124 45 18;
+  --orange-200-rgb: 154 52 18;
+  --orange-300-rgb: 194 65 12;
+  --orange-400-rgb: 194 65 12;
+  --orange-500-rgb: 249 115 22;
+  --orange-600-rgb: 234 88 12;
+  --orange-700-rgb: 194 65 12;
+  --orange-800-rgb: 154 52 18;
+  --orange-900-rgb: 124 45 18;
+  --orange-950-rgb: 255 247 237;
+  /* rose */
+  --rose-50-rgb: 255 241 242;
+  --rose-100-rgb: 136 19 55;
+  --rose-200-rgb: 190 18 60;
+  --rose-300-rgb: 190 18 60;
+  --rose-400-rgb: 190 18 60;
+  --rose-500-rgb: 244 63 94;
+  --rose-600-rgb: 225 29 72;
+  --rose-700-rgb: 190 18 60;
+  --rose-800-rgb: 159 18 57;
+  --rose-900-rgb: 136 19 55;
+  --rose-950-rgb: 255 241 242;
+  /* purple */
+  --purple-50-rgb: 250 245 255;
+  --purple-100-rgb: 88 28 135;
+  --purple-200-rgb: 107 33 168;
+  --purple-300-rgb: 126 34 206;
+  --purple-400-rgb: 126 34 206;
+  --purple-500-rgb: 168 85 247;
+  --purple-600-rgb: 147 51 234;
+  --purple-700-rgb: 126 34 206;
+  --purple-800-rgb: 107 33 168;
+  --purple-900-rgb: 88 28 135;
+  --purple-950-rgb: 250 245 255;
+  /* teal */
+  --teal-50-rgb: 240 253 250;
+  --teal-100-rgb: 19 78 74;
+  --teal-200-rgb: 15 118 110;
+  --teal-300-rgb: 15 118 110;
+  --teal-400-rgb: 15 118 110;
+  --teal-500-rgb: 20 184 166;
+  --teal-600-rgb: 13 148 136;
+  --teal-700-rgb: 15 118 110;
+  --teal-800-rgb: 17 94 89;
+  --teal-900-rgb: 19 78 74;
+  --teal-950-rgb: 240 253 250;
+  /* indigo */
+  --indigo-50-rgb: 238 242 255;
+  --indigo-100-rgb: 55 48 163;
+  --indigo-200-rgb: 67 56 202;
+  --indigo-300-rgb: 67 56 202;
+  --indigo-400-rgb: 67 56 202;
+  --indigo-500-rgb: 99 102 241;
+  --indigo-600-rgb: 79 70 229;
+  --indigo-700-rgb: 67 56 202;
+  --indigo-800-rgb: 55 48 163;
+  --indigo-900-rgb: 49 46 129;
+  --indigo-950-rgb: 238 242 255;
+
+  /* Palette aliases — re-asserted for completeness; they resolve through the
+     Light channels above. */
+  --gray-50: rgb(var(--gray-50-rgb));
+  --gray-100: rgb(var(--gray-100-rgb));
+  --gray-200: rgb(var(--gray-200-rgb));
+  --gray-300: rgb(var(--gray-300-rgb));
+  --gray-400: rgb(var(--gray-400-rgb));
+  --gray-500: rgb(var(--gray-500-rgb));
+  --gray-600: rgb(var(--gray-600-rgb));
+  --gray-700: rgb(var(--gray-700-rgb));
+  --gray-800: rgb(var(--gray-800-rgb));
+  --gray-900: rgb(var(--gray-900-rgb));
+  --gray-950: rgb(var(--gray-950-rgb));
+
+  --blue-200: rgb(var(--blue-200-rgb));
+  --blue-400: rgb(var(--blue-400-rgb));
+  --blue-500: rgb(var(--blue-500-rgb));
+  --blue-600: rgb(var(--blue-600-rgb));
+
+  --emerald-200: rgb(var(--emerald-200-rgb));
+  --emerald-400: rgb(var(--emerald-400-rgb));
+  --emerald-500: rgb(var(--emerald-500-rgb));
+
+  --amber-300: rgb(var(--amber-300-rgb));
+
+  --red-200: rgb(var(--red-200-rgb));
+  --red-400: rgb(var(--red-400-rgb));
+  --red-500: rgb(var(--red-500-rgb));
+
+  --sky-200: rgb(var(--sky-200-rgb));
+  --sky-500: rgb(var(--sky-500-rgb));
+
+  /* Semantic tokens */
+  --bg-app: #f9fafb;
+  --bg-canvas: #f3f4f6;
+  --surface-1: #d7dbe0;
+  --surface-2: #f9fafb;
+  --surface-3: rgb(249 250 251 / 0.95);
+  --overlay: rgb(15 23 42 / 0.4);
+
+  --border-subtle: #d7dbe0;
+  --border-default: #9ca3af;
+  --border-strong: #6b7280;
+  --border-focus: #2563eb;
+  --border-danger: rgb(220 38 38 / 0.7);
+
+  --fg-1: #111827;
+  --fg-2: #374151;
+  --fg-3: #4b5563;
+  --fg-4: #575e69;
+  --fg-mute: #575e69;
+  --fg-on-accent: #ffffff;
+  --fg-on-accent-soft: #1e40af;
+  --fg-on-success-soft: #065f46;
+  --fg-danger-muted: rgb(185 28 28 / 0.9);
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-press: #1e40af;
+  --accent-soft: rgb(37 99 235 / 0.1);
+  --accent-ring: rgb(37 99 235 / 0.4);
+  --primary-action: var(--blue-600);
+  --primary-action-hover: var(--blue-500);
+  --focus-pulse-strong: #374151;
+  --focus-pulse-soft: #9ca3af;
+  --field-bg-alt: #ffffff;
+
+  --focus-border: rgb(37 99 235 / 0.85);
+  --focus-ring: rgb(37 99 235 / 0.85);
+  --border-error: rgb(220 38 38 / 0.9);
+  --focus-ring-error: rgb(220 38 38 / 0.8);
+
+  --status-running-fg: #047857;
+  --status-running-bg: rgb(16 185 129 / 0.15);
+  --status-running-dot: #059669;
+  --status-stopped-fg: #374151;
+  --status-stopped-bg: #e5e7eb;
+  --status-stopped-dot: #6b7280;
+  --status-network-fg: #1d4ed8;
+  --status-network-bg: rgb(59 130 246 / 0.15);
+  --status-network-dot: #2563eb;
+
+  --toast-error-bg: rgb(220 38 38 / 0.08);
+  --toast-error-bd: rgb(220 38 38 / 0.4);
+  --toast-error-fg: #b91c1c;
+  --toast-success-bg: rgb(5 150 105 / 0.08);
+  --toast-success-bd: rgb(5 150 105 / 0.4);
+  --toast-success-fg: #047857;
+  --toast-info-bg: rgb(2 132 199 / 0.08);
+  --toast-info-bd: rgb(2 132 199 / 0.4);
+  --toast-info-fg: #0369a1;
+  --toast-label-fg: rgb(55 65 81 / 0.85);
+
+  --canvas-grid: #d1d5db;
+  --edge-default: #575e69;
+  --edge-label-fg: #374151;
+  --edge-warning: #b45309;
+  --edge-divergent: rgb(220 38 38);
+
+  /* Canvas cards: white card on gray-100 canvas, gray-300 hairline border. */
+  --card-canvas-bg: #ffffff;
+  --card-canvas-bg-hover: #f3f4f6;
+  --card-canvas-border: #d1d5db;
+  --card-canvas-border-hover: #9ca3af;
+  --card-canvas-icon-bg: #e5e7eb;
+  --card-canvas-icon-bg-hover: #d1d5db;
+  --card-canvas-frame-header: #f3f4f6;
+  --card-canvas-name-fg: #111827;
+  --card-canvas-sub-fg: #575e69;
+  --card-canvas-halo: #0284c7;
+
+  --tl-close: #dc2626;
+  --tl-min: #d97706;
+  --tl-max: #047857;
+
+  --running-dot: rgb(4 120 87);
+  --running-dot-halo: rgb(4 120 87 / 0.2);
+
+  --shadow-dialog: 0 25px 50px -12px rgb(15 23 42 / 0.25);
+}
+
+/* #421 Light runtime adjustments. These are color-only overrides for spots
+   that palette channels cannot reach: SvelteFlow's library CSS (its
+   colorMode is pinned to "dark" in TopologyCanvas). Everything else follows
+   the palette channels and semantic tokens. Dark is untouched: every
+   selector here requires [data-theme='light']. */
+[data-theme='light'] .svelte-flow {
+  /* Canvas pane, drag-connection line and rubber-band selection. These are
+     the library's non-suffixed CSS variables, which win over the
+     prop/-default chains regardless of the pinned colorMode. */
+  --xy-background-color: #f3f4f6;
+  --xy-connectionline-stroke: #2563eb;
+  --xy-selection-background-color: rgb(37 99 235 / 0.08);
+  --xy-selection-border: 1px dotted rgb(37 99 235 / 0.9);
+}
+
+/* The "-default" names are set by `.svelte-flow.dark` (colorMode="dark"), so
+   the selector carries the extra class to win the specificity tie. */
+[data-theme='light'] .svelte-flow.dark {
+  --xy-edge-stroke-default: #9ca3af;
+  --xy-edge-stroke-selected-default: #2563eb;
+  --xy-edge-label-background-color-default: #ffffff;
+  --xy-edge-label-color-default: #111827;
+}
+
+/* `hover:text-white` pairs with blue-border hovers on surfaces that become
+   light; in Dark these keep compiling to white (this rule never matches).
+   Static text-white on solid accent buttons (bg-blue-600 etc.) is unaffected. */
+[data-theme='light'] [class*='hover:text-white']:hover {
+  color: #111827;
 }
 
 @layer base {

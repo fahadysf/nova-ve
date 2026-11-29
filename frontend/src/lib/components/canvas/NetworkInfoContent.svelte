@@ -285,6 +285,6 @@
     margin-bottom: 0.25rem;
     font-size: 11px;
     font-weight: 600;
-    color: rgb(156 163 175);
+    color: var(--fg-3);
   }
 </style>

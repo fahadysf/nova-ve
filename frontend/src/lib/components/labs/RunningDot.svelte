@@ -17,8 +17,8 @@
     width: 0.375rem;
     height: 0.375rem;
     border-radius: 9999px;
-    background: rgb(52 211 153); /* emerald-400 */
-    box-shadow: 0 0 0 3px rgb(52 211 153 / 0.15);
+    background: var(--running-dot); /* emerald-400 in Dark, see app.css #421 */
+    box-shadow: 0 0 0 3px var(--running-dot-halo);
     animation: nv-running-breathe 6s ease-in-out infinite;
   }
 

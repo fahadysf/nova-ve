@@ -12,3 +12,4 @@ Hands-on workflows for the things you will do most often as an operator.
 8. [Bridge subnets and DHCP](bridge-dhcp.md) — a subnet and address-only DHCP on an isolated bridge
 9. [Shared networks](shared-networks.md) — one network for nodes in several labs
 10. [Lab lifecycle](lab-lifecycle.md) — start, stop, save, delete
+11. [Appearance themes](appearance.md) — Dark/Light presets and saved themes (per browser)

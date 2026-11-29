@@ -6,6 +6,7 @@
   import { Handle, Position } from '@xyflow/svelte';
   import { Container, Info, Play, Router, Server, Square } from 'lucide-svelte';
   import PortLayer from './PortLayer.svelte';
+  import { NODE_GLYPHS, type NodeGlyph } from '$lib/services/nodeIcons';
   import { infoPanels } from '$lib/stores/infoPanels';
   import { dragLinkStore } from '$lib/stores/dragLink';
   import type { NodeInterface, PortPosition } from '$lib/types';
@@ -15,6 +16,8 @@
   export let data: {
     label: string;
     iconSources?: string[];
+    /** Theme fallback glyph (#421); absent → the type glyph as before. */
+    fallbackGlyph?: string;
     status?: number;
     transientStatus?: 'starting' | 'stopping';
     onLifecycleAction?: (nodeId: number, action: 'start' | 'stop') => void;
@@ -57,6 +60,9 @@
   // no type/template text on the node face.
   const typeIcons = { docker: Container, iol: Router, dynamips: Router } as const;
   $: typeIcon = (data.type && typeIcons[data.type as keyof typeof typeIcons]) || Server;
+  // #421: the active theme resolves one fallback glyph per node (pack or
+  // template choice); it replaces only the artwork inside the icon box.
+  $: fallbackGlyph = NODE_GLYPHS[data.fallbackGlyph as NodeGlyph] ?? typeIcon;
 
   let failedIconSources = new Set<string>();
   let loadedIconSource: string | undefined;
@@ -76,12 +82,13 @@
   // #274: run-state outline on the icon container, in addition to the
   // status dot. Ring colors track the dot palette (amber-300 transient,
   // emerald-400 running, gray-500 stopped); box-shadow keeps the card's
-  // layout and hit area untouched.
+  // layout and hit area untouched. #421: the ring reads the palette
+  // variables so it follows the active theme like the dot does.
   $: iconStateRing = transitioning
-    ? 'shadow-[0_0_0_2px_#fcd34d]'
+    ? 'shadow-[0_0_0_2px_rgb(var(--amber-300-rgb))]'
     : running
-      ? 'shadow-[0_0_0_2px_#34d399]'
-      : 'shadow-[0_0_0_2px_#6b7280]';
+      ? 'shadow-[0_0_0_2px_rgb(var(--emerald-400-rgb))]'
+      : 'shadow-[0_0_0_2px_rgb(var(--gray-500-rgb))]';
 </script>
 
 <div
@@ -120,7 +127,7 @@
         {/key}
       {/if}
       {#if !iconSource || loadedIconSource !== iconSource}
-        <svelte:component this={typeIcon} class="h-6 w-6" />
+        <svelte:component this={fallbackGlyph} class="h-6 w-6" />
       {/if}
     </div>
     <div class="flex min-w-0 flex-col justify-center leading-tight">

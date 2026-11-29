@@ -22,12 +22,12 @@
     >
       <div class="flex items-start justify-between gap-3">
         <div class="min-w-0">
-          <div class="text-[10px] uppercase tracking-[0.22em] text-white/70">{labelByKind[toast.kind]}</div>
+          <div class="text-[10px] uppercase tracking-[0.22em] text-[color:var(--toast-label-fg)]">{labelByKind[toast.kind]}</div>
           <p class="mt-2 text-sm leading-5">{toast.message}</p>
         </div>
         <button
           type="button"
-          class="shrink-0 text-[10px] uppercase tracking-[0.22em] text-white/70 transition hover:text-white"
+          class="shrink-0 text-[10px] uppercase tracking-[0.22em] text-[color:var(--toast-label-fg)] transition hover:text-white"
           on:click={() => toastStore.remove(toast.id)}
         >
           Close

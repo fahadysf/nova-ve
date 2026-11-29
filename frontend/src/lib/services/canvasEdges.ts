@@ -210,7 +210,7 @@ export function deriveEdges(
     const dstIface = dstLink.from?.interface_index;
     const widthValue = parseInt(a.width ?? '1', 10);
     const strokeWidth = Number.isFinite(widthValue) && widthValue > 0 ? widthValue : 1;
-    const strokeColor = a.color && a.color.length > 0 ? a.color : '#9ca3af';
+    const strokeColor = a.color && a.color.length > 0 ? a.color : 'var(--edge-default)';
     edges.push({
       id: `pair:net${networkId}`,
       source: `node${srcNode}`,
@@ -221,7 +221,7 @@ export function deriveEdges(
       animated: false,
       label: a.label && a.label.length > 0 ? a.label : undefined,
       style: `stroke: ${strokeColor}; stroke-width: ${strokeWidth}px;`,
-      labelStyle: 'fill: #d1d5db; font-size: 10px; font-family: var(--font-mono);',
+      labelStyle: 'fill: var(--edge-label-fg); font-size: 10px; font-family: var(--font-mono);',
       data: {
         style_override: a.style_override ?? null,
         default_style: defaultStyle,
@@ -272,7 +272,7 @@ export function deriveEdges(
 
     const widthValue = parseInt(link.width ?? '1', 10);
     const strokeWidth = Number.isFinite(widthValue) && widthValue > 0 ? widthValue : 1;
-    const strokeColor = link.color && link.color.length > 0 ? link.color : '#9ca3af';
+    const strokeColor = link.color && link.color.length > 0 ? link.color : 'var(--edge-default)';
 
     // US-404: divergent overlay — declared but kernel has no matching veth/TAP.
     // Decoration comes from the divergentByLinkId param (never from Link itself).
@@ -291,9 +291,9 @@ export function deriveEdges(
 
     let edgeStyle: string;
     if (isDivergent) {
-      edgeStyle = 'stroke: #f87171; stroke-dasharray: 2 2; opacity: 0.7;';
+      edgeStyle = 'stroke: var(--edge-divergent); stroke-dasharray: 2 2; opacity: 0.7;';
     } else if (isOrphanImplicit) {
-      edgeStyle = 'stroke: #fbbf24; stroke-dasharray: 4 3; opacity: 0.85;';
+      edgeStyle = 'stroke: var(--edge-warning); stroke-dasharray: 4 3; opacity: 0.85;';
     } else {
       edgeStyle = `stroke: ${strokeColor}; stroke-width: ${strokeWidth}px;`;
     }
@@ -308,7 +308,7 @@ export function deriveEdges(
       animated: false,
       label: link.label && link.label.length > 0 ? link.label : undefined,
       style: edgeStyle,
-      labelStyle: 'fill: #d1d5db; font-size: 10px; font-family: var(--font-mono);',
+      labelStyle: 'fill: var(--edge-label-fg); font-size: 10px; font-family: var(--font-mono);',
       data: {
         style_override: link.style_override ?? null,
         default_style: defaultStyle,

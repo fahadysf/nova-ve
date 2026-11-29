@@ -174,7 +174,7 @@ describe('canvasEdges.deriveEdges — overlay branches (US-403 / US-404)', () =>
     );
     expect(edges).toHaveLength(1);
     const edge = edges[0];
-    expect(edge.style).toContain('stroke: #f87171');
+    expect(edge.style).toContain('stroke: var(--edge-divergent)');
     expect(edge.style).toContain('stroke-dasharray: 2 2');
     expect(edge.style).toContain('opacity: 0.7');
     const data = edge.data as { divergent?: boolean; last_checked?: string | null };
@@ -185,7 +185,7 @@ describe('canvasEdges.deriveEdges — overlay branches (US-403 / US-404)', () =>
   it('plain links (no divergent entry) keep the default stroke', () => {
     const edges = deriveEdges(ALPINE_DEMO_LINKS, { link_style: 'orthogonal' });
     for (const edge of edges) {
-      expect(edge.style).toContain('stroke: #9ca3af');
+      expect(edge.style).toContain('stroke: var(--edge-default)');
       expect(edge.style).not.toContain('stroke-dasharray');
     }
   });
@@ -367,7 +367,7 @@ describe('canvasEdges.deriveEdges — implicit-bridge collapse and orphan', () =
     expect(edges).toHaveLength(1);
     expect(edges[0].id).toBe('link:lnk_orphan');
     expect(edges[0].target).toBe('network7');
-    expect(edges[0].style).toContain('#fbbf24');
+    expect(edges[0].style).toContain('stroke: var(--edge-warning)');
     expect(edges[0].style).toContain('stroke-dasharray');
     const data = edges[0].data as { orphan_implicit?: boolean };
     expect(data.orphan_implicit).toBe(true);

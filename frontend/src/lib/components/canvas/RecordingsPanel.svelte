@@ -29,7 +29,7 @@
     in_progress: boolean;
   }
 
-  const buttonClass = 'inline-flex items-center gap-1.5 rounded-md border border-gray-700 px-2 py-1 text-xs text-gray-300 hover:border-blue-500 hover:text-white aria-pressed:border-blue-500 aria-pressed:bg-blue-500/15 aria-pressed:text-white disabled:opacity-40';
+  const buttonClass = 'inline-flex items-center gap-1.5 rounded-md border border-gray-700 px-2 py-1 text-xs text-gray-300 hover:border-blue-500 hover:text-white aria-pressed:border-blue-500 aria-pressed:bg-blue-500/15 aria-pressed:text-[color:var(--fg-on-accent-soft)] disabled:opacity-40';
   let dialog: HTMLDialogElement;
   let closeButton: HTMLButtonElement;
   let deleteDialog: HTMLDialogElement;
@@ -409,7 +409,7 @@
               {:else}
                 <pre class="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-gray-300">{#each segments as segment}{#if segment.matchIndex >= 0}<mark
                           data-current-match={segment.matchIndex === currentMatch ? '' : undefined}
-                          class={segment.matchIndex === currentMatch ? 'bg-blue-500/60 text-white' : 'bg-yellow-500/30 text-yellow-100'}
+                          class={segment.matchIndex === currentMatch ? 'bg-[rgb(59_130_246_/_0.6)] text-white' : 'bg-[rgb(234_179_8_/_0.3)] text-[#fef9c3]'}
                         >{segment.text}</mark>{:else}{segment.text}{/if}{/each}</pre>
               {/if}
             </div>

@@ -9,6 +9,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
+  import AppearanceSettings from '$lib/components/profile/AppearanceSettings.svelte';
   import { apiRequest } from '$lib/api';
   import { authStore } from '$lib/stores/session';
   import { toastStore } from '$lib/stores/toasts';
@@ -111,7 +112,7 @@
             <button
               type="submit"
               disabled={saving}
-              class="rounded-lg bg-blue-600 px-4 py-2 text-[12px] font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
+              class="rounded-lg bg-[var(--primary-action)] px-4 py-2 text-[12px] font-medium text-white transition hover:bg-[var(--primary-action-hover)] disabled:opacity-50"
               data-testid="profile-save"
             >
               {saving ? 'Saving…' : 'Save profile'}
@@ -161,5 +162,8 @@
         Loading profile…
       </div>
     {/if}
+
+    <!-- #421: per-browser appearance themes; independent of the profile load. -->
+    <AppearanceSettings />
   </div>
 </div>

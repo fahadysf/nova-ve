@@ -175,7 +175,7 @@
         >Cancel</button>
         <button
           type="submit"
-          class={`rounded-lg px-4 py-2 text-xs font-medium text-white disabled:opacity-60 ${action.kind === 'remove' ? 'bg-red-600 hover:bg-red-500' : 'bg-blue-600 hover:bg-blue-500'}`}
+          class={`rounded-lg px-4 py-2 text-xs font-medium text-white disabled:opacity-60 ${action.kind === 'remove' ? 'bg-red-600 hover:bg-red-500' : 'bg-[var(--primary-action)] hover:bg-[var(--primary-action-hover)]'}`}
           disabled={busy || !valid}
         >{busy ? 'Working…' : confirmLabel}</button>
       </div>
