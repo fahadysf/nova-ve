@@ -43,3 +43,14 @@ Mouse near a link line and it boldens within ~3 px of the path. The wider hit ar
 - Press **Delete** or right-click → **Delete Link**.
 
 The canvas cascades: the link is removed from the lab JSON, the interface is detached from the bridge at runtime, and any orphan runtime attachment is auto-healed on the next link change (so you do not have to chase ghost attachments by hand).
+
+## Capturing packets on an interface
+
+There is no canvas control for this yet; the API takes a bounded capture of one running node interface and returns it as a PCAP file:
+
+```bash
+curl -b cookie-jar -o capture.pcap -D capture-headers.txt -X POST \
+  "http://localhost/api/labs/<lab>.json/nodes/<node-id>/interfaces/<index>/capture?duration_s=10"
+```
+
+The node must be running, and only TAP-backed interfaces (QEMU, IOL, Dynamips) can be captured. The limits are `duration_s` (default 10, at most 60 seconds), `max_bytes` (default 8 MiB, at most 16 MiB), `max_packets` (default 10,000, at most 100,000) and `snaplen` (default 65,535); an out-of-range value is refused with status 400. The capture is held in memory, a host runs two at a time, and the response headers `X-Capture-Stop-Reason` and `X-Capture-Packets` say why it ended and how many packets it holds.

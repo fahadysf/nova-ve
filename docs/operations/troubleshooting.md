@@ -43,6 +43,7 @@ sudo bash /var/lib/nova-ve/nova-ve-git/deploy/scripts/smoke-check.sh
 | Network name collision (HTTP 409 on create) | A network with the same display name already exists in the lab. | Pick a different name — the canvas's smart default auto-skips collisions. |
 | Lab editor hangs while loading | Backend WebSocket failed to upgrade. | Check Caddy is forwarding `/ws/*` and that `nova-ve-backend` is reachable on `127.0.0.1:8000`. |
 | No "Run snippet" action on a console | Snippets disabled on the instance, the template has no `console_snippets` allowlist, the definition does not apply to the image, or the user lacks HTML5 console access. | Check `NOVA_VE_CONSOLE_SNIPPETS_ENABLED`, then the template's Console snippets list under Library → Images & Templates. |
+| A cluster host shows unreachable, or its consoles drop | The agent on that host is down or being upgraded. | On the host, `journalctl -u nova-ve-agent`; in **System → Cluster** use **Retry checks**. See [Multi-host clusters](../development/cluster.md). |
 | Snippet refused: "not at an idle command prompt" | The console has a half-typed command line or has not shown a prompt yet. | Press Enter at the console so the prompt shows on its own, then start again. See [Console snippets](../user-guides/console-snippets.md). |
 
 ## Console proxy diagnostics

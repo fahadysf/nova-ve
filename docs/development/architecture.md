@@ -62,7 +62,10 @@ The FastAPI backend is the only writer to lab JSON. The frontend treats the lab 
 | `caddy` | systemd unit | caddy user | CAP_NET_BIND_SERVICE for ports 80/443 |
 | `nova-ve-net.py` (privileged helper) | invoked per call | root (via sudoers fragment) | Bridge / veth / TAP create-and-attach, NAT-Cloud and bridge DHCP |
 | `guacd` + `guacamole` + `guacdb` | Docker compose | Docker | Console proxy |
+| `nova-ve-agent` (compute hosts only) | systemd unit, installed by `install-agent.sh` | `nova-ve` service user (unprivileged) | Runs nodes on an enrolled compute host; answers only the controller, over TLS with the controller's client certificate |
 | QEMU / Docker children | per-node | service user or root depending on runtime path | Per-process; cleaned up on node stop |
+
+In a multi-host cluster the controller keeps the database, the lab files and the cluster registry, and each enrolled compute host runs an agent that starts and stops the nodes placed on it. The controller reaches the agent API on TCP 7443 and the console tunnel on 7444; hosts join lab networks over VXLAN (UDP 4789). Node disks stay on the host that runs the node, and base images are copied to a host on first use. See [Multi-host clusters](cluster.md).
 
 ## Key contracts
 

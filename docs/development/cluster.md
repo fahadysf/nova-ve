@@ -6,12 +6,13 @@ standalone installation needs no cluster setup and behaves as before.
 ## Adding a host
 
 1. Upgrade the controller and run `alembic upgrade head`.
-2. As an administrator, create an enrollment command
-   (`POST /api/cluster/enrollment`). It is valid once and for 15 minutes.
+2. As an administrator, create an enrollment command: in **System → Cluster**
+   choose **Add host**, optionally name the host, and copy the command (or
+   call `POST /api/cluster/enrollment`). It is valid once and for 15 minutes.
 3. On the new host, from a checkout of the same release, run that command. It
    installs the compute agent and joins the controller.
-4. Check readiness in the host list. `POST /api/cluster/hosts/{id}/check`
-   repeats the checks.
+4. Check readiness in the host list (**System → Cluster**). **Retry checks**
+   (`POST /api/cluster/hosts/{id}/check`) repeats the checks.
 
 Requirements:
 
@@ -83,7 +84,8 @@ conflict and left alone.
 
 ## Maintenance
 
-Drain a host to stop new placements; the response lists running nodes, stored
+Drain a host (**Drain** in **System → Cluster**, or
+`POST /api/cluster/hosts/{id}/drain`) to stop new placements; the response lists running nodes, stored
 node disks and dependent networks. A host can be removed once all three are
 empty.
 
@@ -92,7 +94,9 @@ host is unreachable or no longer knows it (for example after the agent's data
 directory was reset). Nothing then proves the runtime stopped, so the node
 cannot be started elsewhere or deleted. Bring the host back with its data to
 resolve it. If that is impossible, keep the host drained: this release has no
-way to retire it.
+way to retire it. **Resume** (`POST /api/cluster/hosts/{id}/resume`) makes a
+drained host eligible again, and **Remove host** removes one with no
+dependencies.
 
 Removing a host does not contact it. Disable the `nova-ve-agent` service on a
 removed machine.

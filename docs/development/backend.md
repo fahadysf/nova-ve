@@ -41,6 +41,8 @@ Each module under `routers/` mounts an `APIRouter` at a path prefix:
 | `users.py` | `/api/users` | User CRUD. Listing, creating and deleting are administrator-only; a signed-in user may read and update their own profile (limited fields). |
 | `folders.py` | `/api/folders` | Lab folder hierarchy. Listing entries carry an `owner`: a top-level `/<user>` folder is owned by that user (children inherit), `/Shared` by all users (`*`), `Running`/`Users` by `system`; labs report their stored owner. Each listed lab also carries `nodes_running`, read from the runtime registry — updated at once on start/stop, and pruned of workloads that die on their own by the node heartbeat within one interval (after its 30 s post-start/stop window if it dies that soon) — and the Labs browser derives its virtual `Running` folder and running indicators from it. |
 | `labs.py` | `/api/labs` | Lab CRUD (delete and move under `/api/labs/_/`), metadata, topology and layout, node CRUD and lifecycle, interfaces, consoles, node logs, QEMU command preview, node catalog, IOL snapshots, and the legacy network `PUT`. |
+| `lab_build.py` | `/api/labs` | The one-operation lab build: `POST /api/labs/build` validates or creates a complete lab design (#439). |
+| `capture.py` | `/api/labs` | Bounded packet capture of one running node interface (PCAP download) and the cross-host view of a lab's networks (#436). Included before `labs.py`. |
 | `recordings.py` | `/api/labs` | Console session recordings: per-node recording status and control, lab recording list, delete, and cast / log / text downloads. Included before `labs.py`, like `snippets.py`. |
 | `links.py` | `/api/labs/{lab}/links` | Link list / create / delete / patch. |
 | `networks.py` | `/api/labs/{lab}/networks` | Network list / create / patch / delete, configuration validators, the live info panel, sharing, and runtime bridge reconciliation. Included before `labs.py`, so its handlers serve the verbs that `labs.py` also declares. |
@@ -51,6 +53,7 @@ Each module under `routers/` mounts an `APIRouter` at a path prefix:
 | `library.py` | `/api/library` | Image, template and icon library; administrator-only except listing icons. |
 | `snippet_library.py` | `/api/library/snippets` | Console snippet definition library: list, view, create, edit, delete, import, export (#429). Administrator-only. |
 | `snippets.py` | `/api/labs` | Console snippets per lab (#429): what a node's attached console may run, command preview, start/cancel of a run, run history and capture downloads. Included before `labs.py`, like `recordings.py`. |
+| `cluster.py` | `/api/cluster` | Multi-host clusters (#436): compute-host enrollment, inventory, readiness checks, drain / resume, removal, placement options and cluster status. |
 | `manage.py` | `/api/manage/labs`, `/api/manage/nodes` | Lab management views: lab instances, lab-wide stop / wipe (administrators), cross-lab node inventory (administrators). |
 | `ws.py` | `/ws` | WebSocket event stream for labs (`/ws/labs/{lab_path}`); not part of the OpenAPI spec. |
 
@@ -96,6 +99,9 @@ Each service owns one concern. Routers stay thin and delegate everywhere:
 | `ws_hub` | WebSocket fan-out — subscribe-by-lab, broadcast runtime events. |
 | `snippet_definitions` | Strict YAML schema, typed variables and one-pass command rendering for console snippet definitions (#429). No I/O. |
 | `snippet_library` | Definition library storage (#429): shipped read-only definitions, custom ones written atomically owner-only, import/export. |
+| `cluster/` | Multi-host clusters (#436): the controller's registry of hosts and placements, orchestration (enrollment, placement, dispatch, reconciliation), host health and capacity rules, cross-host networks, console relays, artifact (image and template) transfer, PKI, and the compute agent's API. |
+| `lab_build_store` / `lab_build_nodes` / `lab_build_wiring` | The one-operation lab build (#439): nodes, paired appliances, networks and links assembled in a new lab's working copy and published at one point. |
+| `interface_capture` | Bounded packet capture of one node interface through the privileged capture helper (#436). |
 | `console_snippets` | Console snippet runs (#429): eligibility, arming from an idle prompt, step execution and capture on the caller's attached relay, durable run history. |
 
 ## EVE-NG importer

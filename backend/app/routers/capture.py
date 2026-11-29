@@ -37,6 +37,17 @@ def _fail(status: int, reason: str, message: str) -> JSONResponse:
     "/{lab_path:path}/nodes/{node_id}/interfaces/{interface_index}/capture",
     dependencies=[LAB_ACCESS],
     summary="Capture packets on one node interface and download the PCAP",
+    description=(
+        "The node must be running; its host interface is resolved from the live "
+        "runtime record. TAP-backed interfaces only (QEMU, IOL, Dynamips). Query "
+        "limits with default, minimum and maximum: `duration_s` 10 / 1 / 60, "
+        "`max_bytes` 8388608 / 4096 / 16777216, `max_packets` 10000 / 1 / "
+        "100000, `snaplen` 65535 / 64 / 65535; an out-of-range value is refused "
+        "with status 400. The capture is held in memory (no file is written) and "
+        "a host runs at most two captures at once. `X-Capture-Stop-Reason` and "
+        "`X-Capture-Packets` in the response say why it ended and how many "
+        "packets it holds."
+    ),
     response_class=Response,
 )
 async def capture(

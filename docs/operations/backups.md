@@ -10,6 +10,7 @@ A working nova-ve install carries state in several places. A complete backup cap
 | `/var/lib/nova-ve/tmp/` | Node disks: each node's qcow2 overlay (and IOL / Dynamips NVRAM), where everything a node wrote lives | After configuration changes; copy with the nodes stopped |
 | `/var/lib/nova-ve/iourc/` | System IOURC license file for IOL nodes | After installation |
 | `/var/lib/nova-ve/system-settings.json` | Settings edited in **System → Settings** | After every settings change |
+| `/var/lib/nova-ve/cluster/` | The controller's certificate authority and cluster state for enrolled compute hosts | After installation and after enrolling a host; not recreated once hosts are enrolled |
 | `/var/lib/nova-ve/templates/` | Vendor-converted templates from the EVE-NG importer + any hand-authored templates | After every importer run; otherwise rarely changes |
 | `/var/lib/nova-ve/snippets/` | Custom console snippet definitions (#429) | After every definition change |
 | `/var/lib/nova-ve/images/` | Vendor boot disks (qcow2 / .image / .bin / Docker markers) | Once per major import; large but mostly static |
@@ -30,6 +31,7 @@ sudo rsync -a --delete \
   /var/lib/nova-ve/snippets/ \
   /var/lib/nova-ve/iourc/ \
   /var/lib/nova-ve/system-settings.json \
+  /var/lib/nova-ve/cluster/ \
   /etc/nova-ve/ \
   /backup/dest/nova-ve-state/
 ```
@@ -65,10 +67,10 @@ sudo rsync -a --delete \
 On a freshly-provisioned target host:
 
 1. Run `install.sh` to lay down the runtime, services, and a clean `/var/lib/nova-ve/` tree.
-2. `sudo rsync` your state backup back onto `/var/lib/nova-ve/labs/`, `/var/lib/nova-ve/templates/`, `/var/lib/nova-ve/snippets/`, `/var/lib/nova-ve/iourc/`, `/var/lib/nova-ve/system-settings.json` and `/etc/nova-ve/`, and — if you kept it — the node disk backup back onto `/var/lib/nova-ve/tmp/` before any node is started.
+2. `sudo rsync` your state backup back onto `/var/lib/nova-ve/labs/`, `/var/lib/nova-ve/templates/`, `/var/lib/nova-ve/snippets/`, `/var/lib/nova-ve/iourc/`, `/var/lib/nova-ve/system-settings.json`, `/var/lib/nova-ve/cluster/` and `/etc/nova-ve/`, and — if you kept it — the node disk backup back onto `/var/lib/nova-ve/tmp/` before any node is started.
 3. Restore ownership: files copied back as root are not writable by the service user. Give `system-settings.json` the same owner when it exists.
    ```bash
-   sudo chown -R nova-ve:nova-ve /var/lib/nova-ve/labs /var/lib/nova-ve/templates /var/lib/nova-ve/snippets /var/lib/nova-ve/tmp /var/lib/nova-ve/iourc
+   sudo chown -R nova-ve:nova-ve /var/lib/nova-ve/labs /var/lib/nova-ve/templates /var/lib/nova-ve/snippets /var/lib/nova-ve/tmp /var/lib/nova-ve/iourc /var/lib/nova-ve/cluster
    ```
 4. Re-import the Postgres dump:
    ```bash

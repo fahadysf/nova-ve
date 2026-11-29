@@ -14,8 +14,17 @@ Project-specific terms, in alphabetical order.
 **Canvas**
 :   The drag-pannable Svelte Flow editor surface in the lab UI.
 
+**Cluster**
+:   One controller plus up to two enrolled compute hosts that run lab nodes. A standalone installation is not a cluster and needs no setup. See [Multi-host clusters](../development/cluster.md).
+
+**Compute host**
+:   A host enrolled with the controller on which nodes run. The controller's own host is also a compute host.
+
 **Console**
 :   An HTML5 terminal pane backed by Apache Guacamole. Tabbed or floating layout, chosen from the top bar.
+
+**Controller**
+:   The nova-ve instance that owns the database, the lab files and, in a cluster, the placement of nodes on compute hosts.
 
 **Display name**
 :   The human-friendly name shown on the canvas (e.g. `mgmt-net`). nova-ve enforces uniqueness on display names within a lab — duplicate creates return HTTP 409.

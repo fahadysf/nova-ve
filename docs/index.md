@@ -35,7 +35,7 @@ Join the official Telegram channel for Nova-VE updates and discussion:
 
 ## What is nova-ve?
 
-nova-ve emulates a network of virtual devices (routers, switches, firewalls, hosts) on a single Linux host. Devices run as QEMU/KVM VMs, Docker containers, Cisco IOL instances or Dynamips routers. Networks between devices are Linux bridges, optionally with their own subnet and DHCP, NAT-Cloud networks with outbound access, host bridges, or networks shared between labs. The web UI gives you a topology editor that wires devices together, plus HTML5 consoles for each running device.
+nova-ve emulates a network of virtual devices (routers, switches, firewalls, hosts) on a single Linux host or across a small cluster of hosts. Devices run as QEMU/KVM VMs, Docker containers, Cisco IOL instances or Dynamips routers. Networks between devices are Linux bridges, optionally with their own subnet and DHCP, NAT-Cloud networks with outbound access, host bridges, or networks shared between labs. The web UI gives you a topology editor that wires devices together, plus HTML5 consoles for each running device.
 
 | Layer | Technology |
 |-------|-----------|

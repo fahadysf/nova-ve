@@ -74,6 +74,10 @@ To try or work on the web UI without a lab host, run the bundled Docker sandbox 
 
 For development workflows (running the backend with `--reload`, the frontend dev server, or a Rancher Desktop loop on macOS), see the [Deployment contract](docs/development/deployment-contract.md) and the helper scripts in [`deploy/scripts/`](deploy/scripts/).
 
+### Multi-host clusters
+
+A standalone install needs no cluster setup. To run labs across machines, enroll compute hosts with the controller (up to two besides the controller) through **System → Cluster**. See [Multi-host clusters](docs/development/cluster.md).
+
 ### Console recording retention
 
 Saved telnet console recordings are kept until manually deleted by default.

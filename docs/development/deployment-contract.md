@@ -14,7 +14,7 @@ Out of scope for this phase:
 
 - `.deb` packaging or apt repository publication
 - OVA/golden-image distribution
-- HA/cluster behavior
+- automatic failover between controller hosts (multi-host clusters with one controller are supported; see [Multi-host clusters](cluster.md))
 - non-Ubuntu hosts
 
 ## Production Topology
@@ -48,6 +48,7 @@ No `nova-ve-frontend.service` exists in this lane because the frontend is served
 - Guacamole webapp bind: `127.0.0.1:8081`
 - Guacamole database bind: `127.0.0.1:5433`
 - `guacd`: Docker-internal port `4822`
+- Cluster agent, on compute hosts only: TCP `7443` (agent API) and `7444` (console tunnel), both reachable from the controller and client-certificate authenticated; UDP `4789` (VXLAN) between hosts
 
 Route ownership:
 
@@ -133,7 +134,8 @@ The backend reads its environment file, `/etc/nova-ve/backend.env`, which the
 provisioner generates from `deploy/env/backend.env.example`. The `NOVA_VE_KSM_*`
 knobs are the exception: the KSM tuner script reads them from
 `/etc/nova-ve/nova-ve.env`. All values have safe defaults; set them only when an
-operator has a specific reason to deviate.
+operator has a specific reason to deviate. The `CLUSTER_*` settings of a multi-host
+installation are listed in [Multi-host clusters](cluster.md).
 
 | Variable | Default | Range | Effect |
 | --- | --- | --- | --- |

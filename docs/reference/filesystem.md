@@ -27,6 +27,7 @@ Standard locations for application state, configuration, and installed component
 | `/var/lib/nova-ve/labs/.recordings/<lab>.json/<lab id>/` | `nova-ve` service user | 0700 | Storage that travels with a lab file: session recordings (`<node id>/*.cast`, `*.log`) and console snippet runs (`snippets/<run id>/run.meta` plus one `.txt` per capture). Keyed by lab id, so a lab created later under the same file name does not inherit it. Never served from the filesystem; readable only through the recordings and snippets APIs. |
 | `/var/lib/nova-ve/www/` | `nova-ve` service user | 0755 | SvelteKit static build, served by Caddy. |
 | `/var/lib/nova-ve/import-manifest.json` | root | 0644 | Last EVE-NG importer run summary. |
+| `/var/lib/nova-ve/cluster/` | `nova-ve` service user | 0700 | Controller certificate authority and cluster state for enrolled compute hosts. Not recreated once hosts are enrolled; include it in backups. |
 | `/run/nova-ve/dnsmasq/<bridge>/` | root | 0755 | DHCP server state for a NAT-Cloud or bridge network. The helper writes `dnsmasq.conf` and a one-time legacy lease copy; dnsmasq writes `dnsmasq.pid` and `leases`, which the backend reads. The tree is recreated on start and its leases do not survive a reboot because `/run` is tmpfs. |
 
 ## Console terminal fonts
@@ -71,6 +72,7 @@ Standard locations for application state, configuration, and installed component
 | `/opt/nova-ve/bin/nova-ve-marker.sh` | root | 0755 | Writes the Bridge-Cloud install-flow marker atomically; sourced by the provision script and the post-boot service. |
 | `/opt/nova-ve/bin/nova-ve-bridge-cloud.sh` | root | 0755 | Bridge-Cloud install phase that runs once after the reboot: generates and applies the netplan and verifies outbound reachability. |
 | `/opt/nova-ve/bin/nova-ve-bridge-cloud-learning.sh` | root | 0755 | Disables MAC learning on the uplink of every Bridge-Cloud bridge (post-boot service). |
+| `/opt/nova-ve/bin/nova-ve-capture.py` | root | 0755 | Privileged packet-capture helper; writes the PCAP to stdout, never to a file. |
 | `/opt/nova-ve/qemu/<version>/` | root | 0755 | Side-by-side QEMU builds for per-node QEMU version selection (installed by `install.sh` from the `nova-ve-qemu` pack; optional). |
 
 ## What you can safely move

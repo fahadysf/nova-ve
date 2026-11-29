@@ -10,7 +10,7 @@ frontend/
 │   ├── routes/
 │   │   ├── labs/[...id]/+page.svelte    # The lab editor — top bar, canvas, console workspace
 │   │   └── (shell)/                     # App-shell routes (top bar + left nav): labs, manage/{labs,nodes,users},
-│   │                                   #   library/{images,icons,snippets}, system/{status,logs,settings}, profile, admin/docker-images
+│   │                                   #   library/{images,icons,snippets}, system/{status,logs,settings,cluster}, profile, admin/docker-images
 │   └── lib/
 │       ├── api.ts                       # Typed wrappers over the backend REST API
 │       ├── components/

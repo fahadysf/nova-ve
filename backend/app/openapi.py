@@ -124,7 +124,10 @@ OPENAPI_TAGS: list[Dict[str, Any]] = [
             "URL-encoded relative paths: administrators address labs from the "
             "labs root, other users relative to their assigned folder, and the "
             "top-level `Shared` folder is writable by every signed-in user. "
-            "Lab delete and move use the `/api/labs/_/` prefix."
+            "Lab delete and move use the `/api/labs/_/` prefix. Also holds "
+            "the one-operation lab build (`POST /api/labs/build`), a bounded "
+            "packet capture of one running node interface (PCAP download) "
+            "and the cross-host view of a lab's networks."
         ),
     },
     {
@@ -296,7 +299,8 @@ COMMON_RESPONSES: Dict[int | str, Dict[str, Any]] = {
 # this product-focused and generic — no deployment-specific details.
 DESCRIPTION = f"""
 nova-ve is a network-emulation platform that runs labs of interconnected
-virtual nodes (QEMU, Docker, IOL and Dynamips) on a single Linux host.
+virtual nodes (QEMU, Docker, IOL and Dynamips) on a single Linux host or,
+in a multi-host installation, on enrolled compute hosts (see `cluster`).
 
 This backend exposes the REST + WebSocket API the web UI consumes. The
 same API is suitable for scripted lab provisioning, CI integration,

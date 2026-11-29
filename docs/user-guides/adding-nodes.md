@@ -20,6 +20,8 @@ Templates pre-fill all the bits a runtime needs (image path, CPU, RAM, NIC count
 3. Pick a template from the dropdown, then set the name prefix, how many nodes to add, and the placement grid.
 4. Confirm — the nodes appear on the canvas.
 
+On a multi-host installation the node editor also has a **Compute host** selector: **Automatic** lets nova-ve pick a host with capacity, or choose one. A node whose disks are on a host stays on that host until it is wiped. See [Multi-host clusters](../development/cluster.md).
+
 ## Canvas icons
 
 Every template already has a built-in icon. The
