@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 
 import pytest
 from sqlalchemy import select
@@ -17,7 +18,7 @@ from app.services.cluster import networks
 from app.services.cluster.agent_core import AgentCore
 from app.services.cluster.protocol import ClusterError, enrollment_proof, token_key
 from app.services.cluster.registry import cluster_registry
-from app.services.cluster.service import cluster_service
+from app.services.cluster.service import StartView, cluster_service
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.resource_quota import ResourceQuotaContext
 from tests.cluster_fakes import (  # noqa: F401 - fixture
@@ -169,6 +170,81 @@ def test_unreachable_host_never_gets_a_second_copy(cluster_env):
     run(cluster_env, scenario)
 
 
+def test_start_releases_lab_and_quota_locks_before_slow_work(cluster_env, monkeypatch):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        locked, events = [], []
+
+        @asynccontextmanager
+        async def admission():
+            locked.append(True)
+
+            def assign(host_id):
+                # The reservation is already committed when the file is written.
+                events.append((cluster_registry.get(*KEY)["state"], host_id))
+
+            try:
+                yield StartView(lab, "demo.json", None, assign)
+            finally:
+                locked.pop()
+
+        async def slow(host_id, node_data, publish):
+            row = await db.get(ClusterPlacement, KEY)
+            events.append((bool(locked), row.state, cluster_service.is_starting(*KEY)))
+            # Deletion must not interleave with the unlocked part of a start.
+            await refused(cluster_service.exclusive(LAB_ID, [1]).__aenter__(), "operation_pending")
+
+        monkeypatch.setattr(cluster_service, "_transfer", slow)
+        await cluster_service.start_node(
+            db, lab, 1, lab_path="demo.json", quota=None, admission=admission
+        )
+        assert events == [("reserved", peer), (False, "reserved", True)]
+
+    run(cluster_env, scenario)
+
+
+@pytest.mark.parametrize("change", ["stop", "delete_node", "edit"])
+def test_a_start_is_not_dispatched_after_the_node_changed_during_transfer(
+    cluster_env, monkeypatch, change,
+):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+
+        async def interfere(*_args):
+            if change == "stop":
+                NodeRuntimeService().stop_node(lab, 1)
+            elif change == "delete_node":
+                write_lab(cluster_env, [])
+            else:
+                write_lab(cluster_env, [node(1, placement_host_id=peer, ram=4096)])
+
+        monkeypatch.setattr(cluster_service, "_transfer", interfere)
+        await refused(start(db, lab), "operation_superseded")
+        host = cluster_env.hosts[peer]
+        assert host.starts == 0
+        assert cluster_registry.get(*KEY)["state"] == ("stopped" if change == "stop" else "failed")
+
+    run(cluster_env, scenario)
+
+
+def test_pending_local_starts_count_against_the_owner_quota(cluster_env):
+    quota = ResourceQuotaContext("alice", 3, -1, {LAB_ID: "alice"}, {LAB_ID: "demo.json"})
+
+    async def scenario(db):
+        await join(cluster_env, db)
+        cluster_registry.put({
+            "lab_id": LAB_ID, "node_id": 2, "lab_path": "demo.json", "owner": "alice",
+            "host_id": cluster_registry.local_id, "state": "reserved", "cpu": 2, "ram_mb": 2048,
+            "operation_id": "x", "revision": 1,
+        })
+        with pytest.raises(NodeRuntimeError, match="2 in use plus 2 requested"):
+            NodeRuntimeService()._enforce_node_quota(quota, 2, 2048)
+
+    run(cluster_env, scenario)
+
+
 def test_confirmed_failure_releases_capacity(cluster_env):
     async def scenario(db):
         peer = await join(cluster_env, db)
@@ -217,6 +293,7 @@ def test_stopped_node_stays_with_its_disk_until_wiped(cluster_env):
         cluster_env.hosts[peer].report = report(resources={**report()["resources"], "disk_free_mb": 1})
         await cluster_service.refresh_host(db, peer)
         lab["nodes"]["1"]["placement_host_id"] = None
+        write_lab(cluster_env, list(lab["nodes"].values()))
         await refused(start(db, lab), "insufficient_disk")
         assert cluster_env.hosts[cluster_registry.local_id].starts == 0
         runtime.wipe_node(lab, 1)

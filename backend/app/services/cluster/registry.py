@@ -106,6 +106,15 @@ class ClusterRegistry:
             return None
         return entry
 
+    def holds_lab_path(self, lab_path: str) -> bool:
+        """Whether a runtime or disk may exist for the lab stored at this path."""
+        wanted = lab_path.strip("/")
+        with self.lock:
+            return any(
+                str(entry.get("lab_path") or "").strip("/") == wanted and self.target(entry)
+                for entry in self.placements.values()
+            )
+
     def remote_node_ids(self, lab_id: str) -> set[int]:
         with self.lock:
             return {
@@ -114,12 +123,27 @@ class ClusterRegistry:
             }
 
     def remote_active(self, owner: str | None = None) -> list[dict[str, Any]]:
+        """Reservations that local runtime records do not account for.
+
+        Besides other hosts' nodes, this holds starts on the controller's own
+        host whose runtime does not exist yet: the quota lock is released
+        before they launch.
+        """
+        from app.services.node_runtime_service import NodeRuntimeService
+
         with self.lock:
-            return [
+            entries = [
                 deepcopy(entry) for entry in self.placements.values()
-                if entry["state"] in ACTIVE_STATES and entry["host_id"] != self.local_id
+                if entry["state"] in ACTIVE_STATES
                 and (owner is None or entry.get("owner") == owner)
             ]
+        runtime = NodeRuntimeService()
+        return [
+            entry for entry in entries
+            if entry["host_id"] != self.local_id
+            or entry["state"] != "running"
+            and runtime._runtime_record(entry["lab_id"], entry["node_id"]) is None
+        ]
 
     # -- synchronous operations on another host's node -------------------
 

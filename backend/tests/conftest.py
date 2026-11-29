@@ -13,6 +13,18 @@ _STATE_DIR_IDS = itertools.count()
 
 
 @pytest.fixture(autouse=True)
+def _standalone_cluster_state():
+    """Lifecycle routes require loaded cluster state; tests without a database
+    model a standalone controller whose (empty) state is already loaded."""
+    from app.services.cluster.registry import cluster_registry
+
+    cluster_registry.reset()
+    cluster_registry.loaded = True
+    yield
+    cluster_registry.reset()
+
+
+@pytest.fixture(autouse=True)
 def _guard_dnsmasq_capability_probe(monkeypatch):
     """A startup test must stub the capability probe before it can spawn sudo."""
     from app.services import host_net

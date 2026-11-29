@@ -25,8 +25,10 @@ import secrets
 import shlex
 import time
 import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncContextManager, AsyncIterator, Callable, Iterable
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -106,6 +108,31 @@ def link_digest(lab: dict[str, Any], node_id: int) -> str:
     return hashlib.sha256(json.dumps([ends, links]).encode()).hexdigest()
 
 
+# Node fields whose change does not affect what a start launches.
+_COSMETIC_FIELDS = frozenset(
+    {"left", "top", "name", "icon", "interfaces", "assigned_host_id", "status", "width"}
+)
+# How long teardown waits for background reconciliation to let go of a node.
+_NODE_WAIT_S = 30
+
+
+def launch_definition(node: dict[str, Any]) -> str:
+    return json.dumps(
+        {k: v for k, v in node.items() if k not in _COSMETIC_FIELDS}, sort_keys=True, default=str
+    )
+
+
+@dataclass
+class StartView:
+    """A lab as read under its file and quota locks, for one reservation."""
+
+    lab: dict[str, Any]
+    lab_path: str
+    quota: Any
+    # Persists the chosen host in the lab file; called while the locks are held.
+    assign: Callable[[str], None] = lambda _host_id: None
+
+
 class ClusterService:
     def __init__(self) -> None:
         self._loop = None
@@ -113,6 +140,8 @@ class ClusterService:
         self._task: asyncio.Task | None = None
         self._cycle = 0
         self._lab_stamps: dict[str, int] = {}
+        # Nodes with a start between reservation and the host's answer.
+        self._starting: set[tuple[str, int]] = set()
 
     def _lock(self, *key: Any) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -120,7 +149,51 @@ class ClusterService:
             self._loop, self._locks = loop, {}
         return self._locks.setdefault(key, asyncio.Lock())
 
+    def is_starting(self, lab_id: str, node_id: int) -> bool:
+        return (str(lab_id), int(node_id)) in self._starting
+
+    @staticmethod
+    def _busy() -> ClusterError:
+        return ClusterError(
+            "operation_pending",
+            "A node operation is still in progress. Nothing was changed; retry when it finishes.",
+        )
+
+    @asynccontextmanager
+    async def exclusive(self, lab_id: str, node_ids: Iterable[int]) -> AsyncIterator[None]:
+        """Keep starts and reconciliation away from nodes that are being removed."""
+        keys = [(str(lab_id), int(node_id)) for node_id in sorted(set(node_ids))]
+        held: list[asyncio.Lock] = []
+        try:
+            for key in keys:
+                if key in self._starting:
+                    raise self._busy()
+                lock = self._lock("node", *key)
+                try:
+                    await asyncio.wait_for(lock.acquire(), _NODE_WAIT_S)
+                except asyncio.TimeoutError:
+                    raise self._busy() from None
+                held.append(lock)
+            yield
+        finally:
+            for lock in held:
+                lock.release()
+
     # -- state -----------------------------------------------------------
+
+    async def require_state(self, db: AsyncSession) -> None:
+        """Load cluster state before deciding where a node lives; fail closed."""
+        if cluster_registry.loaded:
+            return
+        try:
+            await self.load(db)
+        except Exception as exc:  # noqa: BLE001 - any failure leaves ownership unknown
+            _logger.warning("cluster state could not be loaded", exc_info=True)
+            raise ClusterError(
+                "host_unknown_state",
+                "Cluster state cannot be loaded, so the node's host is unknown. Nothing was changed.",
+                status=503,
+            ) from exc
 
     async def load(self, db: AsyncSession) -> None:
         """Fill the registry mirror from the database (idempotent)."""
@@ -615,10 +688,11 @@ class ClusterService:
         except ClusterError:
             return {"present": False}
 
-    async def _choose_host(
-        self, db: AsyncSession, node: dict[str, Any], key: tuple, *, pinned: str | None,
-        data_host: str | None, cpu, ram, network_list: list[dict],
+    def _choose_host(
+        self, node: dict[str, Any], key: tuple, *, pinned: str | None,
+        data_host: str | None, cpu, ram, network_list: list[dict], images: dict[str, dict],
     ) -> str:
+        """Pick a host from samples already taken. No I/O with other hosts."""
         kind = str(node.get("type") or "")
         required = data_host or pinned
         if required and required not in cluster_registry.hosts:
@@ -626,11 +700,12 @@ class ClusterService:
                 "pinned_host_unavailable", "The node's assigned compute host is no longer enrolled."
             )
         candidates = [required] if required else sorted(cluster_registry.hosts)
-        for host_id in candidates:
-            if host_rules.is_stale(cluster_registry.hosts[host_id]):
-                await self.refresh_host(db, host_id)
         local = cluster_registry.local_id
-        local_image = await self._agent_has_image(local, node)
+        if any(host_id not in images for host_id in candidates):
+            raise ClusterError(
+                "operation_superseded", "Placement changed while hosts were checked. Retry the start."
+            )
+        local_image = images.get(local) or {"present": False}
         eligible, refusals = [], []
         for host_id in candidates:
             host = cluster_registry.hosts[host_id]
@@ -643,7 +718,7 @@ class ClusterService:
                     "message": f"{host['name']}: the node uses a network bound to the controller host.",
                 })
             if not reasons:
-                image = local_image if host_id == local else await self._agent_has_image(host_id, node)
+                image = images[host_id]
                 if not image.get("present") and not local_image.get("present"):
                     reasons.append({
                         "reason": "missing_image",
@@ -734,41 +809,105 @@ class ClusterService:
 
     async def start_node(
         self, db: AsyncSession, lab: dict[str, Any], node_id: int, *, lab_path: str, quota: Any,
+        admission: Callable[[], AsyncContextManager[StartView]] | None = None,
     ) -> dict[str, Any]:
-        """Place and start one node. Safe to repeat; finishes once begun."""
-        task = asyncio.ensure_future(self._start_node(db, lab, node_id, lab_path=lab_path, quota=quota))
+        """Place and start one node. Safe to repeat; finishes once begun.
+
+        ``admission`` holds the lab file and quota locks for the reservation
+        alone; host RPCs and image transfer run without them. Without it the
+        given lab and quota are used as they are.
+        """
+        @asynccontextmanager
+        async def as_given() -> AsyncIterator[StartView]:
+            yield StartView(lab, lab_path, quota)
+
+        task = asyncio.ensure_future(self._start_node(db, lab, node_id, admission or as_given))
         entry, cancelled = await wait_for_mutation(task)
         if cancelled:
             raise asyncio.CancelledError
         return entry
 
     async def _start_node(
-        self, db: AsyncSession, lab: dict[str, Any], node_id: int, *, lab_path: str, quota: Any,
+        self, db: AsyncSession, lab: dict[str, Any], node_id: int,
+        admission: Callable[[], AsyncContextManager[StartView]],
     ) -> dict[str, Any]:
-        local = await self.ensure_local_host(db)
+        await self.ensure_local_host(db)
         await self.flush(db)
-        lab_id = str(lab.get("id") or "")
-        key = (lab_id, int(node_id))
-        node = (lab.get("nodes") or {}).get(str(node_id))
-        if not isinstance(node, dict):
+        key = (str(lab.get("id") or ""), int(node_id))
+        if not isinstance((lab.get("nodes") or {}).get(str(node_id)), dict):
+            raise ClusterError("node_missing", "Node does not exist.", status=404)
+        async with self._lock("node", *key):
+            self._starting.add(key)
+            try:
+                entry = cluster_registry.get(*key)
+                resume = None
+                if entry and entry["state"] in ACTIVE_STATES:
+                    resume = await self._resolve_active(db, key, entry)
+                    entry = cluster_registry.get(*key)
+                    if entry["state"] == "running":
+                        return entry
+                images = await self._probe(db, lab, key, resume)
+                async with admission() as view:
+                    ticket = await self._reserve(db, view, key, resume, images)
+                return await self._dispatch(db, key, ticket)
+            finally:
+                self._starting.discard(key)
+
+    def _requirements(self, lab: dict[str, Any], key: tuple) -> dict[str, Any]:
+        """Where a node is allowed to start, from the lab and its history."""
+        local = cluster_registry.local_id
+        node = (lab.get("nodes") or {}).get(str(key[1]))
+        if str(lab.get("id") or "") != key[0] or not isinstance(node, dict):
             raise ClusterError("node_missing", "Node does not exist.", status=404)
         runtime = NodeRuntimeService()
-        async with self._lock("node", *key):
-            entry = cluster_registry.get(*key)
-            resume = None
-            if entry and entry["state"] in ACTIVE_STATES:
-                resume = await self._resolve_active(db, key, entry)
-                entry = cluster_registry.get(*key)
-                if entry["state"] == "running":
-                    return entry
-            local_running = runtime.is_node_running(*key)
-            data_host = (entry or {}).get("data_host_id")
-            if data_host is None and (local_running or runtime._work_dir(*key).exists()):
-                data_host = local
-            pinned = node.get("placement_host_id")
-            if "placement_host_id" not in node and data_host is None:
-                # Existing and legacy nodes stay on the controller's host.
-                pinned = local
+        entry = cluster_registry.get(*key)
+        local_running = runtime.is_node_running(*key)
+        data_host = (entry or {}).get("data_host_id")
+        if data_host is None and (local_running or runtime._work_dir(*key).exists()):
+            data_host = local
+        pinned = node.get("placement_host_id")
+        if "placement_host_id" not in node and data_host is None:
+            # Existing and legacy nodes stay on the controller's host.
+            pinned = local
+        return {
+            "node": node, "entry": entry, "local_running": local_running,
+            "data_host": data_host, "pinned": pinned,
+        }
+
+    async def _probe(
+        self, db: AsyncSession, lab: dict[str, Any], key: tuple, resume: dict | None,
+    ) -> dict[str, Any]:
+        """Everything placement needs from other hosts, gathered before any lock."""
+        if resume:
+            return {}
+        need = self._requirements(lab, key)
+        local = cluster_registry.local_id
+        if need["local_running"]:
+            return {}
+        required = need["data_host"] or need["pinned"]
+        candidates = [required] if required in cluster_registry.hosts else (
+            [] if required else sorted(cluster_registry.hosts)
+        )
+        stale = [h for h in candidates if host_rules.is_stale(cluster_registry.hosts[h])]
+        for host_id, sample in await asyncio.gather(*(self._tagged_sample(h) for h in stale)):
+            await self._apply_sample(db, host_id, sample)
+        wanted = sorted({local, *candidates})
+        found = await asyncio.gather(*(self._agent_has_image(h, need["node"]) for h in wanted))
+        return {"definition": launch_definition(need["node"]), "hosts": dict(zip(wanted, found))}
+
+    async def _tagged_sample(self, host_id: str) -> tuple[str, tuple | None]:
+        return host_id, await self._sample(host_id)
+
+    async def _reserve(
+        self, db: AsyncSession, view: StartView, key: tuple, resume: dict | None,
+        images: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Commit the reservation and the assignment. Runs under the lab locks."""
+        runtime = NodeRuntimeService()
+        async with self._lock("admission"):
+            need = self._requirements(view.lab, key)
+            node, entry, quota = need["node"], need["entry"], view.quota
+            data_host, pinned = need["data_host"], need["pinned"]
             if data_host and pinned and pinned != data_host:
                 raise ClusterError(
                     "data_pinned",
@@ -779,112 +918,190 @@ class ClusterService:
             # Committed with the reservation, so that concurrent convergence
             # counts this host before anything is sent to it. An unfinished
             # attempt may have left attachments behind: keep those too.
-            uids = set(overlay_uids(lab, node_id))
+            uids = set(overlay_uids(view.lab, key[1]))
             if resume:
+                target = resume["host_id"]
+                operation_id, revision = resume["operation_id"], resume["revision"]
+                if (entry or {}).get("operation_id") != operation_id or entry["revision"] != revision:
+                    raise ClusterError("operation_superseded", "A newer operation replaced this start.")
                 uids |= set(resume.get("networks") or [])
-            uids = sorted(uids)
-            network_list = [
-                lab["networks"][str(i)] for i in sorted(networks.node_network_ids(lab, node_id))
-            ]
-            async with self._lock("admission"):
-                if resume:
-                    target = resume["host_id"]
-                    operation_id, revision = resume["operation_id"], resume["revision"]
+            else:
+                if need["local_running"]:
+                    target = cluster_registry.local_id
                 else:
-                    if local_running:
-                        target = local
-                    else:
-                        target = await self._choose_host(
-                            db, node, key, pinned=pinned, data_host=data_host, cpu=cpu, ram=ram,
-                            network_list=network_list,
+                    if images.get("definition") != launch_definition(node):
+                        raise ClusterError(
+                            "operation_superseded",
+                            "The node changed while hosts were checked. Retry the start.",
                         )
-                        if quota is not None:
-                            try:
-                                runtime._enforce_node_quota(quota, cpu, ram)
-                            except NodeRuntimeError as exc:
-                                raise ClusterError("quota_exceeded", str(exc), status=400) from exc
-                    operation_id = str(uuid.uuid4())
-                    revision = int((entry or {}).get("revision") or 0) + 1
-                cluster_registry.put({
-                    "lab_id": lab_id, "node_id": int(node_id), "lab_path": lab_path,
-                    "owner": getattr(quota, "owner", None) or (entry or {}).get("owner"),
-                    "host_id": target, "data_host_id": data_host, "state": "reserved",
-                    "kind": str(node.get("type") or ""), "cpu": cpu, "ram_mb": ram,
-                    "operation_id": operation_id, "revision": revision, "link_digest": "",
-                    "error": None, "networks": uids, "reserved_at": time.time(),
-                })
-                await self.flush(db)
+                    network_list = [
+                        view.lab["networks"][str(i)]
+                        for i in sorted(networks.node_network_ids(view.lab, key[1]))
+                    ]
+                    target = self._choose_host(
+                        node, key, pinned=pinned, data_host=data_host, cpu=cpu, ram=ram,
+                        network_list=network_list, images=images["hosts"],
+                    )
+                    if quota is not None:
+                        try:
+                            runtime._enforce_node_quota(quota, cpu, ram)
+                        except NodeRuntimeError as exc:
+                            raise ClusterError("quota_exceeded", str(exc), status=400) from exc
+                operation_id = str(uuid.uuid4())
+                revision = int((entry or {}).get("revision") or 0) + 1
+            uids = sorted(uids)
+            previous_digest = (entry or {}).get("link_digest") if resume else ""
+            cluster_registry.put({
+                "lab_id": key[0], "node_id": key[1], "lab_path": view.lab_path,
+                "owner": getattr(quota, "owner", None) or (entry or {}).get("owner"),
+                "host_id": target, "data_host_id": data_host, "state": "reserved",
+                "kind": str(node.get("type") or ""), "cpu": cpu, "ram_mb": ram,
+                "operation_id": operation_id, "revision": revision,
+                "link_digest": previous_digest or "",
+                "error": None, "networks": uids, "reserved_at": time.time(),
+            })
+            await self.flush(db)
+            ticket = {
+                "lab": copy.deepcopy(view.lab), "lab_path": view.lab_path, "target": target,
+                "operation_id": operation_id, "revision": revision, "networks": uids,
+                "resume": bool(resume), "data_host": data_host,
+                "definition": launch_definition(node),
+            }
+            try:
+                view.assign(target)
+            except BaseException as exc:
+                await self._abandon(db, key, ticket, str(exc) or type(exc).__name__)
+                raise
+        return ticket
 
-            async def publish(**extra: Any) -> None:
-                await self._publish(cluster_registry.get(*key), **extra)
+    @staticmethod
+    def _superseded(key: tuple, ticket: dict[str, Any]) -> bool:
+        entry = cluster_registry.get(*key)
+        return (
+            entry is None or entry["operation_id"] != ticket["operation_id"]
+            or entry["revision"] != ticket["revision"]
+        )
 
+    async def _abandon(self, db: AsyncSession, key: tuple, ticket: dict, message: str) -> None:
+        """Nothing was sent to start: release, unless an earlier attempt may exist."""
+        if self._superseded(key, ticket):
+            await self.flush(db)
+            return
+        await self._set(
+            db, key, state="unknown" if ticket["resume"] else "failed", error=message,
+            networks=ticket["networks"] if ticket["resume"] else [],
+        )
+
+    async def _check_current(self, db: AsyncSession, key: tuple, ticket: dict) -> None:
+        """The locks were released: confirm the start is still wanted."""
+        replaced = ClusterError(
+            "operation_superseded",
+            "The node or its reservation changed while the start was prepared. Retry the start.",
+        )
+        if self._superseded(key, ticket):
+            raise replaced
+        lab = None
+        paths = [ticket["lab_path"], await find_runtime_lab_path(get_settings().LABS_DIR, key[0])]
+        for path in filter(None, paths):
+            try:
+                found = await asyncio.to_thread(LabService.read_lab_json_static, path)
+            except (OSError, ValueError):
+                continue
+            if str(found.get("id")) == key[0]:
+                lab = found
+                if path != cluster_registry.get(*key)["lab_path"]:
+                    cluster_registry.update(key, lab_path=path)
+                break
+        node = ((lab or {}).get("nodes") or {}).get(str(key[1]))
+        if not isinstance(node, dict) or launch_definition(node) != ticket["definition"]:
+            raise replaced
+
+    async def _dispatch(self, db: AsyncSession, key: tuple, ticket: dict[str, Any]) -> dict[str, Any]:
+        """Prepare the host and send the start. Holds only the node lock."""
+        lab, target = ticket["lab"], ticket["target"]
+        operation_id, revision = ticket["operation_id"], ticket["revision"]
+        resume, data_host, uids = ticket["resume"], ticket["data_host"], ticket["networks"]
+        node_id = key[1]
+        node = lab["nodes"][str(node_id)]
+        replaced = ClusterError("operation_superseded", "A newer operation replaced this start.")
+
+        async def publish(**extra: Any) -> None:
+            await self._publish(cluster_registry.get(*key), **extra)
+
+        try:
             await publish(message=f"Assigned to {cluster_registry.host_name(target)}.")
             request_lab = copy.deepcopy(lab)
             request_lab["nodes"][str(node_id)]["assigned_host_id"] = target
-            try:
-                prepared, attached = await networks.ensure_for_node(
-                    db, request_lab, node_id, target, self._network_guests(key)
-                ) if cluster_registry.enabled else (request_lab, [])
-                uids = sorted(set(uids) | set(attached))
+            prepared, attached = await networks.ensure_for_node(
+                db, request_lab, node_id, target, self._network_guests(key)
+            ) if cluster_registry.enabled else (request_lab, [])
+            uids = ticket["networks"] = sorted(set(uids) | set(attached))
+            if not self._superseded(key, ticket):
                 cluster_registry.update(key, networks=uids)
                 await self.flush(db)
-                await self._transfer(target, node, publish)
-            except BaseException as exc:
-                # Nothing was sent to start, so the reservation is safe to release
-                # unless an earlier attempt may still be on the host.
-                message = getattr(exc, "message", None) or str(exc)
-                await self._set(
-                    db, key, state="unknown" if resume else "failed", error=message,
-                    networks=uids if resume else [],
-                )
-                if isinstance(exc, (OSError, HostNetError)):
-                    raise ClusterError("operation_failed", message, status=400) from exc
-                raise
-            cluster_registry.update(key, data_host_id=target)
-            await self.flush(db)
-            try:
-                result = await asyncio.to_thread(
-                    cluster_registry.agent(target).execute,
-                    {"operation_id": operation_id, "action": "start", "revision": revision,
-                     "lab": prepared, "node_id": int(node_id)},
-                )
-            except HostUnreachable as exc:
-                await self._set(db, key, state="unknown", error=exc.message)
-                raise ClusterError(
-                    "operation_pending",
-                    f"{cluster_registry.host_name(target)} did not confirm the start. The reservation "
-                    "is kept; retry to resume the same operation.", status=503,
-                ) from exc
-            except ClusterError as exc:
-                if exc.reason == "operation_pending":
-                    raise
-                await self._set(db, key, state="failed", error=exc.message, data_host_id=data_host, networks=[])
-                raise
-            if cluster_registry.get(*key)["revision"] != revision:
-                # A stop or wipe was accepted while this start was in flight.
-                await self.flush(db)
-                raise ClusterError("operation_superseded", "A newer operation replaced this start.")
-            if result.get("state") != "succeeded" or result.get("running") is False:
-                if result.get("running") is not False and result.get("running") is not None:
-                    await self._set(db, key, state="running", error=result.get("error"))
-                else:
-                    await self._set(
-                        db, key,
-                        state="failed" if result.get("running") is False else "unknown",
-                        error=result.get("error"),
-                        data_host_id=target if result.get("has_data") else data_host,
-                        networks=[] if result.get("running") is False else uids,
-                    )
-                raise ClusterError(
-                    result.get("reason") or "operation_failed",
-                    f"{cluster_registry.host_name(target)}: {result.get('error') or 'start failed'}",
-                    status=400,
-                )
-            cluster_registry.update(key, reserved_at=None)
-            return await self._set(
-                db, key, state="running", error=None, link_digest=link_digest(lab, node_id),
-                data_host_id=target if result.get("has_data") else data_host,
+            await self._transfer(target, node, publish)
+            await self._check_current(db, key, ticket)
+        except BaseException as exc:
+            message = getattr(exc, "message", None) or str(exc)
+            await self._abandon(db, key, ticket, message)
+            if isinstance(exc, (OSError, HostNetError)):
+                raise ClusterError("operation_failed", message, status=400) from exc
+            raise
+        cluster_registry.update(key, data_host_id=target)
+        await self.flush(db)
+        try:
+            result = await asyncio.to_thread(
+                cluster_registry.agent(target).execute,
+                {"operation_id": operation_id, "action": "start", "revision": revision,
+                 "lab": prepared, "node_id": int(node_id)},
             )
+        except HostUnreachable as exc:
+            if not self._superseded(key, ticket):
+                await self._set(db, key, state="unknown", error=exc.message)
+            raise ClusterError(
+                "operation_pending",
+                f"{cluster_registry.host_name(target)} did not confirm the start. The reservation "
+                "is kept; retry to resume the same operation.", status=503,
+            ) from exc
+        except ClusterError as exc:
+            if exc.reason == "operation_pending":
+                raise
+            if self._superseded(key, ticket):
+                raise replaced from exc
+            # A refused resume says nothing about the earlier attempt.
+            await self._set(
+                db, key, state="unknown" if resume else "failed", error=exc.message,
+                data_host_id=target if resume else data_host, networks=uids if resume else [],
+            )
+            raise
+        if self._superseded(key, ticket):
+            # A stop was accepted while this start was in flight.
+            await self.flush(db)
+            raise replaced
+        if result.get("state") != "succeeded" or result.get("running") is False:
+            if result.get("running") is True:
+                await self._set(
+                    db, key, state="running", error=result.get("error"),
+                    link_digest=_OBSERVED,
+                )
+            else:
+                await self._set(
+                    db, key,
+                    state="failed" if result.get("running") is False else "unknown",
+                    error=result.get("error"),
+                    data_host_id=target if result.get("has_data") else data_host,
+                    networks=[] if result.get("running") is False else uids,
+                )
+            raise ClusterError(
+                result.get("reason") or "operation_failed",
+                f"{cluster_registry.host_name(target)}: {result.get('error') or 'start failed'}",
+                status=400,
+            )
+        cluster_registry.update(key, reserved_at=None)
+        return await self._set(
+            db, key, state="running", error=None, link_digest=link_digest(lab, node_id),
+            data_host_id=target if result.get("has_data") else data_host,
+        )
 
     async def _resolve_active(self, db: AsyncSession, key: tuple, entry: dict) -> dict | None:
         """Learn the truth about an unfinished placement.

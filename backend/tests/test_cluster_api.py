@@ -16,6 +16,7 @@ from app.main import app
 from app.schemas.user import UserRead
 from app.services.cluster import pki
 from app.services.cluster.registry import cluster_registry
+from app.services.cluster.service import cluster_service
 from app.services.node_runtime_service import NodeRuntimeService
 from tests.cluster_fakes import LAB_ID, cluster_env, node, token_of, write_lab  # noqa: F401
 
@@ -200,3 +201,49 @@ def test_a_pending_enrollment_can_be_cancelled_and_network_support_is_published(
     assert api.delete(f"/api/cluster/enrollment/{created['enrollment_id']}").status_code == 404
     support = api.get("/api/cluster/placement").json()["data"]["network_support"]
     assert {s["type"]: s["scope"] for s in support}["bridge_cloud"] == "controller_host"
+
+
+def test_delete_and_teardown_fail_closed_while_cluster_state_cannot_load(
+    api, cluster_env, monkeypatch, tmp_path,
+):
+    _command, config, _ = enroll_agent(api, cluster_env, monkeypatch, tmp_path, "192.0.2.10")
+    peer = config["host_id"]
+    write_lab(cluster_env, [node(1, placement_host_id=peer)])
+    base = "/api/labs/demo.json/nodes/1"
+    assert api.get(f"{base}/start").json()["code"] == 200
+    cluster_registry.reset()
+
+    async def broken(_db):
+        raise OSError("database is away")
+
+    monkeypatch.setattr(cluster_service, "load", broken)
+    for response in (
+        api.delete(base), api.get(f"{base}/stop"), api.get(f"{base}/wipe"),
+        api.delete("/api/labs/_/demo.json"), api.get(f"{base}/start"),
+        api.post("/api/manage/labs/demo.json/wipe"),
+    ):
+        assert response.json()["reason"] == "host_unknown_state", response.text
+    saved = json.loads((cluster_env.settings.LABS_DIR / "demo.json").read_text())
+    assert "1" in saved["nodes"] and cluster_env.hosts[peer].running
+
+
+def test_delete_after_restart_cleans_the_remote_host_first(api, cluster_env, monkeypatch, tmp_path):
+    _command, config, _ = enroll_agent(api, cluster_env, monkeypatch, tmp_path, "192.0.2.10")
+    peer = config["host_id"]
+    write_lab(cluster_env, [node(1, placement_host_id=peer)])
+    # The reply to the start is lost: the assignment must already be on disk.
+    api.post(f"/api/cluster/hosts/{peer}/check")
+    host = cluster_env.hosts[peer]
+    host.lose_reply = True
+    base = "/api/labs/demo.json/nodes/1"
+    assert api.get(f"{base}/start").json()["reason"] == "operation_pending"
+    saved = json.loads((cluster_env.settings.LABS_DIR / "demo.json").read_text())
+    assert saved["nodes"]["1"]["assigned_host_id"] == peer
+    cluster_registry.reset()
+    host.reachable = False
+    assert api.delete(base).json()["code"] == 409
+    assert host.running
+    host.reachable = True
+    deleted = api.delete(base).json()
+    assert deleted["code"] == 200, deleted
+    assert not host.running and not host.data

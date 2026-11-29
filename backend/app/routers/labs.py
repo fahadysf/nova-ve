@@ -69,9 +69,9 @@ from app.services.node_catalog_service import NodeCatalogService
 from app.services.cloud_inventory_service import SharedCloudReferenceError
 from app.services.shared_network_service import patch_violation
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
-from app.services.cluster.protocol import ClusterError
+from app.services.cluster.protocol import ACTIVE_STATES, ClusterError
 from app.services.cluster.registry import cluster_registry
-from app.services.cluster.service import cluster_service
+from app.services.cluster.service import StartView, cluster_service
 from app.services.resource_quota import ResourceQuotaError, resource_quota_service
 from app.services.template_service import (
     DYNAMIPS_ETHERNET_ONLY,
@@ -473,6 +473,12 @@ def _node_is_running(lab_data: dict, node_id: int) -> bool:
     node = lab_data.get("nodes", {}).get(str(node_id))
     if not node:
         return False
+    # A node being started, or possibly running somewhere, is not editable.
+    entry = cluster_registry.get(lab_id, node_id)
+    if entry and entry["state"] in ACTIVE_STATES and (
+        entry["state"] != "running" or cluster_registry.target(entry) != cluster_registry.local_id
+    ):
+        return True
     enriched = NodeRuntimeService().enrich_node(lab_id, node_id, node)
     return int(enriched.get("status", 0)) == 2
 
@@ -2103,11 +2109,32 @@ async def update_node(
     }
 
 
+async def _remove_runtime(data: dict, node_id: int, db: AsyncSession) -> dict | None:
+    """Wipe a node that is about to be deleted; the refusal when unconfirmed."""
+    lab_id = str(data.get("id", ""))
+    node = (data.get("nodes") or {}).get(str(node_id)) or {}
+    managed = bool(node.get("assigned_host_id")) or cluster_registry.get(lab_id, node_id) is not None
+    try:
+        await _lifecycle(NodeRuntimeService().wipe_node, data, node_id, db)
+    except NodeRuntimeError as exc:
+        # Deleting a node that a host may still run would orphan it. A purely
+        # local node keeps its existing behaviour.
+        if managed:
+            return {"code": 409, "status": "fail", "reason": "host_unreachable", "message": str(exc)}
+    if cluster_registry.remote(lab_id, node_id) is not None:
+        return {
+            "code": 409, "status": "fail", "reason": "host_unknown_state",
+            "message": "The node's host did not confirm that it removed the node.",
+        }
+    return None
+
+
 @router.delete("/{lab_path:path}/nodes/{node_id}", dependencies=[LAB_ACCESS])
 async def delete_node(
     lab_path: str,
     node_id: int,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
@@ -2138,51 +2165,55 @@ async def delete_node(
     # #297: describe the node before it leaves the lab.
     audit_context = audit_service.node_context(data, node_id, scoped_path)
 
-    # Host teardown runs before the lock: it can take a while and does not
-    # write the lab file.
+    lab_id = str(data.get("id", ""))
     try:
-        await _lifecycle(NodeRuntimeService().wipe_node, data, node_id)
-    except NodeRuntimeError as exc:
-        # Deleting the node while another host may still run it would orphan it.
-        if cluster_registry.remote(str(data.get("id", "")), node_id) is not None:
-            return {"code": 409, "status": "fail", "reason": "host_unreachable", "message": str(exc)}
+        await cluster_service.require_state(db)
+        # No start may reserve this node between its cleanup and its removal.
+        async with cluster_service.exclusive(lab_id, [node_id]):
+            # Host teardown runs before the lock: it can take a while and does
+            # not write the lab file.
+            refusal = await _remove_runtime(data, node_id, db)
+            if refusal:
+                return refusal
 
-    # #328: remove the node from the file as it is under the lock, so edits
-    # made while the node was torn down are kept.
-    async with _locked_lab(scoped_path) as (lab, error):
-        if error is not None:
-            return error
-        data = lab.data
-        # Deleted meanwhile, or the id now belongs to a node created since.
-        current = data.get("nodes", {}).get(str(node_id))
-        if not isinstance(current, dict) or _node_identity(current) != _node_identity(nodes[str(node_id)]):
-            return {
-                "code": 404,
-                "status": "fail",
-                "message": "Node does not exist.",
-            }
-        data["nodes"].pop(str(node_id))
-        data["topology"] = [
-            link
-            for link in data.get("topology", [])
-            if link.get("source") != f"node{node_id}" and link.get("destination") != f"node{node_id}"
-        ]
-        # Issue #174 follow-up: write_lab_json_static no longer regenerates
-        # links[] from topology[] for v2 labs (it preserves links[] as
-        # authoritative). Drop links[] entries referencing the deleted node
-        # explicitly so the topology[] filter above doesn't leave stale links.
-        data["links"] = [
-            link
-            for link in data.get("links", []) or []
-            if not (
-                isinstance(link, dict)
-                and (
-                    (isinstance(link.get("from"), dict) and link["from"].get("node_id") == node_id)
-                    or (isinstance(link.get("to"), dict) and link["to"].get("node_id") == node_id)
+        # #328: remove the node from the file as it is under the lock, so edits
+        # made while the node was torn down are kept.
+        async with _locked_lab(scoped_path) as (lab, error):
+            if error is not None:
+                return error
+            data = lab.data
+            # Deleted meanwhile, or the id now belongs to a node created since.
+            current = data.get("nodes", {}).get(str(node_id))
+            if not isinstance(current, dict) or _node_identity(current) != _node_identity(nodes[str(node_id)]):
+                return {
+                    "code": 404,
+                    "status": "fail",
+                    "message": "Node does not exist.",
+                }
+            data["nodes"].pop(str(node_id))
+            data["topology"] = [
+                link
+                for link in data.get("topology", [])
+                if link.get("source") != f"node{node_id}" and link.get("destination") != f"node{node_id}"
+            ]
+            # Issue #174 follow-up: write_lab_json_static no longer regenerates
+            # links[] from topology[] for v2 labs (it preserves links[] as
+            # authoritative). Drop links[] entries referencing the deleted node
+            # explicitly so the topology[] filter above doesn't leave stale links.
+            data["links"] = [
+                link
+                for link in data.get("links", []) or []
+                if not (
+                    isinstance(link, dict)
+                    and (
+                        (isinstance(link.get("from"), dict) and link["from"].get("node_id") == node_id)
+                        or (isinstance(link.get("to"), dict) and link["to"].get("node_id") == node_id)
+                    )
                 )
-            )
-        ]
-        lab.save()
+            ]
+            lab.save()
+    except ClusterError as exc:
+        return exc.envelope()
 
     await ws_hub.publish(lab.path, "node_deleted", {"node_id": node_id, "revision": lab.revision})
     await audit_service.record("node.delete", actor=current_user.username, **audit_context)
@@ -2204,26 +2235,30 @@ async def start_node(
 ):
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
-        async with _locked_lab(scoped_path) as (lab, error):
-            if error is not None:
-                return error
-            data = lab.data
-            # Hold both locks through runtime publication, even if the caller
-            # disconnects during launch. Different owners can start in parallel.
-            async with resource_quota_service.admission(
-                db, scoped_path, str(data.get("id", "")).strip(),
-            ) as quota:
-                target = (data.get("nodes") or {}).get(str(node_id))
-                if isinstance(target, dict) and cluster_service.should_handle(target):
-                    placed = await cluster_service.start_node(
-                        db, data, node_id, lab_path=lab.path, quota=quota
-                    )
-                    cancelled = False
-                    if target.get("assigned_host_id") != placed["host_id"]:
-                        target["assigned_host_id"] = placed["host_id"]
-                        # #248: placement bookkeeping is not an editor change.
-                        lab.save(bump_revision=False)
-                else:
+        await cluster_service.require_state(db)
+        try:
+            data = _read_lab_data(scoped_path)
+        except FileNotFoundError:
+            return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+        target = (data.get("nodes") or {}).get(str(node_id))
+        if isinstance(target, dict) and cluster_service.should_handle(target):
+            # Cluster starts lock the lab and quota only while they reserve;
+            # image transfer and launch happen without them.
+            placed = await cluster_service.start_node(
+                db, data, node_id, lab_path=scoped_path, quota=None,
+                admission=partial(_start_admission, db, scoped_path, node_id),
+            )
+            cancelled = False
+        else:
+            async with _locked_lab(scoped_path) as (lab, error):
+                if error is not None:
+                    return error
+                data = lab.data
+                # Hold both locks through runtime publication, even if the caller
+                # disconnects during launch. Different owners can start in parallel.
+                async with resource_quota_service.admission(
+                    db, scoped_path, str(data.get("id", "")).strip(),
+                ) as quota:
                     placed = None
                     _, cancelled = await run_mutation(
                         lambda: NodeRuntimeService().start_node(data, node_id, quota=quota)
@@ -2278,21 +2313,46 @@ async def start_node(
     return response
 
 
-async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession | None = None) -> None:
+@asynccontextmanager
+async def _start_admission(db: AsyncSession, scoped_path: str, node_id: int):
+    """The lab file and owner quota locks, for one placement reservation."""
+    async with _locked_lab(scoped_path) as (lab, error):
+        if error is not None:
+            raise ClusterError("node_missing", error["message"], status=error["code"])
+        async with resource_quota_service.admission(
+            db, scoped_path, str(lab.data.get("id", "")).strip(),
+        ) as quota:
+            def assign(host_id: str) -> None:
+                node = lab.data["nodes"][str(node_id)]
+                if node.get("assigned_host_id") != host_id:
+                    node["assigned_host_id"] = host_id
+                    # #248: placement bookkeeping is not an editor change.
+                    lab.save(bump_revision=False)
+
+            yield StartView(copy.deepcopy(lab.data), lab.path, quota, assign)
+
+
+async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession) -> None:
     """Run a stop or wipe; another host's reply is awaited off the event loop."""
+    await cluster_service.require_state(db)
     lab_id = str(data.get("id", ""))
-    node = (data.get("nodes") or {}).get(str(node_id)) or {}
-    if node.get("assigned_host_id") and db is not None:
-        await cluster_service.load_if_assigned(db, data, node_id)
-    if cluster_registry.remote(lab_id, node_id) is None:
-        operation(data, node_id)
-    else:
-        try:
-            await run_mutation(lambda: operation(data, node_id))
-        finally:
-            await cluster_service.announce(lab_id, node_id)
-    if db is not None and cluster_registry.dirty:
-        await cluster_service.flush(db)
+    try:
+        if cluster_registry.remote(lab_id, node_id) is None:
+            if cluster_service.is_starting(lab_id, node_id):
+                # A local launch cannot be fenced; wait for it to finish.
+                raise ClusterError(
+                    "operation_pending", "The node is still starting. Retry when it finishes."
+                )
+            operation(data, node_id)
+        else:
+            try:
+                await run_mutation(lambda: operation(data, node_id))
+            finally:
+                await cluster_service.announce(lab_id, node_id)
+    finally:
+        # Revisions and observed states survive even a refused operation.
+        if cluster_registry.dirty:
+            await cluster_service.flush(db)
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/stop", dependencies=[LAB_ACCESS])
@@ -2456,7 +2516,9 @@ async def wipe_node(
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
-        await _lifecycle(NodeRuntimeService().wipe_node, data, node_id, db)
+        await cluster_service.require_state(db)
+        async with cluster_service.exclusive(str(data.get("id", "")), [node_id]):
+            await _lifecycle(NodeRuntimeService().wipe_node, data, node_id, db)
     except ClusterError as exc:
         return exc.envelope()
     except LegacyLabSchemaError as exc:
@@ -3813,30 +3875,50 @@ async def delete_lab(
     except PermissionError as e:
         return {"code": 403, "status": "fail", "message": str(e)}
 
-    # Read before the file goes: network cleanup needs positive proof of deletion.
+    # Read before the file goes: cleanup needs to know which nodes and networks
+    # it covers, and network removal needs positive proof of deletion.
     try:
-        deleted_id = str(_read_lab_data(scoped_path).get("id") or "")
-    except (OSError, ValueError, LegacyLabSchemaError):
-        deleted_id = ""
+        existing = json.loads(_lab_file_path(scoped_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        existing = {}
+    if not isinstance(existing, dict) or not isinstance(existing.get("nodes") or {}, dict):
+        existing = {}
+    deleted_id = str(existing.get("id") or "")
 
     try:
-        async with lab_membership_lock(scoped_path, ipam=True):
-            lab = await lab_service.get_lab_by_filename(scoped_path)
-            if lab is not None:
-                if lab.owner != current_user.username and current_user.role != "admin":
-                    return {"code": 403, "status": "fail", "message": "Access denied."}
-                path, name, audit_details = lab.path, lab.name, {}
-                cancelled = await lab_service.delete_lab(lab, locked=True)
-            else:
-                # An admin may remove a file imported outside the DB-backed API.
-                filepath = _lab_file_path(scoped_path)
-                if not filepath.is_file():
-                    return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
-                if current_user.role != "admin":
-                    return {"code": 403, "status": "fail", "message": "Access denied."}
-                cancelled = await lab_service.delete_lab_file(scoped_path)
-                path, name = f"/{scoped_path}", Path(scoped_path).stem
-                audit_details = {"detail": {"orphan": True}}
+        await cluster_service.require_state(db)
+        if not deleted_id and cluster_registry.holds_lab_path(scoped_path):
+            raise ClusterError(
+                "host_unknown_state",
+                "The lab file cannot be read, and compute hosts still hold its nodes. Repair "
+                "the file before deleting the lab.",
+            )
+        node_ids = {int(i) for i in existing.get("nodes") or {} if str(i).isdecimal()}
+        node_ids |= cluster_registry.remote_node_ids(deleted_id)
+        async with cluster_service.exclusive(deleted_id, node_ids):
+            try:
+                async with lab_membership_lock(scoped_path, ipam=True):
+                    lab = await lab_service.get_lab_by_filename(scoped_path)
+                    if lab is not None:
+                        if lab.owner != current_user.username and current_user.role != "admin":
+                            return {"code": 403, "status": "fail", "message": "Access denied."}
+                        path, name, audit_details = lab.path, lab.name, {}
+                        cancelled = await lab_service.delete_lab(lab, locked=True)
+                    else:
+                        # An admin may remove a file imported outside the DB-backed API.
+                        filepath = _lab_file_path(scoped_path)
+                        if not filepath.is_file():
+                            return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+                        if current_user.role != "admin":
+                            return {"code": 403, "status": "fail", "message": "Access denied."}
+                        cancelled = await lab_service.delete_lab_file(scoped_path)
+                        path, name = f"/{scoped_path}", Path(scoped_path).stem
+                        audit_details = {"detail": {"orphan": True}}
+            finally:
+                if cluster_registry.dirty:
+                    await cluster_service.flush(db)
+    except ClusterError as exc:
+        return exc.envelope()
     except SharedCloudReferenceError as e:
         return {
             "code": 409,
@@ -3847,7 +3929,7 @@ async def delete_lab(
     except NodeRuntimeError as e:
         return {"code": 409, "status": "fail", "message": str(e)}
 
-    if deleted_id and cluster_registry.enabled and db is not None:
+    if deleted_id and cluster_registry.enabled:
         await cluster_service.tombstone_lab(db, deleted_id)
 
     await notify_after_mutation(
