@@ -15,7 +15,7 @@
     PlacementOptions,
   } from '$lib/types';
   import { apiGetData, apiRequest } from '$lib/api';
-  import { loadPlacementOptions, placementHostIdPayload, placementReasonLines, isClusterUnavailable } from '$lib/services/cluster';
+  import { clusterEnabledStore, loadPlacementOptions, placementHostIdPayload, placementReasonLines, isClusterUnavailable } from '$lib/services/cluster';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
 
   export let open = false;
@@ -173,6 +173,8 @@
   let placementTouched = false;
   /** F11 — transient placement-probe failure; the control stays with a retry. */
   let placementError = '';
+  /** The user chose to create with the controller-local default after a failed probe. */
+  let placementLocalConfirmed = false;
   /** True once the probe proved there is no cluster controller (hide). */
   let placementUnavailable = false;
   let lastIourcStatusSignature = '';
@@ -427,6 +429,7 @@
     interfaceNamingScheme = DEFAULT_INTERFACE_NAMING;
     computeHostChoice = '';
     placementTouched = false;
+    placementLocalConfirmed = false;
     resetDirty();
     applyTemplateDefaults(templateForId(templateValue), { force: true });
   }
@@ -616,6 +619,7 @@
     // paired-template path doesn't surface the freeform interface-naming
     // input, so a stale validation error there must NOT block submission.
     if (!pairedActive && interfaceNamingError) return;
+    if (placementCreateBlocked) return;
     if (mode === 'edit' && node) {
       const changedExtras = Object.fromEntries(Object.entries(extras).filter(([key]) => dirty[`extras.${key}`]));
       // The server rejects extras changes while running. A rename should not
@@ -786,6 +790,7 @@
         placementOptions = options;
         placementError = '';
         placementUnavailable = false;
+        placementLocalConfirmed = false;
       }
     } catch (error) {
       if (current !== placementRequestId) return;
@@ -810,6 +815,15 @@
   /** F11 — keep the box (error + retry) when a loaded control fails to refresh. */
   $: placementBoxVisible = placementControlVisible
     || (placementError !== '' && !placementUnavailable && !pairedActive);
+  /**
+   * A create whose very first placement probe failed would silently produce
+   * a controller-local node on a clustered install. Block it until the probe
+   * succeeds or the user explicitly continues with the local default. A
+   * known standalone install (`cluster_enabled === false`) is never blocked.
+   */
+  $: placementCreateBlocked = mode === 'create' && !pairedActive
+    && placementError !== '' && placementOptions === null && !placementUnavailable
+    && !placementLocalConfirmed && $clusterEnabledStore !== false;
   /** F11 — the select is locked while the node's data pins its host. */
   $: placementLockedByDataHost = mode === 'edit' && node?.data_host_id != null;
 
@@ -1400,6 +1414,14 @@
                       on:click={() => void fetchPlacementChoices()}
                       data-testid="node-config-placement-retry"
                     >Retry</button>
+                    {#if placementCreateBlocked}
+                      <button
+                        type="button"
+                        class="ml-2 underline underline-offset-2 hover:text-amber-200"
+                        on:click={() => (placementLocalConfirmed = true)}
+                        data-testid="node-config-placement-continue-local"
+                      >Continue with the local default</button>
+                    {/if}
                   </p>
                 {/if}
                 {#if mode === 'edit' && node?.assigned_host_id}
@@ -1614,7 +1636,7 @@
             </button>
             <button
               type="submit"
-              disabled={submitting || (pairedActive
+              disabled={submitting || placementCreateBlocked || (pairedActive
                 ? !selectedPairedTemplate || selectedPairedTemplate.valid === false
                 : !selectedTemplate || !image || !!interfaceNamingError)}
               class="rounded-full border border-blue-500/40 bg-blue-500/15 px-4 py-2 text-sm text-blue-100 transition hover:bg-blue-500/25 disabled:cursor-not-allowed disabled:opacity-60"

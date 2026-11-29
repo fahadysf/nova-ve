@@ -160,7 +160,8 @@ describe('node form placement controls (#436)', () => {
   });
 
   it('omits the placement field entirely without cluster options', async () => {
-    loadPlacementOptions.mockRejectedValue(new Error('no controller'));
+    // A backend without a cluster controller answers 404 (isClusterUnavailable).
+    loadPlacementOptions.mockRejectedValue(new ApiError('no controller', { statusCode: 404 }));
 
     render(NodeConfigModalHarness, { props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) } });
 
@@ -306,6 +307,39 @@ describe('node form placement controls (#436)', () => {
     loadPlacementOptions.mockResolvedValue(options());
     await fireEvent.click(screen.getByTestId('node-config-placement-retry'));
     await waitFor(() => expect(screen.queryByTestId('node-config-placement-error')).toBeNull());
+  });
+
+  it('blocks Create when the first placement probe fails, until it succeeds or the user continues locally', async () => {
+    loadPlacementOptions.mockRejectedValue(new ApiError('backend down', { statusCode: 502 }));
+    render(NodeConfigModalHarness, {
+      props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) }
+    });
+
+    await waitFor(() => expect(screen.getByTestId('node-config-placement-error')).toHaveTextContent('backend down'));
+    const create = screen.getByRole('button', { name: 'Add node' });
+    expect(create).toBeDisabled();
+    // A forced submit is refused too: nothing is created silently.
+    await fireEvent.submit(screen.getByRole('dialog').querySelector('form')!);
+    expect(screen.getByTestId('submit-payload').textContent).toBe('');
+
+    // Explicit consent to the local default unblocks it, with the field omitted.
+    await fireEvent.click(screen.getByTestId('node-config-placement-continue-local'));
+    expect(create).toBeEnabled();
+    const payload = await submitCreate();
+    expect(payload.payload).not.toHaveProperty('placement_host_id');
+  });
+
+  it('unblocks Create when a retry of the placement probe succeeds', async () => {
+    loadPlacementOptions.mockRejectedValueOnce(new ApiError('backend down', { statusCode: 502 }));
+    render(NodeConfigModalHarness, {
+      props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) }
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Add node' })).toBeDisabled());
+
+    loadPlacementOptions.mockResolvedValue(options());
+    await fireEvent.click(screen.getByTestId('node-config-placement-retry'));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Add node' })).toBeEnabled());
+    expect(screen.getByTestId('node-config-host')).toBeInTheDocument();
   });
 
   it('locks the select while the node data pins its host and drops the network-requirements claim (F11)', async () => {
