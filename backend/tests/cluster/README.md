@@ -12,7 +12,78 @@ is a precondition for the release acceptance tests.
 | VXLAN forwarding between all pairs, untagged and VLAN 100, at the guest MTU | Yes |
 | Oversize rejection and isolation of segments with overlapping addresses | Yes |
 
-## Requirements
+## Product API smoke (#436)
+
+`test_cluster_product.py` drives the shipped application over HTTP: it logs
+in through the real auth route, reads the cluster inventory, and — only when
+a lab run ID is supplied — runs one throwaway lab through pinned node
+placement, start/status, an optional remote console lookup and an optional
+managed-network identity check, then stops the node, deletes the lab and
+verifies it is gone. It never contacts compute hosts, never runs commands,
+and never touches anything outside the one lab it created.
+
+| Check | Changes the app |
+| --- | --- |
+| `GET /api/cluster/hosts`, `/placement`, `/status` shape and enrolled hosts | No |
+| Temporary lab, pinned and automatic node placement round-trip | Yes (one lab) |
+| Start/status with the correct assigned host, then stop | Yes (one node) |
+| Remote primary console endpoint, managed network identity | Only with the opt-ins below |
+
+### Run
+
+```bash
+cd backend
+NOVA_VE_PRODUCT_SMOKE=1 NOVA_VE_API_BASE=https://nova.example.com \
+NOVA_VE_API_USERNAME=admin NOVA_VE_API_PASSWORD="$PW" \
+python -m pytest tests/cluster/test_cluster_product.py -v
+```
+
+Add `NOVA_VE_CLUSTER_LAB_RUN=<run-id>` (6–32 chars of `a-z 0-9 -`, new per
+run) for the lab lifecycle. Set `NOVA_VE_CLUSTER_HOSTS=1` to run against a
+standalone install: the cluster routes must exist with only the local host
+enrolled, and the pin falls back to the local host. Without
+`NOVA_VE_PRODUCT_SMOKE=1` every live test is skipped; the offline guard
+tests always run.
+
+| Variable | Purpose |
+| --- | --- |
+| `NOVA_VE_API_TOKEN` | Alternative to username/password (preferred) |
+| `NOVA_VE_API_VERIFY_TLS=0` | Accept a lab-only self-signed certificate |
+| `NOVA_VE_CLUSTER_HOSTS` | Expected enrolled hosts, default 3 |
+| `NOVA_VE_CLUSTER_PIN_HOST` | Pin a specific host id instead of the first ready remote |
+| `NOVA_VE_CLUSTER_NODE_TYPE/TEMPLATE/IMAGE` | Node to start; defaults `docker`/`docker`/`alpine:latest` |
+| `NOVA_VE_CLUSTER_CONSOLE=1` | Also check the remote primary console endpoint |
+| `NOVA_VE_CLUSTER_NETWORK=1` | Also create a managed network with a service host |
+| `NOVA_VE_CLUSTER_START_TIMEOUT` | Seconds to wait for `running` (default 300) |
+
+Credentials live only in the environment: failure messages are redacted and
+nothing is committed. The lab is named `zz-436-product-smoke-<run-id>`; the
+tests refuse to stop, delete or report any lab whose path does not match
+that pattern, disposal runs in the fixture teardown even after a failure,
+and the last check verifies the lab answers 404 and no file with this run's
+name remains in the user's tree.
+
+### Unsupported setups
+
+- An account that is not an admin: host listing is admin-only.
+- A build without the `/api/cluster` routes (pre-#436): the live tests fail
+  by design rather than skip.
+- `GET`-blocked proxies or TLS-terminating proxies that rewrite the API:
+  point `NOVA_VE_API_BASE` at the controller origin.
+- The console check needs a started node on a remote host; the network
+  check needs DHCP-capable isolated bridges on the service host.
+
+### Contract gaps (asserted anyway, listed for the controller lane)
+
+The assertions follow the #436 controller contract. The payload of a remote
+console beyond host/port/console mode (any token field is checked when
+present), and the cluster fields of network info (scope, participating
+hosts, VNI) are not in the contract; only the documented subset is checked.
+While the controller lane is in progress, expect failures on
+`placement_host_id` and `network.config.service_host_id` round-trips until
+those request fields land.
+
+## Requirements (underlay checks)
 
 - Python 3.12 with the backend requirements on the machine running pytest.
 - Key-based SSH to each host with its host key already trusted. Host keys are
@@ -21,7 +92,7 @@ is a precondition for the release acceptance tests.
   between the hosts. The harness does not edit firewall rules.
 - IPv4 underlay on a trusted or encrypted network; VXLAN is unencrypted.
 
-## Run
+## Run (underlay checks)
 
 Copy `inventory.example.json` **outside the repository** and edit it. Use a new
 `run_id` for every run. `underlay_mtu` is the MTU you expect to hold between
@@ -46,7 +117,7 @@ Then add `NOVA_VE_CLUSTER_MUTATE=<run_id>` to the command above.
 Without these variables the live tests are skipped; the offline safety tests
 always run.
 
-## What is created, and cleanup
+## What the underlay checks create, and cleanup
 
 Per host: two network namespaces named `n436-<tag>-{1,2}`, each holding one
 VXLAN interface and one VLAN sub-interface. `<tag>` derives from `run_id`. No
