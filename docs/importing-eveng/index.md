@@ -20,6 +20,7 @@ The wrapper sources the installed nova-ve environment, finds the backend virtual
 - [Importing images](images.md) — per-kind source → destination mapping for qemu / dynamips / iol / docker, plus boot-disk precedence and verification recipes.
 - [Vendor coverage](vendor-coverage.md) — which vendor adapters can emit a nova-ve template natively.
 - [Reading the manifest](manifest.md) — the manifest JSON shape, handling `needs-manual-review`, and rollback.
+- [Migration walk-through](../migrating-from-eve-ng.md) — the import from a fresh nova-ve host end to end: wrapper defaults, the QEMU destination layout, manifest review and the copy-strategy opt-outs.
 
 !!! tip "Fast and data-safe by default"
     Running `import-eveng-templates.sh` with no flags moves each image file under `/opt/unetlab/addons/...` into `/var/lib/nova-ve/images` and symlinks the original path back at the moved file. No bytes are deleted or duplicated and EVE-NG keeps working; pass `--copy-only` for the conservative copy + sha256-verify behaviour, or `--delete-source` / the unsafe `--move` when you really want the source files gone.

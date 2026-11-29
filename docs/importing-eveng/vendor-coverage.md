@@ -9,7 +9,7 @@ After image migration, the importer attempts to emit a nova-ve template per prio
 | Cisco IOL | IOL | `cisco_iol.py` |
 | Cisco IOSv L2 | QEMU | `cisco_iosv_l2.py` |
 | Cisco IOSv L3 | QEMU | `cisco_iosv_l3.py` |
-| Cisco Dynamips (c3725, c7200) | Dynamips | `dynamips.py` — Phase 1 ships c3725 + c7200; c1700/c2600/c2691/c3620/c3640/c3745 are matched but flagged `needs-manual-review` until their runtime path lands |
+| Cisco Dynamips (c3725, c7200) | Dynamips | `dynamips.py` — c3725 and c7200; c1700/c2600/c2691/c3620/c3640/c3745 are matched but flagged `needs-manual-review` because the runtime does not support them |
 | Generic Linux | QEMU | `generic_linux.py` (catch-all for unmatched qemu images) |
 | Juniper vMX | QEMU (paired VM) | `juniper_vmx.py` |
 | Juniper vQFX | QEMU (paired VM) | `juniper_vqfx.py` |
@@ -17,7 +17,7 @@ After image migration, the importer attempts to emit a nova-ve template per prio
 | MikroTik CHR | QEMU | `mikrotik_chr.py` |
 | VyOS | QEMU | `vyos.py` |
 
-Anything outside this set still has its image copied — only the *template* layer is skipped. The image is available; you can hand-author a template JSON under `/var/lib/nova-ve/templates/<vendor>/<key>.json` and the node modal will pick it up.
+Anything outside this set still has its image migrated — only the *template* layer is skipped. The image is available; hand-author a template under `/var/lib/nova-ve/templates/<type>/<key>.yml` (or create it in **Library → Images & Templates**) and the node modal picks it up.
 
 ## Paired-VM templates
 

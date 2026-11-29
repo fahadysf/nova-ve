@@ -23,14 +23,7 @@ Anything outside these four addon trees is ignored. To slim down a long-running 
 
 Each vendor directory (`/opt/unetlab/addons/qemu/<vendor-ver>/`) is treated as one image. **Every file** inside it is moved to the matching `qemu/<vendor-ver>/` destination — `.qcow2` boot disks, `cdrom.iso` install media, and any vendor-specific helper files. The destination preserves filenames byte-for-byte so a QEMU-launched node sees the same disk geometry it saw under EVE-NG.
 
-**Boot-disk precedence** (per-directory, used by template adapters to know which disk to attach as boot media):
-
-1. `cdrom.iso`
-2. `virtioa.qcow2`
-3. `hda.qcow2`
-4. The lexicographically-first `*.qcow2`
-
-In the default mode the destination dir keeps the stable `cdrom.iso` handle: a symlink inside the destination pointing at the chosen boot disk.
+**Media selection** happens at node start, not in the importer: the runtime looks in the image directory for the canonical file names `hda.qcow2` (boot disk) and `cdrom.iso` (ISO) and otherwise takes the lexicographically first `*.qcow2` or `*.iso`. See the destination layout in [Migrating from EVE-NG](../migrating-from-eve-ng.md#required-qemu-destination-layout).
 
 ## Dynamips images
 

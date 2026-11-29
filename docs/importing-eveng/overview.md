@@ -68,7 +68,7 @@ cd "${NOVA_VE_REPO_DIR:-/var/lib/nova-ve/nova-ve-git}"
 ./deploy/scripts/import-eveng-templates.sh --dry-run
 ```
 
-The dry run walks the source tree, evaluates each file's idempotency check (sha256 vs the existing destination), and prints a planned step-by-step narration (`would be moving ...`) plus the planned summary on stdout. No filesystem mutation, no manifest written. If `/opt/unetlab` is missing or empty, the planned manifest is empty (`imported: []`, `skipped: []`, `templates: []`, `errors: []`).
+The dry run walks the source tree, evaluates each file's idempotency check against the existing destination (size and the first and last 64 KiB, then the full SHA-256), and prints a planned step-by-step narration (`would be moving ...`) plus the planned summary on stdout. No filesystem mutation, no manifest written. If `/opt/unetlab` is missing or empty, the planned manifest is empty (`imported: []`, `skipped: []`, `templates: []`, `errors: []`).
 
 `--dry-run` does **not** require root.
 

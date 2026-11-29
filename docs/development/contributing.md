@@ -34,6 +34,26 @@ Fork → branch → push → PR against `main`. Direct pushes to `main` are rese
     npm run build
     ```
 
+=== "UI sandbox (Docker)"
+
+    To work on the web UI without a lab host, run the bundled sandbox from the
+    repository root:
+
+    ```bash
+    docker compose up -d --build
+    docker compose logs backend | grep -i "bootstrap admin password"   # first start only
+    ```
+
+    It starts PostgreSQL, the backend in sandbox mode and the Vite dev server,
+    and serves the UI at `http://127.0.0.1:5173` with hot reload. Labs, folders,
+    templates, themes and the snippet library can be browsed and edited; host
+    networking is a no-op and nodes cannot start or open consoles (the stack has
+    no QEMU, Docker socket or Guacamole). The backend image bakes the Python
+    code, so rebuild it after backend changes (`docker compose build backend
+    && docker compose up -d backend`). Data lives in Docker volumes; `.env` at
+    the repository root sets the bind address and ports (see `.env.example`),
+    and `docker compose down -v` resets everything.
+
 ## Pull request expectations
 
 - Explain *what* and *why*; reference the related issue.
@@ -42,7 +62,7 @@ Fork → branch → push → PR against `main`. Direct pushes to `main` are rese
 
 ## Commit style
 
-Small, coherent commits with descriptive messages. Structured commit trailers (decision records) are preferred — maintainers may squash on merge.
+Small, coherent commits with descriptive messages — one topic per commit, with a subject line that references the related issue where applicable. Maintainers may squash or rewrite history on merge.
 
 ## Licensing
 

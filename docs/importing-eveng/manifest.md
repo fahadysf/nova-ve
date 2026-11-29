@@ -25,7 +25,7 @@ Workflow:
      /var/lib/nova-ve/import-manifest.json
    ```
 2. For each: read the `reason` field, then either:
-    - hand-author a nova-ve template JSON under `/var/lib/nova-ve/templates/<vendor>/<key>.json`, or
+    - hand-author a nova-ve template under `/var/lib/nova-ve/templates/<type>/<key>.yml`, or
     - open a follow-up issue if the importer should support that vendor pattern natively.
 
 Note: re-running the importer **regenerates adapter-emitted templates** from the source tree — hand-edits made directly to a generated template file are overwritten on the next run. Keep customisations in differently-named template files.

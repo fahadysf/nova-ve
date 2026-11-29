@@ -35,14 +35,14 @@ Join the official Telegram channel for Nova-VE updates and discussion:
 
 ## What is nova-ve?
 
-nova-ve emulates a network of virtual devices (routers, switches, firewalls, hosts) on a single Linux host. Devices run as QEMU/KVM VMs or Docker containers. Networks between devices are Linux bridges or OVS bridges. The web UI gives you a topology editor that wires devices together, plus HTML5 consoles for each running device.
+nova-ve emulates a network of virtual devices (routers, switches, firewalls, hosts) on a single Linux host. Devices run as QEMU/KVM VMs, Docker containers, Cisco IOL instances or Dynamips routers. Networks between devices are Linux bridges, optionally with their own subnet and DHCP, NAT-Cloud networks with outbound access, host bridges, or networks shared between labs. The web UI gives you a topology editor that wires devices together, plus HTML5 consoles for each running device.
 
 | Layer | Technology |
 |-------|-----------|
 | Frontend | Svelte 5 + SvelteKit + Svelte Flow + Tailwind CSS |
 | Backend | FastAPI + Pydantic + SQLAlchemy (async) |
 | Database | PostgreSQL (app data) + JSON files (lab topology) |
-| Virtualization | QEMU/KVM + Docker |
+| Virtualization | QEMU/KVM + Docker + Cisco IOL + Dynamips |
 | Console | Apache Guacamole (HTML5) |
 | Reverse proxy | Caddy |
 | Base OS | Ubuntu 26.04 LTS |

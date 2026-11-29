@@ -14,13 +14,14 @@ Standard locations for application state, configuration, and installed component
 | `/var/lib/nova-ve/tmp/<lab>/<node-id>/` | `nova-ve` service user | 0755 | Per-node runtime state — qcow2 overlays, stdout/stderr logs, QMP sockets. |
 | `/var/lib/nova-ve/tmp/node-runtime/` | `nova-ve` service user | 0755 | Persisted per-node runtime records (`<lab>-<node>.json`). |
 | `/var/lib/nova-ve/runtime/pids.json` | `nova-ve` service user | 0644 | Registered process PIDs (survive backend restarts for re-adoption). |
+| `/var/lib/nova-ve/runtime/idle_pc_cache.json` | `nova-ve` service user | 0644 | Dynamips idle-PC values, keyed by image SHA-256. |
 | `/var/lib/nova-ve/system-settings.json` | `nova-ve` service user | 0644 (umask) | Persisted editable settings (apply at backend startup). |
 | `/var/lib/nova-ve/iourc/` | `nova-ve` service user | 0700 | System IOURC license directory for IOL nodes. |
 | `/var/lib/nova-ve/guacamole/` | root | 0755 | Guacamole compose stack state. |
 | `/var/lib/nova-ve/images/` | `nova-ve` service user | 0755 | Vendor base images. |
-| `/var/lib/nova-ve/images/<kind>/<key>/` | `nova-ve` service user | 0755 | Per-image bundle (qemu / dynamips / iol / docker). |
-| `/var/lib/nova-ve/templates/` | `nova-ve` service user | 0755 | Node templates (importer output + hand-authored). |
-| `/var/lib/nova-ve/templates/<vendor>/<key>.json` | `nova-ve` service user | 0644 | One template. |
+| `/var/lib/nova-ve/images/<type>/<image>/` | `nova-ve` service user | 0755 | One image of a node type (qemu / dynamips / iol / docker). |
+| `/var/lib/nova-ve/templates/` | `nova-ve` service user | 0755 | Node templates (importer output, library edits, hand-authored). |
+| `/var/lib/nova-ve/templates/<type>/<key>.yml` | `nova-ve` service user | 0644 | One template (legacy `*.json` is still read). |
 | `/var/lib/nova-ve/templates/icons/` | `nova-ve` service user | 0755 (umask) | Shared icon library (PNG/SVG) referenced by templates by file name. Written only by the icon upload endpoint. |
 | `/var/lib/nova-ve/snippets/` | `nova-ve` service user | 0700 | Custom console snippet definitions, one `<id>.yml` each (#429). Written only by the snippet library endpoints; treat the files as configuration. |
 | `/var/lib/nova-ve/labs/.recordings/<lab>.json/<lab id>/` | `nova-ve` service user | 0700 | Storage that travels with a lab file: session recordings (`<node id>/*.cast`, `*.log`) and console snippet runs (`snippets/<run id>/run.meta` plus one `.txt` per capture). Keyed by lab id, so a lab created later under the same file name does not inherit it. Never served from the filesystem; readable only through the recordings and snippets APIs. |
@@ -42,6 +43,10 @@ Standard locations for application state, configuration, and installed component
 | `/etc/sudoers.d/nova-ve` | root | 0440 | Visudo-validated `NOPASSWD:` sudoers fragment for the service user's privileged network helper calls. |
 | `/etc/caddy/Caddyfile` (or fragment) | root | 0644 | Caddy reverse-proxy config for the SPA + WS. |
 | `/etc/systemd/system/nova-ve-backend.service` | root | 0644 | Backend systemd unit. |
+| `/etc/nova-ve/backend.env` | root | 0600 | Backend environment file (generated from `deploy/env/backend.env.example`); referenced by the unit's absolute path. |
+| `/etc/nova-ve/instance_id` | root | 0644 | Per-host UUID written once at provisioning; bridge and TAP names derive from it. |
+| `/etc/nova-ve/nova-ve.env` | root | — | Optional `NOVA_VE_KSM_*` overrides read by the KSM tuner script; not created by the installer. |
+| `/etc/systemd/system/nova-ve-ksm.service`, `nova-ve-postboot.service`, `nova-ve-bridge-cloud-learning.service` | root | 0644 | Units installed alongside the backend. |
 
 ## Source repo
 
@@ -49,7 +54,7 @@ Standard locations for application state, configuration, and installed component
 |---|---|
 | `/var/lib/nova-ve/nova-ve-git/` | Clone of this repo; existing legacy `~${SUDO_USER}/nova-ve-git/` checkouts are reused during migration when present. |
 | `/var/lib/nova-ve/nova-ve-git/backend/.venv/` | Backend Python venv. |
-| `/var/lib/nova-ve/nova-ve-git/frontend/build/` | Frontend Vite build output (rsync'd into `/var/lib/nova-ve/www/`). |
+| `/var/lib/nova-ve/nova-ve-git/frontend/build/` | Frontend Vite build output (copied into `/var/lib/nova-ve/www/`). |
 | `/var/lib/nova-ve/nova-ve-git/deploy/scripts/` | Bootstrap / deploy / smoke-check scripts. |
 | `/var/lib/nova-ve/nova-ve-git/backend/snippets/` | Shipped, read-only console snippet definitions (#429). Custom definitions live in `/var/lib/nova-ve/snippets/`, never here. |
 
@@ -60,7 +65,12 @@ Standard locations for application state, configuration, and installed component
 | `/opt/nova-ve/bin/` | root | 0755 | Privileged helper binaries. |
 | `/opt/nova-ve/bin/nova-ve-net.py` | root | 0755 | Bridge / veth / TAP / NAT / dnsmasq operations. Invoked via sudo from the backend. |
 | `/opt/nova-ve/bin/nova-ve-console-proxy.py` | root | 0755 | Console TCP forwarder for Docker / Dynamips consoles. |
+| `/opt/nova-ve/bin/nova-ve-ksm.sh` | root | 0755 | Turns on and tunes Kernel Samepage Merging at boot (`nova-ve-ksm.service`). |
+| `/opt/nova-ve/bin/nova-ve-netplan-gen.py` | root | 0755 | Generates the netplan for Bridge-Cloud provisioning. |
 | `/opt/nova-ve/bin/nova-ve-backup.py` | root | 0755 | Netplan snapshot / restore used by Bridge-Cloud provisioning. |
+| `/opt/nova-ve/bin/nova-ve-marker.sh` | root | 0755 | Writes the Bridge-Cloud install-flow marker atomically; sourced by the provision script and the post-boot service. |
+| `/opt/nova-ve/bin/nova-ve-bridge-cloud.sh` | root | 0755 | Bridge-Cloud install phase that runs once after the reboot: generates and applies the netplan and verifies outbound reachability. |
+| `/opt/nova-ve/bin/nova-ve-bridge-cloud-learning.sh` | root | 0755 | Disables MAC learning on the uplink of every Bridge-Cloud bridge (post-boot service). |
 | `/opt/nova-ve/qemu/<version>/` | root | 0755 | Side-by-side QEMU builds for per-node QEMU version selection (installed by `install.sh` from the `nova-ve-qemu` pack; optional). |
 
 ## What you can safely move

@@ -2,7 +2,7 @@
 
 Thanks for your interest in contributing.
 
-`nova-ve` is currently a pre-alpha clean-room reimplementation effort. Please
+`nova-ve` is currently an alpha clean-room reimplementation effort. Please
 expect rough edges, incomplete features, and active architecture changes.
 
 ## Contribution Model
@@ -60,6 +60,26 @@ npm run check
 npm test
 npm run build
 ```
+
+### UI sandbox (Docker)
+
+To work on the web UI without a lab host, run the bundled sandbox from the
+repository root:
+
+```bash
+docker compose up -d --build
+docker compose logs backend | grep -i "bootstrap admin password"   # first start only
+```
+
+It starts PostgreSQL, the backend in sandbox mode and the Vite dev server,
+and serves the UI at `http://127.0.0.1:5173` with hot reload. Labs, folders,
+templates, themes and the snippet library can be browsed and edited; host
+networking is a no-op and nodes cannot start or open consoles (the stack has
+no QEMU, Docker socket or Guacamole). The backend image bakes the Python
+code, so rebuild it after backend changes (`docker compose build backend
+&& docker compose up -d backend`). Data lives in Docker volumes; `.env` at
+the repository root sets the bind address and ports (see `.env.example`),
+and `docker compose down -v` resets everything.
 
 ### Database / Local Services
 

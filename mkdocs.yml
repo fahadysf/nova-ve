@@ -100,12 +100,14 @@ nav:
       - Importing images: importing-eveng/images.md
       - Vendor coverage: importing-eveng/vendor-coverage.md
       - Reading the manifest: importing-eveng/manifest.md
+      - Migration walk-through: migrating-from-eve-ng.md
   - Operations:
       - operations/index.md
       - Backups: operations/backups.md
       - Upgrading: operations/upgrading.md
       - Troubleshooting: operations/troubleshooting.md
       - Activity log: operations/activity-log.md
+      - VMware deployment: operations/vmware-deployment.md
   - Reference:
       - reference/index.md
       - Full-lab build API: reference/lab-build-api.md

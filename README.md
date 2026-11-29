@@ -18,7 +18,7 @@ Official Telegram channel for Nova-VE updates and discussion:
 | Frontend | Svelte 5 + SvelteKit + Svelte Flow + Tailwind CSS |
 | Backend | FastAPI + Pydantic + SQLAlchemy (async) |
 | Database | PostgreSQL (app data) + JSON files (lab topology) |
-| Virtualization | QEMU/KVM + Docker |
+| Virtualization | QEMU/KVM + Docker + Cisco IOL + Dynamips |
 | Console | Apache Guacamole (HTML5) |
 | Reverse Proxy | Caddy |
 | Base OS | Ubuntu 26.04 LTS |
@@ -42,13 +42,14 @@ That single command:
 2. Creates/reuses the dedicated `nova-ve` service user and clones this repo to `/var/lib/nova-ve/nova-ve-git` by default.
 3. Bootstraps the host PostgreSQL role/db (`nova` / `novadb`) and the dockerized Guacamole stack (`guacdb` / `guacd` / `guacamole`).
 4. Builds the FastAPI backend (Python venv + Alembic migrations + initial seed).
-5. Builds the SvelteKit frontend (`npm ci` + `vite build`) into `/var/lib/nova-ve/www`.
+5. Builds the SvelteKit frontend (`npm install` + `vite build`) into `/var/lib/nova-ve/www`.
 6. Installs the privileged network helper at `/opt/nova-ve/bin/` plus its `visudo`-validated sudoers fragment, including NAT-Cloud DHCP, NAT, and forwarding verbs.
 7. Optionally installs the side-by-side QEMU version pack (`/opt/nova-ve/qemu/<version>`) from the `nova-ve-qemu` companion repo — enables per-node QEMU version selection; disable with `NOVA_VE_QEMU_PKGS=0`.
-8. Drops systemd units (`nova-ve-backend`, `caddy`) and starts them.
-9. Reconciles existing NAT-Cloud bridge state on upgraded hosts and deploys Docker runtime reconciliation for stale same-name containers.
-10. Runs the in-tree smoke check.
-11. Writes a private installation summary and reports its path.
+8. Builds the bundled demo images (`nova-ve/alpine-telnet`, `nova-ve/alpine-vnc`) and installs the platform images (management server, browser station, lab desktop); skip with `NOVA_VE_SKIP_DEMO_IMAGES=1` and `NOVA_VE_SKIP_PLATFORM_IMAGES=1`.
+9. Drops the systemd units (`nova-ve-backend`, `caddy`, `nova-ve-ksm`, `nova-ve-postboot`, `nova-ve-bridge-cloud-learning`) and starts them.
+10. Reconciles existing NAT-Cloud bridge state on upgraded hosts and deploys Docker runtime reconciliation for stale same-name containers.
+11. Runs the in-tree smoke check.
+12. Writes a private installation summary and reports its path.
 
 The script is idempotent: re-running it fast-forwards the repo, reapplies templates, reinstalls the helper, reconciles NAT-Cloud runtime state for existing bridges, and restarts services without rotating existing secrets.
 
@@ -61,11 +62,15 @@ Override knobs (env vars):
 | `NOVA_VE_REPO_DIR` | `/var/lib/nova-ve/nova-ve-git` | Clone destination; legacy `~${SUDO_USER}/nova-ve-git` checkouts are reused during migration when present |
 | `NOVA_VE_SERVICE_USER` | `nova-ve` | Dedicated UNIX service user that owns runtime state and runs the backend |
 | `NOVA_VE_OWNER` | (unset) | Compatibility alias for `NOVA_VE_SERVICE_USER` |
+| `NOVA_VE_SKIP_DEMO_IMAGES` | (unset) | Set to `1` to skip building the bundled demo images (`alpine:3.22` pull, `nova-ve/alpine-telnet`, `nova-ve/alpine-vnc`) |
+| `NOVA_VE_SKIP_PLATFORM_IMAGES` | (unset) | Set to `1` to skip installing the platform images (management server, browser station, lab desktop) |
 | `NOVA_VE_QEMU_PKGS` | `1` | Install the side-by-side QEMU version pack (per-node QEMU version selection) |
 | `NOVA_VE_QEMU_RELEASE` | `v1.0.0` | `nova-ve-qemu` GitHub Release tag to pull the pack from |
 | `NOVA_VE_QEMU_VERSIONS` | `2.12.1 4.1.0 5.2.0 11.1.3` | QEMU versions to install side-by-side under `/opt/nova-ve/qemu/` |
 
 After install, open `http://<host>/` and log in with the admin credentials reported by the installer.
+
+To try or work on the web UI without a lab host, run the bundled Docker sandbox from the repository root (`docker compose up -d --build`, UI at `http://127.0.0.1:5173`; nodes cannot start there).
 
 For development workflows (running the backend with `--reload`, the frontend dev server, or a Rancher Desktop loop on macOS), see the [Deployment contract](docs/development/deployment-contract.md) and the helper scripts in [`deploy/scripts/`](deploy/scripts/).
 
