@@ -244,8 +244,8 @@ OPENAPI_TAGS: list[Dict[str, Any]] = [
             "licence (IOURC) status and upload, the Bridge-Cloud and cloud "
             "inventories, the networks offered for sharing, runtime log files "
             "with tail, and the administrator activity log. The root-level "
-            "`VERSION` routes are reachable only on the backend port, not "
-            "through the reverse proxy."
+            "`VERSION`, `local_version` and `online_version` routes are forwarded "
+            "by the reverse proxy too (paths match case-insensitively)."
         ),
     },
 ]

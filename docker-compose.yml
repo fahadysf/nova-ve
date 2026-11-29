@@ -132,7 +132,7 @@ services:
       - /app/node_modules
     environment:
       - NODE_ENV=development
-      # Vite proxies /api + /VERSION to the backend service, not localhost.
+      # Vite proxies /api, /ws and the root-level version routes to the backend service, not localhost.
       - NOVA_VE_BACKEND_ORIGIN=http://backend:8000
     command: npm run dev -- --host 0.0.0.0
 

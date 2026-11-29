@@ -320,8 +320,10 @@ async def shutdown():
 async def version() -> str:
     """JSON string literal with the running backend's version.
 
-    Root-level and legacy: the reverse proxy forwards only ``/api/*``,
-    ``/ws/*`` and ``/html5*``, so this is reachable on the backend port only.
+    Root-level and legacy. The reverse proxy forwards this path, like
+    ``/local_version`` and ``/online_version``, beside ``/api/*``, ``/ws/*``
+    and ``/html5*``. The proxy matches paths case-insensitively; every other
+    root path is the single-page app.
     """
     return VERSION
 

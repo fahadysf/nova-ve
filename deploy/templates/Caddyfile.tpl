@@ -13,6 +13,14 @@
             reverse_proxy 127.0.0.1:8000
         }
 
+        # Root-level version routes (#457). Exact paths, matched case-insensitively
+        # like every path here; any other root path still falls through to the
+        # single-page app below.
+        @version path /VERSION /local_version /online_version
+        handle @version {
+            reverse_proxy 127.0.0.1:8000
+        }
+
         @ws path /ws/*
         handle @ws {
             reverse_proxy 127.0.0.1:8000

@@ -99,7 +99,8 @@ change a live lab. For a local browser run, start the frontend and run
 ## Building
 
 ```bash
-# Dev server with hot reload. Proxies /api, /ws and /VERSION to NOVA_VE_BACKEND_ORIGIN
+# Dev server with hot reload. Proxies /api, /ws and the three root-level version routes
+# (/VERSION, /local_version, /online_version) to NOVA_VE_BACKEND_ORIGIN
 # (default http://127.0.0.1:8000) and /html5 to NOVA_VE_HTML5_ORIGIN (default http://127.0.0.1:18081);
 # the port comes from NOVA_VE_FRONTEND_PORT (default 5173).
 cd frontend && npm run dev

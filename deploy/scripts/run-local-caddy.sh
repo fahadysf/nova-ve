@@ -23,7 +23,8 @@ cat > "${CADDYFILE}" <<EOF
     reverse_proxy ${BACKEND_ORIGIN}
   }
 
-  handle /VERSION {
+  # Root-level version routes (#457); everything else is the single-page app.
+  handle /VERSION /local_version /online_version {
     reverse_proxy ${BACKEND_ORIGIN}
   }
 

@@ -3,6 +3,7 @@ set -euo pipefail
 
 HOST="${NOVA_VE_SMOKE_HOST:-127.0.0.1}"
 SKIP_OS_CHECK="${NOVA_VE_SKIP_OS_CHECK:-0}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 retry() {
   local attempts="$1"
@@ -78,6 +79,13 @@ retry 20 2 bash -lc "curl -fsS 'http://127.0.0.1:8000/api/health' | grep -q '\"d
 retry 20 2 bash -lc "curl -fsS 'http://${HOST}/api/health' | grep -q '\"database\":\"ok\"'"
 retry 20 2 bash -lc "curl -fsS 'http://${HOST}/' | grep -qi '<!doctype html'"
 retry 20 2 bash -lc "curl -fsS 'http://${HOST}/html5/' | grep -qi 'guacamole'"
+
+# #457: the front door forwards the root-level version routes to the backend.
+# The answer must be this checkout's version, not the single-page app's
+# index.html, which is what every unproxied root path returns.
+EXPECTED_VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "${SCRIPT_DIR}/../../backend/app/main.py")"
+test -n "${EXPECTED_VERSION}"
+retry 10 2 bash -lc "curl -fsS 'http://${HOST}/VERSION' | grep -qx '\"${EXPECTED_VERSION}\"'"
 retry 10 2 curl -fsS -c /tmp/nova-ve-smoke.cookies \
   -H 'content-type: application/json' \
   -d "{\"username\":\"${ADMIN_USERNAME}\",\"password\":\"${NOVA_VE_ADMIN_PASSWORD}\"}" \
