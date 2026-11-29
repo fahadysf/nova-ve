@@ -11,6 +11,8 @@
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
   import { apiRequest } from '$lib/api';
   import { toastStore } from '$lib/stores/toasts';
+  import { isClusterUnavailable, loadCluster } from '$lib/services/cluster';
+  import type { ClusterStatus } from '$lib/types';
 
   interface SettingsData {
     auth: {
@@ -41,6 +43,8 @@
   }
 
   let settings: SettingsData | null = null;
+  // #436 — read-only cluster facts; null when the backend has no controller.
+  let cluster: ClusterStatus | null = null;
   let discoveryCadence = 30;
   let natPool = '';
   let sessionMaxAge = 14400;
@@ -81,6 +85,17 @@
     sessionMaxAge = data.data.auth.session_max_age;
     externalConsoleHost = data.data.networking.external_console_host;
     terminalFont = data.data.console.terminal_font_name;
+    await loadClusterInfo();
+  }
+
+  /** #436 — best-effort cluster facts; silently absent on single-host builds. */
+  async function loadClusterInfo() {
+    try {
+      cluster = await loadCluster({ suppressToast: true });
+    } catch (error) {
+      if (isClusterUnavailable(error)) cluster = null;
+      // Transient failures keep the last good view.
+    }
   }
 
   async function save() {
@@ -222,6 +237,29 @@
               </dl>
             </div>
           {/each}
+
+          <!-- #436: cluster enrollment state and the enforced release limit. -->
+          {#if cluster}
+            <div class="rounded-2xl border border-gray-800 bg-gray-900/95 p-5" data-testid="settings-group-cluster">
+              <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Cluster (read-only)</div>
+              <dl class="mt-3 space-y-2">
+                {#each [
+                  ['Clustering', cluster.cluster_enabled === false ? 'disabled' : 'enabled'],
+                  ['Hosts enrolled', String(cluster.hosts?.length ?? 0)],
+                  ['Release limit', cluster.limit ? `up to ${cluster.limit} hosts` : 'unknown'],
+                  ['Drained hosts', String((cluster.hosts ?? []).filter((host) => host.drained === true).length)]
+                ] as [key, value] (key)}
+                  <div class="flex items-center justify-between gap-4 text-sm">
+                    <dt class="shrink-0 capitalize text-gray-500">{key}</dt>
+                    <dd class="truncate font-mono text-[12px] text-gray-300" title={value}>{value}</dd>
+                  </div>
+                {/each}
+              </dl>
+              <p class="mt-3 text-[10px] leading-relaxed text-gray-500">
+                Enroll and manage hosts under System → Cluster. The release limit is enforced by the server.
+              </p>
+            </div>
+          {/if}
         </div>
       </div>
     {:else}

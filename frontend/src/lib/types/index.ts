@@ -455,6 +455,167 @@ export interface FolderListing {
   labs: LabListItem[];
 }
 
+// --- Cluster (#436) --------------------------------------------------------
+//
+// Mirrors the controller contract draft (worktree controller-contract.md):
+// /api/cluster/hosts (admin), /api/cluster/placement + /api/cluster/status
+// (authenticated). Every field except ids is optional at runtime — the UI
+// renders with fallbacks instead of assumptions while the contract settles.
+
+/** Managed host lifecycle state (controller contract). */
+export type ClusterHostStatus = 'pending' | 'ready' | 'degraded' | 'draining' | 'unreachable';
+
+/** Runtimes the host can serve, keyed by runtime name. */
+export interface ClusterHostCapabilities {
+  runtimes?: Record<string, boolean> | null;
+  kvm?: boolean | null;
+  overlay?: boolean | null;
+  capture?: boolean | null;
+}
+
+/** Measured + reserved host capacity (controller contract field names). */
+export interface ClusterHostResources {
+  cpu_count?: number | null;
+  cpu_capacity?: number | null;
+  cpu_reserved?: number | null;
+  cpu_percent?: number | null;
+  ram_total_mb?: number | null;
+  ram_capacity_mb?: number | null;
+  ram_reserved_mb?: number | null;
+  ram_used_mb?: number | null;
+  disk_total_mb?: number | null;
+  disk_free_mb?: number | null;
+  running_nodes?: number | null;
+}
+
+/**
+ * One enrollment / readiness check: `id` is one of `identity`, `runtime`,
+ * `overlay`, `ready`; `state` is `ok`, `pending`, or `failed`. Label/name
+ * and detail/message aliases are tolerated for older drafts.
+ */
+export interface ClusterHostCheck {
+  id?: string | null;
+  label?: string | null;
+  name?: string | null;
+  state?: string | null;
+  message?: string | null;
+  detail?: string | null;
+}
+
+/**
+ * Enrolled host, as returned by `GET /api/cluster/hosts` (admin) and
+ * `GET /api/cluster/hosts/{id}`.
+ */
+export interface ClusterHost {
+  /** Durable host identity (agent ID); the only guaranteed field. */
+  id: string;
+  /** Operator-facing label; falls back to the id. */
+  name?: string | null;
+  /** True for the controller's own local compute host. */
+  is_local?: boolean | null;
+  /** Roles, e.g. `['controller', 'compute']`. */
+  roles?: string[] | null;
+  status?: string | null;
+  /** True while the host is drained and refuses new placements. */
+  drained?: boolean | null;
+  /** Last successful management contact; epoch seconds or ISO. */
+  last_seen?: string | number | null;
+  /** When the latest telemetry sample was taken; epoch seconds or ISO. */
+  sample_time?: string | number | null;
+  /** Server-computed staleness flag for the telemetry sample. */
+  stale?: boolean | null;
+  version?: string | null;
+  capabilities?: ClusterHostCapabilities | null;
+  resources?: ClusterHostResources | null;
+  checks?: ClusterHostCheck[] | null;
+}
+
+/** `GET /api/cluster/hosts` payload (admin). */
+export interface ClusterStatus {
+  hosts: ClusterHost[];
+  /** Enforced release host limit (three in the first release). */
+  limit: number;
+  cluster_enabled: boolean;
+}
+
+/** Dependency lists the controller attaches to host detail / drain and to
+ * removal refusals (409 reason `host_has_dependencies`). */
+export interface ClusterHostDependencies {
+  running_nodes?: Array<{ lab_id: string; node_id: number; state?: string | null }> | null;
+  stored_nodes?: Array<{ lab_id: string; node_id: number; state?: string | null }> | null;
+  networks?: Array<{ network_uid: string; lab_id: string; network_id: number }> | null;
+}
+
+/** `GET /api/cluster/hosts/{id}` payload (admin): the host plus the
+ * dependencies that block drain/removal resolution. */
+export interface ClusterHostDetail extends ClusterHost {
+  dependencies?: ClusterHostDependencies | null;
+}
+
+/** `POST /api/cluster/enrollment` payload — a short-lived, single-use
+ * enrollment command for the operator to run on the new host. */
+export interface ClusterEnrollment {
+  /** The full command to paste on the joining host. */
+  command: string;
+  /** Expiry as epoch seconds (controller contract); ISO tolerated. */
+  expires_at?: string | number | null;
+  enrollment_id?: string | null;
+  /** Controller CA fingerprint the operator can verify out-of-band. */
+  ca_fingerprint?: string | null;
+}
+
+/** Why a placement choice is ineligible (controller contract). */
+export interface PlacementIneligibility {
+  reason: string;
+  message: string;
+}
+
+/** Host entry from `GET /api/cluster/placement` (any signed-in user). */
+export interface PlacementHost {
+  id: string;
+  name?: string | null;
+  is_local?: boolean | null;
+  status?: string | null;
+  /** False when the host cannot take new placements (runtime, image,
+   * capacity, or network requirements). */
+  eligible?: boolean | null;
+  /** Ineligibility explanations; string entries are tolerated. */
+  reasons?: Array<PlacementIneligibility | string> | null;
+  capabilities?: ClusterHostCapabilities | null;
+  resources?: ClusterHostResources | null;
+}
+
+export interface PlacementOptions {
+  hosts: PlacementHost[];
+  /** False on single-host deployments — placement controls stay hidden. */
+  cluster_enabled: boolean;
+  limit?: number | null;
+}
+
+/** Host row of `GET /api/cluster/status` (authenticated): a placement
+ * choice plus measured usage. */
+export interface ClusterSummaryHost extends PlacementHost {
+  last_seen?: string | number | null;
+  sample_time?: string | number | null;
+  stale?: boolean | null;
+}
+
+/** `GET /api/cluster/status` payload (authenticated). */
+export interface ClusterStatusSummary {
+  hosts_total: number;
+  hosts_reporting: number;
+  totals: {
+    running_nodes?: number | null;
+    cpu_reserved?: number | null;
+    ram_reserved_mb?: number | null;
+  } | null;
+  hosts: ClusterSummaryHost[];
+  cluster_enabled?: boolean | null;
+  limit?: number | null;
+}
+
+// --- end cluster (#436) ----------------------------------------------------
+
 // --- v2 schema (US-058) ---------------------------------------------------
 
 export type PortSide = 'top' | 'right' | 'bottom' | 'left';
@@ -614,6 +775,9 @@ export interface NetworkCreateConfig {
   shared_network_id?: string;
   /** Bridge-Cloud only — name of the host-owned br-eth* bridge. */
   host_bridge?: string;
+  /** #436 — host that owns this managed network's services (DHCP, NAT
+   * gateway). Optional; the controller preselects its local compute agent. */
+  service_host_id?: string;
 }
 
 export interface LabViewport {
@@ -674,6 +838,27 @@ export interface NodeData {
   /** Optional runtime/template capabilities echoed by newer backend responses. */
   capabilities?: TemplateCapabilities;
   interface_naming_scheme?: string | null;
+  /**
+   * #436 — requested compute host. `null` means Automatic placement; the
+   * field being absent entirely marks a legacy/local lab written before
+   * clustering existed (no cluster field is sent back for those).
+   */
+  placement_host_id?: string | null;
+  /**
+   * #436 — host the controller actually placed the node on, echoed by node
+   * reads once cluster placement has assigned one. Absent on local/legacy
+   * nodes.
+   */
+  assigned_host_id?: string | null;
+  /**
+   * #436 — controller-owned observed runtime state: `running`, `stopped`,
+   * `unknown`, `reserved`, or `failed`. `status` keeps its 0|2 meaning
+   * (2 while unknown/reserved = last known) — this field tells the truth.
+   */
+  runtime_state?: string | null;
+  /** #436 — host holding this node's mutable disks/config; starts are pinned
+   * to it and reassignment is disabled. */
+  data_host_id?: string | null;
 }
 
 export interface NodeCatalogImage {
@@ -857,6 +1042,40 @@ export interface NetworkInfo {
     ports: number | null;
   };
   host_bridge: string | null;
+  /**
+   * #436 — cluster view of this network, following the network lane's
+   * observation dict (network-contract.md) as surfaced through the lab
+   * info endpoint. Absent on single-host deployments and backends without
+   * the cluster controller; every field renders defensively.
+   */
+  cluster?: {
+    network_uid?: string | null;
+    /** Allocated VXLAN network identifier for cross-host segments. */
+    vni?: number | null;
+    /** Effective guest MTU after overlay encapsulation. */
+    mtu?: number | null;
+    /** Overlay ok AND all probes ok AND (service host) service ok. */
+    ready?: boolean | null;
+    /** Hosts carrying a bridge attachment for this network. */
+    participating_hosts?: string[] | null;
+    /** Host that owns the managed services (DHCP, NAT gateway). */
+    service_host_id?: string | null;
+    overlay?: {
+      state?: string | null;
+      issues?: string[] | null;
+    } | null;
+    peers?: Array<{
+      host_id?: string | null;
+      address?: string | null;
+      state?: string | null;
+    }> | null;
+    service?: {
+      role?: string | null;
+      /** `healthy`, `degraded`, `disabled`, `remote`, or `none`. */
+      state?: string | null;
+      issues?: string[] | null;
+    } | null;
+  } | null;
   ip: {
     cidr: string;
     gateway: string | null;
