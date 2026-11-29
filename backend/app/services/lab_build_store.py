@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import UUID
 
@@ -96,8 +96,14 @@ async def recover_pending_builds(db: AsyncSession) -> None:
 async def persist_lab_build(
     db: AsyncSession, *, owner: str, filename: str, request_digest: str,
     idempotency_key: str | None, assemble: Callable[[], tuple[dict, dict]],
+    preflight: Callable[[dict], Awaitable[None]] | None = None,
 ) -> tuple[dict, bool]:
-    """Return (original result, replayed). The caller supplies a scoped canonical path."""
+    """Return (original result, replayed). The caller supplies a scoped canonical path.
+
+    ``preflight`` checks the assembled lab with other hosts. It runs after the
+    replay and existence checks, so a retry never repeats it, and before
+    anything is committed.
+    """
     key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
 
     async def store() -> tuple[dict, bool]:
@@ -123,6 +129,8 @@ async def persist_lab_build(
             raise FileExistsError("A lab already exists at this path.")
 
         data, fields = await asyncio.to_thread(assemble)
+        if preflight is not None:
+            await preflight(data)
         lab_id = UUID(str(data["id"]))
         response = {**fields, "id": str(lab_id), "path": "/" + filename, "filename": filename, "revision": 1}
         registration = {

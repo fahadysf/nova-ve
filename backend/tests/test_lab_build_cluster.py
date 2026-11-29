@@ -168,3 +168,46 @@ async def test_paired_pin_must_be_enrolled(catalog, cluster):  # noqa: F811
 async def test_single_node_pin_must_be_enrolled(catalog, cluster):  # noqa: F811
     with pytest.raises(ValueError, match=r"nodes\[0\] \(r1\).*placement_host_id.*not enrolled"):
         build_nodes(_empty_lab_json("lab", {}), [node(placement_host_id="nope")])
+
+
+async def apply(client, design, key="retry-1"):
+    return await client.post(BUILD, params={"mode": "apply"}, json=design, headers={"Idempotency-Key": key})
+
+
+async def test_retry_with_a_remote_service_host_replays_without_probing(
+    client, design, labs, cluster, preflight,
+):
+    design["networks"][0]["config"] = {**DHCP, "service_host_id": "peer"}
+    first = await apply(client, design)
+    assert first.status_code == 201, first.text
+    second = await apply(client, design)
+    assert second.status_code == 200, second.text
+    assert second.json()["data"]["replayed"] is True
+    assert second.json()["data"]["refs"] == first.json()["data"]["refs"]
+    preflight.assert_awaited_once()
+
+
+async def test_replay_survives_the_service_host_draining_or_vanishing(
+    client, design, labs, cluster, preflight,
+):
+    design["networks"][0]["config"] = {**DHCP, "service_host_id": "peer"}
+    first = await apply(client, design)
+    assert first.status_code == 201, first.text
+    cluster.hosts["peer"]["drained"] = True
+    preflight.side_effect = ClusterError("service_host_unreachable", "peer: gone", status=503)
+    second = await apply(client, design)
+    assert second.status_code == 200, second.text
+    assert second.json()["data"]["replayed"] is True
+    assert second.json()["data"]["lab"]["id"] == first.json()["data"]["lab"]["id"]
+    preflight.assert_awaited_once()
+
+
+async def test_existing_destination_conflicts_before_any_host_is_asked(
+    client, design, labs, cluster, preflight,
+):
+    design["networks"][0]["config"] = {**DHCP, "service_host_id": "peer"}
+    assert (await build(client, design)).status_code == 201
+    for mode in ("validate", "apply"):
+        again = await build(client, design, mode)
+        assert again.status_code == 409, again.text
+    preflight.assert_awaited_once()

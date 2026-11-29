@@ -180,19 +180,16 @@ def _assemble(design: LabBuild, user: UserRead) -> tuple[dict, dict]:
                   "resources": resources.model_dump()}
 
 
-async def _preflight_service_hosts(design: LabBuild, assemble) -> None:
+async def _preflight_service_hosts(data: dict) -> None:
     """Ask each remote service host whether it can serve its network (#436).
 
     Network creation does this before saving; a build must not accept a design
-    that creation would refuse. Hosts are only contacted when the design names
-    a service host other than the controller's.
+    that creation would refuse. Runs once, on the assembled lab, and only
+    contacts hosts other than the controller's.
     """
     local = cluster_registry.local_id
-    if local is None or not any(
-        n.config and n.config.service_host_id not in (None, local) for n in design.networks
-    ):
+    if local is None:
         return
-    data, _ = await asyncio.to_thread(assemble)
     for network in data["networks"].values():
         config = network["config"]
         owner = declared_service_host(network)
@@ -241,16 +238,16 @@ async def build_lab(
         if mode == "validate":
             if LabService.file_exists(filename) or await LabService(db).get_lab_by_filename(filename):
                 raise FileExistsError("A lab already exists at the requested path.")
-            await _preflight_service_hosts(design, assemble)
-            _, result = await asyncio.to_thread(assemble)
+            data, result = await asyncio.to_thread(assemble)
+            await _preflight_service_hosts(data)
             lab = BuildTarget(filename=filename, path="/" + filename)
             revision = None
         else:
             digest = hashlib.sha256(encoded.encode()).hexdigest()
-            await _preflight_service_hosts(design, assemble)
             (result, replayed), cancelled = await wait_for_mutation(asyncio.create_task(
                 persist_lab_build(db, owner=current_user.username, filename=filename,
-                                  request_digest=digest, idempotency_key=idempotency_key, assemble=assemble)
+                                  request_digest=digest, idempotency_key=idempotency_key, assemble=assemble,
+                                  preflight=_preflight_service_hosts)
             ))
             lab = BuildTarget(id=result["id"], path=result["path"], filename=result["filename"])
             revision = result["revision"]
