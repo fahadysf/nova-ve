@@ -423,6 +423,14 @@ async def list_managed_nodes(
                         "image": str(node.get("image") or ""),
                         "status": status,
                         "state": "running" if is_running else "stopped",
+                        # #436: placement read model from enrich_node; null
+                        # for nodes the cluster does not track (standalone).
+                        # ``status`` stays last-known while unknown/reserved;
+                        # ``runtime_state`` tells the truth.
+                        "assigned_host_id": enriched.get("assigned_host_id"),
+                        "assigned_host_name": enriched.get("assigned_host_name"),
+                        "runtime_state": enriched.get("runtime_state"),
+                        "runtime_error": enriched.get("runtime_error"),
                         "console": str(node.get("console") or ""),
                         "url": enriched.get("url"),
                         "cpu_allocated": node.get("cpu"),

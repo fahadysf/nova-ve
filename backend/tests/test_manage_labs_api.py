@@ -402,3 +402,42 @@ async def test_node_inventory_requires_admin(client, manage_settings):
 
     assert response.status_code == 200
     assert response.json()["code"] == 403
+
+
+@pytest.mark.asyncio
+async def test_node_inventory_rows_carry_the_cluster_placement_read_model(client, manage_settings):
+    """#436: the rows come from the real ``enrich_node`` with a real registry,
+    so the Host column and the runtime state are what the controller holds."""
+    from app.services.cluster.registry import cluster_registry
+
+    _write_running_lab(manage_settings, "arc-lab.json", lab_id="arc-id", running_ids=(), stopped_ids=(1, 2))
+    _as("admin")
+    cluster_registry.reset()
+    try:
+        cluster_registry.local_id = "host-local"
+        cluster_registry.hosts = {
+            "host-local": {"id": "host-local", "name": "Controller", "is_local": True},
+            "host-b": {"id": "host-b", "name": "Rack B", "is_local": False},
+        }
+        cluster_registry.put({
+            "lab_id": "arc-id", "node_id": 1, "host_id": "host-b", "state": "unknown",
+            "data_host_id": "host-b", "error": "host unreachable",
+        })
+
+        response = await client.get("/api/manage/nodes", params={"state": "all"})
+    finally:
+        cluster_registry.reset()
+
+    assert response.status_code == 200
+    rows = {row["node_id"]: row for row in response.json()["data"]["nodes"]}
+    # Unknown on another host: last-known running, but the truth is `unknown`.
+    assert rows[1]["assigned_host_id"] == "host-b"
+    assert rows[1]["assigned_host_name"] == "Rack B"
+    assert rows[1]["runtime_state"] == "unknown"
+    assert rows[1]["runtime_error"] == "host unreachable"
+    assert rows[1]["state"] == "running"
+    # A node the cluster does not track keeps the standalone shape, with the
+    # new keys present and null rather than missing.
+    for key in ("assigned_host_id", "assigned_host_name", "runtime_state", "runtime_error"):
+        assert rows[2][key] is None
+    assert rows[2]["state"] == "stopped"
