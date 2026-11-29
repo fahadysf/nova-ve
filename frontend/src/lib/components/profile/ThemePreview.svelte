@@ -10,7 +10,8 @@
   CustomNode needs the SvelteFlow context, so the card is reproduced here.
 -->
 <script lang="ts">
-  import { NODE_GLYPHS, resolveNodeIcon } from '$lib/services/nodeIcons';
+  import { resolveNodeIcon } from '$lib/services/nodeIcons';
+  import NodeGlyphIcon from '$lib/components/NodeGlyphIcon.svelte';
   import { accentStyle } from '$lib/services/themeAccent';
   import type { SavedTheme } from '$lib/stores/appearance';
   import { PREVIEW_NODES } from './themePreview';
@@ -96,16 +97,17 @@
                   ? 'shadow-[0_0_0_2px_var(--status-running-dot)]'
                   : 'shadow-[0_0_0_2px_var(--status-stopped-dot)]'}"
               >
-                <svelte:component
-                  this={NODE_GLYPHS[
-                    resolveNodeIcon({
-                      type: node.type,
-                      templateKey: node.templateKey,
-                      theme,
-                      assets: NO_ASSETS
-                    }).fallbackGlyph
-                  ]}
+                <NodeGlyphIcon
+                  glyph={resolveNodeIcon({
+                    type: node.type,
+                    templateKey: node.templateKey,
+                    theme,
+                    assets: NO_ASSETS
+                  }).fallbackGlyph}
                   class="h-6 w-6"
+                  libraryClass="h-9 w-9"
+                  iconStyle={theme.iconStyle}
+                  iconColors={theme.iconColors}
                 />
               </div>
               <div class="flex min-w-0 flex-col justify-center leading-tight">

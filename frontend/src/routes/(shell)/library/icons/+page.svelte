@@ -6,12 +6,14 @@
   administrators upload, and templates reference icons by filename through
   their Edit dialog. Previews always load as <img> sources from the
   authenticated icon endpoint — icon bytes are never inlined into the
-  document.
+  document. The built-in library (#431) is bundled artwork and renders
+  inline so it follows the theme.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
   import { ImageOff, RefreshCw, Upload } from 'lucide-svelte';
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
+  import BuiltInIconLibrary from '$lib/components/manage/BuiltInIconLibrary.svelte';
   import { describeIconKind, iconAssetUrl, iconUploadProblem, loadLibraryIcons, uploadLibraryIcon } from '$lib/services/libraryIcons';
   import { authStore } from '$lib/stores/auth';
   import { toastStore } from '$lib/stores/toasts';
@@ -283,6 +285,8 @@
         </section>
       {/if}
     </div>
+
+    <BuiltInIconLibrary {search} />
 
     <section class="rounded-2xl border border-gray-800 bg-gray-900/95 px-5 py-4" aria-labelledby="icon-categories-title" data-testid="icon-categories">
       <h2 id="icon-categories-title" class="text-[10px] uppercase tracking-[0.05em] text-gray-500">

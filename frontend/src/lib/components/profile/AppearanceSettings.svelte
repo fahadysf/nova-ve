@@ -14,7 +14,7 @@
   import { Check } from 'lucide-svelte';
   import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
   import { appearance, applyThemeToDocument, type SavedTheme } from '$lib/stores/appearance';
-  import { iconPackById } from '$lib/services/nodeIcons';
+  import { DEFAULT_ICON_PACK_ID, iconPackById } from '$lib/services/nodeIcons';
   import { accentStyle } from '$lib/services/themeAccent';
   import ThemeEditor from './ThemeEditor.svelte';
   import ThemePreview from './ThemePreview.svelte';
@@ -49,7 +49,16 @@
   }
 
   function startNewTheme() {
-    openEditor({ id: '', name: '', appearance: 'dark', accent: null, iconPack: 'default', templateIcons: {} });
+    openEditor({
+      id: '',
+      name: '',
+      appearance: 'dark',
+      accent: null,
+      iconPack: DEFAULT_ICON_PACK_ID,
+      templateIcons: {},
+      iconStyle: 'flat',
+      iconColors: 'theme'
+    });
   }
 
   function editTheme(theme: SavedTheme) {
@@ -64,7 +73,9 @@
       appearance: theme.appearance,
       accent: theme.accent,
       iconPack: theme.iconPack,
-      templateIcons: { ...theme.templateIcons }
+      templateIcons: { ...theme.templateIcons },
+      iconStyle: theme.iconStyle,
+      iconColors: theme.iconColors
     });
   }
 

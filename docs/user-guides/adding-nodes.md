@@ -22,7 +22,14 @@ Templates pre-fill all the bits a runtime needs (image path, CPU, RAM, NIC count
 
 ## Canvas icons
 
-Icons live in a shared library. An administrator uploads PNG or SVG files
+Every template already has a built-in icon. The
+[built-in node icon library](../reference/node-icon-library.md) ships vendor
+and OS icons, including Cisco IOS, IOS XE, IOS XR, and NX-OS, Arista vEOS,
+Fortinet FortiGate, Palo Alto Networks, Juniper MX and SRX, and VyOS. It also
+has generic device icons, and all of them follow the active appearance theme.
+Uploaded icons replace them where you assign them.
+
+Uploaded icons live in a shared library. An administrator uploads PNG or SVG files
 under **Library → Icons** in the navigation, where every icon is listed with
 a preview, its dimensions, and the templates that use it; other users can
 browse the same list. Uploads are validated: a PNG must be a well-formed,

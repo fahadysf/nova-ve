@@ -21,6 +21,7 @@ import {
   Terminal,
   Waypoints
 } from 'lucide-svelte';
+import { LIBRARY_ICONS, isLibraryIconId, libraryIconFor } from '$lib/icons/library';
 
 /*
  * Node artwork (#421). A node's icon box resolves through one precedence
@@ -32,7 +33,9 @@ import {
  *   2. the active theme's template-key icon choice,
  *   3. template defaults — the template icon or a node icon that is not a
  *      registered asset (legacy category strings such as ``Router.png``),
- *   4. the theme's built-in fallback glyph, by node type.
+ *   4. the theme's built-in fallback glyph: the icon pack's choice for the
+ *      node's template, ``icon_type`` or type (#431 adds the "Vendor library"
+ *      pack of themeable SVG icons, now the default).
  *
  * Artwork only counts while the catalog lists it in ``icon_assets``
  * (server-validated filenames served from the fixed authenticated URL
@@ -60,7 +63,22 @@ export const NODE_GLYPHS = {
   database: Database
 } as const;
 
-export type NodeGlyph = keyof typeof NODE_GLYPHS;
+/** A lucide line glyph. */
+export type LucideGlyph = keyof typeof NODE_GLYPHS;
+
+/**
+ * Any built-in artwork: a lucide glyph or a library icon id (#431). Both
+ * share the ``glyph:<name>`` reference format; the ids never overlap.
+ */
+export type NodeGlyph = LucideGlyph | string;
+
+export function isLucideGlyph(value: unknown): value is LucideGlyph {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(NODE_GLYPHS, value);
+}
+
+export function isLibraryGlyph(value: unknown): value is string {
+  return typeof value === 'string' && isLibraryIconId(value);
+}
 
 const GLYPH_REF_PREFIX = 'glyph:';
 const ASSET_REF_PREFIX = 'asset:';
@@ -75,8 +93,17 @@ export function assetRef(filename: string): string {
 
 export type IconRef = { glyph: NodeGlyph } | { asset: string };
 
-function isNodeGlyph(value: string): value is NodeGlyph {
-  return Object.prototype.hasOwnProperty.call(NODE_GLYPHS, value);
+export function isNodeGlyph(value: unknown): value is NodeGlyph {
+  return isLucideGlyph(value) || isLibraryGlyph(value);
+}
+
+/** Display label of a built-in glyph or library icon. */
+export function glyphLabel(glyph: NodeGlyph): string {
+  if (isLibraryIconId(glyph)) return LIBRARY_ICONS[glyph].label;
+  return glyph
+    .split('-')
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
 }
 
 /** Parse a persisted icon reference; anything malformed yields null. */
@@ -103,12 +130,7 @@ export function isIconRef(ref: unknown): ref is string {
 export function iconRefLabel(ref: string): string {
   const parsed = parseIconRef(ref);
   if (!parsed) return ref;
-  return 'glyph' in parsed
-    ? parsed.glyph
-        .split('-')
-        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-        .join(' ')
-    : parsed.asset;
+  return 'glyph' in parsed ? glyphLabel(parsed.glyph) : parsed.asset;
 }
 
 export type IconPackKind = 'docker' | 'iol' | 'dynamips' | 'default';
@@ -116,14 +138,27 @@ export type IconPackKind = 'docker' | 'iol' | 'dynamips' | 'default';
 export interface IconPack {
   readonly id: string;
   readonly label: string;
+  /** Representative glyph per node type (also the pack's preview row). */
   readonly glyphs: Readonly<Record<IconPackKind, NodeGlyph>>;
+  /** Per-template choice that refines ``glyphs`` (the library pack, #431). */
+  readonly resolve?: (type: string | null | undefined, templateKey: string | null | undefined, iconType: string | null | undefined) => NodeGlyph;
 }
 
-/** Built-in icon packs. ``default`` reproduces the pre-theme glyphs. */
+/**
+ * Built-in icon packs. ``library`` (#431) maps each template to a themeable
+ * vendor or device icon and is the default; ``default`` keeps its id for
+ * saved themes and reproduces the pre-theme lucide glyphs as "Classic".
+ */
 export const ICON_PACKS: readonly IconPack[] = [
   {
+    id: 'library',
+    label: 'Vendor library',
+    glyphs: { docker: 'generic-container', iol: 'cisco-iol', dynamips: 'cisco-ios', default: 'generic-server' },
+    resolve: libraryIconFor
+  },
+  {
     id: 'default',
-    label: 'Default',
+    label: 'Classic',
     glyphs: { docker: 'container', iol: 'router', dynamips: 'router', default: 'server' }
   },
   {
@@ -138,7 +173,7 @@ export const ICON_PACKS: readonly IconPack[] = [
   }
 ];
 
-export const DEFAULT_ICON_PACK_ID = 'default';
+export const DEFAULT_ICON_PACK_ID = 'library';
 
 export function iconPackById(id: string | null | undefined): IconPack {
   return ICON_PACKS.find((pack) => pack.id === id) ?? ICON_PACKS[0];
@@ -148,9 +183,20 @@ function packKind(type: string | null | undefined): IconPackKind {
   return type === 'docker' || type === 'iol' || type === 'dynamips' ? type : 'default';
 }
 
-/** Fallback glyph for a node type under the given pack (unknown packs → default). */
-export function packGlyph(packId: string | null | undefined, type: string | null | undefined): NodeGlyph {
-  return iconPackById(packId).glyphs[packKind(type)];
+/**
+ * Fallback glyph for a node under the given pack (unknown packs → the
+ * default pack). ``templateKey`` is ``${type}:${template}``; ``iconType`` is
+ * the template's category (router, switch, ...). Packs without a
+ * per-template choice look at the node type only.
+ */
+export function packGlyph(
+  packId: string | null | undefined,
+  type: string | null | undefined,
+  templateKey?: string | null,
+  iconType?: string | null
+): NodeGlyph {
+  const pack = iconPackById(packId);
+  return pack.resolve ? pack.resolve(type, templateKey, iconType) : pack.glyphs[packKind(type)];
 }
 
 export function iconAssetUrl(filename: string): string {
@@ -170,6 +216,8 @@ export interface NodeIconInput {
   templateKey?: string | null;
   /** Template default artwork filename. */
   templateIcon?: string | null;
+  /** Template category (``icon_type``: router, switch, firewall, ...). */
+  iconType?: string | null;
   type?: string | null;
   theme?: ThemeIconRules | null;
   /** Trusted, server-listed icon assets (``catalog.icon_assets``). */
@@ -211,7 +259,7 @@ export function resolveNodeIcon(input: NodeIconInput): NodeIconArtwork {
       if (!sources.includes(url)) sources.push(url);
     }
   }
-  return { sources, fallbackGlyph: fallbackGlyph ?? packGlyph(theme?.iconPack, type) };
+  return { sources, fallbackGlyph: fallbackGlyph ?? packGlyph(theme?.iconPack, type, input.templateKey, input.iconType) };
 }
 
 /**

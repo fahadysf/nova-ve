@@ -790,3 +790,93 @@
     outline-offset: 2px;
   }
 }
+
+/* Built-in node icon library (#431). Library artwork names roles, never
+   colors; the tokens resolve against the palette and accent of the closest
+   theme scope (Dark, Light, or a custom accent), so there is no per-theme
+   artwork. Declared on every [data-theme] scope as well as :root so a nested
+   preview resolves them against its own accent instead of inheriting the
+   document's computed colors. */
+:root,
+[data-theme] {
+  --node-icon-primary: var(--accent);
+  --node-icon-secondary: var(--card-canvas-name-fg);
+  --node-icon-on: var(--card-canvas-icon-bg);
+}
+
+/* Role classes used by the bundled SVG artwork in src/lib/icons/library.ts.
+   Brand colors arrive as custom properties on the <svg>; gradient fills as
+   inline styles on the shapes. */
+.nvi {
+  --nvi-p: var(--node-icon-primary);
+  --nvi-s: var(--node-icon-secondary);
+  --nvi-on: var(--node-icon-on);
+  display: block;
+  overflow: visible;
+}
+.nvi[data-colors='brand'] {
+  --nvi-p: var(--nvi-brand-d);
+  --nvi-s: var(--nvi-brand-d);
+  --nvi-on: var(--nvi-brand-d-on);
+}
+[data-theme='light'] .nvi[data-colors='brand'] {
+  --nvi-p: var(--nvi-brand-l);
+  --nvi-s: var(--nvi-brand-l);
+  --nvi-on: var(--nvi-brand-l-on);
+}
+/* After the Light rule: a Dark scope nested in a Light document wins. */
+[data-theme='dark'] .nvi[data-colors='brand'] {
+  --nvi-p: var(--nvi-brand-d);
+  --nvi-s: var(--nvi-brand-d);
+  --nvi-on: var(--nvi-brand-d-on);
+}
+.nvi .nvi-p {
+  fill: var(--nvi-p);
+}
+.nvi .nvi-s {
+  fill: var(--nvi-s);
+}
+.nvi .nvi-on {
+  fill: var(--nvi-on);
+}
+.nvi .nvi-on-line,
+.nvi .nvi-s-line {
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.nvi .nvi-on-line {
+  stroke: var(--nvi-on);
+}
+.nvi .nvi-s-line {
+  stroke: var(--nvi-s);
+}
+.nvi .nvi-edge {
+  stroke: var(--nvi-on);
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+}
+.nvi .nvi-badge {
+  fill: var(--nvi-on);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.nvi .nvi-stop-p-hi {
+  stop-color: var(--nvi-p);
+  stop-color: color-mix(in srgb, var(--nvi-p) 72%, white);
+}
+.nvi .nvi-stop-p-lo {
+  stop-color: var(--nvi-p);
+  stop-color: color-mix(in srgb, var(--nvi-p) 78%, black);
+}
+.nvi .nvi-stop-s-hi {
+  stop-color: var(--nvi-s);
+  stop-color: color-mix(in srgb, var(--nvi-s) 80%, white);
+}
+.nvi .nvi-stop-s-lo {
+  stop-color: var(--nvi-s);
+  stop-color: color-mix(in srgb, var(--nvi-s) 75%, black);
+}

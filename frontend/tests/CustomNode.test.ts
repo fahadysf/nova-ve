@@ -95,6 +95,22 @@ describe('CustomNode', () => {
     expect(before.container.querySelectorAll('[data-testid="port-handle"]')).toHaveLength(1);
   });
 
+  it('draws a library icon (#431) in the canvas node box without changing the card', () => {
+    const node = { label: 'xr1', nodeId: 3, type: 'qemu', interfaces: [] };
+    const classic = render(CustomNode, { props: { data: { ...node } } });
+    const library = render(CustomNode, {
+      props: { data: { ...node, fallbackGlyph: 'cisco-iosxr', iconStyle: 'flat', iconColors: 'theme' } }
+    });
+    const [before, after] = screen.getAllByTestId('node-icon-container');
+    expect(before.querySelector('svg')!.classList.contains('lucide-server')).toBe(true);
+    const icon = after.querySelector('[data-library-icon="cisco-iosxr"]')!;
+    expect(icon).toHaveClass('h-9', 'w-9');
+    expect(after.className).toBe(before.className);
+    expect(library.container.querySelector('[data-testid="custom-node-card"]')!.className).toBe(
+      classic.container.querySelector('[data-testid="custom-node-card"]')!.className
+    );
+  });
+
   it('ignores unknown fallback glyphs and keeps the type glyph', () => {
     render(CustomNode, { props: { data: { label: 'vm', type: 'docker', fallbackGlyph: 'not-a-glyph' } } });
     const glyph = screen.getByTestId('node-icon-container').querySelector('svg')!;

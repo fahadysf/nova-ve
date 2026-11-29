@@ -1042,11 +1042,8 @@
     // #421: artwork follows the theme being rendered — the active theme or
     // the draft previewed from Appearance settings.
     const theme = get(appearance).effectiveTheme;
-    const templateIcons = new Map(
-      nodeCatalog?.templates.map((template) => [
-        `${template.type}:${template.key}`,
-        template.defaults.icon
-      ])
+    const templateDefaults = new Map(
+      nodeCatalog?.templates.map((template) => [`${template.type}:${template.key}`, template.defaults])
     );
     return flowNodes.map((flowNode) => {
       const node = flowNode.type === 'device' ? $labState.nodes[String(flowNode.data.nodeId)] : undefined;
@@ -1055,12 +1052,22 @@
       const { sources, fallbackGlyph } = resolveNodeIcon({
         nodeIcon: node.icon,
         templateKey,
-        templateIcon: templateIcons.get(templateKey),
+        templateIcon: templateDefaults.get(templateKey)?.icon,
+        iconType: templateDefaults.get(templateKey)?.icon_type,
         type: node.type,
         theme,
         assets: iconAssets
       });
-      return { ...flowNode, data: { ...flowNode.data, iconSources: sources, fallbackGlyph } };
+      return {
+        ...flowNode,
+        data: {
+          ...flowNode.data,
+          iconSources: sources,
+          fallbackGlyph,
+          iconStyle: theme.iconStyle,
+          iconColors: theme.iconColors
+        }
+      };
     });
   }
 

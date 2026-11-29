@@ -16,8 +16,10 @@ Choose **New theme**, or **Duplicate** a preset to start from its settings. The 
 - **Name** — what the theme is called in the list.
 - **Appearance** — the base palette: **Dark** or **Light**.
 - **Accent** — the color of primary buttons, links, focus rings and the active navigation item. **Default** keeps the base palette's accent; the swatches and the **Custom** field (`#RRGGBB`) replace it. Buttons, links and focus rings stay readable for any accent you pick.
-- **Icon pack** — the built-in glyphs used for node types that have no artwork of their own.
-- **Template icons** — an icon for every node created from a template: a built-in glyph, or uploaded artwork once the icon library is available.
+- **Icon pack**: the built-in icons for nodes that have no artwork of their own. **Vendor library** (the default) gives each template a themeable vendor or device icon. See the [built-in node icon library](../reference/node-icon-library.md). **Classic**, **Network**, and **Hardware** use line glyphs by node type.
+- **Library icon style**: flat two-tone or gradient fills for library icons.
+- **Library icon colors**: the theme's colors (default) or each vendor's brand color.
+- **Template icons**: an icon for every node created from a template: a vendor or device icon from the library, a line glyph, or uploaded artwork.
 
 **Cancel** drops the draft and returns to the active theme. Custom themes have **Edit** and **Remove**; the two presets can only be duplicated.
 
@@ -28,7 +30,7 @@ A node's icon box shows the first of these that applies:
 1. artwork chosen explicitly for that node (an uploaded image registered by the server),
 2. the theme's icon for the node's template,
 3. the template's default artwork,
-4. the theme's icon pack glyph for the node type.
+4. the theme's icon pack choice for the node's template, its `icon_type`, or its node type.
 
 Only the artwork inside the icon box changes; the card outline, status ring, ports and handles stay as they are.
 

@@ -1618,7 +1618,7 @@ describe('TopologyCanvas theme artwork (#421)', () => {
     inherited.icon = '';
     renderCanvas({ '1': inherited });
     await waitFor(() => expect(apiMock).toHaveBeenCalledWith('/labs/lab-hotplug/node-catalog', expect.anything()));
-    await waitFor(() => expect(icons()).toEqual([{ id: 'node1', glyph: 'server', sources: 1 }]));
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node1', glyph: 'vyos', sources: 1 }]));
     const before = nodeIds();
 
     appearance.preview({ id: '', name: 'Shield', appearance: 'dark', iconPack: 'network', templateIcons: { 'qemu:vyos': 'glyph:shield' } });
@@ -1628,7 +1628,22 @@ describe('TopologyCanvas theme artwork (#421)', () => {
     await waitFor(() => expect(icons()).toEqual([{ id: 'node1', glyph: 'cpu', sources: 1 }]));
 
     appearance.preview(null);
-    await waitFor(() => expect(icons()).toEqual([{ id: 'node1', glyph: 'server', sources: 1 }]));
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node1', glyph: 'vyos', sources: 1 }]));
+    expect(nodeIds()).toEqual(before);
+  });
+
+  it('passes the theme library icon style and colors to every node (#431)', async () => {
+    const inherited = makeNode(4, 'edge-d', 0, hotplug, 2);
+    inherited.icon = '';
+    renderCanvas({ '4': inherited });
+    const styles = () =>
+      JSON.parse(screen.getByTestId('svelte-flow-mock').getAttribute('data-flow-icon-styles') ?? '[]');
+    await waitFor(() => expect(styles()).toEqual([{ id: 'node4', style: 'flat', colors: 'theme' }]));
+    const before = nodeIds();
+
+    appearance.preview({ id: '', name: 'Brand', appearance: 'dark', iconPack: 'library', templateIcons: {}, iconStyle: 'gradient', iconColors: 'brand' });
+    await waitFor(() => expect(styles()).toEqual([{ id: 'node4', style: 'gradient', colors: 'brand' }]));
+    expect(icons()).toEqual([{ id: 'node4', glyph: 'vyos', sources: 1 }]);
     expect(nodeIds()).toEqual(before);
   });
 
@@ -1638,7 +1653,7 @@ describe('TopologyCanvas theme artwork (#421)', () => {
     renderCanvas({ '2': explicit });
     await waitFor(() => expect(apiMock).toHaveBeenCalledWith('/labs/lab-hotplug/node-catalog', expect.anything()));
     // Explicit artwork first, template default as the load-error fallback.
-    await waitFor(() => expect(icons()).toEqual([{ id: 'node2', glyph: 'server', sources: 2 }]));
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node2', glyph: 'vyos', sources: 2 }]));
 
     appearance.activate('light');
     appearance.preview({ id: '', name: 'Shield', appearance: 'dark', iconPack: 'network', templateIcons: { 'qemu:vyos': 'glyph:shield' } });
@@ -1650,7 +1665,7 @@ describe('TopologyCanvas theme artwork (#421)', () => {
     inherited.icon = '';
     renderCanvas({ '3': inherited });
     await waitFor(() => expect(apiMock).toHaveBeenCalledWith('/labs/lab-hotplug/node-catalog', expect.anything()));
-    await waitFor(() => expect(icons()).toEqual([{ id: 'node3', glyph: 'server', sources: 1 }]));
+    await waitFor(() => expect(icons()).toEqual([{ id: 'node3', glyph: 'vyos', sources: 1 }]));
     const flow = screen.getByTestId('svelte-flow-mock');
     const publications = Number(flow.getAttribute('data-node-publications'));
     await fireEvent(flow, new CustomEvent('mock-flow-event', {
@@ -1661,7 +1676,7 @@ describe('TopologyCanvas theme artwork (#421)', () => {
     appearance.preview({ id: '', name: 'Shield', appearance: 'dark', iconPack: 'network', templateIcons: { 'qemu:vyos': 'glyph:shield' } });
     await tick();
     await tick();
-    expect(icons()).toEqual([{ id: 'node3', glyph: 'server', sources: 1 }]);
+    expect(icons()).toEqual([{ id: 'node3', glyph: 'vyos', sources: 1 }]);
     expect(Number(flow.getAttribute('data-node-publications'))).toBe(publications);
 
     // Drag ends without any lab-data change — the artwork must still follow.

@@ -158,7 +158,9 @@ describe('AppearanceSettings (#421)', () => {
       appearance: 'light',
       accent: null,
       iconPack: 'network',
-      templateIcons: { 'qemu:vyos': 'glyph:shield' }
+      templateIcons: { 'qemu:vyos': 'glyph:shield' },
+      iconStyle: 'flat',
+      iconColors: 'theme'
     });
     expect(saved.activeThemeId).toBe(saved.themes[0].id);
     expect(screen.queryByTestId('theme-editor')).toBeNull();
@@ -253,7 +255,10 @@ describe('AppearanceSettings (#421)', () => {
     const assets = screen.getAllByTestId('theme-editor-template-assets')[0];
     expect([...assets.querySelectorAll('option')].map((option) => option.value)).toEqual(['asset:custom node.png', 'asset:Router.svg']);
     expect(select).toHaveTextContent('Theme default');
-    expect(screen.getByTestId('theme-editor-template-preview-qemu-vyos').querySelector('svg')!.classList.contains('lucide-server')).toBe(true);
+    // #431: new themes start on the vendor library pack.
+    expect(
+      screen.getByTestId('theme-editor-template-preview-qemu-vyos').querySelector('[data-library-icon="vyos"] svg.nvi')
+    ).not.toBeNull();
 
     await fireEvent.change(select, { target: { value: 'asset:Router.svg' } });
     // Existing policy: a registered asset renders from the fixed authenticated URL.
