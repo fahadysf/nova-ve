@@ -31,11 +31,15 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
+import sys
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Sequence, TypedDict
+from typing import Any, Iterator, Literal, Sequence, TypedDict
 
 logger = logging.getLogger("nova-ve")
 
@@ -97,6 +101,10 @@ class HostNetUnknown(HostNetError):
     """Unknown verb or unparseable failure."""
 
 
+class HostNetClusterManaged(HostNetError):
+    """A standalone operation on a bridge that a cross-host network manages (#436)."""
+
+
 class HostNetBridgeOwnershipError(HostNetError):
     """A bridge name collision failed ownership verification."""
 
@@ -104,7 +112,8 @@ class HostNetBridgeOwnershipError(HostNetError):
 class HostNetOverlayError(HostNetError):
     """An overlay verb refused or failed.
 
-    ``kind`` is ``conflict``, ``underlay``, ``mtu`` or ``failed``.
+    ``kind`` is ``conflict``, ``stale``, ``service``, ``untrusted``,
+    ``underlay``, ``mtu`` or ``failed``.
     """
 
     def __init__(self, message: str, *, kind: str, returncode: int = 1, stderr: str = ""):
@@ -354,7 +363,9 @@ def _classify_helper_error(
     if returncode == 3:
         return HostNetUnknown(msg, returncode=returncode, stderr=stderr)
     # exit 1 — underlying ``ip`` invocation failed.
-    overlay = re.match(r"overlay (conflict|underlay|mtu|failed): ", msg)
+    overlay = re.match(
+        r"overlay (conflict|stale|service|untrusted|underlay|mtu|failed): ", msg
+    )
     if overlay:
         return HostNetOverlayError(msg, kind=overlay.group(1), returncode=returncode, stderr=stderr)
     lower = stderr.lower()
@@ -379,6 +390,8 @@ def _invoke_helper(verb: str, *args: str, input_text: str | None = None) -> "sub
     logged no-op returning synthetic success. Callers that parse stdout
     (pids, egress iface, MACs) have their own sandbox branches below.
     """
+    if verb in _BRIDGE_SERVICE_VERBS and args:
+        args = _cluster_checked_args(verb, args)
     argv = [_sudo_bin(), "-n", _helper_bin(), verb, *args]
     if sandbox_mode():
         logger.info(
@@ -389,6 +402,65 @@ def _invoke_helper(verb: str, *args: str, input_text: str | None = None) -> "sub
     if proc.returncode != 0:
         raise _classify_helper_error(proc.stderr or "", proc.returncode)
     return proc
+
+
+# ---------------------------------------------------------------------------
+# Cross-host fence (#436)
+# ---------------------------------------------------------------------------
+
+_CLUSTER_STATE_DIR_DEFAULT = "/var/lib/nova-ve-net/overlay"
+# Verbs that change a bridge's services; the bridge is their first argument.
+_REVISIONED_VERBS = frozenset({"bridge-addr-add", "nat-apply", "forward-apply", "dnsmasq-start"})
+_BRIDGE_SERVICE_VERBS = _REVISIONED_VERBS | {
+    "bridge-addr-del", "bridge-guard-apply", "bridge-guard-remove", "bridge-del",
+    "nat-remove", "forward-remove", "dnsmasq-stop",
+}
+_CLUSTER_SCOPE: "ContextVar[tuple[str, int] | None]" = ContextVar(
+    "nova_ve_cluster_scope", default=None
+)
+
+
+def cluster_claim(bridge: str) -> dict[str, Any] | None:
+    """The helper's record for a bridge a cross-host network manages, else ``None``.
+
+    The record is root-owned and durable: it holds after an agent restart or a
+    reboot, until the controller releases the network back to standalone use.
+    A record that cannot be read counts as managed.
+    """
+    if sandbox_mode() or not RE_BRIDGE_NAME.match(bridge or ""):
+        return None
+    root = Path(os.environ.get("NOVA_VE_OVERLAY_STATE_DIR") or _CLUSTER_STATE_DIR_DEFAULT)
+    try:
+        record = json.loads((root / f"{bridge}.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {"state": "unreadable"}
+    if not isinstance(record, dict):
+        return {"state": "unreadable"}
+    return None if record.get("state") == "released" else record
+
+
+@contextmanager
+def cluster_scope(bridge: str, revision: int) -> Iterator[None]:
+    """Run service operations on ``bridge`` as its cross-host lifecycle."""
+    token = _CLUSTER_SCOPE.set((bridge, int(revision)))
+    try:
+        yield
+    finally:
+        _CLUSTER_SCOPE.reset(token)
+
+
+def _cluster_checked_args(verb: str, args: tuple[str, ...]) -> tuple[str, ...]:
+    """Refuse standalone callers on a managed bridge; add the caller's revision."""
+    scope = _CLUSTER_SCOPE.get()
+    if scope is not None and scope[0] == args[0]:
+        return (*args, "--revision", str(scope[1])) if verb in _REVISIONED_VERBS else args
+    if cluster_claim(args[0]) is not None:
+        raise HostNetClusterManaged(
+            f"bridge {args[0]} is managed by a cross-host network; '{verb}' was not run"
+        )
+    return args
 
 
 def bridge_exists(name: str) -> bool:
@@ -818,6 +890,9 @@ def dnsmasq_stop(bridge: str) -> None:
 # ---------------------------------------------------------------------------
 
 VXLAN_OVERHEAD = 50
+# Room for one guest 802.1Q tag, which the guest MTU does not include.
+VLAN_HEADROOM = 4
+OVERLAY_OVERHEAD = VXLAN_OVERHEAD + VLAN_HEADROOM
 OVERLAY_ALIAS_PREFIX = "nova-ve-overlay:"
 
 
@@ -831,9 +906,23 @@ def _overlay_json(proc: "subprocess.CompletedProcess[str]") -> dict[str, Any]:
     return result
 
 
+def overlay_fence(
+    bridge: str, vni: int, owner: str, *, revision: int, state: str,
+    service: str = "none", mtu: int | None = None, digest: str = "",
+) -> None:
+    """Durably record the newest desired state; an older revision is refused."""
+    args = [bridge, str(int(vni)), owner, "--revision", str(int(revision)),
+            "--state", state, "--service", service, "--digest", digest]
+    if mtu is not None:
+        args.extend(["--mtu", str(int(mtu))])
+    _invoke_helper("overlay-fence", *args)
+
+
 def _overlay_desired(
     verb: str, bridge: str, vni: int, owner: str, mtu: int,
-    underlay_iface: str, local_ip: str, peers: Sequence[str],
+    underlay_iface: str, local_ip: str, peers: Sequence[str], *,
+    revision: int, service: str = "none", address: str | None = None,
+    gateway: str | None = None, cidr: str | None = None, egress: str | None = None,
 ) -> dict[str, Any]:
     if sandbox_mode():
         logger.info("sandbox: skip host op '%s %s' (no-op)", verb, bridge)
@@ -841,31 +930,46 @@ def _overlay_desired(
     args = [bridge, str(int(vni)), owner, str(int(mtu)), underlay_iface, local_ip]
     for peer in peers:
         args.extend(["--peer", peer])
+    args.extend(["--revision", str(int(revision)), "--service", service])
+    for flag, value in (
+        ("--address", address), ("--gateway", gateway), ("--cidr", cidr), ("--egress", egress),
+    ):
+        if value:
+            args.extend([flag, value])
     return _overlay_json(_invoke_helper(verb, *args))
 
 
 def overlay_ensure(
     bridge: str, vni: int, owner: str, mtu: int,
-    underlay_iface: str, local_ip: str, peers: Sequence[str],
+    underlay_iface: str, local_ip: str, peers: Sequence[str], **desired: Any,
 ) -> dict[str, Any]:
-    """Converge the bridge, VXLAN device and peer set; return the observed status."""
-    return _overlay_desired("overlay-ensure", bridge, vni, owner, mtu, underlay_iface, local_ip, peers)
+    """Converge isolation, bridge, VXLAN device and peers; return the observed status."""
+    return _overlay_desired(
+        "overlay-ensure", bridge, vni, owner, mtu, underlay_iface, local_ip, peers, **desired
+    )
 
 
 def overlay_status(
     bridge: str, vni: int, owner: str, mtu: int,
-    underlay_iface: str, local_ip: str, peers: Sequence[str],
+    underlay_iface: str, local_ip: str, peers: Sequence[str], **desired: Any,
 ) -> dict[str, Any]:
     """Read-only comparison of the host with the desired overlay."""
-    return _overlay_desired("overlay-status", bridge, vni, owner, mtu, underlay_iface, local_ip, peers)
+    return _overlay_desired(
+        "overlay-status", bridge, vni, owner, mtu, underlay_iface, local_ip, peers, **desired
+    )
 
 
-def overlay_remove(bridge: str, vni: int, owner: str, *, delete_bridge: bool) -> dict[str, Any]:
-    """Remove the owned VXLAN device, and optionally the owned port-less bridge."""
+def overlay_remove(
+    bridge: str, vni: int, owner: str, *, revision: int, delete_bridge: bool,
+) -> dict[str, Any]:
+    """Detach from the network: tunnel, services and, optionally, the port-less bridge."""
     if sandbox_mode():
         logger.info("sandbox: skip host op 'overlay-remove %s' (no-op)", bridge)
-        return {"vxlan_removed": False, "bridge_removed": False, "bridge_retained_reason": None}
-    args = [bridge, str(int(vni)), owner]
+        return {
+            "vxlan_removed": False, "bridge_removed": False,
+            "bridge_restored": False, "bridge_retained_reason": None,
+        }
+    args = [bridge, str(int(vni)), owner, "--revision", str(int(revision))]
     if delete_bridge:
         args.append("--delete-bridge")
     result = _overlay_json(_invoke_helper("overlay-remove", *args))
@@ -882,7 +986,7 @@ def overlay_supported() -> bool:
         proc = _invoke_helper("overlay-version")
     except (OSError, HostNetError):
         return False
-    return (proc.stdout or "").strip() == "vxlan-v1"
+    return (proc.stdout or "").strip() == "vxlan-v2"
 
 
 def link_mtu(name: str) -> int | None:
@@ -903,11 +1007,13 @@ def is_overlay_bridge(name: str) -> bool:
         return False
 
 
-def underlay_probe(local_ip: str, peer_ip: str, mtu: int) -> Literal["ok", "mtu_failure", "unreachable"]:
+def underlay_probe(
+    local_ip: str, peer_ip: str, mtu: int, interface: str | None = None,
+) -> Literal["ok", "mtu_failure", "unreachable"]:
     """Unprivileged don't-fragment ping carrying a full-size encapsulated frame.
 
     It checks the IPv4 path and its MTU toward one peer (the reply is the same
-    size); it cannot show that UDP port 4789 is permitted.
+    size) out of ``interface``; :func:`vxlan_probe` covers UDP port 4789.
     """
     if sandbox_mode():
         return "ok"
@@ -917,7 +1023,8 @@ def underlay_probe(local_ip: str, peer_ip: str, mtu: int) -> Literal["ok", "mtu_
     def ping(payload: int) -> bool:
         argv = [
             os.environ.get("NOVA_VE_PING_BIN", "ping"), "-4", "-n", "-q",
-            "-c", "3", "-i", "0.2", "-W", "1", "-M", "do", "-s", str(payload), "-I", local, peer,
+            "-c", "3", "-i", "0.2", "-W", "1", "-M", "do", "-s", str(payload),
+            *(("-I", interface) if interface else ()), "-I", local, peer,
         ]
         try:
             return _run(argv).returncode == 0
@@ -925,18 +1032,65 @@ def underlay_probe(local_ip: str, peer_ip: str, mtu: int) -> Literal["ok", "mtu_
             raise HostNetError(f"could not run ping: {exc}") from exc
 
     # IPv4 + ICMP headers take 28 bytes of the outer packet.
-    if ping(int(mtu) + VXLAN_OVERHEAD - 28):
+    if ping(int(mtu) + OVERLAY_OVERHEAD - 28):
         return "ok"
     return "mtu_failure" if ping(56) else "unreachable"
+
+
+def vxlan_probe(local_ip: str, peer_ip: str, vni: int, mtu: int, interface: str) -> bool:
+    """Send full-size VXLAN datagrams of this segment to one peer; True once sent.
+
+    The inner frame is addressed to a reserved MAC no bridge forwards, so it
+    never reaches a guest. Arrival is proven by the *peer*: its source filter
+    counts accepted packets per sender. Unprivileged.
+    """
+    if sandbox_mode():
+        return True
+    header = b"\x08\x00\x00\x00" + int(vni).to_bytes(3, "big") + b"\x00"
+    # Pause-frame address, locally administered source, experimental ethertype.
+    frame = bytes.fromhex("0180c2000001" "020000000436" "88b5")
+    payload = header + frame + bytes(int(mtu) + VLAN_HEADROOM)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            if sys.platform == "linux":
+                probe.setsockopt(socket.IPPROTO_IP, 10, 2)  # IP_MTU_DISCOVER: never fragment
+                try:
+                    probe.setsockopt(socket.SOL_SOCKET, 25, interface.encode())  # SO_BINDTODEVICE
+                except PermissionError:
+                    pass  # older kernels need privilege; routing then picks the device
+            probe.bind((str(ipaddress.IPv4Address(local_ip)), 0))
+            for _ in range(3):
+                probe.sendto(payload, (str(ipaddress.IPv4Address(peer_ip)), 4789))
+    except OSError:
+        return False
+    return True
+
+
+def cluster_guest_mtu(bridge: str) -> int | None:
+    """MTU guests on a managed bridge must use, or ``None`` for standalone bridges."""
+    mtu = (cluster_claim(bridge) or {}).get("mtu")
+    return mtu if type(mtu) is int else None
+
+
+def link_set_mtu_in_netns(pid: int, iface: str, mtu: int) -> None:
+    """Set a container interface's MTU inside ``pid``'s network namespace."""
+    _invoke_helper("link-mtu-in-netns", str(int(pid)), iface, str(int(mtu)))
 
 
 def link_set_name_in_netns(pid: int, oldname: str, newname: str) -> None:
     """Rename ``oldname`` to ``newname`` inside ``pid``'s netns.
 
     Used to rename the veth peer (``...p``) to ``eth{iface}`` after it has
-    been moved into the container's netns.
+    been moved into the container's netns. On a cross-host network the
+    renamed interface also gets the network's guest MTU, taken from the bridge
+    its host end is attached to.
     """
     _invoke_helper("link-set-name-in-netns", str(int(pid)), oldname, newname)
+    if oldname.endswith("p"):
+        _exists, master, _up = link_state(f"{oldname[:-1]}h")
+        mtu = cluster_guest_mtu(master) if master else None
+        if mtu is not None:
+            link_set_mtu_in_netns(pid, newname, mtu)
 
 
 def addr_up_in_netns(pid: int, iface: str) -> None:
@@ -1232,7 +1386,7 @@ def sweep_orphan_bridges(known_lab_ids: "set[str]") -> list[str]:
         bridge_hash = name[4:8]
         if bridge_hash in known_hashes:
             continue
-        if is_overlay_bridge(name):
+        if is_overlay_bridge(name) or cluster_claim(name) is not None:
             # Named by the controller, so this host's lab hashes say nothing
             # about it; only an explicit overlay removal deletes it (#436).
             continue

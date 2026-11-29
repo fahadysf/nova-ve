@@ -787,6 +787,8 @@ def _ensure_shared_bridge(
     owner: LabNetwork | CloudNetworkRef, bridge: str, *, require_owner: bool = False,
 ) -> None:
     """Provision a shared bridge under its owner's identity if it is missing."""
+    if host_net.cluster_claim(bridge) is not None:
+        return  # #436: the cross-host lifecycle owns this bridge
     if not host_net.bridge_exists(bridge):
         try:
             host_net.bridge_add(bridge)
@@ -1292,6 +1294,9 @@ class NetworkService:
         # #325: likewise a joined bridge whose owner runs DHCP on it.
         foreign_dhcp_owners: List[Tuple[int, LabNetwork, str]] = []
         dhcp_bridges: List[Dict[str, Any]] = []
+        # #436: bridges of cross-host networks are converged by the cluster
+        # lifecycle only; touching them here could start a second server.
+        cluster_managed: List[str] = []
 
         with lab_lock(normalized, labs_dir, create_parent=False):
             data = LabService.read_lab_json_static(normalized)
@@ -1334,6 +1339,9 @@ class NetworkService:
                     owner_bridge = owner.bridge_name or host_net.bridge_name(
                         owner.lab_id, owner.network_id
                     )
+                    if host_net.cluster_claim(owner_bridge) is not None:
+                        cluster_managed.append(owner_bridge)
+                        continue
                     if owner.lab_path != normalized:
                         foreign_nat_owners.append(
                             (network_id, shared_cloud_id, owner, owner_bridge)
@@ -1385,6 +1393,10 @@ class NetworkService:
                     bridge = shared_owner.bridge_name or host_net.bridge_name(
                         bridge_lab_id, bridge_network_id
                     )
+
+                if host_net.cluster_claim(bridge) is not None:
+                    cluster_managed.append(bridge)
+                    continue
 
                 # Bridge-Cloud: host-owned bridge, NEVER fingerprint or add.
                 # Verify-only.  Distinguish via runtime.driver (set at create
@@ -1594,6 +1606,7 @@ class NetworkService:
         nic_link_state = _reconcile_qemu_nic_link_state(lab_id, data)
 
         return {
+            **({"cluster_managed": cluster_managed} if cluster_managed else {}),
             "ensured": ensured,
             "created": created,
             "skipped": skipped,
@@ -2013,6 +2026,12 @@ class NetworkService:
                     elif joined:
                         logger.info(
                             "delete_network: joined network removed; owner bridge %s preserved",
+                            bridge,
+                        )
+                    elif host_net.cluster_claim(bridge) is not None:
+                        # #436: removed on every host by the cluster lifecycle.
+                        logger.info(
+                            "delete_network: cross-host bridge %s left to cluster cleanup",
                             bridge,
                         )
                     else:
@@ -2441,7 +2460,9 @@ class NetworkService:
                     dhcp_changed = (
                         dhcp_server_pid(bridge) is not None
                     ) != normalized_nat_config["dhcp"]
-                if dhcp_changed:
+                # #436: a cross-host network's service host applies the
+                # saved settings; this host must not.
+                if dhcp_changed and host_net.cluster_claim(bridge) is None:
                     # Fill keys that older records may not carry, so a
                     # rollback always has a complete scope to restore.
                     previous = {**normalized_nat_config, **current_nat_config}
@@ -2481,7 +2502,7 @@ class NetworkService:
                     switch = (dhcp_server_pid(bridge) is not None) != new_on
                     if switch and not new_on:
                         old_state = {**current_bridge_config, "dhcp": True}
-                if switch:
+                if switch and host_net.cluster_claim(bridge) is None:
                     pid = _switch_bridge_dhcp(bridge, old_state, normalized_bridge_config)
                     _record_bridge_dhcp(network.setdefault("runtime", {}), normalized_bridge_config, pid)
                     bridge_rollback = (bridge, normalized_bridge_config, old_state)

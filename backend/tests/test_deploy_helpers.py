@@ -694,6 +694,72 @@ def test_provisioner_reconciles_bridge_dhcp(tmp_path):
     assert not any(line.startswith("bridge-guard-remove") for line in log.read_text().splitlines())
 
 
+@pytest.mark.skipif(
+    shutil.which("jq") is None or not _bash_supports_associative_arrays(),
+    reason="needs jq and bash 4+",
+)
+@pytest.mark.parametrize(
+    ("record", "skipped"),
+    [
+        ('{"state": "active"}', True),
+        ('{"state": "left"}', True),
+        ("{", True),
+        ('{"state": "released"}', False),
+        (None, False),
+    ],
+)
+def test_provisioner_leaves_cross_host_bridges_to_the_cluster(tmp_path, record, skipped):
+    """#436: a deploy must not start a second DHCP server or gateway."""
+    labs = tmp_path / "labs"
+    labs.mkdir()
+    scope = {
+        "cidr": "10.40.1.0/24", "gateway": "10.40.1.1", "dhcp": True,
+        "dhcp_server": "10.40.1.254", "dhcp_start": "10.40.1.128", "dhcp_end": "10.40.1.253",
+    }
+    networks = {
+        "1": {"type": "nat_cloud", "runtime": {"bridge_name": "nove0001n1"},
+              "config": {**scope, "cidr": "10.41.0.0/24"}},
+        "2": {"type": "linux_bridge", "runtime": {"bridge_name": "nove0001n2"}, "config": scope},
+    }
+    (labs / "lab.json").write_text(json.dumps({"networks": networks}))
+    state = tmp_path / "overlay"
+    state.mkdir()
+    if record is not None:
+        for name in ("nove0001n1", "nove0001n2"):
+            (state / f"{name}.json").write_text(record)
+    log = tmp_path / "calls"
+    helper = tmp_path / "helper"
+    helper.write_text(
+        f'#!/bin/bash\necho "$@" >> "{log}"\n[[ "$1" != default-egress ]] || echo eth0\n'
+    )
+    helper.chmod(0o755)
+    env_file = tmp_path / "env"
+    env_file.write_text(f"LABS_DIR={labs}\n")
+    body = PROVISION_SH.read_text()
+    start = body.index("cross_host_bridge() {")
+    gate = body[start : body.index("\n}\n", start) + 3]
+    functions = [
+        _provisioner_function(name, helper)
+        for name in ("reconcile_nat_cloud_runtime", "reconcile_bridge_dhcp_runtime")
+    ]
+    script = "\n".join([
+        f'DRY_RUN=0\nENV_FILE="{env_file}"\nNOVA_VE_OVERLAY_STATE_DIR="{state}"',
+        "ip() { return 0; }", gate, *functions,
+        "reconcile_nat_cloud_runtime", "reconcile_bridge_dhcp_runtime",
+    ])
+
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr
+    calls = log.read_text() if log.exists() else ""
+    if skipped:
+        assert calls == ""
+        assert result.stdout.count("applied=0 skipped=1 failed=0") == 2
+    else:
+        assert "dnsmasq-start nove0001n2" in calls
+        assert "nove0001n1" in calls
+
+
 def test_predictable_ifaces_sorted_handles_ens_enp_names(tmp_path):
     """Behavioral test for the MAC-pin enumerator on hosts with
     predictable interface names (no ``eth*`` exists yet).

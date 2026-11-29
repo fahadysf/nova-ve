@@ -465,6 +465,15 @@ ensure_qemu_kvm_ksm() {
   systemctl restart nova-ve-ksm.service 2>/dev/null || true
 }
 
+# #436: a bridge of a cross-host network belongs to the cluster lifecycle; a
+# deploy must not start or stop its services. The helper keeps the record until
+# the network is released; anything but a released record is skipped.
+cross_host_bridge() {
+  local record="${NOVA_VE_OVERLAY_STATE_DIR:-/var/lib/nova-ve-net/overlay}/$1.json"
+  [[ -e "${record}" ]] || return 1
+  ! jq -e '.state == "released"' "${record}" >/dev/null 2>&1
+}
+
 reconcile_nat_cloud_runtime() {
   local helper="/opt/nova-ve/bin/nova-ve-net.py"
 
@@ -537,6 +546,10 @@ reconcile_nat_cloud_runtime() {
         continue
       fi
       seen_nat_cloud_cidrs["${cidr}"]="${bridge}"
+      if cross_host_bridge "${bridge}"; then
+        skipped=$((skipped + 1))
+        continue
+      fi
       if ! ip link show "${bridge}" >/dev/null 2>&1; then
         skipped=$((skipped + 1))
         continue
@@ -661,7 +674,8 @@ reconcile_bridge_dhcp_runtime() {
     fi
 
     while IFS=$'\x1f' read -r bridge cidr dhcp_enabled server dhcp_start dhcp_end applied_server; do
-      if [[ -z "${bridge}" ]] || ! ip link show "${bridge}" >/dev/null 2>&1; then
+      if [[ -z "${bridge}" ]] || cross_host_bridge "${bridge}" \
+        || ! ip link show "${bridge}" >/dev/null 2>&1; then
         skipped=$((skipped + 1))
         continue
       fi
