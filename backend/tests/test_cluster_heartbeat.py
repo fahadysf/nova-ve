@@ -254,3 +254,35 @@ def test_a_blocked_subscriber_cannot_hold_a_host_lock(cluster_env, monkeypatch):
         assert any(p["state"] == "unknown" for p in sent)
 
     run(cluster_env, scenario, [SimpleNamespace(release=unblock)])
+
+
+def test_a_host_removed_during_adoption_gets_no_placement(cluster_env, monkeypatch):
+    """An unrecorded runtime is adopted only while its host is still enrolled."""
+    reading, resume = asyncio.Event(), asyncio.Event()
+    real_lookup = service_module.find_runtime_lab_path
+
+    async def slow_lookup(*args):
+        reading.set()
+        await resume.wait()
+        return await real_lookup(*args)
+
+    monkeypatch.setattr(service_module, "find_runtime_lab_path", slow_lookup)
+
+    async def scenario(_db):
+        async with cluster_env.sessions() as polling, cluster_env.sessions() as admin:
+            peer = await join(cluster_env, polling)
+            write_lab(cluster_env, [node(1, placement_host_id=peer)])
+            cluster_env.hosts[peer].running[KEY] = "generation"
+            cluster_env.hosts[peer].known.add(KEY)
+            assert cluster_registry.get(*KEY) is None
+            poll = asyncio.create_task(cluster_service.refresh_host(polling, peer))
+            await asyncio.wait_for(reading.wait(), 2)
+            await cluster_service.remove_host(admin, peer, actor="admin")
+            resume.set()
+            await asyncio.wait_for(poll, 2)
+            assert peer not in cluster_registry.hosts
+            assert cluster_registry.get(*KEY) is None
+            await cluster_service.flush(polling)
+            assert not [k for k, e in cluster_registry.placements.items() if e["host_id"] == peer]
+
+    run(cluster_env, scenario, [SimpleNamespace(release=resume)])

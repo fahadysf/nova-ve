@@ -805,9 +805,12 @@ class ClusterService:
             "operation_id": str(uuid.uuid4()), "revision": 1, "link_digest": _OBSERVED, "error": None,
             "networks": overlay_uids(data, key[1]), "generation": item.get("generation"),
         }
-        if not current() or cluster_registry.get(*key):
-            return
-        cluster_registry.put(entry)
+        # Removal holds this lock while it deletes the host's placements, so a
+        # host removed during the reads above is seen here and nothing is saved.
+        async with self._lock("host", host_id):
+            if host_id not in cluster_registry.hosts or not current() or cluster_registry.get(*key):
+                return
+            cluster_registry.put(entry)
         self._converge_due = True
         await self.flush(db)
 
