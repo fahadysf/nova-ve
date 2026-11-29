@@ -4,13 +4,13 @@ nova-ve uses Apache Guacamole for HTML5 consoles. Telnet, VNC, and supported RDP
 
 ## Opening a console
 
-1. Start the node (right-click → Start, or use Start All from the lab top bar).
-2. Once the status badge flips to **running** (emerald), right-click the node and pick **Console** — or **2nd Console** if the node has a secondary console configured.
+1. Start the node (right-click → Start, or use **Start all nodes**).
+2. Once the status dot turns **running** (emerald), right-click the node and pick **Console** — or **2nd Console** if the node has a secondary console configured.
 3. The Guacamole pane opens in the lab's console workspace.
 
 ## Native clients (optional)
 
-With an externally reachable console host configured (System → Settings → Networking → *External console host*), console launches emit `telnet://`, `vnc://`, or `rdp://` links for your OS protocol handler instead of opening the embedded workspace — provided your desktop has a handler registered for the scheme. With no host configured, everything stays in-browser.
+With an externally reachable console host configured (System → Settings → *External console host*), console launches emit `telnet://`, `vnc://`, or `rdp://` links for your OS protocol handler instead of opening the embedded workspace — provided your desktop has a handler registered for the scheme. With no host configured, everything stays in-browser.
 
 Every running node's console also listens directly on the nova-ve host in a fixed per-protocol port range — telnet/serial 15000–20000, VNC 25000–30000, RDP 35000–40000 — so you can dial a console by hand from any client. The advertised links use whatever reachable host name/IP you configured.
 
@@ -65,7 +65,7 @@ Closing a console drops the Guacamole session; it does **not** stop the node. Re
 
 A few common causes:
 
-- **The node is not running yet.** Wait for the emerald running badge.
+- **The node is not running yet.** Wait for the emerald running status dot.
 - **Telnet console: the container has not bound its telnet server yet.** Give it 1–2 seconds after start; the bundled alpine-telnet image takes a moment.
 - **VNC console: the guest has not produced display output yet.** Give the appliance or OS installer time to boot; if it stays blank, verify the template is using a VNC console.
 - **Docker RDP console: the container is not serving RDP on port `3389`.** Use a VNC/telnet console instead, or use an image that actually starts an RDP service.

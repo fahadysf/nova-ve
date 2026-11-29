@@ -61,7 +61,7 @@ neither image can be displayed.
 
 ## Custom templates
 
-Hand-authored template JSON files under `/var/lib/nova-ve/templates/<vendor>/<key>.json` are loaded alongside the built-ins. See [Vendor coverage](../importing-eveng/vendor-coverage.md) for the template JSON shape.
+Templates are YAML files. The built-in ones ship with the backend; your own live under `/var/lib/nova-ve/templates/<type>/<key>.yml` (`USER_TEMPLATES_DIR`), one file per template, and are loaded alongside the built-ins. A file there with the same type and key as a built-in replaces it, which is how editing a built-in template in **Library → Images & Templates** stores the change; a template uploaded through that page sits at the top level of the directory instead. Legacy `*.json` templates are still read. Templates imported from EVE-NG land in the same directory; see [Importing from EVE-NG](../importing-eveng/index.md).
 
 ## Per-port interface naming
 
@@ -100,7 +100,7 @@ Juniper (`ge-0/0/0`), Nokia (`1/1/c1/1`), F5 (`1.1`), Fortinet (`port1`) and the
 | Path | Holds |
 |---|---|
 | `/var/lib/nova-ve/labs/<lab>.json` | Lab topology — every node, its config, its links |
-| `/var/lib/nova-ve/labs/<lab>/<node-id>/` | Per-node runtime state — qcow2 overlays, log files |
-| `/var/lib/nova-ve/images/<kind>/<key>/` | Read-only base images (shared across labs) |
+| `/var/lib/nova-ve/tmp/<lab>/<node-id>/` | Per-node runtime state — qcow2 overlays, log files, IOL snapshots |
+| `/var/lib/nova-ve/images/<type>/<image>/` | Read-only base images (shared across labs) |
 
 When you delete a node from the canvas, the runtime state directory and any links touching that node are cleaned up.

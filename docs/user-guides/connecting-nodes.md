@@ -11,7 +11,7 @@ A **link** in nova-ve attaches one node interface to a network (bridge) or to an
 
 ## How networks work
 
-A **network** is a Linux bridge (or OVS bridge) named `nove<lab_hash:04x>n<network_id>` on the host. Every node interface attached to that network gets a veth pair (Docker) or TAP device (QEMU) plumbed into the bridge.
+A **network** is a Linux bridge on the host, named `nove<lab_hash:04x>n<network_id>` for a lab-owned bridge. Every node interface attached to that network gets a veth pair (Docker) or TAP device (QEMU, IOL, Dynamips) plumbed into the bridge. Besides plain bridges, a network can be a NAT-Cloud network (bridge plus DHCP and outbound NAT), a Bridge-Cloud network that reuses a bridge the host owns, or a network shared from another lab, which reuses the owner lab's bridge; see [NAT-Cloud networks](nat-cloud-networks.md) and [Shared networks](shared-networks.md).
 
 In the canvas, networks are rendered as blue pill-shaped nodes with a connection count badge. Each network exposes **N + 1** slots: one slot per existing link plus one always-open slot for the next connection. Drag from a node port into the open slot to attach a new link.
 
@@ -25,7 +25,7 @@ In the canvas, networks are rendered as blue pill-shaped nodes with a connection
 3. Drop on:
     - a free port on another node — produces a peer link.
     - the open slot on a network — produces a node-to-network link.
-4. The canvas commits the link to the lab JSON and — for Docker and QEMU nodes that are running — hot-attaches the interface at runtime. Dynamips and IOL nodes pick up new links at their next start (a restart-required banner appears when the change can't be applied live).
+4. The canvas commits the link to the lab JSON and — for Docker, QEMU and Dynamips nodes that are running — hot-attaches the interface at runtime. A Dynamips interface that has no TAP device yet waits for the node's next start. Running IOL nodes cannot be rewired: the canvas blocks the drag and asks for a restart.
 
 ## Pinned port labels
 
@@ -40,6 +40,6 @@ Mouse near a link line and it boldens within ~3 px of the path. The wider hit ar
 ## Deleting a link
 
 - Click the link line to select it.
-- Press **Delete** or right-click → **Delete link**.
+- Press **Delete** or right-click → **Delete Link**.
 
 The canvas cascades: the link is removed from the lab JSON, the interface is detached from the bridge at runtime, and any orphan runtime attachment is auto-healed on the next link change (so you do not have to chase ghost attachments by hand).
