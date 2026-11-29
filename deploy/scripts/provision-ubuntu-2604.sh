@@ -375,11 +375,17 @@ install_nova_ve_net_helper() {
   # drop the sudoers fragment into /etc/sudoers.d after a visudo dry-run.
   # Also install nova-ve-console-proxy.py: the helper's
   # console-proxy-start verb execs it, so the path must be present.
+  # #436: nova-ve-capture.py is the privileged packet-capture helper
+  # allowed by the same sudoers fragment. tcpdump is an optional host
+  # capability the backend probes (tcpdump_unavailable when absent),
+  # never a package installed or a command granted here.
   local helper_src="${REPO_ROOT}/deploy/nova-ve-net.py"
   local proxy_src="${REPO_ROOT}/deploy/nova-ve-console-proxy.py"
+  local capture_src="${REPO_ROOT}/deploy/nova-ve-capture.py"
   local sudoers_src="${REPO_ROOT}/deploy/nova-ve-sudoers"
   local helper_dst="/opt/nova-ve/bin/nova-ve-net.py"
   local proxy_dst="/opt/nova-ve/bin/nova-ve-console-proxy.py"
+  local capture_dst="/opt/nova-ve/bin/nova-ve-capture.py"
   local sudoers_dst="/etc/sudoers.d/nova-ve"
   local sudoers_tmp
 
@@ -387,6 +393,7 @@ install_nova_ve_net_helper() {
     echo "+ install -d -o root -g root -m 0755 /opt/nova-ve/bin"
     echo "+ install -m 0755 -o root -g root ${helper_src} ${helper_dst}"
     echo "+ install -m 0755 -o root -g root ${proxy_src} ${proxy_dst}"
+    echo "+ install -m 0755 -o root -g root ${capture_src} ${capture_dst}"
     echo "+ render ${sudoers_src} with service user ${APP_OWNER}"
     echo "+ visudo -cf <rendered sudoers>"
     echo "+ install -m 0440 -o root -g root ${sudoers_src} ${sudoers_dst}"
@@ -396,6 +403,7 @@ install_nova_ve_net_helper() {
   install -d -o root -g root -m 0755 /opt/nova-ve /opt/nova-ve/bin
   install -m 0755 -o root -g root "${helper_src}" "${helper_dst}"
   install -m 0755 -o root -g root "${proxy_src}" "${proxy_dst}"
+  install -m 0755 -o root -g root "${capture_src}" "${capture_dst}"
   sudoers_tmp="$(mktemp /tmp/nova-ve-sudoers.XXXXXX)"
   render_template "${sudoers_src}" "${sudoers_tmp}"
   if ! visudo -cf "${sudoers_tmp}" >/dev/null; then
