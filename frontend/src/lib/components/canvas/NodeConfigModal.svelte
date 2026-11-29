@@ -11,8 +11,11 @@
     NodeCatalogPairedTemplate,
     NodeCatalogTemplate,
     NodeData,
+    PlacementHost,
+    PlacementOptions,
   } from '$lib/types';
   import { apiGetData, apiRequest } from '$lib/api';
+  import { loadPlacementOptions, placementHostIdPayload, placementReasonLines } from '$lib/services/cluster';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
 
   export let open = false;
@@ -56,6 +59,8 @@
     delay: number;
     extras: ExtrasMap;
     interface_naming_scheme: string | null;
+    /** #436 — null = Automatic placement; undefined = omit (legacy local). */
+    placement_host_id?: string | null;
   };
 
   type CreatePairedSubmitPayload = {
@@ -75,6 +80,8 @@
     delay: number;
     extras?: ExtrasMap;
     interface_naming_scheme: string | null;
+    /** #436 — null = Automatic placement; undefined = omit (legacy local). */
+    placement_host_id?: string | null;
   };
 
   const dispatch = createEventDispatcher<{
@@ -152,6 +159,12 @@
   let iourcStatus: IourcStatus | null = null;
   let iourcLoading = false;
   let iourcError = '';
+
+  // #436 — cluster placement choices for this node form. `null` while
+  // unavailable (no cluster controller / single-host deployment): the host
+  // control stays hidden and the payload omits the placement field.
+  let placementOptions: PlacementOptions | null = null;
+  let computeHostChoice = '';
   let lastIourcStatusSignature = '';
   let showIourcUpload = false;
   let iourcUploadFile: File | null = null;
@@ -376,6 +389,9 @@
       secondConsoleChoice = node.secondConsole ?? '';
       delay = node.delay ?? 0;
       interfaceNamingScheme = node.interface_naming_scheme ?? DEFAULT_INTERFACE_NAMING;
+      // #436 — requested placement host: null reads as Automatic, an absent
+      // field reads as the legacy local default (select shows Automatic).
+      computeHostChoice = node.placement_host_id ?? '';
       const baseExtras = defaultExtrasFromTemplate(matchingTemplate);
       const persistedExtras = ((node as unknown as { extras?: ExtrasMap }).extras ?? {}) as ExtrasMap;
       extras = normalizeIolConfig(node.type, { ...baseExtras, ...persistedExtras });
@@ -395,6 +411,7 @@
     count = 1;
     placement = 'grid';
     interfaceNamingScheme = DEFAULT_INTERFACE_NAMING;
+    computeHostChoice = '';
     resetDirty();
     applyTemplateDefaults(templateForId(templateValue), { force: true });
   }
@@ -539,6 +556,30 @@
       : (secondConsoleChoice as SecondaryConsoleValue);
   }
 
+  /** #436 — display label for a placement host choice. */
+  function placementHostLabel(host: PlacementHost): string {
+    const name = host.name?.trim() || host.id;
+    return host.is_local === true ? `${name} (local)` : name;
+  }
+
+  /** Resolve a host id using the loaded choices; the raw id is the fallback. */
+  function resolveHostName(hostId: string): string {
+    return placementHosts.find((host) => host.id === hostId)?.name?.trim() || hostId;
+  }
+
+  /**
+   * #436 — normalize the host choice into the wire field. When placement
+   * options never loaded (single-host / no controller) the field is omitted
+   * so legacy labs stay legacy; an edit of an already-pinned node echoes the
+   * existing pin back rather than silently clearing it.
+   */
+  function placementFieldForSubmit(): string | null | undefined {
+    const normalized = placementHostIdPayload(computeHostChoice, placementOptions);
+    if (normalized !== undefined) return normalized;
+    if (mode === 'edit' && node && node.placement_host_id !== undefined) return node.placement_host_id;
+    return undefined;
+  }
+
   function submitForm() {
     // #208c — interfaceNamingError gates only the single-node form. The
     // paired-template path doesn't surface the freeform interface-naming
@@ -568,6 +609,7 @@
           delay,
           extras: deferLegacyConfigUpdate ? undefined : editExtras,
           interface_naming_scheme: normalizedInterfaceNamingScheme(),
+          placement_host_id: placementFieldForSubmit(),
         },
       });
       return;
@@ -616,6 +658,7 @@
         delay,
         extras,
         interface_naming_scheme: normalizedInterfaceNamingScheme(),
+        placement_host_id: placementFieldForSubmit(),
       },
     });
   }
@@ -677,6 +720,57 @@
       showIourcUpload = false;
     }
   }
+
+  // #436 — placement choices reload when the node being configured changes
+  // (type / template / image / sizing) so the server can explain per-choice
+  // eligibility. Debounced: cpu/ram are typed, not clicked.
+  $: placementSignature = `${open}:${pairedActive}:${selectedType}:${selectedTemplate?.key ?? ''}:${image}:${cpu}:${ram}`;
+  let lastPlacementSignature = '';
+  let placementTimer: ReturnType<typeof setTimeout> | null = null;
+  let placementRequestId = 0;
+  $: if (placementSignature !== lastPlacementSignature) {
+    lastPlacementSignature = placementSignature;
+    if (placementTimer) clearTimeout(placementTimer);
+    if (open && !pairedActive) {
+      placementTimer = setTimeout(() => void fetchPlacementChoices(), 300);
+    } else {
+      placementOptions = null;
+    }
+  }
+
+  async function fetchPlacementChoices() {
+    const current = ++placementRequestId;
+    try {
+      const options = await loadPlacementOptions(
+        {
+          type: selectedType,
+          template: selectedTemplate?.key,
+          image: image || undefined,
+          cpu: Number.isFinite(cpu) ? cpu : undefined,
+          ram: Number.isFinite(ram) ? ram : undefined
+        },
+        { suppressToast: true }
+      );
+      if (current === placementRequestId) placementOptions = options;
+    } catch {
+      // No cluster controller / single-host backend: keep the control hidden.
+      if (current === placementRequestId) placementOptions = null;
+    }
+  }
+
+  /** Host choices shown in the select: Automatic + named hosts. */
+  $: placementHosts = placementOptions?.hosts ?? [];
+  $: placementControlVisible = (placementOptions?.cluster_enabled ?? false) && placementHosts.length > 0 && !pairedActive;
+
+  /** Edit mode: keep a pinned host whose record no longer appears (host
+   * drained or removed) visible instead of silently dropping the value. */
+  $: pinnedHostMissing = mode === 'edit' && node?.placement_host_id != null
+    && !placementHosts.some((host) => host.id === node?.placement_host_id)
+    ? node.placement_host_id
+    : null;
+  $: ineligibleHosts = placementControlVisible
+    ? placementHosts.filter((host) => host.eligible === false)
+    : [];
   $: imageConsoleDefaultsSignature = `${open}:${selectedTemplate?.type ?? ''}:${selectedTemplate?.key ?? ''}:${image}:${selectedImageOption?.vnc_port ?? ''}`;
   $: if (open && catalog && imageConsoleDefaultsSignature !== lastImageConsoleDefaultsSignature) {
     lastImageConsoleDefaultsSignature = imageConsoleDefaultsSignature;
@@ -693,6 +787,7 @@
 
   onDestroy(() => {
     if (previewTimer) clearTimeout(previewTimer);
+    if (placementTimer) clearTimeout(placementTimer);
   });
 
   async function doFetchPreview() {
@@ -1176,6 +1271,53 @@
                 </label>
               {/if}
             </div>
+
+            {#if placementControlVisible}
+              <!-- #436 — cluster compute host: Automatic balances CPU, RAM,
+                   image locality, and network requirements; named hosts pin
+                   the node. Ineligible hosts stay listed with their reasons. -->
+              <div class="space-y-2 rounded-2xl border border-slate-800 bg-slate-900/40 p-4">
+                <label class="block" for="node-config-host">
+                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Compute host</div>
+                  <select
+                    id="node-config-host"
+                    bind:value={computeHostChoice}
+                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
+                    data-testid="node-config-host"
+                  >
+                    <option value="">Automatic</option>
+                    {#each placementHosts as host (host.id)}
+                      <option
+                        value={host.id}
+                        disabled={host.eligible === false}
+                        title={host.eligible === false ? placementReasonLines(host).join(' · ') : undefined}
+                      >
+                        {placementHostLabel(host)}{host.eligible === false ? ' — unavailable' : ''}
+                      </option>
+                    {/each}
+                    {#if pinnedHostMissing}
+                      <option value={pinnedHostMissing}>{pinnedHostMissing} (no longer available)</option>
+                    {/if}
+                  </select>
+                </label>
+                {#if mode === 'edit' && node?.assigned_host_id}
+                  <p class="text-[11px] text-slate-500" data-testid="node-config-assigned-host">
+                    Currently running on {resolveHostName(node.assigned_host_id)}.
+                    {#if node.data_host_id && node.data_host_id !== node.assigned_host_id}
+                      Device data is held by {resolveHostName(node.data_host_id)} — starts pin there.
+                    {:else if node.data_host_id}
+                      Starts are pinned to {resolveHostName(node.data_host_id)} where the device data lives.
+                    {/if}
+                  </p>
+                {/if}
+                <p class="text-[11px] leading-relaxed text-slate-500">
+                  Automatic balances available CPU, RAM, image locality, and network requirements across eligible hosts.
+                  {#if ineligibleHosts.length > 0}
+                    Unavailable: {ineligibleHosts.map((host) => `${placementHostLabel(host)} (${placementReasonLines(host).join('; ') || 'not eligible'})`).join(' · ')}.
+                  {/if}
+                </p>
+              </div>
+            {/if}
 
             {#if activeExtrasSchema.length > 0}
               <div class="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/40 p-4">

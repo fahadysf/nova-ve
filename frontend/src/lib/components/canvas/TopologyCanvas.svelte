@@ -2478,6 +2478,8 @@
             second_console: NonNullable<NodeData['secondConsole']> | null;
             delay: number;
             extras: Record<string, unknown>;
+            /** #436 — null = Automatic; undefined = omit (legacy local). */
+            placement_host_id?: string | null;
           };
         }
       | {
@@ -2501,6 +2503,8 @@
             second_console: NonNullable<NodeData['secondConsole']> | null;
             delay: number;
             extras?: Record<string, unknown>;
+            /** #436 — null = Automatic; undefined = omit (legacy local). */
+            placement_host_id?: string | null;
           };
         }
     >

@@ -41,6 +41,8 @@ const STATUS_PATH = `${CLUSTER_BASE}/status`;
 export const HOST_CONTACT_STALE_SECONDS = 120;
 /** Telemetry older than this (or missing) is flagged, not trusted. */
 export const TELEMETRY_STALE_SECONDS = 90;
+/** Host display names are reused for this long before a re-prime. */
+const HOST_NAME_TTL_MS = 60_000;
 
 // --- API wrappers -----------------------------------------------------------
 
@@ -441,6 +443,8 @@ export function describePlacement(
 
 const hostNames = new Map<string, string>();
 let hostNamesPrimed = false;
+let hostNamesExpiresAt = 0;
+let primeInFlight: Promise<void> | null = null;
 
 /**
  * Resolve a host id to its display name once placement options have been
@@ -452,12 +456,7 @@ export function hostNameFor(hostId: string | null | undefined): string | undefin
   return hostNames.get(hostId);
 }
 
-/**
- * Fetch placement options and cache id → display name. Fire-and-forget safe:
- * failures leave the cache as-is (callers fall back to raw ids). Multiple
- * components can call this; the first success wins until the next prime.
- */
-export async function primeHostNames(): Promise<void> {
+async function doPrimeHostNames(): Promise<void> {
   try {
     const options = await loadPlacementOptions();
     hostNames.clear();
@@ -465,15 +464,33 @@ export async function primeHostNames(): Promise<void> {
       hostNames.set(host.id, host.name?.trim() || host.id);
     }
     hostNamesPrimed = true;
+    hostNamesExpiresAt = Date.now() + HOST_NAME_TTL_MS;
   } catch {
     // Unavailable backend or single-host deployment: keep whatever we had.
   }
+}
+
+/**
+ * Fetch placement options and cache id → display name. Safe to call from
+ * every mounted component: concurrent calls share one request and a fresh
+ * cache is reused for the TTL window. Failures leave the cache as-is
+ * (callers fall back to raw ids).
+ */
+export function primeHostNames(): Promise<void> {
+  if (primeInFlight) return primeInFlight;
+  if (hostNamesPrimed && Date.now() < hostNamesExpiresAt) return Promise.resolve();
+  primeInFlight = doPrimeHostNames().finally(() => {
+    primeInFlight = null;
+  });
+  return primeInFlight;
 }
 
 /** Test hook: reset the module-level name cache between cases. */
 export function resetHostNameCache(): void {
   hostNames.clear();
   hostNamesPrimed = false;
+  hostNamesExpiresAt = 0;
+  primeInFlight = null;
 }
 
 /** Snapshot of the id → display-name cache for reactive recompute. */

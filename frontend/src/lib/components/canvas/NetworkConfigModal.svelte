@@ -16,9 +16,10 @@
   } from '$lib/services/bridgeForm';
   import { fieldError } from '$lib/services/apiErrors';
   import { dhcpEnabled, networkKind } from '$lib/services/networkDhcp';
+  import { loadPlacementOptions } from '$lib/services/cluster';
   import { networkSharing, type NetworkModalType } from '$lib/services/networkSharing';
   import { dhcpStatus } from '$lib/services/dhcpStatus';
-  import type { NetworkCreateConfig, NetworkData, NetworkInfo, NetworkType, SharedNetwork } from '$lib/types';
+  import type { NetworkCreateConfig, NetworkData, NetworkInfo, NetworkType, PlacementHost, SharedNetwork } from '$lib/types';
 
   type FieldErrors = Partial<Record<NatField | BridgeField, string>>;
   type ScopeKey = 'dhcp_server' | 'dhcp_start' | 'dhcp_end';
@@ -108,6 +109,10 @@
   let hostBridgesLoading = false;
   let hostBridgesLoaded = false;
   let hostBridgesError: string | null = null;
+  // #436 — cluster hosts that can own this managed network's services.
+  let serviceHosts: PlacementHost[] = [];
+  let serviceHostChoice = '';
+  let serviceHostsLoaded = false;
   let modalEl: HTMLDivElement | null = null;
   let nameInputEl: HTMLInputElement | null = null;
   let wasOpen = false;
@@ -210,6 +215,10 @@
       natCloudsLoaded = false;
       hostBridgesError = null;
       hostBridgesLoaded = false;
+      // #436 — refetch service-host choices for this session.
+      serviceHosts = [];
+      serviceHostChoice = '';
+      serviceHostsLoaded = false;
       sharedNetworks = [];
       selectedSharedId = '';
       sharedLoaded = false;
@@ -230,6 +239,39 @@
   }
   $: if (open && type === 'bridge_cloud' && !hostBridgesLoaded && !hostBridgesLoading) {
     void loadHostBridges();
+  }
+
+  // #436 — service-host choices for managed networks being created. Fetched
+  // once per open (host inventory, not per-field), silently absent on
+  // single-host deployments.
+  $: needsServiceHosts = open && !editing
+    && ((type === 'nat_cloud' && natCloudMode === 'new') || type === 'linux_bridge');
+  $: if (needsServiceHosts && !serviceHostsLoaded) {
+    void loadServiceHosts();
+  }
+  $: serviceHostOptions = serviceHosts.filter((host) => host.eligible !== false);
+  // The controller's local compute agent is the preselected service host
+  // when eligible (#436); otherwise the first eligible host.
+  $: if (serviceHostOptions.length > 0 && !serviceHostOptions.some((host) => host.id === serviceHostChoice)) {
+    serviceHostChoice = (serviceHostOptions.find((host) => host.is_local === true) ?? serviceHostOptions[0]).id;
+  }
+  $: serviceHostControlVisible = needsServiceHosts && serviceHostOptions.length > 0
+    && (type === 'nat_cloud' || bridgeDhcpOn);
+
+  function serviceHostLabel(host: PlacementHost): string {
+    const label = host.name?.trim() || host.id;
+    return host.is_local === true ? `${label} (local)` : label;
+  }
+
+  async function loadServiceHosts() {
+    try {
+      const options = await loadPlacementOptions({}, { suppressToast: true });
+      serviceHosts = options.cluster_enabled ? options.hosts ?? [] : [];
+    } catch {
+      serviceHosts = []; // No cluster controller: single-host behavior.
+    } finally {
+      serviceHostsLoaded = true;
+    }
   }
 
   $: if (open && type === 'shared_network' && !sharedLoaded && !sharedLoading) {
@@ -497,6 +539,7 @@
     }
     if (submitType === 'linux_bridge') {
       Object.assign(config, bridgeConfig());
+      if (serviceHostControlVisible && serviceHostChoice) config.service_host_id = serviceHostChoice;
       if (Object.keys(config).length > 0 && !(await preflight('linux_bridge', config))) return;
     } else if (submitType === 'nat_cloud') {
       if (natCloudMode === 'existing') {
@@ -508,6 +551,7 @@
         if (dhcp && dhcpStart.trim()) config.dhcp_start = dhcpStart.trim();
         if (dhcp && dhcpEnd.trim()) config.dhcp_end = dhcpEnd.trim();
         if (egressInterface.trim()) config.egress_interface = egressInterface.trim();
+        if (serviceHostControlVisible && serviceHostChoice) config.service_host_id = serviceHostChoice;
         if (!(await preflight('nat_cloud', config))) return;
       }
     } else if (submitType === 'bridge_cloud') {
@@ -831,6 +875,31 @@
                 {:else}
                   <p class="text-xs text-slate-400 sm:col-span-2">Nodes on this network need static addresses.</p>
                 {/if}
+
+                {#if serviceHostControlVisible}
+                  <!-- #436 — the host that owns this managed network's DHCP
+                       daemon, gateway, and NAT uplink. Preselected to the
+                       controller's local compute agent when eligible;
+                       ownership is persistent after save. -->
+                  <div class="space-y-1.5 border-t border-slate-800 pt-3 sm:col-span-2" data-testid="nat-service-host">
+                    <label for="nat-service-host" class="flex items-center gap-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">
+                      Service host
+                    </label>
+                    <select
+                      id="nat-service-host"
+                      bind:value={serviceHostChoice}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:ring-1 focus:border-[color:var(--focus-border)] focus:ring-[color:var(--focus-ring)]"
+                    >
+                      {#each serviceHostOptions as host (host.id)}
+                        <option value={host.id}>{serviceHostLabel(host)}</option>
+                      {/each}
+                    </select>
+                    <p class="text-xs text-slate-400">
+                      Owns the DHCP server, gateway, and NAT uplink. Guests on every host use this host's services;
+                      ownership is persistent after saving.
+                    </p>
+                  </div>
+                {/if}
               </div>
             {/if}
           </div>
@@ -978,6 +1047,28 @@
                   Run only one DHCP server on this network: turn off DHCP on any node attached here, such as a lab
                   router. Leases carry no gateway or DNS server.
                 </p>
+
+                {#if serviceHostControlVisible}
+                  <!-- #436 — the host that owns this bridge's DHCP daemon. -->
+                  <div class="space-y-1.5 sm:col-span-2" data-testid="bridge-service-host">
+                    <label for="bridge-service-host" class="flex items-center gap-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">
+                      Service host
+                    </label>
+                    <select
+                      id="bridge-service-host"
+                      bind:value={serviceHostChoice}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 outline-none transition focus:ring-1 focus:border-[color:var(--focus-border)] focus:ring-[color:var(--focus-ring)]"
+                    >
+                      {#each serviceHostOptions as host (host.id)}
+                        <option value={host.id}>{serviceHostLabel(host)}</option>
+                      {/each}
+                    </select>
+                    <p class="text-xs text-slate-400">
+                      Runs the DHCP server for this segment. Guests on every host receive leases from it;
+                      ownership is persistent after saving.
+                    </p>
+                  </div>
+                {/if}
               {:else if turningDhcpOff}
                 <p class="rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-200 sm:col-span-2">
                   Nodes keep their current addresses until the lease expires (12&nbsp;h) or they renew.
