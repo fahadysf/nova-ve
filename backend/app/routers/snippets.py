@@ -56,7 +56,7 @@ from app.services.lab_service import LabService
 
 _logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/labs", tags=["labs"], responses=COMMON_RESPONSES)
+router = APIRouter(prefix="/api/labs", tags=["snippets"], responses=COMMON_RESPONSES)
 
 ConsoleRole = Literal["primary", "second"]
 RunStatus = Literal["running", "succeeded", "failed", "cancelled", "interrupted"]

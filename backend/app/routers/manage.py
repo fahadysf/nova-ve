@@ -177,7 +177,7 @@ def _summarize_lab(lab_file: Path, labs_dir: Path, runtime: NodeRuntimeService |
     }
 
 
-@router.get("")
+@router.get("", summary="List lab instances with state and resources")
 def list_managed_labs(
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -325,7 +325,7 @@ async def _lab_action(
     return await notify_after_mutation(_audit_lab_action(event, result, current_user), cancelled)
 
 
-@router.post("/{lab_path:path}/stop")
+@router.post("/{lab_path:path}/stop", summary="Stop every node in a lab", description="Administrators only.")
 async def stop_lab(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),
@@ -334,7 +334,8 @@ async def stop_lab(
     return await _lab_action("lab.stop", lab_path, False, current_user, db)
 
 
-@router.post("/{lab_path:path}/wipe")
+@router.post("/{lab_path:path}/wipe", summary="Stop every node in a lab and delete its runtime files",
+            description="Administrators only.")
 async def wipe_lab(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),
@@ -346,7 +347,7 @@ async def wipe_lab(
 # ----------------------------------------------------------------------
 # Node management (#263): every node across labs with live usage.
 # ----------------------------------------------------------------------
-@nodes_router.get("")
+@nodes_router.get("", summary="Cross-lab node inventory")
 async def list_managed_nodes(
     state: str = "running",
     lab: str = "",

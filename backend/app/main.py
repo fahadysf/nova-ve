@@ -67,7 +67,7 @@ app = FastAPI(
     openapi_tags=OPENAPI_TAGS,
     # Doc URLs live under /api/* so the existing Caddy reverse_proxy rule
     # for /api/* exposes them through the public host without needing an
-    # extra route.  See deploy/caddy/Caddyfile.tpl.
+    # extra route.  See deploy/templates/Caddyfile.tpl.
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
@@ -100,6 +100,8 @@ app.include_router(dynamips.router)
 app.include_router(folders.router)
 # v2 per-resource routers must be included BEFORE labs.router so they take
 # precedence on shared verbs (POST /networks, GET /networks, DELETE /networks).
+# The shadowed labs.py handlers set include_in_schema=False, so the generated
+# spec documents the handlers that actually run.
 app.include_router(links.router)
 app.include_router(networks.router)
 # #291: /recordings suffix routes must precede the labs catch-all.
@@ -116,6 +118,7 @@ app.include_router(library.router)
 app.include_router(manage.router)
 app.include_router(manage.nodes_router)
 app.include_router(system.router)
+app.include_router(system.public_router)
 app.include_router(users.router)
 app.include_router(ws.router)
 
@@ -315,7 +318,11 @@ async def shutdown():
     response_model=str,
 )
 async def version() -> str:
-    """Plain-text version identifier of the running backend."""
+    """JSON string literal with the running backend's version.
+
+    Root-level and legacy: the reverse proxy forwards only ``/api/*``,
+    ``/ws/*`` and ``/html5*``, so this is reachable on the backend port only.
+    """
     return VERSION
 
 
@@ -333,7 +340,7 @@ async def local_version() -> str:
 @app.get(
     "/online_version",
     tags=["system"],
-    summary="Latest published version string",
+    summary="Latest published version (currently the local version)",
     response_model=str,
 )
 async def online_version() -> str:

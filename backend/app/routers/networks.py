@@ -143,7 +143,13 @@ def _can_open(user: UserRead, lab_path: str) -> bool:
     return True
 
 
-@router.get("/{lab_path:path}/networks", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/networks", dependencies=[LAB_ACCESS],
+          summary="List networks",
+          description=(
+              "`include_hidden` also returns implicit networks and networks with "
+              "`visibility: false`."
+          ),
+)
 async def list_networks(
     lab_path: str,
     include_hidden: bool = Query(default=False),
@@ -161,7 +167,9 @@ async def list_networks(
     }
 
 
-@router.post("/{lab_path:path}/networks", dependencies=[LAB_ACCESS])
+@router.post("/{lab_path:path}/networks", dependencies=[LAB_ACCESS],
+          summary="Create a network",
+          description="Answers `201` on success and `409` on a conflict.")
 async def create_network(
     lab_path: str,
     request: NetworkCreate,
@@ -224,7 +232,7 @@ async def create_network(
     )
 
 
-@router.post("/{lab_path:path}/networks/validate-nat-cloud", dependencies=[LAB_ACCESS])
+@router.post("/{lab_path:path}/networks/validate-nat-cloud", dependencies=[LAB_ACCESS], summary="Validate a NAT-Cloud configuration")
 async def validate_nat_cloud_config(
     lab_path: str,
     request: NATCloudValidate,
@@ -262,7 +270,7 @@ async def validate_nat_cloud_config(
     }
 
 
-@router.post("/{lab_path:path}/networks/validate-config", dependencies=[LAB_ACCESS])
+@router.post("/{lab_path:path}/networks/validate-config", dependencies=[LAB_ACCESS], summary="Validate a network configuration")
 async def validate_network_config(
     lab_path: str,
     request: NetworkConfigValidate,
@@ -334,7 +342,7 @@ async def delete_network(
     }, cluster)
 
 
-@router.patch("/{lab_path:path}/networks/{network_id}", dependencies=[LAB_ACCESS])
+@router.patch("/{lab_path:path}/networks/{network_id}", dependencies=[LAB_ACCESS], summary="Update a network")
 async def patch_network(
     lab_path: str,
     network_id: int,
@@ -407,7 +415,7 @@ def _service_error_response(exc: NetworkServiceError) -> JSONResponse:
     return JSONResponse(status_code=exc.code, content=body)
 
 
-@router.get("/{lab_path:path}/networks/{network_id}/info", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/networks/{network_id}/info", dependencies=[LAB_ACCESS], summary="Live network info")
 async def get_network_info(
     lab_path: str,
     network_id: int,
@@ -438,7 +446,7 @@ async def get_network_info(
     }
 
 
-@router.put("/{lab_path:path}/networks/{network_id}/sharing", dependencies=[LAB_ACCESS])
+@router.put("/{lab_path:path}/networks/{network_id}/sharing", dependencies=[LAB_ACCESS], summary="Offer or withdraw a network for sharing")
 async def set_network_sharing(
     lab_path: str,
     network_id: int,
@@ -478,7 +486,7 @@ async def set_network_sharing(
     }
 
 
-@router.post("/{lab_path:path}/runtime/reconcile", dependencies=[LAB_ACCESS])
+@router.post("/{lab_path:path}/runtime/reconcile", dependencies=[LAB_ACCESS], summary="Reconcile host bridges with the lab's networks")
 async def reconcile_runtime(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),

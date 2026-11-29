@@ -6,16 +6,30 @@ Async FastAPI app under `backend/app/`. Driven by Pydantic schemas, talks to Pos
 
 ```
 backend/app/
-├── main.py             # FastAPI application + router wiring
+├── main.py             # FastAPI application, router wiring, exception handlers, version routes
+├── openapi.py          # Swagger metadata: tag descriptions, API-wide conventions, shared error responses
 ├── config.py           # Settings (Pydantic BaseSettings)
 ├── database.py         # Async engine + session factory
-├── dependencies.py     # FastAPI dependency injectors (auth, lab lookup, etc.)
-├── core/               # Cross-cutting concerns (logging, error handlers)
-├── models/             # SQLAlchemy models — users, sessions, audit
+├── dependencies.py     # FastAPI dependency injectors (current user, admin)
+├── request_context.py  # Middleware exposing the client address to the audit writer
+├── core/               # Constants and password / token security helpers
+├── models/             # SQLAlchemy models — users, labs, pods, audit, HTML5 sessions
 ├── schemas/            # Pydantic request/response models
 ├── routers/            # HTTP + WebSocket route handlers
 └── services/           # Business logic — pure Python, no FastAPI coupling
 ```
+
+## HTTP API
+
+The endpoint reference is generated from the code: Swagger UI at `/api/docs`, ReDoc at `/api/redoc`, and the raw spec at `/api/openapi.json`. Those URLs must stay under `/api/*` — the reverse proxy forwards only `/api/*`, `/ws/*` and `/html5*` to the backend. `openapi.py` holds the tag descriptions and the API-wide conventions. Three things to keep in mind when adding a route:
+
+- **Errors are reported two ways.** Most lab, folder, recording, library, snippet and management handlers return HTTP 200 with `{code, status, message}` in the body, where `code` carries the HTTP-like status. The link, network, user, Dynamips and system handlers answer with the real status code and the same body (a missing lab on link and network routes is still HTTP 200 with `code: 404`), and routes that raise `HTTPException` answer with FastAPI's `{"detail": ...}`. Clients must read the body. Declare the codes a route can really return — `COMMON_RESPONSES` is spread on the router, and router-level responses are merged into every route of that router.
+- **Authentication is a dependency.** `get_current_user` accepts the `nova_session` and `nova_user` cookies or a bearer token; `get_current_admin` adds the role check. Routes with a `{lab_path}` additionally declare `LAB_ACCESS`, which resolves the path inside the caller's folder scope before the handler runs.
+- **Summaries come from the function name** unless the route passes `summary=`. Give a route whose derived name says nothing (or the wrong thing) an explicit one.
+
+A router mounted before another wins when both declare the same path and method (see the include order in `main.py`). A shadowed handler must set `include_in_schema=False`, otherwise the spec documents a handler that never runs.
+
+WebSocket endpoints are not part of the OpenAPI spec. The single endpoint, `/ws/labs/{lab_path}?last_seq=<n>` in `ws.py`, authenticates from the cookies, replays the lab events after `last_seq`, sends `force_resnapshot` followed by a `lab_topology` frame when the replay ring no longer covers `last_seq`, and closes with code `1008` on an authentication, scope or missing-lab failure. `tests/test_openapi_spec.py` pins these spec properties.
 
 ## Routers
 
@@ -23,21 +37,22 @@ Each module under `routers/` mounts an `APIRouter` at a path prefix:
 
 | Router | Prefix | Surface |
 |---|---|---|
-| `auth.py` | `/api/auth` | Session login / logout / current-user. |
-| `users.py` | `/api/users` | User CRUD (admin-only). |
+| `auth.py` | `/api/auth` | Login, logout, current-user profile, and registration (`/register` is administrator-only once an account exists). |
+| `users.py` | `/api/users` | User CRUD. Listing, creating and deleting are administrator-only; a signed-in user may read and update their own profile (limited fields). |
 | `folders.py` | `/api/folders` | Lab folder hierarchy. Listing entries carry an `owner`: a top-level `/<user>` folder is owned by that user (children inherit), `/Shared` by all users (`*`), `Running`/`Users` by `system`; labs report their stored owner. Each listed lab also carries `nodes_running`, read from the runtime registry — updated at once on start/stop, and pruned of workloads that die on their own by the node heartbeat within one interval (after its 30 s post-start/stop window if it dies that soon) — and the Labs browser derives its virtual `Running` folder and running indicators from it. |
-| `labs.py` | `/api/labs` | Lab CRUD, node start/stop, runtime control, external-console endpoints. |
-| `links.py` | `/api/labs/{lab}/links` | Link create / delete / list. |
-| `networks.py` | `/api/labs/{lab}/networks` | Network create / patch / delete + runtime bridge reconciliation. |
-| `listing.py` | `/api/list` | Vendor template + image listings, and registered node icons. |
-| `system.py` | `/api/system` | Health, status, editable settings, environment info. |
-| `dynamips.py` | `/api/dynamips` | Idle-PC calibration API. |
-| `docker_images.py` | `/api/docker/images` | Local Docker image inspection for node templates. |
-| `library.py` | `/api/library` | User image, template and icon library management. |
+| `labs.py` | `/api/labs` | Lab CRUD (delete and move under `/api/labs/_/`), metadata, topology and layout, node CRUD and lifecycle, interfaces, consoles, node logs, QEMU command preview, node catalog, IOL snapshots, and the legacy network `PUT`. |
+| `recordings.py` | `/api/labs` | Console session recordings: per-node recording status and control, lab recording list, delete, and cast / log / text downloads. Included before `labs.py`, like `snippets.py`. |
+| `links.py` | `/api/labs/{lab}/links` | Link list / create / delete / patch. |
+| `networks.py` | `/api/labs/{lab}/networks` | Network list / create / patch / delete, configuration validators, the live info panel, sharing, and runtime bridge reconciliation. Included before `labs.py`, so its handlers serve the verbs that `labs.py` also declares. |
+| `listing.py` | `/api/list` | Vendor template + image listings, image upload, and registered node icons. |
+| `system.py` | `/api` | Health (public, on `public_router`), status, poll, editable settings, IOURC license, QEMU versions, clouds, shared networks, log files and the activity log. |
+| `dynamips.py` | `/api/dynamips` | Dynamips image catalogue and idle-PC calibration. |
+| `docker_images.py` | `/api/docker/images` | Local Docker image listing and the administrator mark / unmark / pull curation. |
+| `library.py` | `/api/library` | Image, template and icon library; administrator-only except listing icons. |
 | `snippet_library.py` | `/api/library/snippets` | Console snippet definition library: list, view, create, edit, delete, import, export (#429). Administrator-only. |
 | `snippets.py` | `/api/labs` | Console snippets per lab (#429): what a node's attached console may run, command preview, start/cancel of a run, run history and capture downloads. Included before `labs.py`, like `recordings.py`. |
-| `manage.py` | `/api/manage` | Lab + node management views. |
-| `ws.py` | `/ws` | WebSocket fan-out for runtime state. |
+| `manage.py` | `/api/manage/labs`, `/api/manage/nodes` | Lab management views: lab instances, lab-wide stop / wipe (administrators), cross-lab node inventory (administrators). |
+| `ws.py` | `/ws` | WebSocket event stream for labs (`/ws/labs/{lab_path}`); not part of the OpenAPI spec. |
 
 ## Services
 
@@ -46,16 +61,24 @@ Each service owns one concern. Routers stay thin and delegate everywhere:
 | Service | What it owns |
 |---|---|
 | `auth_service` | Password hashing, session token issuance, role checks. |
+| `audit_service` | User activity trail (#297): one row per security-relevant or destructive action, persisted best-effort (a failed write never fails the request). |
+| `resource_quota` | Per-owner CPU / RAM quotas (`User.cpu`, `User.ram`, `-1` = unlimited) checked when a node starts. |
 | `lab_service` | Lab JSON read/write, validation, schema upgrades. |
-| `lab_lock` | Cooperative file lock for lab JSON writes. |
+| `lab_paths` | Lab path normalisation and identity helpers. |
+| `lab_lock` | Exclusive `flock` next to the lab file for every lab read-modify-write, plus the folder-namespace lock for folder and lab-membership changes. |
+| `folder_service` | Lab folder hierarchy. |
 | `link_service` | Link create / delete with cascading runtime detach. |
 | `link_utils` | Pure helpers for link endpoint shape. |
 | `network_service` | Bridge create / delete / rename, display-name uniqueness, NAT-Cloud + Bridge-Cloud runtime state. |
+| `network_info_service` | Read-only details for one network, for the canvas info panel (#318). |
+| `shared_network_service` | Cross-lab network sharing (#319). |
 | `node_runtime_service` | Start / stop nodes, attach / detach interfaces at runtime, console ports and proxies. |
+| `node_catalog_service` | Background refresh of the per-lab node catalog. |
 | `runtime/` | Per-kind launchers (`iol`, `dynamips`) used by the runtime service. |
 | `runtime_mutex` | Per-(lab, node, iface) async locks gating runtime mutations. |
 | `runtime_pids` | PID tracking and exit-watcher per running node. |
 | `host_net` | Shell-out to the privileged helper for bridge / veth / TAP ops. |
+| `dnsmasq_layout` | Secure dnsmasq state layout; refuses startup on the pre-#334 layout. |
 | `mac_registry` | Live-MAC reader + planned-MAC comparator. |
 | `template_service` | Template discovery and instantiation. |
 | `qemu_versions` | Side-by-side QEMU version resolution (#278). |
@@ -66,9 +89,10 @@ Each service owns one concern. Routers stay thin and delegate everywhere:
 | `bridge_cloud_service` | Host Bridge-Cloud (`br-eth*`) listing. |
 | `cloud_inventory_service` | NAT-Cloud egress inventory. |
 | `iourc_service` | IOURC license storage/status for IOL nodes. |
-| `folder_service` | Lab folder hierarchy. |
 | `guacamole_db_service` | Wire console connections into the Guacamole DB. |
 | `html5_service` | HTML5 console URL builder. |
+| `console_recording` | Console session recording (#291): per-session relay proxy that writes the asciinema cast and raw log. |
+| `recording_retention` | Opt-in expiration of saved console recordings and snippet runs. |
 | `ws_hub` | WebSocket fan-out — subscribe-by-lab, broadcast runtime events. |
 | `snippet_definitions` | Strict YAML schema, typed variables and one-pass command rendering for console snippet definitions (#429). No I/O. |
 | `snippet_library` | Definition library storage (#429): shipped read-only definitions, custom ones written atomically owner-only, import/export. |
@@ -80,12 +104,14 @@ The EVE-NG importer is **not** part of the running backend. It lives at `backend
 
 ```
 backend/scripts/import_eveng/
+├── __main__.py         # `python -m scripts.import_eveng` entry
 ├── cli.py              # argparse entry; resolves modes, walks, plans, migrates
 ├── walker.py           # KIND_QEMU / KIND_DYNAMIPS / KIND_IOL / KIND_DOCKER discovery
 ├── copy_engine.py      # Idempotent move+symlink / copy + sha256 verify (#271)
 ├── idempotency.py      # Per-file skip decisions
 ├── migrate.py          # Top-level run orchestrator (step reporter wiring)
 ├── manifest.py         # Manifest schema + writer
+├── template_match.py   # Resolves existing templates with the node picker's image matcher
 ├── permissions.py      # chown / chmod after migration
 ├── _app_owner.py       # Service-user resolution (NOVA_VE_SERVICE_USER → NOVA_VE_OWNER → nova-ve)
 ├── _hash.py            # sha256 helper
@@ -108,6 +134,9 @@ cd backend && .venv/bin/python -m pytest tests/
 
 # Importer-only
 .venv/bin/python -m pytest tests/scripts/test_import_eveng/
+
+# The generated OpenAPI spec
+.venv/bin/python -m pytest tests/test_openapi_spec.py
 ```
 
-Integration tests use a real Postgres via the host package; unit tests for services run without it.
+The suite runs without a database or root: `tests/conftest.py` stubs the host-network surface and captures audit events in memory, and `DATABASE_URL` / `SECRET_KEY` / the data directories only need values that satisfy `Settings` validation (see the `backend` job in `.github/workflows/ci.yml`).

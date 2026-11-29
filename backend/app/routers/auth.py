@@ -25,7 +25,15 @@ def _session_cookie_max_age() -> int:
     return max(int(settings.SESSION_MAX_AGE), SESSION_MAX_AGE_FLOOR)
 
 
-@router.post("/login")
+@router.post(
+    "/login",
+    summary="Log in",
+    description=(
+        "Sets the `nova_session` and `nova_user` cookies and returns a bearer "
+        "`access_token`. Invalid credentials are answered with HTTP 200 and "
+        "`code: 401` in the body."
+    ),
+)
 async def login(
     request: LoginRequest,
     response: Response,
@@ -95,7 +103,7 @@ async def login(
     }
 
 
-@router.post("/register")
+@router.post("/register", summary="Register the first user, or create a user (administrators)")
 async def register(
     request: UserCreate,
     db: AsyncSession = Depends(get_db),
@@ -155,7 +163,7 @@ async def register(
     }
 
 
-@router.get("")
+@router.get("", summary="Authentication status (legacy)")
 async def get_auth(
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -170,7 +178,7 @@ async def get_auth(
     }
 
 
-@router.get("/me")
+@router.get("/me", summary="Current user")
 async def get_me(
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -220,7 +228,12 @@ async def logout(
     return await _logout(response, request, db)
 
 
-@router.get("/logout")
+@router.get(
+    "/logout",
+    summary="Log out (legacy GET)",
+    description="State-changing GET kept for older clients; use `POST /api/auth/logout`.",
+    deprecated=True,
+)
 async def logout_legacy(
     response: Response,
     request: Request,

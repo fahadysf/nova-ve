@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.openapi import COMMON_RESPONSES
 from app.config import get_settings
 from app.database import get_db
 from app.dependencies import get_current_user
@@ -45,7 +46,7 @@ from app.services.lab_service import LabService, lab_membership_lock
 
 _logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/labs", tags=["labs"])
+router = APIRouter(prefix="/api/labs", tags=["recordings"], responses=COMMON_RESPONSES)
 
 CONTENT_TAIL_BYTES = 512 * 1024
 _ANSI_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
@@ -207,7 +208,9 @@ async def _resolve_recording(
     raise FileNotFoundError("Recording not found.")
 
 
-@router.delete("/{lab_path:path}/recordings/{recording_id}", dependencies=[LAB_ACCESS])
+@router.delete("/{lab_path:path}/recordings/{recording_id}", dependencies=[LAB_ACCESS],
+          summary="Delete a recording",
+          description="Refused with `code: 409` while the recording is still active.")
 async def delete_recording(
     lab_path: str,
     recording_id: str,
@@ -260,7 +263,7 @@ async def delete_recording(
     return {"code": 200, "status": "success", "message": "Recording deleted.", "data": {"id": recording_id}}
 
 
-@router.get("/{lab_path:path}/recordings", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/recordings", dependencies=[LAB_ACCESS], summary="List recordings")
 async def list_recordings(
     lab_path: str,
     node_id: int | None = None,
@@ -332,7 +335,7 @@ async def _download_recording(
     )
 
 
-@router.get("/{lab_path:path}/recordings/{recording_id}/cast", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/recordings/{recording_id}/cast", dependencies=[LAB_ACCESS], summary="Download the asciinema cast")
 async def download_cast(
     lab_path: str,
     recording_id: str,
@@ -342,7 +345,7 @@ async def download_cast(
     return await _download_recording(current_user, lab_path, recording_id, ".cast", "application/x-asciicast", db)
 
 
-@router.get("/{lab_path:path}/recordings/{recording_id}/log", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/recordings/{recording_id}/log", dependencies=[LAB_ACCESS], summary="Download the raw log")
 async def download_log(
     lab_path: str,
     recording_id: str,
@@ -352,7 +355,7 @@ async def download_log(
     return await _download_recording(current_user, lab_path, recording_id, ".log", "text/plain", db)
 
 
-@router.get("/{lab_path:path}/recordings/{recording_id}/content", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/recordings/{recording_id}/content", dependencies=[LAB_ACCESS], summary="ANSI-stripped recording text")
 async def recording_content(
     lab_path: str,
     recording_id: str,
@@ -388,7 +391,8 @@ def _session_for(current_user: UserRead, lab_path: str, node_id: int, console: s
     )
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/recording", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/recording", dependencies=[LAB_ACCESS],
+          summary="Recording status of the caller's console session")
 async def node_recording_status(
     lab_path: str,
     node_id: int,
@@ -406,7 +410,8 @@ async def node_recording_status(
     return {"code": 200, "status": "success", "message": "OK", "data": data}
 
 
-@router.post("/{lab_path:path}/nodes/{node_id}/recording", dependencies=[LAB_ACCESS])
+@router.post("/{lab_path:path}/nodes/{node_id}/recording", dependencies=[LAB_ACCESS],
+          summary="Start or stop recording the caller's console session")
 async def node_recording_control(
     lab_path: str,
     node_id: int,

@@ -818,7 +818,7 @@ async def create_lab(
     }
 
 
-@router.put("/{lab_path:path}/meta", dependencies=[LAB_ACCESS])
+@router.put("/{lab_path:path}/meta", dependencies=[LAB_ACCESS], summary="Update lab metadata")
 async def update_lab(
     lab_path: str,
     request: LabMetaUpdate,
@@ -891,7 +891,7 @@ async def update_lab(
     }
 
 
-@router.get("/{lab_path:path}/topology", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/topology", dependencies=[LAB_ACCESS], summary="Get the lab topology")
 async def get_topology(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),
@@ -921,7 +921,15 @@ async def get_topology(
     }
 
 
-@router.put("/{lab_path:path}/topology", dependencies=[LAB_ACCESS])
+@router.put(
+    "/{lab_path:path}/topology",
+    dependencies=[LAB_ACCESS],
+    summary="Update the lab topology",
+    description=(
+        "Accepts an `If-Match` header carrying the last seen `revision`; answers "
+        "`412` when the lab changed in the meantime."
+    ),
+)
 async def update_topology(
     lab_path: str,
     request: Request,
@@ -1118,7 +1126,7 @@ async def list_nodes(
     }
 
 
-@router.get("/{lab_path:path}/node-catalog", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/node-catalog", dependencies=[LAB_ACCESS], summary="Node catalog for the add-node dialog")
 async def node_catalog(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),
@@ -1271,8 +1279,9 @@ async def create_node_from_template(
     caller to override ``name`` / ``image`` / ``cpu`` / ``ram`` / ``ethernet``
     / ``console`` / ``left`` / ``top`` / ``extras``.
 
-    Paired-node templates (``kind == "paired"`` from #188) are rejected with
-    HTTP 400 until the multi-node picker UI follow-up lands (R-OOB-3).
+    Paired-node templates (``kind == "paired"``) are refused here with
+    ``code: 400``; instantiate them with
+    ``POST /api/labs/{lab_path}/nodes/from-paired-template`` instead.
     """
     template_service = TemplateService()
 
@@ -1806,7 +1815,7 @@ async def create_nodes_from_paired_template(
     }
 
 
-@router.post("/{lab_path:path}/nodes/batch", dependencies=[LAB_ACCESS])
+@router.post("/{lab_path:path}/nodes/batch", dependencies=[LAB_ACCESS], summary="Create nodes in batch")
 async def create_nodes_batch(
     lab_path: str,
     request: NodeBatchCreate,
@@ -2241,7 +2250,8 @@ async def delete_node(
     }
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/start", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/start", dependencies=[LAB_ACCESS],
+          summary="Start a node", description="State-changing GET, kept for API compatibility.")
 async def start_node(
     lab_path: str,
     node_id: int,
@@ -2377,7 +2387,8 @@ async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession) -> N
             await cluster_service.flush(db)
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/stop", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/stop", dependencies=[LAB_ACCESS],
+          summary="Stop a node", description="State-changing GET, kept for API compatibility.")
 async def stop_node(
     lab_path: str,
     node_id: int,
@@ -2423,7 +2434,7 @@ async def stop_node(
     }
 
 
-@router.post("/{lab_path:path}/nodes/{node_id}/iol-snapshot", dependencies=[LAB_ACCESS])
+@router.post("/{lab_path:path}/nodes/{node_id}/iol-snapshot", dependencies=[LAB_ACCESS], summary="Capture an IOL snapshot")
 async def capture_iol_snapshot(
     lab_path: str,
     node_id: int,
@@ -2507,6 +2518,7 @@ class _IolSnapshotDownload(Response):
 @router.get(
     "/{lab_path:path}/nodes/{node_id}/iol-snapshot",
     dependencies=[LAB_ACCESS],
+    summary="Download an IOL snapshot",
     response_class=_IolSnapshotDownload,
     status_code=200,
     responses={200: {"content": {"application/x-tar": {"schema": {"type": "string", "format": "binary"}}}}},
@@ -2528,7 +2540,10 @@ async def download_iol_snapshot(
     return _IolSnapshotDownload(data, node_id)
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/wipe", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/wipe", dependencies=[LAB_ACCESS],
+          summary="Wipe a node",
+          description="State-changing GET, kept for API compatibility. Stops the node and deletes its runtime files.",
+          )
 async def wipe_node(
     lab_path: str,
     node_id: int,
@@ -2576,7 +2591,7 @@ async def wipe_node(
     }
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/logs", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/logs", dependencies=[LAB_ACCESS], summary="Node runtime log")
 async def node_logs(
     lab_path: str,
     node_id: int,
@@ -2619,7 +2634,7 @@ async def node_logs(
     }
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/console", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/console", dependencies=[LAB_ACCESS], summary="Console connection details")
 async def node_console(
     lab_path: str,
     node_id: int,
@@ -2663,7 +2678,7 @@ async def node_console(
     }
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/qemu-preview", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/qemu-preview", dependencies=[LAB_ACCESS], summary="Computed QEMU command line")
 async def node_qemu_preview(
     lab_path: str,
     node_id: int,
@@ -2686,7 +2701,7 @@ async def node_qemu_preview(
     return {"code": 200, "status": "success", "message": "QEMU command preview.", "data": preview}
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/telnet", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/telnet", dependencies=[LAB_ACCESS], summary="Download a telnet:// launcher")
 async def node_telnet(
     lab_path: str,
     node_id: int,
@@ -2741,7 +2756,7 @@ async def node_telnet(
     return response
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/rdp", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/rdp", dependencies=[LAB_ACCESS], summary="Download an .rdp launcher")
 async def node_rdp(
     lab_path: str,
     node_id: int,
@@ -2939,7 +2954,12 @@ async def node_external_console(
     }
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/html5", dependencies=[LAB_ACCESS])
+@router.get(
+    "/{lab_path:path}/nodes/{node_id}/html5",
+    dependencies=[LAB_ACCESS],
+    summary="Open the HTML5 console",
+    description="Redirects (`307`) to the in-browser console URL.",
+)
 async def node_html5(
     lab_path: str,
     node_id: int,
@@ -3120,7 +3140,10 @@ async def node_console_close(
     }
 
 
-@router.get("/{lab_path:path}/networks", dependencies=[LAB_ACCESS])
+# Superseded by networks.py, which main.py mounts before this router and
+# therefore serves these three routes. Kept for include-order safety, but
+# left out of the schema so the spec documents the handler that runs.
+@router.get("/{lab_path:path}/networks", dependencies=[LAB_ACCESS], include_in_schema=False)
 async def list_networks(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),
@@ -3150,7 +3173,7 @@ async def list_networks(
     }
 
 
-@router.post("/{lab_path:path}/networks", dependencies=[LAB_ACCESS])
+@router.post("/{lab_path:path}/networks", dependencies=[LAB_ACCESS], include_in_schema=False)
 async def create_network(
     lab_path: str,
     request: NetworkCreate,
@@ -3343,7 +3366,7 @@ async def update_network(
     }
 
 
-@router.delete("/{lab_path:path}/networks/{network_id}", dependencies=[LAB_ACCESS])
+@router.delete("/{lab_path:path}/networks/{network_id}", dependencies=[LAB_ACCESS], include_in_schema=False)
 async def delete_network(
     lab_path: str,
     network_id: int,
@@ -3551,7 +3574,7 @@ async def patch_node_interface(
     }
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/interfaces/v2", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/interfaces/v2", dependencies=[LAB_ACCESS], summary="List node interfaces (v2)")
 async def list_node_interfaces_v2(
     lab_path: str,
     node_id: int,
@@ -3591,7 +3614,8 @@ async def list_node_interfaces_v2(
     }
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/interfaces/{idx}/live_mac", dependencies=[LAB_ACCESS])
+@router.get("/{lab_path:path}/nodes/{node_id}/interfaces/{idx}/live_mac", dependencies=[LAB_ACCESS],
+          summary="Live MAC addresses learned on an interface")
 async def get_interface_live_mac(
     lab_path: str,
     node_id: int,
@@ -3705,7 +3729,16 @@ def _layout_validate_and_collect_forbidden(body: dict) -> list[str]:
     return unique
 
 
-@router.put("/{lab_path:path}/layout", dependencies=[LAB_ACCESS])
+@router.put(
+    "/{lab_path:path}/layout",
+    dependencies=[LAB_ACCESS],
+    summary="Save the canvas layout",
+    description=(
+        "Node and network positions only: a payload that changes the structure "
+        "is refused with `409`. Accepts an `If-Match` header carrying the last "
+        "seen `revision`; answers `412` when the lab changed in the meantime."
+    ),
+)
 async def put_layout(
     lab_path: str,
     request: Request,
@@ -3914,7 +3947,12 @@ async def get_lab(
     }
 
 
-@router.delete("/_/{lab_path:path}", dependencies=[LAB_ACCESS])
+@router.delete(
+    "/_/{lab_path:path}",
+    dependencies=[LAB_ACCESS],
+    summary="Delete a lab",
+    description="The `/_/` prefix keeps a lab literally named `_` from shadowing the route.",
+)
 async def delete_lab(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),
@@ -3999,7 +4037,12 @@ async def delete_lab(
     return {"code": 200, "status": "success", "message": "Lab has been deleted (60023)."}
 
 
-@router.post("/_/{lab_path:path}/move", dependencies=[LAB_ACCESS])
+@router.post(
+    "/_/{lab_path:path}/move",
+    dependencies=[LAB_ACCESS],
+    summary="Move a lab to another folder",
+    description="The `/_/` prefix keeps a lab literally named `_` from shadowing the route.",
+)
 async def move_lab(
     lab_path: str,
     request: LabMoveRequest,

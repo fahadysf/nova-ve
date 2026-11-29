@@ -64,7 +64,7 @@ class CalibrateResult(BaseModel):
     platform: str
 
 
-@router.get("/images")
+@router.get("/images", summary="List Dynamips images")
 async def list_images(
     current_user: UserRead = Depends(get_current_user),
 ) -> dict:
@@ -84,7 +84,7 @@ async def list_images(
     }
 
 
-@router.post("/calibrate")
+@router.post("/calibrate", summary="Calibrate the idle-PC value")
 async def calibrate(
     body: CalibrateRequest,
     current_user: UserRead = Depends(get_current_user),

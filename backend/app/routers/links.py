@@ -75,7 +75,9 @@ async def list_links(
     }
 
 
-@router.post("/{lab_path:path}/links", dependencies=[LAB_ACCESS])
+@router.post("/{lab_path:path}/links", dependencies=[LAB_ACCESS],
+          summary="Create a link",
+          description="Answers `409` when the link already exists or an endpoint interface is already attached or busy.")
 async def create_link(
     lab_path: str,
     body: Dict[str, Any] = Body(...),

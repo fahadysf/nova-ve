@@ -30,6 +30,12 @@ from app.config import CONSOLE_TERMINAL_FONT_OPTIONS, EDITABLE_SETTING_KEYS, get
 
 router = APIRouter(prefix="/api", tags=["system"], responses=COMMON_RESPONSES)
 
+# Unauthenticated routes. Router-level ``responses`` are always merged into
+# every route, so the common 401/403/404/503 table must not live on the
+# router that carries them: a public route would advertise codes it never
+# returns.
+public_router = APIRouter(tags=["system"])
+
 _logger = logging.getLogger("nova-ve.system")
 
 # Editable settings subset (#265). Values persist to
@@ -99,7 +105,11 @@ def _validate_override(key: str, value) -> object:
     raise ValueError(f"Unsupported setting: {key}")
 
 
-@router.get("/health")
+@public_router.get(
+    "/api/health",
+    summary="Healthcheck",
+    description="Public endpoint, no authentication. Checks the database connection.",
+)
 async def healthcheck(
     db: AsyncSession = Depends(get_db),
 ):
@@ -165,7 +175,7 @@ def _ksm_status() -> str:
     return "enabled" if facts.get("enabled") else "disabled"
 
 
-@router.get("/status")
+@router.get("/status", summary="Host and runtime status")
 async def get_status(
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -221,7 +231,7 @@ async def get_status(
     }
 
 
-@router.get("/system/qemu-versions")
+@router.get("/system/qemu-versions", summary="Installed QEMU versions")
 async def get_qemu_versions(
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -241,7 +251,7 @@ async def get_qemu_versions(
     }
 
 
-@router.get("/system/settings")
+@router.get("/system/settings", summary="Get effective settings")
 async def get_settings_route(
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -315,7 +325,7 @@ class SettingsUpdateBody(BaseModel):
     GUACAMOLE_TERMINAL_FONT_NAME: str | None = None
 
 
-@router.put("/system/settings")
+@router.put("/system/settings", summary="Update settings")
 async def put_settings_route(
     body: SettingsUpdateBody,
     current_user: UserRead = Depends(get_current_admin),
@@ -376,7 +386,7 @@ async def put_settings_route(
     }
 
 
-@router.get("/system/iourc")
+@router.get("/system/iourc", summary="IOURC license status")
 async def get_iourc_status(
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -388,7 +398,7 @@ async def get_iourc_status(
     }
 
 
-@router.post("/system/iourc")
+@router.post("/system/iourc", summary="Upload the IOURC license")
 async def upload_iourc(
     file: UploadFile = File(...),
     current_user: UserRead = Depends(get_current_user),
@@ -422,7 +432,7 @@ async def upload_iourc(
     }
 
 
-@router.get("/system/bridge-clouds")
+@router.get("/system/bridge-clouds", summary="List host Bridge-Cloud bridges")
 async def get_bridge_clouds(
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -440,7 +450,7 @@ async def get_bridge_clouds(
     }
 
 
-@router.get("/system/clouds")
+@router.get("/system/clouds", summary="List host cloud resources")
 async def get_clouds(
     current_user: UserRead = Depends(get_current_admin),
 ):
@@ -456,7 +466,7 @@ async def get_clouds(
     }
 
 
-@router.get("/system/shared-networks")
+@router.get("/system/shared-networks", summary="List networks offered for sharing")
 async def get_shared_networks(
     for_lab: str | None = Query(
         default=None, description="Leave out networks this lab owns or already uses."
@@ -483,7 +493,7 @@ async def get_shared_networks(
     }
 
 
-@router.get("/poll")
+@router.get("/poll", summary="Host disk usage")
 async def poll(
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -575,7 +585,7 @@ def _collect_log_files() -> list[dict]:
     return entries
 
 
-@router.get("/system/logs")
+@router.get("/system/logs", summary="List runtime log files")
 async def list_log_files(
     current_user: UserRead = Depends(get_current_admin),
 ):
@@ -587,7 +597,7 @@ async def list_log_files(
     }
 
 
-@router.get("/system/logs/tail")
+@router.get("/system/logs/tail", summary="Tail a runtime log")
 async def tail_log_file(
     path: str,
     lines: int = 200,
@@ -682,7 +692,7 @@ async def tail_log_file(
     }
 
 
-@router.get("/system/logs/activity")
+@router.get("/system/logs/activity", summary="User activity trail")
 async def list_activity_log(
     q: str = "",
     category: str = "",

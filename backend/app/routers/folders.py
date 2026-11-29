@@ -160,7 +160,7 @@ async def _annotate_running(result: dict, lab_ids: dict[str, str]) -> None:
     await asyncio.to_thread(FolderService.annotate_running, result["labs"], lab_ids)
 
 
-@router.get("/")
+@router.get("/", summary="List the root folder")
 async def list_root(
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),

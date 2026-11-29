@@ -84,3 +84,64 @@ def test_every_operation_has_summary_or_description(spec: dict) -> None:
             if not (op.get("summary") or op.get("description")):
                 untyped.append(f"{verb.upper()} {path}")
     assert not untyped, f"endpoints lacking both summary and description: {untyped}"
+
+
+def _operations(spec: dict) -> list[tuple[str, str, dict]]:
+    return [
+        (verb.upper(), path, op)
+        for path, methods in spec["paths"].items()
+        for verb, op in methods.items()
+        if verb not in {"parameters", "summary", "description"}
+    ]
+
+
+def test_every_declared_tag_is_used(spec: dict) -> None:
+    # A declared tag without an operation renders nowhere in Swagger UI.
+    # WebSocket endpoints cannot carry a tag (OpenAPI has no WebSocket
+    # support); they are documented in the top-level description instead.
+    declared = {entry["name"] for entry in spec.get("tags") or []}
+    used = {tag for _, _, op in _operations(spec) for tag in op.get("tags") or []}
+    assert declared == used, (
+        f"declared but unused: {sorted(declared - used)}; used but undeclared: {sorted(used - declared)}"
+    )
+
+
+def test_operation_ids_are_unique(spec: dict) -> None:
+    # FastAPI derives the id from the function name and the path, so a
+    # handler shadowed by an earlier-mounted router (same path, same
+    # function name) collides with the handler that really serves the
+    # request unless the shadowed one is left out of the schema.
+    seen: dict[str, str] = {}
+    duplicates = []
+    for verb, path, op in _operations(spec):
+        operation_id = op.get("operationId")
+        assert operation_id, f"{verb} {path} has no operationId"
+        if operation_id in seen:
+            duplicates.append(f"{operation_id}: {seen[operation_id]} and {verb} {path}")
+        seen[operation_id] = f"{verb} {path}"
+    assert not duplicates, f"duplicate operationIds: {duplicates}"
+
+
+def test_shared_network_verbs_describe_the_serving_router(spec: dict) -> None:
+    # networks.router is mounted before labs.router and so serves the shared
+    # network verbs; the spec must document those handlers, not the shadowed
+    # labs.py copies.
+    networks = spec["paths"]["/api/labs/{lab_path}/networks"]
+    for verb in ("get", "post"):
+        assert "networks" in networks[verb]["tags"], f"{verb} /networks documented under {networks[verb]['tags']}"
+    delete = spec["paths"]["/api/labs/{lab_path}/networks/{network_id}"]["delete"]
+    assert "networks" in delete["tags"], f"delete /networks/{{id}} documented under {delete['tags']}"
+
+
+def test_public_health_advertises_no_auth_errors(spec: dict) -> None:
+    # /api/health has no auth dependency, so the common 401/403/404/503
+    # table must not be advertised for it (router-level responses are
+    # always merged into every route of the same router).
+    op = spec["paths"]["/api/health"]["get"]
+    assert set(op["responses"]) == {"200"}
+    assert "security" not in op
+
+
+def test_legacy_logout_get_is_marked_deprecated(spec: dict) -> None:
+    # State-changing GET kept for older clients; the UI uses the POST form.
+    assert spec["paths"]["/api/auth/logout"]["get"].get("deprecated") is True

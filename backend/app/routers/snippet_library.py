@@ -47,7 +47,7 @@ from app.services.snippet_library import (
 
 router = APIRouter(
     prefix="/api/library/snippets",
-    tags=["library"],
+    tags=["snippets"],
     responses=COMMON_RESPONSES,
 )
 
