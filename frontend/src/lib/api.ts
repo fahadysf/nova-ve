@@ -172,6 +172,35 @@ export async function apiGetBlob(path: string, signal?: AbortSignal): Promise<Bl
   });
 }
 
+/**
+ * POST for a blob download (e.g. the interface packet capture, #436) and
+ * return the successful `Response` so the caller can read headers (filename,
+ * capture metadata) before calling `.blob()`. Auth and failure handling
+ * mirror `apiGetBlob`; the structured refusal envelope's `reason` is kept
+ * on the thrown `ApiError`. A caller-initiated abort propagates untouched.
+ */
+export async function apiPostDownload(path: string, signal?: AbortSignal): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(buildUrl(path), { method: 'POST', credentials: 'include', signal });
+  } catch (error) {
+    // Keep a caller-initiated abort distinguishable from a backend outage.
+    if (signal?.aborted) throw error;
+    throw new ApiError('Unable to reach the API. Check the backend connection and try again.');
+  }
+  if (response.ok) return response;
+
+  const payload = await response.json().catch(() => null) as (Partial<ApiResponse<unknown>> & { reason?: string }) | null;
+  const unauthorized = response.status === 401;
+  if (unauthorized && !signal?.aborted) await redirectToLogin();
+  throw new ApiError(payload?.message || 'Download failed.', {
+    statusCode: response.status,
+    responseCode: payload?.code,
+    reason: payload?.reason,
+    unauthorized,
+  });
+}
+
 export async function apiGetData<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
   const response = await apiRequest<T>(path, { ...options, method: options.method ?? 'GET' });
   return response.data;

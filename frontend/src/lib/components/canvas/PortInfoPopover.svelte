@@ -2,8 +2,20 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import type { LiveMacState } from '$lib/types';
+  import { labState } from '$lib/stores/labState';
+  import { selectedPortInfoStore } from '$lib/stores/portInfo';
+  import { toastStore } from '$lib/stores/toasts';
+  import {
+    CAPTURE_DURATION_CHOICES_S,
+    CAPTURE_DURATION_DEFAULT_S,
+    captureInterface,
+    describeCaptureOutcome,
+    downloadPcap,
+    isCaptureCancelled,
+    type InterfaceCaptureTarget,
+  } from '$lib/services/interfaceCapture';
 
   export let kind: 'interface' | 'network' = 'interface';
   export let interfaceName: string;
@@ -123,6 +135,73 @@
       mismatch: false,
     };
   })();
+
+  // --- Packet capture (#436) ---------------------------------------------------
+  // The canvas renders this popover from `selectedPortInfoStore`, so the
+  // capture context (node, interface, lab) is read from the stores instead
+  // of threading new props through the runtime canvas.
+
+  $: captureTarget = (() => {
+    if (kind !== 'interface') return null;
+    const info = $selectedPortInfoStore;
+    const labPath = $labState?.labId?.trim();
+    if (!info || info.kind !== 'interface' || info.nodeId == null || info.interfaceIndex == null) return null;
+    if (!labPath) return null;
+    return { labPath, nodeId: info.nodeId, interfaceIndex: info.interfaceIndex } satisfies InterfaceCaptureTarget;
+  })();
+
+  let captureDurationS: number = CAPTURE_DURATION_DEFAULT_S;
+  let captureBusy = false;
+  let captureStatus = '';
+  let captureStatusTone: 'done' | 'error' = 'done';
+  let captureController: AbortController | null = null;
+  let popoverDisposed = false;
+
+  async function startCapture() {
+    const target = captureTarget;
+    if (!target || captureBusy) return;
+    const controller = new AbortController();
+    captureController = controller;
+    captureBusy = true;
+    captureStatus = `Capturing for ${clamp()}s…`;
+    captureStatusTone = 'done';
+    try {
+      const result = await captureInterface(target, {
+        durationS: captureDurationS,
+        signal: controller.signal,
+      });
+      downloadPcap(result.blob, result.filename);
+      captureStatus = describeCaptureOutcome(result);
+      toastStore.push(`Packet capture saved: ${result.filename}`, 'success');
+    } catch (error) {
+      if (isCaptureCancelled(error)) {
+        captureStatus = 'Capture cancelled.';
+      } else if (!popoverDisposed) {
+        captureStatus = error instanceof Error ? error.message : 'The packet capture failed.';
+        captureStatusTone = 'error';
+        toastStore.push(captureStatus, 'error');
+      }
+    } finally {
+      if (captureController === controller) captureController = null;
+      captureBusy = false;
+    }
+  }
+
+  /** The backend cancels the capture when this request disconnects. */
+  function cancelCapture() {
+    captureController?.abort();
+  }
+
+  function clamp(): number {
+    // Select bindings can hand back strings; the service clamps for the wire.
+    const value = Number(captureDurationS);
+    return Number.isFinite(value) ? value : CAPTURE_DURATION_DEFAULT_S;
+  }
+
+  onDestroy(() => {
+    popoverDisposed = true;
+    captureController?.abort();
+  });
 </script>
 
 <div
@@ -186,5 +265,53 @@
       <span class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Duplex</span>
       <span class="text-gray-200">{duplex ?? '—'}</span>
     </div>
+
+    {#if kind === 'interface' && captureTarget}
+      <div class="mt-1.5 space-y-1 border-t border-gray-700 pt-1.5" data-testid="popover-capture">
+        <div class="flex items-center justify-between gap-3">
+          <span class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Packet capture</span>
+          {#if captureBusy}
+            <button
+              type="button"
+              class="rounded border border-gray-600 px-1.5 py-0.5 text-[11px] text-gray-200 transition-colors hover:border-red-400 hover:text-red-300"
+              data-testid="popover-capture-cancel"
+              on:click={cancelCapture}
+            >
+              Cancel
+            </button>
+          {:else}
+            <span class="inline-flex items-center gap-1.5">
+              <select
+                bind:value={captureDurationS}
+                data-testid="popover-capture-duration"
+                aria-label="Capture duration in seconds"
+                class="rounded border border-gray-600 bg-gray-800 px-1 py-0.5 font-mono text-[11px] text-gray-200"
+              >
+                {#each CAPTURE_DURATION_CHOICES_S as choice (choice)}
+                  <option value={choice}>{choice}s</option>
+                {/each}
+              </select>
+              <button
+                type="button"
+                class="rounded border border-gray-600 px-1.5 py-0.5 text-[11px] text-gray-100 transition-colors hover:border-emerald-400 hover:text-emerald-300"
+                data-testid="popover-capture-start"
+                on:click={startCapture}
+              >
+                Start
+              </button>
+            </span>
+          {/if}
+        </div>
+        {#if captureStatus}
+          <div
+            class={captureStatusTone === 'error' ? 'text-red-300' : 'text-gray-300'}
+            data-testid="popover-capture-status"
+            role="status"
+          >
+            {captureStatus}
+          </div>
+        {/if}
+      </div>
+    {/if}
   </div>
 </div>
