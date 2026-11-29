@@ -26,6 +26,7 @@ where NOVA_VE_HELPER_BIN defaults to /opt/nova-ve/bin/nova-ve-net.py.
 """
 
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -98,6 +99,17 @@ class HostNetUnknown(HostNetError):
 
 class HostNetBridgeOwnershipError(HostNetError):
     """A bridge name collision failed ownership verification."""
+
+
+class HostNetOverlayError(HostNetError):
+    """An overlay verb refused or failed.
+
+    ``kind`` is ``conflict``, ``underlay``, ``mtu`` or ``failed``.
+    """
+
+    def __init__(self, message: str, *, kind: str, returncode: int = 1, stderr: str = ""):
+        super().__init__(message, returncode=returncode, stderr=stderr)
+        self.kind = kind
 
 
 # ---------------------------------------------------------------------------
@@ -342,6 +354,9 @@ def _classify_helper_error(
     if returncode == 3:
         return HostNetUnknown(msg, returncode=returncode, stderr=stderr)
     # exit 1 — underlying ``ip`` invocation failed.
+    overlay = re.match(r"overlay (conflict|underlay|mtu|failed): ", msg)
+    if overlay:
+        return HostNetOverlayError(msg, kind=overlay.group(1), returncode=returncode, stderr=stderr)
     lower = stderr.lower()
     if "file exists" in lower:
         return HostNetEEXIST(msg, returncode=returncode, stderr=stderr)
@@ -798,6 +813,123 @@ def dnsmasq_stop(bridge: str) -> None:
     _invoke_helper("dnsmasq-stop", bridge)
 
 
+# ---------------------------------------------------------------------------
+# Cross-host overlay (#436)
+# ---------------------------------------------------------------------------
+
+VXLAN_OVERHEAD = 50
+OVERLAY_ALIAS_PREFIX = "nova-ve-overlay:"
+
+
+def _overlay_json(proc: "subprocess.CompletedProcess[str]") -> dict[str, Any]:
+    try:
+        result = json.loads(proc.stdout)
+    except (TypeError, ValueError) as exc:
+        raise HostNetError("Invalid overlay helper reply.") from exc
+    if not isinstance(result, dict):
+        raise HostNetError("Invalid overlay helper reply.")
+    return result
+
+
+def _overlay_desired(
+    verb: str, bridge: str, vni: int, owner: str, mtu: int,
+    underlay_iface: str, local_ip: str, peers: Sequence[str],
+) -> dict[str, Any]:
+    if sandbox_mode():
+        logger.info("sandbox: skip host op '%s %s' (no-op)", verb, bridge)
+        return {"state": "sandbox", "issues": [], "peers": [], "mtu": None, "underlay_mtu": None}
+    args = [bridge, str(int(vni)), owner, str(int(mtu)), underlay_iface, local_ip]
+    for peer in peers:
+        args.extend(["--peer", peer])
+    return _overlay_json(_invoke_helper(verb, *args))
+
+
+def overlay_ensure(
+    bridge: str, vni: int, owner: str, mtu: int,
+    underlay_iface: str, local_ip: str, peers: Sequence[str],
+) -> dict[str, Any]:
+    """Converge the bridge, VXLAN device and peer set; return the observed status."""
+    return _overlay_desired("overlay-ensure", bridge, vni, owner, mtu, underlay_iface, local_ip, peers)
+
+
+def overlay_status(
+    bridge: str, vni: int, owner: str, mtu: int,
+    underlay_iface: str, local_ip: str, peers: Sequence[str],
+) -> dict[str, Any]:
+    """Read-only comparison of the host with the desired overlay."""
+    return _overlay_desired("overlay-status", bridge, vni, owner, mtu, underlay_iface, local_ip, peers)
+
+
+def overlay_remove(bridge: str, vni: int, owner: str, *, delete_bridge: bool) -> dict[str, Any]:
+    """Remove the owned VXLAN device, and optionally the owned port-less bridge."""
+    if sandbox_mode():
+        logger.info("sandbox: skip host op 'overlay-remove %s' (no-op)", bridge)
+        return {"vxlan_removed": False, "bridge_removed": False, "bridge_retained_reason": None}
+    args = [bridge, str(int(vni)), owner]
+    if delete_bridge:
+        args.append("--delete-bridge")
+    result = _overlay_json(_invoke_helper("overlay-remove", *args))
+    if result.get("bridge_removed"):
+        bridge_fingerprint_remove(bridge)
+    return result
+
+
+def overlay_supported() -> bool:
+    """True when the installed helper offers the overlay verbs."""
+    if sandbox_mode():
+        return False
+    try:
+        proc = _invoke_helper("overlay-version")
+    except (OSError, HostNetError):
+        return False
+    return (proc.stdout or "").strip() == "vxlan-v1"
+
+
+def link_mtu(name: str) -> int | None:
+    """MTU of a host interface from sysfs, or ``None`` when it is unreadable."""
+    if not _RE_HOST_IFACE.fullmatch(name) or name in {".", ".."}:
+        return None
+    try:
+        return int((_SYSFS_NET / name / "mtu").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def is_overlay_bridge(name: str) -> bool:
+    """True when the kernel alias marks ``name`` as part of a cross-host network."""
+    try:
+        return (_SYSFS_NET / name / "ifalias").read_text().startswith(OVERLAY_ALIAS_PREFIX)
+    except OSError:
+        return False
+
+
+def underlay_probe(local_ip: str, peer_ip: str, mtu: int) -> Literal["ok", "mtu_failure", "unreachable"]:
+    """Unprivileged don't-fragment ping carrying a full-size encapsulated frame.
+
+    It checks the IPv4 path and its MTU toward one peer (the reply is the same
+    size); it cannot show that UDP port 4789 is permitted.
+    """
+    if sandbox_mode():
+        return "ok"
+    local = str(ipaddress.IPv4Address(local_ip))
+    peer = str(ipaddress.IPv4Address(peer_ip))
+
+    def ping(payload: int) -> bool:
+        argv = [
+            os.environ.get("NOVA_VE_PING_BIN", "ping"), "-4", "-n", "-q",
+            "-c", "3", "-i", "0.2", "-W", "1", "-M", "do", "-s", str(payload), "-I", local, peer,
+        ]
+        try:
+            return _run(argv).returncode == 0
+        except OSError as exc:
+            raise HostNetError(f"could not run ping: {exc}") from exc
+
+    # IPv4 + ICMP headers take 28 bytes of the outer packet.
+    if ping(int(mtu) + VXLAN_OVERHEAD - 28):
+        return "ok"
+    return "mtu_failure" if ping(56) else "unreachable"
+
+
 def link_set_name_in_netns(pid: int, oldname: str, newname: str) -> None:
     """Rename ``oldname`` to ``newname`` inside ``pid``'s netns.
 
@@ -1099,6 +1231,10 @@ def sweep_orphan_bridges(known_lab_ids: "set[str]") -> list[str]:
         # Extract the 4-hex portion after "nove"
         bridge_hash = name[4:8]
         if bridge_hash in known_hashes:
+            continue
+        if is_overlay_bridge(name):
+            # Named by the controller, so this host's lab hashes say nothing
+            # about it; only an explicit overlay removal deletes it (#436).
             continue
         # Orphan — no live lab owns this bridge.
         logger.warning("orphan-sweep: found orphan bridge %s (no matching lab)", name)
