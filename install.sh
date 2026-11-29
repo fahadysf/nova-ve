@@ -332,6 +332,7 @@ LABS_DIR="${LABS_DIR:-${BASE_DATA_DIR}/labs}"
 IMAGES_DIR="${IMAGES_DIR:-${BASE_DATA_DIR}/images}"
 TMP_DIR="${TMP_DIR:-${BASE_DATA_DIR}/tmp}"
 IOURC_DIR="${IOURC_DIR:-${BASE_DATA_DIR}/iourc}"
+USER_SNIPPETS_DIR="${USER_SNIPPETS_DIR:-${BASE_DATA_DIR}/snippets}"
 COOKIE_SECURE="${COOKIE_SECURE:-False}"
 COOKIE_SAMESITE="${COOKIE_SAMESITE:-lax}"
 DB_HOST="${DB_HOST:-localhost}"
@@ -437,6 +438,7 @@ Skip on next install: \`NOVA_VE_SKIP_PLATFORM_IMAGES=1 curl -fsSL ... | sudo bas
 | \`/var/lib/nova-ve/images\` | VM images (qemu/, etc.) |
 | \`/opt/nova-ve/qemu/<version>/\` | Side-by-side QEMU builds (nova-ve-qemu debs, #278); \`dpkg -l 'nova-ve-qemu-*'\` lists them |
 | \`/var/lib/nova-ve/iourc\` | System IOURC license directory for IOL / IOU nodes |
+| \`/var/lib/nova-ve/snippets\` | Custom console snippet definitions (#429); shipped ones are read-only in the repo |
 | \`/var/lib/nova-ve/runtime\` | PID registry, namespace bookkeeping |
 | \`/var/lib/nova-ve/guacamole/db\` | Postgres data dir for the dockerized guacamole DB |
 | \`/var/lib/nova-ve/tmp\` | Scratch dir |
@@ -457,6 +459,7 @@ Skip on next install: \`NOVA_VE_SKIP_PLATFORM_IMAGES=1 curl -fsSL ... | sudo bas
 | \`IMAGES_DIR\` | \`${IMAGES_DIR}\` |
 | \`TMP_DIR\` | \`${TMP_DIR}\` |
 | \`IOURC_DIR\` | \`${IOURC_DIR}\` |
+| \`USER_SNIPPETS_DIR\` | \`${USER_SNIPPETS_DIR}\` |
 | \`COOKIE_SECURE\` | \`${COOKIE_SECURE}\` |
 | \`COOKIE_SAMESITE\` | \`${COOKIE_SAMESITE}\` |
 | \`NOVA_VE_ADMIN_USERNAME\` | \`${NOVA_VE_ADMIN_USERNAME}\` |

@@ -6,6 +6,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  ACTIVITY_ACTIONS,
+  ACTIVITY_CATEGORIES,
   activityActor,
   activityPredicate,
   activityToCsv,
@@ -253,6 +255,87 @@ describe('activityPredicate (#297)', () => {
         'deleted a console recording of R1 in lab Lab'
       ],
 
+      // Console snippets (#429): runs target the node and keep the snippet in
+      // the detail; library events target the snippet itself. Metadata only —
+      // no input values and no captured output ever reach the wording. The
+      // keys are the ones the snippet routers write.
+      [
+        entry({
+          event: 'snippet.run',
+          category: 'snippet',
+          action: 'run',
+          detail: { console_mode: 'primary', snippet_id: 'ios-running-config', run_id: 'f'.repeat(32), snippet_name: 'Capture running configuration', revision: '0123456789abcdef', step_count: 4 }
+        }),
+        'ran snippet Capture running configuration (ios-running-config) on R1 in lab Lab'
+      ],
+      [
+        entry({
+          event: 'snippet.run',
+          category: 'snippet',
+          action: 'run',
+          detail: { console_mode: 'second', snippet_id: 'ios-interface-config', run_id: 'e'.repeat(32), snippet_name: 'Capture interface configuration', revision: 'fedcba9876543210', step_count: 2 }
+        }),
+        'ran snippet Capture interface configuration (ios-interface-config) on R1 (second console) in lab Lab'
+      ],
+      [
+        entry({
+          event: 'snippet.finish',
+          category: 'snippet',
+          action: 'finish',
+          detail: { snippet_id: 'ios-running-config', snippet_name: 'Capture running configuration', status: 'succeeded', reason: null, sent: 4, captures: 1, unresolved: 0, duration: 12.3 }
+        }),
+        'finished running snippet Capture running configuration (ios-running-config) on R1 in lab Lab: succeeded, 1 capture'
+      ],
+      [
+        entry({
+          event: 'snippet.finish',
+          category: 'snippet',
+          action: 'finish',
+          outcome: 'failure',
+          detail: { snippet_id: 'ios-running-config', snippet_name: 'Capture running configuration', status: 'failed', reason: 'command_error', sent: 2, captures: 0, unresolved: 1, duration: 3 }
+        }),
+        'finished running snippet Capture running configuration (ios-running-config) on R1 in lab Lab: failed (command_error)'
+      ],
+      [
+        entry({
+          event: 'snippet.cancel',
+          category: 'snippet',
+          action: 'cancel',
+          detail: { run_id: 'f'.repeat(32), snippet_id: 'ios-running-config', snippet_name: 'Capture running configuration', console_mode: 'primary' }
+        }),
+        'cancelled snippet Capture running configuration (ios-running-config) on R1 in lab Lab'
+      ],
+      [
+        entry({
+          event: 'snippet.run_delete',
+          category: 'snippet',
+          action: 'run_delete',
+          detail: { run_id: 'f'.repeat(32), snippet_id: 'ios-running-config', snippet_name: 'Capture running configuration', console_mode: 'primary', run_actor: 'bob', status: 'succeeded', captures: 1 }
+        }),
+        'deleted a snippet run of R1 in lab Lab (Capture running configuration (ios-running-config), run by bob, 1 capture)'
+      ],
+      [
+        op('snippet.create', { target_type: 'snippet', target_id: 'ios-interface-config', target_name: 'Capture interface configuration', detail: { revision: 'fedcba9876543210', source: 'custom' } }),
+        'created snippet Capture interface configuration (ios-interface-config)'
+      ],
+      [
+        op('snippet.update', { target_type: 'snippet', target_id: 'ios-interface-config', target_name: 'Capture interface configuration', detail: { revision: '0123456789abcdef', source: 'custom' } }),
+        'updated snippet Capture interface configuration (ios-interface-config)'
+      ],
+      [
+        op('snippet.delete', { target_type: 'snippet', target_id: 'ios-interface-config', target_name: 'Capture interface configuration', detail: { revision: '0123456789abcdef', source: 'custom' } }),
+        'deleted snippet Capture interface configuration (ios-interface-config)'
+      ],
+      // Removing a definition file that failed validation is not deleting a snippet.
+      [
+        op('snippet.delete', { target_type: 'snippet_file', target_id: 'broken.yml', target_name: 'broken.yml', detail: { source: 'custom', valid: false } }),
+        'deleted the invalid definition file broken.yml'
+      ],
+      [
+        op('snippet.import', { target_type: 'snippet_library', target_id: 'import', target_name: 'Snippet import', detail: { imported: ['one', 'two'], count: 2, overwrite: true } }),
+        'imported 2 snippets (one, two), replacing existing custom definitions with the same id'
+      ],
+
       // Settings on a lab, and a node's interface.
       [
         entry({
@@ -328,6 +411,47 @@ describe('activityPredicate (#297)', () => {
     });
 
     expect(activityPredicate(future)).toBe('restore snapshot pre-change');
+  });
+
+  it('keeps snippet wording readable when the event carries less metadata (#429)', () => {
+    // No snippet name: the id alone names it; nothing at all: "a snippet".
+    expect(activityPredicate(entry({ event: 'snippet.run', category: 'snippet', action: 'run', detail: { snippet_id: 'ios-running-config' } }))).toBe(
+      'ran snippet ios-running-config on R1 in lab Lab'
+    );
+    expect(activityPredicate(entry({ event: 'snippet.cancel', category: 'snippet', action: 'cancel', detail: {} }))).toBe(
+      'cancelled a snippet on R1 in lab Lab'
+    );
+    // A name that is already the id is not said twice.
+    expect(
+      activityPredicate(op('snippet.create', { target_type: 'snippet', target_id: 'iosv-backup', target_name: 'iosv-backup' }))
+    ).toBe('created snippet iosv-backup');
+
+    // A finish without a status, and a delete by the person who started the run.
+    expect(
+      activityPredicate(entry({ event: 'snippet.finish', category: 'snippet', action: 'finish', detail: { snippet_id: 'ios-running-config' } }))
+    ).toBe('finished running snippet ios-running-config on R1 in lab Lab: finished');
+    expect(
+      activityPredicate(
+        entry({ event: 'snippet.run_delete', category: 'snippet', action: 'run_delete', detail: { snippet_name: 'Capture running configuration', run_actor: 'alice', captures: 2 } })
+      )
+    ).toBe('deleted a snippet run of R1 in lab Lab (Capture running configuration, 2 captures)');
+    expect(
+      activityPredicate(entry({ event: 'snippet.run_delete', category: 'snippet', action: 'run_delete', detail: {} }))
+    ).toBe('deleted a snippet run of R1 in lab Lab');
+
+    // An import that replaced nothing says so by omission; one that brought nothing in still reads as a sentence.
+    expect(activityPredicate(op('snippet.import', { target_id: null, target_name: null, detail: { imported: ['only-one'] } }))).toBe(
+      'imported 1 snippet (only-one)'
+    );
+    expect(activityPredicate(op('snippet.import', { target_id: null, target_name: null, detail: { imported: [] } }))).toBe('imported 0 snippets');
+  });
+
+  it('lists the snippet area and its actions as filters (#429)', () => {
+    expect(ACTIVITY_CATEGORIES.map((option) => option.value)).toContain('snippet');
+    const actions = ACTIVITY_ACTIONS.map((option) => option.value);
+    for (const action of ['run', 'finish', 'cancel', 'run_delete', 'import', 'create', 'update', 'delete']) {
+      expect(actions, action).toContain(action);
+    }
   });
 
   it('says who acted, and admits when nobody was signed in', () => {

@@ -8,8 +8,9 @@
 -->
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { RefreshCw, Square, Trash2 } from 'lucide-svelte';
+  import { RefreshCw, Square, SquareTerminal, Trash2 } from 'lucide-svelte';
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
+  import SnippetRunsPanel from '$lib/components/canvas/SnippetRunsPanel.svelte';
   import { apiRequest } from '$lib/api';
   import { authStore } from '$lib/stores/session';
   import { toastStore } from '$lib/stores/toasts';
@@ -45,6 +46,9 @@
   let loading = false;
   let actionBusy: string | null = null;
   let actionTarget: { lab: ManagedLab; kind: 'stop' | 'wipe' } | null = null;
+  // #429: the lab whose snippet run history is open. The server decides
+  // which runs the viewer may see, so the entry point is not admin-only.
+  let snippetsTarget: ManagedLab | null = null;
   let autoRefresh: ReturnType<typeof setInterval> | undefined;
 
   const REFRESH_MS = 5000;
@@ -194,8 +198,19 @@
                 <td class="px-3 py-3 text-[12px] text-gray-300">{ramGb(lab.ram_allocated_mb)}</td>
                 <td class="px-3 py-3 text-[12px] text-gray-300">{lab.disk_bytes != null ? formatSize(lab.disk_bytes) : 'Unavailable'}</td>
                 <td class="px-5 py-3 text-right">
-                  {#if isAdmin()}
-                    <span class="inline-flex justify-end gap-1.5">
+                  <span class="inline-flex flex-wrap justify-end gap-1.5">
+                    <button
+                      type="button"
+                      class="whitespace-nowrap rounded-md border border-gray-700 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-blue-500 hover:text-white"
+                      aria-label={`Snippet runs in ${lab.name}`}
+                      title="Snippet runs in this lab"
+                      on:click={() => (snippetsTarget = lab)}
+                      data-testid={`labs-snippets-${lab.file}`}
+                    >
+                      <SquareTerminal class="mr-1 inline h-3 w-3" aria-hidden="true" />
+                      Snippet runs
+                    </button>
+                    {#if isAdmin()}
                       <button
                         class="rounded-md border border-gray-700 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-amber-400 hover:text-amber-200 disabled:opacity-40"
                         disabled={lab.state !== 'running' || actionBusy !== null}
@@ -214,10 +229,10 @@
                         <Trash2 class="mr-1 inline h-3 w-3" />
                         Wipe
                       </button>
-                    </span>
-                  {:else}
-                    <span class="text-[10px] text-gray-600" title="Lifecycle actions require an administrator">view only</span>
-                  {/if}
+                    {:else}
+                      <span class="self-center text-[10px] text-gray-600" title="Lifecycle actions require an administrator">view only</span>
+                    {/if}
+                  </span>
                 </td>
               </tr>
             {/each}
@@ -227,6 +242,14 @@
     {/if}
   </div>
 </div>
+
+{#if snippetsTarget}
+  <SnippetRunsPanel
+    labId={snippetsTarget.path}
+    labName={snippetsTarget.name}
+    onClose={() => (snippetsTarget = null)}
+  />
+{/if}
 
 {#if actionTarget}
   <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="presentation" data-testid="lab-action-confirm">

@@ -40,6 +40,10 @@ Background topology resnapshots preserve open console sessions for nodes that re
 
 These console actions leave the node running.
 
+## Running a snippet from the console
+
+Built-in telnet consoles have a **Run snippet** action next to the record button. It runs a reviewed set of commands on *that* console — the one you are looking at — and saves chosen outputs as text files, for example the running configuration. The run takes the console's input until it finishes; keystrokes typed meanwhile are ignored. It starts only from an idle prompt, never presses Enter for you, and refuses with a reason when the node's template does not allow a snippet or the console is not ready. See [Console snippets](console-snippets.md).
+
 ## Console types per runtime
 
 | Runtime | Default console | Notes |

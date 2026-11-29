@@ -10,6 +10,7 @@
     ChevronLeft,
     Download,
     Eraser,
+    History,
     Info,
     ListVideo,
     LocateFixed,
@@ -29,6 +30,7 @@
     Save,
     Share2,
     Square,
+    SquareTerminal,
     Trash2,
     ZoomIn,
     ZoomOut,
@@ -70,6 +72,7 @@
     ONE_DHCP_SERVER_NOTE
   } from '$lib/services/networkDhcp';
   import { fieldError } from '$lib/services/apiErrors';
+  import { nodeOffersSnippetRun } from '$lib/services/consoleSnippetUi';
   import { toastStore } from '$lib/stores/toasts';
   import {
     createLayoutDebouncer,
@@ -167,6 +170,10 @@
   const dispatch = createEventDispatcher<{
     console: { nodeId: number; node: NodeData; mode: 'primary' | 'second' };
     recordings: { node: NodeData };
+    // #429: the lab's snippet runs (of one node when it has one), and a run
+    // started from outside the console — the page opens that exact console.
+    snippets: { node: NodeData | null };
+    'run-snippet': { node: NodeData; mode: 'primary' | 'second' };
     'console-select': { tabId: number };
     'console-restore': { tabId: number };
     'console-close': { tabId: number };
@@ -421,6 +428,16 @@
     return $labState.networks[String(decoded.id)] ?? null;
   })();
   $: menuSharing = menuNetwork ? networkSharing(menuNetwork) : null;
+  // #429 — console roles of the menu's node that can run a snippet: running,
+  // a text console for the role, and a template that allows at least one.
+  $: menuSnippetRoles = menuNode
+    ? (['primary', 'second'] as const).filter((role) =>
+        nodeOffersSnippetRun(
+          menuNode,
+          role,
+          nodeCatalog?.templates.find((entry) => entry.key === menuNode.template)
+        ))
+    : [];
   $: menuConfigurable = menuNetwork ? networkConfigurable(menuNetwork) : false;
   $: menuDhcp = menuNetwork ? dhcpToggle(menuNetwork) : null;
   $: menuDhcpPending = menuNetwork ? dhcpPending[menuNetwork.id] === true : false;
@@ -1739,7 +1756,7 @@
   }
 
   async function handleNodeAction(
-    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'delete' | 'console' | 'recordings',
+    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'delete' | 'console' | 'recordings' | 'snippets' | 'run-snippet',
     targetId: string,
     consoleMode: 'primary' | 'second' = 'primary'
   ) {
@@ -1761,6 +1778,16 @@
 
     if (action === 'recordings') {
       dispatch('recordings', { node });
+      return;
+    }
+
+    if (action === 'snippets') {
+      dispatch('snippets', { node });
+      return;
+    }
+
+    if (action === 'run-snippet') {
+      dispatch('run-snippet', { node, mode: consoleMode });
       return;
     }
 
@@ -3064,6 +3091,18 @@
             </span>
           </button>
         {/if}
+        {#each menuSnippetRoles as role (role)}
+          <button
+            type="button"
+            class="menu-item"
+            data-testid={role === 'second' ? 'node-menu-run-snippet-secondary' : 'node-menu-run-snippet'}
+            title="Open this console and run a snippet on it"
+            on:click|preventDefault|stopPropagation={() => handleNodeAction('run-snippet', menu?.targetId ?? '', role)}
+          >
+            <span>{role === 'second' ? 'Run snippet (2nd console)' : 'Run snippet'}</span>
+            <SquareTerminal class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+          </button>
+        {/each}
         <button
           type="button"
           class="menu-item"
@@ -3071,6 +3110,14 @@
           on:click|preventDefault|stopPropagation={() => handleNodeAction('recordings', menu?.targetId ?? '')}
         >
           <span>Recordings</span><ListVideo class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="menu-item"
+          data-testid="node-menu-snippets"
+          on:click|preventDefault|stopPropagation={() => handleNodeAction('snippets', menu?.targetId ?? '')}
+        >
+          <span>Snippet runs</span><History class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
         </button>
         <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleEditNode(menu?.targetId ?? '')}>
           <span>Edit Node</span><Pencil class="h-3.5 w-3.5 text-gray-400" />

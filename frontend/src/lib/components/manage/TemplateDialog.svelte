@@ -6,8 +6,14 @@
   import { Box, Network, Router, Server, Shield, X } from 'lucide-svelte';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
   import { iconAssetUrl, templateIconChange } from '$lib/services/libraryIcons';
+  import { listSnippetLibrary } from '$lib/services/consoleSnippets';
+  import {
+    orderSnippetAllowlist,
+    sameSnippetSet,
+    templateSnippetOptions
+  } from '$lib/services/consoleSnippetUi';
   import type {
-    LibraryTemplate, LibraryTemplateEdit, NodeCatalogExtraField, TemplateCapabilities,
+    LibraryTemplate, LibraryTemplateEdit, NodeCatalogExtraField, SnippetLibrary, TemplateCapabilities,
     TemplateInterfaceNaming
   } from '$lib/types';
   import TemplateExtraField from './TemplateExtraField.svelte';
@@ -57,6 +63,8 @@
       machine: source.capabilities?.machine ?? 'q35',
       hotplug: source.capabilities?.hotplug ?? false,
       max_nics: source.capabilities?.max_nics ?? 1,
+      // #429 — ids this template allows, in the order the server sent them.
+      console_snippets: [...(source.console_snippets ?? [])],
     };
   }
 
@@ -65,6 +73,12 @@
   let extraChanges: Record<string, unknown> = {};
   let pickerOpen = false;
   let failedPreviews = new Set<string>();
+  // #429 — the definitions an admin may allow on this template. The list is
+  // read once per dialog; the checkboxes keep working without it.
+  let snippetLibrary: SnippetLibrary | null = null;
+  let snippetLibraryState: 'loading' | 'ready' | 'error' = 'loading';
+  let snippetLibraryError = '';
+  let destroyed = false;
   $: {
     draft = makeDraft(template);
     extraChanges = {};
@@ -77,15 +91,40 @@
   $: namingError = edit.interface_naming === undefined
     ? null
     : validateNaming(draft.namingMode, draft.format, draft.explicit);
-  $: edit = buildEdit(template, draft, extraChanges);
+  $: snippetOptions = templateSnippetOptions(snippetLibrary, template.console_snippets ?? []);
+  // The allowlist order is passed in, not read inside buildEdit, so Svelte
+  // orders this statement after ``snippetOptions``.
+  $: edit = buildEdit(template, draft, extraChanges, snippetOptions.map((option) => option.id));
 
   onMount(() => {
     const opener = document.activeElement;
     dialog.focus();
+    void loadSnippetLibrary();
     return () => {
+      destroyed = true;
       if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
     };
   });
+
+  async function loadSnippetLibrary() {
+    snippetLibraryState = 'loading';
+    try {
+      const library = await listSnippetLibrary();
+      if (destroyed) return;
+      snippetLibrary = library;
+      snippetLibraryState = 'ready';
+    } catch (error) {
+      if (destroyed) return;
+      snippetLibraryError = error instanceof Error && error.message ? error.message : 'Unable to reach the API.';
+      snippetLibraryState = 'error';
+    }
+  }
+
+  function toggleSnippet(id: string) {
+    draft.console_snippets = draft.console_snippets.includes(id)
+      ? draft.console_snippets.filter((entry) => entry !== id)
+      : [...draft.console_snippets, id];
+  }
 
   function handleDialogKey(event: KeyboardEvent) {
     if (event.key === 'Escape' && !saving) {
@@ -129,7 +168,12 @@
     return null;
   }
 
-  function buildEdit(source: LibraryTemplate, values: ReturnType<typeof makeDraft>, extras: Record<string, unknown>) {
+  function buildEdit(
+    source: LibraryTemplate,
+    values: ReturnType<typeof makeDraft>,
+    extras: Record<string, unknown>,
+    snippetOrder: string[]
+  ) {
     const fields = {
       name: values.name,
       description: values.description,
@@ -177,6 +221,11 @@
     // Icon assignment (#422): unchanged selections produce no field so
     // unrelated edits never resend the icon; null clears the assignment.
     Object.assign(changed, templateIconChange(source.custom_icon ?? null, values.icon));
+
+    // #429: the allowlist is a set — compare without order, send only on
+    // change, and send `[]` when the last id is cleared.
+    const snippets = orderSnippetAllowlist(values.console_snippets, snippetOrder);
+    if (!sameSnippetSet(snippets, source.console_snippets ?? [])) changed.console_snippets = snippets;
 
     if (Object.keys(extras).length) changed.extras = extras;
     return changed;
@@ -364,6 +413,52 @@
                 </select>
               </label>
             </div>
+          </section>
+
+          <!-- #429: snippet allowlist. Applicability is resolved on the server
+               from exactly this list; a template with nothing checked keeps
+               console snippets disabled on its nodes. -->
+          <section class="space-y-2 border-t border-gray-800 pt-4" aria-labelledby="template-snippets-title">
+            <h3 id="template-snippets-title" class="text-sm font-semibold text-gray-100">Console snippets</h3>
+            <p id="template-snippets-help" class="text-xs leading-relaxed text-gray-400" data-testid="template-snippets-help">
+              A snippet can run on a node only when its template allows it. Check the snippets this template permits on its text consoles.
+              Leave everything unchecked to keep them disabled.
+            </p>
+            {#if snippetLibraryState === 'loading' && !snippetLibrary}
+              <p role="status" class="text-xs text-gray-400" data-testid="template-snippets-loading">Loading snippets…</p>
+            {:else if snippetLibraryState === 'error'}
+              <p role="alert" class="text-xs text-red-300" data-testid="template-snippets-error">
+                Could not load the snippet library: {snippetLibraryError}
+                {#if snippetOptions.length}
+                  <span class="text-gray-400">Allowed snippets can still be removed.</span>
+                {/if}
+                <button type="button" class="ml-1 underline hover:text-white" on:click={loadSnippetLibrary} data-testid="template-snippets-retry">Try again</button>
+              </p>
+            {/if}
+            {#if snippetOptions.length}
+              <div role="group" aria-label="Allowed snippets" aria-describedby="template-snippets-help"
+                class="grid gap-1.5 sm:grid-cols-2" data-testid="template-snippets">
+                {#each snippetOptions as option (option.id)}
+                  <label class="flex cursor-pointer items-start gap-2 text-xs text-gray-300">
+                    <input
+                      type="checkbox"
+                      class="mt-0.5 accent-blue-500"
+                      checked={draft.console_snippets.includes(option.id)}
+                      on:change={() => toggleSnippet(option.id)}
+                      data-testid={`template-snippet-${option.id}`}
+                    />
+                    <span class="min-w-0">
+                      <span class="block truncate text-gray-200">{option.label}</span>
+                      <span class="block truncate text-[11px] text-gray-500">
+                        {option.id}{#if option.detail}{' · '}{option.detail}{/if}{#if snippetLibrary && option.missing}{' · not in library'}{/if}
+                      </span>
+                    </span>
+                  </label>
+                {/each}
+              </div>
+            {:else if snippetLibraryState === 'ready'}
+              <p class="text-xs text-gray-400" data-testid="template-snippets-empty">No snippet definitions have been added yet.</p>
+            {/if}
           </section>
 
           <section class="border-t border-gray-800 pt-4">

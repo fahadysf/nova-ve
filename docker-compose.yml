@@ -90,6 +90,8 @@ services:
       LABS_DIR: /data/labs
       IMAGES_DIR: /data/images
       TMP_DIR: /data/tmp
+      # #429: custom console snippet definitions persist in the volume.
+      USER_SNIPPETS_DIR: /data/snippets
       # Provisioned by db-init into the shared volume; without this the
       # backend exits at startup (host_net.get_instance_id).
       NOVA_VE_INSTANCE_ID_FILE: /data/instance_id

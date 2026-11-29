@@ -1460,6 +1460,24 @@ class NodeRuntimeService:
         """
         return self._runtime_record(lab_id, node_id) is not None
 
+    def runtime_generation(self, lab_id: str, node_id: int) -> str | None:
+        """Identity of the node's current runtime instance (#429).
+
+        A token over the record fields that change on every start (process
+        and its creation time, start time, console ports, container), or
+        ``None`` while the node is stopped. A console snippet run bound to
+        one generation ends when the node stops or restarts underneath it.
+        """
+        runtime = self._runtime_record(lab_id, node_id)
+        if not runtime:
+            return None
+        identity = {
+            key: runtime.get(key)
+            for key in ("kind", "pid", "pid_create_time", "started_at", "console_port", "second_console_port", "container_id")
+        }
+        encoded = json.dumps(identity, sort_keys=True, default=str).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()[:16]
+
     def read_logs(self, lab_id: str, node_id: int, tail: int = 200) -> str:
         runtime = self._runtime_record(lab_id, node_id, include_stopped=True)
         if not runtime:

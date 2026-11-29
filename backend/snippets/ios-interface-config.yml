@@ -1,0 +1,44 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# Built-in console snippet (#429). Read-only: copy it to a custom definition
+# to adapt it for another image.
+#
+# Example of a typed variable: the interface name is a single CLI token that
+# is substituted into one command. It follows the same IOS-XE profile as
+# ios-running-config and expects `show running-config interface <name>` to
+# end with the `end` line; a response without it fails and is not saved.
+version: 1
+id: ios-interface-config
+name: Interface configuration
+description: Saves the running configuration of one interface.
+console: primary
+images:
+  - csr1000v*
+variables:
+  interface:
+    type: string
+    description: Interface name as entered on the device
+    default: GigabitEthernet1
+# Shared Cisco IOS-XE profile checks. Patterns match one whole console line.
+prompt: '(?m)^[A-Za-z0-9_.-]+#[ \t]*$'
+modes:
+  exec: '(?m)^[A-Za-z0-9_.-]+>[ \t]*$'
+  config: '(?m)^[A-Za-z0-9_.-]+\(config(-[A-Za-z0-9_-]+)?\)#?[ \t]*$'
+  login: '(?im)^[ \t]*(username|user name|password|login)[^\n]*:[ \t]*$'
+errors:
+  - '(?m)^[ \t]*% .*$'
+pager: '(?im)^[ \t]*--more.*$'
+limits:
+  step_timeout: 30
+  run_timeout: 90
+steps:
+  - command: end
+    when_mode: config
+  - command: terminal length 0
+  - command: show running-config interface {{interface}}
+    capture: interface-config
+    ends_with: '^end$'
+restore:
+  - command: terminal length 24
+    label: terminal length

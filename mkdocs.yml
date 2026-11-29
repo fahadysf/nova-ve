@@ -86,6 +86,7 @@ nav:
       - Adding nodes: user-guides/adding-nodes.md
       - Connecting nodes: user-guides/connecting-nodes.md
       - Console access: user-guides/console-access.md
+      - Console snippets: user-guides/console-snippets.md
       - The lab canvas: user-guides/canvas.md
       - NAT-Cloud networks: user-guides/nat-cloud-networks.md
       - Bridge subnets and DHCP: user-guides/bridge-dhcp.md

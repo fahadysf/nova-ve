@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import Settings, get_settings
+from pathlib import Path
 
 
 @pytest.fixture(autouse=True)
@@ -238,6 +239,78 @@ def test_get_settings_rejects_known_database_default(monkeypatch):
         get_settings()
 
     assert "nova:nova" in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# Console snippets (#429): enabled by default, off switch, definitions dir
+# ---------------------------------------------------------------------------
+def test_console_snippets_default_to_enabled(monkeypatch):
+    # Templates opt in individually; the instance switch is only an off switch.
+    for key in ("CONSOLE_SNIPPETS_ENABLED", "NOVA_VE_CONSOLE_SNIPPETS_ENABLED", "USER_SNIPPETS_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    settings = Settings()
+    assert settings.CONSOLE_SNIPPETS_ENABLED is True
+    assert settings.USER_SNIPPETS_DIR == Path("/var/lib/nova-ve/snippets")
+
+
+@pytest.mark.parametrize("key", ["CONSOLE_SNIPPETS_ENABLED", "NOVA_VE_CONSOLE_SNIPPETS_ENABLED"])
+def test_console_snippets_can_be_switched_off_by_environment(monkeypatch, key):
+    monkeypatch.setenv(key, "false")
+    assert Settings().CONSOLE_SNIPPETS_ENABLED is False
+    monkeypatch.setenv(key, "true")
+    assert Settings().CONSOLE_SNIPPETS_ENABLED is True
+
+
+def test_console_snippets_enabled_rejects_non_booleans(monkeypatch):
+    monkeypatch.setenv("NOVA_VE_CONSOLE_SNIPPETS_ENABLED", "maybe")
+    with pytest.raises(ValidationError) as exc:
+        Settings()
+    assert "CONSOLE_SNIPPETS_ENABLED" in str(exc.value)
+
+
+def test_user_snippets_dir_env_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("USER_SNIPPETS_DIR", str(tmp_path / "definitions"))
+    assert Settings().USER_SNIPPETS_DIR == tmp_path / "definitions"
+
+
+def test_user_snippets_dir_must_be_absolute(monkeypatch):
+    monkeypatch.setenv("USER_SNIPPETS_DIR", "relative/snippets")
+    with pytest.raises(ValidationError) as exc:
+        Settings()
+    assert "USER_SNIPPETS_DIR must be an absolute path" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("TEMPLATES_DIR", "/var/lib/nova-ve/templates"),
+        ("TEMPLATES_DIR", "/var/lib/nova-ve/templates/nested"),
+        ("USER_TEMPLATES_DIR", "/var/lib/nova-ve/templates"),
+        ("USER_TEMPLATES_DIR", "/var/lib/nova-ve/templates/nested"),
+    ],
+)
+def test_user_snippets_dir_stays_outside_template_directories(monkeypatch, name, value):
+    # Definition files are ``*.yml`` mappings without ``type``: inside a
+    # template directory the walker would load each one as a template.
+    monkeypatch.setenv(name, value)
+    monkeypatch.setenv("USER_SNIPPETS_DIR", value)
+    with pytest.raises(ValidationError) as exc:
+        Settings()
+    assert f"USER_SNIPPETS_DIR must not be inside {name}" in str(exc.value)
+
+
+def test_get_settings_applies_snippet_settings_from_the_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("SECRET_KEY", "")
+    monkeypatch.setenv("BASE_DATA_DIR", str(tmp_path))
+    (tmp_path / "db_password").write_text("strong-db-password", encoding="ascii")
+    monkeypatch.setenv("NOVA_VE_CONSOLE_SNIPPETS_ENABLED", "false")
+    monkeypatch.setenv("USER_SNIPPETS_DIR", str(tmp_path / "snippets"))
+
+    settings = get_settings()
+
+    assert settings.CONSOLE_SNIPPETS_ENABLED is False
+    assert settings.USER_SNIPPETS_DIR == tmp_path / "snippets"
 
 
 def test_get_settings_requires_database_url_or_password_file(monkeypatch, tmp_path):

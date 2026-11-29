@@ -14,6 +14,7 @@
     ChevronsRight,
     Cpu,
     ExternalLink,
+    History,
     ListVideo,
     Monitor,
     Network as NetworkIcon,
@@ -25,10 +26,15 @@
   import { createLabRefreshQueue } from '$lib/services/labRefreshQueue';
   import { toastStore } from '$lib/stores/toasts';
   import { buildExternalConsoleUrl, externalConsoleStore } from '$lib/stores/externalConsole';
+  import { newAttachmentNonce } from '$lib/services/consoleSnippets';
+  import { isSnippetConsole } from '$lib/services/consoleSnippetUi';
   import { SvelteFlowProvider } from '@xyflow/svelte';
   import TopologyCanvas from '$lib/components/canvas/TopologyCanvas.svelte';
   import RecordingsPanel from '$lib/components/canvas/RecordingsPanel.svelte';
   import RecordButton from '$lib/components/canvas/RecordButton.svelte';
+  import SnippetRunButton from '$lib/components/canvas/SnippetRunButton.svelte';
+  import SnippetRunner from '$lib/components/canvas/SnippetRunner.svelte';
+  import SnippetRunsPanel from '$lib/components/canvas/SnippetRunsPanel.svelte';
   import InfoPanelStack from '$lib/components/canvas/InfoPanelStack.svelte';
   import { infoPanels } from '$lib/stores/infoPanels';
   import type {
@@ -56,6 +62,11 @@
   let reconcileRequest = 0;
   let zenMode = false;
   let recordingsTarget: { nodeId: number | null; nodeName?: string } | null = null;
+  // #429 — the lab's snippet run history (all nodes, one node, or opened on a run)…
+  let snippetRunsTarget: { nodeId: number | null; nodeName?: string; runId?: string } | null = null;
+  // …and the console tab the snippet runner is open on. Keyed by tab so the
+  // runner always follows that tab's current console attachment.
+  let snippetRunnerTabId: number | null = null;
   let showConsolesInZen = false;
   $: hideConsoles = zenMode && !showConsolesInZen;
   type ConsoleBounds = { x: number; y: number; width: number; height: number };
@@ -80,6 +91,11 @@
     mode: 'primary' | 'second';
     src: string;
     requestId: number;
+    // #429 — per-launch nonce of the built-in console behind this tab. The
+    // HTML5 endpoint hands it to the relay session it creates and the snippet
+    // runner sends it back, so a run targets this tab's console and never
+    // another window's session for the same node. New on every reload.
+    attachment: string;
     floating: FloatingWindowState;
   };
   type ConsoleMode = 'tabbed' | 'floating';
@@ -196,6 +212,17 @@
       .filter((tab) => tab.floating.minimized)
       .map((tab) => ({ id: tab.id, nodeName: tab.nodeName }));
   })();
+  // #429 — the console tab the snippet runner is open on, or null once that
+  // console has closed (the runner goes with it).
+  $: snippetRunnerTab = snippetRunnerTabId === null
+    ? null
+    : consoleWorkspace?.tabs.find((tab) => tab.id === snippetRunnerTabId) ?? null;
+  $: if (
+    snippetRunnerTabId !== null &&
+    (!consoleWorkspace || !consoleWorkspace.tabs.some((tab) => tab.id === snippetRunnerTabId))
+  ) {
+    snippetRunnerTabId = null;
+  }
 
   function handleConsoleRestore(tabId: number) {
     showConsolesInZen = zenMode;
@@ -300,6 +327,8 @@
       reconcileRequest += 1;
       zenMode = false;
       recordingsTarget = null;
+      snippetRunsTarget = null;
+      snippetRunnerTabId = null;
       void (isLabIndexRoute ? loadLabIndex() : loadLab());
     }
   }
@@ -652,10 +681,15 @@
   }
 
   function isRecordedTab(tab: ConsoleTab): boolean {
-    // #291: in-built telnet consoles can be recorded; vnc/rdp cannot.
+    // #291: in-built telnet consoles can be recorded; vnc/rdp cannot. The
+    // same consoles are the only ones a snippet can run on (#429).
     const node = $labState.nodes?.[tab.nodeId];
     const mode = tab.mode === 'second' ? node?.secondConsole : node?.console;
-    return (mode ?? 'telnet') === 'telnet';
+    return isSnippetConsole(mode ?? 'telnet');
+  }
+
+  function openSnippetRunner(tab: ConsoleTab) {
+    snippetRunnerTabId = tab.id;
   }
 
   // #291: on-demand recording state per console tab (recording off by default).
@@ -846,8 +880,16 @@
     updateFloatingWindow(tabId, { minimized: !tab.floating.minimized });
   }
 
-  function buildHtml5ConsoleUrl(nodeId: number, mode: ConsoleTab['mode']): string {
-    return `/api/labs/${labId}/nodes/${nodeId}/html5?ts=${Date.now()}${mode === 'second' ? '&console=second' : ''}`;
+  function buildHtml5ConsoleUrl(nodeId: number, mode: ConsoleTab['mode'], attachment: string): string {
+    // ``attachment`` (#429) names the relay session this launch creates; the
+    // snippet runner presents it back so a run lands on this console only.
+    return `/api/labs/${labId}/nodes/${nodeId}/html5?ts=${Date.now()}${mode === 'second' ? '&console=second' : ''}&attachment=${attachment}`;
+  }
+
+  /** A console reload: a new relay session, so a new attachment nonce. */
+  function reloadedTab(tab: ConsoleTab): ConsoleTab {
+    const attachment = newAttachmentNonce();
+    return { ...tab, attachment, src: buildHtml5ConsoleUrl(tab.nodeId, tab.mode, attachment), requestId: Date.now() };
   }
 
   function reloadFloatingConsole(tabId: number) {
@@ -857,12 +899,7 @@
       ...consoleWorkspace,
       tabs: consoleWorkspace.tabs.map((tab) =>
         tab.id === tabId
-          ? {
-              ...tab,
-              src: buildHtml5ConsoleUrl(tab.nodeId, tab.mode),
-              requestId: Date.now(),
-              floating: { ...tab.floating, minimized: false }
-            }
+          ? { ...reloadedTab(tab), floating: { ...tab.floating, minimized: false } }
           : tab
       )
     };
@@ -920,15 +957,21 @@
     anchor.remove();
   }
 
-  async function openConsole(node: NodeData, mode: 'primary' | 'second' = 'primary') {
+  async function openConsole(
+    node: NodeData,
+    mode: 'primary' | 'second' = 'primary',
+    options: { builtin?: boolean } = {}
+  ): Promise<ConsoleTab | null> {
     if (node.status !== 2 || node.transientStatus) {
       toastStore.push('Start the node before opening the HTML5 console.');
-      return;
+      return null;
     }
 
-    if ($externalConsoleStore === 'on') {
+    // ``builtin`` forces the embedded console: a snippet can only run on the
+    // built-in relay, whatever the external-console preference is.
+    if ($externalConsoleStore === 'on' && !options.builtin) {
       if (await launchExternalConsole(node, mode)) {
-        return;
+        return null;
       }
       // External launch failed — fall through to the embedded console.
     }
@@ -946,19 +989,21 @@
       }
       await tick();
       focusGuacamoleWindow(existingTab.id);
-      return;
+      return existingTab;
     }
 
     await tick();
     const nextWorkspace = buildConsoleWorkspace(consoleWorkspace ?? undefined);
     const offsetIndex = nextWorkspace.tabs.length;
+    const attachment = newAttachmentNonce();
     const nextTab: ConsoleTab = {
       id: nextConsoleTabId(),
       nodeId: node.id,
       nodeName: mode === 'second' ? `${node.name} (second)` : node.name,
       mode,
-      src: buildHtml5ConsoleUrl(node.id, mode),
+      src: buildHtml5ConsoleUrl(node.id, mode, attachment),
       requestId: Date.now(),
+      attachment,
       floating: defaultFloatingWindowBounds(offsetIndex)
     };
     nextWorkspace.tabs = [...nextWorkspace.tabs, nextTab];
@@ -970,6 +1015,15 @@
     void refreshRecordingState(nextTab);
     await tick();
     focusGuacamoleWindow(nextTab.id);
+    return nextTab;
+  }
+
+  // #429 — "Run snippet" from outside a console: open, or bring forward, the
+  // built-in console for that exact node and console role, then start the
+  // runner on it. The runner shows whether that console has attached.
+  async function runSnippetOnConsole(node: NodeData, mode: ConsoleTab['mode']) {
+    const tab = await openConsole(node, mode, { builtin: true });
+    if (tab) snippetRunnerTabId = tab.id;
   }
 
   async function handleConsoleNodeChange(event: Event) {
@@ -1033,11 +1087,7 @@
     consoleWorkspace = {
       ...consoleWorkspace,
       minimized: false,
-      tabs: consoleWorkspace.tabs.map((tab) =>
-        tab.id === activeTab.id
-          ? { ...tab, src: buildHtml5ConsoleUrl(activeTab.nodeId, activeTab.mode), requestId: Date.now() }
-          : tab
-      )
+      tabs: consoleWorkspace.tabs.map((tab) => (tab.id === activeTab.id ? reloadedTab(tab) : tab))
     };
     setTimeout(() => focusGuacamoleWindow(activeTab.id), 0);
   }
@@ -1333,6 +1383,17 @@
           <ListVideo class="h-4 w-4" aria-hidden="true" />
           <span class="hidden md:inline">Recordings</span>
         </button>
+        <button
+          type="button"
+          data-testid="open-snippet-runs"
+          aria-label="Lab snippet runs"
+          title="Snippet runs of this lab"
+          class={`${compactActionButtonClass} shrink-0 gap-1.5 self-center`}
+          on:click={() => (snippetRunsTarget = { nodeId: null })}
+        >
+          <History class="h-4 w-4" aria-hidden="true" />
+          <span class="hidden md:inline">Snippet runs</span>
+        </button>
         <div class="hidden shrink-0 items-center gap-2 md:flex">
           <div class="flex flex-col gap-1 rounded-xl border border-gray-800 bg-gray-950/70 px-3 py-2">
             <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">External console</div>
@@ -1471,6 +1532,9 @@
             {consoleMinimizedWindows}
             on:console={(event) => openConsole(event.detail.node, event.detail.mode ?? 'primary')}
             on:recordings={({ detail: { node } }) => (recordingsTarget = { nodeId: node.id, nodeName: node.name })}
+            on:snippets={({ detail: { node } }) =>
+              (snippetRunsTarget = node ? { nodeId: node.id, nodeName: node.name } : { nodeId: null })}
+            on:run-snippet={({ detail }) => void runSnippetOnConsole(detail.node, detail.mode)}
             on:console-select={(event) => handleConsoleRestore(event.detail.tabId)}
             on:console-restore={(event) => handleConsoleRestore(event.detail.tabId)}
             on:console-close={(event) => handleConsoleClose(event.detail.tabId)}
@@ -1533,6 +1597,10 @@
                   <RecordButton
                     recording={!!recordingStates[activeConsoleTabState.id]}
                     onToggle={() => activeConsoleTabState && toggleRecording(activeConsoleTabState)}
+                  />
+                  <SnippetRunButton
+                    nodeName={activeConsoleTabState.nodeName}
+                    onRun={() => activeConsoleTabState && openSnippetRunner(activeConsoleTabState)}
                   />
                 {/if}
                 {#if activeConsoleTabState}
@@ -1701,6 +1769,7 @@
                       recording={!!recordingStates[tab.id]}
                       onToggle={() => toggleRecording(tab)}
                     />
+                    <SnippetRunButton nodeName={tab.nodeName} onRun={() => openSnippetRunner(tab)} />
                   {/if}
                   <button
                     type="button"
@@ -1759,6 +1828,34 @@
     labName={$labState.meta?.name || labId}
     {...recordingsTarget}
     onClose={() => (recordingsTarget = null)}
+  />
+{/if}
+
+{#if snippetRunnerTab}
+  {@const tab = snippetRunnerTab}
+  <SnippetRunner
+    {labId}
+    labName={$labState.meta?.name || labId}
+    nodeId={tab.nodeId}
+    nodeName={tab.nodeName}
+    consoleRole={tab.mode}
+    attachment={tab.attachment}
+    onClose={() => (snippetRunnerTabId = null)}
+    onViewRun={(runId) => {
+      snippetRunsTarget = { nodeId: tab.nodeId, nodeName: tab.nodeName, runId };
+      snippetRunnerTabId = null;
+    }}
+  />
+{/if}
+
+{#if snippetRunsTarget}
+  <SnippetRunsPanel
+    {labId}
+    labName={$labState.meta?.name || labId}
+    nodeId={snippetRunsTarget.nodeId}
+    nodeName={snippetRunsTarget.nodeName}
+    initialRunId={snippetRunsTarget.runId ?? null}
+    onClose={() => (snippetRunsTarget = null)}
   />
 {/if}
 

@@ -15,6 +15,7 @@ export type ActivityCategory =
   | 'folder'
   | 'console'
   | 'recording'
+  | 'snippet'
   | 'image'
   | 'template'
   | 'system';
@@ -74,6 +75,7 @@ export const ACTIVITY_CATEGORIES: ReadonlyArray<{ value: string; label: string }
   { value: 'folder', label: 'Folders' },
   { value: 'console', label: 'Consoles' },
   { value: 'recording', label: 'Recordings' },
+  { value: 'snippet', label: 'Snippets' },
   { value: 'image', label: 'Images' },
   { value: 'template', label: 'Templates' },
   { value: 'system', label: 'System' }
@@ -95,6 +97,11 @@ export const ACTIVITY_ACTIONS: ReadonlyArray<{ value: string; label: string }> =
   { value: 'close', label: 'Console closed' },
   { value: 'mark', label: 'Marked' },
   { value: 'unmark', label: 'Unmarked' },
+  { value: 'run', label: 'Ran' },
+  { value: 'finish', label: 'Finished' },
+  { value: 'cancel', label: 'Cancelled' },
+  { value: 'run_delete', label: 'Deleted a run' },
+  { value: 'import', label: 'Imported' },
   { value: 'pull', label: 'Pulled' },
   { value: 'upload', label: 'Uploaded' },
   { value: 'calibrate', label: 'Calibrated' },
@@ -203,6 +210,35 @@ function endpoints(detail: Record<string, unknown> | null): string {
 }
 
 /**
+ * A snippet as "Name (id)", or '' when the event says nothing about which
+ * one. Run events name the node they ran on and carry the snippet under
+ * `detail`; library events target the snippet itself.
+ */
+function snippetName(entry: ActivityEntry, detail: Record<string, unknown>): string {
+  const libraryTarget = entry.target_type === 'snippet';
+  const id = text(detail.snippet_id) || (libraryTarget ? text(entry.target_id) : '');
+  const name = text(detail.snippet_name) || (libraryTarget ? text(entry.target_name) : '');
+  return name && id && name !== id ? `${name} (${id})` : name || id;
+}
+
+/** "snippet Name (id)" for a run, or "a snippet" when its identity is unknown. */
+function snippetRunPhrase(entry: ActivityEntry, detail: Record<string, unknown>): string {
+  const name = snippetName(entry, detail);
+  return name ? `snippet ${name}` : 'a snippet';
+}
+
+/** How many captured outputs a run saved: `2 captures`, or '' when it saved none. */
+function captures(value: unknown): string {
+  const total = typeof value === 'number' ? value : 0;
+  return total > 0 ? `${total} capture${total === 1 ? '' : 's'}` : '';
+}
+
+/** ` (second console)` when the event says so; nothing for the primary console. */
+function secondConsole(detail: Record<string, unknown>): string {
+  return (detail.console_mode ?? detail.console) === 'second' ? ' (second console)' : '';
+}
+
+/**
  * What happened, as one readable phrase — everything after the actor.
  * Unknown events (added by a newer backend) fall back to their raw parts
  * rather than disappearing from the view.
@@ -305,6 +341,45 @@ export function activityPredicate(entry: ActivityEntry): string {
         recordedBy && recordedBy !== activityActor(entry) ? `recorded by ${recordedBy}` : ''
       ].filter(Boolean);
       return `deleted a console recording of ${target}${inLab(entry)}${facts.length ? ` (${joinParts(facts)})` : ''}`;
+    }
+
+    // Console snippets (#429). The events carry metadata only — ids, status,
+    // counts — so the wording can name nothing but those. Run events target
+    // the node and keep the snippet under `detail`; library events target the
+    // snippet (or, for a failed file, the file) itself.
+    case 'snippet.run':
+      return `ran ${snippetRunPhrase(entry, detail)} on ${target}${secondConsole(detail)}${inLab(entry)}`;
+    case 'snippet.finish': {
+      const status = text(detail.status);
+      const reason = text(detail.reason);
+      const outcome = status ? (reason ? `${status} (${reason})` : status) : 'finished';
+      const saved = captures(detail.captures);
+      return `finished running ${snippetRunPhrase(entry, detail)} on ${target}${secondConsole(detail)}${inLab(entry)}: ${joinParts([outcome, saved])}`;
+    }
+    case 'snippet.cancel':
+      return `cancelled ${snippetRunPhrase(entry, detail)} on ${target}${secondConsole(detail)}${inLab(entry)}`;
+    case 'snippet.run_delete': {
+      // Who started the run matters when it is someone other than the deleter.
+      const runBy = text(detail.run_actor);
+      const facts = [
+        snippetName(entry, detail),
+        runBy && runBy !== activityActor(entry) ? `run by ${runBy}` : '',
+        captures(detail.captures)
+      ].filter(Boolean);
+      return `deleted a snippet run of ${target}${inLab(entry)}${facts.length ? ` (${joinParts(facts)})` : ''}`;
+    }
+    case 'snippet.create':
+      return `created snippet ${snippetName(entry, detail) || activityTarget(entry)}`;
+    case 'snippet.update':
+      return `updated snippet ${snippetName(entry, detail) || activityTarget(entry)}`;
+    case 'snippet.delete':
+      if (entry.target_type === 'snippet_file') return `deleted the invalid definition file ${activityTarget(entry)}`;
+      return `deleted snippet ${snippetName(entry, detail) || activityTarget(entry)}`;
+    case 'snippet.import': {
+      const imported = Array.isArray(detail.imported) ? detail.imported.map(String) : [];
+      const list = imported.length ? ` (${joinParts(imported)})` : '';
+      const replaced = detail.overwrite ? ', replacing existing custom definitions with the same id' : '';
+      return `imported ${count(detail.imported)} snippet${imported.length === 1 ? '' : 's'}${list}${replaced}`;
     }
 
     case 'image.delete':

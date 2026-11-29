@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from sys import platform
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 logger = logging.getLogger("nova-ve")
@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     # logged. Additive (TEMPLATES_DIR is preserved verbatim) so existing
     # /etc/nova-ve/backend.env files don't need changes.
     USER_TEMPLATES_DIR: Path = Path("/var/lib/nova-ve/templates")
+    # USER_SNIPPETS_DIR (#429): custom console snippet definitions, one
+    # ``<id>.yml`` per definition, next to the shipped read-only set. The
+    # backend creates it owner-only (0700) and writes definitions 0600;
+    # treat the files as configuration that can contain secrets. It must
+    # stay outside both template directories, which the template walker
+    # reads recursively.
+    USER_SNIPPETS_DIR: Path = Path("/var/lib/nova-ve/snippets")
 
     # Auth
     SESSION_COOKIE_NAME: str = "nova_session"
@@ -178,6 +185,18 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("RECORDINGS_RETENTION_DAYS", "NOVA_VE_RECORDINGS_RETENTION_DAYS"),
     )
 
+    # Console snippets (#429). Templates opt in per template with their
+    # ``console_snippets`` allowlist, so a deployed supported template works
+    # without a second enabling step. A run still needs a matching validated
+    # definition and the caller's exact attached console session, and a
+    # template without an allowlist offers no snippet action at all. Set
+    # NOVA_VE_CONSOLE_SNIPPETS_ENABLED=false to switch the feature off for
+    # the whole instance; managing the definition library works either way.
+    CONSOLE_SNIPPETS_ENABLED: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("CONSOLE_SNIPPETS_ENABLED", "NOVA_VE_CONSOLE_SNIPPETS_ENABLED"),
+    )
+
     @field_validator("DATABASE_URL")
     @classmethod
     def _validate_database_url(cls, value: str) -> str:
@@ -259,6 +278,25 @@ class Settings(BaseSettings):
                 "listeners bind via display arithmetic (port = 5900 + display)"
             )
         return value
+
+    @field_validator("USER_SNIPPETS_DIR")
+    @classmethod
+    def _validate_user_snippets_dir(cls, value: Path) -> Path:
+        # A relative directory would resolve against whatever directory the
+        # backend happens to run from.
+        if not value.is_absolute():
+            raise ValueError("USER_SNIPPETS_DIR must be an absolute path.")
+        return value
+
+    @model_validator(mode="after")
+    def _snippets_dir_outside_templates(self) -> "Settings":
+        # Definition files are ``*.yml`` mappings without a ``type``; inside a
+        # template directory the walker would load each one as a template.
+        for name in ("TEMPLATES_DIR", "USER_TEMPLATES_DIR"):
+            templates = getattr(self, name, None)
+            if templates is not None and self.USER_SNIPPETS_DIR.is_relative_to(templates):
+                raise ValueError(f"USER_SNIPPETS_DIR must not be inside {name}.")
+        return self
 
     class Config:
         env_file = ".env"

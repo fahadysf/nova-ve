@@ -12,6 +12,13 @@ vi.mock('$lib/api', () => ({
   apiRequest: (...args: unknown[]) => apiRequest(...args),
 }));
 
+// The shared snippet run history (#429) has its own suite; here only the
+// scope the page opens it with matters.
+vi.mock('$lib/components/canvas/SnippetRunsPanel.svelte', async () => {
+  const Stub = (await import('../mocks/SnippetRunsPanelStub.svelte')).default;
+  return { default: Stub };
+});
+
 const RUNNING_NODES = {
   nodes: [
     {
@@ -105,5 +112,32 @@ describe('Running nodes page (#263, live)', () => {
       const call = apiRequest.mock.calls.find(([path]) => String(path).includes('state=all'));
       expect(call).toBeTruthy();
     });
+  });
+
+  it('opens the snippet run history scoped to that node (#429)', async () => {
+    render(NodesPage);
+    await waitFor(() => screen.getByTestId('node-snippets-veos-leaf1'));
+    expect(screen.queryByTestId('snippet-runs-panel-stub')).toBeNull();
+
+    await fireEvent.click(screen.getByTestId('node-snippets-veos-leaf1'));
+
+    const history = screen.getByTestId('snippet-runs-panel-stub');
+    expect(history).toHaveAttribute('data-lab-id', '/arc-lab.json');
+    expect(history).toHaveAttribute('data-lab-name', 'arc-lab');
+    expect(history).toHaveAttribute('data-node-id', '1');
+    expect(history).toHaveAttribute('data-node-name', 'veos-leaf1');
+    // A node entry point opens the filtered history: no single run is preselected.
+    expect(history).toHaveAttribute('data-run-id', '');
+
+    await fireEvent.click(screen.getByTestId('snippet-runs-panel-stub-close'));
+    expect(screen.queryByTestId('snippet-runs-panel-stub')).toBeNull();
+  });
+
+  it('names the snippet history button for each node', async () => {
+    render(NodesPage);
+    await waitFor(() => screen.getByTestId('node-snippets-iol-rtr'));
+
+    expect(screen.getByRole('button', { name: 'Snippet runs for iol-rtr' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Recordings for iol-rtr' })).toBeInTheDocument();
   });
 });

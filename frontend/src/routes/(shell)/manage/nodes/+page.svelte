@@ -8,8 +8,9 @@
 -->
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { ExternalLink, ListVideo, RefreshCw, Square } from 'lucide-svelte';
+  import { ExternalLink, ListVideo, RefreshCw, Square, SquareTerminal } from 'lucide-svelte';
   import RecordingsPanel from '$lib/components/canvas/RecordingsPanel.svelte';
+  import SnippetRunsPanel from '$lib/components/canvas/SnippetRunsPanel.svelte';
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
   import { apiRequest } from '$lib/api';
   import { toastStore } from '$lib/stores/toasts';
@@ -42,6 +43,8 @@
   let typeFilter = '';
   let stopTarget: ManagedNode | null = null;
   let recordingsTarget: ManagedNode | null = null;
+  // #429: the node whose snippet run history is open (node-scoped list).
+  let snippetsTarget: ManagedNode | null = null;
   let busyNode: string | null = null;
   let autoRefresh: ReturnType<typeof setInterval> | undefined;
 
@@ -252,6 +255,17 @@
                       <ListVideo class="mr-1 inline h-3 w-3" aria-hidden="true" />
                       Recordings
                     </button>
+                    <button
+                      type="button"
+                      class="whitespace-nowrap rounded-md border border-gray-700 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-blue-500 hover:text-white"
+                      aria-label={`Snippet runs for ${node.name}`}
+                      title="Snippet runs for this node"
+                      on:click={() => (snippetsTarget = node)}
+                      data-testid={`node-snippets-${node.name}`}
+                    >
+                      <SquareTerminal class="mr-1 inline h-3 w-3" aria-hidden="true" />
+                      Snippet runs
+                    </button>
                     {#if node.state === 'running'}
                       <button
                         class="rounded-md border border-red-500/40 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-red-200 transition hover:bg-red-500/10 disabled:opacity-40"
@@ -281,6 +295,16 @@
     nodeId={recordingsTarget.node_id}
     nodeName={recordingsTarget.name}
     onClose={() => (recordingsTarget = null)}
+  />
+{/if}
+
+{#if snippetsTarget}
+  <SnippetRunsPanel
+    labId={snippetsTarget.lab_path}
+    labName={snippetsTarget.lab_name}
+    nodeId={snippetsTarget.node_id}
+    nodeName={snippetsTarget.name}
+    onClose={() => (snippetsTarget = null)}
   />
 {/if}
 
