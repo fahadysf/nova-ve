@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The agent's execution contract and its mutually authenticated transport (#436)."""
+
+import asyncio
+import hashlib
+import socket
+import ssl
+import threading
+
+import httpx
+import pytest
+
+from app import cluster_agent
+from app.services.cluster import artifacts, pki
+from app.services.cluster.agent_client import RemoteAgent
+from app.services.cluster.agent_core import AgentCore
+from app.services.cluster.protocol import ClusterError, HostUnreachable
+from app.services.cluster.registry import cluster_registry
+from app.services.cluster.relay import console_relay, tunnel_connect
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
+from tests.cluster_fakes import LAB_ID, cluster_env, node, write_lab  # noqa: F401
+
+HOST_ID = "22222222-2222-2222-2222-222222222222"
+
+
+@pytest.fixture
+def runtime(cluster_env, monkeypatch):
+    """Stand-in for process launch, keeping the real agent logic around it."""
+    state = {"starts": 0, "running": set(), "error": None}
+
+    def start(self, lab, node_id, **_kwargs):
+        state["starts"] += 1
+        if state["error"]:
+            raise NodeRuntimeError(state["error"])
+        state["running"].add(node_id)
+
+    monkeypatch.setattr(NodeRuntimeService, "start_node", start)
+    monkeypatch.setattr(
+        NodeRuntimeService, "stop_node", lambda self, lab, node_id, **_: state["running"].discard(node_id)
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService, "is_node_running", lambda self, lab_id, node_id: node_id in state["running"]
+    )
+    return state
+
+
+def request(operation_id, revision, action="start"):
+    lab = {"id": LAB_ID, "nodes": {"1": node(1)}}
+    return {"operation_id": operation_id, "revision": revision, "action": action, "lab": lab, "node_id": 1}
+
+
+def test_operation_ids_are_idempotent_and_revisions_fence_delayed_requests(cluster_env, runtime):
+    core = AgentCore(mirror_labs=True)
+    first = core.execute(request("op-1", 1))
+    assert first["state"] == "succeeded" and first["running"] is True
+    assert core.execute(request("op-1", 1)) == first and runtime["starts"] == 1
+    assert (cluster_env.settings.LABS_DIR / f"{LAB_ID}.json").exists()
+    # A restarted agent still returns the original result.
+    assert AgentCore(mirror_labs=True).execute(request("op-1", 1))["finished_at"] == first["finished_at"]
+    core.execute(request("op-3", 3, "stop"))
+    with pytest.raises(ClusterError) as caught:
+        core.execute(request("op-2", 2))
+    assert caught.value.reason == "stale_operation"
+    assert runtime["running"] == set() and runtime["starts"] == 1
+
+
+def test_failures_and_interrupted_operations_are_reported(cluster_env, runtime):
+    core = AgentCore(mirror_labs=False)
+    runtime["error"] = "no kvm"
+    failed = core.execute(request("op-1", 1))
+    assert (failed["state"], failed["error"], failed["running"]) == ("failed", "no kvm", False)
+    assert not (cluster_env.settings.LABS_DIR / f"{LAB_ID}.json").exists()
+    journal = cluster_env.settings.TMP_DIR / "agent-ops" / "op-op-2.json"
+    journal.write_text('{"operation_id": "op-2", "state": "running"}')
+    assert core.operation("op-2")["state"] == "interrupted"
+    runtime["error"] = None
+    assert core.execute(request("op-2", 2))["state"] == "succeeded"
+    assert core.operation("absent")["state"] == "unknown"
+
+
+def test_identifiers_cannot_leave_the_agent_directories(cluster_env, runtime):
+    core = AgentCore(mirror_labs=True)
+    bad = request("op-1", 1)
+    bad["lab"]["id"] = "../../etc"
+    with pytest.raises(ClusterError):
+        core.execute(bad)
+    with pytest.raises(ClusterError):
+        core.operation("../x")
+
+
+def test_artifacts_transfer_once_verify_and_never_overwrite_images(cluster_env):
+    payload = b"disk"
+    digest = hashlib.sha256(payload).hexdigest()
+    entry = {"root": "images", "path": "qemu/img/hda.qcow2", "size": len(payload), "sha256": digest}
+    assert artifacts.missing([entry]) == [entry]
+    with pytest.raises(ClusterError) as caught:
+        artifacts.receive("images", entry["path"], digest, [b"tampered"])
+    assert caught.value.reason == "transfer_failed"
+    assert artifacts.missing([entry]) == [entry]
+    artifacts.receive("images", entry["path"], digest, [payload])
+    assert artifacts.missing([entry]) == []
+    assert artifacts.image_files({"type": "qemu", "image": "img"}) == [entry["path"]]
+    with pytest.raises(ClusterError) as conflict:
+        artifacts.missing([{**entry, "sha256": "0" * 64}])
+    assert conflict.value.reason == "image_conflict"
+    for path in ("../escape", "/etc/passwd", "a/../../b"):
+        with pytest.raises(ClusterError):
+            artifacts.receive("images", path, digest, [payload])
+
+
+def _free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class _Server:
+    def __init__(self, coroutine_factory):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        self.factory = coroutine_factory
+
+    def __enter__(self):
+        async def begin():
+            ready, self.stop = asyncio.Event(), asyncio.Event()
+            self.task = asyncio.create_task(self.factory(ready, self.stop))
+            await asyncio.wait_for(ready.wait(), 10)
+
+        asyncio.run_coroutine_threadsafe(begin(), self.loop).result(15)
+        return self
+
+    def __exit__(self, *_exc):
+        async def end():
+            self.stop.set()
+            await asyncio.wait_for(self.task, 10)
+
+        asyncio.run_coroutine_threadsafe(end(), self.loop).result(15)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(5)
+
+
+def _issue(directory, authority, host_id):
+    key = pki.new_key()
+    pki.write_private(directory / "agent.key", pki.key_pem(key))
+    pki.write_private(directory / "agent.crt", authority.sign_agent(pki.new_csr(key), host_id))
+    pki.write_private(directory / "ca.crt", authority.ca_pem())
+
+
+def test_agent_requires_mutual_tls_bound_to_its_host_id_and_tunnels_consoles(
+    cluster_env, monkeypatch, tmp_path
+):
+    authority = cluster_registry.pki()
+    directory = tmp_path / "agent"
+    _issue(directory, authority, HOST_ID)
+
+    echo = socket.socket()
+    echo.bind(("127.0.0.1", 0))
+    echo.listen()
+
+    def serve_echo():
+        while True:
+            try:
+                connection, _ = echo.accept()
+            except OSError:
+                return
+            with connection:
+                connection.sendall(b"banner ")
+                connection.sendall(connection.recv(64))
+
+    threading.Thread(target=serve_echo, daemon=True).start()
+    monkeypatch.setattr(AgentCore, "status", lambda self: {"ok": True})
+
+    def query(self, name, lab_id, node_id, args):
+        if node_id != 1:
+            raise ClusterError("runtime_error", "Node is not running", status=400)
+        return {"port": echo.getsockname()[1]}
+
+    monkeypatch.setattr(AgentCore, "query", query)
+    config = {"host_id": HOST_ID, "listen": "127.0.0.1", "port": _free_port(), "tunnel_port": _free_port()}
+
+    with _Server(lambda ready, stop: cluster_agent.serve(config, directory, ready, stop)):
+        context = authority.client_context()
+        assert RemoteAgent(HOST_ID, "127.0.0.1", config["port"], context).status() == {"ok": True}
+        # Another host id: the certificate does not name it.
+        with pytest.raises(HostUnreachable):
+            RemoteAgent("other", "127.0.0.1", config["port"], context).status()
+        url = f"https://127.0.0.1:{config['port']}/v1/status"
+        sni = {"sni_hostname": pki.agent_server_name(HOST_ID)}
+        anonymous = ssl.create_default_context(cafile=str(authority.ca_cert_path))
+        # A different agent's certificate is not valid for client authentication.
+        other = tmp_path / "other"
+        _issue(other, authority, "33333333-3333-3333-3333-333333333333")
+        impostor = ssl.create_default_context(cafile=str(authority.ca_cert_path))
+        impostor.load_cert_chain(other / "agent.crt", other / "agent.key")
+        for bad in (anonymous, impostor):
+            with pytest.raises((httpx.HTTPError, OSError)):
+                with httpx.Client(verify=bad, trust_env=False) as client:
+                    client.get(url, headers={"X-Nova-Host-Id": HOST_ID}, extensions=sni)
+        with httpx.Client(verify=context, trust_env=False) as client:
+            assert client.get(url, headers={"X-Nova-Host-Id": "x"}, extensions=sni).status_code == 403
+
+        async def connect(node_id=1):
+            return await tunnel_connect(
+                "127.0.0.1", config["tunnel_port"], context, pki.agent_server_name(HOST_ID),
+                {"lab_id": LAB_ID, "node_id": node_id},
+            )
+
+        port = console_relay.ensure(("test", config["port"]), "127.0.0.1", connect)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            client.sendall(b"hello")
+            received = b""
+            while len(received) < 12:
+                chunk = client.recv(64)
+                assert chunk
+                received += chunk
+        assert received == b"banner hello"
+        console_relay.close(("test",))
+        with pytest.raises(OSError, match="not running"):
+            asyncio.run(connect(2))
+    echo.close()

@@ -50,6 +50,20 @@ class NetworkConfig(BaseModel):
     # #319: opaque ID returned by /api/system/shared-networks. The new record
     # joins that network; its type and settings come from the owner.
     shared_network_id: Optional[str] = None
+    # #436: the compute host that runs a managed network's services. Only the
+    # controller's host is supported; other values are refused, not ignored.
+    service_host_id: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _local_service_host(self) -> "NetworkConfig":
+        if self.service_host_id is not None:
+            from app.services.cluster.registry import cluster_registry
+
+            if self.service_host_id != cluster_registry.local_id:
+                raise ValueError(
+                    "Managed network services currently run only on the controller's host."
+                )
+        return self
 
 
 class NetworkRuntime(BaseModel):

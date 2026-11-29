@@ -53,6 +53,23 @@ class Settings(BaseSettings):
     DB_USER: str = "nova"
     DB_NAME: str = "novadb"
 
+    # Compute agent process (#436): no database access and no controller routes.
+    NOVA_VE_AGENT_MODE: bool = False
+
+    # Cluster (#436). The controller URL is what the enrollment command tells a
+    # new host to contact; empty uses the URL the administrator is browsing.
+    CLUSTER_CONTROLLER_URL: str = ""
+    # Underlay IPv4 address of this host for overlay networks; empty derives it
+    # from the route towards the first enrolled agent.
+    CLUSTER_ADVERTISE_ADDRESS: str = ""
+    CLUSTER_ENROLLMENT_TTL_SECONDS: int = 900
+    CLUSTER_POLL_SECONDS: int = 5
+    CLUSTER_STALE_SECONDS: int = 20
+    CLUSTER_CPU_OVERCOMMIT: float = 4.0
+    CLUSTER_RAM_RESERVE_MB: int = 1024
+    CLUSTER_MIN_FREE_DISK_MB: int = 2048
+    CLUSTER_NETWORK_MTU: int = 1500
+
     # Redis (for sessions/cache, optional for MVP)
     REDIS_URL: str = "redis://localhost:6379/0"
 
@@ -348,6 +365,12 @@ def _resolve_database_url(settings: Settings) -> None:
     """
     if settings.DATABASE_URL and settings.DATABASE_URL.strip():
         settings.DATABASE_URL = _validate_database_url_value(settings.DATABASE_URL)
+        return
+
+    if settings.NOVA_VE_AGENT_MODE:
+        # Agents hold no database credential. The engine is created lazily by
+        # imports shared with the controller and is never connected.
+        settings.DATABASE_URL = "postgresql+asyncpg://agent:disabled@127.0.0.1:1/disabled"
         return
 
     pw_file = settings.BASE_DATA_DIR / "db_password"

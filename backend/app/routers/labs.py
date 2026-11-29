@@ -69,6 +69,9 @@ from app.services.node_catalog_service import NodeCatalogService
 from app.services.cloud_inventory_service import SharedCloudReferenceError
 from app.services.shared_network_service import patch_violation
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
+from app.services.cluster.protocol import ClusterError
+from app.services.cluster.registry import cluster_registry
+from app.services.cluster.service import cluster_service
 from app.services.resource_quota import ResourceQuotaError, resource_quota_service
 from app.services.template_service import (
     DYNAMIPS_ETHERNET_ONLY,
@@ -120,7 +123,7 @@ def _id_exhausted_response(exc: LabIdExhaustedError) -> JSONResponse:
 
 
 NODE_FIELDS_EDITABLE_WHILE_RUNNING = {"name", "icon", "left", "top", "interface_naming_scheme"}
-NODE_FIELDS_EDITABLE_WHILE_STOPPED = {"image", "cpu", "ram", "ethernet", "console", "second_console", "delay", "extras"}
+NODE_FIELDS_EDITABLE_WHILE_STOPPED = {"image", "cpu", "ram", "ethernet", "console", "second_console", "delay", "extras", "placement_host_id"}
 NODE_FIELDS_MUTABLE = NODE_FIELDS_EDITABLE_WHILE_RUNNING | NODE_FIELDS_EDITABLE_WHILE_STOPPED | {"config"}
 NODE_CREATE_FIELDS = [
     "template",
@@ -615,7 +618,7 @@ def _build_node_payload(
         if not merged_extras.get("firstmac"):
             merged_extras["firstmac"] = _first_mac_for_node(lab_id, node_id)
 
-    return {
+    payload = {
         "id": node_id,
         "name": name,
         "type": request.type,
@@ -647,6 +650,30 @@ def _build_node_payload(
         ),
         "extras": merged_extras,
     }
+    if "placement_host_id" in provided_fields:
+        payload["placement_host_id"] = request.placement_host_id
+    return payload
+
+
+def _placement_refusal(request, node: dict | None = None, lab_id: str = "") -> dict | None:
+    """Why a requested placement cannot be saved, as an error envelope."""
+    if "placement_host_id" not in request.model_fields_set:
+        return None
+    wanted = request.placement_host_id
+    if wanted is None:
+        return None
+    if cluster_registry.loaded and wanted not in cluster_registry.hosts:
+        return ClusterError("pinned_host_unavailable", "That compute host is not enrolled.", status=400).envelope()
+    if node is not None and wanted != node.get("placement_host_id"):
+        entry = cluster_registry.get(lab_id, int(node.get("id", 0)))
+        holder = cluster_registry.target(entry) if entry else None
+        if holder and holder != wanted:
+            return ClusterError(
+                "data_pinned",
+                f"This node's disk or runtime is on {cluster_registry.host_name(holder)}. "
+                "Wipe the node before placing it elsewhere.",
+            ).envelope()
+    return None
 
 
 def _console_mode_from_create_request(request: NodeCreate | NodeBatchCreate, template) -> str:
@@ -1171,6 +1198,9 @@ async def create_node(
             "status": "fail",
             "message": console_error,
         }
+    refusal = _placement_refusal(request)
+    if refusal:
+        return refusal
 
     # #328: the id and the write come from the file as it is under the lock.
     try:
@@ -1280,7 +1310,12 @@ async def create_node_from_template(
             "message": str(exc),
         }
 
+    placement_fields = (
+        {"placement_host_id": request.placement_host_id}
+        if "placement_host_id" in request.model_fields_set else {}
+    )
     node_create = NodeCreate(
+        **placement_fields,
         name=request.name,
         type=request.template_type,
         template=request.template_key,
@@ -1797,6 +1832,9 @@ async def create_nodes_batch(
             "status": "fail",
             "message": console_error,
         }
+    refusal = _placement_refusal(request)
+    if refusal:
+        return refusal
 
     # #328: ids and the write come from the file as it is under the lock.
     try:
@@ -1991,6 +2029,10 @@ async def update_node(
                 "message": validation_error,
             }
 
+        refusal = _placement_refusal(request, node, str(data.get("id", "")))
+        if refusal:
+            return refusal
+
         new_mac = (request.extras or {}).get("firstmac")
         old_extras = node.get("extras") if isinstance(node.get("extras"), dict) else {}
         if (
@@ -2024,7 +2066,7 @@ async def update_node(
         for field, value in updates.items():
             # ``second_console: null`` is meaningful — it clears the secondary
             # console (#268). Every other field keeps the skip-None behavior.
-            if value is not None or field == "second_console":
+            if value is not None or field in ("second_console", "placement_host_id"):
                 node[field] = value
 
         if node.get("type") != "dynamips" or "ethernet" in updates:
@@ -2099,9 +2141,11 @@ async def delete_node(
     # Host teardown runs before the lock: it can take a while and does not
     # write the lab file.
     try:
-        NodeRuntimeService().wipe_node(data, node_id)
-    except NodeRuntimeError:
-        pass
+        await _lifecycle(NodeRuntimeService().wipe_node, data, node_id)
+    except NodeRuntimeError as exc:
+        # Deleting the node while another host may still run it would orphan it.
+        if cluster_registry.remote(str(data.get("id", "")), node_id) is not None:
+            return {"code": 409, "status": "fail", "reason": "host_unreachable", "message": str(exc)}
 
     # #328: remove the node from the file as it is under the lock, so edits
     # made while the node was torn down are kept.
@@ -2169,9 +2213,23 @@ async def start_node(
             async with resource_quota_service.admission(
                 db, scoped_path, str(data.get("id", "")).strip(),
             ) as quota:
-                _, cancelled = await run_mutation(
-                    lambda: NodeRuntimeService().start_node(data, node_id, quota=quota)
-                )
+                target = (data.get("nodes") or {}).get(str(node_id))
+                if isinstance(target, dict) and cluster_service.should_handle(target):
+                    placed = await cluster_service.start_node(
+                        db, data, node_id, lab_path=lab.path, quota=quota
+                    )
+                    cancelled = False
+                    if target.get("assigned_host_id") != placed["host_id"]:
+                        target["assigned_host_id"] = placed["host_id"]
+                        # #248: placement bookkeeping is not an editor change.
+                        lab.save(bump_revision=False)
+                else:
+                    placed = None
+                    _, cancelled = await run_mutation(
+                        lambda: NodeRuntimeService().start_node(data, node_id, quota=quota)
+                    )
+    except ClusterError as exc:
+        return exc.envelope()
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError as e:
@@ -2201,11 +2259,36 @@ async def start_node(
         ),
         cancelled,
     )
-    return {
+    response = {
         "code": 200,
         "status": "success",
         "message": "Node started (80049).",
     }
+    if placed:
+        response["data"] = {
+            "host_id": placed["host_id"],
+            "host_name": cluster_registry.host_name(placed["host_id"]),
+            "operation_id": placed["operation_id"],
+            "state": placed["state"],
+        }
+    return response
+
+
+async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession | None = None) -> None:
+    """Run a stop or wipe; another host's reply is awaited off the event loop."""
+    lab_id = str(data.get("id", ""))
+    node = (data.get("nodes") or {}).get(str(node_id)) or {}
+    if node.get("assigned_host_id") and db is not None:
+        await cluster_service.load_if_assigned(db, data, node_id)
+    if cluster_registry.remote(lab_id, node_id) is None:
+        operation(data, node_id)
+    else:
+        try:
+            await run_mutation(lambda: operation(data, node_id))
+        finally:
+            await cluster_service.announce(lab_id, node_id)
+    if db is not None and cluster_registry.dirty:
+        await cluster_service.flush(db)
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/stop", dependencies=[LAB_ACCESS])
@@ -2213,11 +2296,14 @@ async def stop_node(
     lab_path: str,
     node_id: int,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
-        NodeRuntimeService().stop_node(data, node_id)
+        await _lifecycle(NodeRuntimeService().stop_node, data, node_id, db)
+    except ClusterError as exc:
+        return exc.envelope()
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -2361,11 +2447,14 @@ async def wipe_node(
     lab_path: str,
     node_id: int,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
-        NodeRuntimeService().wipe_node(data, node_id)
+        await _lifecycle(NodeRuntimeService().wipe_node, data, node_id, db)
+    except ClusterError as exc:
+        return exc.envelope()
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:

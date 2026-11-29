@@ -157,6 +157,9 @@ class NodeCreate(BaseModel):
     top: int = 0
     icon: Optional[str] = None
     extras: Dict[str, Any] = Field(default_factory=dict)
+    # #436: omitted keeps the node on the controller's host, explicit null
+    # places it automatically, a host id pins it.
+    placement_host_id: Optional[str] = Field(default=None, max_length=36)
     interface_naming_scheme: Optional[str] = None
 
     @model_validator(mode='after')
@@ -190,6 +193,7 @@ class NodeFromTemplate(BaseModel):
     left: int = 0
     top: int = 0
     extras: Dict[str, Any] = Field(default_factory=dict)
+    placement_host_id: Optional[str] = Field(default=None, max_length=36)
 
     @model_validator(mode='after')
     def _check_console_mode(self):
@@ -241,6 +245,9 @@ class NodeBatchCreate(BaseModel):
     top: int = 0
     icon: Optional[str] = None
     extras: Dict[str, Any] = Field(default_factory=dict)
+    # #436: omitted keeps the node on the controller's host, explicit null
+    # places it automatically, a host id pins it.
+    placement_host_id: Optional[str] = Field(default=None, max_length=36)
     interface_naming_scheme: Optional[str] = None
 
     @model_validator(mode='after')
@@ -273,4 +280,5 @@ class NodeUpdate(BaseModel):
     icon: Optional[str] = None
     config: Optional[str] = None
     extras: Optional[Dict[str, Any]] = None
+    placement_host_id: Optional[str] = Field(default=None, max_length=36)
     interface_naming_scheme: Optional[str] = None

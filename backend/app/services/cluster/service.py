@@ -1,0 +1,1038 @@
+# Copyright (c) 2026 Fahad Yousuf
+# SPDX-License-Identifier: Apache-2.0
+
+"""Controller orchestration: enrollment, placement, dispatch, reconciliation (#436).
+
+Invariants:
+
+* a reservation is committed to the database before anything is sent to a host;
+* an unanswered request leaves the node ``unknown`` and releases nothing;
+* a second copy is started only after the owning host proves the first stopped;
+* a node with writable state stays on the host that holds it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import re
+import secrets
+import shlex
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.database import async_session_maker
+from app.models.cluster import (
+    ClusterEnrollment,
+    ClusterHost,
+    ClusterNetworkRecord,
+    ClusterPlacement,
+)
+from app.services import audit_service
+from app.services.async_utils import wait_for_mutation
+from app.services.cluster import artifacts, hosts as host_rules, networks
+from app.services.cluster.agent_client import LocalAgent
+from app.services.cluster.protocol import (
+    ACTIVE_STATES,
+    HOST_LIMIT,
+    ClusterError,
+    HostUnreachable,
+    enrollment_proof,
+    token_key,
+)
+from app.services.cluster.registry import cluster_registry
+from app.services.host_net import HostNetError
+from app.services.lab_paths import find_runtime_lab_path
+from app.services.lab_service import LabService
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
+from app.services.ws_hub import ws_hub
+
+_logger = logging.getLogger("nova-ve.cluster")
+
+_PLACEMENT_FIELDS = (
+    "lab_path", "owner", "host_id", "data_host_id", "state", "kind", "cpu", "ram_mb",
+    "operation_id", "revision", "link_digest", "error", "networks",
+)
+_HOSTNAME = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9]([A-Za-z0-9-]{0,62})(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}))*")
+_INTERFACE = re.compile(r"[A-Za-z0-9_.@-]{0,15}")
+# A reservation this old with no record on its host never arrived there.
+_UNSEEN_OPERATION_GRACE_S = 60
+# Periodic network re-convergence, in poll cycles.
+_NETWORK_EVERY = 12
+
+
+def link_digest(lab: dict[str, Any], node_id: int) -> str:
+    """Identity of a node's declared attachments."""
+    ends = []
+    for network_id in sorted(networks.node_network_ids(lab, node_id)):
+        network = lab["networks"][str(network_id)]
+        ends.append([network_id, networks.network_uid(str(lab["id"]), network_id, network)[0]])
+    links = sorted(
+        json.dumps([link.get("from"), link.get("to")], sort_keys=True)
+        for link in lab.get("links") or []
+        if any(
+            int((end or {}).get("node_id", -1)) == int(node_id)
+            for end in (link.get("from"), link.get("to"))
+        )
+    )
+    return hashlib.sha256(json.dumps([ends, links]).encode()).hexdigest()
+
+
+class ClusterService:
+    def __init__(self) -> None:
+        self._loop = None
+        self._locks: dict[tuple, asyncio.Lock] = {}
+        self._task: asyncio.Task | None = None
+        self._cycle = 0
+        self._lab_stamps: dict[str, int] = {}
+
+    def _lock(self, *key: Any) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if loop is not self._loop:
+            self._loop, self._locks = loop, {}
+        return self._locks.setdefault(key, asyncio.Lock())
+
+    # -- state -----------------------------------------------------------
+
+    async def load(self, db: AsyncSession) -> None:
+        """Fill the registry mirror from the database (idempotent)."""
+        async with self._lock("load"):
+            if cluster_registry.loaded:
+                return
+            for row in (await db.execute(select(ClusterHost))).scalars().all():
+                self._mirror_host(row)
+            for row in (await db.execute(select(ClusterPlacement))).scalars().all():
+                entry = {field: getattr(row, field) for field in _PLACEMENT_FIELDS}
+                entry.update(lab_id=row.lab_id, node_id=row.node_id)
+                cluster_registry.put(entry, dirty=False)
+            cluster_registry.loaded = True
+            await db.rollback()
+
+    async def load_if_assigned(self, db: AsyncSession, lab: dict[str, Any], node_id: int) -> None:
+        """Load cluster state before routing a node that was cluster-placed."""
+        node = (lab.get("nodes") or {}).get(str(node_id)) or {}
+        if node.get("assigned_host_id") and not cluster_registry.loaded:
+            await self.load(db)
+
+    async def announce(self, lab_id: str, node_id: int) -> None:
+        """Publish the current placement after a synchronous lifecycle request."""
+        entry = cluster_registry.get(lab_id, node_id)
+        if entry:
+            await self._publish(entry, message=entry.get("error"))
+
+    @staticmethod
+    def _mirror_host(row: ClusterHost) -> None:
+        previous = cluster_registry.hosts.get(row.id) or {}
+        cluster_registry.hosts[row.id] = {
+            "id": row.id, "name": row.name, "is_local": row.is_local, "address": row.address,
+            "port": row.port, "tunnel_port": row.tunnel_port,
+            "underlay_interface": row.underlay_interface, "drained": row.drained,
+            "last_seen": row.last_seen, "last_error": row.last_error,
+            "report": dict(row.report or {}), "checks": list(row.checks or []),
+            "inventory": previous.get("inventory") or [],
+        }
+        if row.is_local:
+            cluster_registry.local_id = row.id
+
+    async def flush(self, db: AsyncSession) -> None:
+        """Write changes made on synchronous paths to the database."""
+        async with self._lock("flush"):
+            await self._flush(db)
+
+    async def _flush(self, db: AsyncSession) -> None:
+        with cluster_registry.lock:
+            dirty = list(cluster_registry.dirty)
+            cluster_registry.dirty.clear()
+            entries = [copy.deepcopy(cluster_registry.placements[key]) for key in dirty]
+        if not entries:
+            return
+        try:
+            for entry in entries:
+                row = await db.get(ClusterPlacement, (entry["lab_id"], entry["node_id"]))
+                if row is None:
+                    row = ClusterPlacement(lab_id=entry["lab_id"], node_id=entry["node_id"])
+                    db.add(row)
+                defaults = {"lab_path": "", "kind": "", "link_digest": "", "networks": [], "revision": 1}
+                for field in _PLACEMENT_FIELDS:
+                    value = entry.get(field)
+                    setattr(row, field, defaults.get(field) if value is None else value)
+                row.updated_at = int(time.time())
+            await db.commit()
+        except BaseException:
+            with cluster_registry.lock:
+                cluster_registry.dirty.update(dirty)
+            await db.rollback()
+            raise
+
+    async def ensure_local_host(self, db: AsyncSession) -> str:
+        await self.load(db)
+        async with self._lock("local"):
+            if cluster_registry.local_id is None:
+                import socket
+
+                row = ClusterHost(
+                    id=str(uuid.uuid4()), name=socket.gethostname()[:128], is_local=True,
+                    address="", port=0, tunnel_port=0, underlay_interface="", drained=False,
+                    created_at=int(time.time()), report={}, checks=[],
+                )
+                db.add(row)
+                await db.commit()
+                self._mirror_host(row)
+        if not cluster_registry.hosts[cluster_registry.local_id].get("report"):
+            await self.refresh_host(db, cluster_registry.local_id)
+        return cluster_registry.local_id
+
+    # -- enrollment ------------------------------------------------------
+
+    @staticmethod
+    def _limit_error() -> ClusterError:
+        return ClusterError(
+            "host_limit",
+            f"This release supports at most {HOST_LIMIT} compute hosts, including the controller. "
+            "Remove a host or a pending enrollment first.",
+        )
+
+    async def create_enrollment(
+        self, db: AsyncSession, *, actor: str, name: str, controller_url: str,
+    ) -> dict[str, Any]:
+        await self.ensure_local_host(db)
+        settings = get_settings()
+        url = (settings.CLUSTER_CONTROLLER_URL.strip() or controller_url).rstrip("/")
+        async with self._lock("enroll"):
+            now = int(time.time())
+            # An unused, unexpired command holds one of the release's slots.
+            pending = (await db.execute(
+                select(ClusterEnrollment.id).where(
+                    ClusterEnrollment.used_at.is_(None), ClusterEnrollment.expires_at > now
+                )
+            )).scalars().all()
+            if len(cluster_registry.hosts) + len(pending) >= HOST_LIMIT:
+                raise self._limit_error()
+            token_id, secret = secrets.token_hex(8), secrets.token_urlsafe(32)
+            expires = now + settings.CLUSTER_ENROLLMENT_TTL_SECONDS
+            db.add(ClusterEnrollment(
+                id=token_id, token_hash=token_key(secret), name=name[:128], created_by=actor,
+                created_at=now, expires_at=expires,
+            ))
+            await db.commit()
+        pki = cluster_registry.pki()
+        from app.services.cluster.pki import fingerprint
+
+        ca_fingerprint = await asyncio.to_thread(lambda: fingerprint(pki.ca_pem()))
+        command = shlex.join([
+            "sudo", "./deploy/scripts/install-agent.sh", "--controller", url,
+            "--token", f"{token_id}.{secret}", "--ca-fingerprint", ca_fingerprint,
+        ])
+        await audit_service.record(
+            "cluster.enrollment_create", actor=actor, target_type="cluster_enrollment",
+            target_id=token_id, target_name=name or None, detail={"expires_at": expires},
+        )
+        return {
+            "enrollment_id": token_id, "command": command, "expires_at": expires,
+            "ca_fingerprint": ca_fingerprint,
+        }
+
+    async def complete_enrollment(self, db: AsyncSession, request: dict[str, Any]) -> dict[str, Any]:
+        await self.ensure_local_host(db)
+        proof = str(request.pop("proof", ""))
+        invalid = ClusterError("enrollment_token_invalid", "The enrollment token is not valid.", status=403)
+        async with self._lock("enroll"):
+            row = await db.get(ClusterEnrollment, str(request.get("token_id", "")))
+            # Verify possession of the secret before revealing anything about it.
+            if row is None or not hmac.compare_digest(proof, enrollment_proof(row.token_hash, request)):
+                raise invalid
+            now = int(time.time())
+            if row.used_at is not None:
+                raise ClusterError(
+                    "enrollment_token_used", "This enrollment token was already used.", status=403
+                )
+            if row.expires_at <= now:
+                raise ClusterError(
+                    "enrollment_token_expired",
+                    "This enrollment token has expired. Generate a new command.", status=403,
+                )
+            if len(cluster_registry.hosts) >= HOST_LIMIT:
+                raise self._limit_error()
+            address = str(request.get("address") or "").strip()
+            try:
+                parsed = ipaddress.ip_address(address)
+                usable = not (parsed.is_unspecified or parsed.is_multicast)
+            except ValueError:
+                usable = bool(_HOSTNAME.fullmatch(address))
+            ports = [request.get("port"), request.get("tunnel_port")]
+            interface = str(request.get("underlay_interface") or "")
+            if (
+                not usable or not _INTERFACE.fullmatch(interface)
+                or any(type(p) is not int or not 0 < p < 65536 for p in ports) or ports[0] == ports[1]
+            ):
+                raise ClusterError("invalid_request", "The agent address or ports are invalid.", status=400)
+            if any(
+                h["address"] == address and h["port"] == ports[0] for h in cluster_registry.hosts.values()
+            ):
+                raise ClusterError("host_exists", "A host with this address is already enrolled.")
+            host_id = str(uuid.uuid4())
+            pki = cluster_registry.pki()
+            try:
+                certificate = await asyncio.to_thread(
+                    pki.sign_agent, str(request.get("csr", "")).encode(), host_id
+                )
+            except ValueError as exc:
+                raise ClusterError("invalid_request", "Invalid certificate request.", status=400) from exc
+            claimed = await db.execute(
+                update(ClusterEnrollment)
+                .where(ClusterEnrollment.id == row.id, ClusterEnrollment.used_at.is_(None))
+                .values(used_at=now, host_id=host_id)
+            )
+            if claimed.rowcount != 1:
+                await db.rollback()
+                raise ClusterError("enrollment_token_used", "This enrollment token was already used.", status=403)
+            host = ClusterHost(
+                id=host_id, name=(row.name or str(request.get("name") or address))[:128],
+                is_local=False, address=address, port=ports[0], tunnel_port=ports[1],
+                underlay_interface=interface, drained=False, created_at=now, report={},
+                checks=[{"id": "identity", "state": "ok", "message": "Enrollment token verified."},
+                        {"id": "runtime", "state": "pending", "message": "Waiting for the agent."},
+                        {"id": "overlay", "state": "pending", "message": "Waiting for the agent."},
+                        {"id": "ready", "state": "pending", "message": "Waiting for the agent."}],
+            )
+            actor, host_name = row.created_by, host.name
+            db.add(host)
+            await db.commit()
+            self._mirror_host(host)
+        await audit_service.record(
+            "cluster.host_enroll", actor=actor, target_type="cluster_host",
+            target_id=host_id, target_name=host_name, detail={"address": address},
+        )
+        return {
+            "host_id": host_id, "certificate": certificate.decode(),
+            "ca_certificate": (await asyncio.to_thread(pki.ca_pem)).decode(),
+        }
+
+    # -- health ----------------------------------------------------------
+
+    @staticmethod
+    def _checks(host: dict[str, Any], report: dict[str, Any] | None, error: str | None) -> list[dict]:
+        name = host["name"]
+
+        def check(check_id: str, ok: bool, message: str) -> dict:
+            return {"id": check_id, "state": "ok" if ok else "failed", "message": message}
+
+        if report is None:
+            return [
+                check("identity", False, f"{name}: {error}"),
+                {"id": "runtime", "state": "pending", "message": "Waiting for the agent."},
+                {"id": "overlay", "state": "pending", "message": "Waiting for the agent."},
+                check("ready", False, f"{name}: the host is not reachable."),
+            ]
+        capabilities = report.get("capabilities") or {}
+        found = sorted(k for k, v in (capabilities.get("runtimes") or {}).items() if v)
+        runtime_ok = bool(found) or bool(host["is_local"])
+        overlay_ok = bool(capabilities.get("overlay")) or bool(host["is_local"])
+        return [
+            check("identity", True, "Mutually authenticated." if not host["is_local"] else "Local host."),
+            check("runtime", runtime_ok,
+                  f"Available: {', '.join(found)}." if found else f"{name}: no runtime was found."),
+            check("overlay", overlay_ok,
+                  "Overlay networking supported." if capabilities.get("overlay")
+                  else f"{name}: overlay networking is not supported."),
+            check("ready", runtime_ok and overlay_ok,
+                  "Ready." if runtime_ok and overlay_ok else f"{name}: resolve the failed checks and retry."),
+        ]
+
+    async def refresh_host(self, db: AsyncSession, host_id: str) -> None:
+        """Sample one host and reconcile the placements it owns."""
+        host = cluster_registry.hosts.get(host_id)
+        if host is None:
+            return
+        with cluster_registry.lock:
+            before = {
+                key: entry["revision"] for key, entry in cluster_registry.placements.items()
+                if entry["host_id"] == host_id
+            }
+        try:
+            agent = cluster_registry.agent(host_id)
+            report = await asyncio.to_thread(agent.status)
+            interfaces = report.pop("interfaces", {})
+            inventory = await asyncio.to_thread(agent.inventory)
+            report["interfaces"] = interfaces
+            error = None
+        except ClusterError as exc:
+            report, inventory, error = None, None, exc.message
+        except Exception as exc:  # noqa: BLE001 - one host must not stop the cycle
+            _logger.exception("sampling host %s failed", host_id)
+            report, inventory, error = None, None, type(exc).__name__
+        row = await db.get(ClusterHost, host_id)
+        if row is None:
+            return
+        row.checks = self._checks(host, report, error)
+        row.last_error = error
+        if report is not None:
+            row.report = report
+            row.last_seen = int(time.time())
+        await db.commit()
+        self._mirror_host(row)
+        cluster_registry.hosts[host_id]["inventory"] = inventory or []
+        if report is None:
+            # Last sample is kept for display; it is stale, and says so.
+            cluster_registry.hosts[host_id]["last_seen"] = None
+            await self._mark_unreachable(db, host_id)
+        else:
+            await self._reconcile_host(db, host_id, inventory, before)
+
+    async def _publish(self, entry: dict[str, Any], **extra: Any) -> None:
+        if not entry.get("lab_path"):
+            return
+        await ws_hub.publish(entry["lab_path"], "node_runtime", {
+            "node_id": entry["node_id"], "host_id": entry["host_id"],
+            "operation_id": entry["operation_id"], "state": entry["state"], **extra,
+        })
+
+    async def _set(self, db: AsyncSession, key: tuple, **changes: Any) -> dict[str, Any]:
+        previous = cluster_registry.get(*key)
+        entry = cluster_registry.update(key, **changes)
+        await self.flush(db)
+        if previous["state"] != entry["state"]:
+            await self._publish(entry, message=entry.get("error"))
+        return entry
+
+    async def _mark_unreachable(self, db: AsyncSession, host_id: str) -> None:
+        for entry in list(cluster_registry.placements.values()):
+            if entry["host_id"] == host_id and entry["state"] == "running":
+                await self._set(
+                    db, (entry["lab_id"], entry["node_id"]), state="unknown",
+                    error="The compute host stopped answering.",
+                )
+
+    async def _reconcile_host(
+        self, db: AsyncSession, host_id: str, inventory: list[dict], before: dict,
+    ) -> None:
+        observed = {(item["lab_id"], item["node_id"]): item for item in inventory}
+        local = host_id == cluster_registry.local_id
+        for key, revision in before.items():
+            lock = self._lock("node", *key)
+            if lock.locked():
+                continue
+            async with lock:
+                entry = cluster_registry.get(*key)
+                # Anything that changed since sampling began is newer than the sample.
+                if entry is None or entry["revision"] != revision or entry["host_id"] != host_id:
+                    continue
+                item = observed.get(key) or {"running": False}
+                if item.get("running") is True:
+                    changes = {
+                        "state": "running", "error": None, "data_host_id": host_id,
+                    }
+                    cluster_registry.update(
+                        key, generation=item.get("generation"), metrics=item.get("metrics") or {}
+                    )
+                    if entry["state"] != "running" or entry.get("data_host_id") != host_id:
+                        await self._set(db, key, **changes)
+                    continue
+                if item.get("running") is None or entry["state"] not in ACTIVE_STATES:
+                    continue
+                if entry["state"] in ("reserved", "unknown"):
+                    try:
+                        operation = await asyncio.to_thread(
+                            cluster_registry.agent(host_id).operation, entry["operation_id"]
+                        )
+                    except ClusterError:
+                        continue
+                    state = operation.get("state")
+                    if state == "running":
+                        continue
+                    age = time.time() - float(entry.get("reserved_at") or 0)
+                    if state == "unknown" and age < _UNSEEN_OPERATION_GRACE_S:
+                        continue
+                    if state in ("unknown", "interrupted"):
+                        # Fence the old request so a delayed copy cannot start.
+                        try:
+                            await asyncio.to_thread(self._fence, host_id, entry)
+                        except ClusterError:
+                            continue
+                    new_state = "stopped" if state == "succeeded" else "failed"
+                    await self._set(
+                        db, key, state=new_state, networks=[],
+                        revision=cluster_registry.get(*key)["revision"],
+                        error=operation.get("error") or "The start did not complete.",
+                    )
+                else:
+                    await self._set(db, key, state="stopped", networks=[], error=None)
+        if local:
+            return
+        # Runtimes the controller has no row for (for example after a restore).
+        for key, item in observed.items():
+            if item.get("running") and cluster_registry.get(*key) is None:
+                await self._adopt(db, host_id, key, item)
+
+    def _fence(self, host_id: str, entry: dict[str, Any]) -> None:
+        """Make the host reject the unfinished request, and confirm it is stopped."""
+        revision = int(entry["revision"]) + 1
+        cluster_registry.update((entry["lab_id"], entry["node_id"]), revision=revision)
+        result = cluster_registry.agent(host_id).execute({
+            "operation_id": str(uuid.uuid4()), "action": "stop", "revision": revision,
+            "node_id": entry["node_id"],
+            "lab": {"id": entry["lab_id"], "nodes": {str(entry["node_id"]): {
+                "id": entry["node_id"], "type": entry.get("kind") or "qemu"}}},
+        })
+        if result.get("running") is not False:
+            raise ClusterError("operation_pending", "The node could not be confirmed stopped.")
+
+    async def _adopt(self, db: AsyncSession, host_id: str, key: tuple, item: dict) -> None:
+        path = await find_runtime_lab_path(get_settings().LABS_DIR, key[0])
+        if not path:
+            return
+        data = await asyncio.to_thread(LabService.read_lab_json_static, path)
+        node = (data.get("nodes") or {}).get(str(key[1]))
+        if not node:
+            return
+        cpu, ram = NodeRuntimeService().node_quota_resources(node)
+        entry = {
+            "lab_id": key[0], "node_id": key[1], "lab_path": path, "owner": None,
+            "host_id": host_id, "data_host_id": host_id, "state": "running",
+            "kind": item.get("kind") or node.get("type") or "", "cpu": cpu, "ram_mb": ram,
+            "operation_id": str(uuid.uuid4()), "revision": 1, "link_digest": "", "error": None,
+            "networks": [], "generation": item.get("generation"),
+        }
+        cluster_registry.put(entry)
+        await self.flush(db)
+
+    # -- placement -------------------------------------------------------
+
+    def should_handle(self, node: dict[str, Any]) -> bool:
+        """Whether a start must go through cluster placement.
+
+        A standalone installation keeps its existing start path.
+        """
+        return bool(
+            cluster_registry.enabled
+            or node.get("placement_host_id")
+            or node.get("assigned_host_id")
+        )
+
+    async def _agent_has_image(self, host_id: str, node: dict[str, Any]) -> dict[str, Any]:
+        try:
+            agent = cluster_registry.agent(host_id)
+            return await asyncio.to_thread(agent.resolve_image, node)
+        except ClusterError:
+            return {"present": False}
+
+    async def _choose_host(
+        self, db: AsyncSession, node: dict[str, Any], key: tuple, *, pinned: str | None,
+        data_host: str | None, cpu, ram, network_list: list[dict],
+    ) -> str:
+        kind = str(node.get("type") or "")
+        required = data_host or pinned
+        if required and required not in cluster_registry.hosts:
+            raise ClusterError(
+                "pinned_host_unavailable", "The node's assigned compute host is no longer enrolled."
+            )
+        candidates = [required] if required else sorted(cluster_registry.hosts)
+        for host_id in candidates:
+            if host_rules.is_stale(cluster_registry.hosts[host_id]):
+                await self.refresh_host(db, host_id)
+        local = cluster_registry.local_id
+        local_image = await self._agent_has_image(local, node)
+        eligible, refusals = [], []
+        for host_id in candidates:
+            host = cluster_registry.hosts[host_id]
+            reasons = host_rules.ineligibility(
+                host, kind=kind, cpu=cpu, ram_mb=ram, exclude=key
+            )
+            if host_id != local and any(networks.host_bound(n) for n in network_list):
+                reasons.append({
+                    "reason": "network_unavailable",
+                    "message": f"{host['name']}: the node uses a network bound to the controller host.",
+                })
+            if not reasons:
+                image = local_image if host_id == local else await self._agent_has_image(host_id, node)
+                if not image.get("present") and not local_image.get("present"):
+                    reasons.append({
+                        "reason": "missing_image",
+                        "message": f"{host['name']}: image {node.get('image')!r} is not available.",
+                    })
+                else:
+                    eligible.append((host_rules.rank_key(host, bool(image.get("present"))), host_id))
+            refusals.extend(reasons)
+        if eligible:
+            return min(eligible)[1]
+        if data_host:
+            raise ClusterError(
+                refusals[0]["reason"],
+                f"This node's disk is on {cluster_registry.host_name(data_host)} and cannot move. "
+                + " ".join(r["message"] for r in refusals),
+                data={"reasons": refusals},
+            )
+        if pinned:
+            raise ClusterError(
+                "pinned_host_unavailable", " ".join(r["message"] for r in refusals),
+                data={"reasons": refusals},
+            )
+        distinct = {r["reason"] for r in refusals}
+        raise ClusterError(
+            distinct.pop() if len(distinct) == 1 else "no_eligible_host",
+            "No eligible compute host. " + " ".join(r["message"] for r in refusals),
+            data={"reasons": refusals},
+        )
+
+    def _network_guests(self, current: tuple):
+        """Hosts that already have guests on a network."""
+
+        def guests_for(uid: str, lab: dict[str, Any], network_id: int) -> set[str]:
+            found = set()
+            with cluster_registry.lock:
+                for key, entry in cluster_registry.placements.items():
+                    if key != current and entry["state"] in ACTIVE_STATES and uid in (entry.get("networks") or []):
+                        found.add(entry["host_id"])
+            # Local nodes started without placement are on this host.
+            lab_id = str(lab["id"])
+            runtime = NodeRuntimeService()
+            for node_id in (lab.get("nodes") or {}):
+                key = (lab_id, int(node_id))
+                if key == current or cluster_registry.get(*key):
+                    continue
+                if network_id in networks.node_network_ids(lab, int(node_id)) and runtime.is_node_running(*key):
+                    found.add(cluster_registry.local_id)
+            return found
+
+        return guests_for
+
+    async def _transfer(self, host_id: str, node: dict[str, Any], publish) -> None:
+        """Copy the node's immutable inputs to a remote host."""
+        if host_id == cluster_registry.local_id:
+            return
+        agent = cluster_registry.agent(host_id)
+        name = cluster_registry.host_name(host_id)
+        kind = str(node.get("type") or "")
+
+        def send() -> None:
+            templates = artifacts.manifest(("templates", p) for p in artifacts.template_files(node))
+            agent.sync_artifacts(templates)
+            if kind == "docker":
+                reference = str(node.get("image") or "")
+                source = artifacts.docker_image_id(reference)
+                present = agent.resolve_image(node)
+                if source is None:
+                    if present.get("present"):
+                        return
+                    raise ClusterError("missing_image", f"Docker image {reference!r} is not available.")
+                if present.get("docker_id") == source:
+                    return
+                if present.get("present"):
+                    raise ClusterError(
+                        "image_conflict", f"{name} holds a different image tagged {reference!r}."
+                    )
+                with artifacts.docker_save(reference) as handle:
+                    agent.send_docker_image(handle)
+                return
+            files = artifacts.image_files(node)
+            if files:
+                agent.sync_artifacts(artifacts.manifest(("images", p) for p in files))
+            elif not agent.resolve_image(node).get("present"):
+                raise ClusterError("missing_image", f"Image {node.get('image')!r} is not available.")
+
+        await publish(progress="images", message=f"Preparing images on {name}.")
+        await asyncio.to_thread(send)
+
+    async def start_node(
+        self, db: AsyncSession, lab: dict[str, Any], node_id: int, *, lab_path: str, quota: Any,
+    ) -> dict[str, Any]:
+        """Place and start one node. Safe to repeat; finishes once begun."""
+        task = asyncio.ensure_future(self._start_node(db, lab, node_id, lab_path=lab_path, quota=quota))
+        entry, cancelled = await wait_for_mutation(task)
+        if cancelled:
+            raise asyncio.CancelledError
+        return entry
+
+    async def _start_node(
+        self, db: AsyncSession, lab: dict[str, Any], node_id: int, *, lab_path: str, quota: Any,
+    ) -> dict[str, Any]:
+        local = await self.ensure_local_host(db)
+        await self.flush(db)
+        lab_id = str(lab.get("id") or "")
+        key = (lab_id, int(node_id))
+        node = (lab.get("nodes") or {}).get(str(node_id))
+        if not isinstance(node, dict):
+            raise ClusterError("node_missing", "Node does not exist.", status=404)
+        runtime = NodeRuntimeService()
+        async with self._lock("node", *key):
+            entry = cluster_registry.get(*key)
+            resume = None
+            if entry and entry["state"] in ACTIVE_STATES:
+                resume = await self._resolve_active(db, key, entry)
+                entry = cluster_registry.get(*key)
+                if entry["state"] == "running":
+                    return entry
+            local_running = runtime.is_node_running(*key)
+            data_host = (entry or {}).get("data_host_id")
+            if data_host is None and (local_running or runtime._work_dir(*key).exists()):
+                data_host = local
+            pinned = node.get("placement_host_id")
+            if "placement_host_id" not in node and data_host is None:
+                # Existing and legacy nodes stay on the controller's host.
+                pinned = local
+            if data_host and pinned and pinned != data_host:
+                raise ClusterError(
+                    "data_pinned",
+                    f"This node's disk is on {cluster_registry.host_name(data_host)}. Reassignment "
+                    "is disabled; wipe the node to place it elsewhere.",
+                )
+            cpu, ram = runtime.node_quota_resources(node, quota=quota)
+            network_list = [
+                lab["networks"][str(i)] for i in sorted(networks.node_network_ids(lab, node_id))
+            ]
+            async with self._lock("admission"):
+                if resume:
+                    target = resume["host_id"]
+                    operation_id, revision = resume["operation_id"], resume["revision"]
+                else:
+                    if local_running:
+                        target = local
+                    else:
+                        target = await self._choose_host(
+                            db, node, key, pinned=pinned, data_host=data_host, cpu=cpu, ram=ram,
+                            network_list=network_list,
+                        )
+                        if quota is not None:
+                            try:
+                                runtime._enforce_node_quota(quota, cpu, ram)
+                            except NodeRuntimeError as exc:
+                                raise ClusterError("quota_exceeded", str(exc), status=400) from exc
+                    operation_id = str(uuid.uuid4())
+                    revision = int((entry or {}).get("revision") or 0) + 1
+                cluster_registry.put({
+                    "lab_id": lab_id, "node_id": int(node_id), "lab_path": lab_path,
+                    "owner": getattr(quota, "owner", None) or (entry or {}).get("owner"),
+                    "host_id": target, "data_host_id": data_host, "state": "reserved",
+                    "kind": str(node.get("type") or ""), "cpu": cpu, "ram_mb": ram,
+                    "operation_id": operation_id, "revision": revision, "link_digest": "",
+                    "error": None, "networks": [], "reserved_at": time.time(),
+                })
+                await self.flush(db)
+
+            async def publish(**extra: Any) -> None:
+                await self._publish(cluster_registry.get(*key), **extra)
+
+            await publish(message=f"Assigned to {cluster_registry.host_name(target)}.")
+            request_lab = copy.deepcopy(lab)
+            request_lab["nodes"][str(node_id)]["assigned_host_id"] = target
+            try:
+                prepared, attached = await networks.ensure_for_node(
+                    db, request_lab, node_id, target, self._network_guests(key)
+                ) if cluster_registry.enabled else (request_lab, [])
+                cluster_registry.update(key, networks=attached)
+                await self._transfer(target, node, publish)
+            except BaseException as exc:
+                # Nothing was sent to start, so the reservation is safe to release
+                # unless an earlier attempt may still be on the host.
+                message = getattr(exc, "message", None) or str(exc)
+                await self._set(db, key, state="unknown" if resume else "failed", error=message, networks=[])
+                if isinstance(exc, (OSError, HostNetError)):
+                    raise ClusterError("operation_failed", message, status=400) from exc
+                raise
+            cluster_registry.update(key, data_host_id=target)
+            await self.flush(db)
+            try:
+                result = await asyncio.to_thread(
+                    cluster_registry.agent(target).execute,
+                    {"operation_id": operation_id, "action": "start", "revision": revision,
+                     "lab": prepared, "node_id": int(node_id)},
+                )
+            except HostUnreachable as exc:
+                await self._set(db, key, state="unknown", error=exc.message)
+                raise ClusterError(
+                    "operation_pending",
+                    f"{cluster_registry.host_name(target)} did not confirm the start. The reservation "
+                    "is kept; retry to resume the same operation.", status=503,
+                ) from exc
+            except ClusterError as exc:
+                if exc.reason == "operation_pending":
+                    raise
+                await self._set(db, key, state="failed", error=exc.message, data_host_id=data_host, networks=[])
+                raise
+            if cluster_registry.get(*key)["revision"] != revision:
+                # A stop or wipe was accepted while this start was in flight.
+                await self.flush(db)
+                raise ClusterError("operation_superseded", "A newer operation replaced this start.")
+            if result.get("state") != "succeeded" or result.get("running") is False:
+                if result.get("running") is not False and result.get("running") is not None:
+                    await self._set(db, key, state="running", error=result.get("error"))
+                else:
+                    await self._set(
+                        db, key,
+                        state="failed" if result.get("running") is False else "unknown",
+                        error=result.get("error"),
+                        data_host_id=target if result.get("has_data") else data_host,
+                        networks=[] if result.get("running") is False else attached,
+                    )
+                raise ClusterError(
+                    result.get("reason") or "operation_failed",
+                    f"{cluster_registry.host_name(target)}: {result.get('error') or 'start failed'}",
+                    status=400,
+                )
+            cluster_registry.update(key, reserved_at=None)
+            return await self._set(
+                db, key, state="running", error=None, link_digest=link_digest(lab, node_id),
+                data_host_id=target if result.get("has_data") else data_host,
+            )
+
+    async def _resolve_active(self, db: AsyncSession, key: tuple, entry: dict) -> dict | None:
+        """Learn the truth about an unfinished placement.
+
+        Returns the entry when its operation must be resumed on the same host.
+        """
+        host_id = entry["host_id"]
+        name = cluster_registry.host_name(host_id)
+        try:
+            agent = cluster_registry.agent(host_id)
+            inventory = await asyncio.to_thread(agent.inventory)
+            operation = await asyncio.to_thread(agent.operation, entry["operation_id"])
+        except HostUnreachable as exc:
+            await self._set(db, key, state="unknown", error=exc.message)
+            raise ClusterError(
+                "host_unknown_state",
+                f"{name} is unreachable, so this node may still be running there. A second copy "
+                "will not be started.", status=503,
+            ) from exc
+        item = next((i for i in inventory if (i["lab_id"], i["node_id"]) == key), {"running": False})
+        if item.get("running") is True:
+            await self._set(db, key, state="running", error=None, data_host_id=host_id)
+            return None
+        if item.get("running") is None:
+            raise ClusterError("host_unknown_state", f"{name} cannot determine the node's state.")
+        if operation.get("state") == "running":
+            raise ClusterError("operation_pending", f"The start is still running on {name}.")
+        if operation.get("state") in ("unknown", "interrupted"):
+            return entry
+        # Proven stopped with a finished operation: a new attempt is safe.
+        await self._set(db, key, state="stopped", networks=[], error=operation.get("error"))
+        return None
+
+    # -- convergence -----------------------------------------------------
+
+    async def sync_lab(self, db: AsyncSession, lab_path: str) -> None:
+        """Apply link and network edits to nodes managed on any host."""
+        if not cluster_registry.enabled:
+            return
+        try:
+            lab = await asyncio.to_thread(LabService.read_lab_json_static, lab_path)
+        except (OSError, ValueError):
+            return
+        lab_id = str(lab.get("id"))
+        with cluster_registry.lock:
+            keys = [
+                key for key, e in cluster_registry.placements.items()
+                if key[0] == lab_id and e["state"] == "running"
+            ]
+        for key in keys:
+            async with self._lock("node", *key):
+                entry = cluster_registry.get(*key)
+                if not entry or entry["state"] != "running" or str(key[1]) not in (lab.get("nodes") or {}):
+                    continue
+                digest = link_digest(lab, key[1])
+                if digest == entry.get("link_digest"):
+                    continue
+                try:
+                    prepared, attached = await networks.ensure_for_node(
+                        db, lab, key[1], entry["host_id"], self._network_guests(key)
+                    )
+                    cluster_registry.update(key, networks=attached)
+                    if entry["host_id"] != cluster_registry.local_id:
+                        await asyncio.to_thread(
+                            cluster_registry.run_operation, "reconcile_links", prepared,
+                            cluster_registry.get(*key),
+                        )
+                    cluster_registry.update(key, link_digest=digest, error=None)
+                except ClusterError as exc:
+                    cluster_registry.update(key, error=exc.message)
+                    await self._publish(cluster_registry.get(*key), reason=exc.reason, message=exc.message)
+                await self.flush(db)
+
+    async def converge_networks(self, db: AsyncSession) -> None:
+        """Repair membership and services, and finish pending removals."""
+        records = (await db.execute(select(ClusterNetworkRecord))).scalars().all()
+        for uid, lab_id, network_id, deleting in [
+            (r.network_uid, r.lab_id, r.network_id, r.deleting) for r in records
+        ]:
+            try:
+                path = await find_runtime_lab_path(get_settings().LABS_DIR, lab_id)
+                lab = await asyncio.to_thread(LabService.read_lab_json_static, path) if path else None
+                if deleting or lab is None or str(network_id) not in (lab.get("networks") or {}):
+                    await networks.remove(db, uid)
+                    continue
+                guests = self._network_guests((None, None))(uid, lab, network_id)
+                record = await networks.converge(db, uid, guests, lab=lab, network_id=network_id)
+                if record is not None:
+                    for host_id, observation in (record.observed or {}).items():
+                        await ws_hub.publish(path, "network_runtime", {
+                            "network_id": network_id, "network_uid": uid, "host_id": host_id,
+                            "observation": observation,
+                        })
+            except ClusterError as exc:
+                _logger.warning("network %s did not converge: %s", uid, exc.message)
+
+    async def run_cycle(self, db: AsyncSession) -> None:
+        await self.load(db)
+        if not cluster_registry.hosts:
+            return
+        await self.flush(db)
+        before = {h: host_rules.is_stale(v) for h, v in cluster_registry.hosts.items()}
+        # Hosts are sampled one at a time on the session; slow hosts are bounded
+        # by the client timeouts.
+        for host_id in list(cluster_registry.hosts):
+            await self.refresh_host(db, host_id)
+        if not cluster_registry.enabled:
+            return
+        with cluster_registry.lock:
+            paths = {
+                e["lab_path"] for e in cluster_registry.placements.values()
+                if e["state"] == "running" and e["lab_path"]
+            }
+        for path in paths:
+            await self.sync_lab(db, path)
+        recovered = any(
+            stale and not host_rules.is_stale(cluster_registry.hosts[h])
+            for h, stale in before.items() if h in cluster_registry.hosts
+        )
+        edited = await asyncio.to_thread(self._labs_changed, paths)
+        if recovered or edited or self._cycle % _NETWORK_EVERY == 0:
+            await self.converge_networks(db)
+        self._cycle += 1
+
+    def _labs_changed(self, paths: set[str]) -> bool:
+        """Whether any lab that matters to cluster networking was edited."""
+        root = Path(get_settings().LABS_DIR)
+        stamps = {}
+        for path in paths | set(self._lab_stamps):
+            try:
+                stamps[path] = (root / path).stat().st_mtime_ns
+            except OSError:
+                stamps[path] = 0
+        changed = stamps != self._lab_stamps
+        self._lab_stamps = {path: stamp for path, stamp in stamps.items() if stamp}
+        return changed
+
+    async def capture(
+        self, lab: dict[str, Any], node_id: int, interface_index: int, limits: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Capture on the host that runs the selected interface."""
+        lab_id = str(lab.get("id") or "")
+        entry = cluster_registry.get(lab_id, node_id)
+        node = (lab.get("nodes") or {}).get(str(node_id)) or {}
+        if node.get("assigned_host_id") and not cluster_registry.loaded:
+            raise ClusterError("host_unknown_state", "Cluster state is not loaded yet.", status=503)
+        host_id = cluster_registry.target(entry) if entry else None
+        if host_id in (None, cluster_registry.local_id):
+            agent = LocalAgent(host_id or "local", cluster_registry.local_core)
+        else:
+            if entry["state"] != "running":
+                raise ClusterError("node_not_running", f"The node is {entry['state']}.")
+            agent = cluster_registry.agent(host_id)
+        return await agent.capture(lab, node_id, interface_index, limits)
+
+    async def _background(self) -> None:
+        while True:
+            try:
+                async with async_session_maker() as db:
+                    await self.run_cycle(db)
+            except Exception:  # noqa: BLE001 - the loop outlives database outages
+                _logger.warning("cluster cycle failed", exc_info=True)
+            await asyncio.sleep(get_settings().CLUSTER_POLL_SECONDS)
+
+    def start_background(self) -> None:
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._background())
+
+    async def stop_background(self) -> None:
+        task, self._task = self._task, None
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    # -- maintenance -----------------------------------------------------
+
+    def _host(self, host_id: str) -> dict[str, Any]:
+        host = cluster_registry.hosts.get(host_id)
+        if host is None:
+            raise ClusterError("host_missing", "Compute host not found.", status=404)
+        return host
+
+    async def dependencies(self, db: AsyncSession, host_id: str) -> dict[str, list]:
+        await self.flush(db)
+        running, stored = [], []
+        with cluster_registry.lock:
+            entries = [dict(e) for e in cluster_registry.placements.values()]
+        for e in entries:
+            item = {"lab_id": e["lab_id"], "node_id": e["node_id"], "lab_path": e["lab_path"], "state": e["state"]}
+            if e["state"] in ACTIVE_STATES and e["host_id"] == host_id:
+                running.append(item)
+            if e.get("data_host_id") == host_id:
+                stored.append(item)
+        records = (await db.execute(select(ClusterNetworkRecord))).scalars().all()
+        used = [
+            {"network_uid": r.network_uid, "lab_id": r.lab_id, "network_id": r.network_id,
+             "service_host": r.service_host_id == host_id}
+            for r in records if r.service_host_id == host_id or host_id in (r.participants or [])
+        ]
+        return {"running_nodes": running, "stored_nodes": stored, "networks": used}
+
+    async def set_drained(self, db: AsyncSession, host_id: str, drained: bool, *, actor: str) -> dict:
+        await self.ensure_local_host(db)
+        host = self._host(host_id)
+        async with self._lock("admission"):
+            row = await db.get(ClusterHost, host_id)
+            row.drained = drained
+            await db.commit()
+            self._mirror_host(row)
+        await audit_service.record(
+            "cluster.host_drain" if drained else "cluster.host_resume", actor=actor,
+            target_type="cluster_host", target_id=host_id, target_name=host["name"],
+        )
+        return {
+            "host": host_rules.public_view(cluster_registry.hosts[host_id]),
+            "dependencies": await self.dependencies(db, host_id),
+        }
+
+    async def remove_host(self, db: AsyncSession, host_id: str, *, actor: str) -> None:
+        await self.ensure_local_host(db)
+        host = self._host(host_id)
+        if host["is_local"]:
+            raise ClusterError("local_host_required", "The controller's own host cannot be removed.")
+        async with self._lock("admission"):
+            found = await self.dependencies(db, host_id)
+            if any(found.values()):
+                raise ClusterError(
+                    "host_has_dependencies",
+                    f"{host['name']} still holds running nodes, node disks or networks. Resolve "
+                    "them before removal.", data={"dependencies": found},
+                )
+            with cluster_registry.lock:
+                # Finished history rows no longer point anywhere.
+                for key, e in list(cluster_registry.placements.items()):
+                    if e["host_id"] == host_id:
+                        del cluster_registry.placements[key]
+                        cluster_registry.dirty.discard(key)
+            await db.execute(delete(ClusterPlacement).where(ClusterPlacement.host_id == host_id))
+            await db.execute(delete(ClusterHost).where(ClusterHost.id == host_id))
+            await db.commit()
+            cluster_registry.hosts.pop(host_id, None)
+        await audit_service.record(
+            "cluster.host_remove", actor=actor, target_type="cluster_host",
+            target_id=host_id, target_name=host["name"],
+        )
+
+
+cluster_service = ClusterService()

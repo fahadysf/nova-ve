@@ -1,0 +1,351 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Enrollment, placement, recovery and maintenance (#436)."""
+
+import asyncio
+
+import pytest
+from sqlalchemy import select
+
+from app.models.cluster import ClusterEnrollment, ClusterNetworkRecord, ClusterPlacement
+from app.services.cluster.protocol import ClusterError, enrollment_proof, token_key
+from app.services.cluster.registry import cluster_registry
+from app.services.cluster.service import cluster_service
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
+from app.services.resource_quota import ResourceQuotaContext
+from tests.cluster_fakes import (  # noqa: F401 - fixture
+    LAB_ID,
+    cluster_env,
+    enrollment_request,
+    join,
+    node,
+    report,
+    token_of,
+    write_lab,
+)
+
+KEY = (LAB_ID, 1)
+
+
+def run(env, scenario):
+    async def main():
+        async with env.sessions() as db:
+            return await scenario(db)
+
+    return asyncio.run(main())
+
+
+async def start(db, lab, node_id=1, quota=None):
+    return await cluster_service.start_node(db, lab, node_id, lab_path="demo.json", quota=quota)
+
+
+async def refused(awaitable, reason):
+    with pytest.raises(ClusterError) as caught:
+        await awaitable
+    assert caught.value.reason == reason, caught.value.message
+    return caught.value
+
+
+def signed(command, request):
+    secret = token_of(command)[1]
+    return {**request, "proof": enrollment_proof(token_key(secret), request)}
+
+
+async def command_for(db):
+    return await cluster_service.create_enrollment(db, actor="admin", name="", controller_url="http://c")
+
+
+def test_three_host_limit_counts_pending_commands(cluster_env):
+    async def scenario(db):
+        await join(cluster_env, db)
+        await command_for(db)
+        error = await refused(command_for(db), "host_limit")
+        assert "at most 3 compute hosts" in error.message
+
+    run(cluster_env, scenario)
+
+
+def test_enrollment_token_is_single_use_authenticated_and_expiring(cluster_env):
+    async def scenario(db):
+        command = await command_for(db)
+        request = enrollment_request(command)
+        forged = {**signed(command, request), "address": "192.0.2.99"}
+        await refused(cluster_service.complete_enrollment(db, forged), "enrollment_token_invalid")
+        await cluster_service.complete_enrollment(db, signed(command, request))
+        await refused(
+            cluster_service.complete_enrollment(db, signed(command, request)), "enrollment_token_used"
+        )
+        second = await command_for(db)
+        row = await db.get(ClusterEnrollment, second["enrollment_id"])
+        assert token_of(second)[1] not in row.token_hash
+        row.expires_at = 1
+        await db.commit()
+        late = enrollment_request(second, address="192.0.2.20")
+        await refused(
+            cluster_service.complete_enrollment(db, signed(second, late)), "enrollment_token_expired"
+        )
+
+    run(cluster_env, scenario)
+
+
+def test_automatic_placement_reserves_capacity_atomically(cluster_env):
+    lab = write_lab(cluster_env, [node(i, placement_host_id=None, cpu=2, ram=9000) for i in (1, 2, 3)])
+
+    async def scenario(db):
+        await join(cluster_env, db)
+
+        async def one(node_id):
+            async with cluster_env.sessions() as session:
+                return await start(session, lab, node_id)
+
+        results = await asyncio.gather(one(1), one(2), one(3), return_exceptions=True)
+        placed = [r for r in results if isinstance(r, dict)]
+        failed = [r for r in results if isinstance(r, ClusterError)]
+        # Two hosts with 15360 MB allocatable each take one 9000 MB node each.
+        assert len({r["host_id"] for r in placed}) == 2 and len(placed) == 2
+        assert [f.reason for f in failed] == ["insufficient_ram"]
+        rows = (await db.execute(select(ClusterPlacement))).scalars().all()
+        assert sorted(r.state for r in rows) == ["running", "running"]
+
+    run(cluster_env, scenario)
+
+
+def test_repeated_start_returns_one_runtime_and_allocation(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        first = await start(db, lab)
+        again = await start(db, lab)
+        assert first["operation_id"] == again["operation_id"]
+        assert cluster_env.hosts[peer].starts == 1
+
+    run(cluster_env, scenario)
+
+
+def test_lost_reply_keeps_reservation_and_retry_finds_the_runtime(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        host = cluster_env.hosts[peer]
+        host.lose_reply = True
+        await refused(start(db, lab), "operation_pending")
+        entry = cluster_registry.get(*KEY)
+        assert entry["state"] == "unknown"
+        assert (await start(db, lab))["state"] == "running"
+        assert host.starts == 1
+
+    run(cluster_env, scenario)
+
+
+def test_unreachable_host_never_gets_a_second_copy(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=None)])
+        local = cluster_registry.local_id
+        cluster_env.hosts[local].report = report(capabilities={"runtimes": {}})
+        await cluster_service.refresh_host(db, local)
+        assert (await start(db, lab))["host_id"] == peer
+        cluster_env.hosts[peer].reachable = False
+        cluster_env.hosts[local].report = report()
+        await cluster_service.run_cycle(db)
+        assert cluster_registry.get(*KEY)["state"] == "unknown"
+        await refused(start(db, lab), "host_unknown_state")
+        assert cluster_env.hosts[local].starts == 0
+        with pytest.raises(NodeRuntimeError, match="unknown"):
+            NodeRuntimeService().stop_node(lab, 1)
+        assert cluster_registry.get(*KEY)["state"] == "unknown"
+        # Recovery: the guest kept running and is observed again.
+        cluster_env.hosts[peer].reachable = True
+        await cluster_service.run_cycle(db)
+        assert cluster_registry.get(*KEY)["state"] == "running"
+
+    run(cluster_env, scenario)
+
+
+def test_confirmed_failure_releases_capacity(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        cluster_env.hosts[peer].fail_start = "boom"
+        error = await refused(start(db, lab), "operation_failed")
+        assert "boom" in error.message
+        row = await db.get(ClusterPlacement, KEY)
+        assert row.state == "failed" and row.data_host_id is None
+
+    run(cluster_env, scenario)
+
+
+def test_interrupted_reservation_is_fenced_then_released(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        cluster_env.hosts[peer].lose_reply = True
+        await refused(start(db, lab), "operation_pending")
+        host = cluster_env.hosts[peer]
+        # The request never reached the host.
+        host.running.clear()
+        host.journal.clear()
+        cluster_registry.update(KEY, reserved_at=0)
+        await cluster_service.run_cycle(db)
+        assert cluster_registry.get(*KEY)["state"] == "failed"
+        assert host.requests[-1]["action"] == "stop"
+        assert host.requests[-1]["revision"] > host.requests[0]["revision"]
+
+    run(cluster_env, scenario)
+
+
+def test_stopped_node_stays_with_its_disk_until_wiped(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        await start(db, lab)
+        runtime = NodeRuntimeService()
+        assert runtime.is_node_running(*KEY)
+        assert runtime.read_logs(*KEY) == f"log from {peer}\n"
+        enriched = runtime.enrich_node(LAB_ID, 1, lab["nodes"]["1"])
+        assert (enriched["status"], enriched["assigned_host_id"]) == (2, peer)
+        runtime.stop_node(lab, 1)
+        assert not runtime.is_node_running(*KEY)
+        lab["nodes"]["1"]["placement_host_id"] = cluster_registry.local_id
+        await refused(start(db, lab), "data_pinned")
+        cluster_env.hosts[peer].report = report(resources={**report()["resources"], "disk_free_mb": 1})
+        await cluster_service.refresh_host(db, peer)
+        lab["nodes"]["1"]["placement_host_id"] = None
+        await refused(start(db, lab), "insufficient_disk")
+        assert cluster_env.hosts[cluster_registry.local_id].starts == 0
+        runtime.wipe_node(lab, 1)
+        assert (await start(db, lab))["host_id"] == cluster_registry.local_id
+
+    run(cluster_env, scenario)
+
+
+def test_missing_sample_and_missing_image_are_refusals(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        host = cluster_env.hosts[peer]
+        host.reachable = False
+        await cluster_service.refresh_host(db, peer)
+        await refused(start(db, lab), "pinned_host_unavailable")
+        host.reachable = True
+        host.has_image = False
+        cluster_env.hosts[cluster_registry.local_id].has_image = False
+        error = await refused(start(db, lab), "pinned_host_unavailable")
+        assert error.data["reasons"][0]["reason"] == "missing_image"
+        assert host.starts == 0
+
+    run(cluster_env, scenario)
+
+
+def test_owner_quota_includes_other_hosts(cluster_env):
+    quota = ResourceQuotaContext("alice", 3, -1, {LAB_ID: "alice"}, {LAB_ID: "demo.json"})
+
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(i, placement_host_id=peer) for i in (1, 2)])
+        await start(db, lab, 1, quota)
+        error = await refused(start(db, lab, 2, quota), "quota_exceeded")
+        assert "2 in use plus 2 requested" in error.message
+
+    run(cluster_env, scenario)
+
+
+def test_drain_lists_dependencies_and_removal_requires_resolution(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer), node(2, placement_host_id=peer)])
+        await start(db, lab, 1)
+        drained = await cluster_service.set_drained(db, peer, True, actor="admin")
+        assert drained["dependencies"]["running_nodes"][0]["node_id"] == 1
+        await refused(start(db, lab, 2), "pinned_host_unavailable")
+        await refused(cluster_service.remove_host(db, peer, actor="admin"), "host_has_dependencies")
+        NodeRuntimeService().wipe_node(lab, 1)
+        await cluster_service.remove_host(db, peer, actor="admin")
+        assert peer not in cluster_registry.hosts
+        await refused(
+            cluster_service.remove_host(db, cluster_registry.local_id, actor="admin"),
+            "local_host_required",
+        )
+
+    run(cluster_env, scenario)
+
+
+def test_state_survives_a_controller_restart(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        await start(db, lab)
+        hosts = dict(cluster_env.hosts)
+        cluster_registry.reset()
+        with pytest.raises(NodeRuntimeError, match="not loaded"):
+            NodeRuntimeService().stop_node(
+                {**lab, "nodes": {"1": {**lab["nodes"]["1"], "assigned_host_id": peer}}}, 1
+            )
+        await cluster_service.run_cycle(db)
+        assert cluster_registry.remote(*KEY)["state"] == "running"
+        assert hosts[peer].starts == 1
+
+    run(cluster_env, scenario)
+
+
+def _spanning_lab(env, first, second, config=None):
+    network = {"id": 1, "name": "lan", "type": "linux_bridge", "config": config or {},
+               "runtime": {"bridge_name": "novabr1"}}
+    return write_lab(
+        env,
+        [node(1, placement_host_id=first), node(2, placement_host_id=second)],
+        networks={"1": network},
+        links=[
+            {"id": f"l{i}", "from": {"node_id": i, "interface_index": 0}, "to": {"network_id": 1}}
+            for i in (1, 2)
+        ],
+    )
+
+
+def test_network_spanning_hosts_keeps_identity_and_releases_after_cleanup(cluster_env):
+    async def scenario(db):
+        b = await join(cluster_env, db, "b")
+        c = await join(cluster_env, db, "c")
+        lab = _spanning_lab(cluster_env, b, c, {"dhcp": True})
+        await start(db, lab, 1)
+        await start(db, lab, 2)
+        record = (await db.execute(select(ClusterNetworkRecord))).scalars().one()
+        await db.refresh(record)
+        local = cluster_registry.local_id
+        # The managed service host stays in the overlay with no local guests.
+        assert record.service_host_id == local
+        assert set(record.participants) == {local, b, c}
+        assert record.bridge == "novabr1" and record.mtu == 1500
+        vni = record.vni
+        sent = cluster_env.hosts[c].requests[-1]["lab"]["networks"]["1"]["runtime"]["bridge_name"]
+        assert sent == "novabr1"
+        await cluster_service.converge_networks(db)
+        await db.refresh(record)
+        assert record.vni == vni
+
+        del lab["networks"]["1"]
+        write_lab(cluster_env, list(lab["nodes"].values()))
+        cluster_env.hosts[c].reachable = False
+        await cluster_service.converge_networks(db)
+        await db.refresh(record)
+        assert record.deleting and record.participants == [c]
+        cluster_env.hosts[c].reachable = True
+        await cluster_service.converge_networks(db)
+        assert (await db.execute(select(ClusterNetworkRecord))).scalars().all() == []
+
+    run(cluster_env, scenario)
+
+
+def test_mtu_failure_blocks_the_start(cluster_env):
+    async def scenario(db):
+        b = await join(cluster_env, db, "b")
+        lab = _spanning_lab(cluster_env, b, cluster_registry.local_id or None)
+        host = cluster_env.hosts[b]
+        host.network = lambda action, intent: {
+            "overlay": {"state": "ready"},
+            "peers": [{"host_id": cluster_registry.local_id, "state": "mtu_failure"}],
+        }
+        await refused(start(db, lab, 1), "mtu_failure")
+        assert host.starts == 0
+        assert cluster_registry.get(*KEY)["state"] == "failed"
+
+    run(cluster_env, scenario)

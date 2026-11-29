@@ -24,6 +24,7 @@ Machine-type discrimination:
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import ipaddress
 import json
@@ -241,6 +242,22 @@ def _merge_qemu_args(base_cmd: list[str], extra_str: str) -> list[str]:
         result.extend(vals)
     return result
 
+
+
+# Set while this process executes a request as the owning compute host (#436),
+# so cluster routing never forwards a host's own work again.
+_LOCAL_EXECUTION: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "nova_ve_local_execution", default=False
+)
+
+
+@contextmanager
+def local_execution() -> Iterator[None]:
+    token = _LOCAL_EXECUTION.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL_EXECUTION.reset(token)
 
 
 class NodeRuntimeError(Exception):
@@ -540,10 +557,65 @@ class NodeRuntimeService:
         except RuntimeMutexContention as exc:
             raise NodeRuntimeError("A node operation is in progress. Retry the request.") from exc
 
+    # -- cluster routing (#436) ----------------------------------------
+
+    @staticmethod
+    def _cluster():
+        """The controller's cluster mirror, or ``None`` while executing as a host."""
+        if _LOCAL_EXECUTION.get():
+            return None
+        from app.services.cluster.registry import cluster_registry
+
+        return cluster_registry
+
+    def remote_placement(self, lab_id: str, node_id: int) -> dict[str, Any] | None:
+        """Set when another compute host owns the node's runtime or disks."""
+        cluster = self._cluster()
+        return cluster.remote(lab_id, node_id) if cluster else None
+
+    def _routed(self, lab_data: dict[str, Any], node_id: int) -> dict[str, Any] | None:
+        """:meth:`remote_placement`, refusing to guess before state is loaded."""
+        cluster = self._cluster()
+        if cluster is None:
+            return None
+        node = (lab_data.get("nodes") or {}).get(str(node_id)) or {}
+        if node.get("assigned_host_id") and not cluster.loaded:
+            raise NodeRuntimeError("Cluster state is not loaded yet. Retry the request.")
+        return cluster.remote(self._lab_id(lab_data), node_id)
+
+    @staticmethod
+    @contextmanager
+    def _cluster_errors() -> Iterator[None]:
+        from app.services.cluster.protocol import ClusterError
+
+        try:
+            yield
+        except ClusterError as exc:
+            raise NodeRuntimeError(exc.message) from exc
+
+    def _note_local_change(self, lab_id: str, node_id: int, *, wiped: bool) -> None:
+        """Release a cluster reservation on this host as soon as it is confirmed."""
+        cluster = self._cluster()
+        if cluster is None or cluster.local_id is None:
+            return
+        entry = cluster.get(lab_id, node_id)
+        if entry is None or cluster.target(entry) != cluster.local_id:
+            return
+        changes: dict[str, Any] = {
+            "state": "stopped", "networks": [], "revision": int(entry["revision"]) + 1,
+        }
+        if wiped:
+            changes["data_host_id"] = None
+        cluster.update((lab_id, int(node_id)), **changes)
+
     def start_node(
         self, lab_data: dict[str, Any], node_id: int, *, quota: Any | None = None,
     ) -> dict[str, Any]:
         lab_id = self._lab_id(lab_data)
+        if self._routed(lab_data, node_id) is not None:
+            raise NodeRuntimeError(
+                "This node belongs to another compute host; start it through cluster placement."
+            )
         with self._node_lifecycle_lock(lab_id, node_id), self._reserve_console_ports():
             return self._start_node(lab_data, lab_id, node_id, quota=quota)
 
@@ -894,6 +966,11 @@ class NodeRuntimeService:
                 accounted_docker_keys.add(self._key(lab_id, node_id))
         for runtime in self._ledger_docker_runtimes(quota, accounted_docker_keys):
             account(runtime)
+        # Reservations and runtimes of this owner on other compute hosts.
+        cluster = self._cluster()
+        for entry in cluster.remote_active() if cluster else []:
+            if quota.lab_owners.get(entry["lab_id"]) == quota.owner:
+                account({"quota_cpu": entry.get("cpu"), "quota_ram": entry.get("ram_mb")})
         if quota.cpu_limit != -1 and used_cpu + requested_cpu > quota.cpu_limit:
             raise NodeRuntimeError(
                 f"CPU quota exceeded for the lab owner: {used_cpu} in use plus "
@@ -978,6 +1055,11 @@ class NodeRuntimeService:
     ) -> dict[str, Any]:
         """Return the live MAC state for a single interface. Never raises."""
         try:
+            entry = self.remote_placement(lab_id, node_id)
+            if entry is not None:
+                return self._cluster().query(
+                    "live_mac", entry, lab=lab_data, interface_index=interface_index
+                )
             return self._read_live_mac_inner(lab_id, node_id, interface_index, lab_data)
         except Exception as exc:  # never raise — degrade to "unavailable"
             runtime_type = "unknown"
@@ -1258,12 +1340,28 @@ class NodeRuntimeService:
             name = record.parent.name
             if name.isascii() and name.isdecimal():
                 node_ids.add(int(name))
+        cluster = self._cluster()
+        if cluster:
+            node_ids.update(cluster.remote_node_ids(lab_id))
         return node_ids
 
     def stop_node(self, lab_data: dict[str, Any], node_id: int, *, confirm_stopped: bool = False) -> None:
         lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            if entry["state"] == "stopped" and not confirm_stopped:
+                return
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                cluster = self._cluster()
+                if confirm_stopped:
+                    # Lab deletion removes the node's disks with it.
+                    cluster.run_operation("wipe", lab_data, entry)
+                else:
+                    cluster.run_operation("stop", lab_data, entry)
+            return
         with self._node_lifecycle_lock(lab_id, node_id):
             self._stop_node(lab_data, lab_id, node_id, confirm_stopped=confirm_stopped)
+        self._note_local_change(lab_id, node_id, wiped=False)
 
     def _stop_node(
         self, lab_data: dict[str, Any], lab_id: str, node_id: int, *, confirm_stopped: bool,
@@ -1330,6 +1428,11 @@ class NodeRuntimeService:
         from app.services.runtime.iol import IolError, IolLauncher
 
         lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                self._cluster().run_operation("iol_snapshot", lab_data, entry)
+            return
         with self._node_lifecycle_lock(lab_id, node_id):
             node = self._node_data(lab_data, node_id)
             if node.get("type") not in ("iol", "iou"):
@@ -1367,6 +1470,10 @@ class NodeRuntimeService:
         from app.services.runtime.iol import IolError, IolLauncher
 
         lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().open_iol_snapshot(lab_data, entry)
         with self._node_lifecycle_lock(lab_id, node_id):
             node = self._node_data(lab_data, node_id)
             if node.get("type") not in ("iol", "iou"):
@@ -1387,12 +1494,18 @@ class NodeRuntimeService:
 
     def wipe_node(self, lab_data: dict[str, Any], node_id: int) -> None:
         lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                self._cluster().run_operation("wipe", lab_data, entry)
+            return
         with self._node_lifecycle_lock(lab_id, node_id):
             self.stop_node(lab_data, node_id)
 
             work_dir = self._work_dir(lab_id, node_id)
             if work_dir.exists():
                 shutil.rmtree(work_dir)
+        self._note_local_change(lab_id, node_id, wiped=True)
 
     def enrich_nodes(self, lab_data: dict[str, Any]) -> dict[str, Any]:
         lab_id = self._lab_id(lab_data)
@@ -1403,8 +1516,37 @@ class NodeRuntimeService:
         return enriched
 
     def enrich_node(self, lab_id: str, node_id: int, node: dict[str, Any]) -> dict[str, Any]:
+        cluster = self._cluster()
+        entry = cluster.get(lab_id, node_id) if cluster else None
+        placement: dict[str, Any] = {}
+        if entry is not None:
+            target = cluster.target(entry)
+            placement = {
+                "assigned_host_id": target,
+                "assigned_host_name": cluster.host_name(target) if target else None,
+                "data_host_id": entry.get("data_host_id"),
+                "runtime_state": entry["state"],
+                "runtime_error": entry.get("error"),
+            }
+            if target not in (None, cluster.local_id):
+                metrics = entry.get("metrics") or {}
+                running = entry["state"] in ("running", "unknown", "reserved")
+                return {
+                    **node, **placement,
+                    # While unknown or reserved this is the last known intent;
+                    # clients read ``runtime_state`` for the truth.
+                    "status": 2 if running else 0,
+                    "url": "",
+                    "cpu_usage": metrics.get("cpu_usage", 0),
+                    "ram_usage": metrics.get("ram_usage", 0),
+                    "disk_usage": metrics.get("disk_usage"),
+                }
         runtime = self._runtime_record(lab_id, node_id)
-        enriched = dict(node)
+        enriched = {**node, **placement}
+        if placement:
+            enriched["runtime_state"] = "running" if runtime else (
+                "stopped" if entry["state"] == "running" else entry["state"]
+            )
         enriched["status"] = 2 if runtime else 0
         enriched["url"] = self._console_url(runtime)
         if runtime:
@@ -1449,6 +1591,10 @@ class NodeRuntimeService:
         for record in records:
             lab_id = record["lab_id"]
             running[lab_id] = running.get(lab_id, 0) + 1
+        cluster = self._cluster()
+        for entry in cluster.remote_active() if cluster else []:
+            if entry["state"] != "reserved":
+                running[entry["lab_id"]] = running.get(entry["lab_id"], 0) + 1
         return running
 
     def is_node_running(self, lab_id: str, node_id: int) -> bool:
@@ -1458,6 +1604,10 @@ class NodeRuntimeService:
         nodes the registry knows about), so management views must ask the
         runtime registry, not the persisted status field.
         """
+        entry = self.remote_placement(lab_id, node_id)
+        if entry is not None:
+            # An unknown node may still be running; never treat it as stopped.
+            return entry["state"] in ("running", "unknown", "reserved")
         return self._runtime_record(lab_id, node_id) is not None
 
     def runtime_generation(self, lab_id: str, node_id: int) -> str | None:
@@ -1468,6 +1618,12 @@ class NodeRuntimeService:
         ``None`` while the node is stopped. A console snippet run bound to
         one generation ends when the node stops or restarts underneath it.
         """
+        entry = self.remote_placement(lab_id, node_id)
+        if entry is not None:
+            if entry["state"] != "running":
+                return None
+            token = f"{entry['host_id']}:{entry['operation_id']}:{entry.get('generation')}"
+            return hashlib.sha256(token.encode()).hexdigest()[:16]
         runtime = self._runtime_record(lab_id, node_id)
         if not runtime:
             return None
@@ -1479,6 +1635,10 @@ class NodeRuntimeService:
         return hashlib.sha256(encoded).hexdigest()[:16]
 
     def read_logs(self, lab_id: str, node_id: int, tail: int = 200) -> str:
+        entry = self.remote_placement(lab_id, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().query("logs", entry, tail=tail)["logs"]
         runtime = self._runtime_record(lab_id, node_id, include_stopped=True)
         if not runtime:
             return ""
@@ -1503,6 +1663,12 @@ class NodeRuntimeService:
         """
         lab_id = self._lab_id(lab_data)
         node = self._node_data(lab_data, node_id)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            if entry["state"] == "stopped":
+                raise NodeRuntimeError(f"Node is not running: {node_id}")
+            with self._cluster_errors():
+                return self._cluster().console(lab_data, entry, mode)
         runtime = self._runtime_record(lab_id, node_id)
         if not runtime:
             raise NodeRuntimeError(f"Node is not running: {node_id}")
@@ -1544,6 +1710,10 @@ class NodeRuntimeService:
         node = self._node_data(lab_data, node_id)
         if node.get("type") != "docker" or _platform_desktop_kind(node) is None:
             return None
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().query("rdp_password", entry, lab=lab_data)["password"]
 
         runtime = self._runtime_record(self._lab_id(lab_data), node_id)
         container_id = (runtime or {}).get("container_id")
@@ -1653,6 +1823,25 @@ class NodeRuntimeService:
         return runtime
 
     def stream_logs(self, lab_id: str, node_id: int, tail: int = 200) -> Iterator[str]:
+        if self.remote_placement(lab_id, node_id) is not None:
+            # Follow a remote log by polling its tail while it keeps growing.
+            previous: list[str] = []
+            idle = 0
+            while idle < 6:
+                current = self.read_logs(lab_id, node_id, tail=tail).splitlines(keepends=True)
+                overlap = next(
+                    (k for k in range(min(len(previous), len(current)), 0, -1)
+                     if previous[-k:] == current[:k]),
+                    0,
+                )
+                if current[overlap:]:
+                    idle = 0
+                    previous = current
+                    yield "".join(current[overlap:])
+                else:
+                    idle += 1
+                time.sleep(1)
+            return
         runtime = self._runtime_record(lab_id, node_id, include_stopped=True)
         if not runtime:
             yield ""
@@ -3055,6 +3244,10 @@ class NodeRuntimeService:
         ``"default"`` or ``"user"`` depending on whether the token's flag was
         supplied in ``extras.qemu_options``.
         """
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().query("qemu_preview", entry, lab=lab_data)
         node = (lab_data.get("nodes") or {}).get(str(node_id))
         if node is None:
             raise NodeRuntimeError(f"Node {node_id} not found in lab.")

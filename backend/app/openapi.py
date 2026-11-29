@@ -42,6 +42,13 @@ class ErrorEnvelope(BaseModel):
 # Swagger renders them, so put the most operator-facing groups first.
 OPENAPI_TAGS: list[Dict[str, Any]] = [
     {
+        "name": "cluster",
+        "description": (
+            "Compute host enrollment, inventory, capacity, maintenance and "
+            "node placement choices for multi-host installations."
+        ),
+    },
+    {
         "name": "auth",
         "description": (
             "Username/password login, session-cookie lifecycle, and "
