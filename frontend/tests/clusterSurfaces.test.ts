@@ -330,6 +330,21 @@ describe('Manage → Nodes host column (#436)', () => {
     expect(screen.queryByTestId('node-host-edge-1')).toBeNull();
   });
 
+  it('hides the Host column and filter on a single host (cluster not enabled)', async () => {
+    apiGetData.mockImplementation(async (path: string) =>
+      path === '/cluster/placement' ? { ...PLACEMENT_HOSTS, cluster_enabled: false } : currentInfo);
+    apiRequest.mockResolvedValue(nodesPayload());
+
+    render(ManageNodesPage);
+
+    await screen.findByText('edge-1');
+    await waitFor(() => expect(apiGetData).toHaveBeenCalledWith('/cluster/placement', expect.anything()));
+    await tick();
+    expect(screen.queryByTestId('nodes-host-filter')).toBeNull();
+    expect(screen.queryByTestId('node-host-edge-1')).toBeNull();
+    expect(screen.queryByRole('columnheader', { name: 'Host' })).toBeNull();
+  });
+
   it('leaves the column blank for local nodes', async () => {
     const payload = nodesPayload();
     payload.data.nodes[0].assigned_host_id = null;

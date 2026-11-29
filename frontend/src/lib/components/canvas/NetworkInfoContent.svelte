@@ -7,7 +7,7 @@
   import InfoFields from './InfoFields.svelte';
   import { dhcpStatus, leaseRemaining, type DhcpInfo } from '$lib/services/dhcpStatus';
   import { dhcpEnabled } from '$lib/services/networkDhcp';
-  import { hostNamesStore, primeHostNames } from '$lib/services/cluster';
+  import { clusterEnabledStore, hostNamesStore, primeHostNames } from '$lib/services/cluster';
   import { networkRuntime } from '$lib/stores/labWs';
   import {
     loadNetworkRuntime,
@@ -42,7 +42,9 @@
     // F3: the cluster section reads the real /network-runtime contract —
     // the info endpoint never carries a `cluster` payload. Shared per lab
     // (TTL-cached), so several panels cost one request.
-    void loadNetworkRuntime(labId);
+    // A standalone install has no cluster runtime: once the placement probe
+    // says so, stop reading the endpoint every poll.
+    if ($clusterEnabledStore !== false) void loadNetworkRuntime(labId);
     try {
       const next = await apiGetData<NetworkInfo>(`/labs/${labId}/networks/${network.id}/info`, {
         suppressToast: true,

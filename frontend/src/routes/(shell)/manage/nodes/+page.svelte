@@ -14,7 +14,7 @@
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
   import { apiRequest } from '$lib/api';
   import { toastStore } from '$lib/stores/toasts';
-  import { hostNameFor, hostNamesStore, primeHostNames } from '$lib/services/cluster';
+  import { clusterEnabledStore, hostNameFor, hostNamesStore, primeHostNames } from '$lib/services/cluster';
 
   interface ManagedNode {
     lab_path: string;
@@ -108,10 +108,13 @@
 
   // #436 — live host display names (F13: re-primes re-render).
   $: hostNames = $hostNamesStore;
+  // Host column and filter exist only once a second host is enrolled; on a
+  // single host they would be an empty column and a filter with no effect.
+  $: showHosts = $clusterEnabledStore === true;
 
   // #436 — the host filter matches the displayed label (name or raw id), so
   // it stays consistent with what the operator sees in the column.
-  $: visibleNodes = hostFilter.trim()
+  $: visibleNodes = showHosts && hostFilter.trim()
     ? nodes.filter((node) => {
         const needle = hostFilter.trim().toLowerCase();
         return hostLabel(node, hostNames).toLowerCase().includes(needle)
@@ -225,14 +228,16 @@
           <option value={option}>{option}</option>
         {/each}
       </select>
-      <input
-        class="w-44 rounded-lg border border-gray-700 bg-gray-950 px-3 py-1.5 text-[12px] text-gray-200 placeholder-gray-600 focus:border-blue-500 focus:outline-none"
-        placeholder="Filter by host…"
-        bind:value={hostFilter}
-        aria-label="Filter by host"
-        title="Filters the Host column locally (name or host id)"
-        data-testid="nodes-host-filter"
-      />
+      {#if showHosts}
+        <input
+          class="w-44 rounded-lg border border-gray-700 bg-gray-950 px-3 py-1.5 text-[12px] text-gray-200 placeholder-gray-600 focus:border-blue-500 focus:outline-none"
+          placeholder="Filter by host…"
+          bind:value={hostFilter}
+          aria-label="Filter by host"
+          title="Filters the Host column locally (name or host id)"
+          data-testid="nodes-host-filter"
+        />
+      {/if}
     </div>
 
     {#if loading && !nodes.length}
@@ -241,7 +246,7 @@
       </div>
     {:else}
       <section class="overflow-x-auto rounded-2xl border border-gray-800 bg-gray-900/95" data-testid="nodes-table">
-        {#if hostFilter.trim()}
+        {#if showHosts && hostFilter.trim()}
           <p class="border-b border-gray-800 px-5 py-2 text-[11px] text-gray-500" data-testid="nodes-host-filter-note">
             Showing {visibleNodes.length} of {nodes.length} listed nodes — the host filter applies locally.
           </p>
@@ -253,7 +258,7 @@
               <th class="px-3 py-2.5">Lab</th>
               <th class="px-3 py-2.5">Type</th>
               <th class="px-3 py-2.5">State</th>
-              <th class="px-3 py-2.5">Host</th>
+              {#if showHosts}<th class="px-3 py-2.5">Host</th>{/if}
               <th class="px-3 py-2.5">CPU</th>
               <th class="px-3 py-2.5">RAM</th>
               <th class="px-3 py-2.5">Disk</th>
@@ -284,9 +289,11 @@
                     >{node.runtime_state}</span>
                   {/if}
                 </td>
-                <td class="px-3 py-3 text-[12px] text-gray-300" title={node.assigned_host_id ?? undefined} data-testid={`node-host-${node.name}`}>
-                  {hostLabel(node, hostNames)}
-                </td>
+                {#if showHosts}
+                  <td class="px-3 py-3 text-[12px] text-gray-300" title={node.assigned_host_id ?? undefined} data-testid={`node-host-${node.name}`}>
+                    {hostLabel(node, hostNames)}
+                  </td>
+                {/if}
                 <td class="px-3 py-3 text-[12px] text-gray-300">{fmtCpu(node.cpu_usage)}</td>
                 <td class="px-3 py-3 text-[12px] text-gray-300">{ramGb(node.ram_allocated_mb)}</td>
                 <td class="px-3 py-3 text-[12px] text-gray-300">

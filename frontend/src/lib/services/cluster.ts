@@ -500,6 +500,16 @@ const hostCaptureSource = writable<ReadonlyMap<string, boolean>>(new Map());
 export const hostCaptureStore: Readable<ReadonlyMap<string, boolean>> = {
   subscribe: hostCaptureSource.subscribe
 };
+const clusterEnabledSource = writable<boolean | null>(null);
+/**
+ * #436 — `cluster_enabled` from the last successful placement probe: `true`
+ * once a second host is enrolled, `false` on a standalone install, `null`
+ * until known (or when the probe is unavailable). Host-only UI shows on
+ * `true` and background host polling stops on `false`.
+ */
+export const clusterEnabledStore: Readable<boolean | null> = {
+  subscribe: clusterEnabledSource.subscribe
+};
 let hostNamesPrimed = false;
 let hostNamesExpiresAt = 0;
 let primeInFlight: Promise<void> | null = null;
@@ -542,6 +552,7 @@ async function doPrimeHostNames(): Promise<void> {
     }
     hostNamesSource.set(next);
     hostCaptureSource.set(capture);
+    clusterEnabledSource.set(options.cluster_enabled === true);
     hostNamesPrimed = true;
     hostNamesExpiresAt = Date.now() + HOST_NAME_TTL_MS;
   } catch {
@@ -569,6 +580,7 @@ export function primeHostNames(): Promise<void> {
 export function resetHostNameCache(): void {
   hostNamesSource.set(new Map());
   hostCaptureSource.set(new Map());
+  clusterEnabledSource.set(null);
   hostNamesPrimed = false;
   hostNamesExpiresAt = 0;
   primeInFlight = null;

@@ -11,6 +11,8 @@ vi.mock('$lib/api', () => ({ apiGetData }));
 import InfoPanelStack from '$lib/components/canvas/InfoPanelStack.svelte';
 import { applyNetworkRuntimeEvent, resetNetworkRuntimeStore } from '$lib/stores/labWs';
 import { resetNetworkRuntimeCache } from '$lib/services/networkRuntime';
+import { clusterEnabledStore, resetHostNameCache } from '$lib/services/cluster';
+import { get } from 'svelte/store';
 import NetworkConfigModal from '$lib/components/canvas/NetworkConfigModal.svelte';
 import NetworkInfoContent from '$lib/components/canvas/NetworkInfoContent.svelte';
 import { networkSharing } from '$lib/services/networkSharing';
@@ -62,6 +64,7 @@ function runtimeCalls(): number {
 
 beforeEach(() => {
   resetNetworkRuntimeCache();
+  resetHostNameCache();
   apiGetData.mockReset();
   apiGetData.mockResolvedValue(info());
 });
@@ -246,7 +249,9 @@ describe('NetworkInfoContent (#318)', () => {
     try {
       await tick();
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(apiGetData).not.toHaveBeenCalled();
+      // Nothing polls while hidden (the mount-time host-name prime is not a poll).
+      expect(infoCalls()).toBe(0);
+      expect(runtimeCalls()).toBe(0);
 
       await view.rerender({ active: true });
       expect(infoCalls()).toBe(1);
@@ -359,6 +364,10 @@ describe('NetworkInfoContent cluster runtime events (#436)', () => {
   afterEach(() => resetNetworkRuntimeStore());
 
   it('re-reads the info payload when this network gets a runtime observation', async () => {
+    apiGetData.mockImplementation(async (path: string) =>
+      path === '/cluster/placement'
+        ? { hosts: [], cluster_enabled: true }
+        : String(path).endsWith('/network-runtime') ? { networks: [] } : info());
     const view = render(NetworkInfoContent, { labId: 'a.json', network: network() });
     await waitFor(() => expect(infoCalls()).toBe(1));
 
@@ -369,6 +378,23 @@ describe('NetworkInfoContent cluster runtime events (#436)', () => {
     await waitFor(() => expect(infoCalls()).toBe(2));
     // The shared runtime cache is dropped, so the cluster section re-reads too.
     await waitFor(() => expect(runtimeCalls()).toBe(2));
+
+    view.unmount();
+  });
+
+  it('stops reading the runtime endpoint on a standalone install', async () => {
+    apiGetData.mockImplementation(async (path: string) =>
+      path === '/cluster/placement'
+        ? { hosts: [], cluster_enabled: false }
+        : String(path).endsWith('/network-runtime') ? { networks: [] } : info());
+    const view = render(NetworkInfoContent, { labId: 'a.json', network: network() });
+    // The first load runs before the probe answers; once it has, polls skip it.
+    await waitFor(() => expect(get(clusterEnabledStore)).toBe(false));
+    await waitFor(() => expect(infoCalls()).toBe(1));
+    const before = runtimeCalls();
+    await view.rerender({ network: network({ count: 2 }) });
+    await waitFor(() => expect(infoCalls()).toBe(2));
+    expect(runtimeCalls()).toBe(before);
 
     view.unmount();
   });
