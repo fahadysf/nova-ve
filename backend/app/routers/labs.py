@@ -2313,6 +2313,13 @@ async def start_node(
     return response
 
 
+async def _on_owner(lab_id: str, node_id: int, call):
+    """Run a node query; one answered by another host is awaited off the loop."""
+    if cluster_registry.remote(lab_id, node_id) is None:
+        return call()
+    return await asyncio.to_thread(call)
+
+
 @asynccontextmanager
 async def _start_admission(db: AsyncSession, scoped_path: str, node_id: int):
     """The lab file and owner quota locks, for one placement reservation."""
@@ -2591,7 +2598,9 @@ async def node_logs(
         "code": 200,
         "status": "success",
         "message": "Node logs fetched.",
-        "data": {"logs": runtime_service.read_logs(lab_id, node_id, tail=tail)},
+        "data": {"logs": await _on_owner(
+            lab_id, node_id, lambda: runtime_service.read_logs(lab_id, node_id, tail=tail)
+        )},
     }
 
 
@@ -2604,7 +2613,10 @@ async def node_console(
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
-        console = NodeRuntimeService().console_info(data, node_id)
+        console = await _on_owner(
+            str(data.get("id")), node_id,
+            lambda: NodeRuntimeService().console_info(data, node_id),
+        )
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -2645,7 +2657,10 @@ async def node_qemu_preview(
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
-        preview = NodeRuntimeService().qemu_command_preview(data, node_id)
+        preview = await _on_owner(
+            str(data.get("id")), node_id,
+            lambda: NodeRuntimeService().qemu_command_preview(data, node_id),
+        )
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -2665,7 +2680,10 @@ async def node_telnet(
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
-        console = NodeRuntimeService().console_info(data, node_id)
+        console = await _on_owner(
+            str(data.get("id")), node_id,
+            lambda: NodeRuntimeService().console_info(data, node_id),
+        )
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -2717,7 +2735,10 @@ async def node_rdp(
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
-        console = NodeRuntimeService().console_info(data, node_id)
+        console = await _on_owner(
+            str(data.get("id")), node_id,
+            lambda: NodeRuntimeService().console_info(data, node_id),
+        )
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -2836,7 +2857,10 @@ async def node_external_console(
         # the port, so the advertised host:port actually accepts connections.
         # mode="second" (#268) resolves the secondary console session — its
         # port is wildcard-bound too while external consoles are enabled.
-        console = runtime_service.console_info(data, node_id, mode=mode_normalized)
+        console = await _on_owner(
+            lab_id, node_id,
+            lambda: runtime_service.console_info(data, node_id, mode=mode_normalized),
+        )
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -2933,7 +2957,10 @@ async def node_html5(
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
         runtime_service = NodeRuntimeService()
-        console_info = runtime_service.console_info(data, node_id, mode=console)
+        console_info = await _on_owner(
+            str(data.get("id")), node_id,
+            lambda: runtime_service.console_info(data, node_id, mode=console),
+        )
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -3576,7 +3603,10 @@ async def get_interface_live_mac(
 
     lab_id = str(data.get("id", "")).strip()
     runtime_service = NodeRuntimeService()
-    result = runtime_service.read_live_mac(lab_id, node_id, idx, lab_data=data)
+    result = await _on_owner(
+        lab_id, node_id,
+        lambda: runtime_service.read_live_mac(lab_id, node_id, idx, lab_data=data),
+    )
 
     path = _normalize_relative_lab_path(scoped_path)
     labs_dir = _labs_dir()

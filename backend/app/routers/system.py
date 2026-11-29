@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -616,8 +618,9 @@ async def tail_log_file(
         try:
             from app.services.node_runtime_service import NodeRuntimeService
 
-            content = NodeRuntimeService().read_logs(
-                target["lab_id"], int(target["node_id"] or 0), tail=lines
+            content = await asyncio.to_thread(
+                NodeRuntimeService().read_logs,
+                target["lab_id"], int(target["node_id"] or 0), tail=lines,
             )
         except (ValueError, TypeError):
             return JSONResponse(

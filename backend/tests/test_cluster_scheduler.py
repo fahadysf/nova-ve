@@ -14,13 +14,15 @@ from app.models.cluster import (
     ClusterNetworkRevision,
     ClusterPlacement,
 )
-from app.services.cluster import networks
+from app.services.cluster import artifacts, networks
 from app.services.cluster.agent_core import AgentCore
 from app.services.cluster.protocol import ClusterError, enrollment_proof, token_key
 from app.services.cluster.registry import cluster_registry
+from app.services.cluster.relay import console_relay
 from app.services.cluster.service import StartView, cluster_service
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.resource_quota import ResourceQuotaContext
+from app.services.ws_hub import ws_hub
 from tests.cluster_fakes import (  # noqa: F401 - fixture
     LAB_ID,
     cluster_env,
@@ -241,6 +243,71 @@ def test_pending_local_starts_count_against_the_owner_quota(cluster_env):
         })
         with pytest.raises(NodeRuntimeError, match="2 in use plus 2 requested"):
             NodeRuntimeService()._enforce_node_quota(quota, 2, 2048)
+
+    run(cluster_env, scenario)
+
+
+def test_remote_captures_are_limited_on_the_controller(cluster_env, monkeypatch):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        lab = write_lab(cluster_env, [node(1, placement_host_id=peer)])
+        await start(db, lab)
+        release = asyncio.Event()
+
+        async def capture(*_args):
+            await release.wait()
+            return {}
+
+        cluster_env.hosts[peer].capture = capture
+        first = asyncio.create_task(cluster_service.capture(lab, 1, 0, {}))
+        await asyncio.sleep(0)
+        await refused(cluster_service.capture(lab, 1, 0, {}), "capture_busy")
+        release.set()
+        assert await first == {}
+        assert await cluster_service.capture(lab, 1, 0, {}) == {}
+
+    run(cluster_env, scenario)
+
+
+def test_image_transfer_reports_percentages(cluster_env, monkeypatch):
+    events = []
+
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        host = cluster_env.hosts[peer]
+        host.has_image = False
+
+        def sync(entries, progress=None):
+            if progress:
+                for sent in (1, 50, 100):
+                    progress(sent, 100)
+
+        host.sync_artifacts = sync
+        monkeypatch.setattr(artifacts, "image_files", lambda node_data: ["qemu/img/hda.qcow2"])
+        monkeypatch.setattr(artifacts, "manifest", lambda files: [])
+
+        async def publish(path, event_type, payload, **_):
+            if "percent" in payload:
+                events.append(payload["percent"])
+
+        monkeypatch.setattr(ws_hub, "publish", publish)
+        await start(db, write_lab(cluster_env, [node(1, placement_host_id=peer)]))
+        await asyncio.sleep(0.05)
+        assert events == [1, 50, 100]
+
+    run(cluster_env, scenario)
+
+
+def test_console_relays_close_when_reconciliation_finds_a_node_stopped(cluster_env, monkeypatch):
+    closed = []
+
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        await start(db, write_lab(cluster_env, [node(1, placement_host_id=peer)]))
+        monkeypatch.setattr(console_relay, "close", closed.append)
+        cluster_env.hosts[peer].running.clear()
+        await cluster_service.run_cycle(db)
+        assert cluster_registry.get(*KEY)["state"] == "stopped" and KEY in closed
 
     run(cluster_env, scenario)
 

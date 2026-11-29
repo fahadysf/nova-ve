@@ -14,6 +14,7 @@ argument list and a private configuration file, never through a shell.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import secrets
@@ -22,6 +23,8 @@ import ssl
 import subprocess
 import tempfile
 from pathlib import Path
+
+from app.services.cluster.protocol import ClusterError
 
 AGENT_DOMAIN = "agent.nova-ve.internal"
 CONTROLLER_NAME = "nova-ve-controller"
@@ -60,12 +63,14 @@ def agent_server_name(host_id: str) -> str:
 def write_private(path: Path, data: bytes) -> None:
     """Atomically write an owner-only file."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.unlink(missing_ok=True)
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
-        handle.write(data)
-    os.replace(temporary, path)
+    # A unique name (mode 0600), so concurrent writers never share a file.
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _openssl(*args: str) -> subprocess.CompletedProcess[bytes]:
@@ -115,7 +120,9 @@ def fingerprint(pem: bytes) -> str:
 class ControllerPki:
     """CA and controller client certificate stored under ``directory``."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, may_create_ca: bool = True) -> None:
+        # False once hosts are enrolled: a new authority would strand them all.
+        self.may_create_ca = may_create_ca
         self.directory = Path(directory)
         self.ca_cert_path = self.directory / "ca.crt"
         self.ca_key_path = self.directory / "ca.key"
@@ -123,7 +130,21 @@ class ControllerPki:
         self.client_key_path = self.directory / "controller.key"
 
     def ensure(self) -> None:
+        """Create missing material; one process and thread at a time."""
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(self.directory / ".lock", "a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._ensure_locked()
+
+    def _ensure_locked(self) -> None:
         if not (self.ca_cert_path.exists() and self.ca_key_path.exists()):
+            if not self.may_create_ca:
+                raise ClusterError(
+                    "ca_unavailable",
+                    "The cluster certificate authority is missing, and hosts were enrolled with "
+                    "it. Restore the cluster directory from backup.",
+                    status=503,
+                )
             key = new_key()
             with tempfile.TemporaryDirectory(prefix="nova-ve-pki-") as name:
                 directory = Path(name)

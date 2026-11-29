@@ -5,9 +5,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
 import ssl
 import tempfile
-from typing import Any, BinaryIO
+import time
+from typing import Any, BinaryIO, Callable
 
 import httpx
 
@@ -15,6 +19,21 @@ from app.services.cluster import artifacts
 from app.services.cluster.agent_core import AgentCore
 from app.services.cluster.pki import agent_server_name
 from app.services.cluster.protocol import ClusterError, HostUnreachable
+
+
+# Largest PCAP any capture may return; the host enforces the same bound.
+CAPTURE_MAX_BYTES = 16 * 1024 * 1024
+_CAPTURE_DEFAULT_BYTES = 8 * 1024 * 1024
+_CAPTURE_MAX_DURATION_S = 60
+_MAX_ERROR_BYTES = 64 * 1024
+
+Progress = Callable[[int, int], None]
+
+
+def _counted(handle: BinaryIO, report: Callable[[int], None]):
+    while chunk := handle.read(1 << 20):
+        yield chunk
+        report(len(chunk))
 
 
 class LocalAgent:
@@ -32,7 +51,7 @@ class LocalAgent:
         self.resolve_image = core.resolve_image
         self.capture = core.capture
 
-    def sync_artifacts(self, entries: list[dict[str, Any]]) -> int:
+    def sync_artifacts(self, entries: list[dict[str, Any]], progress: Progress | None = None) -> int:
         return 0
 
     def network(self, action: str, intent: dict[str, Any], *, release: bool = False) -> dict[str, Any]:
@@ -86,11 +105,40 @@ class RemoteAgent:
         return self._request("POST", "/query", json=body).json()["result"]
 
     def open_iol_snapshot(self, lab: dict[str, Any], node_id: int) -> BinaryIO:
-        response = self._request("POST", "/snapshot", json={"lab": lab, "node_id": node_id}, timeout=600)
+        # Spooled to disk as it arrives, never held in memory.
         handle = tempfile.TemporaryFile()
-        handle.write(response.content)
+        try:
+            with httpx.Client(verify=self.context, timeout=httpx.Timeout(600, connect=5),
+                              trust_env=False) as client, client.stream(
+                "POST", self.base_url + "/snapshot", json={"lab": lab, "node_id": node_id},
+                headers={"X-Nova-Host-Id": self.host_id},
+                extensions={"sni_hostname": agent_server_name(self.host_id)},
+            ) as response:
+                if response.status_code >= 400:
+                    body = b""
+                    for chunk in response.iter_bytes():
+                        body += chunk
+                        if len(body) > _MAX_ERROR_BYTES:
+                            break
+                    raise self._refusal(response.status_code, body)
+                for chunk in response.iter_bytes():
+                    handle.write(chunk)
+        except (httpx.HTTPError, OSError) as exc:
+            handle.close()
+            raise HostUnreachable(f"The compute host did not answer ({type(exc).__name__}).") from exc
+        except BaseException:
+            handle.close()
+            raise
         handle.seek(0)
         return handle
+
+    @staticmethod
+    def _refusal(status: int, body: bytes) -> ClusterError:
+        try:
+            error = json.loads(body)
+            return ClusterError(str(error["reason"]), str(error["message"]), status=status)
+        except (ValueError, KeyError, TypeError):
+            return HostUnreachable(f"The compute host failed with HTTP {status}.")
 
     async def capture(
         self, lab: dict[str, Any], node_id: int, interface_index: int, limits: dict[str, Any],
@@ -98,56 +146,83 @@ class RemoteAgent:
         # Asynchronous so that cancelling the caller closes the connection and
         # thereby stops the capture on the host.
         body = {"lab": lab, "node_id": node_id, "interface_index": interface_index, "limits": limits}
-        try:
+        requested = limits.get("max_bytes")
+        cap = min(requested, CAPTURE_MAX_BYTES) if type(requested) is int and requested > 0 \
+            else _CAPTURE_DEFAULT_BYTES
+
+        async def receive() -> tuple[bytes, dict[str, str]]:
             async with httpx.AsyncClient(
-                verify=self.context, timeout=httpx.Timeout(660, connect=5), trust_env=False
-            ) as client:
-                response = await client.post(
-                    self.base_url + "/capture", json=body,
-                    headers={"X-Nova-Host-Id": self.host_id},
-                    extensions={"sni_hostname": agent_server_name(self.host_id)},
-                )
-        except (httpx.HTTPError, OSError) as exc:
+                verify=self.context, timeout=httpx.Timeout(90, connect=5), trust_env=False
+            ) as client, client.stream(
+                "POST", self.base_url + "/capture", json=body,
+                headers={"X-Nova-Host-Id": self.host_id},
+                extensions={"sni_hostname": agent_server_name(self.host_id)},
+            ) as response:
+                failed = response.status_code >= 400
+                limit = _MAX_ERROR_BYTES if failed else cap
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    data += chunk
+                    if len(data) > limit:
+                        raise ClusterError(
+                            "capture_failed", "The compute host sent more data than allowed.",
+                            status=502,
+                        )
+                if failed:
+                    raise self._refusal(response.status_code, bytes(data))
+                return bytes(data), dict(response.headers)
+
+        try:
+            # The whole exchange is bounded, however slowly the bytes arrive.
+            data, received = await asyncio.wait_for(receive(), _CAPTURE_MAX_DURATION_S + 60)
+        except (httpx.HTTPError, OSError, asyncio.TimeoutError) as exc:
             raise HostUnreachable(f"The compute host did not answer ({type(exc).__name__}).") from exc
-        if response.status_code >= 400:
-            try:
-                error = response.json()
-                raise ClusterError(error["reason"], error["message"], status=response.status_code)
-            except (ValueError, KeyError, TypeError):
-                raise HostUnreachable(
-                    f"The compute host failed with HTTP {response.status_code}."
-                ) from None
+        # Only capture metadata is passed on; the file name is chosen here.
         headers = {
-            name: value for name, value in response.headers.items()
-            if name.lower() not in ("content-length", "content-type", "date", "server")
+            name: value for name, value in received.items()
+            if name.lower().startswith("x-capture-")
         }
-        filename = headers.pop("x-nova-capture-filename", "capture.pcap")
-        return {"pcap": response.content, "filename": filename, "headers": headers}
+        filename = f"node{int(node_id)}-if{int(interface_index)}-{int(time.time())}.pcap"
+        return {"pcap": data, "filename": filename, "headers": headers}
 
     def resolve_image(self, node: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/images/resolve", json={"node": node}, timeout=60).json()
 
-    def sync_artifacts(self, entries: list[dict[str, Any]]) -> int:
+    def sync_artifacts(self, entries: list[dict[str, Any]], progress: Progress | None = None) -> int:
         """Send the files the host lacks; returns how many were transferred."""
         if not entries:
             return 0
         wanted = self._request(
             "POST", "/artifacts/check", json={"entries": entries}, timeout=900
         ).json()["missing"]
+        total, sent = sum(int(entry.get("size") or 0) for entry in wanted), 0
+
+        def report(count: int) -> None:
+            nonlocal sent
+            sent += count
+            if progress and total:
+                progress(min(sent, total), total)
+
         for entry in wanted:
             path = artifacts.safe_path(entry["root"], entry["path"])
             with path.open("rb") as handle:
                 self._request(
                     "PUT", f"/artifacts/{entry['root']}",
                     params={"path": entry["path"], "sha256": entry["sha256"]},
-                    content=iter(lambda: handle.read(1 << 20), b""), timeout=900,
+                    content=_counted(handle, report), timeout=900,
                 )
         return len(wanted)
 
-    def send_docker_image(self, handle: BinaryIO) -> None:
-        self._request(
-            "PUT", "/docker/images", content=iter(lambda: handle.read(1 << 20), b""), timeout=1800
-        )
+    def send_docker_image(self, handle: BinaryIO, progress: Progress | None = None) -> None:
+        total, sent = os.fstat(handle.fileno()).st_size, 0
+
+        def report(count: int) -> None:
+            nonlocal sent
+            sent += count
+            if progress and total:
+                progress(min(sent, total), total)
+
+        self._request("PUT", "/docker/images", content=_counted(handle, report), timeout=1800)
 
     def network(self, action: str, intent: dict[str, Any], *, release: bool = False) -> dict[str, Any]:
         body = {"intent": intent, "release": release}

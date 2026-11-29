@@ -168,7 +168,10 @@ def main(argv: list[str] | None = None) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     join = commands.add_parser("enroll", help="join this host to a controller")
     join.add_argument("--controller", required=True)
-    join.add_argument("--token", required=True)
+    token = join.add_mutually_exclusive_group(required=True)
+    token.add_argument("--token", help="visible in process lists; prefer --token-stdin")
+    token.add_argument("--token-stdin", action="store_true",
+                       help="read the enrollment token from standard input")
     join.add_argument("--ca-fingerprint", required=True)
     join.add_argument("--advertise-address", default="",
                       help="address the controller and peers use to reach this host "
@@ -187,6 +190,8 @@ def main(argv: list[str] | None = None) -> None:
     os.environ.setdefault("NOVA_VE_AGENT_MODE", "true")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     if args.command == "enroll":
+        if args.token_stdin:
+            args.token = sys.stdin.readline().strip()
         enroll(args)
         return
     directory = state_dir()

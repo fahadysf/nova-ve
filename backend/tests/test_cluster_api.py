@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cluster administration, enrollment and node lifecycle over HTTP (#436)."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -119,6 +120,14 @@ def test_normal_lab_routes_operate_a_node_on_another_host(api, cluster_env, monk
     assert started["code"] == 200, started
     assert started["data"]["host_id"] == peer
     host = cluster_env.hosts[peer]
+    answer = host.query
+
+    def query_off_the_event_loop(*args):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return answer(*args)
+
+    host.query = query_off_the_event_loop
     saved = json.loads((cluster_env.settings.LABS_DIR / "demo.json").read_text())
     assert saved["nodes"]["1"]["assigned_host_id"] == peer
     listed = api.get("/api/labs/demo.json/nodes").json()["data"]["1"]

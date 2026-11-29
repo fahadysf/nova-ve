@@ -53,7 +53,9 @@ class ClusterRegistry:
         return any(not host["is_local"] for host in self.hosts.values())
 
     def pki(self) -> ControllerPki:
-        return ControllerPki(get_settings().BASE_DATA_DIR / "cluster")
+        return ControllerPki(
+            get_settings().BASE_DATA_DIR / "cluster", may_create_ca=not self.enabled
+        )
 
     def _default_agent(self, host: dict[str, Any]):
         if host["is_local"]:

@@ -2,10 +2,14 @@
 """The agent's execution contract and its mutually authenticated transport (#436)."""
 
 import asyncio
+import re
 import hashlib
+import io
 import socket
 import ssl
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -184,7 +188,9 @@ def test_agent_requires_mutual_tls_bound_to_its_host_id_and_tunnels_consoles(
     })
 
     async def capture(self, lab, node_id, interface_index, limits):
-        return {"pcap": b"PCAP", "filename": "n.pcap", "headers": {"X-Capture-Packets": "1"}}
+        data = b"x" * 20000 if interface_index == 9 else b"PCAP"
+        return {"pcap": data, "filename": '../evil".pcap',
+                "headers": {"X-Capture-Packets": "1", "Set-Cookie": "stolen=1"}}
 
     monkeypatch.setattr(AgentCore, "capture", capture)
     config = {"host_id": HOST_ID, "listen": "127.0.0.1", "port": _free_port(), "tunnel_port": _free_port()}
@@ -196,8 +202,13 @@ def test_agent_requires_mutual_tls_bound_to_its_host_id_and_tunnels_consoles(
         assert agent.execute(request("op-9", 1))["running"] is True
         assert agent.operation("op-9")["state"] == "succeeded"
         captured = asyncio.run(agent.capture({"id": LAB_ID}, 1, 0, {}))
-        assert (captured["pcap"], captured["filename"]) == (b"PCAP", "n.pcap")
-        assert captured["headers"]["x-capture-packets"] == "1"
+        assert captured["pcap"] == b"PCAP"
+        # The controller names the file and forwards capture metadata only.
+        assert re.fullmatch(r"node1-if0-\d+\.pcap", captured["filename"])
+        assert captured["headers"] == {"x-capture-packets": "1"}
+        with pytest.raises(ClusterError) as oversized:
+            asyncio.run(agent.capture({"id": LAB_ID}, 1, 9, {"max_bytes": 4096}))
+        assert oversized.value.reason == "capture_failed"
         # A streamed upload larger than one chunk arrives intact.
         payload = bytes(range(256)) * 12000
         digest = hashlib.sha256(payload).hexdigest()
@@ -301,3 +312,26 @@ def test_inventory_proves_stops_from_the_journal_and_admits_failed_probes(
     # The container runtime does not answer: neither running nor stopped.
     monkeypatch.setattr(NodeRuntimeService, "_quota_runtime_liveness", lambda self, item: None)
     assert core.inventory()[0]["running"] is None
+
+
+def test_the_cluster_authority_is_created_once_and_never_silently_replaced(cluster_env):
+    directory = cluster_env.tmp / "authority"
+    with ThreadPoolExecutor(4) as pool:
+        pems = set(pool.map(lambda _: pki.ControllerPki(directory).ca_pem(), range(4)))
+    assert len(pems) == 1
+    pki.ControllerPki(directory).client_context()
+    (directory / "ca.key").unlink()
+    with pytest.raises(ClusterError) as caught:
+        pki.ControllerPki(directory, may_create_ca=False).client_context()
+    assert caught.value.reason == "ca_unavailable"
+    assert (directory / "ca.crt").read_bytes() in pems
+
+
+def test_enrollment_reads_its_token_from_standard_input(monkeypatch):
+    seen = []
+    # ``main`` sets this for the agent process; keep it out of later tests.
+    monkeypatch.setenv("NOVA_VE_AGENT_MODE", "true")
+    monkeypatch.setattr(cluster_agent, "enroll", lambda args: seen.append(args.token))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("id.secret\n"))
+    cluster_agent.main(["enroll", "--controller", "http://c", "--ca-fingerprint", "ab", "--token-stdin"])
+    assert seen == ["id.secret"]

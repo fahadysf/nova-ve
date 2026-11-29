@@ -140,7 +140,7 @@ class FakeHost:
         self._check()
         return {"present": self.has_image, "files": []}
 
-    def sync_artifacts(self, entries):
+    def sync_artifacts(self, entries, progress=None):
         return 0
 
     def network(self, action, intent, *, release=False):
@@ -306,8 +306,8 @@ async def join(env, db, name="peer"):
 def token_of(command):
     import shlex
 
-    words = shlex.split(command["command"])
-    return words[words.index("--token") + 1].split(".", 1)
+    # printf '%s\\n' TOKEN | sudo ... --token-stdin
+    return shlex.split(command["command"])[2].split(".", 1)
 
 
 def enrollment_request(command, *, address="192.0.2.10"):

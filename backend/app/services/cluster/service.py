@@ -54,6 +54,7 @@ from app.services.cluster.protocol import (
     token_key,
 )
 from app.services.cluster.registry import cluster_registry
+from app.services.cluster.relay import console_relay
 from app.services.host_net import HostNetError
 from app.services.lab_paths import find_runtime_lab_path, runtime_lab_paths
 from app.services.lab_service import LabService
@@ -70,6 +71,8 @@ _HOSTNAME = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9]([A-Za-z0-9-]{0,62})(\.[A-Za-z
 _INTERFACE = re.compile(r"[A-Za-z0-9_.@-]{0,15}")
 # A reservation this old with no record on its host never arrived there.
 _UNSEEN_OPERATION_GRACE_S = 60
+# Remote captures the controller buffers at once, in total.
+_REMOTE_CAPTURES = 4
 # Periodic network re-convergence, in poll cycles.
 _NETWORK_EVERY = 12
 # ``link_digest`` of a runtime seen alive whose links have not been recorded.
@@ -142,6 +145,7 @@ class ClusterService:
         self._lab_stamps: dict[str, int] = {}
         # Nodes with a start between reservation and the host's answer.
         self._starting: set[tuple[str, int]] = set()
+        self._captures: set[tuple[str, int, int]] = set()
 
     def _lock(self, *key: Any) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -316,9 +320,11 @@ class ClusterService:
         from app.services.cluster.pki import fingerprint
 
         ca_fingerprint = await asyncio.to_thread(lambda: fingerprint(pki.ca_pem()))
-        command = shlex.join([
+        # The token travels on standard input from a shell builtin, so it is in
+        # no process list and not in sudo's log of the command.
+        command = shlex.join(["printf", "%s\\n", f"{token_id}.{secret}"]) + " | " + shlex.join([
             "sudo", "./deploy/scripts/install-agent.sh", "--controller", url,
-            "--token", f"{token_id}.{secret}", "--ca-fingerprint", ca_fingerprint,
+            "--ca-fingerprint", ca_fingerprint, "--token-stdin",
         ])
         await audit_service.record(
             "cluster.enrollment_create", actor=actor, target_type="cluster_enrollment",
@@ -520,6 +526,9 @@ class ClusterService:
     async def _set(self, db: AsyncSession, key: tuple, **changes: Any) -> dict[str, Any]:
         previous = cluster_registry.get(*key)
         entry = cluster_registry.update(key, **changes)
+        if entry["state"] not in ACTIVE_STATES:
+            # Reconciliation found it stopped: its relay must not stay open.
+            console_relay.close(key)
         await self.flush(db)
         if previous["state"] != entry["state"]:
             await self._publish(entry, message=entry.get("error"))
@@ -778,7 +787,21 @@ class ClusterService:
         name = cluster_registry.host_name(host_id)
         kind = str(node.get("type") or "")
 
+        loop = asyncio.get_running_loop()
+        shown = [-1]
+
+        def progress(sent: int, total: int) -> None:
+            # Called from the transfer thread; every fifth percent is enough.
+            percent = sent * 100 // total
+            if percent // 5 != shown[0] // 5 or percent == 100 and shown[0] != 100:
+                shown[0] = percent
+                asyncio.run_coroutine_threadsafe(publish(
+                    progress="images", percent=percent, bytes_sent=sent, bytes_total=total,
+                    message=f"Copying image data to {name}: {percent}%.",
+                ), loop)
+
         def send() -> None:
+            shown[0] = -1
             templates = artifacts.manifest(("templates", p) for p in artifacts.template_files(node))
             agent.sync_artifacts(templates)
             if kind == "docker":
@@ -796,11 +819,14 @@ class ClusterService:
                         "image_conflict", f"{name} holds a different image tagged {reference!r}."
                     )
                 with artifacts.docker_save(reference) as handle:
-                    agent.send_docker_image(handle)
+                    agent.send_docker_image(handle, progress=progress)
                 return
             files = artifacts.image_files(node)
             if files:
-                agent.sync_artifacts(artifacts.manifest(("images", p) for p in files))
+                shown[0] = -1
+                agent.sync_artifacts(
+                    artifacts.manifest(("images", p) for p in files), progress=progress
+                )
             elif not agent.resolve_image(node).get("present"):
                 raise ClusterError("missing_image", f"Image {node.get('image')!r} is not available.")
 
@@ -1296,6 +1322,13 @@ class ClusterService:
         for sample in asyncio.as_completed([one(h) for h in list(cluster_registry.hosts)]):
             await self._apply_sample(db, *(await sample))
         if not cluster_registry.enabled:
+            # With the last remote host gone, existing networks still have to
+            # return to standalone use.
+            if self._cycle % _NETWORK_EVERY == 0 and (
+                await db.execute(select(ClusterNetworkRecord.network_uid).limit(1))
+            ).first():
+                await self.converge_networks(db)
+            self._cycle += 1
             return
         paths = await self._current_paths(db)
         for path in paths:
@@ -1349,6 +1382,7 @@ class ClusterService:
         node = (lab.get("nodes") or {}).get(str(node_id)) or {}
         if node.get("assigned_host_id") and not cluster_registry.loaded:
             raise ClusterError("host_unknown_state", "Cluster state is not loaded yet.", status=503)
+        selected = (lab_id, int(node_id), int(interface_index))
         host_id = cluster_registry.target(entry) if entry else None
         if host_id in (None, cluster_registry.local_id):
             agent = LocalAgent(host_id or "local", cluster_registry.local_core)
@@ -1356,6 +1390,15 @@ class ClusterService:
             if entry["state"] != "running":
                 raise ClusterError("node_not_running", f"The node is {entry['state']}.")
             agent = cluster_registry.agent(host_id)
+            if selected in self._captures or len(self._captures) >= _REMOTE_CAPTURES:
+                raise ClusterError(
+                    "capture_busy", "Too many remote captures are running. Retry shortly.", status=429
+                )
+            self._captures.add(selected)
+            try:
+                return await agent.capture(lab, node_id, interface_index, limits)
+            finally:
+                self._captures.discard(selected)
         return await agent.capture(lab, node_id, interface_index, limits)
 
     async def _background(self) -> None:
@@ -1438,6 +1481,9 @@ class ClusterService:
                     "them before removal.", data={"dependencies": found},
                 )
             with cluster_registry.lock:
+                for key, e in cluster_registry.placements.items():
+                    if e["host_id"] == host_id:
+                        console_relay.close(key)
                 # Finished history rows no longer point anywhere.
                 for key, e in list(cluster_registry.placements.items()):
                     if e["host_id"] == host_id:

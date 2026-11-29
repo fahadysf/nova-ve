@@ -5,8 +5,8 @@
 # Run the command shown by the controller, from a nova-ve checkout of the same
 # release, on a supported Ubuntu x86_64 host:
 #
-#   sudo ./deploy/scripts/install-agent.sh --controller URL \
-#     --token TOKEN --ca-fingerprint HEX [--advertise-address ADDRESS]
+#   printf '%s\n' TOKEN | sudo ./deploy/scripts/install-agent.sh --controller URL \
+#     --ca-fingerprint HEX --token-stdin [--advertise-address ADDRESS]
 #
 # The controller must be able to reach TCP 7443 and 7444 on this host, and the
 # hosts must reach each other on UDP 4789 over a trusted or encrypted network.
@@ -40,6 +40,24 @@ if [[ -f /etc/systemd/system/nova-ve-backend.service ]]; then
 fi
 if [[ ! "${APP_OWNER}" =~ ^[a-z_][a-z0-9_-]*$ || "${APP_OWNER}" == "root" ]]; then
   echo "Invalid NOVA_VE_SERVICE_USER." >&2
+  exit 1
+fi
+
+# Take the token out of the arguments, and read it before any other command can
+# consume standard input. It reaches the enrollment only through a pipe.
+token=""
+enroll_args=()
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --token-stdin) IFS= read -r token || true ;;
+    --token) token="${2:-}"; shift ;;
+    --token=*) token="${1#--token=}" ;;
+    *) enroll_args+=("$1") ;;
+  esac
+  [[ "$#" -gt 0 ]] && shift
+done
+if [[ -z "${token}" ]]; then
+  echo "An enrollment token is required (--token-stdin)." >&2
   exit 1
 fi
 
@@ -105,11 +123,12 @@ sed -e "s|__APP_OWNER__|${APP_OWNER}|g" -e "s|__APP_GROUP__|${APP_GROUP}|g" \
 chmod 0644 "${UNIT}"
 
 # Enrollment runs as the service account so that it owns its credentials.
-systemd-run --quiet --wait --pipe --collect --expand-environment=no \
+printf '%s\n' "${token}" | systemd-run --quiet --wait --pipe --collect --expand-environment=no \
   --uid="${APP_OWNER}" --gid="${APP_GROUP}" \
   --working-directory="${AGENT_ROOT}/backend" \
   --property="EnvironmentFile=${ENV_FILE}" -- \
-  "${AGENT_ROOT}/backend/.venv/bin/python" -m app.cluster_agent enroll "$@"
+  "${AGENT_ROOT}/backend/.venv/bin/python" -m app.cluster_agent enroll --token-stdin \
+  ${enroll_args[@]+"${enroll_args[@]}"}
 
 systemctl daemon-reload
 systemctl enable nova-ve-agent

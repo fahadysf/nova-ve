@@ -38,7 +38,8 @@ class ClusterEnrollment(Base):
     __tablename__ = "cluster_enrollments"
 
     id = Column(String(32), primary_key=True)
-    # SHA-256 of the one-time secret; the secret itself is never stored.
+    # SHA-256 of the one-time secret. It is also the key of the enrollment MAC,
+    # so it is as sensitive as the secret until the enrollment is used or expires.
     token_hash = Column(String(64), nullable=False)
     name = Column(String(128), nullable=False, default="")
     created_by = Column(String(64), nullable=False)

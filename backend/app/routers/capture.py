@@ -3,6 +3,8 @@
 
 """Lab-scoped cluster views: interface capture and network health (#436)."""
 
+import asyncio
+
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -64,21 +66,29 @@ async def capture(
             ("max_packets", max_packets), ("snaplen", snaplen),
         ) if value is not None
     }
+    async def audit(outcome: str, **detail) -> None:
+        await audit_service.record(
+            "node.capture", actor=current_user.username,
+            **audit_service.node_context(
+                data, node_id, scoped_path,
+                detail={"interface_index": interface_index, "outcome": outcome, **detail},
+            ),
+        )
+
     try:
-        await cluster_service.load_if_assigned(db, data, node_id)
+        await cluster_service.require_state(db)
         # Release the database connection for the length of the capture.
         await db.rollback()
         result = await cancel_on_disconnect(
             request, cluster_service.capture(data, node_id, interface_index, limits)
         )
     except ClusterError as exc:
+        await audit("refused", reason=exc.reason)
         return JSONResponse(status_code=exc.status, content=exc.envelope())
-    await audit_service.record(
-        "node.capture", actor=current_user.username,
-        **audit_service.node_context(
-            data, node_id, scoped_path, detail={"interface_index": interface_index}
-        ),
-    )
+    except asyncio.CancelledError:
+        await audit("cancelled")
+        raise
+    await audit("captured", bytes=len(result["pcap"]))
     return Response(
         result["pcap"], media_type="application/vnd.tcpdump.pcap",
         headers={
