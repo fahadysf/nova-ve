@@ -1,11 +1,13 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-import { render, screen } from '@testing-library/svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { get } from 'svelte/store';
 import AppShell from '$lib/components/shell/AppShell.svelte';
 import { isNavActive } from '$lib/components/shell/nav';
 import { authStore } from '$lib/stores/session';
+import { appearance } from '$lib/stores/appearance';
 import type { UserRead } from '$lib/types';
 
 
@@ -81,5 +83,38 @@ describe('isNavActive (#260)', () => {
     expect(isNavActive('/manage/users/x', '/manage/users')).toBe(true);
     expect(isNavActive('/manage/users-x', '/manage/users')).toBe(false);
     expect(isNavActive('/system/logs', '/system/status')).toBe(false);
+  });
+});
+
+describe('AppShell theme toggle (#430)', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    appearance.activate('dark');
+  });
+
+  afterEach(() => {
+    appearance.activate('dark');
+    window.localStorage.clear();
+  });
+
+  it('mounts the slider in the nav footer at the bottom of the menu', () => {
+    setUser('admin');
+    render(AppShell, { props: { pathname: '/labs' } });
+
+    const nav = screen.getByTestId('app-nav');
+    const footer = screen.getByTestId('app-nav-footer');
+    expect(nav).toContainElement(footer);
+    expect(footer).toContainElement(screen.getByTestId('theme-toggle'));
+  });
+
+  it('flips the active preset when the slider is clicked', async () => {
+    setUser('user');
+    render(AppShell, { props: { pathname: '/labs' } });
+
+    await fireEvent.click(screen.getByTestId('theme-toggle'));
+    expect(get(appearance).activeThemeId).toBe('light');
+
+    await fireEvent.click(screen.getByTestId('theme-toggle'));
+    expect(get(appearance).activeThemeId).toBe('dark');
   });
 });
