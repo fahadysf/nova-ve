@@ -256,3 +256,21 @@ def test_delete_after_restart_cleans_the_remote_host_first(api, cluster_env, mon
     deleted = api.delete(base).json()
     assert deleted["code"] == 200, deleted
     assert not host.running and not host.data
+
+
+def test_paired_template_children_share_a_placement_group(api, cluster_env):
+    api.get("/api/cluster/hosts")
+    child = {"kind": "qemu", "image": "img", "ethernet": 1}
+    (cluster_env.settings.USER_TEMPLATES_DIR / "pair.json").write_text(json.dumps({
+        "kind": "paired", "key": "pair", "name": "pair", "same_host": True,
+        "nodes": [{"id": "a", **child}, {"id": "b", **child}], "links": [],
+    }))
+    write_lab(cluster_env, [])
+    url = "/api/labs/demo.json/nodes/from-paired-template"
+    refused = api.post(url, json={"template_key": "pair", "placement_host_id": "nope"})
+    assert refused.json()["reason"] == "pinned_host_unavailable"
+    created = api.post(url, json={"template_key": "pair", "placement_host_id": None})
+    assert created.status_code == 200, created.text
+    saved = json.loads((cluster_env.settings.LABS_DIR / "demo.json").read_text())["nodes"]
+    assert len({n["placement_group"] for n in saved.values()}) == 1
+    assert [n["placement_host_id"] for n in saved.values()] == [None, None]

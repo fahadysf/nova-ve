@@ -103,11 +103,11 @@ class FakeHost:
         action = request["action"]
         result = {"operation_id": operation_id, "state": "succeeded", "error": None}
         unprovable = request.get("expect_known") and key not in self.known
-        self.known.add(key)
         if unprovable:
             result.update(state="failed", running=None, has_data=False, reason="host_unknown_state")
             self.journal[operation_id] = result
             return result
+        self.known.add(key)
         if action == "start":
             if self.fail_start:
                 result.update(state="failed", error=self.fail_start)

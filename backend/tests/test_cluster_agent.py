@@ -291,6 +291,10 @@ def test_a_reset_agent_cannot_prove_a_known_node_stopped(cluster_env, runtime):
     assert (result["state"], result["running"], result["reason"]) == (
         "failed", None, "host_unknown_state",
     )
+    # Asking again must not turn the refused request into knowledge.
+    again = AgentCore(mirror_labs=True).execute({**stop, "operation_id": "op-again", "revision": 7})
+    assert again["running"] is None
+    assert AgentCore(mirror_labs=True).inventory() == []
     # A request that never reached the host can still be fenced.
     fenced = AgentCore(mirror_labs=True).execute(
         {**request("op-2", 6, "stop"), "lab": {"id": "other", "nodes": {}}, "expect_known": False}

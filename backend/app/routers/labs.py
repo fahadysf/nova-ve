@@ -1465,6 +1465,10 @@ async def create_nodes_from_paired_template(
     children and ALL auto-links in a single transaction; on partial failure
     lab.json is rolled back from a snapshot taken before the first mutation.
     """
+    refusal = _placement_refusal(request)
+    if refusal:
+        return _json_error(refusal["code"], refusal)
+
     template_service = TemplateService()
     paired = await asyncio.to_thread(
         template_service.get_paired_user_template, request.template_key
@@ -1537,6 +1541,14 @@ async def create_nodes_from_paired_template(
 
         created_by_child: dict[str, tuple[int, dict]] = {}
 
+        # A template with ``same_host`` keeps its children on one compute host.
+        placement: dict = (
+            {"placement_host_id": request.placement_host_id}
+            if "placement_host_id" in request.model_fields_set else {}
+        )
+        if paired.get("same_host") is True:
+            placement["placement_group"] = str(uuid.uuid4())
+
         try:
             for index, child in enumerate(paired["nodes"]):
                 if not isinstance(child, dict):
@@ -1563,6 +1575,7 @@ async def create_nodes_from_paired_template(
                     left=left,
                     top=top,
                 )
+                payload.update(placement)
                 nodes_map[str(next_id)] = payload
                 created_by_child[child_id] = (next_id, child)
                 created_nodes.append(payload)

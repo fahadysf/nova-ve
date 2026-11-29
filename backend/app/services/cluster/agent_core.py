@@ -170,7 +170,7 @@ class AgentCore:
                     )
                 # Asked before this request leaves its own trace in the journal.
                 unprovable = bool(request.get("expect_known")) and not self._knows(lab_id, node_id)
-                self._journal_node(lab_id, node_id, revision)
+                self._journal_node(lab_id, node_id, revision, unproven=unprovable)
                 record = {
                     "operation_id": operation_id, "action": action, "lab_id": lab_id,
                     "node_id": node_id, "revision": revision, "state": "running",
@@ -248,20 +248,27 @@ class AgentCore:
         found = set()
         for path in self._journal_dir.glob("rev-*.json"):
             data = _read_json(path) or {}
+            if data.get("unproven"):
+                continue
             if isinstance(data.get("lab_id"), str) and type(data.get("node_id")) is int:
                 found.add((data["lab_id"], data["node_id"]))
         return found
 
-    def _journal_node(self, lab_id: str, node_id: int, revision: int) -> None:
+    def _journal_node(
+        self, lab_id: str, node_id: int, revision: int, *, unproven: bool = False,
+    ) -> None:
+        """Record the node's revision fence. ``unproven`` fences it without
+        claiming knowledge of it, so asking twice never turns into proof."""
         _write_json(
             self._revision_path(lab_id, node_id),
-            {"revision": revision, "lab_id": lab_id, "node_id": node_id},
+            {"revision": revision, "lab_id": lab_id, "node_id": node_id, "unproven": unproven},
         )
 
     def _knows(self, lab_id: str, node_id: int) -> bool:
         runtime = NodeRuntimeService()
+        journal = _read_json(self._revision_path(lab_id, node_id))
         return (
-            self._revision_path(lab_id, node_id).exists()
+            journal is not None and not journal.get("unproven")
             or runtime._state_path(lab_id, node_id).exists()
             or runtime._work_dir(lab_id, node_id).exists()
         )

@@ -213,12 +213,6 @@ class ClusterService:
             cluster_registry.loaded = True
             await db.rollback()
 
-    async def load_if_assigned(self, db: AsyncSession, lab: dict[str, Any], node_id: int) -> None:
-        """Load cluster state before routing a node that was cluster-placed."""
-        node = (lab.get("nodes") or {}).get(str(node_id)) or {}
-        if node.get("assigned_host_id") and not cluster_registry.loaded:
-            await self.load(db)
-
     async def announce(self, lab_id: str, node_id: int) -> None:
         """Publish the current placement after a synchronous lifecycle request."""
         entry = cluster_registry.get(lab_id, node_id)
@@ -726,12 +720,26 @@ class ClusterService:
                     "reason": "network_unavailable",
                     "message": f"{host['name']}: the node uses a network bound to the controller host.",
                 })
+            capabilities = (host.get("report") or {}).get("capabilities") or {}
+            if host_id != local and not capabilities.get("overlay") and any(
+                not networks.host_bound(n) for n in network_list
+            ):
+                reasons.append({
+                    "reason": "network_unavailable",
+                    "message": f"{host['name']}: overlay networking is not supported, and the "
+                               "node has network links.",
+                })
             if not reasons:
                 image = images[host_id]
                 if not image.get("present") and not local_image.get("present"):
                     reasons.append({
                         "reason": "missing_image",
                         "message": f"{host['name']}: image {node.get('image')!r} is not available.",
+                    })
+                elif not image.get("present") and self._transfer_short_of_disk(host, local_image):
+                    reasons.append({
+                        "reason": "insufficient_disk",
+                        "message": f"{host['name']}: not enough free storage to copy the image.",
                     })
                 else:
                     eligible.append((host_rules.rank_key(host, bool(image.get("present"))), host_id))
@@ -756,6 +764,52 @@ class ClusterService:
             "No eligible compute host. " + " ".join(r["message"] for r in refusals),
             data={"reasons": refusals},
         )
+
+    @staticmethod
+    def _transfer_short_of_disk(host: dict[str, Any], local_image: dict[str, Any]) -> bool:
+        """Whether copying the controller's image would eat into the free-disk floor.
+
+        Docker image sizes are not known here and are not counted.
+        """
+        needed = 0
+        for relative in local_image.get("files") or []:
+            try:
+                needed += artifacts.safe_path("images", relative).stat().st_size
+            except (OSError, ClusterError):
+                continue
+        free = int(((host.get("report") or {}).get("resources") or {}).get("disk_free_mb") or 0)
+        return free - needed // 1048576 < get_settings().CLUSTER_MIN_FREE_DISK_MB
+
+    def _group_host(self, lab: dict[str, Any], key: tuple) -> str | None:
+        """The host the node's co-location group is bound to, if any member is."""
+        nodes = lab.get("nodes") or {}
+        group = (nodes.get(str(key[1])) or {}).get("placement_group")
+        if not group:
+            return None
+        held, pinned = set(), set()
+        for node_id, member in nodes.items():
+            if int(node_id) == key[1] or member.get("placement_group") != group:
+                continue
+            entry = cluster_registry.get(key[0], int(node_id))
+            holder = cluster_registry.target(entry) if entry else None
+            runtime = NodeRuntimeService()
+            if holder is None and (
+                runtime.is_node_running(key[0], int(node_id))
+                or runtime._work_dir(key[0], int(node_id)).exists()
+            ):
+                holder = cluster_registry.local_id
+            if holder:
+                held.add(holder)
+            elif member.get("placement_host_id"):
+                pinned.add(member["placement_host_id"])
+        found = held or pinned
+        if len(found) > 1:
+            raise ClusterError(
+                "pinned_host_unavailable",
+                "This node's template keeps it with its partner nodes, which are on or pinned to "
+                "different hosts. Give them one host.",
+            )
+        return next(iter(found), None)
 
     def _network_guests(self, current: tuple):
         """Hosts that already have guests on a network."""
@@ -895,6 +949,16 @@ class ClusterService:
         if "placement_host_id" not in node and data_host is None:
             # Existing and legacy nodes stay on the controller's host.
             pinned = local
+        together = self._group_host(lab, key)
+        if together:
+            mine = data_host or pinned or (local if local_running else None)
+            if mine and mine != together:
+                raise ClusterError(
+                    "pinned_host_unavailable",
+                    "This node's template keeps it with its partner nodes on "
+                    f"{cluster_registry.host_name(together)}.",
+                )
+            pinned = pinned or together
         return {
             "node": node, "entry": entry, "local_running": local_running,
             "data_host": data_host, "pinned": pinned,
@@ -1010,6 +1074,8 @@ class ClusterService:
 
     async def _abandon(self, db: AsyncSession, key: tuple, ticket: dict, message: str) -> None:
         """Nothing was sent to start: release, unless an earlier attempt may exist."""
+        # Whatever failed may have left the session unusable.
+        await db.rollback()
         if self._superseded(key, ticket):
             await self.flush(db)
             return
@@ -1217,6 +1283,7 @@ class ClusterService:
                 except Exception as exc:  # noqa: BLE001 - one node must not stop the others
                     if not isinstance(exc, ClusterError):
                         _logger.exception("link convergence of %s/%s failed", *key)
+                    await db.rollback()
                     message = getattr(exc, "message", None) or str(exc)
                     cluster_registry.update(key, error=message)
                     await self._publish(

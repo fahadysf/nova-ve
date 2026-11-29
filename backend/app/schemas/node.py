@@ -226,6 +226,8 @@ class NodeFromPairedTemplate(BaseModel):
     base_left: int = 0
     base_top: int = 0
     name_overrides: Dict[str, str] = Field(default_factory=dict)
+    # #436: applies to every child, as for single-node creation.
+    placement_host_id: Optional[str] = Field(default=None, max_length=36)
 
 
 class NodeBatchCreate(BaseModel):

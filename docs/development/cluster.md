@@ -30,12 +30,16 @@ A node's `placement_host_id` is absent (controller host), `null` (automatic) or
 a host id (pinned). The server records `assigned_host_id`. A node with a disk or
 saved state stays on the host that holds it until it is wiped.
 
+A paired template that sets `"same_host": true` keeps its nodes together: each
+follows the host its partners are on or pinned to, and a conflicting placement
+is refused.
+
 Reservations count against each host's capacity and the lab owner's quota. If a
 host stops answering, its nodes become `unknown`: nothing is released and no
 second copy is started. Retrying a start resumes the same operation.
 
 Base images, Docker images and user templates are copied to a host on first
-use. A different file with the same image name on the target is reported as a
+use, with progress reported on the lab event feed. A different file with the same image name on the target is reported as a
 conflict and left alone.
 
 ## Maintenance
@@ -43,6 +47,19 @@ conflict and left alone.
 Drain a host to stop new placements; the response lists running nodes, stored
 node disks and dependent networks. A host can be removed once all three are
 empty.
+
+Removal is never forced. A node becomes `unknown`, and stays reserved, when its
+host is unreachable or no longer knows it (for example after the agent's data
+directory was reset). Nothing then proves the runtime stopped, so the node
+cannot be started elsewhere or deleted. Bring the host back with its data to
+resolve it. If that is impossible, keep the host drained: this release has no
+way to retire it.
+
+Removing a host does not contact it. Disable the `nova-ve-agent` service on a
+removed machine.
+
+A network whose owner lab file is missing, unreadable or duplicated is left in
+place and reported as unknown until the file is repaired.
 
 ## Settings
 
@@ -60,12 +77,14 @@ empty.
 
 Set `CLUSTER_CONTROLLER_URL` when the browser address is not reachable from new
 hosts. The controller's certificate authority lives in
-`BASE_DATA_DIR/cluster/`; include it in backups.
+`BASE_DATA_DIR/cluster/`; include it in backups. It is not recreated once hosts
+are enrolled, and certificates are not renewed automatically.
 
 ## Current limits
 
 - Managed network services (DHCP, NAT) run on the controller host.
 - Bridge-Cloud and other physically bound networks serve controller-host nodes only.
-- Paired appliances are not automatically kept together if placed by hand.
-- Image transfers report that they started, without a percentage, and the lab
-  stays locked until the start finishes.
+- Co-located nodes are placed one at a time; capacity for the whole group is
+  not reserved up front.
+- Docker image transfers are not counted against free disk before they start.
+- The placement preview does not consider a node's networks or partners.

@@ -312,6 +312,57 @@ def test_console_relays_close_when_reconciliation_finds_a_node_stopped(cluster_e
     run(cluster_env, scenario)
 
 
+def test_paired_nodes_follow_their_partner_and_refuse_to_split(cluster_env):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        pair = [node(i, placement_group="g", placement_host_id=None) for i in (1, 2)]
+        lab = write_lab(cluster_env, pair)
+        first = await start(db, lab, 1)
+        # Alone, the second node would rank the other, emptier host first.
+        assert (await start(db, lab, 2))["host_id"] == first["host_id"]
+        NodeRuntimeService().stop_node(lab, 2)
+        NodeRuntimeService().wipe_node(lab, 2)
+        elsewhere = ({peer, cluster_registry.local_id} - {first["host_id"]}).pop()
+        lab["nodes"]["2"]["placement_host_id"] = elsewhere
+        write_lab(cluster_env, list(lab["nodes"].values()))
+        error = await refused(start(db, lab, 2), "pinned_host_unavailable")
+        assert "partner" in error.message
+
+    run(cluster_env, scenario)
+
+
+@pytest.mark.parametrize("lack", ["overlay", "disk"])
+def test_eligibility_covers_overlay_support_and_room_for_the_image(cluster_env, lack):
+    async def scenario(db):
+        peer = await join(cluster_env, db)
+        host = cluster_env.hosts[peer]
+        lab = write_lab(
+            cluster_env, [node(1, placement_host_id=peer)],
+            networks={"1": {"id": 1, "name": "lan", "type": "linux_bridge", "config": {},
+                            "runtime": {"bridge_name": "novabr1"}}},
+            links=[{"id": "l", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 1}}],
+        )
+        if lack == "overlay":
+            host.report["capabilities"]["overlay"] = False
+            expected = "overlay"
+        else:
+            image = cluster_env.settings.IMAGES_DIR / "qemu/img/hda.qcow2"
+            image.parent.mkdir(parents=True)
+            with image.open("wb") as handle:
+                handle.truncate(200 * 1048576)
+            cluster_env.hosts[cluster_registry.local_id].resolve_image = lambda _node: {
+                "present": True, "files": ["qemu/img/hda.qcow2"],
+            }
+            host.has_image = False
+            host.report["resources"]["disk_free_mb"] = 2100
+            expected = "copy the image"
+        await cluster_service.refresh_host(db, peer)
+        error = await refused(start(db, lab), "pinned_host_unavailable")
+        assert expected in error.message and host.starts == 0
+
+    run(cluster_env, scenario)
+
+
 def test_confirmed_failure_releases_capacity(cluster_env):
     async def scenario(db):
         peer = await join(cluster_env, db)
@@ -456,8 +507,10 @@ def test_a_reset_agent_keeps_the_reservation_of_a_node_seen_running(cluster_env,
             await cluster_service.run_cycle(db)
             assert cluster_registry.get(*KEY)["state"] == "unknown"
         await refused(start(db, lab), "host_unknown_state")
-        with pytest.raises(NodeRuntimeError, match="cannot|confirmed|no record"):
-            NodeRuntimeService().stop_node(lab, 1)
+        for _ in range(2):
+            with pytest.raises(NodeRuntimeError):
+                NodeRuntimeService().stop_node(lab, 1)
+        await cluster_service.run_cycle(db)
         assert cluster_registry.get(*KEY)["state"] == "unknown"
         assert host.starts == 1
         await refused(cluster_service.remove_host(db, peer, actor="admin"), "host_has_dependencies")
