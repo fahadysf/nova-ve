@@ -788,3 +788,87 @@ def test_unresolved_service_host_in_a_cluster_is_refused_and_kept(fleet):
         assert stored(fleet.env)["networks"]["1"]["config"]["service_host_id"] == FOREIGN
 
     run(fleet.env, scenario)
+
+
+def test_a_failed_first_apply_is_retried_without_guests(fleet, monkeypatch):
+    write_lab(fleet.env, [])
+    preflight = networks.preflight_service_host
+
+    async def scenario(db):
+        from app.services.cluster.service import cluster_service
+
+        _local, b = await cluster(fleet, db, "b")
+        host = cluster_registry.hosts[b.host_id]
+        mtu = host["report"]["underlay_mtu"]
+
+        async def then_lose_the_report(*args):
+            # The host stops reporting its MTU between preflight and apply.
+            await preflight(*args)
+            host["report"].pop("underlay_mtu")
+
+        monkeypatch.setattr(networks, "preflight_service_host", then_lose_the_report)
+        created = await api_create(db, config={**DHCP, "service_host_id": b.host_id})
+        assert created["code"] == 201 and not created["cluster"]["applied"], created
+        assert await record_of(db, UID) is None
+        await cluster_service.converge_networks(db)  # still failing: no residue
+        assert await record_of(db, UID) is None
+        host["report"]["underlay_mtu"] = mtu
+        await cluster_service.converge_networks(db)
+        record = await record_of(db, UID)
+        assert record.participants == [b.host_id]
+        assert b.serves(created["network"]["runtime"]["bridge_name"])
+
+    run(fleet.env, scenario)
+
+
+def test_a_retry_never_revives_a_lab_deleted_after_the_scan(fleet, monkeypatch):
+    _linked_lab(fleet.env, {**DHCP})
+    scan = networks.unapplied_remote_networks
+
+    async def scenario(db):
+        from app.services.cluster.service import cluster_service
+
+        _local, b = await cluster(fleet, db, "b")
+        lab = stored(fleet.env)
+        lab["networks"]["1"]["config"]["service_host_id"] = b.host_id
+        path = fleet.env.settings.LABS_DIR / "demo.json"
+        path.write_text(json.dumps(lab))
+
+        async def then_delete(recorded):
+            found = await scan(recorded)
+            assert [uid for uid, *_ in found] == [UID]
+            path.unlink()
+            return found
+
+        monkeypatch.setattr(networks, "unapplied_remote_networks", then_delete)
+        fleet.log.clear()
+        await cluster_service.converge_networks(db)
+        assert await record_of(db, UID) is None and fleet.log == []
+
+    run(fleet.env, scenario)
+
+
+def test_a_failed_convergence_withdraws_an_earlier_ready(fleet):
+    write_lab(fleet.env, [])
+
+    async def scenario(db):
+        from app.routers import capture
+        from app.services.cluster.service import cluster_service
+
+        _local, b = await cluster(fleet, db, "b")
+        await api_create(db, config={**DHCP, "service_host_id": b.host_id})
+        assert (await record_of(db, UID)).observed[b.host_id]["ready"]
+        mtu = cluster_registry.hosts[b.host_id]["report"].pop("underlay_mtu")
+
+        async def health():
+            response = await capture.network_runtime("demo.json", current_user=ADMIN, db=db)
+            return body(response)["data"]["networks"][0]["hosts"][b.host_id]["health"]
+
+        await cluster_service.converge_networks(db)
+        assert not (await record_of(db, UID)).observed[b.host_id]["ready"]
+        assert await health() == "unknown"
+        cluster_registry.hosts[b.host_id]["report"]["underlay_mtu"] = mtu
+        await cluster_service.converge_networks(db)
+        assert await health() == "ready"
+
+    run(fleet.env, scenario)

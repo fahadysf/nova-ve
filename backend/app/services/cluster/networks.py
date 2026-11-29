@@ -36,7 +36,7 @@ from app.services import host_net
 from app.services.cluster.agent_core import cluster_network_module
 from app.services.cluster.protocol import ACTIVE_STATES, ClusterError
 from app.services.cluster.registry import cluster_registry
-from app.services.lab_paths import find_runtime_lab_path
+from app.services.lab_paths import find_runtime_lab_path, runtime_lab_paths
 from app.services.lab_service import LabService
 from app.services.network_service import (
     NAT_CLOUD_TYPE,
@@ -321,15 +321,17 @@ def _failed(observation: dict[str, Any]) -> bool:
 
 async def converge(
     db: AsyncSession, uid: str, guests: set[str] | Callable[[], set[str]], *,
-    lab: dict[str, Any] | None = None, network_id: int | None = None,
+    lab: dict[str, Any] | None = None, network_id: int | None = None, saved_only: bool = False,
 ) -> ClusterNetworkRecord | None:
     """Bring one network's participants to the wanted set.
 
     ``lab``/``network_id`` identify a lab referencing the network: required to
     create the record, and used to pick up edited service settings. Membership
     is read under the network's lock; ``guests`` (a set, or a callable run
-    under the lock) can only add to it. Returns the record with fresh
-    observations, or ``None`` when the network stays or becomes local.
+    under the lock) can only add to it. With ``saved_only`` the owner lab must
+    still be on disk, so a stale ``lab`` cannot revive a deleted one. Returns
+    the record with fresh observations, or ``None`` when the network stays or
+    becomes local.
     """
     local = cluster_registry.local_id
     if local is None:
@@ -344,7 +346,9 @@ async def converge(
             if referenced is None:
                 raise ClusterError("network_unavailable", "The network no longer exists.")
             _uid, owner_lab, owner_network = network_uid(str(lab["id"]), network_id, referenced)
-            source = await _owner_record(lab, owner_lab, owner_network)
+            source = await _owner_record(
+                None if saved_only else lab, owner_lab, owner_network
+            )
             if source is None:
                 raise ClusterError("network_unavailable", "The network no longer exists in its lab.")
         elif record is None:
@@ -648,6 +652,42 @@ async def ensure_for_node(
         runtime = prepared["networks"][str(network_id)].setdefault("runtime", {})
         runtime["bridge_name"] = record.bridge
     return prepared, attached
+
+
+async def unapplied_remote_networks(
+    recorded: set[str],
+) -> list[tuple[str, dict[str, Any], int]]:
+    """Saved networks another host should serve that have no record yet.
+
+    A first apply that fails leaves nothing behind but the lab file, and with
+    no guests nothing else would try again. Returns ``(uid, lab, network_id)``.
+    """
+    root = get_settings().LABS_DIR
+    paths = await runtime_lab_paths(root)
+
+    def scan() -> list[tuple[str, dict[str, Any], int]]:
+        found = []
+        for lab_id, path in sorted(paths.items()):
+            try:
+                lab = LabService.read_lab_json_static(path)
+                for key, network in (lab.get("networks") or {}).items():
+                    owner = declared_service_host(network)
+                    if (
+                        owner == cluster_registry.local_id
+                        or owner not in cluster_registry.hosts
+                        or not managed_kind(network)
+                        or host_bound(network)
+                    ):
+                        continue
+                    uid, owner_lab, owner_network = network_uid(lab_id, int(key), network)
+                    # A reference is applied through the lab that owns it.
+                    if (owner_lab, owner_network) == (lab_id, int(key)) and uid not in recorded:
+                        found.append((uid, lab, int(key)))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                _logger.debug("lab %s skipped while looking for unapplied networks", path, exc_info=True)
+        return found
+
+    return await asyncio.to_thread(scan)
 
 
 # -- requests from the network API --------------------------------------------

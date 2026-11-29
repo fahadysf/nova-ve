@@ -1330,9 +1330,8 @@ class ClusterService:
         unreadable, duplicated id) leaves its networks as they are.
         """
         records = (await db.execute(select(ClusterNetworkRecord))).scalars().all()
-        for uid, lab_id, network_id, deleting in [
-            (r.network_uid, r.lab_id, r.network_id, r.deleting) for r in records
-        ]:
+        known = [(r.network_uid, r.lab_id, r.network_id, r.deleting) for r in records]
+        for uid, lab_id, network_id, deleting in known:
             try:
                 path, lab = await self._owner_lab(lab_id)
                 if deleting or (lab is not None and str(network_id) not in lab["networks"]):
@@ -1344,7 +1343,13 @@ class ClusterService:
                     await networks.remove(db, uid)
                     continue
                 if lab is None:
-                    await self._mark_unresolved(db, uid)
+                    _logger.warning(
+                        "network %s: its owner lab cannot be resolved; state is unknown", uid
+                    )
+                    await self._mark_unknown(
+                        db, uid, "lab_unresolved",
+                        "The lab that owns this network cannot be resolved.",
+                    )
                     continue
                 guests = self._network_guests((None, None))(uid, lab, network_id)
                 record = await networks.converge(db, uid, guests, lab=lab, network_id=network_id)
@@ -1360,17 +1365,40 @@ class ClusterService:
                     exc_info=not isinstance(exc, ClusterError),
                 )
                 await db.rollback()
+                # An earlier "ready" no longer describes the network.
+                try:
+                    await self._mark_unknown(
+                        db, uid, "converge_failed",
+                        getattr(exc, "message", None) or "The network could not be reconciled.",
+                    )
+                except Exception:  # noqa: BLE001 - the next network still gets its turn
+                    _logger.warning("network %s: its state could not be recorded", uid, exc_info=True)
+                    await db.rollback()
+        if cluster_registry.enabled:
+            await self._apply_unrecorded(db, {uid for uid, *_ in known})
 
-    async def _mark_unresolved(self, db: AsyncSession, uid: str) -> None:
+    async def _apply_unrecorded(self, db: AsyncSession, recorded: set[str]) -> None:
+        """Retry first applies that failed before a record could be kept."""
+        for uid, lab, network_id in await networks.unapplied_remote_networks(recorded):
+            try:
+                await networks.converge(
+                    db, uid, set(), lab=lab, network_id=network_id, saved_only=True
+                )
+            except Exception as exc:  # noqa: BLE001 - one bad network must not stop the rest
+                _logger.warning(
+                    "network %s was not applied: %s", uid, getattr(exc, "message", exc),
+                    exc_info=not isinstance(exc, ClusterError),
+                )
+                await db.rollback()
+
+    async def _mark_unknown(self, db: AsyncSession, uid: str, reason: str, error: str) -> None:
         record = await db.get(ClusterNetworkRecord, uid)
         if record is None:
             return
-        _logger.warning("network %s: its owner lab cannot be resolved; state is unknown", uid)
         observed = dict(record.observed or {})
         for host_id in record.participants or []:
             observed[host_id] = {
-                **(observed.get(host_id) or {}), "ready": False, "reason": "lab_unresolved",
-                "error": "The lab that owns this network cannot be resolved.",
+                **(observed.get(host_id) or {}), "ready": False, "reason": reason, "error": error,
             }
         record.observed = observed
         await db.commit()
