@@ -57,10 +57,25 @@ interface NetworkRuntimeState {
 const RUNTIME_PATH = (labPath: string) => `/labs/${labPath}/network-runtime`;
 
 const CACHE_TTL_MS = 5_000;
-let cache: NetworkRuntimeNetwork[] | null = null;
-let cachedAt = 0;
-let cachedLabPath: string | null = null;
-let inflight: Promise<NetworkRuntimeNetwork[]> | null = null;
+
+interface CacheEntry {
+  labPath: string;
+  networks: NetworkRuntimeNetwork[];
+  at: number;
+}
+
+interface InflightRequest {
+  labPath: string;
+  generation: number;
+  promise: Promise<NetworkRuntimeNetwork[]>;
+}
+
+let cache: CacheEntry | null = null;
+let inflight: InflightRequest | null = null;
+/** Bumped by every refresh/reset: results of older requests are ignored. */
+let generation = 0;
+/** Token of the newest request; only its outcome may write state. */
+let latestRequest = 0;
 
 const { subscribe, update } = writable<NetworkRuntimeState>({
   labPath: null,
@@ -70,16 +85,19 @@ const { subscribe, update } = writable<NetworkRuntimeState>({
 
 /**
  * Live cluster runtime for the current lab. Multiple open info panels share
- * one request per TTL window; failures keep the last data and surface the
- * error without toasting (the section is supplementary).
+ * one request per TTL window; failures keep the last data of the SAME lab
+ * and surface the error without toasting (the section is supplementary).
  */
 export const networkRuntimeStore: Readable<NetworkRuntimeState> = { subscribe };
 
-/** Drop the shared cache so the next load hits the wire (WS event hook). */
+/**
+ * Drop the shared cache so the next load hits the wire (WS event hook). A
+ * request already in flight is abandoned: it may carry pre-event data.
+ */
 export function refreshNetworkRuntime(): void {
+  generation += 1;
   cache = null;
-  cachedAt = 0;
-  cachedLabPath = null;
+  inflight = null;
 }
 
 /**
@@ -87,41 +105,52 @@ export function refreshNetworkRuntime(): void {
  * cluster records) resolve to an empty list — the panel then hides the
  * section. A missing route (404) is likewise quiet.
  */
-export async function loadNetworkRuntime(labPath: string): Promise<NetworkRuntimeNetwork[]> {
-  if (cache && cachedLabPath === labPath && Date.now() - cachedAt < CACHE_TTL_MS) {
-    return cache;
+export function loadNetworkRuntime(labPath: string): Promise<NetworkRuntimeNetwork[]> {
+  if (cache && cache.labPath === labPath && Date.now() - cache.at < CACHE_TTL_MS) {
+    return Promise.resolve(cache.networks);
   }
-  if (inflight && cachedLabPath === labPath) {
-    return inflight;
+  if (inflight && inflight.labPath === labPath && inflight.generation === generation) {
+    return inflight.promise;
   }
-  cachedLabPath = labPath;
-  inflight = apiGetData<{ networks?: NetworkRuntimeNetwork[] }>(RUNTIME_PATH(labPath), {
+  const token = ++latestRequest;
+  const startedIn = generation;
+  // A result may write state only while it is the newest request of the
+  // current generation (no refresh/reset and no later load since).
+  const current = () => token === latestRequest && startedIn === generation;
+  const promise = apiGetData<{ networks?: NetworkRuntimeNetwork[] }>(RUNTIME_PATH(labPath), {
     suppressToast: true,
     retry: 0
   })
     .then((data) => {
       const networks = Array.isArray(data?.networks) ? data.networks : [];
-      cache = networks;
-      cachedAt = Date.now();
-      update((state) => ({ labPath, networks, error: null }));
+      if (current()) {
+        cache = { labPath, networks, at: Date.now() };
+        update(() => ({ labPath, networks, error: null }));
+      }
       return networks;
     })
     .catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      update((state) => ({ labPath, networks: state.networks, error: message }));
-      // Keep whatever we had; the panel keeps rendering the last known
-      // runtime instead of flashing the section away.
-      return cache ?? [];
+      let kept: NetworkRuntimeNetwork[] = [];
+      update((state) => {
+        // Keep the last runtime only for the same lab: after a lab switch a
+        // stale read must not show the previous lab's VNI, MTU and hosts.
+        kept = state.labPath === labPath ? state.networks : [];
+        return current() ? { labPath, networks: kept, error: message } : state;
+      });
+      return kept;
     })
     .finally(() => {
-      inflight = null;
+      if (inflight?.promise === promise) inflight = null;
     });
-  return inflight;
+  inflight = { labPath, generation: startedIn, promise };
+  return promise;
 }
 
 /** Test hook: reset module state between cases. */
 export function resetNetworkRuntimeCache(): void {
   refreshNetworkRuntime();
+  latestRequest += 1;
   update(() => ({ labPath: null, networks: [], error: null }));
 }
 
