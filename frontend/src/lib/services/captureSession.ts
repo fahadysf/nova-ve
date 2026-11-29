@@ -62,6 +62,8 @@ export const captureSession: Readable<CaptureSession | null> = {
 
 let controller: AbortController | null = null;
 let sessionToken = 0;
+/** Why the running capture is being aborted; set before `abort()`. */
+let abortMessage: string | null = null;
 
 /**
  * Start one bounded capture. A capture is already running → no-op (the
@@ -100,7 +102,8 @@ async function runCapture(session: CaptureSession, token: number, signal: AbortS
     toastStore.push(`Packet capture saved: ${result.filename}`, 'success');
   } catch (error) {
     if (isCaptureCancelled(error)) {
-      finish(token, 'cancelled', 'Capture cancelled.');
+      finish(token, 'cancelled', abortMessage ?? 'Capture cancelled.');
+      abortMessage = null;
       return;
     }
     const message = error instanceof Error ? error.message : 'The packet capture failed.';
@@ -119,6 +122,7 @@ function finish(token: number, status: CaptureSessionStatus, message: string): v
 
 /** Explicit cancel: aborts the in-flight request (the host stops capturing). */
 export function cancelCapture(): void {
+  abortMessage = null;
   controller?.abort();
 }
 
@@ -131,6 +135,7 @@ export function dismissCaptureResult(): void {
 
 /** Test hook: reset module state between cases. */
 export function resetCaptureSession(): void {
+  abortMessage = null;
   controller?.abort();
   controller = null;
   sessionToken += 1;
@@ -149,12 +154,17 @@ labState.subscribe((state) => {
   }
   if (state.labId !== lastLabId) {
     lastLabId = state.labId;
-    controller?.abort();
+    if (controller) {
+      abortMessage = 'Capture stopped: lab changed.';
+      controller.abort();
+    }
   }
 });
 
 authStore.subscribe((state) => {
   if (!state.authenticated) {
-    controller?.abort();
+    // Nothing of the signed-out user's session (interface and node names)
+    // may stay on screen, least of all on the login page.
+    resetCaptureSession();
   }
 });

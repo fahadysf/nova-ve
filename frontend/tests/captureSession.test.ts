@@ -57,7 +57,10 @@ beforeEach(() => {
   labState.setLabId('demo.json');
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // downloadPcap revokes its object URL on the next tick; let that fire while
+  // the URL stub is still in place (jsdom has no revokeObjectURL of its own).
+  await new Promise((resolve) => setTimeout(resolve, 5));
   resetCaptureSession();
   vi.unstubAllGlobals();
 });
@@ -123,14 +126,20 @@ describe('captureSession (#436 F6)', () => {
     labState.setLabId('other.json');
     await waitFor(() => expect(signal()?.aborted).toBe(true));
     expect(get(captureSession)?.status).toBe('cancelled');
+    // A lab switch is not an operator cancel and must not read like one.
+    expect(get(captureSession)?.message).toBe('Capture stopped: lab changed.');
   });
 
-  it('aborts on logout', async () => {
+  it('aborts on logout and leaves nothing on screen for the login page', async () => {
     const { signal } = pendingCapture();
     authStore.setUser({ id: 1, username: 'admin', role: 'admin', token: 'x' } as never);
-    startCapture(target, { durationS: 10, interfaceName: 'Gi3' });
+    render(CaptureStatusBar);
+    startCapture(target, { durationS: 10, interfaceName: 'Gi3', nodeName: 'edge-1' });
+    await screen.findByTestId('capture-session-bar');
     authStore.clear();
     await waitFor(() => expect(signal()?.aborted).toBe(true));
+    await waitFor(() => expect(screen.queryByTestId('capture-session-bar')).toBeNull());
+    expect(get(captureSession)).toBeNull();
   });
 
   it('dismiss is refused while a capture is running', async () => {
