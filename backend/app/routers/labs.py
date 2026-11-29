@@ -2255,7 +2255,11 @@ async def start_node(
         audit_service.record(
             "node.start",
             actor=current_user.username,
-            **audit_service.node_context(data, node_id, scoped_path),
+            **audit_service.node_context(
+                data, node_id, scoped_path,
+                detail={"host_id": placed["host_id"], "operation_id": placed["operation_id"]}
+                if placed else None,
+            ),
         ),
         cancelled,
     )

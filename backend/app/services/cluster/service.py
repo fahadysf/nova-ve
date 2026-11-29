@@ -53,7 +53,7 @@ from app.services.cluster.protocol import (
 )
 from app.services.cluster.registry import cluster_registry
 from app.services.host_net import HostNetError
-from app.services.lab_paths import find_runtime_lab_path
+from app.services.lab_paths import find_runtime_lab_path, runtime_lab_paths
 from app.services.lab_service import LabService
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.ws_hub import ws_hub
@@ -893,11 +893,7 @@ class ClusterService:
             await self.refresh_host(db, host_id)
         if not cluster_registry.enabled:
             return
-        with cluster_registry.lock:
-            paths = {
-                e["lab_path"] for e in cluster_registry.placements.values()
-                if e["state"] == "running" and e["lab_path"]
-            }
+        paths = await self._current_paths(db)
         for path in paths:
             await self.sync_lab(db, path)
         recovered = any(
@@ -908,6 +904,24 @@ class ClusterService:
         if recovered or edited or self._cycle % _NETWORK_EVERY == 0:
             await self.converge_networks(db)
         self._cycle += 1
+
+    async def _current_paths(self, db: AsyncSession) -> set[str]:
+        """Lab files of running placements, following labs that were moved."""
+        by_id = await runtime_lab_paths(Path(get_settings().LABS_DIR))
+        paths = set()
+        with cluster_registry.lock:
+            for key, entry in cluster_registry.placements.items():
+                if entry["state"] != "running":
+                    continue
+                path = by_id.get(key[0])
+                if not path:
+                    continue
+                if entry.get("lab_path") != path:
+                    entry["lab_path"] = path
+                    cluster_registry.dirty.add(key)
+                paths.add(path)
+        await self.flush(db)
+        return paths
 
     def _labs_changed(self, paths: set[str]) -> bool:
         """Whether any lab that matters to cluster networking was edited."""

@@ -2,11 +2,18 @@
 """Enrollment, placement, recovery and maintenance (#436)."""
 
 import asyncio
+import json
 
 import pytest
 from sqlalchemy import select
 
-from app.models.cluster import ClusterEnrollment, ClusterNetworkRecord, ClusterPlacement
+from app.models.cluster import (
+    ClusterEnrollment,
+    ClusterNetworkRecord,
+    ClusterNetworkRevision,
+    ClusterPlacement,
+)
+from app.services.cluster import networks
 from app.services.cluster.protocol import ClusterError, enrollment_proof, token_key
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import cluster_service
@@ -301,6 +308,10 @@ def _spanning_lab(env, first, second, config=None):
     )
 
 
+def cluster_service_lab(env):
+    return json.loads((env.settings.LABS_DIR / "demo.json").read_text())
+
+
 def test_network_spanning_hosts_keeps_identity_and_releases_after_cleanup(cluster_env):
     async def scenario(db):
         b = await join(cluster_env, db, "b")
@@ -318,9 +329,22 @@ def test_network_spanning_hosts_keeps_identity_and_releases_after_cleanup(cluste
         vni = record.vni
         sent = cluster_env.hosts[c].requests[-1]["lab"]["networks"]["1"]["runtime"]["bridge_name"]
         assert sent == "novabr1"
+        counter = await db.get(ClusterNetworkRevision, record.network_uid)
+        await db.refresh(counter)
+        settled = counter.revision
         await cluster_service.converge_networks(db)
         await db.refresh(record)
-        assert record.vni == vni
+        await db.refresh(counter)
+        assert record.vni == vni and counter.revision == settled
+        lab["networks"]["1"]["config"] = {"dhcp": False}
+        write_lab(cluster_env, list(lab["nodes"].values()), networks=lab["networks"], links=lab["links"])
+        await cluster_service.converge_networks(db)
+        await db.refresh(counter)
+        assert counter.revision == settled + 1
+        action, sent_intent, _ = cluster_env.hosts[b].network_calls[-1]
+        # A switched-off service stays described so its host tears it down.
+        assert sent_intent["service"]["config"] == {"dhcp": False}
+        assert sent_intent["revision"] == settled + 1
 
         del lab["networks"]["1"]
         write_lab(cluster_env, list(lab["nodes"].values()))
@@ -328,9 +352,27 @@ def test_network_spanning_hosts_keeps_identity_and_releases_after_cleanup(cluste
         await cluster_service.converge_networks(db)
         await db.refresh(record)
         assert record.deleting and record.participants == [c]
+        await db.refresh(counter)
+        removal = counter.revision
+        assert removal == settled + 2
         cluster_env.hosts[c].reachable = True
         await cluster_service.converge_networks(db)
         assert (await db.execute(select(ClusterNetworkRecord))).scalars().all() == []
+        action, sent_intent, release = cluster_env.hosts[c].network_calls[-1]
+        assert (action, release, sent_intent["revision"]) == ("remove", True, removal)
+        # The counter outlives the record: the identity never counts backwards.
+        write_lab(
+            cluster_env, list(lab["nodes"].values()),
+            networks={"1": {"id": 1, "name": "lan", "type": "linux_bridge", "config": {},
+                            "runtime": {"bridge_name": "novabr1"}}},
+            links=lab["links"],
+        )
+        await networks.converge(
+            db, record.network_uid, {b, c},
+            lab=cluster_service_lab(cluster_env), network_id=1,
+        )
+        await db.refresh(counter)
+        assert counter.revision == removal + 1
 
     run(cluster_env, scenario)
 
@@ -340,7 +382,7 @@ def test_mtu_failure_blocks_the_start(cluster_env):
         b = await join(cluster_env, db, "b")
         lab = _spanning_lab(cluster_env, b, cluster_registry.local_id or None)
         host = cluster_env.hosts[b]
-        host.network = lambda action, intent: {
+        host.network = lambda action, intent, **_: {
             "overlay": {"state": "ready"},
             "peers": [{"host_id": cluster_registry.local_id, "state": "mtu_failure"}],
         }

@@ -35,8 +35,8 @@ class LocalAgent:
     def sync_artifacts(self, entries: list[dict[str, Any]]) -> int:
         return 0
 
-    def network(self, action: str, intent: dict[str, Any]) -> dict[str, Any]:
-        return self.core.network(action, intent, self.host_id)
+    def network(self, action: str, intent: dict[str, Any], *, release: bool = False) -> dict[str, Any]:
+        return self.core.network(action, intent, self.host_id, release=release)
 
 
 class RemoteAgent:
@@ -149,5 +149,6 @@ class RemoteAgent:
             "PUT", "/docker/images", content=iter(lambda: handle.read(1 << 20), b""), timeout=1800
         )
 
-    def network(self, action: str, intent: dict[str, Any]) -> dict[str, Any]:
-        return self._request("POST", f"/networks/{action}", json={"intent": intent}, timeout=120).json()
+    def network(self, action: str, intent: dict[str, Any], *, release: bool = False) -> dict[str, Any]:
+        body = {"intent": intent, "release": release}
+        return self._request("POST", f"/networks/{action}", json=body, timeout=120).json()

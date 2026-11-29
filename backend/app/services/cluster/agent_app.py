@@ -127,7 +127,9 @@ def create_agent_app(core: AgentCore, host_id: str) -> FastAPI:
 
     @router.post("/networks/{action}")
     def network(action: str, body: dict[str, Any]):
-        return core.network(action, body.get("intent") or {}, host_id)
+        return core.network(
+            action, body.get("intent") or {}, host_id, release=body.get("release") is True
+        )
 
     app.include_router(router)
     return app

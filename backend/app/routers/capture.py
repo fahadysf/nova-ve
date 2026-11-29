@@ -82,7 +82,11 @@ async def capture(
     return Response(
         result["pcap"], media_type="application/vnd.tcpdump.pcap",
         headers={
-            **result["headers"],
+            # A remote host's header names arrive lower-cased.
+            **{
+                name: value for name, value in result["headers"].items()
+                if name.lower() not in ("content-disposition", "cache-control")
+            },
             "Content-Disposition": f'attachment; filename="{result["filename"]}"',
             "Cache-Control": "private, no-store",
         },

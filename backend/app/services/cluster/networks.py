@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
+import json
 import logging
 import socket
 import time
+import uuid
 from typing import Any, Iterable
 
 import psutil
@@ -23,7 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.models.cluster import ClusterNetworkRecord
+from app.models.cluster import ClusterNetworkRecord, ClusterNetworkRevision
 from app.services import host_net
 from app.services.cluster.agent_core import cluster_network_module
 from app.services.cluster.protocol import ClusterError
@@ -45,6 +48,32 @@ def _lock() -> asyncio.Lock:
     if _guard_loop is not loop:
         _guard, _guard_loop = asyncio.Lock(), loop
     return _guard
+
+
+async def _stamp(db: AsyncSession, wire: dict[str, Any], state: str) -> dict[str, Any]:
+    """Give ``wire`` the durable revision of its desired state, and commit it.
+
+    The revision rises whenever membership, settings or existence change, and
+    is on disk before any host sees it. Observed runtime does not count.
+    """
+    desired = {k: v for k, v in wire.items() if k not in ("revision", "operation_id")}
+    if desired.get("service"):
+        desired["service"] = {k: v for k, v in desired["service"].items() if k != "runtime"}
+    digest = hashlib.sha256(
+        json.dumps([state, desired], sort_keys=True, default=list).encode()
+    ).hexdigest()
+    counter = await db.get(ClusterNetworkRevision, wire["network_uid"])
+    if counter is None:
+        counter = ClusterNetworkRevision(
+            network_uid=wire["network_uid"], revision=0, digest="", hosts=[]
+        )
+        db.add(counter)
+    if counter.digest != digest:
+        counter.revision += 1
+        counter.digest = digest
+    counter.hosts = sorted(set(counter.hosts or []) | {h["host_id"] for h in wire["hosts"]})
+    await db.commit()
+    return {**wire, "revision": counter.revision, "operation_id": str(uuid.uuid4())}
 
 
 def node_network_ids(lab: dict[str, Any], node_id: int) -> set[int]:
@@ -219,7 +248,7 @@ async def converge(
         service = (record.intent or {}).get("service")
         intent = module.NetworkIntent(
             network_uid=uid, lab_id=record.lab_id, network_id=record.network_id,
-            bridge=record.bridge, vni=record.vni, mtu=record.mtu,
+            bridge=record.bridge, vni=record.vni, mtu=record.mtu, revision=1,
             hosts=tuple(
                 module.OverlayHost(item["host_id"], item["address"], item["interface"])
                 for item in underlay
@@ -232,6 +261,7 @@ async def converge(
         leaving = set(record.participants or []) - wanted
         # Record newcomers before touching them so cleanup can never miss one.
         record.participants = sorted(set(record.participants or []) | wanted)
+        intent = await _stamp(db, intent, "active")
         record.intent = {"service": service, "wire": intent}
         await db.commit()
 
@@ -268,23 +298,33 @@ async def converge(
 
 
 async def remove(db: AsyncSession, uid: str) -> bool:
-    """Delete a network's host state everywhere, then release its VNI."""
+    """Delete a network's host state everywhere, then release its VNI.
+
+    Every host that may hold state, and every enrolled host that ever took
+    part, must confirm. An unreachable or unresolved host keeps the identity
+    reserved.
+    """
     async with _lock():
         record = await db.get(ClusterNetworkRecord, uid)
         if record is None:
             return True
         record.deleting = True
         await db.commit()
-        intent = (record.intent or {}).get("wire")
+        wire = (record.intent or {}).get("wire")
+        counter = await db.get(ClusterNetworkRevision, uid)
+        former = set(counter.hosts or []) if counter else set()
+        targets = set(record.participants or []) | (former & set(cluster_registry.hosts))
+        if wire is not None:
+            wire = await _stamp(db, wire, "removed")
         remaining = []
-        for host_id in record.participants or []:
-            if intent is None:
+        for host_id in sorted(targets):
+            if wire is None:
                 # Nothing to prove removal with: keep the identity reserved.
                 remaining.append(host_id)
                 continue
             try:
                 agent = cluster_registry.agent(host_id)
-                result = await asyncio.to_thread(agent.network, "remove", intent)
+                result = await asyncio.to_thread(agent.network, "remove", wire, release=True)
                 if not result.get("removed"):
                     remaining.append(host_id)
             except ClusterError as exc:
@@ -292,7 +332,10 @@ async def remove(db: AsyncSession, uid: str) -> bool:
                 remaining.append(host_id)
         if remaining:
             record.participants = remaining
+            record.updated_at = int(time.time())
         else:
+            if counter is not None:
+                counter.hosts = []
             await db.delete(record)
         await db.commit()
         return not remaining

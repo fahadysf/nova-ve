@@ -126,9 +126,9 @@ class FakeHost:
     def sync_artifacts(self, entries):
         return 0
 
-    def network(self, action, intent):
+    def network(self, action, intent, *, release=False):
         self._check()
-        self.network_calls.append((action, intent))
+        self.network_calls.append((action, intent, release))
         if action == "remove":
             return {"removed": True}
         return {

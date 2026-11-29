@@ -97,3 +97,20 @@ class ClusterNetworkRecord(Base):
     # only after every participant confirms removal.
     deleting = Column(Boolean, nullable=False, default=False)
     updated_at = Column(BigInteger, nullable=False)
+
+
+class ClusterNetworkRevision(Base):
+    """Desired-state counter of a network identity.
+
+    The row outlives its :class:`ClusterNetworkRecord`: hosts remember the
+    newest revision they accepted, so a re-created identity must count on.
+    """
+
+    __tablename__ = "cluster_network_revisions"
+
+    network_uid = Column(String(64), primary_key=True)
+    revision = Column(BigInteger, nullable=False)
+    # Desired state the current revision describes.
+    digest = Column(String(64), nullable=False)
+    # Hosts that took part and still need the identity released to them.
+    hosts = Column(JSON, nullable=False, default=list)

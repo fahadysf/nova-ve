@@ -462,7 +462,10 @@ class AgentCore:
 
     # -- networks --------------------------------------------------------
 
-    def network(self, action: str, intent: dict[str, Any], local_host_id: str) -> dict[str, Any]:
+    def network(
+        self, action: str, intent: dict[str, Any], local_host_id: str, *, release: bool = False,
+    ) -> dict[str, Any]:
+        """``release`` returns a removed network's bridge name to standalone use."""
         module = cluster_network_module()
         try:
             parsed = module.NetworkIntent.from_dict(intent)
@@ -471,7 +474,7 @@ class AgentCore:
             if action == "observe":
                 return module.observe_network(parsed, local_host_id)
             if action == "remove":
-                return module.remove_network(parsed, local_host_id)
+                return module.remove_network(parsed, local_host_id, release=release)
             if action == "preflight":
                 module.preflight_service(parsed, local_host_id)
                 return {"ok": True}
