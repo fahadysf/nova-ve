@@ -24,6 +24,7 @@ The normative frontend topology for this phase is:
 - Caddy serves the built static frontend from `/var/lib/nova-ve/www`
 - Caddy reverse-proxies `/api/*` to FastAPI on `127.0.0.1:8000`
 - Caddy reverse-proxies `/ws/*` (the lab event WebSocket) to FastAPI on `127.0.0.1:8000`
+- Caddy reverse-proxies the exact root paths `/VERSION`, `/local_version` and `/online_version` to FastAPI on `127.0.0.1:8000`
 - Caddy reverse-proxies `/html5/*` to the Guacamole web application on `127.0.0.1:8081`
 - The frontend uses same-origin relative `/api` requests and browser-managed cookies
 
@@ -55,6 +56,7 @@ Route ownership:
 - `/` and browser routes such as `/login`, `/labs`, `/labs/...`: static SPA from Caddy with history fallback to `/index.html`
 - `/api/*`: FastAPI (REST plus the API browsers at `/api/docs` and `/api/redoc`)
 - `/ws/*`: FastAPI WebSocket endpoints
+- `/VERSION`, `/local_version`, `/online_version`: FastAPI. Caddy matches paths case-insensitively, so `/version` reaches the backend and gets its 404; every other root path falls through to the single-page app
 - `/html5/*`: Guacamole HTML5 console UI and tunnel endpoints
 
 ## Cookie And CORS Expectations
