@@ -9,7 +9,8 @@ canonical path, the lab's identity, revision, design and registration. The
 account's signed-in user reads the effects and decides. The token then applies
 the approval once. The binding is checked again inside the lock that covers the
 deletion itself, so a lab that was edited or replaced at that path is never
-deleted on an old approval.
+deleted on an old approval. The token and its account are read again there too,
+so authority lost since the request began deletes nothing.
 
 Approvals live in the controller process, like node wipe approvals, and a
 restart discards them.
@@ -34,6 +35,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.dependencies import get_current_user
+from app.models.api_token import ApiToken
+from app.models.user import User
 from app.openapi import COMMON_RESPONSES
 from app.routers import lab_operations as ops
 from app.routers import labs
@@ -42,6 +45,7 @@ from app.schemas.lab_operations import WipeDecision, WipeDecisionRequest
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services import lab_authoring as authoring
+from app.services.api_tokens import lookup_pat
 from app.services.async_utils import notify_after_mutation, wait_for_mutation
 from app.services.cloud_inventory_service import SharedCloudReferenceError
 from app.services.cluster.protocol import ClusterError
@@ -88,8 +92,12 @@ def _authorize(request: Request, user: UserRead, *raw_paths: str) -> list[str]:
 
     A token must hold ``labs:write`` here as well as at the route policy.
     """
+    return _authorize_principal(_token(request), user, *raw_paths)
+
+
+def _authorize_principal(principal: Any | None, user: UserRead, *raw_paths: str) -> list[str]:
+    """:func:`_authorize` for a token principal that need not be the request's cached one."""
     paths = [authoring.canonical_lab_file(path) for path in raw_paths]
-    principal = _token(request)
     if principal is not None and WRITE_SCOPE not in principal.scopes:
         raise authoring.AuthoringError(403, "insufficient_scope", f"Token lacks the required scope: {WRITE_SCOPE}.")
     for path in paths:
@@ -584,6 +592,40 @@ async def _interrupted(record: _Record, actor: str, db: AsyncSession, detail: st
     ), 409, "delete_incomplete")
 
 
+async def _authority_refusal(record: _Record, token_id: Any, db: AsyncSession, row: Any) -> dict | None:
+    """``None`` only if the stored token and account may delete this lab right now.
+
+    The principal read when the request began can be out of date after a lock
+    wait. This reads on the request's own session, so it needs no second pooled
+    connection while the deletion locks are held. Anything unverifiable refuses.
+    """
+    try:
+        # A select does not refresh rows the session already holds; expire them.
+        for cached in list(db.identity_map.values()):
+            if isinstance(cached, (ApiToken, User)):
+                db.expire(cached)
+        current = await lookup_pat(db, token_id)
+        if (current is None or not _token_matches(record, current)
+                or current.user.username != record.approval.actor):
+            return {"code": 403, "status": "fail", "reason": "credential_revoked",
+                    "message": "The token can no longer be used; nothing was deleted."}
+        _authorize_principal(current, current.user, record.path)
+        if not _may_delete(current.user, row):
+            return {"code": 403, "status": "fail", "reason": "access_denied", "message": "Access denied."}
+    except authoring.AuthoringError as exc:
+        return {"code": exc.status, "status": "fail", "reason": exc.reason, "message": exc.message}
+    except Exception:  # noqa: BLE001 - unverified authority is no authority
+        _logger.warning("Could not verify authority for lab deletion %s", record.approval.id, exc_info=True)
+        try:
+            # Leave the session usable for the caller's cleanup.
+            await db.rollback()
+        except Exception:  # noqa: BLE001 - the refusal stands; get_db closes the session
+            _logger.warning("Rollback failed for lab deletion %s", record.approval.id, exc_info=True)
+        return {"code": 503, "status": "fail", "reason": "authorization_unavailable",
+                "message": "Unable to verify the token's authority; nothing was deleted. Retry in a moment."}
+    return None
+
+
 async def _delete(record: _Record, principal: Any, db: AsyncSession) -> JSONResponse:
     """Run the approved deletion to completion and record its outcome."""
     actor = principal.user.username
@@ -608,8 +650,16 @@ async def _delete(record: _Record, principal: Any, db: AsyncSession) -> JSONResp
         if found is not None:
             problem = (found, revision)
             return refused
+        # The guarded delete still applies its own rule to the request-time account.
         if not _may_delete(principal.user, row):
             return {"code": 403, "status": "fail", "reason": "access_denied", "message": "Access denied."}
+        # Last, so that as little as possible separates it from the deletion.
+        refusal = await _authority_refusal(record, principal.id, db, row)
+        if refusal is not None:
+            return refusal
+        if time.time() >= record.expires_at:
+            expired = True
+            return refused
         started = True
         return None
 

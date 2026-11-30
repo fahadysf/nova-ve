@@ -387,7 +387,7 @@
    * must be checked again, or was saved after all. A plan that cannot be read
    * stays on screen so it can be confirmed again.
    */
-  async function reconcileEdit() {
+  async function reconcileApply() {
     if (!plan) return;
     try {
       const latest = await loadAssistantPlan(plan.id);
@@ -430,9 +430,10 @@
       if (destroyed) return;
       applyError = describeApplyError(failure);
       confirming = false;
-      if (plan.kind === 'edit') {
-        await reconcileEdit();
-      } else if ((failure as { reason?: string }).reason === 'plan_expired' || (failure as { reason?: string }).reason === 'plan_stale') {
+      const reason = (failure as { reason?: string }).reason;
+      if (plan.kind === 'edit' || reason === 'apply_uncertain' || reason === 'outcome_unknown') {
+        await reconcileApply();
+      } else if (reason === 'plan_expired' || reason === 'plan_stale') {
         await reloadPlan();
       }
     } finally {

@@ -288,6 +288,22 @@ describe('LabAssistant plan review', () => {
     expect(screen.getByTestId('assistant-apply')).toBeEnabled();
   });
 
+  it('reloads a build plan after an uncertain apply so it can use its recovery window', async () => {
+    applyAssistantPlan.mockRejectedValueOnce(
+      new ApiError('The build ended without an answer.', { statusCode: 503, reason: 'apply_uncertain' })
+    );
+    loadAssistantPlan.mockResolvedValue(
+      plan({ recovery: true, errors: [{ message: 'Confirm the same build again to get its result.' }] })
+    );
+    renderPanel();
+    await reachPlan();
+    await confirmApply();
+    expect(await screen.findByTestId('assistant-plan-errors')).toHaveTextContent('Confirm the same build again');
+    expect(loadAssistantPlan).toHaveBeenCalledWith(PLAN_ID);
+    expect(screen.getByTestId('assistant-apply')).toBeEnabled();
+    expect(applyAssistantPlan).toHaveBeenCalledTimes(1);
+  });
+
   it('does not apply an expired plan and says why', async () => {
     renderPanel();
     await send();

@@ -20,8 +20,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from contextlib import AsyncExitStack, nullcontext
 
 from app.config import get_settings
+from app.schemas.lab_operations import LAB_IDENTITY_MESSAGE, lab_identity_matches
 from app.services import host_net
 from app.services.async_utils import notify_after_mutation, run_mutation
+from app.services.cloud_inventory_service import nat_cloud_ipam_lock
 from app.services.lab_lock import lab_lock, lab_lock_async
 from app.services.lab_service import (
     LabService,
@@ -53,6 +55,18 @@ class DuplicateLinkError(Exception):
 
 class LinkRetryConflict(Exception):
     """A used retry key cannot be applied to another link operation."""
+
+
+class LabIdentityChanged(Exception):
+    """The lab at the path is not the one the caller expects."""
+
+    def __init__(self) -> None:
+        super().__init__(LAB_IDENTITY_MESSAGE)
+
+
+def _require_lab_id(data: Optional[dict], expected_lab_id: Optional[str]) -> None:
+    if not lab_identity_matches(data, expected_lab_id):
+        raise LabIdentityChanged
 
 
 @dataclass(frozen=True)
@@ -329,6 +343,7 @@ class LinkService:
         style_override: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         actor: str = "",
+        expected_lab_id: Optional[str] = None,
         _lab_lock_held: bool = False,
     ) -> Tuple[dict, Optional[dict], bool]:
         """Create a link, applying the implicit-bridge state machine.
@@ -343,6 +358,9 @@ class LinkService:
         used by paired-create which holds one outer lab_lock spanning
         snapshot + node-creation + multi-link creation + (rollback or
         success). Default False keeps the historical contract intact.
+
+        ``expected_lab_id`` raises :class:`LabIdentityChanged`; it is checked
+        again on the read made under the lab lock, before any replay or change.
         """
         normalized = _normalize_relative_lab_path(lab_path)
 
@@ -382,6 +400,7 @@ class LinkService:
             probe = LabService.read_lab_json_static(normalized)
         except Exception:  # pragma: no cover — lab.json may not exist yet
             probe = None
+        _require_lab_id(probe, expected_lab_id)
         mutex_lab_id = _runtime_mutex_lab_id(probe, normalized)
 
         try:
@@ -399,6 +418,7 @@ class LinkService:
                     cache_key=(normalized, actor, idempotency_key) if idempotency_key else None,
                     ws_events=ws_events,
                     mutex_lab_id=mutex_lab_id,
+                    expected_lab_id=expected_lab_id,
                     _lab_lock_held=_lab_lock_held,
                 )
         except RuntimeMutexContention as exc:
@@ -416,6 +436,7 @@ class LinkService:
         cache_key: tuple[str, str, str] | None,
         ws_events: List[Tuple[str, dict]],
         mutex_lab_id: str,
+        expected_lab_id: Optional[str] = None,
         _lab_lock_held: bool = False,
     ) -> Tuple[dict, Optional[dict], bool]:
         """Per-iface mutex(es) ARE held by the caller (US-204b). This
@@ -438,6 +459,7 @@ class LinkService:
 
         async with lab_lock_cm:
             data = LabService.read_lab_json_static(normalized)
+            _require_lab_id(data, expected_lab_id)
             networks = data.setdefault("networks", {})
             links = data.setdefault("links", [])
 
@@ -1249,6 +1271,7 @@ class LinkService:
         lab_path: str,
         link_id: str,
         *,
+        expected_lab_id: Optional[str] = None,
         _lab_lock_held: bool = False,
     ) -> Tuple[bool, Optional[dict]]:
         """Delete a link. Idempotent: missing link returns ``(True, None)``.
@@ -1270,6 +1293,10 @@ class LinkService:
         with the link's ``runtime.attach_generation`` as
         ``expected_generation`` so a stale rollback never tears down a fresh
         re-attach. The kernel-side veth removal runs OUTSIDE the lab_lock.
+
+        ``expected_lab_id`` raises :class:`LabIdentityChanged` before the
+        missing-link answer and before any detach, and is checked again under
+        the lab lock that then covers both the IP release and the removal.
         """
         normalized = _normalize_relative_lab_path(lab_path)
         labs_dir = get_settings().LABS_DIR
@@ -1280,6 +1307,7 @@ class LinkService:
         # lab_lock below.  Worst case: we acquire one extra mutex if the
         # link disappears between probe and lock.
         probe = LabService.read_lab_json_static(normalized)
+        _require_lab_id(probe, expected_lab_id)
         target_link_probe: Optional[dict] = None
         for lnk in (probe.get("links", []) or []):
             if str(lnk.get("id")) == str(link_id):
@@ -1317,6 +1345,7 @@ class LinkService:
                     labs_dir=labs_dir,
                     link_id=link_id,
                     mutex_lab_id=mutex_lab_id,
+                    expected_lab_id=expected_lab_id,
                     _lab_lock_held=_lab_lock_held,
                 )
         except RuntimeMutexContention as exc:
@@ -1330,6 +1359,7 @@ class LinkService:
         labs_dir,
         link_id: str,
         mutex_lab_id: str,
+        expected_lab_id: Optional[str] = None,
         _lab_lock_held: bool = False,
     ) -> Tuple[bool, Optional[dict]]:
         """Per-iface mutex(es) ARE held by the caller (US-205 / US-204b).
@@ -1359,6 +1389,8 @@ class LinkService:
         # Phase 1 — probe lab.json (no mutation) to learn what to detach.
         # ------------------------------------------------------------------
         probe = LabService.read_lab_json_static(normalized)
+        # No await separates this read from the detach calls below.
+        _require_lab_id(probe, expected_lab_id)
         probe_links = probe.get("links", []) or []
         target_link: Optional[dict] = None
         for link in probe_links:
@@ -1540,6 +1572,17 @@ class LinkService:
                 raise primary_error
 
         def finish_delete():
+            if expected_lab_id is None or _lab_lock_held:
+                return release_and_remove(_lab_lock_held)
+            releases_ip = paired_net_id is not None and isinstance(removed_ip, str) and bool(removed_ip)
+            # One lock window, in IPAM-then-lab order, so another lab cannot
+            # arrive at this path between the check, the release and the write.
+            with nat_cloud_ipam_lock() if releases_ip else nullcontext():
+                with lab_lock(normalized, labs_dir, create_parent=False):
+                    _require_lab_id(LabService.read_lab_json_static(normalized), expected_lab_id)
+                    return release_and_remove(True)
+
+        def release_and_remove(lock_held: bool):
             nonlocal deleted_implicit
             # ------------------------------------------------------------------
             # Phase 3 — release the IP via ``network_service._release_ip`` (its
@@ -1564,7 +1607,7 @@ class LinkService:
                     normalized,
                     int(paired_net_id),
                     removed_ip,
-                    _lab_lock_held=_lab_lock_held,
+                    _lab_lock_held=lock_held,
                 )
 
             # ------------------------------------------------------------------
@@ -1576,7 +1619,7 @@ class LinkService:
             # cancellation cannot leave an IP release without link cleanup.
             # ------------------------------------------------------------------
             delete_lab_lock_cm = (
-                nullcontext() if _lab_lock_held else lab_lock(normalized, labs_dir, create_parent=False)
+                nullcontext() if lock_held else lab_lock(normalized, labs_dir, create_parent=False)
             )
             with delete_lab_lock_cm:
                 data = LabService.read_lab_json_static(normalized)

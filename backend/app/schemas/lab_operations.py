@@ -8,6 +8,7 @@ observation of each node's runtime state.
 
 from typing import Annotated, Any, Literal
 
+from fastapi import Header
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 LifecycleOperation = Literal["start", "stop", "wipe"]
@@ -21,6 +22,31 @@ ObservedState = Literal["stopped", "starting", "running", "unknown"]
 
 MAX_SELECTED_NODES = 200
 MAX_WAIT_SECONDS = 120.0
+
+# ---- lab identity precondition ------------------------------------------------
+# A path can be reused by another lab. A caller that read a lab names its id, and
+# the write or lifecycle call is refused unless that lab is still at the path.
+
+LAB_ID_HEADER = "X-Nova-Lab-ID"
+MAX_LAB_ID_CHARS = 255
+LAB_IDENTITY_REASON = "lab_identity_changed"
+LAB_IDENTITY_MESSAGE = "A different lab now occupies this path."
+# Optional on every route; the Python default of the parameter must be ``None``.
+ExpectedLabId = Annotated[str | None, Header(
+    alias=LAB_ID_HEADER, min_length=1, max_length=MAX_LAB_ID_CHARS,
+    description="Refuse with `412 lab_identity_changed` unless the lab at this path has this id.",
+)]
+
+
+def lab_identity_matches(data: Any, expected_lab_id: str | None) -> bool:
+    """Whether a lab document is the expected one. No expectation always matches;
+    a document without an id never satisfies one."""
+    if expected_lab_id is None:
+        return True
+    if not isinstance(data, dict):
+        return False
+    lab_id = str(data.get("id") or "").strip()
+    return bool(lab_id) and lab_id == expected_lab_id.strip()
 
 
 class LifecycleRequest(BaseModel):
@@ -130,6 +156,7 @@ class OperationRequest(LifecycleRequest):
 
     operation: Literal["start", "stop"]
     expected_revision: Annotated[int, Field(ge=0, strict=True)] | None = None
+    expected_lab_id: Annotated[str, Field(min_length=1, max_length=MAX_LAB_ID_CHARS)] | None = None
 
 
 class OperationTarget(BaseModel):

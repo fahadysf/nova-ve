@@ -62,7 +62,7 @@ For a first read, use `tools/call` with `{"name":"whoami","arguments":{}}`. The 
 
 A retry with identical arguments and the original key returns the same lab ID and marks the result `replayed`. For a targeted change, `set_lab_layout`, `add_node`, `rename_node` and `rename_network` take the expected lab ID, revision and idempotency key. Read the lab again before retrying a changed design.
 
-Use `clone_lab` to copy an existing design to a new destination. Provide the source and destination paths and an idempotency key. A clone gets a new identity with the original topology and canvas layout, a fresh revision and stopped nodes. The result identifies stripped fields. Both paths must be covered by the token grant.
+Use `clone_lab` to copy an existing design to a new destination. Provide the source and destination paths and an idempotency key. A clone gets a new identity with the original topology and canvas layout, a fresh revision and stopped nodes. The result identifies stripped fields. Both paths must be covered by the token grant. Review copied configuration and configsets before sharing the clone, since these may contain secrets.
 
 To delete an entire lab, call `request_lab_deletion` with its path, then review the named lab, revision, nodes and effects in **Account → Profile → Lab deletion approvals**. Call `get_lab_deletion_approval` to check the decision. Apply an approved request once using `delete_lab` and its approval ID. The backend rechecks lab identity and effects before removal and reports an incomplete cleanup if one occurs.
 
@@ -95,7 +95,7 @@ Call `plan_auto_layout` for a preview arranged by connectivity, with optional di
 
 ## Operate a lab
 
-A token with `nodes:run` can call `start_nodes` or `stop_nodes` with the lab path and an explicit `node_ids` list. Omit the list to target every node. Read each result for failures and the observed state. Use `wait_for_node` with a deadline to wait for one node to reach `running` or `stopped`. Starts use the lab owner's normal quota and placement rules.
+A token with `nodes:run` can call `start_nodes` or `stop_nodes` with the lab path, `expected_lab_id` from `get_lab`, and an explicit `node_ids` list. Omit the list to target every node. Read each result for failures and the observed state. Use `wait_for_node` with a deadline to wait for one node to reach `running` or `stopped`. Starts use the lab owner's normal quota and placement rules.
 
 For work that should continue when the client disconnects, use `submit_lifecycle_operation` with the same selection, `operation` set to `start` or `stop`, and an idempotency key. Check `get_lifecycle_operation` for per-node results or use `list_lifecycle_operations` to find a previous run. `cancel_lifecycle_operation` skips pending targets and lets the in-flight target finish. Restarted controllers mark interrupted operations for inspection. A replay with the same key returns the retained operation record.
 
@@ -104,6 +104,7 @@ For a supported locally hosted QEMU link, call `get_link_runtime` to inspect sup
 A wipe deletes the selected nodes' runtime disks. Request a wipe approval for the exact lab and node IDs, then review it in **Account → Profile**. Apply with the returned approval ID only after approval. A change to the lab or an expired or denied request requires a new approval.
 
 For REST, the equivalent bulk endpoints are `POST /api/labs/{lab}/nodes/start` and `POST /api/labs/{lab}/nodes/stop`. The single-node POST endpoints append `/{node_id}/start` or `/{node_id}/stop` after `/nodes`.
+For synchronous lifecycle, move, instructions and wiring, send the expected identity as `X-Nova-Lab-ID`. Durable lifecycle requests carry `expected_lab_id` in the JSON body.
 
 | Capability | Runtime eligibility |
 | --- | --- |
@@ -118,7 +119,7 @@ Use a `console:config` token. On a locally hosted Telnet node with an eligible t
 
 A configuration change requires `request_console_config`, followed by signed-in approval in **Account → Profile → Console configuration approvals**. The reviewer sees the lab, node, exact snippet effects, and expiry. Use `apply_console_config` with the approval ID after the reviewer approves it. Changes to the lab, node, or snippet invalidate the approval. Operations send only allowed template snippets over a locally owned relay.
 
-For startup configuration, call `get_startup_config_capabilities` before a read. Eligible CSR nodes support `read_startup_config`, with separate running and saved configuration digests and bounded text. An unfinished read returns a run ID for `get_startup_config_read`. Use `request_startup_config_save` with the completed read ID, then review the changes in **Account → Profile → Startup configuration approvals**. After `get_startup_config_approval` reports approval, call `save_startup_config`. The guest's running configuration is checked against the reviewed content before saving to startup configuration and read back afterward.
+For startup configuration, call `get_startup_config_capabilities` before a read. Eligible CSR nodes support `read_startup_config`, with separate running and saved configuration digests and bounded text. An unfinished read returns a run ID for `get_startup_config_read`. Use `request_startup_config_save` with the completed read ID, then review the changes in **Account → Profile → Startup configuration approvals**. After `get_startup_config_approval` reports approval, call `save_startup_config`. The guest's running configuration is checked against the reviewed content before saving to startup configuration and read back afterward. A save needs a complete capture of both configurations. Use the interactive console to create the first startup configuration on a node that has none.
 
 ## Resources, prompts and events
 
@@ -139,6 +140,8 @@ The assistant is an independent opt-in in **System → Settings**. On the backen
 Open **Assistant** beside the canvas. A request can include your message, recent conversation context, installed template information and a bounded summary of the selected lab. Inspect a validated new-lab proposal or a position change for the current lab as text and on the canvas. Revise the proposal through the conversation, discard it, or apply it. Apply uses the stored plan without another model request.
 
 Plans carry the existing lab's identity and revision. For structural proposals, the canvas overlay and text review show affected additions, removals and connections. If the lab changes during review, revise the proposal against the latest revision and inspect its diff before applying. The review reports when a running device or an existing host resource requires a separate step.
+
+If a save ends without a response, confirm the same plan to recover its recorded result. If the assistant reports an unknown outcome, inspect the lab before preparing another plan.
 
 A backend restart ends in-flight turns and clears the in-memory conversation, proposal and usage state. Configure a budget at the model provider for an independent persistent limit.
 

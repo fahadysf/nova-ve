@@ -320,8 +320,12 @@ class _StartupRunner(SnippetRunService):
         self._runs = base._runs
 
     @staticmethod
-    def _applicable(node: Mapping[str, Any], console: str, library: Any) -> list[SnippetDefinition]:
-        return list(DEFINITIONS.values()) if console == CONSOLE and supports(node) else []
+    def _offered(
+        node: Mapping[str, Any], console: str, library: Any, show_all: bool = False,
+    ) -> list[tuple[SnippetDefinition, list[str]]]:
+        if console != CONSOLE or not supports(node):
+            return []
+        return [(definition, []) for definition in DEFINITIONS.values()]
 
 
 class _StartupAutomation(LabConsoleAutomationService):

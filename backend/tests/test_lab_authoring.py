@@ -24,12 +24,13 @@ from app.config import get_settings
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.main import app as main_app
+from app.models.api_token import ApiToken
 from app.models.lab import LabBuildReceipt, LabMeta
 from app.models.user import User
 from app.routers import lab_authoring, labs
 from app.services import audit_service, lab_service, network_service
 from app.services import lab_authoring as authoring
-from app.services.lab_lock import lab_lock, lab_lock_async
+from app.services.lab_lock import folder_namespace_lock_async, lab_lock, lab_lock_async
 from app.services.node_runtime_service import NodeRuntimeError
 
 pytestmark = pytest.mark.asyncio
@@ -53,7 +54,12 @@ BOB = _user("bob")
 ADMIN = _user("root", "admin", "/")
 
 
-def _principal(credential="nova_ci", user=ALICE, scopes=("labs:read", "labs:write"), prefix=None, token_id="t1"):
+def _token_id(number):
+    return uuid.UUID(int=number)
+
+
+def _principal(credential="nova_ci", user=ALICE, scopes=("labs:read", "labs:write"), prefix=None,
+               token_id=_token_id(1)):
     def permits(path):
         return prefix is None or path == prefix or path.startswith(prefix + "/")
 
@@ -133,6 +139,33 @@ def _register(env, path=SOURCE, owner="alice", lab_id=SOURCE_ID):
         db.commit()
 
 
+def _store_credentials(env):
+    """The account and token rows behind the principals, as the delete re-reads them."""
+    with Session(env.engine) as db:
+        for user in (ALICE, BOB, ADMIN):
+            db.add(User(username=user.username, email=f"{user.username}@example.test", name=user.username,
+                        role=user.role, folder=user.folder))
+        for principal in env.principals.values():
+            db.add(ApiToken(
+                id=principal.id, user_username=principal.user.username, name=principal.name,
+                prefix=principal.credential_id, token_digest=principal.id.hex, scopes=sorted(principal.scopes),
+                lab_prefix=principal.lab_prefix, created_at=int(time.time()),
+                expires_at=int(time.time()) + 3600,
+            ))
+        db.commit()
+
+
+def _change(env, model, key, **values):
+    with Session(env.engine) as db:
+        row = db.get(model, key)
+        if values:
+            for name, value in values.items():
+                setattr(row, name, value)
+        else:
+            db.delete(row)
+        db.commit()
+
+
 def _rows(env):
     with Session(env.engine) as db:
         return {row.filename: row.owner for row in db.scalars(select(LabMeta))}
@@ -160,7 +193,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(network_service, "_host_ipv4_networks", lambda **_: [])
 
     engine = create_engine(f"sqlite:///{tmp_path / 'metadata.db'}")
-    for model in (User, LabMeta, LabBuildReceipt):
+    for model in (User, ApiToken, LabMeta, LabBuildReceipt):
         model.__table__.create(engine)
     sandbox = SimpleNamespace(
         labs=settings.LABS_DIR.resolve(), engine=engine, events=[], teardown=[], node_failure=None,
@@ -169,6 +202,10 @@ def env(tmp_path, monkeypatch):
 
     async def open_db():
         with Session(engine, expire_on_commit=False, autoflush=False) as session:
+            # The auth dependency shares the request's session: hold the rows it
+            # would have loaded, so a re-read must not answer from that cache.
+            session.info["authenticated"] = [*session.scalars(select(User)), *session.scalars(select(ApiToken))]
+
             async def commit():
                 if sandbox.commit_failure:
                     raise RuntimeError("database went away")
@@ -179,6 +216,7 @@ def env(tmp_path, monkeypatch):
                 flush=AsyncMock(wraps=session.flush), commit=commit,
                 rollback=AsyncMock(wraps=session.rollback), refresh=AsyncMock(wraps=session.refresh),
                 scalar=AsyncMock(wraps=session.scalar), delete=AsyncMock(wraps=session.delete),
+                identity_map=session.identity_map, expire=session.expire,
             )
 
     async def record(event, **fields):
@@ -196,12 +234,13 @@ def env(tmp_path, monkeypatch):
 
     sandbox.principals = {
         "ci": _principal(),
-        "other": _principal("nova_other", token_id="t2"),
-        "reissued": _principal(token_id="t9"),
-        "readonly": _principal("nova_ro", scopes=("labs:read",)),
-        "narrow": _principal("nova_narrow", prefix="team/area"),
-        "admin": _principal("nova_admin", user=ADMIN, scopes=("labs:write", "admin")),
+        "other": _principal("nova_other", token_id=_token_id(2)),
+        "reissued": _principal(token_id=_token_id(9)),
+        "readonly": _principal("nova_ro", scopes=("labs:read",), token_id=_token_id(3)),
+        "narrow": _principal("nova_narrow", prefix="team/area", token_id=_token_id(4)),
+        "admin": _principal("nova_admin", user=ADMIN, scopes=("labs:write", "admin"), token_id=_token_id(5)),
     }
+    _store_credentials(sandbox)
     app = FastAPI()
     app.add_middleware(_TokenHeader, principals=sandbox.principals)
     app.include_router(labs.router)
@@ -717,3 +756,151 @@ async def test_concurrent_apply_runs_the_delete_once(env, monkeypatch):
         assert (await first).status_code == 200
     assert second.json()["reason"] == "approval_busy"
     assert env.teardown == [SOURCE]
+
+
+# -- delete: authority is read again under the deletion locks ----------------------
+
+NOW = int(time.time())
+
+# (credential row change, expected status, expected reason). No values: delete the row.
+LOST_AUTHORITY = {
+    "token_revoked": ((ApiToken, _token_id(1), {"revoked_at": NOW}), 403, "credential_revoked"),
+    "token_expired": ((ApiToken, _token_id(1), {"expires_at": NOW - 1}), 403, "credential_revoked"),
+    "token_deleted": ((ApiToken, _token_id(1), {}), 403, "credential_revoked"),
+    "account_expired": ((User, "alice", {"expiration": NOW - 1}), 403, "credential_revoked"),
+    "account_deleted": ((User, "alice", {}), 403, "credential_revoked"),
+    "write_scope_removed": ((ApiToken, _token_id(1), {"scopes": ["labs:read"]}), 403, "insufficient_scope"),
+    "token_narrowed": ((ApiToken, _token_id(1), {"lab_prefix": "team/area"}), 403, "access_denied"),
+    "account_folder_moved": ((User, "alice", {"folder": "/elsewhere"}), 403, "access_denied"),
+}
+
+
+async def _apply_during_lock_wait(env, monkeypatch, approval_id, change, *, lock="lab", credential="ci"):
+    """Hold a deletion lock, run ``change`` once the apply is waiting on it, then let it go."""
+    real = labs.lab_membership_lock
+    waiting, held, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    def announce(*args, **kwargs):
+        waiting.set()
+        return real(*args, **kwargs)
+
+    async def hold():
+        guard = (lab_lock_async(SOURCE, env.labs) if lock == "lab" else folder_namespace_lock_async(env.labs))
+        async with guard:
+            held.set()
+            await release.wait()
+
+    monkeypatch.setattr(labs, "lab_membership_lock", announce)
+    holder = asyncio.create_task(hold())
+    await held.wait()
+    request = asyncio.create_task(_apply(env, approval_id, credential))
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        await asyncio.sleep(0.1)
+        assert not request.done() and env.teardown == []
+        change()
+    finally:
+        release.set()
+        await holder
+    response = await request
+    monkeypatch.setattr(labs, "lab_membership_lock", real)
+    return response
+
+
+def _assert_nothing_deleted(env, approval_id):
+    assert env.teardown == [] and (env.labs / SOURCE).exists()
+    assert lab_authoring.approvals().get(approval_id).approval.state == "approved"
+    assert "approval.applied" not in [event for event, _ in env.events]
+
+
+@pytest.mark.parametrize("case", LOST_AUTHORITY)
+async def test_authority_lost_after_approval_blocks_the_delete(env, case):
+    _register(env)
+    approval = await _approved(env)
+    (model, key, values), status, reason = LOST_AUTHORITY[case]
+    _change(env, model, key, **values)
+    # The request's own principal still carries the old authority.
+    response = await _apply(env, approval["id"])
+    assert (response.status_code, response.json()["reason"]) == (status, reason), response.text
+    _assert_nothing_deleted(env, approval["id"])
+    assert _rows(env) == {SOURCE: "alice"}
+
+
+@pytest.mark.parametrize("lock", ["lab", "namespace"])
+@pytest.mark.parametrize("case", LOST_AUTHORITY)
+async def test_authority_lost_while_waiting_for_a_lock_blocks_the_delete(env, monkeypatch, case, lock):
+    _register(env)
+    approval = await _approved(env)
+    (model, key, values), status, reason = LOST_AUTHORITY[case]
+    response = await _apply_during_lock_wait(
+        env, monkeypatch, approval["id"], lambda: _change(env, model, key, **values), lock=lock,
+    )
+    assert (response.status_code, response.json()["reason"]) == (status, reason), response.text
+    _assert_nothing_deleted(env, approval["id"])
+    assert _rows(env) == {SOURCE: "alice"}
+
+
+async def test_admin_role_lost_while_waiting_for_a_lock_blocks_the_delete(env, monkeypatch):
+    approval = (await _draft(env, "admin")).json()["data"]
+    await _decide(env, approval["id"], user=ADMIN)
+    response = await _apply_during_lock_wait(
+        env, monkeypatch, approval["id"], lambda: _change(env, User, "root", role="user"), credential="admin",
+    )
+    # The admin keeps the token and its write scope, but no longer the delete right.
+    assert (response.status_code, response.json()["reason"]) == (403, "access_denied"), response.text
+    _assert_nothing_deleted(env, approval["id"])
+
+
+async def test_unchanged_authority_still_deletes_after_a_lock_wait(env, monkeypatch):
+    _register(env)
+    approval = await _approved(env)
+    response = await _apply_during_lock_wait(env, monkeypatch, approval["id"], lambda: None)
+    assert response.status_code == 200, response.text
+    assert not (env.labs / SOURCE).exists() and _rows(env) == {}
+
+
+async def test_approval_expiring_while_waiting_for_a_lock_blocks_the_delete(env, monkeypatch):
+    _register(env)
+    approval = await _approved(env)
+    record = lab_authoring.approvals().get(approval["id"])
+    response = await _apply_during_lock_wait(
+        env, monkeypatch, approval["id"], lambda: setattr(record, "expires_at", time.time() - 1),
+    )
+    assert (response.status_code, response.json()["reason"]) == (409, "approval_expired")
+    assert env.teardown == [] and (env.labs / SOURCE).exists()
+
+
+async def test_approval_expiring_during_the_authority_read_blocks_the_delete(env, monkeypatch):
+    _register(env)
+    approval = await _approved(env)
+    record = lab_authoring.approvals().get(approval["id"])
+    real = lab_authoring.lookup_pat
+
+    async def slow(*args):
+        record.expires_at = time.time() - 1
+        return await real(*args)
+
+    monkeypatch.setattr(lab_authoring, "lookup_pat", slow)
+    response = await _apply(env, approval["id"])
+    assert (response.status_code, response.json()["reason"]) == (409, "approval_expired")
+    assert env.teardown == [] and (env.labs / SOURCE).exists()
+
+
+async def test_unverifiable_authority_deletes_nothing_and_releases_the_transaction(env, monkeypatch):
+    _register(env)
+    approval = await _approved(env)
+    real = lab_authoring.lookup_pat
+    sessions = []
+
+    async def unavailable(db, token_id):
+        sessions.append(db)
+        raise TimeoutError("database did not answer")
+
+    monkeypatch.setattr(lab_authoring, "lookup_pat", unavailable)
+    response = await _apply(env, approval["id"])
+    assert (response.status_code, response.json()["reason"]) == (503, "authorization_unavailable"), response.text
+    sessions[0].rollback.assert_awaited_once()
+    _assert_nothing_deleted(env, approval["id"])
+    # The locks were released and the approval is still good.
+    monkeypatch.setattr(lab_authoring, "lookup_pat", real)
+    assert (await _apply(env, approval["id"])).status_code == 200

@@ -12,7 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -23,10 +24,13 @@ from app.dependencies import get_current_user
 from app.models.lab import LabBuildReceipt, LabMeta
 from app.models.user import User
 from app.routers import lab_assistant as lab_assistant_router
+from app.routers import lab_build as lab_build_router
 from app.routers import lab_edits as lab_edits_router
 from app.routers import labs as labs_router
 from app.services import lab_assistant as service_module
 from app.services import lab_assistant_model as assistant_model
+from app.services import lab_edits as lab_edits_service
+from app.services.host_net import HostNetError
 from app.services.lab_assistant import LabAssistantService, Plan
 from app.services.lab_service import LabService
 from tests.test_lab_build_api import labs, registered_labs  # noqa: F401 - fixtures
@@ -1528,3 +1532,304 @@ async def test_a_new_lab_design_cannot_carry_hidden_launch_settings(client, serv
     _turn, events = await finished_turn(client, service)
     assert not event(events, "plan")
     assert "launcher overrides" in event(events, "design_error")[0]["data"]["message"]
+
+
+# -- recovery after an apply whose outcome is unknown ---------------------------
+
+
+async def build_plan(client, service):
+    service.fake.reply = {"reply": "ok", "design": two_router_design()}
+    _turn, events = await finished_turn(client, service)
+    return event(events, "plan")[0]["data"]["plan"]
+
+
+def spy_build_lab(monkeypatch, *, before=None, after=None):
+    """Wrap the canonical build handler: record each apply, optionally act around it."""
+    calls = []
+    original = lab_build_router.build_lab
+
+    async def wrapper(**kwargs):
+        if kwargs["mode"] != "apply":
+            return await original(**kwargs)
+        calls.append((kwargs["idempotency_key"], kwargs["design"].model_dump(by_alias=True, exclude_unset=True)))
+        if before is not None:
+            await before()
+        result = await original(**kwargs)
+        if after is not None:
+            await after()
+        return result
+
+    monkeypatch.setattr(lab_build_router, "build_lab", wrapper)
+    return calls
+
+
+def once(error):
+    raised = []
+
+    async def hook():
+        if not raised:
+            raised.append(True)
+            raise error
+
+    return hook
+
+
+def bare_request():
+    return SimpleNamespace(headers={}, state=SimpleNamespace())
+
+
+async def read_plan(client, plan):
+    return (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+
+
+async def refresh(client, plan):
+    return (await client.post(f"{BASE}/plans/{plan['id']}/refresh")).json()["data"]
+
+
+async def test_build_lost_reply_returns_the_created_lab_under_the_same_key(
+    client, service, labs, db_engine, monkeypatch, audit_events
+):
+    plan = await build_plan(client, service)
+    calls = spy_build_lab(monkeypatch, after=once(RuntimeError("connection lost after the build")))
+    uncertain = await apply(client, plan)
+    assert uncertain.status_code == 503 and uncertain.json()["reason"] == "apply_uncertain", uncertain.text
+    created = lab_file(labs).read_bytes()
+    # The lab it created now occupies the destination; that must not strand the plan.
+    for seen in (await read_plan(client, plan), await refresh(client, plan)):
+        assert seen["status"] == "proposed" and seen["recovery"] and seen["valid"] and not seen["stale"]
+
+    recovered = await apply(client, plan)
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["data"]["replayed"] is True
+    assert recovered.json()["data"]["build"]["replayed"] is True
+    assert len(calls) == 2 and calls[0] == calls[1] and calls[0][0].endswith(plan["id"])
+    assert lab_file(labs).read_bytes() == created
+    assert registered_labs(db_engine) == ["team/Routing-exercise.json"]
+    assert service._plans[plan["id"]].recovery is False
+    assert [entry.event for entry in audit_events].count("lab.create") == 1
+    assert (await apply(client, plan)).json()["data"] == recovered.json()["data"]
+    assert len(calls) == 2
+
+
+async def test_interrupted_build_can_be_confirmed_again(client, service, labs, db_engine, monkeypatch):
+    plan = await build_plan(client, service)
+    spy_build_lab(monkeypatch, after=once(asyncio.CancelledError()))
+    sessions = db_engine.open_db()
+    with pytest.raises(asyncio.CancelledError):
+        await service.apply_plan(user(), plan["id"], request=bare_request(), db=await anext(sessions))
+    await sessions.aclose()
+    stored = service._plans[plan["id"]]
+    assert stored.status == service_module.PLAN_PROPOSED and stored.recovery and not stored.stale
+    recovered = await apply(client, plan)
+    assert recovered.status_code == 200 and recovered.json()["data"]["replayed"] is True
+    assert registered_labs(db_engine) == ["team/Routing-exercise.json"]
+
+
+async def test_build_that_failed_midway_is_created_by_confirming_again(client, service, labs, db_engine, monkeypatch):
+    plan = await build_plan(client, service)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(LabService, "write_lab_json_static", fail)
+        failed = await apply(client, plan)
+    assert failed.status_code == 503 and failed.json()["reason"] == "apply_uncertain", failed.text
+    assert not list(labs.rglob("*.json"))
+    created = await apply(client, plan)
+    assert created.status_code == 201, created.text
+    assert registered_labs(db_engine) == ["team/Routing-exercise.json"]
+
+
+@pytest.mark.parametrize("lost_first", [False, True])
+async def test_unavailable_build_service_keeps_the_plan_retryable(client, service, labs, monkeypatch, lost_first):
+    plan = await build_plan(client, service)
+    if lost_first:
+        with monkeypatch.context() as lossy:
+            spy_build_lab(lossy, after=once(RuntimeError("lost")))
+            assert (await apply(client, plan)).status_code == 503
+
+    async def unavailable(*_args, **_kwargs):
+        raise HostNetError("helper unavailable")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(lab_build_router, "persist_lab_build", unavailable)
+        refused = await apply(client, plan)
+    assert refused.status_code == 503 and refused.json()["reason"] == "host_unavailable", refused.text
+    seen = await read_plan(client, plan)
+    assert seen["status"] == "proposed" and not seen["stale"] and seen["recovery"] is lost_first
+    done = await apply(client, plan)
+    assert done.status_code == (200 if lost_first else 201), done.text
+    assert len(list(labs.rglob("*.json"))) == 1
+
+
+async def test_lost_access_during_build_recovery_settles_nothing(client, service, app, labs, monkeypatch):
+    plan = await build_plan(client, service)
+    spy_build_lab(monkeypatch, after=once(RuntimeError("lost")))
+    assert (await apply(client, plan)).status_code == 503
+    with monkeypatch.context() as moved:
+        moved.setitem(app.dependency_overrides, get_current_user, lambda: user(folder="/elsewhere"))
+        refused = await apply(client, plan)
+        assert refused.status_code == 409 and refused.json()["reason"] == "apply_uncertain", refused.text
+
+    async def deny():
+        raise HTTPException(status_code=403, detail={"reason": "denied", "message": "Denied."})
+
+    with monkeypatch.context() as guarded:
+        spy_build_lab(guarded, before=deny)
+        assert (await apply(client, plan)).status_code == 403
+    stored = service._plans[plan["id"]]
+    assert stored.status == service_module.PLAN_PROPOSED and stored.recovery and not stored.stale
+    assert (await apply(client, plan)).json()["data"]["replayed"] is True
+
+
+async def test_guard_refusal_of_a_first_build_is_final(client, service, labs, monkeypatch):
+    plan = await build_plan(client, service)
+
+    async def deny():
+        raise HTTPException(status_code=403, detail={"reason": "denied", "message": "Denied."})
+
+    spy_build_lab(monkeypatch, before=deny)
+    refused = await apply(client, plan)
+    assert refused.status_code == 403 and refused.json()["reason"] == "denied"
+    assert service._plans[plan["id"]].status == service_module.PLAN_FAILED
+    assert not list(labs.rglob("*.json"))
+
+
+async def test_build_recovery_that_conflicts_reports_an_unknown_outcome(client, service, labs, monkeypatch):
+    plan = await build_plan(client, service)
+    calls = spy_build_lab(monkeypatch, before=once(RuntimeError("lost before the build")))
+    assert (await apply(client, plan)).status_code == 503
+    write_lab(labs, "team/Routing-exercise.json", existing_lab())
+    ended = await apply(client, plan)
+    assert ended.status_code == 409 and ended.json()["reason"] == "outcome_unknown", ended.text
+    assert "may or may not" in ended.json()["message"]
+    seen = await read_plan(client, plan)
+    assert seen["status"] == "failed" and not seen["recovery"]
+    assert (await apply(client, plan)).json()["replayed"] is True
+    assert len(calls) == 2
+    assert json.loads(lab_file(labs).read_text())["meta"]["name"] == "Existing"
+
+
+async def test_late_recovery_plan_is_not_purged_while_applying_or_after(client, service, labs, monkeypatch):
+    plan = await build_plan(client, service)
+    stored = service._plans[plan["id"]]
+
+    async def age():
+        # Older than the first TTL plus retention, as a long recovery can be.
+        stored.created_at -= service_module.PLAN_TTL_SECONDS + service_module.FINISHED_TURN_RETENTION_SECONDS + 1
+
+    spy_build_lab(monkeypatch, after=once(RuntimeError("lost")))
+    assert (await apply(client, plan)).status_code == 503
+    await age()
+    with monkeypatch.context() as during:
+        async def purge():
+            await age()
+            service._purge()
+            assert plan["id"] in service._plans
+
+        spy_build_lab(during, before=purge)
+        assert (await apply(client, plan)).status_code == 200
+    assert (await apply(client, plan)).status_code == 200
+
+
+async def lose_edit_reply(client, service, labs, monkeypatch, *, saved=True):
+    plan, _events = await edit_plan(client, service, labs, addition())
+    hook = once(RuntimeError("connection lost"))
+    calls = spy_edit_lab(monkeypatch, **({"after": hook} if saved else {"before": hook}))
+    assert (await apply(client, plan)).json()["reason"] == "apply_uncertain"
+    return plan, calls
+
+
+async def assert_ended_unknown(client, service, labs, plan, calls):
+    before = lab_file(labs, EXISTING_FILE).read_bytes()
+    revision = service._plans[plan["id"]].revision
+    ended = await apply(client, plan)
+    assert ended.status_code == 409 and ended.json()["reason"] == "outcome_unknown", ended.text
+    assert "may or may not" in ended.json()["message"]
+    attempts = len(calls)
+    # Checking again must not bind the batch to a newer revision.
+    for seen in (await refresh(client, plan), await read_plan(client, plan)):
+        assert seen["status"] == "failed" and not seen["recovery"] and not seen["valid"] and not seen["stale"]
+        assert seen["lab"]["revision"] == revision and seen["design"]["expected_revision"] == revision
+        assert "may or may not" in seen["errors"][0]["message"]
+    again = await apply(client, plan)
+    assert again.status_code == 409 and again.json()["replayed"] is True
+    assert len(calls) == attempts
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == before
+
+
+async def test_edit_recovery_after_the_receipt_was_dropped_never_saves_twice(client, service, labs, monkeypatch):
+    plan, calls = await lose_edit_reply(client, service, labs, monkeypatch)
+    for step in range(lab_edits_service.RECEIPT_LIMIT):
+        revision = saved_lab(labs)["meta"]["revision"]
+        await lab_edits_service.apply_edit(
+            EXISTING_FILE,
+            lab_edits_service.LabEditBatch.model_validate({
+                "expected_lab_id": EXISTING_ID, "expected_revision": revision,
+                "layout": {"nodes": [{"id": 1, "left": 100 + step, "top": 5}]},
+            }),
+            user=user(), idempotency_key=f"later-{step}",
+        )
+    await assert_ended_unknown(client, service, labs, plan, calls)
+    assert len(saved_lab(labs)["nodes"]) == 3
+
+
+async def test_edit_recovery_after_the_lab_moved_on_is_not_pinned_again(client, service, labs, monkeypatch):
+    plan, calls = await lose_edit_reply(client, service, labs, monkeypatch, saved=False)
+    await human_edit(client, {"nodes": [{"id": 1, "left": 55, "top": 55}]}, 4)
+    await assert_ended_unknown(client, service, labs, plan, calls)
+
+
+async def test_edit_recovery_of_a_replaced_lab_stays_unknown(client, service, labs, monkeypatch):
+    plan, calls = await lose_edit_reply(client, service, labs, monkeypatch)
+    write_lab(labs, EXISTING_FILE, layout_lab(lab_id=OTHER_ID))
+    seen = await read_plan(client, plan)
+    assert seen["recovery"] and not seen["stale"]
+    await assert_ended_unknown(client, service, labs, plan, calls)
+
+
+async def test_looking_at_a_recovery_plan_without_access_does_not_strand_it(
+    client, service, app, labs, monkeypatch
+):
+    plan, _calls = await lose_edit_reply(client, service, labs, monkeypatch)
+    with monkeypatch.context() as moved:
+        moved.setitem(app.dependency_overrides, get_current_user, lambda: user(folder="/elsewhere"))
+        assert not (await read_plan(client, plan))["stale"]
+        assert (await apply(client, plan)).status_code == 403
+    recovered = await apply(client, plan)
+    assert recovered.status_code == 200 and recovered.json()["data"]["replayed"] is True
+
+
+@pytest.mark.parametrize("status,reason", [(409, "operation_pending"), (403, "access_denied")])
+async def test_edit_refusal_before_the_receipt_keeps_recovery(client, service, labs, monkeypatch, status, reason):
+    plan, _calls = await lose_edit_reply(client, service, labs, monkeypatch)
+    original = lab_edits_router.edit_lab
+
+    async def refuse(**_kwargs):
+        return JSONResponse(status_code=status, content={"reason": reason, "message": "Not now."})
+
+    monkeypatch.setattr(lab_edits_router, "edit_lab", refuse)
+    refused = await apply(client, plan)
+    assert refused.status_code == status and refused.json()["reason"] == reason
+    seen = await read_plan(client, plan)
+    assert seen["recovery"] and seen["valid"]
+    monkeypatch.setattr(lab_edits_router, "edit_lab", original)
+    assert (await apply(client, plan)).json()["data"]["replayed"] is True
+    assert saved_lab(labs)["meta"]["revision"] == 5
+
+
+async def test_edit_recovery_that_proves_nothing_was_saved_can_be_checked_again(client, service, labs, monkeypatch):
+    changes = {"add": {"links": [{"ref": "l", "from": {"node_id": 2, "interface_index": 0}, "to": {"network_id": 3}}]}}
+    plan, _events = await edit_plan(client, service, labs, changes)
+    spy_edit_lab(monkeypatch, before=once(RuntimeError("lost before the save")))
+    assert (await apply(client, plan)).status_code == 503
+    running = {2}
+    monkeypatch.setattr(labs_router, "_node_is_running", lambda _data, node_id: node_id in running)
+    refused = await apply(client, plan)
+    assert refused.status_code == 409 and refused.json()["reason"] == "node_running", refused.text
+    seen = await read_plan(client, plan)
+    assert seen["status"] == "proposed" and seen["stale"] and not seen["recovery"]
+    running.clear()
+    assert (await refresh(client, plan))["valid"]
+    assert (await apply(client, plan)).status_code == 201

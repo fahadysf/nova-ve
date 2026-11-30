@@ -114,7 +114,7 @@ class ShippedLibrary(FakeLibrary):
     definition reported as shipped (``source``), as the packaged ones are."""
 
     def find(self, snippet_id):
-        item = self.definitions.get(snippet_id)
+        item = self.items.get(snippet_id)
         source = getattr(self, "sources", {}).get(snippet_id, BUILTIN)
         return SimpleNamespace(definition=item, source=source, path=Path(f"{snippet_id}.yml")) if item else None
 
@@ -619,7 +619,7 @@ console: primary
 steps:
   - command: reload
 """)
-        env.runner._library.definitions["reload-now"] = reload
+        env.runner._library.items["reload-now"] = reload
         allow(patch, "ios-running-config", "reload-now")
 
     def foreign_host(patch):
@@ -729,7 +729,7 @@ console: primary
 steps:
   - command: show nonexistent
 """)
-    env.runner._library.definitions["broken"] = broken
+    env.runner._library.items["broken"] = broken
     allow(monkeypatch, *ALLOWED, "broken")
     _attached, record, result = await env.run(snippet_id="broken", revision=broken.revision)
     assert result["outcome"] == "fail" and result["run"]["status"] == "failed"
@@ -1224,12 +1224,12 @@ async def test_denied_expired_and_stale_approvals_never_write(env, monkeypatch, 
         # The definition changed after the approval.
         sixth = await request(ci, env)
         await person.post(f"{DECISIONS}/{sixth['id']}/decision", json={"approve": True})
-        env.runner._library.definitions["ios-interface-address"] = write_definition(
+        env.runner._library.items["ios-interface-address"] = write_definition(
             WRITE.replace("  - command: no shutdown\n", "  - command: no shutdown\n  - command: description uplink\n")
         )
         edited = await ci.post(f"{HEADLESS}/config", json={"approval_id": sixth["id"]})
         assert edited.status_code == 409 and edited.json()["data"]["reason"] == "snippet_changed"
-        env.runner._library.definitions["ios-interface-address"] = write_definition()
+        env.runner._library.items["ios-interface-address"] = write_definition()
         # The template stopped allowing the snippet.
         seventh = await request(ci, env)
         await person.post(f"{DECISIONS}/{seventh['id']}/decision", json={"approve": True})
@@ -1312,11 +1312,11 @@ async def test_approval_requests_refuse_anything_but_an_allowlisted_config_write
 async def test_the_export_route_runs_only_the_packaged_snippet(env, monkeypatch):
     async with client(make_app(monkeypatch, env.service)) as http:
         # A definition that merely carries the packaged id is not it.
-        env.runner._library.definitions["ios-running-config"] = definition(RUNNING.replace("show running-config", "show clock"))
+        env.runner._library.items["ios-running-config"] = definition(RUNNING.replace("show running-config", "show clock"))
         env.runner._library.sources = {"ios-running-config": "user"}
         response = await http.post(f"{HEADLESS}/export", json={})
         assert response.status_code == 404 and response.json()["reason"] == "export_unavailable"
-        del env.runner._library.definitions["ios-running-config"]
+        del env.runner._library.items["ios-running-config"]
         gone = await http.post(f"{HEADLESS}/export", json={})
         assert gone.status_code == 404 and gone.json()["reason"] == "export_unavailable"
     assert env.node.received == [] and not env.recorder._sessions

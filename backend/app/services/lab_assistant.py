@@ -255,8 +255,9 @@ class Plan:
     lab_id: str | None = None
     revision: int | None = None
     positions: dict | None = None
-    # An edit apply ended without an answer. Sending the same batch with the
-    # same key again either returns the saved result or saves it once.
+    # A build or edit apply ended without an answer. Only sending the same
+    # request with the same key again can tell what happened, so a plan in
+    # recovery is never checked again or pinned to a newer revision.
     recovery: bool = False
     result: dict | None = None
     result_status: int | None = None
@@ -799,7 +800,9 @@ class LabAssistantService:
                 self._detach_plan(plan)
             # An expired plan stays reachable for a while so a late apply gets
             # a precise ``plan_expired`` instead of a bare ``not_found``.
-            if plan.status != PLAN_PROPOSED and now - plan.created_at > PLAN_TTL_SECONDS + FINISHED_TURN_RETENTION_SECONDS:
+            # Recovery extends ``expires_at``; a running apply is never dropped.
+            retain_until = max(plan.created_at + PLAN_TTL_SECONDS, plan.expires_at) + FINISHED_TURN_RETENTION_SECONDS
+            if plan.status not in (PLAN_PROPOSED, PLAN_APPLYING) and now > retain_until:
                 self._detach_plan(plan)
                 del self._plans[plan_id]
         for conversation_id, conversation in list(self._conversations.items()):
@@ -1542,12 +1545,15 @@ class LabAssistantService:
 
         A build plan is validated again. A layout or edit plan is reviewed again
         at the lab's current revision when the stored changes still apply, so
-        the user sees the exact effect before confirming once more.
+        the user sees the exact effect before confirming once more. A plan
+        awaiting recovery is left as reviewed.
         """
         self._require_enabled()
         plan = self._get_plan(user, plan_id)
         if plan.status == PLAN_PROPOSED:
             async with plan.lock:
+                if plan.recovery:
+                    return self._plan_view(plan)
                 if plan.kind == KIND_LAYOUT:
                     await self._refresh_layout(user, plan, credential, repin=True)
                     return self._plan_view(plan)
@@ -1610,20 +1616,24 @@ class LabAssistantService:
         review. A plan awaiting recovery is left as reviewed: only sending the
         same batch again can tell whether it was saved.
         """
+        if plan.recovery:
+            return
+        refusal = data = scoped = None
         try:
             scoped = self._scoped_target(user, plan.target, credential)
             data = await asyncio.to_thread(self._read_lab, scoped)
         except AssistantRefusal as exc:
-            plan.stale, plan.errors = True, [{"message": f"{exc.message} Ask again for a fresh plan."}]
+            refusal = exc
+        # An apply may have run during the read; what it left is not overwritten.
+        if plan.status != PLAN_PROPOSED or plan.recovery:
             return
-        if plan.status != PLAN_PROPOSED:
+        if refusal is not None:
+            plan.stale, plan.errors = True, [{"message": f"{refusal.message} Ask again for a fresh plan."}]
             return
         if str(data.get("id") or "") != plan.lab_id:
             plan.stale, plan.errors = True, [{
                 "message": "The lab at this path was replaced since this plan was reviewed. Ask again for a fresh plan."
             }]
-            return
-        if plan.recovery:
             return
         revision = _revision(data)
         if not repin:
@@ -1680,13 +1690,29 @@ class LabAssistantService:
             return await self._apply_build(user, plan, request, db)
 
     async def _apply_build(self, user: UserRead, plan: Plan, request: Any, db: Any) -> tuple[int, dict]:
-        """Create the reviewed lab through the #439 build operation, once."""
+        """Create the reviewed lab through the #439 build operation, once.
+
+        An attempt that ends without an answer leaves the plan confirmable: the
+        same design under the plan's key then returns the lab already created,
+        or creates it if it never was.
+        """
         from app.routers import lab_build
 
+        recovering = plan.recovery
         if self._resolve_target(user, plan.design) != plan.target:
+            if recovering:
+                raise AssistantRefusal(
+                    409, "apply_uncertain",
+                    "The destination of this plan changed, so its result cannot be requested now."
+                    " Check whether the lab exists.",
+                )
             plan.stale = True
             raise AssistantRefusal(409, "plan_stale", "The destination of this plan changed. Ask again for a fresh plan.")
         plan.status = PLAN_APPLYING
+        interrupted = (
+            "The lab creation ended without an answer. Apply the same plan again to get its result;"
+            " if the lab it created is still there, that lab is returned instead of a second one."
+        )
         try:
             response = Response()
             result = await lab_build.build_lab(
@@ -1699,24 +1725,38 @@ class LabAssistantService:
                 db=db,
             )
         except asyncio.CancelledError:
-            await self._store_failure(user, plan, 503, "The request was interrupted. Check whether the lab exists before retrying.")
+            self._await_recovery(plan, interrupted)
+            await self._audit_apply(user, plan, "failed", 503, False)
             raise
+        except HTTPException as exc:
+            # A request guard refused this attempt before anything was saved.
+            return await self._guard_refusal(user, plan, exc, recovering=recovering)
         except Exception:
             logger.exception("lab assistant plan %s: apply raised", plan.id)
-            await self._store_failure(user, plan, 503, "The plan could not be applied. Ask again for a fresh plan.")
-            return self._stored(plan, 503, replayed=False)
+            self._await_recovery(plan, interrupted)
+            return await self._retryable_failure(user, plan, 503, "apply_uncertain", interrupted)
         if isinstance(result, JSONResponse):
-            await self._store_failure(
-                user, plan, int(result.status_code),
-                str(json.loads(bytes(result.body)).get("message") or "The plan was refused."),
-            )
-            return self._stored(plan, int(result.status_code), replayed=False)
-        plan.status = PLAN_APPLIED
+            status = int(result.status_code)
+            message = str(json.loads(bytes(result.body)).get("message") or "The plan was refused.")
+            reason = _FAILURE_REASONS.get(status, "apply_failed")
+            # Access can return, and a service can recover: ask again later.
+            if status == 503 or (recovering and status == 403):
+                if recovering:
+                    self._await_recovery(plan, f"{message} {interrupted}")
+                else:
+                    plan.status = PLAN_PROPOSED
+                return await self._retryable_failure(user, plan, status, reason, message)
+            if recovering:
+                return await self._unknown_outcome(user, plan, message)
+            await self._store_failure(user, plan, status, message)
+            return self._stored(plan, status, replayed=False)
+        plan.status, plan.recovery, plan.errors = PLAN_APPLIED, False, []
         plan.result_status = int(response.status_code or 201)
         plan.result = result.data.model_dump(mode="json")
+        replayed = bool(plan.result.get("replayed"))
         self._detach_plan(plan)
-        await self._audit_apply(user, plan, "success", plan.result_status, bool(plan.result.get("replayed")))
-        return self._success(plan, replayed=False)
+        await self._audit_apply(user, plan, "success", plan.result_status, replayed)
+        return self._success(plan, replayed=replayed)
 
     async def _apply_layout(self, user: UserRead, plan: Plan, request: Any) -> tuple[int, dict]:
         """Move the reviewed objects through the canonical layout operation, once.
@@ -1797,25 +1837,29 @@ class LabAssistantService:
         the lab lock, saves it as one revision with a receipt under the plan's
         key, and audits and publishes it. An attempt that ends without an
         answer leaves the plan confirmable: the same batch and key then return
-        the saved result instead of saving twice.
+        the saved result instead of saving twice. A lab keeps only its newest
+        receipts, so when none answers and the lab has moved on, the outcome is
+        unknown and the plan ends without being pinned again.
         """
         from app.routers import lab_edits as edit_router
 
+        recovering = plan.recovery
         try:
             scoped = self._scoped_target(user, plan.target, _credential_of(request))
             data = await asyncio.to_thread(self._read_lab, scoped)
         except AssistantRefusal as exc:
-            if plan.recovery:
+            if recovering:
                 raise
             await self._store_failure(user, plan, exc.status, f"{exc.message} The plan was not applied.", reason=exc.reason)
             return self._stored(plan, exc.status, replayed=False)
         if str(data.get("id") or "") != plan.lab_id:
-            plan.recovery = False
+            if recovering:
+                return await self._unknown_outcome(user, plan, "The lab at this path was replaced.")
             return await self._stale_failure(
                 user, plan, "The lab at this path was replaced since this plan was reviewed. Ask again for a fresh plan."
             )
         current = _revision(data)
-        if current != plan.revision and not plan.recovery:
+        if current != plan.revision and not recovering:
             return await self._stale_failure(
                 user, plan,
                 f"The lab changed since this plan was reviewed (revision {plan.revision} → {current})."
@@ -1841,13 +1885,8 @@ class LabAssistantService:
             await self._audit_apply(user, plan, "failed", 503, False)
             raise
         except HTTPException as exc:
-            # A request guard refused it before anything was saved.
-            detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
-            await self._store_failure(
-                user, plan, exc.status_code, str(detail.get("message") or "The plan was refused."),
-                reason=detail.get("reason"),
-            )
-            return self._stored(plan, exc.status_code, replayed=False)
+            # A request guard refused this attempt before anything was saved.
+            return await self._guard_refusal(user, plan, exc, recovering=recovering)
         except Exception:
             logger.exception("lab assistant plan %s: edit apply raised", plan.id)
             self._await_recovery(plan, interrupted)
@@ -1857,13 +1896,23 @@ class LabAssistantService:
             body = json.loads(bytes(result.body))
             message = str(body.get("message") or "The plan was refused.")
             reason = str(body.get("reason") or _FAILURE_REASONS.get(status, "apply_failed"))
-            if status == 503:
+            # A busy node and lost access are refused before the receipt is read.
+            if status == 503 or (recovering and (status == 403 or reason == "operation_pending")):
                 # Nothing was saved this time; the reviewed batch can be sent again.
-                plan.status = PLAN_PROPOSED
+                if recovering:
+                    self._await_recovery(plan, f"{message} {interrupted}")
+                else:
+                    plan.status = PLAN_PROPOSED
                 return await self._retryable_failure(user, plan, status, reason, message)
+            # The other rechecks run only while the lab is still at the reviewed
+            # revision, so they prove nothing was saved. A moved revision or a
+            # new identity does not: the receipt may have been dropped.
+            if recovering and (
+                status == 412 or reason not in _RECHECKABLE_REASONS or reason == "lab_identity_changed"
+            ):
+                return await self._unknown_outcome(user, plan, message)
             if status == 412 or reason in _RECHECKABLE_REASONS:
-                # No receipt answered, so nothing was ever saved under this key.
-                plan.status, plan.recovery = PLAN_PROPOSED, False
+                plan.status, plan.recovery, plan.errors = PLAN_PROPOSED, False, []
                 return await self._stale_failure(
                     user, plan, f"{message} Check it again before applying.",
                     reason="plan_stale" if reason in ("stale_revision", "lab_identity_changed") else reason,
@@ -1884,6 +1933,29 @@ class LabAssistantService:
         plan.status, plan.recovery, plan.stale = PLAN_PROPOSED, True, False
         plan.errors = [{"message": message}]
         plan.expires_at = max(plan.expires_at, _now() + PLAN_TTL_SECONDS)
+
+    async def _guard_refusal(
+        self, user: UserRead, plan: Plan, exc: HTTPException, *, recovering: bool
+    ) -> tuple[int, dict]:
+        """A request guard refused the attempt; during recovery that settles nothing."""
+        detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+        message = str(detail.get("message") or "The plan was refused.")
+        reason = detail.get("reason") or _FAILURE_REASONS.get(exc.status_code, "apply_failed")
+        if recovering:
+            self._await_recovery(plan, f"{message} The earlier attempt's result is still unknown.")
+            return await self._retryable_failure(user, plan, exc.status_code, reason, message)
+        await self._store_failure(user, plan, exc.status_code, message, reason=reason)
+        return self._stored(plan, exc.status_code, replayed=False)
+
+    async def _unknown_outcome(self, user: UserRead, plan: Plan, message: str) -> tuple[int, dict]:
+        """End a recovery that cannot learn what happened, so nothing is sent twice."""
+        message = (
+            f"{message} The earlier attempt may or may not have been saved."
+            " Check the lab before asking for a new plan."
+        )
+        plan.recovery, plan.stale, plan.errors = False, False, [{"message": message}]
+        await self._store_failure(user, plan, 409, message, reason="outcome_unknown")
+        return self._stored(plan, 409, replayed=False)
 
     async def _retryable_failure(
         self, user: UserRead, plan: Plan, status: int, reason: str, message: str

@@ -545,11 +545,11 @@ class TestRestAllowlist:
 
         reached = []
 
-        async def single(operation, lab_path, node_id, body, timeout, user, db):
+        async def single(operation, lab_path, node_id, body, timeout, user, db, **_guards):
             reached.append((operation, lab_path, user.username))
             return JSONResponse({"code": 200, "status": "success", "message": "reached"})
 
-        async def bulk(operation, lab_path, node_ids, scope, user, db, timeout):
+        async def bulk(operation, lab_path, node_ids, scope, user, db, timeout, **_guards):
             reached.append((operation, lab_path, user.username))
             return JSONResponse({"code": 200, "status": "success", "message": "reached"})
 

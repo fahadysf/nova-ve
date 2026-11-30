@@ -29,6 +29,12 @@ from app.config import get_settings
 from app.dependencies import get_current_user, require_permitted_destination
 from app.routers.folders import _scoped_folder_path
 from app.schemas.lab import LabMetaCreate, LabMetaUpdate, LabMoveRequest
+from app.schemas.lab_operations import (
+    LAB_IDENTITY_MESSAGE,
+    LAB_IDENTITY_REASON,
+    ExpectedLabId,
+    lab_identity_matches,
+)
 from app.schemas.network import NetworkCreate, NetworkUpdate
 from app.schemas.node import (
     NodeBatchCreate,
@@ -806,12 +812,22 @@ async def create_lab(
     }
 
 
+def _lab_identity_refusal(data: Any, expected_lab_id: str | None) -> JSONResponse | None:
+    """``412`` when the lab read under the caller's lock is not the expected one."""
+    if lab_identity_matches(data, expected_lab_id):
+        return None
+    return _json_error(412, {
+        "code": 412, "status": "fail", "reason": LAB_IDENTITY_REASON, "message": LAB_IDENTITY_MESSAGE,
+    })
+
+
 @router.put("/{lab_path:path}/meta", dependencies=[LAB_ACCESS], summary="Update lab metadata")
 async def update_lab(
     lab_path: str,
     request: LabMetaUpdate,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    expected_lab_id: ExpectedLabId = None,
 ):
     lab_service = LabService(db)
     try:
@@ -828,6 +844,15 @@ async def update_lab(
             return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
         if lab.owner != current_user.username and current_user.role != "admin":
             return {"code": 403, "status": "fail", "message": "Access denied."}
+        if expected_lab_id is not None:
+            try:
+                current = _read_lab_data(lab.filename)
+            except LegacyLabSchemaError as exc:
+                return _legacy_schema_response(exc)
+            except (OSError, ValueError):
+                current = None
+            if (refusal := _lab_identity_refusal(current, expected_lab_id)) is not None:
+                return refusal
 
         update_fields = request.model_dump(exclude_unset=True)
         # #300: snapshot the fields about to change for the audit trail.
@@ -2276,6 +2301,12 @@ def selected_node(lab_id: str, fingerprint: list):
         _selection.reset(token)
 
 
+def _require_lab_id(data: dict, expected_lab_id: str | None) -> None:
+    """The start and stop form of the lab identity precondition."""
+    if not lab_identity_matches(data, expected_lab_id):
+        raise ClusterError(LAB_IDENTITY_REASON, LAB_IDENTITY_MESSAGE, status=412)
+
+
 def _require_selection(data: dict, node_id: int, selection: tuple[str, list] | None) -> None:
     """Refuse a lab snapshot in which the path and node id name something else."""
     if selection is None:
@@ -2297,6 +2328,7 @@ async def start_node(
     node_id: int,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    expected_lab_id: ExpectedLabId = None,
 ):
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
@@ -2308,6 +2340,7 @@ async def start_node(
         # Checked on this read, which keys the cluster placement, and again on
         # the read made under the admission locks.
         selection = _selection.get()
+        _require_lab_id(data, expected_lab_id)
         _require_selection(data, node_id, selection)
         target = (data.get("nodes") or {}).get(str(node_id))
         if isinstance(target, dict) and cluster_service.should_handle(target):
@@ -2315,7 +2348,9 @@ async def start_node(
             # image transfer and launch happen without them.
             placed = await cluster_service.start_node(
                 db, data, node_id, lab_path=scoped_path, quota=None,
-                admission=partial(_start_admission, db, scoped_path, node_id, selection),
+                admission=partial(
+                    _start_admission, db, scoped_path, node_id, selection, expected_lab_id,
+                ),
             )
             cancelled = False
         else:
@@ -2323,6 +2358,7 @@ async def start_node(
                 if error is not None:
                     return error
                 data = lab.data
+                _require_lab_id(data, expected_lab_id)
                 _require_selection(data, node_id, selection)
                 # Hold both locks through runtime publication, even if the caller
                 # disconnects during launch. Different owners can start in parallel.
@@ -2393,12 +2429,14 @@ async def _on_owner(lab_id: str, node_id: int, call):
 @asynccontextmanager
 async def _start_admission(
     db: AsyncSession, scoped_path: str, node_id: int, selection: tuple[str, list] | None = None,
+    expected_lab_id: str | None = None,
 ):
     """The lab file and owner quota locks, for one placement reservation."""
     async with _locked_lab(scoped_path) as (lab, error):
         if error is not None:
             raise ClusterError("node_missing", error["message"], status=error["code"])
         # Before the quota, the reservation and the host assignment.
+        _require_lab_id(lab.data, expected_lab_id)
         _require_selection(lab.data, node_id, selection)
         async with resource_quota_service.admission(
             db, scoped_path, str(lab.data.get("id", "")).strip(),
@@ -2443,11 +2481,14 @@ async def stop_node(
     node_id: int,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    expected_lab_id: ExpectedLabId = None,
 ):
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
-        # The snapshot verified here is the one dispatched to the runtime.
+        # The snapshot verified here is the one dispatched to the runtime, which
+        # addresses nodes by that snapshot's lab id.
+        _require_lab_id(data, expected_lab_id)
         _require_selection(data, node_id, _selection.get())
         await _lifecycle(NodeRuntimeService().stop_node, data, node_id, db)
     except ClusterError as exc:
@@ -4146,6 +4187,7 @@ async def move_lab(
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     http_request: Request = None,
+    expected_lab_id: ExpectedLabId = None,
 ):
     lab_service = LabService(db)
     try:
@@ -4211,6 +4253,8 @@ async def move_lab(
                 data = json.load(lab_json)
         except (OSError, ValueError):
             data = None
+        if (refusal := _lab_identity_refusal(data, expected_lab_id)) is not None:
+            return refusal
         try:
             lab_id = recording_lab_id(source, data if isinstance(data, dict) else {})
             source_recordings = lab_recordings_dir(source, lab_id)

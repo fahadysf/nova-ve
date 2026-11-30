@@ -47,12 +47,15 @@ from app.database import async_session_maker
 from app.models.lifecycle_operation import LifecycleOperationRecord as Record
 from app.models.user import User
 from app.schemas.lab_operations import (
+    LAB_IDENTITY_MESSAGE,
+    LAB_IDENTITY_REASON,
     MAX_OPERATION_TARGETS,
     OperationCounts,
     OperationDetail,
     OperationRequest,
     OperationSummary,
     OperationTarget,
+    lab_identity_matches,
 )
 from app.schemas.user import UserRead
 from app.services import api_tokens, audit_service
@@ -288,9 +291,11 @@ class LifecycleOperationService:
         owner = user.username
         path = canonical_lab_path(user, lab_path)
         node_ids = None if request.node_ids is None else sorted(request.node_ids)
-        digest = hashlib.sha256(json.dumps(
-            [path, request.operation, node_ids, request.expected_revision], separators=(",", ":"),
-        ).encode()).hexdigest()
+        fields = [path, request.operation, node_ids, request.expected_revision]
+        # Appended only when given, so records made without it still replay.
+        if request.expected_lab_id is not None:
+            fields.append(request.expected_lab_id)
+        digest = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
         key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest()
         existing_query = select(Record).where(
             Record.owner == owner, Record.principal_key == credential.principal_key,
@@ -304,7 +309,9 @@ class LifecycleOperationService:
             if self._closing:
                 raise OperationError(503, "The controller is shutting down; retry shortly.",
                                      reason="shutting_down", headers={"Retry-After": "30"})
-            data, targets = await asyncio.to_thread(self._plan, path, node_ids, request.expected_revision)
+            data, targets = await asyncio.to_thread(
+                self._plan, path, node_ids, request.expected_revision, request.expected_lab_id,
+            )
             await self._admit(db, owner)
             now = _now()
             live = _Live(
@@ -362,7 +369,8 @@ class LifecycleOperationService:
         return detail_view(await self._reconciled(db, row))
 
     @staticmethod
-    def _plan(path: str, node_ids: list[int] | None, expected_revision: int | None) -> tuple[dict, list[dict]]:
+    def _plan(path: str, node_ids: list[int] | None, expected_revision: int | None,
+              expected_lab_id: str | None = None) -> tuple[dict, list[dict]]:
         from app.routers import lab_operations as ops
         from app.routers import labs
 
@@ -380,6 +388,9 @@ class LifecycleOperationService:
         if not str(data.get("id") or "").strip():
             raise OperationError(422, "The lab file has no id, so an operation cannot be bound to it.",
                                  reason="lab_unidentified")
+        # Checked on the snapshot whose id and nodes the operation is bound to.
+        if not lab_identity_matches(data, expected_lab_id):
+            raise OperationError(409, LAB_IDENTITY_MESSAGE, reason=LAB_IDENTITY_REASON)
         revision = labs._lab_revision(data)
         if expected_revision is not None and revision != expected_revision:
             raise OperationError(409, "The lab changed. Nothing was started or stopped.",
@@ -590,21 +601,28 @@ class LifecycleOperationService:
 
     async def _authority(self, live: _Live) -> tuple[UserRead | None, str | None]:
         """``(user to act as, None)``, or ``(None, why the runner must stop)``."""
+        return await self.authority(live.credential, live.owner, live.operation, live.lab_path)
+
+    async def authority(self, credential: RunnerCredential, owner: str, operation: str,
+                        lab_path: str) -> tuple[UserRead | None, str | None]:
+        """Re-read a credential's right to ``operation`` on the canonical ``lab_path``.
+
+        Uses its own short session, closed before the caller touches a node.
+        """
         from app.routers import labs
 
-        credential = live.credential
         now = _now()
         async with self.session_factory() as db:
             if credential.kind == "token":
                 principal = await api_tokens.lookup_pat(db, credential.token_id)
-                if principal is None or principal.user.username != live.owner:
+                if principal is None or principal.user.username != owner:
                     return None, "credential_revoked"
-                route = f"/api/labs/{{lab_path:path}}/nodes/{{node_id}}/{live.operation}"
-                if api_tokens.rest_access_denial(principal, "POST", route, {"lab_path": live.lab_path}):
+                route = f"/api/labs/{{lab_path:path}}/nodes/{{node_id}}/{operation}"
+                if api_tokens.rest_access_denial(principal, "POST", route, {"lab_path": lab_path}):
                     return None, "authorization_lost"
                 user = principal.user
             else:
-                row = await _account(db, live.owner)
+                row = await _account(db, owner)
                 if row is None or not api_tokens._account_allows_tokens(row, now):
                     return None, "credential_revoked"
                 if credential.kind == "session":
@@ -615,7 +633,7 @@ class LifecycleOperationService:
                     return None, "credential_revoked"
                 user = UserRead.model_validate(row)
         try:
-            if labs._scoped_lab_path(user, live.lab_path, treat_as_absolute=True) != live.lab_path:
+            if labs._scoped_lab_path(user, lab_path, treat_as_absolute=True) != lab_path:
                 return None, "authorization_lost"
         except PermissionError:
             return None, "authorization_lost"

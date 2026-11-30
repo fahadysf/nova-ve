@@ -31,7 +31,7 @@ from app.routers.lab_startup_config import (
     StartupReadBody,
     StartupSaveResult,
 )
-from app.schemas.lab_operations import OperationDetail, OperationPage, OperationRequest
+from app.schemas.lab_operations import LAB_ID_HEADER, OperationDetail, OperationPage, OperationRequest
 from app.schemas.network import NetworkType
 from app.services.lab_auto_layout import LayoutOptions
 from app.services.lab_authoring import CloneRequest
@@ -65,6 +65,13 @@ class Page(Args):
 
 class LabTarget(Args):
     lab: str = Field(min_length=1, max_length=255)
+
+
+class GuardedLabTarget(LabTarget):
+    expected_lab_id: str = Field(min_length=1, max_length=255, pattern=r"^[!-~]+$")
+
+    def identity_header(self) -> dict[str, str]:
+        return {LAB_ID_HEADER: self.expected_lab_id}
 
 
 class LabView(Page, LabTarget):
@@ -147,7 +154,7 @@ class Layout(SingleEdit):
     networks: list[Position] = Field(default_factory=list, max_length=200)
 
 
-class MoveLab(LabTarget):
+class MoveLab(GuardedLabTarget):
     target_folder: str = Field(min_length=1, max_length=255)
 
 
@@ -168,7 +175,7 @@ class LabDeletionResult(DeleteOutcome):
     replayed: bool
 
 
-class LabInstructions(LabTarget):
+class LabInstructions(GuardedLabTarget):
     description: str | None = Field(default=None, max_length=2000)
     body: str | None = Field(default=None, max_length=10000)
 
@@ -191,7 +198,7 @@ class WireNetwork(Args):
     network_id: int = Field(ge=1)
 
 
-class Connect(LabTarget):
+class Connect(GuardedLabTarget):
     from_: WireNode = Field(alias="from")
     to: WireNode | WireNetwork
     idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[!-~]+$")
@@ -281,12 +288,13 @@ class ConsoleCapture(ConsoleRunTarget):
     capture: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
-class Lifecycle(LabTarget):
+class Lifecycle(GuardedLabTarget):
     node_ids: list[int] | None = Field(None, min_length=1, max_length=200)
     timeout: int = Field(0, ge=0, le=90)
 
 
 class SubmitOperation(LabTarget, OperationRequest):
+    expected_lab_id: str = Field(min_length=1, max_length=255)
     idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[!-~]+$")
 
 
@@ -309,6 +317,10 @@ class ReadOperation(OperationTarget):
 
 class LinkTarget(LabTarget):
     link_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class Disconnect(LinkTarget, GuardedLabTarget):
+    pass
 
 
 class LinkControl(LinkTarget):
@@ -487,7 +499,14 @@ async def _rest(request, credential, method, path, *, body=None, headers=None, p
         elif isinstance(detail, str):
             message = message or detail
         data = payload.get("data")
-        outcome = data if isinstance(data, dict) and "results" in data and "operation" in data else None
+        outcome = None
+        if isinstance(data, dict):
+            if revision is None and type(data.get("current_revision")) is int:
+                revision = data["current_revision"]
+            if "results" in data and "operation" in data:
+                outcome = data
+            elif "result" in data and "lab_file_present" in data:
+                outcome = _subset(data, "result lab_file_present registration_present message warnings")
         retry = response.headers.get("Retry-After", "")
         raise ToolError(
             code, message or "The nova-ve operation failed.", fields,
@@ -573,6 +592,7 @@ async def _move_lab(request, principal, credential, args):
     lab = quote(_filename(principal, args.lab))
     result = await _rest(
         request, credential, "POST", f"/api/labs/_/{lab}/move", body={"target_folder": args.target_folder},
+        headers=args.identity_header(),
     )
     return result["data"]
 
@@ -633,7 +653,8 @@ async def _instructions(request, principal, credential, args):
     body = args.model_dump(include={"description", "body"}, exclude_none=True)
     if not body:
         raise ToolError(422, "Provide a description or lab instructions to update.")
-    result = await _rest(request, credential, "PUT", f"/api/labs/{lab}/meta", body=body)
+    result = await _rest(request, credential, "PUT", f"/api/labs/{lab}/meta", body=body,
+                         headers=args.identity_header())
     return _subset(result, "revision message")
 
 
@@ -648,7 +669,7 @@ async def _connect(request, principal, credential, args):
     result = await _rest(
         request, credential, "POST", f"/api/labs/{lab}/links",
         body=args.model_dump(by_alias=True, include={"from_", "to"}),
-        headers={"Idempotency-Key": args.idempotency_key},
+        headers={**args.identity_header(), "Idempotency-Key": args.idempotency_key},
     )
     return {**_subset(result, "revision replayed message"),
             "link": _subset(result.get("link", {}), "id from to")}
@@ -828,6 +849,7 @@ async def _lifecycle(request, principal, credential, args, operation):
         request, credential, "POST", f"/api/labs/{lab}/nodes/{operation}",
         body=args.model_dump(include={"node_ids"}, exclude_none=True),
         params={"timeout": args.timeout},
+        headers=args.identity_header(),
     )
     return result["data"]
 
@@ -844,7 +866,7 @@ async def _submit_operation(request, principal, credential, args):
     lab = quote(_filename(principal, args.lab))
     result = await _rest(
         request, credential, "POST", f"/api/labs/{lab}/operations",
-        body=args.model_dump(include={"operation", "node_ids", "expected_revision"}, exclude_none=True),
+        body=args.model_dump(include={"operation", "node_ids", "expected_revision", "expected_lab_id"}, exclude_none=True),
         headers={"Idempotency-Key": args.idempotency_key},
     )
     return {**result["data"], "replayed": result.get("replayed", False)}
@@ -876,7 +898,8 @@ async def _cancel_operation(request, principal, credential, args):
 
 async def _disconnect_link(request, principal, credential, args):
     lab = quote(_filename(principal, args.lab))
-    result = await _rest(request, credential, "DELETE", f"/api/labs/{lab}/links/{args.link_id}")
+    result = await _rest(request, credential, "DELETE", f"/api/labs/{lab}/links/{args.link_id}",
+                         headers=args.identity_header())
     return _subset(result, "revision message already_deleted")
 
 
@@ -1012,7 +1035,7 @@ TOOLS = {
     "set_lab_instructions": Tool("Update a lab's description or exercise instructions.", "labs:write", LabInstructions, _instructions, False),
     "add_node": Tool("Place one template node in an existing lab.", "labs:write", AddNode, _add_node,
                      False, output=EditResult),
-    "disconnect": Tool("Disconnect a link in the selected lab.", "labs:write", LinkTarget, _disconnect_link, False, destructive=True),
+    "disconnect": Tool("Disconnect a link in the selected lab.", "labs:write", Disconnect, _disconnect_link, False, destructive=True),
     "connect": Tool("Connect one interface to another interface or an existing network.", "labs:write", Connect, _connect, False),
     "rename_node": Tool("Change one node's display name.", "labs:write", Rename, _rename,
                         False, destructive=True, output=EditResult),

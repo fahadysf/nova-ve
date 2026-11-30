@@ -110,6 +110,18 @@ def saved(lab_root):
     return json.loads((lab_root / LAB).read_text())
 
 
+async def test_file_only_lab_metadata_excludes_saved_edit_receipts(client, lab_root, monkeypatch):
+    async def unregistered(*args):
+        return None
+
+    monkeypatch.setattr(LabService, "get_lab_by_filename", unregistered)
+    write_lab(lab_root, meta={lab_edits.RECEIPTS_FIELD: {"old": {"text": "removed private note"}}})
+    response = await client.get(f"/api/labs/{LAB}")
+    assert response.json()["data"]["revision"] == 7
+    assert lab_edits.RECEIPTS_FIELD not in response.json()["data"]
+    assert "removed private note" not in response.text
+
+
 def batch(**sections):
     return {"expected_revision": 7, **sections}
 

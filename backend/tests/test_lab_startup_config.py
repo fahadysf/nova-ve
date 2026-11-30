@@ -293,6 +293,20 @@ async def test_a_missing_startup_configuration_is_not_guessed(env):
 
 
 @pytest.mark.asyncio
+async def test_shutdown_grace_does_not_cancel_a_pending_save():
+    service = startup.StartupConfigService()
+    finished = asyncio.Event()
+    save = asyncio.create_task(finished.wait())
+    service._tasks.add(save)
+    try:
+        await service.wait_for_saves(timeout=0)
+        assert not save.done()
+    finally:
+        finished.set()
+        await save
+
+
+@pytest.mark.asyncio
 async def test_unsupported_and_stopped_nodes_never_reach_the_console(env, monkeypatch):
     document = lab_document()
     document["nodes"][str(NODE_ID)]["template"] = "vios"

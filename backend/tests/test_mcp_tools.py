@@ -140,6 +140,25 @@ async def test_tool_errors_preserve_api_reason_and_retry_guidance():
 
 
 @pytest.mark.asyncio
+async def test_delete_reports_what_remains_after_incomplete_cleanup():
+    app = FastAPI()
+
+    @app.post("/api/labs/alice/class/routing.json/delete")
+    async def delete():
+        return {"code": 409, "reason": "delete_incomplete", "message": "The cleanup did not finish.",
+                "data": {"result": "incomplete", "lab_file_present": False, "registration_present": True}}
+
+    response = await mcp_tools.call_tool(
+        request(app), principal("labs:write"), "opaque", "delete_lab",
+        {"lab": "alice/class/routing.json", "approval_id": "test-approval"},
+    )
+    assert response["isError"]
+    assert content(response)["outcome"] == {
+        "result": "incomplete", "lab_file_present": False, "registration_present": True,
+    }
+
+
+@pytest.mark.asyncio
 async def test_packet_capture_uses_authorized_interface_and_bounded_pcap():
     app = FastAPI()
     pcap = b"\xd4\xc3\xb2\xa1" + bytes(20)
@@ -158,6 +177,31 @@ async def test_packet_capture_uses_authorized_interface_and_bounded_pcap():
     allowed = await mcp_tools.call_tool(request(app), principal("console:config"), "opaque", "capture_interface", params)
     data = content(allowed)
     assert b64decode(data["pcap"], validate=True) == pcap and data["stop_reason"] == "duration"
+
+
+@pytest.mark.asyncio
+async def test_start_tools_pass_the_selected_lab_identity():
+    app = FastAPI()
+
+    @app.post("/api/labs/alice/class/routing.json/nodes/start")
+    async def start(expected_id: str = Header(alias="X-Nova-Lab-ID")):
+        return {"data": {"expected_id": expected_id}}
+
+    @app.post("/api/labs/alice/class/routing.json/operations")
+    async def queue(body: dict):
+        return {"data": body}
+
+    path = {"lab": "alice/class/routing.json"}
+    run = principal("nodes:run")
+    denied = await mcp_tools.call_tool(request(app), run, "opaque", "start_nodes", path)
+    assert denied["isError"]
+    target = {**path, "expected_lab_id": "chosen-lab"}
+    result = await mcp_tools.call_tool(request(app), run, "opaque", "start_nodes", target)
+    assert content(result)["expected_id"] == "chosen-lab"
+    durable = await mcp_tools.call_tool(request(app), run, "opaque", "submit_lifecycle_operation", {
+        **target, "operation": "start", "idempotency_key": "retry-key",
+    })
+    assert content(durable)["expected_lab_id"] == "chosen-lab"
 
 
 @pytest.mark.asyncio

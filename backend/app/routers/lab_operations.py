@@ -24,6 +24,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
+from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request
@@ -42,9 +45,13 @@ from app.routers.labs import (
     _read_lab_data,
 )
 from app.schemas.lab_operations import (
+    LAB_ID_HEADER,
+    LAB_IDENTITY_MESSAGE,
+    LAB_IDENTITY_REASON,
     MAX_OPERATION_PAGE,
     MAX_OPERATION_WAIT_SECONDS,
     MAX_WAIT_SECONDS,
+    ExpectedLabId,
     LifecycleErrorResponse,
     LifecycleFailure,
     LifecycleOperation,
@@ -59,6 +66,7 @@ from app.schemas.lab_operations import (
     OperationResponse,
     OutcomeSummary,
     TargetResult,
+    lab_identity_matches,
 )
 from app.schemas.user import UserRead
 from app.services import lifecycle_operations
@@ -87,6 +95,14 @@ _PLACEMENT_STATES: dict[str, ObservedState] = {
 }
 _LAB_MISSING = "Lab does not exist (60038)."
 _NODE_MISSING = "Node does not exist."
+# Why a token may no longer run the targets that are left.
+_AUTHORITY_REFUSALS = {
+    "credential_revoked": (403, "The token is no longer valid; this node was not touched."),
+    "authorization_lost": (403, "The token may no longer run this on the lab; this node was not touched."),
+    "authorization_unavailable": (503, "The token could not be verified; this node was not touched."),
+}
+# Returns ``(user to act as, None)`` or ``(None, refusal code)``.
+_Authorize = Callable[[], Awaitable[tuple[UserRead | None, str | None]]]
 _WIPE_MESSAGE = (
     "Wipe deletes the node's disks and needs a human approval. Request one with "
     "POST /api/labs/{lab}/nodes/wipe/approvals, have the account's signed-in user "
@@ -110,6 +126,7 @@ _FAILURES = {
         (403, "Lab access denied, or a wipe without an approval."),
         (404, "The lab or the node does not exist."),
         (409, "Every target was refused as busy or pending; retry later."),
+        (412, "`lab_identity_changed`: another lab is at this path; nothing was attempted."),
         (422, "Invalid selection (`unknown_nodes`) or body; nothing was attempted."),
         (500, "Every target raised an unexpected error; see the server log."),
         (503, "Every target failed because cluster state or a compute host is unavailable."),
@@ -315,12 +332,14 @@ async def _await_states(runtime: NodeRuntimeService, lab_id: str, targets: list[
 async def _run_targets(handler_name: str, lab_path: str, selected: list[int], targets: dict[int, _Target],
                        runtime: NodeRuntimeService, lab_id: str, desired: ObservedState,
                        user: UserRead, db: AsyncSession,
-                       fingerprints: dict[int, list] | None = None) -> None:
+                       fingerprints: dict[int, list] | None = None,
+                       authorize: _Authorize | None = None) -> None:
     """Run the existing per-node handler for each target, in order.
 
     Start and stop are bound to ``lab_id`` and to each node as it was
     selected (``fingerprints``, else the target's own node), so a target that
     was moved, replaced or edited while queued is refused by the handler.
+    ``authorize`` is asked before each target and supplies the user to act as.
 
     Fills each target's outcome; a refusal or error of one node never stops
     the others and never raises.
@@ -330,6 +349,16 @@ async def _run_targets(handler_name: str, lab_path: str, selected: list[int], ta
         target = targets[node_id]
         fingerprint = (fingerprints[node_id] if fingerprints is not None
                        else labs._node_fingerprint(target.node))
+        if authorize is not None:
+            try:
+                user, refusal = await authorize()
+            except Exception:  # noqa: BLE001 - unverified authority is no authority
+                _logger.warning("Could not verify authority for lab %s", lab_path, exc_info=True)
+                user, refusal = None, "authorization_unavailable"
+            if refusal is not None:
+                http, message = _AUTHORITY_REFUSALS[refusal]
+                target.failed(refusal, message, http)
+                continue
         try:
             with labs.selected_node(lab_id, fingerprint):
                 response = await handler(lab_path, node_id, current_user=user, db=db)
@@ -411,12 +440,18 @@ async def run_lifecycle(
     user: UserRead,
     db: AsyncSession,
     timeout: float = 0,
+    *,
+    expected_lab_id: str | None = None,
+    token_id: uuid.UUID | None = None,
 ) -> LifecycleResponse | JSONResponse:
     """Start or stop ``node_ids`` (every node when ``None``) through the existing handlers.
 
     This is the one application operation behind the POST routes; the lab
     assistant can call it in-process with the same arguments. Wipe is not
     operable here: it runs only under an approval (``lab_approvals``).
+
+    ``expected_lab_id`` refuses another lab at the path; every target stays bound
+    to the id read here. ``token_id`` re-reads that token before each target.
     """
     if operation not in _OPERABLE:
         raise ValueError(f"{operation!r} is not available without an approval")
@@ -428,6 +463,8 @@ async def run_lifecycle(
         return _failure(404, _LAB_MISSING)
     except PermissionError:
         return _failure(403, "Access denied.")
+    if not lab_identity_matches(data, expected_lab_id):
+        return _failure(412, LAB_IDENTITY_MESSAGE, reason=LAB_IDENTITY_REASON)
 
     nodes = _nodes(data)
     if node_ids is None:
@@ -447,21 +484,40 @@ async def run_lifecycle(
     runtime = NodeRuntimeService()
     before = await _snapshot(runtime, lab_id, selected)
     targets = {node_id: _Target(node_id, nodes[node_id], before[node_id]) for node_id in selected}
+    authorize = None
+    if token_id is not None:
+        authorize = partial(
+            lifecycle_operations.service.authority,
+            lifecycle_operations.RunnerCredential("token", token_id=token_id), user.username, operation,
+            lifecycle_operations.canonical_lab_path(user, lab_path),
+        )
     await _run_targets(f"{operation}_node", lab_path, selected, targets, runtime, lab_id,
-                       _DESIRED_STATE[operation], user, db)
+                       _DESIRED_STATE[operation], user, db, authorize=authorize)
     if timeout > 0:
         await _await_states(runtime, lab_id, list(targets.values()), _DESIRED_STATE[operation], timeout)
     response, _ = _aggregate(operation, scope, _display_path(user, lab_path), _lab_revision(data), selected, targets)
     return response
 
 
+def _guards(request: Request | None, expected_lab_id: str | None) -> dict:
+    """What a POST lifecycle request adds to :func:`run_lifecycle`. A browser
+    session without the header adds nothing."""
+    guards: dict = {}
+    if expected_lab_id is not None:
+        guards["expected_lab_id"] = expected_lab_id
+    principal = getattr(request.state, "api_token", None) if request is not None else None
+    if principal is not None:
+        guards["token_id"] = principal.id
+    return guards
+
+
 async def _single(operation: LifecycleOperation, lab_path: str, node_id: int,
                   body: LifecycleRequest | None, timeout: float, user: UserRead,
-                  db: AsyncSession) -> LifecycleResponse | JSONResponse:
+                  db: AsyncSession, **guards) -> LifecycleResponse | JSONResponse:
     if body is not None and body.node_ids is not None:
         return _failure(422, "node_ids is not accepted on a single-node route; the node is in the path.",
                         reason="node_ids_not_allowed")
-    return await run_lifecycle(operation, lab_path, [node_id], "node", user, db, timeout)
+    return await run_lifecycle(operation, lab_path, [node_id], "node", user, db, timeout, **guards)
 
 
 def _selection(body: LifecycleRequest | None) -> tuple[list[int] | None, LifecycleScope]:
@@ -475,18 +531,22 @@ def _selection(body: LifecycleRequest | None) -> tuple[list[int] | None, Lifecyc
              response_model=LifecycleResponse, responses=_FAILURES)
 async def start_node(lab_path: str, node_id: _NodeId, body: LifecycleRequest | None = None,
                      timeout: _Timeout = 0, current_user: UserRead = Depends(get_current_user),
-                     db: AsyncSession = Depends(get_db)):
+                     db: AsyncSession = Depends(get_db), request: Request = None,
+                     expected_lab_id: ExpectedLabId = None):
     """Start one node through the existing start handler and report its observed state."""
-    return await _single("start", lab_path, node_id, body, timeout, current_user, db)
+    return await _single("start", lab_path, node_id, body, timeout, current_user, db,
+                         **_guards(request, expected_lab_id))
 
 
 @router.post("/{lab_path:path}/nodes/{node_id}/stop", dependencies=[LAB_ACCESS],
              response_model=LifecycleResponse, responses=_FAILURES)
 async def stop_node(lab_path: str, node_id: _NodeId, body: LifecycleRequest | None = None,
                     timeout: _Timeout = 0, current_user: UserRead = Depends(get_current_user),
-                    db: AsyncSession = Depends(get_db)):
+                    db: AsyncSession = Depends(get_db), request: Request = None,
+                    expected_lab_id: ExpectedLabId = None):
     """Stop one node through the existing stop handler and report its observed state."""
-    return await _single("stop", lab_path, node_id, body, timeout, current_user, db)
+    return await _single("stop", lab_path, node_id, body, timeout, current_user, db,
+                         **_guards(request, expected_lab_id))
 
 
 @router.post("/{lab_path:path}/nodes/{node_id}/wipe", dependencies=[LAB_ACCESS])
@@ -503,19 +563,23 @@ async def wipe_node(lab_path: str, node_id: int):
 @router.post("/{lab_path:path}/nodes/start", dependencies=[LAB_ACCESS],
              response_model=LifecycleResponse, responses=_FAILURES)
 async def start_nodes(lab_path: str, body: LifecycleRequest | None = None, timeout: _Timeout = 0,
-                      current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+                      current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+                      request: Request = None, expected_lab_id: ExpectedLabId = None):
     """Start selected nodes or every node when node_ids is omitted."""
     selected, scope = _selection(body)
-    return await run_lifecycle("start", lab_path, selected, scope, current_user, db, timeout)
+    return await run_lifecycle("start", lab_path, selected, scope, current_user, db, timeout,
+                               **_guards(request, expected_lab_id))
 
 
 @router.post("/{lab_path:path}/nodes/stop", dependencies=[LAB_ACCESS],
              response_model=LifecycleResponse, responses=_FAILURES)
 async def stop_nodes(lab_path: str, body: LifecycleRequest | None = None, timeout: _Timeout = 0,
-                     current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+                     current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+                     request: Request = None, expected_lab_id: ExpectedLabId = None):
     """Stop selected nodes or every node when node_ids is omitted."""
     selected, scope = _selection(body)
-    return await run_lifecycle("stop", lab_path, selected, scope, current_user, db, timeout)
+    return await run_lifecycle("stop", lab_path, selected, scope, current_user, db, timeout,
+                               **_guards(request, expected_lab_id))
 
 
 labs.router.include_router(router)
@@ -533,7 +597,7 @@ _OPERATION_FAILURES = {
     for code, text in (
         (403, "Lab access denied, or the credential cannot run background operations."),
         (404, "No such lab, or no such operation for this lab and credential."),
-        (409, "`idempotency_conflict` or `revision_conflict`; nothing was changed."),
+        (409, "`idempotency_conflict`, `revision_conflict` or `lab_identity_changed`; nothing was changed."),
         (422, "Invalid selection or body; nothing was attempted."),
         (429, "Too many running or retained operations."),
         (503, "Shutting down, or progress could not be recorded."),
@@ -553,8 +617,14 @@ async def submit_operation(
     lab_path: str, body: OperationRequest, request: Request,
     idempotency_key: Annotated[str, Header(min_length=1, max_length=128, pattern=r"^[!-~]+$")],
     current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+    expected_lab_id: ExpectedLabId = None,
 ):
     """Start or stop nodes in the background. Retrying with the same key never runs it twice."""
+    if expected_lab_id is not None:
+        if body.expected_lab_id not in (None, expected_lab_id):
+            return _failure(422, f"{LAB_ID_HEADER} and expected_lab_id name different labs.",
+                            reason="lab_id_conflict")
+        body = body.model_copy(update={"expected_lab_id": expected_lab_id})
     try:
         credential = await lifecycle_operations.resolve_credential(request, current_user, db)
         operation, replayed = await lifecycle_operations.service.submit(
