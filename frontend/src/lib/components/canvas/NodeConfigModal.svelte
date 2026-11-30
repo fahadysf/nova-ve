@@ -199,9 +199,12 @@
     // gates can resolve them, but they must not surface as standalone choices
     // in the create-flow type tabs (operators reach paired children only via
     // the paired-template panel).
-    return (catalog?.templates ?? []).filter(
-      (template) => template.type === type && !template.paired_parent
-    );
+    return (catalog?.templates ?? [])
+      .filter((template) => template.type === type && !template.paired_parent)
+      .sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+        || a.key.localeCompare(b.key, undefined, { sensitivity: 'base' })
+      );
   }
 
   function consoleOptionsForType(type: NodeTypeKey, current: ConsoleModeValue): ConsoleOption[] {
@@ -244,7 +247,10 @@
   }
 
   function pairedTemplates(): NodeCatalogPairedTemplate[] {
-    return catalog?.paired_templates ?? [];
+    return [...(catalog?.paired_templates ?? [])].sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      || a.key.localeCompare(b.key, undefined, { sensitivity: 'base' })
+    );
   }
 
   function pairedTemplateForKey(key: string): NodeCatalogPairedTemplate | undefined {

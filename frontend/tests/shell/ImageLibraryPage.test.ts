@@ -642,4 +642,24 @@ describe('Images & Templates library page (#264, live)', () => {
       body: { capabilities: { hotplug: false } },
     });
   });
+
+  it('sorts template cards within each type group by display name regardless of source', async () => {
+    mockApi([
+      { ...TEMPLATES[0], key: 'a-builtin', source: 'builtin', name: 'Zebra Router' },
+      { ...TEMPLATES[1], key: 'z-user', source: 'user', name: 'alpha User Template' },
+      { ...TEMPLATES[1], key: 'm-user', source: 'user', name: 'Huawei NE40E' },
+    ]);
+    render(LibraryPage);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('template-card-a-builtin')).toBeInTheDocument();
+    });
+
+    const cards = screen.getAllByTestId(/^template-card-/);
+    expect(cards.map((card) => card.getAttribute('data-testid'))).toEqual([
+      'template-card-z-user',
+      'template-card-m-user',
+      'template-card-a-builtin',
+    ]);
+  });
 });
