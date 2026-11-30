@@ -5,17 +5,20 @@
 Cisco IOL/IOU images do not attach directly to TAP devices. They identify a
 running instance with an application id and exchange Ethernet frames through
 ``/tmp/netio<uid>/<application_id>`` according to a per-process ``NETMAP``.
-The bridge side is handled by uBridge's ``iol_bridge`` module.
+The bridge side is handled by uBridge's ``iol_bridge`` module. The console is
+the image's terminal, owned by one ``iol_console`` process per node so that it
+outlives this service.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import math
 import os
-import select
+import selectors
 import shutil
 import signal
 import socket
@@ -30,6 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
+import psutil
+
 from app.services import iourc_service
 
 
@@ -40,6 +45,8 @@ _IMAGES_ROOT = Path("/var/lib/nova-ve/images/iol")
 _SNAPSHOT_NAME = "iol-snapshot.tar"
 _SOURCE_NAME = ".iol-source.json"
 _SAVED_WORK_PREFIX = ".saved-"
+_CONSOLE_SCRIPT = Path(__file__).resolve().with_name("iol_console.py")
+_CONSOLE_START_TIMEOUT = 15.0
 
 
 class IolError(RuntimeError):
@@ -50,26 +57,6 @@ class IolStartError(IolError):
     def __init__(self, record: IolRecord, message: str) -> None:
         super().__init__(message)
         self.record = record
-
-
-_TELNET_IAC = 255
-_TELNET_WILL = 251
-_TELNET_DO = 253
-_TELNET_SB = 250
-_TELNET_SE = 240
-_TELNET_ECHO = 1
-_TELNET_SUPPRESS_GO_AHEAD = 3
-_TELNET_OPTION_COMMANDS = {251, 252, 253, 254}  # WILL, WONT, DO, DONT
-_TELNET_SERVER_NEGOTIATION = bytes(
-    [
-        _TELNET_IAC,
-        _TELNET_WILL,
-        _TELNET_ECHO,
-        _TELNET_IAC,
-        _TELNET_WILL,
-        _TELNET_SUPPRESS_GO_AHEAD,
-    ]
-)
 
 
 @dataclass
@@ -108,6 +95,8 @@ class IolRecord:
     iourc_path: Path | None = None
     ubridge_create_time: float | None = None
     owned_work: bool = False
+    console_helper_pid: int | None = None
+    console_helper_create_time: float | None = None
 
     def as_runtime(self) -> dict[str, Any]:
         runtime = {
@@ -136,6 +125,9 @@ class IolRecord:
         }
         if self.iourc_path is not None:
             runtime["iourc_path"] = str(self.iourc_path)
+        if self.console_helper_pid is not None:
+            runtime["console_helper_pid"] = self.console_helper_pid
+            runtime["console_helper_create_time"] = self.console_helper_create_time
         return runtime
 
 
@@ -212,168 +204,42 @@ class _UbridgeClient:
         return _Reply(code=100, lines=lines)
 
 
-class _TelnetInputFilter:
-    """Strip telnet command bytes before forwarding client input to IOS."""
+class _ConsoleReports:
+    """The JSON lines a console process prints while it launches its image."""
 
-    def __init__(self) -> None:
-        self._state = "data"
+    def __init__(self, stream: BinaryIO, timeout: float) -> None:
+        self._fd = stream.fileno()
+        self._buffer = b""
+        self._deadline = time.monotonic() + timeout
 
-    def feed(self, data: bytes) -> bytes:
-        output = bytearray()
-        for byte in data:
-            if self._state == "data":
-                if byte == _TELNET_IAC:
-                    self._state = "iac"
-                else:
-                    output.append(byte)
-                continue
-
-            if self._state == "iac":
-                if byte == _TELNET_IAC:
-                    output.append(_TELNET_IAC)
-                    self._state = "data"
-                elif byte in _TELNET_OPTION_COMMANDS:
-                    self._state = "option"
-                elif byte == _TELNET_SB:
-                    self._state = "subnegotiation"
-                else:
-                    self._state = "data"
-                continue
-
-            if self._state == "option":
-                self._state = "data"
-                continue
-
-            if self._state == "subnegotiation":
-                if byte == _TELNET_IAC:
-                    self._state = "subnegotiation_iac"
-                continue
-
-            if self._state == "subnegotiation_iac":
-                self._state = "data" if byte == _TELNET_SE else "subnegotiation"
-
-        return bytes(output)
-
-
-class IolConsoleBridge:
-    """Tiny TCP-to-PTY bridge for IOL stdio consoles."""
-
-    def __init__(
-        self,
-        *,
-        process: subprocess.Popen[bytes],
-        master_fd: int,
-        listen_port: int,
-        log_path: Path,
-    ) -> None:
-        self.process = process
-        self.master_fd = master_fd
-        self.listen_port = listen_port
-        self.log_path = log_path
-        self._server: socket.socket | None = None
-        self._clients: dict[socket.socket, _TelnetInputFilter] = {}
-        self._stop = threading.Event()
-        self._thread = threading.Thread(
-            target=self._run,
-            name=f"iol-console-{process.pid}",
-            daemon=True,
-        )
-
-    def start(self) -> None:
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind(("0.0.0.0", self.listen_port))
-        server.listen(4)
-        server.setblocking(False)
-        self._server = server
-        os.set_blocking(self.master_fd, False)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._server is not None:
-            try:
-                self._server.close()
-            except OSError:
-                pass
-        for client in list(self._clients):
-            try:
-                client.close()
-            except OSError:
-                pass
-        self._clients.clear()
+    def next(self) -> dict[str, Any] | None:
+        """The next report, or ``None`` if the process gave none in time."""
+        # Not select(): a busy service holds more descriptors than it allows.
+        with selectors.DefaultSelector() as selector:
+            selector.register(self._fd, selectors.EVENT_READ)
+            while b"\n" not in self._buffer:
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    return None
+                chunk = os.read(self._fd, 4096)
+                if not chunk:
+                    return None
+                self._buffer += chunk
+        line, _, self._buffer = self._buffer.partition(b"\n")
         try:
-            os.close(self.master_fd)
-        except OSError:
-            pass
-
-    def _drop_client(self, client: socket.socket) -> None:
-        self._clients.pop(client, None)
-        try:
-            client.close()
-        except OSError:
-            pass
-
-    def _run(self) -> None:
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("ab", buffering=0) as log_handle:
-            while not self._stop.is_set() and self.process.poll() is None:
-                readables: list[Any] = [self.master_fd]
-                if self._server is not None:
-                    readables.append(self._server)
-                readables.extend(self._clients)
-                try:
-                    ready, _, _ = select.select(readables, [], [], 0.2)
-                except (OSError, ValueError):
-                    break
-                for item in ready:
-                    if item is self._server and self._server is not None:
-                        try:
-                            client, _ = self._server.accept()
-                            client.setblocking(False)
-                            client.sendall(_TELNET_SERVER_NEGOTIATION)
-                            self._clients[client] = _TelnetInputFilter()
-                        except OSError:
-                            pass
-                        continue
-                    if item == self.master_fd:
-                        try:
-                            data = os.read(self.master_fd, 4096)
-                        except BlockingIOError:
-                            continue
-                        except OSError:
-                            return
-                        if not data:
-                            return
-                        log_handle.write(data)
-                        for client in list(self._clients):
-                            try:
-                                client.sendall(data)
-                            except OSError:
-                                self._drop_client(client)
-                        continue
-                    try:
-                        data = item.recv(4096)
-                    except OSError:
-                        self._drop_client(item)
-                        continue
-                    if not data:
-                        self._drop_client(item)
-                        continue
-                    data = self._clients[item].feed(data)
-                    if not data:
-                        continue
-                    try:
-                        os.write(self.master_fd, data)
-                    except OSError:
-                        self._drop_client(item)
+            report = json.loads(line)
+        except ValueError:
+            return None
+        return report if isinstance(report, dict) else None
 
 
 class IolLauncher:
-    """Launch one IOL process plus its per-node uBridge hypervisor."""
+    """Launch one IOL node: its uBridge hypervisor and its console process."""
 
-    _bridges: dict[int, IolConsoleBridge] = {}
+    # The uBridge and console processes this service spawned, by PID.
     _processes: dict[int, subprocess.Popen[bytes]] = {}
+    # IOL PID -> PID of the console process that is its parent.
+    _console_parents: dict[int, int] = {}
     _lock = threading.Lock()
 
     @classmethod
@@ -454,8 +320,9 @@ class IolLauncher:
         stderr_log = work_dir / "stderr.log"
         iourc_path: Path | None = None
 
-        process: subprocess.Popen[bytes] | None = None
-        bridge: IolConsoleBridge | None = None
+        console: subprocess.Popen[bytes] | None = None
+        console_create_time = None
+        pid: int | None = None
         pid_create_time = None
         ubridge_create_time = None
         try:
@@ -488,45 +355,36 @@ class IolLauncher:
                 )
             client.request(f"iol_bridge start {iol_bridge_name}")
 
-            master_fd, slave_fd = os.openpty()
-            try:
-                process = subprocess.Popen(
-                    command,
-                    cwd=work_dir,
-                    stdin=slave_fd,
-                    stdout=slave_fd,
-                    stderr=slave_fd,
-                    env=cls.build_environment(iourc_path),
-                    start_new_session=True,
-                )
-            except FileNotFoundError as exc:
-                raise IolError(cls.exec_not_found_message(image_path, exc)) from exc
-            finally:
-                os.close(slave_fd)
-            with cls._lock:
-                cls._processes[process.pid] = process
-
-            bridge = IolConsoleBridge(
-                process=process,
-                master_fd=master_fd,
-                listen_port=console_port,
+            console = cls._spawn_console(
+                command,
+                work_dir=work_dir,
+                console_port=console_port,
                 log_path=stdout_log,
+                error_path=stderr_log,
+                env=cls.build_environment(iourc_path),
             )
-            bridge.start()
-            time.sleep(0.1)
-            if process.poll() is not None:
-                raise IolError(cls._tail_text(stdout_log, 40) or "IOL exited immediately after start")
-
-            try:
-                pid_create_time = __import__("psutil").Process(process.pid).create_time()
-            except Exception:
-                pid_create_time = None
-            try:
-                ubridge_create_time = __import__("psutil").Process(ubridge_proc.pid).create_time()
-            except Exception:
-                ubridge_create_time = None
             with cls._lock:
-                cls._bridges[process.pid] = bridge
+                cls._processes[console.pid] = console
+            threading.Thread(
+                target=cls._reap_console,
+                args=(console,),
+                name=f"iol-console-reaper-{console.pid}",
+                daemon=True,
+            ).start()
+            console_create_time = cls._create_time(console.pid)
+            with console.stdout:
+                reports = _ConsoleReports(console.stdout, _CONSOLE_START_TIMEOUT)
+                report = reports.next()
+                if report is None or type(report.get("pid")) is not int or report["pid"] <= 0:
+                    raise cls._console_failure(report, image_path, stdout_log, stderr_log)
+                pid = report["pid"]
+                with cls._lock:
+                    cls._console_parents[pid] = console.pid
+                pid_create_time = cls._create_time(pid)
+                report = reports.next()
+                if report is None or report.get("ready") is not True:
+                    raise cls._console_failure(report, image_path, stdout_log, stderr_log)
+            ubridge_create_time = cls._create_time(ubridge_proc.pid)
 
             return IolRecord(
                 lab_id=lab_id,
@@ -537,7 +395,7 @@ class IolLauncher:
                 image_path=image_path,
                 work_dir=work_dir,
                 console_port=console_port,
-                pid=process.pid,
+                pid=pid,
                 pid_create_time=pid_create_time,
                 command=command,
                 stdout_log=stdout_log,
@@ -550,17 +408,11 @@ class IolLauncher:
                 iourc_path=iourc_path,
                 ubridge_create_time=ubridge_create_time,
                 owned_work=owned_work,
+                console_helper_pid=console.pid,
+                console_helper_create_time=console_create_time,
             )
         except Exception as exc:
-            if process is not None:
-                try:
-                    pid_create_time = __import__("psutil").Process(process.pid).create_time()
-                except Exception:
-                    pid_create_time = None
-            try:
-                ubridge_create_time = __import__("psutil").Process(ubridge_proc.pid).create_time()
-            except Exception:
-                ubridge_create_time = None
+            ubridge_create_time = cls._create_time(ubridge_proc.pid)
             partial_record = IolRecord(
                 lab_id=lab_id,
                 node_id=node_id,
@@ -570,7 +422,7 @@ class IolLauncher:
                 image_path=image_path,
                 work_dir=work_dir,
                 console_port=console_port,
-                pid=process.pid if process is not None else None,
+                pid=pid,
                 pid_create_time=pid_create_time,
                 command=command,
                 stdout_log=stdout_log,
@@ -583,14 +435,15 @@ class IolLauncher:
                 iourc_path=iourc_path,
                 ubridge_create_time=ubridge_create_time,
                 owned_work=owned_work,
+                console_helper_pid=console.pid if console is not None else None,
+                console_helper_create_time=console_create_time,
             )
             try:
-                if bridge is not None:
-                    bridge.stop()
-                if process is not None and process.poll() is None:
-                    cls._terminate_pid(process.pid)
+                # The console process stops its image before it exits.
+                if console is not None and console.poll() is None:
+                    cls._terminate_pid(console.pid)
                 cls.stop_ubridge(ubridge_proc.pid)
-                if owned_work and cls._popen_exited(process) and cls._popen_exited(ubridge_proc):
+                if owned_work and cls._popen_exited(console) and cls._popen_exited(ubridge_proc):
                     cls._remove_saved_work(work_dir)
             finally:
                 raise IolStartError(partial_record, str(exc)) from exc
@@ -598,21 +451,92 @@ class IolLauncher:
             if client is not None:
                 client.close()
 
+    @staticmethod
+    def _spawn_console(
+        command: list[str],
+        *,
+        work_dir: Path,
+        console_port: int,
+        log_path: Path,
+        error_path: Path,
+        env: dict[str, str] | None,
+    ) -> subprocess.Popen[bytes]:
+        """Start the process that runs one IOL image and serves its console."""
+        with error_path.open("ab") as errors:
+            return subprocess.Popen(
+                [
+                    sys.executable, "-I", "-S", str(_CONSOLE_SCRIPT),
+                    "--port", str(console_port),
+                    "--log", str(log_path.absolute()),
+                    "--", *command,
+                ],
+                cwd=work_dir,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+                env=env,
+                start_new_session=True,
+            )
+
+    @classmethod
+    def _reap_console(cls, console: subprocess.Popen[bytes]) -> None:
+        """Collect a console process when it ends, so it leaves nothing behind."""
+        console.wait()
+        with cls._lock:
+            if cls._processes.get(console.pid, console) is not console:
+                return  # The PID already names a newer process.
+            cls._processes.pop(console.pid, None)
+            for image_pid, parent in list(cls._console_parents.items()):
+                if parent == console.pid:
+                    del cls._console_parents[image_pid]
+
+    @classmethod
+    def _console_failure(
+        cls,
+        report: dict[str, Any] | None,
+        image_path: Path,
+        stdout_log: Path,
+        stderr_log: Path,
+    ) -> IolError:
+        error = report.get("error") if report else None
+        if error == "exited":
+            return IolError(cls._tail_text(stdout_log, 40) or "IOL exited immediately after start")
+        if report and report.get("errno") == errno.ENOENT:
+            missing = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(image_path))
+            return IolError(cls.exec_not_found_message(image_path, missing))
+        detail = error or cls._tail_text(stderr_log, 20) or "the console process did not report in time"
+        return IolError(f"IOL console failed to start: {detail}")
+
+    @staticmethod
+    def _create_time(pid: int) -> float | None:
+        try:
+            return psutil.Process(pid).create_time()
+        except Exception:
+            return None
+
     @classmethod
     def owns_live_process(cls, pid: int) -> bool:
+        """Whether ``pid`` is part of a node this service launched and still holds."""
         with cls._lock:
-            process = cls._processes.get(pid)
+            process = cls._processes.get(cls._console_parents.get(pid, pid))
             return process is not None and process.poll() is None
 
     @classmethod
     def stop_runtime(cls, runtime: dict[str, Any]) -> None:
         pid = runtime.get("pid")
         if pid:
-            with cls._lock:
-                bridge = cls._bridges.pop(int(pid), None)
-            if bridge is not None:
-                bridge.stop()
             cls._terminate_pid(int(pid))
+        # The console process leaves when its image does; this catches a stuck
+        # one. Its PID is signalled only while it still names that process.
+        console_pid = runtime.get("console_helper_pid")
+        if console_pid:
+            expected = runtime.get("console_helper_create_time")
+            if (
+                cls._create_time(int(console_pid)) == expected
+                if expected is not None
+                else cls.owns_live_process(int(console_pid))
+            ):
+                cls._terminate_pid(int(console_pid))
         ubridge_pid = runtime.get("ubridge_pid")
         if ubridge_pid:
             cls.stop_ubridge(int(ubridge_pid))
@@ -632,6 +556,7 @@ class IolLauncher:
     def _terminate_pid(pid: int) -> None:
         with IolLauncher._lock:
             process = IolLauncher._processes.pop(pid, None)
+            IolLauncher._console_parents.pop(pid, None)
         try:
             os.killpg(pid, signal.SIGTERM)
         except ProcessLookupError:

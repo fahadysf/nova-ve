@@ -72,6 +72,7 @@ In a multi-host cluster the controller keeps the database, the lab files and the
 - **The backend does not self-migrate.** Alembic migrations are operator-driven (`alembic upgrade head` then restart). The contract lets the unit fail fast on missing migrations rather than silently mutate the schema.
 - **The privileged helper is the only path to host networking.** The backend never calls `ip link` or `brctl` directly; everything goes through `/opt/nova-ve/bin/nova-ve-net.py` via the sudoers fragment.
 - **Lab JSON is the topology source of truth.** Runtime state is derived, not authoritative. After a restart, the backend rebuilds runtime state from the lab JSON **plus** process re-adoption: orphan QEMU processes that survived the restart are identified and re-registered from their argv and the persisted PID/runtime records.
+- **An IOL console runs outside the service process.** An IOL image is reachable only through its terminal, so each IOL node has a small console process (`runtime/iol_console.py`) that owns the terminal, runs the image and serves its telnet port. The service records both process IDs; a restart leaves them running and has nothing to reconnect. If the console process dies, Linux kills its image, so no node runs without a console.
 
 ## Further reading
 
