@@ -6,26 +6,31 @@ A snippet only ever runs on **your own open console**: it takes over that consol
 
 ## What a run needs
 
-The server checks every point before it sends anything. A node that does not meet them simply offers no snippet action.
+The server checks every point before it sends anything. The two rows marked *by default* decide what the picker lists; [Show all](#show-all) is the only way past them. Every other row always applies.
 
 | Requirement | Where it is set |
 |---|---|
 | Console snippets are enabled on the instance. They are on by default; `NOVA_VE_CONSOLE_SNIPPETS_ENABLED=false` switches them off for the whole instance. | Backend environment |
-| The node's template lists the snippet in its **Console snippets** allowlist. | Library → Images & Templates → Edit |
-| The snippet applies to the node: it is written for that console (primary or secondary) and, when it names images, for the node's image. | Snippet definition |
+| The node's template lists the snippet in its **Console snippets** allowlist (by default). | Library → Images & Templates → Edit |
+| When the definition names images, the node's image matches one (by default). | Snippet definition |
+| The definition is written for that console (primary or secondary). | Snippet definition |
 | The node is running and has a text (telnet) console of that kind. | Node |
 | The built-in console is open in your browser. The run uses exactly that session — not another window's. | Lab canvas |
 | Your account may use the built-in (HTML5) console. A user without that access cannot discover, preview or start snippets. | Users |
 | The console sits at an **idle prompt** with nothing typed. | You |
 
-Node settings never grant a snippet, and neither does calling the API directly: applicability comes from the template alone.
+Node settings never add a snippet to a node's default list: that comes from the server-side template alone.
+
+## Choosing a template's snippets
+
+Edit a template under **Library → Images & Templates**. **Console snippets** lists every definition in the library, one per line, with the template's saved selections checked and listed first. Check the ones to offer on that template's nodes, then save the template. A template with nothing checked offers none by default.
 
 ## Running a snippet
 
 1. Open the node's console and bring it to the prompt the snippet expects. For the shipped Cisco profile that is the privileged EXEC prompt (`hostname#`).
-2. Press **Run snippet** in the console's toolbar (tabbed and floating consoles both have it).
+2. Press **Run snippet** in the console's toolbar (tabbed and floating consoles both have it). A node whose template allows a snippet also has **Run snippet** in its canvas context menu.
 3. Choose a snippet. If it has variables, fill them in; declared defaults are prefilled and each field explains what it accepts.
-4. Press **Preview** to see the exact commands the run will send, then **Run snippet** to start.
+4. Check the exact commands the run will send, shown under **Commands**, then press **Run snippet** to start.
 
 While the run is going:
 
@@ -36,6 +41,18 @@ While the run is going:
 - A whole-session recording, if you started one, keeps recording normally.
 
 When it ends you can download each captured file or open the run in the lab's history. A failed or cancelled run keeps the captures that had already completed and marks the one that did not.
+
+## Show all
+
+The picker normally lists only what the node's template allows for its image. To try a reusable snippet on another node, check **Show all**: the list then holds every definition written for that console. It starts unchecked each time the picker opens, and it is available from a console's toolbar even when the default list is empty.
+
+- A definition outside the node's normal applicability is marked **(out of scope)**, and selecting it says why: the template does not allow it, it names other images, or both.
+- Preview and run work as usual, and so does every other check: console access, your own attached session, the definition's revision and variables, an idle prompt it recognizes, and exclusive input.
+- An out-of-scope run is marked in the run history and in the activity log.
+- The instance switch still wins: with snippets disabled, nothing is listed or run.
+
+!!! warning "Preview first"
+    A definition outside its scope was not written or verified for that device. The same command can mean something else there, and the prompt, error and pager patterns may not match its output. Read the preview before running it.
 
 ## Why a run is refused
 
@@ -160,8 +177,8 @@ Image requirements for that profile:
 - `terminal length 0` disables paging for the session;
 - `show running-config` ends with a line that is exactly `end`.
 
-The shipped definitions apply to `csr1000v*` images only. Other IOS-family images (IOSv, IOSvL2, IOL) are not enabled until their behavior is checked the same way; to support one, export the definition, adjust `images` and — if the device differs — the prompt, error and pager patterns, then import it as a custom definition. **Interface configuration** shows a typed variable in use: it expects `show running-config interface <name>` to end with `end` in the same way.
+The shipped definitions apply to `csr1000v*` images only. Other IOS-family images (IOSv, IOSvL2, IOL) are not offered by default because their behavior has not been checked the same way; [Show all](#show-all) lets you try one. To support an image properly, export the definition, adjust `images` and — if the device differs — the prompt, error and pager patterns, import it as a custom definition and add it to the template. **Interface configuration** shows a typed variable in use: it expects `show running-config interface <name>` to end with `end` in the same way.
 
 ## What is logged
 
-Runs appear in the [activity log](../operations/activity-log.md) as *snippet started*, *finished*, *cancelled* and *deleted*, plus definition changes. Entries carry metadata only — the snippet, its revision, the node, the status and counts. Commands, entered values and captured output are never written to the activity log or the backend log.
+Runs appear in the [activity log](../operations/activity-log.md) as *snippet started*, *finished*, *cancelled* and *deleted*, plus definition changes. Entries carry metadata only — the snippet, its revision, the node, the status, counts and, for a Show all run, what put it out of scope. Commands, entered values and captured output are never written to the activity log or the backend log.

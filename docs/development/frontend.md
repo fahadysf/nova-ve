@@ -51,7 +51,7 @@ The canvas lives entirely under `src/lib/components/canvas/`. Key files:
 | `NetworkConfigModal.svelte` | Add / edit a network — type (bridge / NAT-Cloud / Bridge-Cloud / shared network joined from another lab), display name, subnet + DHCP fields for bridges, CIDR / DHCP / egress fields for NAT-Cloud, and the shared-network picker. |
 | `NetworkInfoContent.svelte` / `InfoFields.svelte` | Body of the network info panel (members, live DHCP state, sharing). |
 | `RecordButton.svelte` / `RecordingsPanel.svelte` / `RecordingPlayback.svelte` | Console recording control, recording list and asciinema playback. |
-| `SnippetRunner.svelte` / `SnippetRunButton.svelte` / `SnippetRunsPanel.svelte` | Template-gated console snippets: picker, per-console run control and run history. |
+| `SnippetRunner.svelte` / `SnippetRunButton.svelte` / `SnippetRunsPanel.svelte` | Console snippets: picker (template allowlist by default, **Show all** override), per-console run control and run history. |
 | `InfoPanel.svelte` | One floating draggable info panel. Pointer-capture drag + viewport clamp. |
 | `InfoPanelStack.svelte` | Renders the up-to-4 open info panels in a stack. |
 
@@ -109,6 +109,8 @@ npm run build
 # Output: frontend/build/ — build-frontend.sh copies it into /var/lib/nova-ve/www/
 # (NOVA_VE_FRONTEND_ROOT overrides the destination)
 ```
+
+Svelte compiles the TypeScript in components itself; the preprocessor handles styles only. Keep constructs that emit code (`enum`, constructor parameter properties, decorators) in `.ts` modules. Do not turn script preprocessing back on: its pure annotations can end up on an `onMount` call, which the production build then removes while component tests still pass. `tests/productionCompile.test.ts` guards this.
 
 ## Type checking & tests
 

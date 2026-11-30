@@ -16,11 +16,16 @@ import {
   describePreviewFailure,
   describeStartFailure,
   nodeOffersSnippetRun,
+  isOutOfScope,
   orderSnippetAllowlist,
   runnerStepStates,
   sameSnippetSet,
+  savedSnippetsFirst,
+  snippetChoiceLabel,
   snippetInputDefaults,
+  snippetListOffered,
   snippetReadiness,
+  snippetScopeProblems,
   templateSnippetOptions
 } from '$lib/services/consoleSnippetUi';
 import type {
@@ -319,16 +324,24 @@ describe('template allowlist helpers', () => {
   it('offers one option per definition plus ids the library no longer has', () => {
     const options = templateSnippetOptions(library as never, ['ios-running-config', 'gone', 'gone']);
     expect(options).toEqual([
-      { id: 'ios-running-config', label: 'Capture running configuration', detail: 'primary console', missing: false },
-      { id: 'iox-config', label: 'IOX config', detail: '2nd console', missing: false },
-      { id: 'gone', label: 'gone', detail: '', missing: true }
+      { id: 'ios-running-config', label: 'Capture running configuration', detail: 'primary console', note: '', missing: false },
+      { id: 'iox-config', label: 'IOX config', detail: '2nd console', note: '2nd console', missing: false },
+      { id: 'gone', label: 'gone', detail: '', note: 'not in library', missing: true }
     ]);
   });
 
   it('falls back to the template allowlist when the library is missing or malformed', () => {
-    expect(templateSnippetOptions(null, ['a'])).toEqual([{ id: 'a', label: 'a', detail: '', missing: true }]);
+    expect(templateSnippetOptions(null, ['a'])).toEqual([{ id: 'a', label: 'a', detail: '', note: '', missing: true }]);
     expect(templateSnippetOptions({} as never, ['a']).map((option) => option.id)).toEqual(['a']);
     expect(templateSnippetOptions(library as never, [])).toHaveLength(2);
+  });
+
+  it('moves the saved selections to the front without reordering either group', () => {
+    const options = templateSnippetOptions(library as never, ['iox-config', 'gone']);
+    expect(savedSnippetsFirst(options, ['gone', 'iox-config']).map((option) => option.id)).toEqual([
+      'iox-config', 'gone', 'ios-running-config'
+    ]);
+    expect(savedSnippetsFirst(options, [])).toEqual(options);
   });
 
   it('compares allowlists as sets and orders a payload without duplicates', () => {
@@ -368,5 +381,43 @@ describe('request failures', () => {
     expect(describeStartFailure('nope')).toEqual({ message: 'Could not start the snippet.', field: '', refresh: false });
     expect(describePreviewFailure(new Error('Boom.'))).toEqual({ message: 'Boom.', field: '', refresh: false });
     expect(describePreviewFailure('nope').message).toBe('Could not preview the commands.');
+  });
+});
+
+describe('Show all (#463)', () => {
+  const elsewhere = summary({ id: 'show-clock', name: 'Clock', images: ['veos*'], out_of_scope: ['template', 'image'] });
+
+  it('is offered only where the console itself can run snippets', () => {
+    expect(snippetListOffered(eligible())).toBe(true);
+    expect(snippetListOffered(eligible({ reason: 'no_snippets', snippets: [] }))).toBe(true);
+    expect(snippetListOffered(eligible({ enabled: false, reason: 'feature_disabled' }))).toBe(false);
+    expect(snippetListOffered(eligible({ running: false, reason: 'node_stopped' }))).toBe(false);
+    expect(snippetListOffered(eligible({ console_type: 'vnc', reason: 'console_not_telnet' }))).toBe(false);
+    expect(snippetListOffered(eligible({ reason: 'console_unavailable' }))).toBe(false);
+  });
+
+  it('points at the checkbox when the filtered list is empty, and says when there is nothing at all', () => {
+    const empty = eligible({ reason: 'no_snippets', snippets: [] });
+    expect(snippetReadiness(empty).hint).toContain('Show all');
+    expect(snippetReadiness(empty, { attach: true, busy: true }, true)).toMatchObject({
+      tone: 'blocked', text: 'The library has no snippets for this console.', hint: ''
+    });
+  });
+
+  it('names why a definition is out of scope', () => {
+    expect(isOutOfScope(summary())).toBe(false);
+    expect(isOutOfScope(summary({ out_of_scope: [] }))).toBe(false);
+    expect(isOutOfScope(elsewhere)).toBe(true);
+    expect(snippetScopeProblems(elsewhere)).toEqual([
+      "The node's template does not allow this snippet.",
+      "It is written for images matching veos*, not this node's image."
+    ]);
+  });
+
+  it('labels a choice with its scope, and with its id when the name is shared', () => {
+    const twin = summary({ id: 'my-clock', name: 'Clock' });
+    expect(snippetChoiceLabel(summary(), [summary(), elsewhere])).toBe('Capture running configuration');
+    expect(snippetChoiceLabel(elsewhere, [elsewhere])).toBe('Clock (out of scope)');
+    expect(snippetChoiceLabel(elsewhere, [elsewhere, twin])).toBe('Clock · show-clock (out of scope)');
   });
 });

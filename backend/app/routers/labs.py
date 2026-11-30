@@ -321,37 +321,18 @@ def _can_open_lab(current_user: UserRead, lab_path: str) -> bool:
     return True
 
 
-def _snippets_opted_in(lab_data: dict, node_id: int) -> bool:
-    """Whether the node's effective template allows console snippets (#429).
-
-    Only the server-side template decides: node extras and request fields
-    never grant it. A node without a resolvable template is not opted in.
-    """
-    node = (lab_data.get("nodes") or {}).get(str(node_id)) or {}
-    template_key = str(node.get("template") or "")
-    node_type = str(node.get("type") or "")
-    if not template_key or not node_type:
-        return False
-    try:
-        template = TemplateService().get_template(node_type, template_key)
-    except (TemplateError, ValueError, TypeError):
-        return False
-    return bool(getattr(template, "console_snippets", None))
-
-
-def _console_relay_needed(lab_data: dict, node_id: int) -> bool:
+def _console_relay_needed() -> bool:
     """Whether an HTML5 telnet launch goes through the recording relay.
 
-    With recording on, every telnet console does. With recording off the
-    relay exists only for console snippets (#429), so only a node whose
-    template opted in gets one; every other console keeps the direct path.
+    The relay carries recordings and console snippets (#429). Any telnet
+    console can run a snippet through the picker's Show all (#463), so the
+    template allowlist plays no part; only with both features off does a
+    console take the direct path.
     """
     settings = get_settings()
-    if getattr(settings, "RECORDINGS_ENABLED", True):
-        return True
-    if not getattr(settings, "CONSOLE_SNIPPETS_ENABLED", True):
-        return False
-    return _snippets_opted_in(lab_data, node_id)
+    return bool(
+        getattr(settings, "RECORDINGS_ENABLED", True) or getattr(settings, "CONSOLE_SNIPPETS_ENABLED", True)
+    )
 
 
 def _recording_lab_file(scoped_path: str) -> Path:
@@ -3030,7 +3011,7 @@ async def node_html5(
         console_host = console_info["host"]
         console_port = int(console_info["port"])
         recording = None
-        if console_info["console"] == "telnet" and _console_relay_needed(data, node_id):
+        if console_info["console"] == "telnet" and _console_relay_needed():
             try:
                 lab_file = _recording_lab_file(scoped_path)
             except (PermissionError, ValueError):

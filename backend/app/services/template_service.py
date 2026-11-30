@@ -1259,10 +1259,10 @@ class TemplateDefinition:
     # exclude these from the standalone "Add node" type-tab picker while still
     # resolving them by key for edit-mode lookups and capability gates.
     paired_parent: str | None = None
-    # #429 — snippet ids this template allows on its nodes' consoles (the
-    # opt-in allowlist). Empty means console snippets are disabled. Nodes
-    # never carry this: applicability is resolved from the server-side
-    # template on every request.
+    # #429 — snippet ids this template offers on its nodes' consoles. Empty
+    # offers none by default; only the caller's explicit Show all (#463) goes
+    # past this list. Nodes never carry it: it is resolved from the
+    # server-side template on every request.
     console_snippets: list[str] = field(default_factory=list)
 
     @property

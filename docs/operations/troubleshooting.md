@@ -42,7 +42,9 @@ sudo bash /var/lib/nova-ve/nova-ve-git/deploy/scripts/smoke-check.sh
 | Link create fails with `interface_index=0 already attached to network N` | Orphan runtime attachment (a previous detach failure). | nova-ve auto-heals on the next link change; if it persists, restart the node. |
 | Network name collision (HTTP 409 on create) | A network with the same display name already exists in the lab. | Pick a different name — the canvas's smart default auto-skips collisions. |
 | Lab editor hangs while loading | Backend WebSocket failed to upgrade. | Check Caddy is forwarding `/ws/*` and that `nova-ve-backend` is reachable on `127.0.0.1:8000`. |
-| No "Run snippet" action on a console | Snippets disabled on the instance, the template has no `console_snippets` allowlist, the definition does not apply to the image, or the user lacks HTML5 console access. | Check `NOVA_VE_CONSOLE_SNIPPETS_ENABLED`, then the template's Console snippets list under Library → Images & Templates. |
+| No "Run snippet" action on a console | The console is not a built-in telnet console (VNC, RDP and desktop-app consoles have none). | Open the node's built-in text console. |
+| "No snippets are enabled for this node" | The template's allowlist is empty, or its definitions name other images or the other console. | Add the snippet under Library → Images & Templates → Edit → Console snippets, or check **Show all** in the picker. |
+| The picker says snippets are disabled, or HTML5 access is refused | `NOVA_VE_CONSOLE_SNIPPETS_ENABLED=false`, or the user lacks HTML5 console access. | Check the setting, then the user's account. |
 | A cluster host shows unreachable, or its consoles drop | The agent on that host is down or being upgraded. | On the host, `journalctl -u nova-ve-agent`; in **System → Cluster** use **Retry checks**. See [Multi-host clusters](../development/cluster.md). |
 | Snippet refused: "not at an idle command prompt" | The console has a half-typed command line or has not shown a prompt yet. | Press Enter at the console so the prompt shows on its own, then start again. See [Console snippets](../user-guides/console-snippets.md). |
 

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Template allowlist editor (#429) in TemplateDialog: one checkbox per snippet
- * definition, the template's current allowlist checked, and a save that sends
+ * Template allowlist editor (#429, #463) in TemplateDialog: a scrolling list
+ * with one line and one checkbox per snippet definition, loaded as the dialog
+ * opens, the template's saved allowlist checked and listed first, and a save
+ * that sends
  * `console_snippets` only when the set of ids actually changed — `[]` when the
  * last one is cleared. Ids the library no longer has stay visible so they can
  * be removed, and a failed library load never blocks the dialog.
@@ -59,6 +61,16 @@ function checkbox(id: string): HTMLInputElement {
   return screen.getByTestId(`template-snippet-${id}`) as HTMLInputElement;
 }
 
+function row(id: string): HTMLLabelElement {
+  return checkbox(id).closest('label') as HTMLLabelElement;
+}
+
+function listedIds(): string[] {
+  return [...screen.getByTestId('template-snippets').querySelectorAll('input')].map(
+    (input) => (input.dataset.testid as string).replace('template-snippet-', '')
+  );
+}
+
 beforeEach(() => {
   listSnippetLibrary.mockReset();
   listSnippetLibrary.mockResolvedValue(library([RUNNING, STARTUP]));
@@ -69,12 +81,14 @@ describe('TemplateDialog console snippet allowlist', () => {
     render(TemplateDialogHarness, { props: { template: makeTemplate({ console_snippets: ['ios-startup-config'] }) } });
     await screen.findByTestId('template-snippet-ios-running-config');
 
+    expect(listSnippetLibrary).toHaveBeenCalledTimes(1);
     expect(checkbox('ios-startup-config').checked).toBe(true);
     expect(checkbox('ios-running-config').checked).toBe(false);
-    expect(screen.getByTestId('template-snippets')).toHaveTextContent('Capture running configuration');
-    expect(screen.getByTestId('template-snippets')).toHaveTextContent('ios-running-config · primary console');
-    expect(screen.getByTestId('template-snippets-help')).toHaveTextContent('only when its template allows it');
-    expect(screen.getByTestId('template-snippets-help')).toHaveTextContent('Leave everything unchecked to keep them disabled.');
+    // One line per definition: its name, with the id and console on hover.
+    expect(row('ios-running-config').textContent?.trim()).toBe('Capture running configuration');
+    expect(row('ios-running-config')).toHaveAttribute('title', 'ios-running-config · primary console');
+    expect(screen.getByTestId('template-snippets-help')).toHaveTextContent('Check the snippets to offer');
+    expect(screen.getByTestId('template-snippets-help')).toHaveTextContent('turning on Show all');
     // Untouched: nothing to save.
     expect(screen.getByTestId('template-dialog-save')).toBeDisabled();
   });
@@ -117,7 +131,8 @@ describe('TemplateDialog console snippet allowlist', () => {
     render(TemplateDialogHarness, { props: { template: makeTemplate() } });
     await screen.findByTestId('template-snippet-aux-config');
 
-    expect(screen.getByTestId('template-snippets')).toHaveTextContent('aux-config · 2nd console');
+    expect(row('aux-config')).toHaveTextContent('Auxiliary port config');
+    expect(row('aux-config')).toHaveTextContent('2nd console');
     expect(checkbox('aux-config').checked).toBe(false);
   });
 
@@ -126,7 +141,8 @@ describe('TemplateDialog console snippet allowlist', () => {
     render(TemplateDialogHarness, { props: { template: makeTemplate({ console_snippets: ['ghost', 'ios-running-config'] }) } });
     await screen.findByTestId('template-snippet-ghost');
 
-    expect(screen.getByTestId('template-snippets')).toHaveTextContent('ghost · not in library');
+    expect(row('ghost')).toHaveTextContent('ghost');
+    expect(row('ghost')).toHaveTextContent('not in library');
     expect(checkbox('ghost').checked).toBe(true);
     // Still the same set: nothing to save.
     expect(screen.getByTestId('template-dialog-save')).toBeDisabled();
@@ -161,6 +177,55 @@ describe('TemplateDialog console snippet allowlist', () => {
     await fireEvent.click(screen.getByTestId('template-snippets-retry'));
     await screen.findByTestId('template-snippet-ios-startup-config');
     expect(screen.queryByTestId('template-snippets-error')).toBeNull();
+  });
+
+  it('lists the saved selections first in a scrolling box and keeps rows still while editing', async () => {
+    listSnippetLibrary.mockResolvedValue(library([RUNNING, STARTUP, AUX]));
+    render(TemplateDialogHarness, { props: { template: makeTemplate({ console_snippets: ['aux-config'] }) } });
+    await screen.findByTestId('template-snippet-ios-running-config');
+
+    expect(screen.getByTestId('template-snippets')).toHaveClass('max-h-40', 'overflow-y-auto');
+    expect(listedIds()).toEqual(['aux-config', 'ios-running-config', 'ios-startup-config']);
+    expect(screen.getByTestId('template-snippets-count')).toHaveTextContent('1 selected');
+
+    await fireEvent.click(checkbox('ios-startup-config'));
+    expect(listedIds()).toEqual(['aux-config', 'ios-running-config', 'ios-startup-config']);
+    expect(screen.getByTestId('template-snippets-count')).toHaveTextContent('2 selected');
+    await fireEvent.click(screen.getByTestId('template-dialog-save'));
+    // Display order never leaks into the saved list.
+    expect(savedEdit()).toEqual({ console_snippets: ['ios-startup-config', 'aux-config'] });
+  });
+
+  it('keeps edits made while the library is still loading', async () => {
+    let resolve!: (value: SnippetLibrary) => void;
+    listSnippetLibrary.mockReturnValue(new Promise<SnippetLibrary>((done) => (resolve = done)));
+    render(TemplateDialogHarness, { props: { template: makeTemplate({ console_snippets: ['ios-running-config'] }) } });
+
+    // The saved selection is on screen and editable before the list arrives.
+    expect(await screen.findByTestId('template-snippets-loading')).toBeTruthy();
+    expect(checkbox('ios-running-config').checked).toBe(true);
+    expect(row('ios-running-config')).not.toHaveTextContent('not in library');
+    await fireEvent.click(checkbox('ios-running-config'));
+    await fireEvent.input(screen.getByTestId('template-dialog-ram'), { target: { value: '4096' } });
+
+    resolve(library([RUNNING, STARTUP]));
+    await screen.findByTestId('template-snippet-ios-startup-config');
+
+    expect(screen.queryByTestId('template-snippets-loading')).toBeNull();
+    expect(row('ios-running-config')).toHaveTextContent('Capture running configuration');
+    expect(checkbox('ios-running-config').checked).toBe(false);
+    expect((screen.getByTestId('template-dialog-ram') as HTMLInputElement).value).toBe('4096');
+    await fireEvent.click(screen.getByTestId('template-dialog-save'));
+    expect(savedEdit()).toEqual({ ram: 4096, console_snippets: [] });
+  });
+
+  it('tells definitions that share a name apart', async () => {
+    listSnippetLibrary.mockResolvedValue(library([RUNNING, entry('my-running-config', RUNNING.name)]));
+    render(TemplateDialogHarness, { props: { template: makeTemplate() } });
+    await screen.findByTestId('template-snippet-my-running-config');
+
+    expect(row('ios-running-config')).toHaveTextContent('ios-running-config');
+    expect(row('my-running-config')).toHaveTextContent('my-running-config');
   });
 
   it('tolerates a malformed library response', async () => {

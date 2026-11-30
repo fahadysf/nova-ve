@@ -549,3 +549,156 @@ describe('SnippetRunner run', () => {
     expect(startSnippetRun).toHaveBeenLastCalledWith(LAB, 1, 'ios-running-config', { ...START_BODY, revision: 'rev2' });
   });
 });
+
+describe('SnippetRunner Show all (#463)', () => {
+  const MISMATCHED = summary({
+    id: 'csr-config', name: 'CSR configuration', images: ['csr1000v*'], out_of_scope: ['image']
+  });
+  const START_BODY = { variables: {}, revision: 'rev1', console: 'primary', console_session: 'sess-1', runtime_generation: 'gen-1' };
+  const EMPTY = eligible({ reason: 'no_snippets', snippets: [] });
+
+  /** The server's two answers: the filtered list, and everything. */
+  function serve(filtered: EligibleSnippets, everything: EligibleSnippets) {
+    loadEligibleSnippets.mockImplementation(async (_lab: string, _node: number, _console: string, options: { showAll?: boolean }) =>
+      options.showAll ? everything : filtered
+    );
+  }
+
+  const showAll = () => screen.getByTestId('snippet-show-all') as HTMLInputElement;
+  const select = () => screen.getByTestId('snippet-select') as HTMLSelectElement;
+  const choices = () => [...select().options].slice(1).map((option) => option.textContent?.trim());
+  const choose = (id: string) => fireEvent.change(select(), { target: { value: id } });
+
+  it('starts unchecked and toggles between the filtered list and every definition', async () => {
+    serve(eligible(), eligible({ snippets: [summary({ out_of_scope: [] }), MISMATCHED] }));
+    renderRunner();
+    await reachStatus('ready');
+
+    expect(showAll().checked).toBe(false);
+    expect(choices()).toEqual(['Capture running configuration']);
+    expect(loadEligibleSnippets.mock.calls[0][3]).not.toHaveProperty('showAll');
+
+    await fireEvent.click(showAll());
+    await waitFor(() => expect(choices()).toEqual(['Capture running configuration', 'CSR configuration (out of scope)']));
+    expect(loadEligibleSnippets.mock.lastCall?.[3]).toMatchObject({ showAll: true, attachment: ATTACHMENT });
+    // The choice in scope stays chosen, unmarked.
+    expect(select()).toHaveValue('ios-running-config');
+    expect(screen.queryByTestId('snippet-scope-warning')).toBeNull();
+
+    await choose('csr-config');
+    expect(screen.getByTestId('snippet-scope-warning')).toHaveTextContent('images matching csr1000v*');
+
+    await fireEvent.click(showAll());
+    // The out-of-scope choice leaves the form at once, before the list returns.
+    expect(screen.queryByTestId('snippet-scope-warning')).toBeNull();
+    await waitFor(() => expect(choices()).toEqual(['Capture running configuration']));
+    expect(loadEligibleSnippets.mock.lastCall?.[3]).not.toHaveProperty('showAll');
+    expect(select()).toHaveValue('ios-running-config');
+  });
+
+  it('previews and runs an image-mismatched snippet with the explicit override', async () => {
+    serve(EMPTY, eligible({ snippets: [MISMATCHED] }));
+    previewSnippet.mockResolvedValue(preview({ id: 'csr-config', out_of_scope: ['image'] }));
+    startSnippetRun.mockResolvedValue(run({
+      snippet_id: 'csr-config', status: 'succeeded', current_step: null, out_of_scope: ['image'],
+      finished_at: '2026-11-29T10:00:05Z', sent: [done(0)]
+    }));
+    renderRunner();
+
+    // Reachable although nothing applies by default.
+    expect(await reachStatus('blocked')).toHaveTextContent('Turn on Show all');
+    expect(screen.queryByTestId('snippet-select')).toBeNull();
+
+    await fireEvent.click(showAll());
+    await reachStatus('ready');
+    // A lone out-of-scope definition is never chosen for the operator.
+    expect(select()).toHaveValue('');
+    expect(startButton()).toBeDisabled();
+    expect(previewSnippet).not.toHaveBeenCalled();
+
+    await choose('csr-config');
+    await screen.findByTestId('snippet-preview-steps');
+    expect(previewSnippet).toHaveBeenCalledWith(LAB, 1, 'csr-config', {
+      variables: {}, revision: 'rev1', console: 'primary', show_all: true
+    }, expect.any(AbortSignal));
+
+    await fireEvent.click(startButton());
+    await screen.findByTestId('snippet-runner-panel');
+    expect(startSnippetRun).toHaveBeenCalledWith(LAB, 1, 'csr-config', { ...START_BODY, show_all: true });
+    expect(screen.getByTestId('snippet-runner-out-of-scope')).toHaveTextContent('Out of scope');
+  });
+
+  it('sends no override for a snippet that is in scope', async () => {
+    const everything = eligible({ snippets: [summary({ out_of_scope: [] }), MISMATCHED] });
+    serve(eligible(), everything);
+    startSnippetRun.mockResolvedValue(run({ status: 'succeeded', current_step: null, finished_at: '2026-11-29T10:00:05Z' }));
+    renderRunner();
+    await reachStatus('ready');
+    await fireEvent.click(showAll());
+    await waitFor(() => expect(choices()).toHaveLength(2));
+    await waitFor(() => expect(startButton()).toBeEnabled());
+
+    await fireEvent.click(startButton());
+    await screen.findByTestId('snippet-runner-panel');
+
+    expect(startSnippetRun).toHaveBeenCalledWith(LAB, 1, 'ios-running-config', START_BODY);
+    expect(screen.queryByTestId('snippet-runner-out-of-scope')).toBeNull();
+  });
+
+  it('keeps Run locked until the list matching the checkbox has arrived', async () => {
+    let fail!: (error: Error) => void;
+    loadEligibleSnippets
+      .mockResolvedValueOnce(eligible())
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (fail = reject)))
+      .mockResolvedValue(eligible({ snippets: [summary(), MISMATCHED] }));
+    renderRunner();
+    await reachStatus('ready');
+    expect(startButton()).toBeEnabled();
+
+    await fireEvent.click(showAll());
+    expect(startButton()).toBeDisabled();
+    expect(select()).toBeDisabled();
+
+    await act(async () => fail(new Error('Unable to reach the API.')));
+    expect(await screen.findByTestId('snippet-runner-error')).toHaveTextContent('Unable to reach the API.');
+    expect(startButton()).toBeDisabled();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(choices()).toHaveLength(2));
+    expect(startButton()).toBeEnabled();
+  });
+
+  it('drops the hint to turn on Show all while that list is pending or failed', async () => {
+    loadEligibleSnippets.mockResolvedValueOnce(EMPTY).mockRejectedValue(new Error('Unable to reach the API.'));
+    renderRunner();
+    expect(await reachStatus('blocked')).toHaveTextContent('Turn on Show all');
+
+    await fireEvent.click(showAll());
+
+    expect(await screen.findByTestId('snippet-runner-error')).toHaveTextContent('Unable to reach the API.');
+    expect(status()).not.toHaveTextContent('Turn on Show all');
+  });
+
+  it('says so when the library has nothing for this console', async () => {
+    serve(EMPTY, EMPTY);
+    renderRunner();
+    await reachStatus('blocked');
+    await fireEvent.click(showAll());
+
+    await waitFor(() => expect(status()).toHaveTextContent('The library has no snippets for this console.'));
+    expect(showAll().checked).toBe(true);
+    expect(screen.queryByTestId('snippet-runner-start')).toBeNull();
+  });
+
+  it.each([
+    ['feature_disabled', { enabled: false, reason: 'feature_disabled' as const, snippets: [] }],
+    ['node_stopped', { running: false, reason: 'node_stopped' as const, snippets: [] }],
+    ['console_not_telnet', { console_type: 'vnc', reason: 'console_not_telnet' as const, snippets: [] }]
+  ])('is not offered where it cannot help: %s', async (_name, overrides) => {
+    loadEligibleSnippets.mockResolvedValue(eligible(overrides));
+    renderRunner();
+    await reachStatus('blocked');
+
+    expect(screen.queryByTestId('snippet-show-all')).toBeNull();
+  });
+});

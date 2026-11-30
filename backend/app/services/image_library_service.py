@@ -320,8 +320,8 @@ def _patched_template_payload(
                 payload["icon"] = value
             continue
         if field == "console_snippets":
-            # #429 — the snippet allowlist replaces the template's own; an
-            # empty list (or null) disables console snippets for it.
+            # #429 — the snippet allowlist replaces the template's own; with an
+            # empty list (or null) its nodes offer no snippet by default.
             try:
                 snippets = _validate_console_snippets(value, source=f"template {template.key!r}")
             except TemplateError as exc:

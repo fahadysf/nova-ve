@@ -440,6 +440,11 @@
                 <span class="truncate text-xs font-medium text-gray-100">{selected.snippet_name}</span>
                 <span class="font-mono text-[10px] text-gray-500" title={`Revision ${selected.snippet_revision}`}>{selected.snippet_id}</span>
                 <span class={`rounded-full border px-1.5 py-px text-[10px] font-medium ${statusChip[selected.status]}`} data-testid="snippet-run-status">{snippetStatusLabel(selected.status)}</span>
+                {#if selected.out_of_scope?.length}
+                  <span class="rounded-full border border-amber-500/40 px-1.5 py-px text-[10px] font-medium text-amber-300"
+                    title={`Run with Show all, outside the node's ${selected.out_of_scope.join(' and ')} applicability`}
+                    data-testid="snippet-run-out-of-scope">Out of scope</span>
+                {/if}
               </div>
               <div class="mt-0.5 text-[11px] text-gray-400" data-testid="snippet-run-meta">
                 Node {selected.node_name} · {selected.console === 'second' ? 'second console' : 'primary console'} · by {selected.actor}

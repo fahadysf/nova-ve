@@ -347,8 +347,12 @@ export function activityPredicate(entry: ActivityEntry): string {
     // counts — so the wording can name nothing but those. Run events target
     // the node and keep the snippet under `detail`; library events target the
     // snippet (or, for a failed file, the file) itself.
-    case 'snippet.run':
-      return `ran ${snippetRunPhrase(entry, detail)} on ${target}${secondConsole(detail)}${inLab(entry)}`;
+    case 'snippet.run': {
+      // Present only when the run overrode normal applicability (#463).
+      const scope = Array.isArray(detail.out_of_scope) ? detail.out_of_scope.map(String) : [];
+      const override = scope.length ? `, outside its normal applicability (${joinParts(scope)})` : '';
+      return `ran ${snippetRunPhrase(entry, detail)} on ${target}${secondConsole(detail)}${inLab(entry)}${override}`;
+    }
     case 'snippet.finish': {
       const status = text(detail.status);
       const reason = text(detail.reason);

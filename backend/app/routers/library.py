@@ -22,7 +22,7 @@ noted:
   readable by every signed-in user, like the icon endpoint itself.
 * ``POST /api/library/icons`` — upload a validated PNG or SVG icon (admin).
  * ``console_snippets`` on a template is its snippet allowlist (#429): read
-   with the template and replaced by ``PATCH`` (``[]`` disables snippets).
+   with the template and replaced by ``PATCH`` (``[]`` offers none by default).
    The snippet definitions themselves live behind ``/api/library/snippets``
    (``app.routers.snippet_library``).
 """
@@ -103,8 +103,8 @@ class TemplateEditBody(BaseModel):
     # #422 — a registered icon file name assigns the template's icon; an
     # explicit null clears it so the template uses its category default.
     icon: str | None = None
-    # #429 — replaces the template's snippet allowlist; `[]` (or null)
-    # disables console snippets for the template.
+    # #429 — replaces the template's snippet allowlist; with `[]` (or null)
+    # the template's nodes offer no snippet by default.
     console_snippets: list[str] | None = None
     cpulimit: int | None = Field(default=None, ge=0)
     image_aliases: list[str] | None = None

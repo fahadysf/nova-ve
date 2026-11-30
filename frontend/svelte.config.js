@@ -3,7 +3,10 @@ import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
-	preprocess: vitePreprocess({ script: true }),
+	// Styles only: Svelte compiles TypeScript itself. Preprocessing scripts
+	// adds pure annotations that Svelte can move onto an `onMount` call, which
+	// the production bundler then deletes (#463).
+	preprocess: vitePreprocess(),
 	kit: {
 		adapter: adapter({
 			fallback: 'index.html'

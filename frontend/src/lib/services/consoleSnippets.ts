@@ -180,6 +180,8 @@ export type SnippetEligibleOptions = {
   signal?: AbortSignal;
   /** The console tab's `attachment` nonce; omit only for legacy callers. */
   attachment?: string | null;
+  /** Also list definitions outside the node's template allowlist or image match (#463). */
+  showAll?: boolean;
 };
 
 export async function loadEligibleSnippets(
@@ -191,6 +193,7 @@ export async function loadEligibleSnippets(
   const resolved: SnippetEligibleOptions = options instanceof AbortSignal ? { signal: options } : (options ?? {});
   const params = new URLSearchParams({ console });
   if (resolved.attachment) params.set('attachment', resolved.attachment);
+  if (resolved.showAll) params.set('show_all', 'true');
   return apiGetDataWithSignal<EligibleSnippets>(
     `${nodeSnippetsUrl(labId, nodeId)}?${params.toString()}`,
     resolved.signal
@@ -201,6 +204,8 @@ export type SnippetPreviewRequest = {
   variables: SnippetVariableValues;
   revision: string;
   console: SnippetConsoleRole;
+  /** Explicit override for an out-of-scope definition (#463). */
+  show_all?: boolean;
 };
 
 export async function previewSnippet(
