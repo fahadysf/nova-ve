@@ -21,6 +21,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -43,6 +44,7 @@ from app.schemas.node import (
     NodeFromTemplate,
     NodeUpdate,
     validate_console_mode_for_type,
+    validate_node_extras,
     validate_second_console_mode_for_type,
 )
 from app.schemas.user import UserRead
@@ -168,6 +170,118 @@ NODE_EDIT_FIELDS = [
     "delay",
     "extras",
 ]
+
+CREDENTIAL_PASSWORD_KEYS = frozenset({"rdp_password", "vnc_password", "ssh_password", "telnet_password"})
+CREDENTIAL_MASK_FLAGS = frozenset(f"has_{key}" for key in CREDENTIAL_PASSWORD_KEYS)
+CREDENTIAL_CLEAR_FLAGS = frozenset(f"clear_{key}" for key in CREDENTIAL_PASSWORD_KEYS)
+
+
+def _mask_node_credentials(node: dict) -> dict:
+    """Return a deep-copied node dict with write-only credentials masked."""
+    masked = copy.deepcopy(node)
+    extras = masked.get("extras")
+    if not isinstance(extras, dict):
+        return masked
+
+    for flag in CREDENTIAL_MASK_FLAGS | CREDENTIAL_CLEAR_FLAGS:
+        extras.pop(flag, None)
+    for pw_key in CREDENTIAL_PASSWORD_KEYS:
+        raw_val = extras.pop(pw_key, None)
+        if isinstance(raw_val, str) and raw_val != "":
+            extras[f"has_{pw_key}"] = True
+
+    env = extras.get("environment")
+    if isinstance(env, list):
+        masked_env = []
+        for entry in env:
+            if not isinstance(entry, dict):
+                masked_env.append(entry)
+                continue
+            item = dict(entry)
+            item.pop("has_value", None)
+            item.pop("clear_value", None)
+            key_name = str(item.get("key") or "")
+            if key_name and audit_service._is_credential_key(key_name):
+                raw_val = item.get("value")
+                if isinstance(raw_val, str) and raw_val != "":
+                    item["value"] = ""
+                    item["has_value"] = True
+            masked_env.append(item)
+        extras["environment"] = masked_env
+
+    return masked
+
+
+def _strip_transient_credential_flags(extras: dict | None) -> dict:
+    if not isinstance(extras, dict):
+        return {}
+    cleaned = copy.deepcopy(extras)
+    for flag in CREDENTIAL_MASK_FLAGS | CREDENTIAL_CLEAR_FLAGS:
+        cleaned.pop(flag, None)
+    env = cleaned.get("environment")
+    if isinstance(env, list):
+        cleaned_env = []
+        for entry in env:
+            if not isinstance(entry, dict):
+                cleaned_env.append(entry)
+                continue
+            item = dict(entry)
+            item.pop("has_value", None)
+            item.pop("clear_value", None)
+            cleaned_env.append(item)
+        cleaned["environment"] = cleaned_env
+    return cleaned
+
+
+def _merge_node_extras_credentials(existing_extras: dict | None, incoming_extras: dict | None) -> dict:
+    """Merge masked/write-only extras against persisted extras, stripping transient flags."""
+    existing = existing_extras if isinstance(existing_extras, dict) else {}
+    incoming = copy.deepcopy(incoming_extras) if isinstance(incoming_extras, dict) else {}
+
+    clear_flags = {key: bool(incoming.pop(f"clear_{key}", False)) for key in CREDENTIAL_PASSWORD_KEYS}
+    for flag in CREDENTIAL_MASK_FLAGS:
+        incoming.pop(flag, None)
+
+    for pw_key in CREDENTIAL_PASSWORD_KEYS:
+        if clear_flags[pw_key]:
+            incoming.pop(pw_key, None)
+            continue
+        val = incoming.get(pw_key)
+        if val is None or val == "":
+            if pw_key in existing and isinstance(existing[pw_key], str) and existing[pw_key] != "":
+                incoming[pw_key] = existing[pw_key]
+            else:
+                incoming.pop(pw_key, None)
+
+    if "environment" in incoming and isinstance(incoming["environment"], list):
+        existing_env_queues: dict[str, list[str]] = {}
+        for entry in existing.get("environment") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("key"), str):
+                key_name = entry["key"]
+                raw_val = entry.get("value")
+                if audit_service._is_credential_key(key_name) and isinstance(raw_val, str) and raw_val != "":
+                    existing_env_queues.setdefault(key_name, []).append(raw_val)
+
+        merged_env = []
+        for entry in incoming["environment"]:
+            if not isinstance(entry, dict):
+                merged_env.append(entry)
+                continue
+            item = dict(entry)
+            item.pop("has_value", None)
+            clear_val = bool(item.pop("clear_value", False))
+            key_name = item.get("key")
+            if isinstance(key_name, str) and audit_service._is_credential_key(key_name):
+                existing_vals = existing_env_queues.get(key_name)
+                preserved = existing_vals.pop(0) if existing_vals else None
+                if clear_val:
+                    item["value"] = ""
+                elif (item.get("value") is None or item.get("value") == "") and preserved is not None:
+                    item["value"] = preserved
+            merged_env.append(item)
+        incoming["environment"] = merged_env
+
+    return incoming
 
 
 def _build_node_catalog(*, discover_docker_images: bool = True) -> dict:
@@ -558,7 +672,7 @@ def _node_create_config(
     ethernet = request.ethernet if "ethernet" in request.model_fields_set else template.ethernet
     if template_extras is None:
         template_extras = TemplateService().template_extras(request.type, request.template)
-    extras = {**template_extras, **request.extras}
+    extras = _strip_transient_credential_flags({**template_extras, **request.extras})
     if request.type == "dynamips":
         platform = str(template_extras.get("platform") or "c7200").lower()
         if str(extras.get("platform") or platform).lower() != platform:
@@ -567,8 +681,13 @@ def _node_create_config(
         extras[DYNAMIPS_ETHERNET_ONLY] = True
         dynamips_nvram_size(extras)
         ethernet = len(dynamips_port_layout(extras))
+    validate_node_extras(
+        extras,
+        node_type=request.type,
+        ethernet=ethernet,
+        second_console=_second_console_mode_from_create_request(request, template),
+    )
     return ethernet, extras
-
 
 def _validate_dynamips_edit(data: dict, node: dict, extras: dict) -> int | None:
     existing = node.get("extras") or {}
@@ -1001,12 +1120,12 @@ async def update_topology(
             # its whole localNodes after a racing reload) revert positions
             # the layout endpoint already persisted — the "canvas resets to
             # previous state" bug. Skip them for both nodes and networks.
-            _POSITION_FIELDS = frozenset({"left", "top"})
+            _NODE_TOPOLOGY_FIELDS = frozenset({"name", "icon", "config"})
             for node_id, node_patch in payload.get("nodes", {}).items():
                 node = data.get("nodes", {}).get(str(node_id))
                 if node and isinstance(node_patch, dict):
                     for field, value in node_patch.items():
-                        if field in _POSITION_FIELDS:
+                        if field not in _NODE_TOPOLOGY_FIELDS:
                             continue
                         if value is not None:
                             patched_nodes.setdefault(str(node_id), {})[field] = node.get(field)
@@ -1149,10 +1268,12 @@ async def list_nodes(
             "message": str(e),
         }
 
-    nodes = NodeRuntimeService().enrich_nodes(data)
+    nodes = {
+        key: _mask_node_credentials(node)
+        for key, node in NodeRuntimeService().enrich_nodes(data).items()
+    }
     for key, node in nodes.items():
         node["url"] = _html5_launcher_url(scoped_path, int(key))
-
     return {
         "code": 200,
         "status": "success",
@@ -1257,7 +1378,8 @@ async def create_node(
         config = _node_create_config(request, template)
     except TemplateError as exc:
         return {"code": 400, "status": "fail", "message": str(exc)}
-
+    except ValueError as exc:
+        return _json_error(422, {"code": 422, "status": "fail", "message": str(exc)})
     async with _locked_lab(scoped_path) as (lab, error):
         if error is not None:
             return error
@@ -1295,7 +1417,7 @@ async def create_node(
         "code": 200,
         "status": "success",
         "message": "Node created successfully.",
-        "data": _visible_node(node),
+        "data": _visible_node(_mask_node_credentials(node)),
         # #248: post-write revision for the editor's next If-Match write.
         "revision": lab.revision,
     }
@@ -1365,21 +1487,25 @@ async def create_node_from_template(
         {"placement_host_id": request.placement_host_id}
         if "placement_host_id" in request.model_fields_set else {}
     )
-    node_create = NodeCreate(
-        **placement_fields,
-        name=request.name,
-        type=request.template_type,
-        template=request.template_key,
-        image=request.image,
-        console=console_mode,
-        second_console=second_console_mode,
-        cpu=request.cpu if request.cpu is not None else template_def.cpu,
-        ram=request.ram if request.ram is not None else template_def.ram,
-        ethernet=request.ethernet if request.ethernet is not None else template_def.ethernet,
-        left=request.left,
-        top=request.top,
-        extras=dict(request.extras),
-    )
+    try:
+        node_create = NodeCreate(
+            **placement_fields,
+            name=request.name,
+            type=request.template_type,
+            template=request.template_key,
+            image=request.image,
+            console=console_mode,
+            second_console=second_console_mode,
+            cpu=request.cpu if request.cpu is not None else template_def.cpu,
+            ram=request.ram if request.ram is not None else template_def.ram,
+            ethernet=request.ethernet if request.ethernet is not None else template_def.ethernet,
+            left=request.left,
+            top=request.top,
+            extras=dict(request.extras),
+        )
+    except ValidationError as exc:
+        messages = "; ".join(str(err.get("msg", "")).strip() for err in exc.errors() if err.get("msg"))
+        return _json_error(422, {"code": 422, "status": "fail", "message": messages or str(exc)})
     return await create_node(lab_path, node_create, current_user=current_user)
 
 
@@ -1442,7 +1568,7 @@ def _build_paired_child_payload(
         ethernet, extras = paired_dynamips_config(child)
     else:
         ethernet = int(child.get("ethernet", 1))
-        extras = dict(child.get("extras") or {})
+        extras = _strip_transient_credential_flags(dict(child.get("extras") or {}))
     icon_type = str(child.get("icon_type") or "router")
     icon = "" if _custom_icon_filename(child.get("icon")) else _icon_filename_for(icon_type)
 
@@ -1738,6 +1864,7 @@ async def create_nodes_from_paired_template(
                 DuplicateLinkError,
                 InterfaceAlreadyAttachedError,
                 LinkContentionError,
+                ManagementInterfaceReservedError,
             )
             from app.services.node_runtime_service import NodeRuntimeError
 
@@ -1766,6 +1893,15 @@ async def create_nodes_from_paired_template(
                         "code": 409,
                         "status": "fail",
                         "message": f"Paired link iface already wired: {exc}",
+                    },
+                )
+            if isinstance(exc, ManagementInterfaceReservedError):
+                return _json_error(
+                    409,
+                    {
+                        "code": 409,
+                        "status": "fail",
+                        "message": str(exc),
                     },
                 )
             if isinstance(exc, LinkContentionError):
@@ -1842,7 +1978,7 @@ async def create_nodes_from_paired_template(
             f"{len(created_nodes)} node(s), {len(created_links)} link(s)."
         ),
         "data": {
-            "nodes": created_nodes,
+            "nodes": [_mask_node_credentials(node) for node in created_nodes],
             "links": created_links,
         },
         # #248: post-write revision for the editor's next If-Match write.
@@ -1905,7 +2041,8 @@ async def create_nodes_batch(
         config = _node_create_config(request, template)
     except TemplateError as exc:
         return {"code": 400, "status": "fail", "message": str(exc)}
-
+    except ValueError as exc:
+        return _json_error(422, {"code": 422, "status": "fail", "message": str(exc)})
     async with _locked_lab(scoped_path) as (lab, error):
         if error is not None:
             return error
@@ -1956,7 +2093,7 @@ async def create_nodes_batch(
         "status": "success",
         "message": "Nodes created successfully.",
         "data": {
-            "nodes": created_nodes,
+            "nodes": [_mask_node_credentials(node) for node in created_nodes],
         },
         # #248: post-write revision for the editor's next If-Match write.
         "revision": lab.revision,
@@ -2048,8 +2185,23 @@ async def get_node(
         "code": 200,
         "status": "success",
         "message": "Node fetched successfully.",
-        "data": _visible_node(enriched),
+        "data": _visible_node(_mask_node_credentials(enriched)),
     }
+
+
+async def _clear_guac_passwords_async(lab_id: str, node_id: int) -> None:
+    guac_url = str(getattr(get_settings(), "GUACAMOLE_DATABASE_URL", "") or "").strip()
+    if not lab_id or not guac_url:
+        return
+    try:
+        await GuacamoleDatabaseService().clear_connection_passwords(lab_id, node_id)
+    except Exception as exc:  # noqa: BLE001 — best-effort stop cleanup
+        _logger.warning(
+            "Failed to clear Guacamole DB connection passwords for %s:%s (%s)",
+            lab_id,
+            node_id,
+            exc,
+        )
 
 
 @router.put("/{lab_path:path}/nodes/{node_id}", dependencies=[LAB_ACCESS])
@@ -2081,9 +2233,15 @@ async def update_node(
                 "message": "Node does not exist.",
             }
 
+        merged_request = request
+        old_extras = node.get("extras") if isinstance(node.get("extras"), dict) else {}
+        if "extras" in request.model_fields_set and request.extras is not None:
+            merged_extras = _merge_node_extras_credentials(old_extras, request.extras)
+            merged_request = request.model_copy(update={"extras": merged_extras})
+
         validation_error = _validate_node_update_request(
             node,
-            request,
+            merged_request,
             _node_is_running(data, node_id),
         )
         if validation_error:
@@ -2097,8 +2255,70 @@ async def update_node(
         if refusal:
             return refusal
 
-        new_mac = (request.extras or {}).get("firstmac")
-        old_extras = node.get("extras") if isinstance(node.get("extras"), dict) else {}
+        effective_extras = merged_request.extras if merged_request.extras is not None else copy.deepcopy(old_extras)
+        effective_second_console = (
+            merged_request.second_console
+            if "second_console" in merged_request.model_fields_set
+            else node.get("second_console")
+        )
+        if (
+            merged_request.extras is not None
+            or merged_request.ethernet is not None
+            or "second_console" in merged_request.model_fields_set
+        ):
+            effective_eth = merged_request.ethernet if merged_request.ethernet is not None else int(node.get("ethernet", 0))
+            try:
+                validate_node_extras(
+                    effective_extras,
+                    node_type=str(node.get("type", "qemu")),
+                    ethernet=effective_eth,
+                    second_console=effective_second_console,
+                )
+            except ValueError as exc:
+                return _json_error(422, {"code": 422, "status": "fail", "message": str(exc)})
+            enabled, _pos, mgmt_idx = NodeRuntimeService._resolve_mgmt_nic_config(
+                {
+                    **node,
+                    "ethernet": effective_eth,
+                    "extras": effective_extras,
+                }
+            )
+            if enabled and mgmt_idx is not None and 0 <= mgmt_idx < effective_eth:
+                conflict = False
+                for link in data.get("links", []) or []:
+                    for ep in (link.get("from"), link.get("to")):
+                        if not isinstance(ep, dict) or "node_id" not in ep:
+                            continue
+                        try:
+                            if int(ep["node_id"]) == int(node_id) and int(ep.get("interface_index", 0)) == mgmt_idx:
+                                conflict = True
+                                break
+                        except (TypeError, ValueError):
+                            continue
+                    if conflict:
+                        break
+                if not conflict:
+                    for iface_pos, iface in enumerate(node.get("interfaces") or []):
+                        if not isinstance(iface, dict):
+                            continue
+                        try:
+                            iface_idx = int(iface.get("index", iface_pos))
+                            net_id = int(iface.get("network_id") or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        if iface_idx == mgmt_idx and net_id > 0:
+                            conflict = True
+                            break
+                if conflict:
+                    return _json_error(
+                        409,
+                        {
+                            "code": 409,
+                            "status": "fail",
+                            "message": f"Interface {mgmt_idx} is reserved for out-of-band management (mgmt)",
+                        },
+                    )
+        new_mac = (effective_extras or {}).get("firstmac")
         if (
             new_mac
             and new_mac != old_extras.get("firstmac")
@@ -2112,7 +2332,7 @@ async def update_node(
 
         # #297: shallow snapshot — the trail reports only what actually changed.
         before = dict(node)
-        updates = request.model_dump(exclude_unset=True)
+        updates = merged_request.model_dump(exclude_unset=True)
         if node.get("type") == "dynamips":
             updates.pop("ethernet", None)
             if updates.get("extras") is not None:
@@ -2162,7 +2382,7 @@ async def update_node(
         "code": 200,
         "status": "success",
         "message": "Node updated successfully.",
-        "data": _visible_node(enriched),
+        "data": _visible_node(_mask_node_credentials(enriched)),
         # #248: post-write revision for the editor's next If-Match write.
         "revision": lab.revision,
     }
@@ -2268,6 +2488,7 @@ async def delete_node(
             refusal = await _remove_runtime(data, node_id, db)
             if refusal:
                 return refusal
+            await _clear_guac_passwords_async(lab_id.strip(), node_id)
 
             # #328: remove the node from the file as it is under the lock, so edits
             # made while the node was torn down are kept.
@@ -2536,6 +2757,7 @@ async def stop_node(
         _require_lab_id(data, expected_lab_id)
         _require_selection(data, node_id, _selection.get())
         await _lifecycle(NodeRuntimeService().stop_node, data, node_id, db)
+        await _clear_guac_passwords_async(str(data.get("id", "")).strip(), node_id)
     except ClusterError as exc:
         return exc.envelope()
     except LegacyLabSchemaError as exc:
@@ -2669,7 +2891,7 @@ async def download_iol_snapshot(
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = await run_in_threadpool(_read_lab_data, scoped_path)
     except LegacyLabSchemaError as exc:
-        return _json_error(422, _legacy_schema_response(exc))
+        return _legacy_schema_response(exc)
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
     except PermissionError:
@@ -2693,6 +2915,7 @@ async def wipe_node(
         await cluster_service.require_state(db)
         async with cluster_service.exclusive(str(data.get("id", "")), [node_id]):
             await _lifecycle(NodeRuntimeService().wipe_node, data, node_id, db)
+            await _clear_guac_passwords_async(str(data.get("id", "")).strip(), node_id)
     except ClusterError as exc:
         return exc.envelope()
     except LegacyLabSchemaError as exc:
@@ -3171,8 +3394,18 @@ async def node_html5(
         settings = get_settings()
         console_host = console_info["host"]
         console_port = int(console_info["port"])
+        console_proto = str(console_info["console"]).strip().lower()
+        if console_proto in {"http", "https"}:
+            return _json_error(
+                400,
+                {
+                    "code": 400,
+                    "status": "fail",
+                    "message": f"Console protocol '{console_proto}' opens in a new browser tab, not HTML5 Guacamole.",
+                },
+            )
         recording = None
-        if console_info["console"] == "telnet" and _console_relay_needed():
+        if console_proto == "telnet" and _console_relay_needed():
             try:
                 lab_file = _recording_lab_file(scoped_path)
             except (PermissionError, ValueError):
@@ -3192,11 +3425,46 @@ async def node_html5(
                 )
             if recording is not None:
                 console_port = recording.listen_port
+        credentials: dict[str, str] = {}
         rdp_password = None
-        if console_info["console"] == "rdp":
+        if hasattr(runtime_service, "console_credentials"):
+            credentials = await asyncio.to_thread(
+                runtime_service.console_credentials, data, node_id, console_proto
+            )
+            if console_proto == "rdp":
+                rdp_password = credentials.get("password")
+        elif console_proto == "rdp":
             rdp_password = await asyncio.to_thread(runtime_service.platform_rdp_password, data, node_id)
+            if rdp_password is not None:
+                credentials = {"username": "lab", "password": rdp_password}
+
+        rdp_options: dict[str, str] | None = None
+        if console_proto == "rdp":
+            node_extras = (data.get("nodes", {}).get(str(node_id)) or {}).get("extras") or {}
+            raw_ignore_cert = node_extras.get("rdp_ignore_cert", "true")
+            if isinstance(raw_ignore_cert, bool):
+                ignore_cert = "true" if raw_ignore_cert else "false"
+            else:
+                ignore_cert = str(raw_ignore_cert or "true").strip().lower()
+                if ignore_cert not in {"true", "false"}:
+                    ignore_cert = "true"
+            security = str(node_extras.get("rdp_security", "any") or "any").strip() or "any"
+            rdp_options = {"security": security, "ignore-cert": ignore_cert}
+
         color_scheme = terminal_color_scheme(foreground, background)
         resolved_font_name = font_name.strip() if font_name else None
+
+        guac_kwargs: dict[str, object] = {
+            "color_scheme": color_scheme,
+            "font_name": resolved_font_name,
+            "font_size": font_size,
+        }
+        if credentials:
+            guac_kwargs["credentials"] = credentials
+        if rdp_options is not None:
+            guac_kwargs["rdp_options"] = rdp_options
+        if console_proto == "rdp":
+            guac_kwargs["rdp_password"] = rdp_password
         if settings.GUACAMOLE_DATABASE_URL.strip():
             # The secondary session gets its own stable connection key so the
             # two consoles of one node never share a Guacamole connection.
@@ -3210,10 +3478,7 @@ async def node_html5(
                 protocol=console_info["console"],
                 connection_name=console_info["name"],
                 connection_key=connection_key,
-                rdp_password=rdp_password,
-                color_scheme=color_scheme,
-                font_name=resolved_font_name,
-                font_size=font_size,
+                **guac_kwargs,
             )
         else:
             html5_url = await Html5SessionService().create_console_url(
@@ -3222,10 +3487,7 @@ async def node_html5(
                 port=console_port,
                 protocol=console_info["console"],
                 connection_name=console_info["name"],
-                rdp_password=rdp_password,
-                color_scheme=color_scheme,
-                font_name=resolved_font_name,
-                font_size=font_size,
+                **guac_kwargs,
             )
     except (Html5SessionError, GuacamoleDatabaseError, NodeRuntimeError) as exc:
         return {

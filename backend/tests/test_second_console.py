@@ -90,13 +90,13 @@ class TestNodeCreateSecondConsole:
             )
         assert "must differ" in str(exc_info.value)
 
-    def test_qemu_rejects_rdp_secondary(self):
-        with pytest.raises(ValidationError) as exc_info:
-            NodeCreate(
+    def test_qemu_accepts_rdp_and_ssh_secondary(self):
+        for mode in ("rdp", "ssh", "http", "https"):
+            node = NodeCreate(
                 name="n1", type="qemu", template="t", image="i",
-                console="telnet", second_console="rdp",
+                console="telnet", second_console=mode,
             )
-        assert "Secondary console mode 'rdp' is not supported for qemu" in str(exc_info.value)
+            assert node.second_console == mode
 
     def test_telnet_only_types_allow_no_secondary(self):
         # iol/dynamips only support telnet, so any secondary is rejected.
@@ -263,12 +263,19 @@ class TestValidateNodeUpdateSecondConsole:
         assert error is not None
         assert "must differ" in error
 
-    def test_secondary_rejected_for_unsupported_type(self):
+    def test_secondary_accepted_for_qemu_6_protocols(self):
+        for mode in ("rdp", "ssh", "http", "https"):
+            error = _validate_node_update_request(
+                self._node(), NodeUpdate(second_console=mode), node_running=False
+            )
+            assert error is None
+
+    def test_secondary_rejected_for_iol(self):
         error = _validate_node_update_request(
-            self._node(), NodeUpdate(second_console="rdp"), node_running=False
+            self._node(type="iol"), NodeUpdate(second_console="ssh"), node_running=False
         )
         assert error is not None
-        assert "Secondary console mode 'rdp' is not supported for qemu" in error
+        assert "Secondary console mode 'ssh' is not supported for iol" in error
 
     def test_secondary_validated_against_new_primary_when_both_change(self):
         error = _validate_node_update_request(
@@ -355,11 +362,21 @@ class TestTemplateSecondConsole:
         with pytest.raises(TemplateError):
             TemplateService().get_template("qemu", "veos")
 
-    def test_secondary_not_supported_for_type_rejected_at_load(self, tmp_path, monkeypatch):
-        settings = _seed_template(tmp_path, "second_console: rdp\n")
+    def test_secondary_accepted_for_qemu_ssh_at_load(self, tmp_path, monkeypatch):
+        settings = _seed_template(tmp_path, "second_console: ssh\n")
+        monkeypatch.setattr("app.services.template_service.get_settings", lambda: settings)
+        template = TemplateService().get_template("qemu", "veos")
+        assert template.second_console == "ssh"
+
+    def test_secondary_not_supported_for_iol_rejected_at_load(self, tmp_path, monkeypatch):
+        settings = _seed_template(tmp_path)
+        (settings.TEMPLATES_DIR / "iol").mkdir(parents=True, exist_ok=True)
+        (settings.TEMPLATES_DIR / "iol" / "iol.yml").write_text(
+            "type: iol\nname: IOL\ncpu: 1\nram: 512\nethernet: 4\nconsole_type: telnet\nsecond_console: ssh\n"
+        )
         monkeypatch.setattr("app.services.template_service.get_settings", lambda: settings)
         with pytest.raises(TemplateError):
-            TemplateService().get_template("qemu", "veos")
+            TemplateService().get_template("iol", "iol")
 
     def test_catalog_defaults_expose_second_console(self, tmp_path, monkeypatch):
         settings = _seed_template(tmp_path, "second_console: vnc\n")

@@ -1543,6 +1543,7 @@ class NodeRuntimeService:
         if kind == "iol" and runtime.get("work_dir") is not None:
             self._reconcile_iol_runtime_source(self._work_dir(lab_id, node_id), runtime)
         self._delete_runtime(lab_id, node_id)
+        self._clear_guacamole_connection_passwords(lab_id, node_id)
 
     def capture_iol_snapshot(self, lab_data: dict[str, Any], node_id: int) -> None:
         from app.services.runtime.iol import IolError, IolLauncher
@@ -1870,6 +1871,104 @@ class NodeRuntimeService:
         if result.returncode or not password or "\n" in password or "\r" in password:
             raise NodeRuntimeError("Desktop RDP login is unavailable. Start the node with an RDP-capable image.")
         return password
+    def console_credentials(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        console_mode: str,
+    ) -> dict[str, str]:
+        node = self._node_data(lab_data, node_id)
+        extras = _node_extras(node)
+        mode = str(console_mode or "").strip().lower()
+        credentials: dict[str, str] = {}
+
+        if mode == "rdp":
+            username = _extra_str(extras, "rdp_username")
+            password = extras.get("rdp_password")
+            domain = _extra_str(extras, "rdp_domain")
+            if username:
+                credentials["username"] = username
+            if isinstance(password, str) and password != "":
+                credentials["password"] = password
+            if domain:
+                credentials["domain"] = domain
+            if "password" not in credentials:
+                desktop_pw = self.platform_rdp_password(lab_data, node_id)
+                if desktop_pw is not None:
+                    credentials.setdefault("username", "lab")
+                    credentials["password"] = desktop_pw
+            return credentials
+
+        if mode == "vnc":
+            username = _extra_str(extras, "vnc_username")
+            password = extras.get("vnc_password")
+            if username:
+                credentials["username"] = username
+            if isinstance(password, str) and password != "":
+                credentials["password"] = password
+            return credentials
+
+        if mode == "ssh":
+            username = _extra_str(extras, "ssh_username")
+            password = extras.get("ssh_password")
+            if username:
+                credentials["username"] = username
+            if isinstance(password, str) and password != "":
+                credentials["password"] = password
+            if "password" not in credentials and str(node.get("type") or "").lower() == "docker" and str(node.get("template") or "").lower() == "mgmt-server":
+                credentials.setdefault("username", "root")
+                env_pw = ""
+                for entry in extras.get("environment") or []:
+                    if isinstance(entry, dict) and entry.get("key") == "NOVA_VE_MGMT_PASSWORD":
+                        raw_val = entry.get("value")
+                        if isinstance(raw_val, str) and raw_val:
+                            env_pw = raw_val
+                if not env_pw:
+                    env_pw = os.environ.get("NOVA_VE_MGMT_PASSWORD", "") or "nova"
+                credentials["password"] = env_pw
+            return credentials
+
+        if mode == "telnet":
+            username = _extra_str(extras, "telnet_username")
+            password = extras.get("telnet_password")
+            if username:
+                credentials["username"] = username
+            if isinstance(password, str) and password != "":
+                credentials["password"] = password
+            return credentials
+
+        return credentials
+
+    @staticmethod
+    def _log_task_exception(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            _logger.debug("Background Guacamole cleanup task failed", exc_info=exc)
+
+    def _clear_guacamole_connection_passwords(self, lab_id: str, node_id: int) -> None:
+        db_url = str(getattr(self.settings, "GUACAMOLE_DATABASE_URL", "") or "").strip()
+        if not db_url:
+            return
+        try:
+            from app.services.guacamole_db_service import GuacamoleDatabaseService
+
+            service = GuacamoleDatabaseService()
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                asyncio.run(service.clear_connection_passwords(lab_id, node_id))
+            else:
+                task = loop.create_task(service.clear_connection_passwords(lab_id, node_id))
+                task.add_done_callback(self._log_task_exception)
+        except Exception:  # noqa: BLE001 — best-effort stop cleanup
+            _logger.debug(
+                "Failed to clear Guacamole DB connection passwords for %s:%s",
+                lab_id,
+                node_id,
+                exc_info=True,
+            )
 
     def _ensure_console_proxy(
         self,

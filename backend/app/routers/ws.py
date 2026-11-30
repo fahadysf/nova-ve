@@ -6,7 +6,7 @@ import asyncio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.database import get_db
-from app.routers.labs import _scoped_lab_path
+from app.routers.labs import _mask_node_credentials, _scoped_lab_path
 from app.services.auth_throttle import AuthThrottled, auth_throttle
 from app.services.ws_hub import ws_hub
 from app.services.lab_paths import lab_identity, read_canonical_lab
@@ -206,12 +206,18 @@ async def lab_ws(websocket: WebSocket, lab: str, last_seq: int = 0):
                 if lab_identity(data) != identity:
                     await websocket.close(code=1008)
                     return
+                masked_data = dict(data)
+                if isinstance(data.get("nodes"), dict):
+                    masked_data["nodes"] = {
+                        node_id: _mask_node_credentials(node) if isinstance(node, dict) else node
+                        for node_id, node in data["nodes"].items()
+                    }
                 await websocket.send_json({
                     "seq": head,
                     "type": "lab_topology",
-                    "rev": str(data.get("id", "")),
-                    "generation": NodeRuntimeService.get_discovery_generation(str(data.get("id", ""))),
-                    "payload": data,
+                    "rev": str(masked_data.get("id", "")),
+                    "generation": NodeRuntimeService.get_discovery_generation(str(masked_data.get("id", ""))),
+                    "payload": masked_data,
                 })
             else:
                 for ev in events:
