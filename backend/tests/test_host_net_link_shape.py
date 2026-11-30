@@ -8,11 +8,13 @@ each wrapper builds and the replies it accepts.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 
+from app.schemas import link_impairment
 from app.services import host_net
 
 
@@ -45,7 +47,15 @@ def test_support_is_reported_by_the_installed_helper(invoked):
     assert invoked.calls == [("link-shape-version", ())]
 
 
-@pytest.mark.parametrize("answer", ["", "netem-v2", "netem-v1 extra"])
+@pytest.mark.parametrize(("layout", "advanced"), [("netem-v1", False), ("netem-v2", True)])
+def test_advanced_support_requires_the_v2_helper(invoked, layout, advanced):
+    invoked.answer["stdout"] = layout + "\n"
+
+    assert host_net.link_shaping_supported() is True
+    assert host_net.link_advanced_shaping_supported() is advanced
+
+
+@pytest.mark.parametrize("answer", ["", "netem-v3", "netem-v1 extra"])
 def test_another_layout_is_not_support(invoked, answer):
     invoked.answer["stdout"] = answer
 
@@ -78,6 +88,60 @@ def test_set_passes_the_tap_and_four_integers_and_nothing_else(invoked):
 
     assert invoked.calls == [("tap-shape-set", (TAP, "--delay-ms", "50", "--jitter-ms", "5", "--loss-pct", "1", "--bandwidth-kbps", "10000"))]
     assert observed == {"qdisc": "netem", "delay_ms": 50, "jitter_ms": 5, "loss_pct": 1, "bandwidth_kbps": 10000}
+
+
+def test_set_passes_validated_advanced_options_as_one_json_argument(invoked):
+    advanced = {"version": 1, "jitter_distribution": "normal", "duplicate_pct": 0.25}
+
+    host_net.tap_shape_set(TAP, delay_ms=50, jitter_ms=5, loss_pct=1, bandwidth_kbps=0, advanced=advanced)
+
+    verb, args = invoked.calls[0]
+    assert verb == "tap-shape-set"
+    assert args[-2] == "--advanced-json"
+    assert json.loads(args[-1]) == link_impairment.AdvancedImpairment.model_validate(advanced).model_dump()
+
+
+def test_default_advanced_options_interoperate_with_a_v1_helper(invoked):
+    host_net.tap_shape_set(TAP, delay_ms=50, jitter_ms=5, loss_pct=1, bandwidth_kbps=0, advanced={"version": 1})
+
+    assert "--advanced-json" not in invoked.calls[0][1]
+
+
+@pytest.mark.parametrize("advanced", [
+    {"version": True}, {"version": 2}, {"duplicate_pct": 0.001}, {"duplicate_pct": True},
+    {"duplicate_pct": float("inf")}, {"duplicate_pct": float("nan")}, {"queue_limit_packets": 100_001},
+    {"jitter_distribution": "../normal"}, {"jitter_distribution": "normal"}, {"reorder_pct": 5},
+    {"loss_correlation_pct": 5}, {"corrupt_pct": 101}, {"loss_correlation_pct": "5"},
+    {"burst_loss": {"enter_pct": 1, "exit_pct": 0, "bad_loss_pct": 90, "good_loss_pct": 0}},
+])
+def test_set_rejects_bad_advanced_input_before_invoking_the_helper(invoked, advanced):
+    with pytest.raises(host_net.HostNetValidationError):
+        host_net.tap_shape_set(TAP, delay_ms=0, jitter_ms=0, loss_pct=0, bandwidth_kbps=0, advanced=advanced)
+    assert invoked.calls == []
+
+
+def test_readback_validates_the_advanced_payload(invoked):
+    advanced = link_impairment.AdvancedImpairment().model_dump()
+    advanced.update(jitter_distribution=None, duplicate_pct=0.25, corrupt_pct=None, queue_limit_packets=400)
+    invoked.answer["stdout"] = json.dumps(dict(json.loads(READBACK), advanced=advanced))
+
+    assert host_net.tap_shape_show(TAP)["advanced"] == advanced
+
+    advanced["reorder_pct"] = "0.5"
+    invoked.answer["stdout"] = json.dumps(dict(json.loads(READBACK), advanced=advanced))
+    assert "advanced" not in host_net.tap_shape_show(TAP)
+
+
+@pytest.mark.parametrize("owned", [True, False, "true", 1])
+def test_readback_accepts_only_boolean_ownership(invoked, owned):
+    invoked.answer["stdout"] = json.dumps(dict(json.loads(READBACK), owned=owned))
+
+    observed = host_net.tap_shape_show(TAP)
+
+    if type(owned) is bool:
+        assert observed["owned"] is owned
+    else:
+        assert "owned" not in observed
 
 
 def test_show_passes_the_tap_positionally(invoked):
@@ -156,3 +220,6 @@ def test_the_helper_bears_the_same_bounds_as_the_backend():
         "loss_pct": helper.MAX_LOSS_PCT, "bandwidth_kbps": helper.MAX_BANDWIDTH_KBPS,
     }
     assert host_net.LINK_SHAPE_LAYOUT == helper.LINK_SHAPE_LAYOUT
+    assert link_impairment.ADVANCED_IMPAIRMENT_VERSION == helper.ADVANCED_IMPAIRMENT_VERSION
+    assert link_impairment.MAX_QUEUE_LIMIT_PACKETS == helper.MAX_QUEUE_LIMIT_PACKETS
+    assert link_impairment.DEFAULT_QUEUE_LIMIT_PACKETS == helper.NETEM_LIMIT_PACKETS

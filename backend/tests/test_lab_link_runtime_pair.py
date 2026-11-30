@@ -482,6 +482,50 @@ async def test_a_failure_on_the_second_endpoint_restores_the_lab_and_the_first(
     assert audit_events == [] and env.events == []
 
 
+async def test_a_failed_paired_reset_restores_the_previous_advanced_profile(client, env, monkeypatch):
+    profile = {"version": 1, "duplicate_pct": 1.25, "queue_limit_packets": 1234}
+    _save_control(env, "lnk_1", delay_ms=20, advanced=profile)
+    _both_running(env)
+    assert service_module.converge_at_start(_lab(env), LAB_ID, 1, {0: _tap(1, 0)}) == [_tap(1, 0)]
+    tap = _tap(1, 0)
+    previous = env.host.taps[tap]["advanced"]
+    before = _lab(env)
+    _refuse_shaping(env, monkeypatch, lambda name, attempt: name == _tap(2, 0))
+
+    response = await _post(client, _pair(
+        _target("lnk_1", 1, reset_impairment=True),
+        _target("lnk_2", 2, advanced={"version": 1, "duplicate_pct": 3}),
+    ))
+    assert response.status_code == 500, response.text
+    assert response.json()["reason"] == "failed"
+    first, second = response.json()["data"]["results"]
+    assert first["verification"] == "acknowledged"
+    assert second["outcome"] == "failed"
+    assert _lab(env) == before
+    assert env.host.advanced_sets == [(tap, previous), (tap, None), (tap, previous)]
+    assert env.host.taps[tap]["advanced"] == previous
+
+
+async def test_paired_rollback_restores_carrier_without_replacing_the_jitter_queue(client, env, monkeypatch):
+    profile = {"version": 1, "jitter_distribution": "normal"}
+    _save_control(env, "lnk_1", delay_ms=20, jitter_ms=5, advanced=profile)
+    _both_running(env)
+    tap = _tap(1, 0)
+    assert service_module.converge_at_start(_lab(env), LAB_ID, 1, {0: tap}) == [tap]
+    original = env.host.taps[tap]["advanced"]
+    before = _lab(env)
+    attempts = _refuse_shaping(env, monkeypatch, lambda name, attempt: name == _tap(2, 0))
+
+    response = await _post(client, _pair(_target("lnk_1", 1, up=False), _target("lnk_2", 2, delay_ms=10)))
+
+    assert response.status_code == 500, response.text
+    assert response.json()["reason"] == "failed"
+    assert _lab(env) == before
+    assert [name for name, _ in attempts] == [_tap(2, 0)]
+    assert env.host.taps[tap]["advanced"] is original
+    assert env.registry.carrier_flips() == [("set_link", 1, 0, False), ("set_link", 1, 0, True)]
+
+
 async def test_a_node_held_by_another_operation_makes_the_pair_busy_and_puts_the_first_back(
     client, env, monkeypatch,
 ):

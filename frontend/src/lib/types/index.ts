@@ -748,7 +748,30 @@ export interface LinkControl {
   loss_pct: number;
   /** 0 = unlimited. */
   bandwidth_kbps: number;
+  advanced?: LinkAdvancedImpairment | null;
   updated_at?: string;
+}
+
+export type LinkJitterDistribution = 'default' | 'uniform' | 'normal' | 'pareto' | 'paretonormal';
+
+export interface LinkBurstLoss {
+  enter_pct: number;
+  exit_pct: number;
+  bad_loss_pct: number;
+  good_loss_pct: number;
+}
+
+export interface LinkAdvancedImpairment {
+  version: 1;
+  jitter_distribution: LinkJitterDistribution;
+  jitter_correlation_pct: number;
+  loss_correlation_pct: number;
+  burst_loss: LinkBurstLoss | null;
+  duplicate_pct: number;
+  corrupt_pct: number;
+  reorder_pct: number;
+  /** 0 uses the helper's default. */
+  queue_limit_packets: number;
 }
 
 export interface Link {

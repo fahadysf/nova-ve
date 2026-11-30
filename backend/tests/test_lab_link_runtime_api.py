@@ -97,6 +97,8 @@ class FakeHost:
         self.calls: list[tuple] = []
         self.timeline = timeline if timeline is not None else []
         self.supported = True
+        self.advanced_supported = True
+        self.advanced_sets: list[tuple[str, dict | None]] = []
         self.refuse_set: Exception | None = None
         self.refuse_show: Exception | None = None
 
@@ -109,7 +111,12 @@ class FakeHost:
 
     def _read(self, tap: str) -> dict:
         state = self.taps[tap]
-        return {"qdisc": state["qdisc"], **{field: state[field] for field in ZERO}}
+        data = {"qdisc": state["qdisc"], **{field: state[field] for field in ZERO}}
+        if "advanced" in state:
+            data["advanced"] = state["advanced"]
+        if "owned" in state:
+            data["owned"] = state["owned"]
+        return data
 
     def tap_shape_show(self, tap: str) -> dict:
         self.calls.append(("show", tap))
@@ -119,7 +126,10 @@ class FakeHost:
             raise host_net.HostNetError("Cannot find device")
         return self._read(tap)
 
-    def tap_shape_set(self, tap: str, *, delay_ms: int, jitter_ms: int, loss_pct: int, bandwidth_kbps: int) -> dict:
+    def tap_shape_set(
+        self, tap: str, *, delay_ms: int, jitter_ms: int, loss_pct: int,
+        bandwidth_kbps: int, advanced: dict | None = None,
+    ) -> dict:
         self.calls.append(("set", tap, delay_ms, jitter_ms, loss_pct, bandwidth_kbps))
         self.timeline.append(("shape", tap))
         if self.refuse_set is not None:
@@ -127,9 +137,20 @@ class FakeHost:
         if tap not in self.taps:
             raise host_net.HostNetError("Cannot find device")
         state = self.taps[tap]
-        impaired = bool(delay_ms or jitter_ms or loss_pct or bandwidth_kbps)
+        impaired = bool(delay_ms or jitter_ms or loss_pct or bandwidth_kbps or advanced)
         state.update(qdisc="netem" if impaired else "pfifo_fast", delay_ms=delay_ms, jitter_ms=jitter_ms,
                      loss_pct=loss_pct, bandwidth_kbps=bandwidth_kbps)
+        if impaired:
+            state["owned"] = True
+        else:
+            state.pop("owned", None)
+        self.advanced_sets.append((tap, advanced))
+        if advanced is None:
+            state.pop("advanced", None)
+        else:
+            state["advanced"] = {**advanced, "jitter_distribution": None if jitter_ms else "default"}
+            if advanced["burst_loss"] is not None:
+                state["loss_pct"] = 0
         return self._read(tap)
 
     def shape(self, tap: str, **values) -> None:
@@ -239,6 +260,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(host_net, "tap_shape_show", host.tap_shape_show)
     monkeypatch.setattr(host_net, "link_state", host.link_state)
     monkeypatch.setattr(host_net, "link_shaping_supported", lambda: host.supported)
+    monkeypatch.setattr(host_net, "link_advanced_shaping_supported", lambda: host.advanced_supported)
     registry = Registry(timeline)
     # The service the router calls the operation on.
     monkeypatch.setattr(service_module, "lab_link_runtime", LabLinkRuntimeService(registry))
@@ -483,6 +505,192 @@ async def test_an_older_helper_is_named_as_the_reason(client, env):
     data = (await _get(client)).json()["data"]
 
     assert [reason["code"] for reason in data["reasons"]] == ["helper_upgrade_required"]
+
+
+async def test_old_helper_still_runs_basic_profiles_and_explains_advanced_unavailability(client, env):
+    env.host.advanced_supported = False
+    before = env.file.read_bytes()
+    report = (await _get(client)).json()["data"]
+    assert report["supported"] is True
+    assert report["advanced_impairment_supported"] is False
+    assert "Upgrade the network helper" in report["advanced_impairment_reason"]
+
+    profile = {"version": 1, "duplicate_pct": 1.25}
+    for mode, status in (("preflight", 200), ("apply", 422)):
+        response = await _post(client, _body(expected_revision=7, mode=mode, advanced=profile))
+        assert response.status_code == status, response.text
+        data = response.json()["data"]
+        assert data["supported"] is False
+        assert [reason["code"] for reason in data["reasons"]] == ["advanced_helper_upgrade_required"]
+    assert env.file.read_bytes() == before and not env.host.sets
+
+    _running(env)
+    basic = await _post(client, _body(expected_revision=7, delay_ms=15))
+    assert basic.status_code == 200 and basic.json()["status"] == "success"
+    assert env.host.advanced_sets == [(_tap(), None)]
+
+    # A previous advanced profile cannot safely be restored on a live downgrade.
+    _save_control(env, "lnk_1", delay_ms=15, advanced=profile)
+    before = env.file.read_bytes()
+    refused = await _post(client, _body(expected_revision=8, reset_impairment=True))
+    assert refused.status_code == 422 and env.file.read_bytes() == before
+    env.registry.records.clear()
+    reset = await _post(client, _body(expected_revision=8, reset_impairment=True))
+    assert reset.status_code == 200 and "advanced" not in reset.json()["data"]["desired"]
+    assert env.host.advanced_sets == [(_tap(), None)]
+
+
+async def test_advanced_profile_survives_start_basic_edits_and_carrier_then_resets(client, env):
+    profile = {
+        "version": 1,
+        "jitter_distribution": "normal",
+        "jitter_correlation_pct": 12.5,
+        "burst_loss": {"enter_pct": 1.25, "exit_pct": 25, "bad_loss_pct": 95, "good_loss_pct": 0.25},
+        "duplicate_pct": 1.25,
+        "corrupt_pct": 0.2,
+        "reorder_pct": 2.5,
+        "queue_limit_packets": 1234,
+    }
+    saved = await _post(client, _body(
+        expected_revision=7, up=False, delay_ms=20, jitter_ms=5, loss_pct=2, advanced=profile,
+    ))
+    assert saved.status_code == 200, saved.text
+    data = saved.json()["data"]
+    assert data["advanced_impairment_supported"] is True and data["advanced_impairment_reason"] is None
+    canonical = data["desired"]["advanced"]
+    assert all(canonical[key] == value for key, value in profile.items())
+    assert _control(_lab(env), "lnk_1")["advanced"] == canonical
+    assert env.events[-1][2]["link"]["control"]["advanced"] == canonical
+    assert data["verification"] == "pending" and env.host.sets == []
+
+    _running(env)
+    assert service_module.converge_at_start(_lab(env), LAB_ID, 1, {0: _tap()}) == [_tap()]
+    assert env.host.advanced_sets == [(_tap(), canonical)]
+    current = (await _get(client)).json()["data"]
+    assert current["desired"]["advanced"] == canonical
+    assert current["observed"]["impairment"]["advanced"] == {**canonical, "jitter_distribution": None}
+
+    changed = await _post(client, _body(expected_revision=8, delay_ms=30, advanced=None))
+    assert changed.status_code == 200 and changed.json()["status"] == "success", changed.text
+    result = changed.json()["data"]
+    assert result["desired"]["advanced"] == canonical and result["desired"]["loss_pct"] == 2
+    assert result["observed"]["impairment"]["loss_pct"] == 0
+    assert result["verification"] == "acknowledged"
+    assert any("does not report the active jitter distribution" in note for note in result["notes"])
+    assert "burst loss" in changed.json()["message"] and "2% loss" not in changed.json()["message"]
+
+    carrier = await _post(client, _body(expected_revision=9, up=True))
+    assert carrier.status_code == 200 and carrier.json()["data"]["desired"]["advanced"] == canonical
+    await _post(client, _body(expected_revision=10, up=False))
+    reset = await _post(client, _body(expected_revision=11, reset_impairment=True))
+    assert reset.status_code == 200 and reset.json()["data"]["desired"] == {"up": False, **ZERO}
+    assert "advanced" not in _control(_lab(env), "lnk_1")
+    assert env.host.advanced_sets[-1] == (_tap(), None)
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"advanced": {"jitter_distribution": "normal"}}, "positive jitter"),
+    ({"advanced": {"jitter_correlation_pct": 1}}, "positive jitter"),
+    ({"advanced": {"loss_correlation_pct": 2}}, "positive random loss"),
+    ({"advanced": {"loss_correlation_pct": 2, "burst_loss": {
+        "enter_pct": 1, "exit_pct": 25, "bad_loss_pct": 100, "good_loss_pct": 0,
+    }}, "loss_pct": 1}, "positive random loss"),
+    ({"advanced": {"reorder_pct": 1}}, "positive delay"),
+    ({"reset_impairment": True, "delay_ms": 0}, "cannot be combined"),
+])
+async def test_incompatible_advanced_settings_are_refused(client, env, changes, message):
+    before = env.file.read_bytes()
+    response = await _post(client, _body(expected_revision=7, **changes))
+    assert response.status_code == 422 and response.json()["reason"] == "invalid_settings"
+    assert message in response.json()["message"]
+    assert env.file.read_bytes() == before and not env.host.calls
+
+
+@pytest.mark.parametrize("advanced", [
+    {"version": 2}, {"version": True}, {"duplicate_pct": True}, {"duplicate_pct": 1.234},
+    {"queue_limit_packets": 100001}, {"corrupt_pct": "4"}, {"tap": "nve0"},
+    {"burst_loss": {"enter_pct": 1, "exit_pct": 0, "bad_loss_pct": 100, "good_loss_pct": 0}},
+])
+async def test_malformed_advanced_payload_never_reaches_the_host(client, env, advanced):
+    before = env.file.read_bytes()
+    response = await _post(client, _body(expected_revision=7, advanced=advanced))
+    assert response.status_code == 422 and isinstance(response.json()["detail"], list)
+    assert env.file.read_bytes() == before and not env.host.calls
+
+
+async def test_advanced_readback_distinguishes_drift_and_missing_readings(client, env):
+    _running(env)
+    saved = await _post(client, _body(expected_revision=7, advanced={
+        "version": 1, "duplicate_pct": 2, "queue_limit_packets": 1000,
+    }))
+    assert saved.status_code == 200 and saved.json()["status"] == "success", saved.text
+    advanced = env.host.taps[_tap()]["advanced"]
+    advanced["queue_limit_packets"] = 0  # helper's normalized default
+    assert (await _get(client)).json()["data"]["verification"] == "unverified"  # QEMU carrier
+    advanced["duplicate_pct"] = 3
+    assert (await _get(client)).json()["data"]["verification"] == "mismatch"
+    advanced["duplicate_pct"] = None
+    assert (await _get(client)).json()["data"]["verification"] == "unverified"
+
+
+def _jittered_queue(env, up):
+    profile = {"version": 1, "jitter_distribution": "normal", "duplicate_pct": 1.25}
+    _save_control(env, "lnk_1", up=up, delay_ms=20, jitter_ms=5, advanced=profile)
+    _running(env)
+    assert service_module.converge_at_start(_lab(env), LAB_ID, 1, {0: _tap()}) == [_tap()]
+    env.host.calls.clear()
+    env.timeline.clear()
+
+
+@pytest.mark.parametrize("up", [True, False])
+async def test_carrier_change_keeps_an_owned_matching_jittered_queue(client, env, up):
+    _jittered_queue(env, up=not up)
+    response = await _post(client, _body(expected_revision=7, up=up))
+
+    assert response.status_code == 200 and response.json()["data"]["verification"] == "acknowledged"
+    assert env.host.shows == [_tap()] and env.host.sets == []
+    assert env.timeline == [("carrier", up)]
+
+
+@pytest.mark.parametrize("reason", ["drift", "missing_readback", "missing_ownership", "explicit_shape", "unchanged_carrier"])
+async def test_carrier_requests_reconcile_when_the_queue_cannot_be_kept(client, env, reason):
+    up = reason != "unchanged_carrier"
+    _jittered_queue(env, up=False)
+    state = env.host.taps[_tap()]
+    settings = {"up": up}
+    if reason == "drift":
+        state["jitter_ms"] = 6
+    elif reason == "missing_readback":
+        state.pop("advanced")
+    elif reason == "missing_ownership":
+        state.pop("owned")
+    elif reason == "explicit_shape":
+        settings["delay_ms"] = 20
+
+    response = await _post(client, _body(expected_revision=7, **settings))
+
+    assert response.status_code == 200 and response.json()["data"]["verification"] == "acknowledged"
+    expected = [("shape", _tap()), ("carrier", True)] if up else [("carrier", False), ("shape", _tap())]
+    assert env.timeline == expected
+
+
+async def test_matching_foreign_jittered_queue_is_reported_as_drift_and_cannot_be_reused(client, env, monkeypatch):
+    _jittered_queue(env, up=False)
+    env.host.taps[_tap()]["owned"] = False
+
+    report = (await _get(client)).json()["data"]
+    assert report["verification"] == "mismatch"
+    assert any("managed outside Nova VE" in note for note in report["notes"])
+
+    def refuse_foreign_queue(*args, **kwargs):
+        raise host_net.HostNetError("foreign root")
+
+    monkeypatch.setattr(host_net, "tap_shape_set", refuse_foreign_queue)
+    response = await _post(client, _body(expected_revision=7, up=True))
+    assert response.status_code == 500, response.text
+    assert "foreign root" in response.json()["message"]
+    assert _control(_lab(env), "lnk_1")["up"] is False
+    assert env.registry.carrier_flips() == []
 
 
 async def test_a_start_in_flight_is_reported_for_reading(client, env):
