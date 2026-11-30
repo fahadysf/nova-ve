@@ -109,6 +109,60 @@ def test_public_wrapper_verbs_shape_expected_helper_argv(
     assert recorded == [expected_argv]
 
 
+def test_console_proxy_start_default_args_shape_argv(monkeypatch) -> None:
+    recorded: list[tuple[str, ...]] = []
+
+    def fake_invoke_helper(verb: str, *invoke_args: str) -> SimpleNamespace:
+        recorded.append((verb, *invoke_args))
+        return SimpleNamespace(stdout="9998\n")
+
+    monkeypatch.setattr(host_net, "_invoke_helper", fake_invoke_helper)
+
+    assert host_net.console_proxy_start(0, 40001, 80) == 9998
+    assert recorded == [("console-proxy-start", "0", "40001", "80")]
+
+
+
+def test_console_proxy_start_emits_extended_flags(monkeypatch) -> None:
+    recorded: list[tuple[str, ...]] = []
+
+    def fake_invoke_helper(verb: str, *invoke_args: str) -> SimpleNamespace:
+        recorded.append((verb, *invoke_args))
+        return SimpleNamespace(stdout="9999\n")
+
+    monkeypatch.setattr(host_net, "_invoke_helper", fake_invoke_helper)
+
+    pid = host_net.console_proxy_start(
+        0,
+        40001,
+        80,
+        log_id="a" * 32,
+        protocol="udp",
+        target_ip="172.16.42.15",
+        bind_bridge="noveabcdmg",
+        watch_pid=5555,
+    )
+
+    assert pid == 9999
+    assert recorded == [
+        (
+            "console-proxy-start",
+            "0",
+            "40001",
+            "80",
+            "--log-id",
+            "a" * 32,
+            "--proto",
+            "udp",
+            "--target-ip",
+            "172.16.42.15",
+            "--bind-bridge",
+            "noveabcdmg",
+            "--watch-pid",
+            "5555",
+        )
+    ]
+
 def test_qemu_process_signal_rejects_unknown_signal() -> None:
     with pytest.raises(ValueError):
         host_net.qemu_process_signal(4242, "hup")

@@ -110,6 +110,17 @@ class LinkContentionError(Exception):
         super().__init__(str(contention))
 
 
+
+class ManagementInterfaceReservedError(Exception):
+    """Raised when a link targets an interface index reserved for OOB mgmt."""
+
+    def __init__(self, node_id: int, interface_index: int) -> None:
+        super().__init__(
+            f"Interface {interface_index} is reserved for out-of-band management (mgmt)"
+        )
+        self.node_id = node_id
+        self.interface_index = interface_index
+
 def _refcount(lab_data: dict, network_id: int) -> int:
     """Count link endpoints referencing ``network_id``."""
     return sum(
@@ -354,6 +365,20 @@ class LinkService:
         data = LabService.read_lab_json_static(normalized)
         return _refcount(data, int(network_id))
 
+
+    @staticmethod
+    def _assert_not_mgmt_interface(node: dict, interface_index: int) -> None:
+        from app.services.node_runtime_service import NodeRuntimeService
+
+        enabled, _pos, mgmt_idx = NodeRuntimeService._resolve_mgmt_nic_config(node)
+        ethernet = int(node.get("ethernet", 0) or 0)
+        if (
+            enabled
+            and mgmt_idx is not None
+            and 0 <= mgmt_idx < ethernet
+            and int(interface_index) == mgmt_idx
+        ):
+            raise ManagementInterfaceReservedError(int(node.get("id", 0)), int(interface_index))
     async def create_link(
         self,
         lab_path: str,
@@ -483,6 +508,14 @@ class LinkService:
             networks = data.setdefault("networks", {})
             links = data.setdefault("links", [])
 
+            nodes = data.get("nodes", {}) or {}
+            for ep in (endpoint_a, endpoint_b):
+                if "node_id" in ep:
+                    node_id = int(ep["node_id"])
+                    iface_idx = int(ep.get("interface_index", 0))
+                    node_obj = nodes.get(str(node_id))
+                    if isinstance(node_obj, dict):
+                        self._assert_not_mgmt_interface(node_obj, iface_idx)
             # Duplicate detection (US-102): treat {a,b} and {b,a} as equivalent.
             target_key = _link_pair_key(endpoint_a, endpoint_b)
             design = (target_key, style_override)

@@ -242,20 +242,14 @@ def _docker_volume_name(lab_id: str, node_id: int, path: str) -> str:
 
 
 def _mgmt_access_enabled(node: dict[str, Any]) -> bool:
-    """Whether a docker node opted into the per-lab ``mgmt0`` attachment (#287)."""
+    """Whether a node opted into the per-lab OOB management NIC."""
     extras = _node_extras(node)
     return _extra_str(extras, "mgmt_access").strip().lower() in _MGMT_ACCESS_TRUTHY
 
 
 def _mgmt_host_octet(node_id: int) -> int:
-    """A node's preferred ``mgmt0`` host octet: its number, folded into the range.
-
-    The bridge gateway keeps ``.1``, and ``.0`` and ``.255`` are the network
-    and broadcast addresses, so 250 octets are left.
-    """
+    """A node's preferred mgmt host octet: its number, folded into 2..251."""
     return _MGMT_FIRST_OCTET + (max(int(node_id), 1) - 1) % _MGMT_OCTET_COUNT
-
-
 _PLATFORM_DESKTOP_IMAGES = {
     "nova-ve/browser": "browser",
     "nova-ve/desktop": "desktop",
@@ -284,25 +278,51 @@ _CONSOLE_PORT_RANGE_SETTINGS: dict[str, tuple[str, int, int]] = {
     "telnet": ("CONSOLE_PORT_RANGE_TELNET", 15000, 20000),
     "vnc": ("CONSOLE_PORT_RANGE_VNC", 25000, 30000),
     "rdp": ("CONSOLE_PORT_RANGE_RDP", 35000, 40000),
+    "ssh": ("CONSOLE_PORT_RANGE_SSH", 20001, 24999),
+    "http": ("CONSOLE_PORT_RANGE_HTTP", 30001, 34999),
+    "https": ("CONSOLE_PORT_RANGE_HTTP", 30001, 34999),
+}
+
+_DEFAULT_CONSOLE_FORWARD_PORTS: dict[str, int] = {
+    "rdp": 3389,
+    "ssh": 22,
+    "http": 80,
+    "https": 443,
 }
 
 
-def _console_port_range(console_mode: str) -> tuple[int, int]:
-    """Public host-port range for a console mode (#276), as (lo, hi).
-
-    Read defensively off the settings object (tests stub it with
-    SimpleNamespace namespaces that may omit the range keys) and fall back
-    to the defaults documented in config.py.
-    """
-    key, default_lo, default_hi = _CONSOLE_PORT_RANGE_SETTINGS.get(
-        console_mode, _CONSOLE_PORT_RANGE_SETTINGS["telnet"]
-    )
+def _range_from_setting(key: str, default_lo: int, default_hi: int) -> tuple[int, int]:
     raw = str(getattr(get_settings(), key, "") or "").strip()
     try:
         lo_text, hi_text = raw.split("-", 1)
-        return int(lo_text), int(hi_text)
+        lo, hi = int(lo_text), int(hi_text)
+        if 1 <= lo <= hi <= 65535:
+            return lo, hi
     except ValueError:
-        return default_lo, default_hi
+        pass
+    return default_lo, default_hi
+
+
+def _console_port_range(console_mode: str) -> tuple[int, int]:
+    """Public host-port range for a console mode (#276), as (lo, hi)."""
+    key, default_lo, default_hi = _CONSOLE_PORT_RANGE_SETTINGS.get(
+        console_mode, _CONSOLE_PORT_RANGE_SETTINGS["telnet"]
+    )
+    return _range_from_setting(key, default_lo, default_hi)
+
+
+def _port_forward_range() -> tuple[int, int]:
+    return _range_from_setting("PORT_FORWARD_RANGE", 40001, 45000)
+
+
+def _parse_qemu_major_version(qemu_binary: str, qemu_version: str = "") -> int | None:
+    version_text = str(qemu_version or "").strip()
+    if not version_text:
+        version_text = qemu_versions._cached_binary_version(qemu_binary)
+    if not version_text or version_text == "unknown":
+        return None
+    head = version_text.split(".", 1)[0]
+    return int(head) if head.isdigit() else None
 
 
 def _parse_qemu_tokens(tokens: list[str]) -> list[tuple[str, list[str]]]:
@@ -594,7 +614,7 @@ def _bridge_only_network(network: Any) -> bool:
 class NodeRuntimeService:
     _registry: dict[str, dict[str, Any]] = {}
     _observed_inactive: set[str] = set()
-    _reserved_console_ports: set[int] = set()
+    _reserved_console_ports: set[tuple[str, int]] = set()
     _console_port_scope = threading.local()
     _loaded = False
     _lock = threading.Lock()
@@ -741,7 +761,7 @@ class NodeRuntimeService:
         if getattr(self._console_port_scope, "ports", None) is not None:
             yield
             return
-        ports: set[int] = set()
+        ports: set[tuple[str, int]] = set()
         self._console_port_scope.ports = ports
         try:
             yield
@@ -793,58 +813,88 @@ class NodeRuntimeService:
             )
 
         iol_record = None
-        if node.get("type") == "qemu":
-            runtime = self._start_qemu_node(lab_data, node)
-        elif node.get("type") == "docker":
-            if _mgmt_access_enabled(node):
-                from app.services.lab_lock import lab_lock, LabLockTimeout
+        mgmt_enabled, mgmt_pos, mgmt_idx = self._resolve_mgmt_nic_config(node)
+        node_type = node.get("type")
+        if node_type in ("qemu", "docker") and mgmt_enabled:
+            self._validate_mgmt_start_conflicts(lab_data, node, mgmt_idx)
+            from app.services.lab_lock import LabLockTimeout, lab_lock
 
-                lock_name = "mgmt-" + hashlib.sha256(lab_id.encode()).hexdigest()
-                try:
-                    with lab_lock(lock_name, self.runtime_dir, timeout_s=60, namespace=False):
-                        self._check_mgmt_address_available(lab_id, node_id)
-                        runtime = self._start_docker_node(lab_data, node)
-                except LabLockTimeout as exc:
-                    raise NodeRuntimeError("Timed out waiting for management address allocation") from exc
-            else:
-                runtime = self._start_docker_node(lab_data, node)
-        elif node.get("type") in ("iol", "iou"):
-            runtime, iol_record = self._start_iol_node(lab_data, node)
-        elif node.get("type") == "dynamips":
-            runtime = self._start_dynamips_node(lab_data, node)
-        else:
-            raise NodeRuntimeError(f"Unsupported node type: {node.get('type')}")
-
-        runtime["quota_cpu"] = quota_cpu
-        runtime["quota_ram"] = quota_ram
-        self._record_transition(lab_id, node_id)
-        with self._lock:
-            self._registry[key] = runtime
-            self._observed_inactive.discard(key)
-        try:
-            self._persist_runtime(runtime)
-        except Exception:
-            if iol_record is not None:
-                if self._rollback_iol_start(iol_record):
-                    self._restore_iol_runtime(lab_id, node_id, saved, persisted=True)
-                    from app.services.runtime.iol import IolLauncher
-
-                    IolLauncher.discard_owned_work(iol_record)
-                else:
-                    self._track_failed_iol_start(runtime)
-            raise
-        if iol_record is not None:
-            from app.services.runtime.iol import IolError, IolLauncher
-
-            work_dir = self._work_dir(lab_id, node_id)
+            lock_name = "mgmt-" + hashlib.sha256(lab_id.encode()).hexdigest()
             try:
-                previous_source = IolLauncher.publish_source(work_dir, iol_record)
-            except IolError as exc:
-                if self._rollback_iol_start(iol_record):
-                    self._restore_iol_runtime(lab_id, node_id, saved, persisted=True)
-                    IolLauncher.discard_owned_work(iol_record)
-                raise NodeRuntimeError("Failed to record the IOL launch source.") from exc
-            self._cleanup_superseded_iol_work(work_dir, previous_source, iol_record)
+                with lab_lock(lock_name, self.runtime_dir, timeout_s=60, namespace=False):
+                    self._check_mgmt_address_available(lab_id, node_id)
+                    if node_type == "qemu":
+                        runtime = self._start_qemu_node(lab_data, node)
+                    else:
+                        runtime = self._start_docker_node(lab_data, node)
+                    runtime["quota_cpu"] = quota_cpu
+                    runtime["quota_ram"] = quota_ram
+                    self._record_transition(lab_id, node_id)
+                    with self._lock:
+                        self._registry[key] = runtime
+                        self._observed_inactive.discard(key)
+                    self._persist_runtime(runtime)
+                    if node_type == "qemu" and runtime.get("mgmt"):
+                        try:
+                            self._sync_mgmt_dnsmasq_locked(
+                                lab_id,
+                                runtime["mgmt"]["bridge_name"],
+                                runtime["mgmt"]["gateway_cidr"],
+                            )
+                        except Exception as exc:
+                            try:
+                                self._stop_qemu_runtime(runtime)
+                            finally:
+                                self._delete_runtime(lab_id, node_id)
+                            if isinstance(exc, host_net.HostNetError):
+                                raise NodeRuntimeError(
+                                    f"Failed to configure management DHCP: {exc}"
+                                ) from exc
+                            raise
+            except LabLockTimeout as exc:
+                raise NodeRuntimeError("Timed out waiting for management address allocation") from exc
+        else:
+            if node_type == "qemu":
+                runtime = self._start_qemu_node(lab_data, node)
+            elif node_type == "docker":
+                runtime = self._start_docker_node(lab_data, node)
+            elif node_type in ("iol", "iou"):
+                runtime, iol_record = self._start_iol_node(lab_data, node)
+            elif node_type == "dynamips":
+                runtime = self._start_dynamips_node(lab_data, node)
+            else:
+                raise NodeRuntimeError(f"Unsupported node type: {node_type}")
+
+            runtime["quota_cpu"] = quota_cpu
+            runtime["quota_ram"] = quota_ram
+            self._record_transition(lab_id, node_id)
+            with self._lock:
+                self._registry[key] = runtime
+                self._observed_inactive.discard(key)
+            try:
+                self._persist_runtime(runtime)
+            except Exception:
+                if iol_record is not None:
+                    if self._rollback_iol_start(iol_record):
+                        self._restore_iol_runtime(lab_id, node_id, saved, persisted=True)
+                        from app.services.runtime.iol import IolLauncher
+
+                        IolLauncher.discard_owned_work(iol_record)
+                    else:
+                        self._track_failed_iol_start(runtime)
+                raise
+            if iol_record is not None:
+                from app.services.runtime.iol import IolError, IolLauncher
+
+                work_dir = self._work_dir(lab_id, node_id)
+                try:
+                    previous_source = IolLauncher.publish_source(work_dir, iol_record)
+                except IolError as exc:
+                    if self._rollback_iol_start(iol_record):
+                        self._restore_iol_runtime(lab_id, node_id, saved, persisted=True)
+                        IolLauncher.discard_owned_work(iol_record)
+                    raise NodeRuntimeError("Failed to record the IOL launch source.") from exc
+                self._cleanup_superseded_iol_work(work_dir, previous_source, iol_record)
 
         # Cadence: schedule live-MAC reads at t=1s/3s/8s after start. No steady-state poll.
         interfaces = node.get("interfaces") or []
@@ -1400,7 +1450,16 @@ class NodeRuntimeService:
             interface_index = int(interface.get("index", 0))
         except (TypeError, ValueError):
             interface_index = 0
-        iface_name = f"eth{interface_index}"
+        mgmt_info = runtime.get("mgmt")
+        if (
+            isinstance(mgmt_info, dict)
+            and runtime.get("mgmt_nic_index") is not None
+            and int(runtime["mgmt_nic_index"]) == interface_index
+            and mgmt_info.get("iface")
+        ):
+            iface_name = str(mgmt_info["iface"])
+        else:
+            iface_name = f"eth{interface_index}"
 
         try:
             live_mac_raw = self._read_iface_mac(pid, iface_name)
@@ -1529,20 +1588,41 @@ class NodeRuntimeService:
         self._record_transition(lab_id, node_id)
         kind = runtime.get("kind")
         stop_options = {"confirm_stopped": True} if confirm_stopped else {}
-        if kind == "qemu":
-            self._stop_qemu_runtime(runtime, **stop_options)
-        elif kind == "docker":
-            self._stop_docker_runtime(runtime, **stop_options)
-        elif kind == "iol":
-            self._stop_iol_runtime(runtime, **stop_options)
-        elif kind == "dynamips":
-            self._stop_dynamips_runtime(runtime, **stop_options)
-        elif confirm_stopped:
-            raise NodeRuntimeError("The node runtime cannot be identified for cleanup.")
+        mgmt_info = runtime.get("mgmt") if isinstance(runtime.get("mgmt"), dict) else None
+        if kind in ("qemu", "docker") and mgmt_info:
+            from app.services.lab_lock import LabLockTimeout, lab_lock
 
-        if kind == "iol" and runtime.get("work_dir") is not None:
-            self._reconcile_iol_runtime_source(self._work_dir(lab_id, node_id), runtime)
-        self._delete_runtime(lab_id, node_id)
+            lock_name = "mgmt-" + hashlib.sha256(lab_id.encode()).hexdigest()
+            try:
+                with lab_lock(lock_name, self.runtime_dir, timeout_s=60, namespace=False):
+                    if kind == "qemu":
+                        self._stop_qemu_runtime(runtime, **stop_options)
+                    else:
+                        self._stop_docker_runtime(runtime, **stop_options)
+                    self._delete_runtime(lab_id, node_id)
+                    if kind == "qemu":
+                        self._sync_mgmt_dnsmasq_locked(
+                            lab_id,
+                            str(mgmt_info.get("bridge_name") or host_net.mgmt_bridge_name(lab_id)),
+                            str(mgmt_info.get("gateway_cidr") or ""),
+                        )
+            except LabLockTimeout as exc:
+                raise NodeRuntimeError("Timed out waiting for management address release") from exc
+        else:
+            if kind == "qemu":
+                self._stop_qemu_runtime(runtime, **stop_options)
+            elif kind == "docker":
+                self._stop_docker_runtime(runtime, **stop_options)
+            elif kind == "iol":
+                self._stop_iol_runtime(runtime, **stop_options)
+            elif kind == "dynamips":
+                self._stop_dynamips_runtime(runtime, **stop_options)
+            elif confirm_stopped:
+                raise NodeRuntimeError("The node runtime cannot be identified for cleanup.")
+
+            if kind == "iol" and runtime.get("work_dir") is not None:
+                self._reconcile_iol_runtime_source(self._work_dir(lab_id, node_id), runtime)
+            self._delete_runtime(lab_id, node_id)
         self._clear_guacamole_connection_passwords(lab_id, node_id)
 
     def capture_iol_snapshot(self, lab_data: dict[str, Any], node_id: int) -> None:
@@ -1612,7 +1692,6 @@ class NodeRuntimeService:
     ) -> None:
         if pid and self._cleanup_process(pid, expected_create_time) is not None:
             raise NodeRuntimeError("The IOL node must be stopped before capturing a snapshot.")
-
     def wipe_node(self, lab_data: dict[str, Any], node_id: int) -> None:
         lab_id = self._lab_id(lab_data)
         entry = self._routed(lab_data, node_id)
@@ -1642,6 +1721,46 @@ class NodeRuntimeService:
             node_id = int(key)
             enriched[key] = self.enrich_node(lab_id, node_id, node)
         return enriched
+
+    @staticmethod
+    def _sanitized_runtime_summary(runtime: dict[str, Any]) -> dict[str, Any]:
+        summary: dict[str, Any] = {}
+        if runtime.get("pid") is not None:
+            summary["pid"] = runtime.get("pid")
+        if runtime.get("ip_addresses") is not None:
+            summary["ip_addresses"] = runtime.get("ip_addresses")
+        raw_mgmt = runtime.get("mgmt")
+        if isinstance(raw_mgmt, dict):
+            mgmt_summary = {
+                key: raw_mgmt[key]
+                for key in ("iface", "bridge_name", "ip", "container_ip")
+                if raw_mgmt.get(key) not in (None, "")
+            }
+            if mgmt_summary:
+                summary["mgmt"] = mgmt_summary
+        raw_forwards = runtime.get("port_forwards")
+        if isinstance(raw_forwards, list):
+            forwards_summary = []
+            for entry in raw_forwards:
+                if not isinstance(entry, dict):
+                    continue
+                forwards_summary.append(
+                    {
+                        key: entry.get(key)
+                        for key in (
+                            "id",
+                            "protocol",
+                            "host_port",
+                            "target_port",
+                            "target_ip",
+                            "interface_index",
+                            "console_role",
+                            "mode",
+                        )
+                    }
+                )
+            summary["port_forwards"] = forwards_summary
+        return summary
 
     def enrich_node(
         self,
@@ -1687,6 +1806,9 @@ class NodeRuntimeService:
         if runtime:
             metrics = self._runtime_metrics(runtime)
             enriched.update(metrics)
+            summary = self._sanitized_runtime_summary(runtime)
+            if summary:
+                enriched["runtime"] = summary
         else:
             enriched.setdefault("cpu_usage", 0)
             enriched.setdefault("ram_usage", 0)
@@ -1694,7 +1816,6 @@ class NodeRuntimeService:
             lab_files = {lab_id: lab_file} if lab_file is not None else None
             enriched["disk_usage"] = self._node_storage_bytes(lab_id, node_id, lab_files)
         return enriched
-
     def runtime_counts(self) -> dict[str, int]:
         counts = {"qemu": 0, "docker": 0, "iol": 0, "dynamips": 0, "vpcs": 0}
         for runtime in list(self._registry.values()):
@@ -1809,13 +1930,12 @@ class NodeRuntimeService:
         runtime = self._runtime_record(lab_id, node_id)
         if not runtime:
             raise NodeRuntimeError(f"Node is not running: {node_id}")
-        if runtime.get("kind") == "docker":
+        if runtime.get("kind") in {"docker", "qemu"}:
             with self._node_lifecycle_lock(lab_id, node_id):
                 runtime = self._runtime_record(lab_id, node_id)
-                if not runtime or runtime.get("kind") != "docker":
+                if not runtime or runtime.get("kind") not in {"docker", "qemu"}:
                     raise NodeRuntimeError(f"Node is not running: {node_id}")
                 runtime = self._ensure_console_proxy(lab_id, node_id, runtime, mode=mode, node_extras=_node_extras(node))
-
         node_name = node.get("name", f"node-{node_id}")
 
         if mode == "second":
@@ -1892,10 +2012,10 @@ class NodeRuntimeService:
                 credentials["password"] = password
             if domain:
                 credentials["domain"] = domain
-            if "password" not in credentials:
+            if "username" not in credentials and "password" not in credentials:
                 desktop_pw = self.platform_rdp_password(lab_data, node_id)
                 if desktop_pw is not None:
-                    credentials.setdefault("username", "lab")
+                    credentials["username"] = "lab"
                     credentials["password"] = desktop_pw
             return credentials
 
@@ -1915,7 +2035,11 @@ class NodeRuntimeService:
                 credentials["username"] = username
             if isinstance(password, str) and password != "":
                 credentials["password"] = password
-            if "password" not in credentials and str(node.get("type") or "").lower() == "docker" and str(node.get("template") or "").lower() == "mgmt-server":
+            if (
+                "password" not in credentials
+                and str(node.get("type") or "").lower() == "docker"
+                and str(node.get("template") or "").lower() == "mgmt-server"
+            ):
                 credentials.setdefault("username", "root")
                 env_pw = ""
                 for entry in extras.get("environment") or []:
@@ -1931,10 +2055,16 @@ class NodeRuntimeService:
         if mode == "telnet":
             username = _extra_str(extras, "telnet_username")
             password = extras.get("telnet_password")
+            username_regex = _extra_str(extras, "telnet_username_regex")
+            password_regex = _extra_str(extras, "telnet_password_regex")
             if username:
                 credentials["username"] = username
             if isinstance(password, str) and password != "":
                 credentials["password"] = password
+            if username_regex:
+                credentials["username-regex"] = username_regex
+            if password_regex:
+                credentials["password-regex"] = password_regex
             return credentials
 
         return credentials
@@ -1979,13 +2109,100 @@ class NodeRuntimeService:
         *,
         node_extras: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Re-spawn a dead console proxy for a running Docker node.
+        """Re-spawn a dead console or port_forwards proxy for a running Docker/QEMU node."""
+        kind = str(runtime.get("kind") or "")
+        forwards = runtime.get("port_forwards")
+        if isinstance(forwards, list) and forwards:
+            role = "second" if mode == "second" else "primary"
+            updated_forwards: list[Any] | None = None
+            role_matched = False
+            role_pid: int | None = None
+            for idx, entry in enumerate(forwards):
+                if not isinstance(entry, dict):
+                    continue
+                entry_role = entry.get("console_role")
+                if entry_role == role:
+                    role_matched = True
+                elif entry_role is not None:
+                    continue
+                if entry.get("mode") != "proxy":
+                    continue
+                proxy_pid = entry.get("proxy_pid")
+                if proxy_pid and host_net.console_proxy_alive(int(proxy_pid)):
+                    continue
+                if kind == "docker":
+                    target_pid = runtime.get("pid")
+                    if not target_pid or not Path(f"/proc/{target_pid}").is_dir():
+                        continue
+                    node_pid = int(target_pid)
+                    watch_pid = None
+                    bind_bridge = None
+                    target_ip = str(entry.get("target_ip") or "127.0.0.1")
+                elif kind == "qemu":
+                    qemu_pid = runtime.get("pid")
+                    bind_bridge = entry.get("bind_bridge")
+                    target_ip = str(entry.get("target_ip") or "")
+                    if not qemu_pid or not bind_bridge or not target_ip or not Path(f"/proc/{qemu_pid}").is_dir():
+                        continue
+                    node_pid = 0
+                    watch_pid = int(qemu_pid)
+                else:
+                    continue
 
-        Checks liveness via /proc. If the container is still up but the proxy
-        died, stops the stale entry, re-spawns, and persists the new PID.
-        ``mode="second"`` targets the secondary console proxy (#268) instead
-        of the primary one. Returns the (possibly updated) runtime dict.
-        """
+                if proxy_pid:
+                    try:
+                        host_net.console_proxy_stop(int(proxy_pid))
+                    except Exception:
+                        pass
+                try:
+                    new_pid = host_net.console_proxy_start(
+                        node_pid=node_pid,
+                        listen_port=int(entry["host_port"]),
+                        target_port=int(entry["target_port"]),
+                        log_id=host_net.console_proxy_log_id(
+                            lab_id, node_id, f"pf-{entry.get('id') or idx}"
+                        ),
+                        protocol=str(entry.get("protocol") or "tcp"),
+                        target_ip=target_ip,
+                        bind_bridge=bind_bridge,
+                        watch_pid=watch_pid,
+                    )
+                except Exception as exc:
+                    _logger.warning(
+                        "%s forward proxy respawn failed for lab=%s node=%s: %s",
+                        mode,
+                        lab_id,
+                        node_id,
+                        exc,
+                    )
+                    continue
+                if updated_forwards is None:
+                    updated_forwards = [dict(item) if isinstance(item, dict) else item for item in forwards]
+                updated_forwards[idx] = {**entry, "proxy_pid": new_pid}
+                if entry_role == role:
+                    role_pid = new_pid
+            if updated_forwards is not None:
+                pid_key = "second_console_proxy_pid" if mode == "second" else "console_proxy_pid"
+                runtime = {
+                    **runtime,
+                    "port_forwards": updated_forwards,
+                    "forward_proxy_pids": [
+                        int(item["proxy_pid"])
+                        for item in updated_forwards
+                        if isinstance(item, dict) and item.get("proxy_pid")
+                    ],
+                }
+                if role_pid is not None:
+                    runtime[pid_key] = role_pid
+                key = self._key(lab_id, node_id)
+                with self._lock:
+                    self._registry[key] = runtime
+                self._persist_runtime(runtime)
+            if role_matched:
+                return runtime
+
+        if kind and kind != "docker":
+            return runtime
         pid_key = "second_console_proxy_pid" if mode == "second" else "console_proxy_pid"
         proxy_pid = runtime.get(pid_key)
         if proxy_pid and host_net.console_proxy_alive(int(proxy_pid)):
@@ -2006,8 +2223,6 @@ class NodeRuntimeService:
         if not container_pid:
             return runtime
 
-        # Verify the container is still alive. Check /proc/{pid} (the directory
-        # itself is always world-accessible); /proc/{pid}/ns/net requires root.
         if not Path(f"/proc/{container_pid}").is_dir():
             return runtime
 
@@ -2222,7 +2437,7 @@ class NodeRuntimeService:
             # status already 0; skipping the cleanup on that path left a dead
             # record in the registry until something happened to probe that node.
             if is_alive is False:
-                cls._discard_inactive_runtime(runtime, settings)
+                await asyncio.to_thread(cls._discard_inactive_runtime, runtime, settings)
 
             if reconciled:
                 try:
@@ -2935,6 +3150,43 @@ class NodeRuntimeService:
         except NodeRuntimeError:
             return None
 
+    @staticmethod
+    def _stop_runtime_proxies(runtime: dict[str, Any]) -> None:
+        seen: set[int] = set()
+        pids: list[int] = []
+        for raw_pid in (
+            runtime.get("second_console_proxy_pid"),
+            runtime.get("console_proxy_pid"),
+            *(runtime.get("forward_proxy_pids") or []),
+        ):
+            if raw_pid is None:
+                continue
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            if pid > 0 and pid not in seen:
+                seen.add(pid)
+                pids.append(pid)
+        for entry in runtime.get("port_forwards") or []:
+            if not isinstance(entry, dict):
+                continue
+            raw_pid = entry.get("proxy_pid")
+            if raw_pid is None:
+                continue
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            if pid > 0 and pid not in seen:
+                seen.add(pid)
+                pids.append(pid)
+        for pid in pids:
+            try:
+                host_net.console_proxy_stop(pid)
+            except Exception:
+                pass
+
     @classmethod
     def _discard_inactive_runtime(cls, runtime: dict[str, Any], settings: Any) -> None:
         """Discard a liveness snapshot only if it still describes the current runtime."""
@@ -2954,6 +3206,12 @@ class NodeRuntimeService:
                 return
             cls._registry.pop(key, None)
             cls._observed_inactive.discard(key)
+        cls._stop_runtime_proxies(runtime)
+        db_url = str(getattr(settings, "GUACAMOLE_DATABASE_URL", "") or "").strip()
+        if db_url:
+            svc = cls.__new__(cls)
+            svc.settings = settings
+            svc._clear_guacamole_connection_passwords(str(lab_id), int(node_id))
 
     def _read_runtime_record(self, state_path: Path, *, require_valid: bool = False) -> dict[str, Any] | None:
         try:
@@ -3072,6 +3330,342 @@ class NodeRuntimeService:
         return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
 
     @staticmethod
+    def _resolve_effective_port_forwards(node: dict[str, Any]) -> list[dict[str, Any]]:
+        """Normalize ``extras.port_forwards`` and synthesize default console forwards."""
+        from app.schemas.node import validate_node_extras
+
+        node_type = str(node.get("type") or "").strip().lower()
+        extras = _node_extras(node)
+        raw_rules = extras.get("port_forwards")
+        if raw_rules is not None:
+            extras_copy = dict(extras)
+            try:
+                validate_node_extras(
+                    extras_copy,
+                    node_type=node_type or "qemu",
+                    ethernet=int(node.get("ethernet", 0) or 0),
+                    second_console=node.get("second_console"),
+                )
+            except ValueError as exc:
+                raise NodeRuntimeError(str(exc)) from exc
+            rules = [dict(r) for r in (extras_copy.get("port_forwards") or [])]
+        else:
+            rules = []
+
+        primary_mode = str(node.get("console") or ("rdp" if node_type == "docker" else "telnet")).strip().lower()
+        second_mode = str(node.get("second_console") or "").strip().lower() or None
+        is_platform_desktop = node_type == "docker" and _platform_desktop_kind(node) is not None
+
+        by_role: dict[str, dict[str, Any]] = {}
+        for idx, rule in enumerate(rules):
+            if not str(rule.get("id") or "").strip():
+                role = rule.get("console_role")
+                rule["id"] = f"console-{role}" if role else f"rule-{idx}"
+            rule["protocol"] = str(rule.get("protocol") or "tcp").strip().lower()
+            rule["host_port"] = int(rule.get("host_port") or 0)
+            rule["target_port"] = int(rule["target_port"])
+            rule["target_ip"] = str(rule.get("target_ip") or "").strip()
+            role = rule.get("console_role")
+            if role in ("primary", "second"):
+                by_role[role] = rule
+
+        for role, mode in (("primary", primary_mode), ("second", second_mode)):
+            if not mode or role in by_role:
+                continue
+            if mode in ("ssh", "http", "https") or (mode == "rdp" and not is_platform_desktop):
+                rules.append(
+                    {
+                        "id": f"console-{role}",
+                        "protocol": "tcp",
+                        "host_port": 0,
+                        "target_port": _DEFAULT_CONSOLE_FORWARD_PORTS[mode],
+                        "interface_index": None,
+                        "target_ip": "",
+                        "console_role": role,
+                    }
+                )
+        return rules
+
+    @staticmethod
+    def _console_mode_for_role(node: dict[str, Any], role: str | None) -> str | None:
+        if role == "primary":
+            node_type = str(node.get("type") or "").strip().lower()
+            return str(node.get("console") or ("rdp" if node_type == "docker" else "telnet")).strip().lower()
+        if role == "second":
+            raw = str(node.get("second_console") or "").strip().lower()
+            return raw or None
+        return None
+
+    @staticmethod
+    def _bridge_ipv4_networks_for_forward(
+        bridge_name: str,
+        *,
+        lab_data: dict[str, Any] | None = None,
+        network_id: int | None = None,
+    ) -> list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address | None]]:
+        nets: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address | None]] = []
+        try:
+            for iface, cidr in host_net.list_ipv4_addrs():
+                if iface != bridge_name:
+                    continue
+                try:
+                    iface_ip = ipaddress.IPv4Interface(cidr)
+                except ValueError:
+                    continue
+                nets.append((iface_ip.network, iface_ip.ip))
+        except host_net.HostNetError:
+            pass
+        if nets:
+            return nets
+        if lab_data and network_id is not None:
+            net_rec = (lab_data.get("networks") or {}).get(str(network_id))
+            if isinstance(net_rec, dict):
+                cfg = net_rec.get("config") or {}
+                if isinstance(cfg, dict) and cfg.get("cidr"):
+                    try:
+                        net = ipaddress.ip_network(str(cfg["cidr"]), strict=False)
+                    except ValueError:
+                        net = None
+                    if isinstance(net, ipaddress.IPv4Network):
+                        gw_str = cfg.get("gateway") or cfg.get("dhcp_server")
+                        gw_ip: ipaddress.IPv4Address | None = None
+                        if gw_str:
+                            try:
+                                gw_ip = ipaddress.IPv4Address(str(gw_str))
+                            except ValueError:
+                                gw_ip = None
+                        if net_rec.get("type") == "nat_cloud" or bool(gw_ip):
+                            nets.append((net, gw_ip))
+        return nets
+
+    @staticmethod
+    def _validate_target_ip_in_bridge_subnets(
+        target_ip: str,
+        subnets: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address | None]],
+        *,
+        bridge_name: str,
+    ) -> str:
+        try:
+            addr = ipaddress.IPv4Address(target_ip.strip())
+        except ValueError as exc:
+            raise NodeRuntimeError(f"Invalid target_ip {target_ip!r}: {exc}") from exc
+        if (
+            addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_unspecified
+            or str(addr) == "255.255.255.255"
+        ):
+            raise NodeRuntimeError(f"Forbidden port_forwards target_ip: {target_ip}")
+        all_bridge_ips = {gw_ip for _net, gw_ip in subnets if gw_ip is not None}
+        if addr in all_bridge_ips:
+            raise NodeRuntimeError(
+                f"port_forwards target_ip {target_ip} cannot be bridge gateway IP {addr}."
+            )
+        for net, _gw_ip in subnets:
+            if addr in net:
+                if net.prefixlen < 31 and (addr == net.network_address or addr == net.broadcast_address):
+                    raise NodeRuntimeError(
+                        f"port_forwards target_ip {target_ip} cannot be network or broadcast address."
+                    )
+                return addr.compressed
+        raise NodeRuntimeError(
+            f"port_forwards target_ip {target_ip} is outside bridge {bridge_name} host subnet."
+        )
+
+    def _plan_qemu_port_forwards(
+        self,
+        *,
+        lab_id: str,
+        node: dict[str, Any],
+        attachments: list[dict[str, Any]],
+        mgmt_info: dict[str, Any] | None,
+        effective_rules: list[dict[str, Any]] | None = None,
+        lab_data: dict[str, Any] | None = None,
+        allocate_ports: bool = True,
+    ) -> list[dict[str, Any]]:
+        rules = effective_rules if effective_rules is not None else self._resolve_effective_port_forwards(node)
+        if not rules:
+            return []
+        node_interfaces = node.get("interfaces") or []
+        attachment_by_index = {int(a["interface_index"]): a for a in attachments}
+        mgmt_enabled, _pos, mgmt_idx = self._resolve_mgmt_nic_config(node)
+        default_iface = mgmt_idx if (mgmt_enabled and mgmt_idx is not None) else 0
+
+        planned_entries: list[dict[str, Any]] = []
+        for rule in rules:
+            proto = str(rule.get("protocol") or "tcp").lower()
+            role = rule.get("console_role")
+            console_mode = self._console_mode_for_role(node, role)
+            raw_idx = rule.get("interface_index")
+            idx = int(raw_idx) if raw_idx is not None else int(default_iface)
+            is_uplink = self._interface_uplink(node_interfaces, idx)
+            is_mgmt = mgmt_enabled and mgmt_idx is not None and idx == mgmt_idx
+
+            if is_uplink and not is_mgmt:
+                mode = "slirp"
+                bind_bridge = None
+                target_ip = str(rule.get("target_ip") or "").strip()
+            elif is_mgmt:
+                mode = "proxy"
+                if not mgmt_info:
+                    raise NodeRuntimeError(
+                        "Port forwarding via out-of-band management requires mgmt runtime metadata."
+                    )
+                bind_bridge = str(mgmt_info.get("bridge_name") or "")
+                if not bind_bridge:
+                    raise NodeRuntimeError("Management bridge is missing for port forwarding.")
+                raw_gw = str(mgmt_info.get("gateway_cidr") or "")
+                raw_mgmt_ip = str(mgmt_info.get("container_ip_cidr") or mgmt_info.get("ip") or "").split("/", 1)[0]
+                explicit_ip = str(rule.get("target_ip") or "").strip()
+                if explicit_ip:
+                    subnets: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address | None]] = []
+                    if raw_gw:
+                        try:
+                            gw_iface = ipaddress.IPv4Interface(raw_gw)
+                            subnets.append((gw_iface.network, gw_iface.ip))
+                        except ValueError:
+                            pass
+                    if not subnets:
+                        subnets = self._bridge_ipv4_networks_for_forward(bind_bridge)
+                    target_ip = self._validate_target_ip_in_bridge_subnets(
+                        explicit_ip, subnets, bridge_name=bind_bridge
+                    )
+                else:
+                    if not raw_mgmt_ip:
+                        raise NodeRuntimeError("Management IP is unavailable for port forwarding.")
+                    target_ip = raw_mgmt_ip
+            elif idx in attachment_by_index:
+                attachment = attachment_by_index[idx]
+                bind_bridge = str(attachment.get("bridge_name") or "")
+                if not re.fullmatch(r"nove[0-9a-f]{4}n\d+", bind_bridge):
+                    raise NodeRuntimeError(
+                        f"Port forwarding on interface {idx} requires an isolated/NAT lab bridge with a host IPv4 subnet (got {bind_bridge!r}), OOB management, or explicit uplink."
+                    )
+                subnets = self._bridge_ipv4_networks_for_forward(
+                    bind_bridge, lab_data=lab_data, network_id=attachment.get("network_id")
+                )
+                if not subnets:
+                    raise NodeRuntimeError(
+                        f"Interface {idx} bridge {bind_bridge} has no host IPv4 subnet; port forwarding requires OOB management, explicit uplink, or a bridge with a host subnet and explicit target_ip."
+                    )
+                explicit_ip = str(rule.get("target_ip") or "").strip()
+                if not explicit_ip:
+                    raise NodeRuntimeError(
+                        f"Port forwarding on bridged interface {idx} ({bind_bridge}) requires an explicit target_ip in the bridge subnet."
+                    )
+                target_ip = self._validate_target_ip_in_bridge_subnets(
+                    explicit_ip, subnets, bridge_name=bind_bridge
+                )
+                mode = "proxy"
+            else:
+                raise NodeRuntimeError(
+                    f"Port forwarding on interface {idx} requires OOB management, explicit uplink=true, or a connected bridge with a host IPv4 subnet and target_ip."
+                )
+
+            planned_entries.append(
+                {
+                    "id": str(rule.get("id") or ""),
+                    "protocol": proto,
+                    "requested_host_port": int(rule.get("host_port") or 0),
+                    "host_port": 0,
+                    "target_port": int(rule["target_port"]),
+                    "interface_index": idx,
+                    "target_ip": target_ip,
+                    "bind_bridge": bind_bridge,
+                    "console_role": role,
+                    "console_mode": console_mode,
+                    "proxy_pid": None,
+                    "mode": mode,
+                }
+            )
+
+        if allocate_ports:
+            for item in planned_entries:
+                if item["requested_host_port"] > 0:
+                    item["host_port"] = self._allocate_forward_port(
+                        item["protocol"],
+                        console_mode=item["console_mode"],
+                        requested_port=item["requested_host_port"],
+                    )
+            for item in planned_entries:
+                if item["requested_host_port"] <= 0:
+                    item["host_port"] = self._allocate_forward_port(
+                        item["protocol"],
+                        console_mode=item["console_mode"],
+                    )
+        else:
+            for item in planned_entries:
+                item["host_port"] = item["requested_host_port"] or int(item["target_port"])
+
+        for item in planned_entries:
+            item.pop("requested_host_port", None)
+            item.pop("console_mode", None)
+        return planned_entries
+
+    def _apply_qemu_vnc_password(
+        self,
+        *,
+        qmp_path: str,
+        password: str,
+        retries: int = 20,
+        delay_s: float = 0.1,
+    ) -> None:
+        last_exc: Exception | None = None
+        for attempt in range(max(1, retries)):
+            try:
+                response = self._qmp_command(
+                    qmp_path,
+                    "set_password",
+                    {"protocol": "vnc", "password": password},
+                )
+                if isinstance(response, dict) and "error" in response:
+                    raise NodeRuntimeError(f"QMP set_password rejected: {response['error']}")
+                return
+            except (NodeRuntimeQMPTimeout, OSError, socket.timeout) as exc:
+                last_exc = exc
+                if attempt + 1 < retries and delay_s > 0:
+                    time.sleep(delay_s)
+            except NodeRuntimeError:
+                raise
+        raise NodeRuntimeError(
+            f"Failed to apply QEMU VNC password via QMP within retry window: {last_exc}"
+        )
+
+    @staticmethod
+    def _terminate_qemu_process_on_rollback(process: Any) -> None:
+        pid = int(process.pid)
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            try:
+                host_net.qemu_process_signal(pid, "term")
+            except Exception:
+                pass
+        try:
+            psutil.Process(pid).wait(timeout=3)
+            return
+        except psutil.NoSuchProcess:
+            return
+        except (psutil.Error, psutil.TimeoutExpired):
+            pass
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            try:
+                host_net.qemu_process_signal(pid, "kill")
+            except Exception:
+                pass
+        try:
+            psutil.Process(pid).wait(timeout=2)
+        except (psutil.Error, psutil.TimeoutExpired):
+            pass
+
+    @staticmethod
     def _qemu_host_mtu(nic_model: str, bridge: str | None) -> int | None:
         """#436: MTU to advertise to a guest NIC on a cross-host network.
 
@@ -3096,13 +3690,11 @@ class NodeRuntimeService:
         attachment_by_index: dict[int, dict[str, Any]],
         second_console_mode: str | None = None,
         second_console_port: int | None = None,
+        port_forwards: list[dict[str, Any]] | None = None,
+        vnc_password_enabled: bool = False,
+        qemu_version: str = "",
     ) -> list[str]:
-        """Assemble the base QEMU argv (before user extra-args merge).
-
-        Variable parts (binary, paths, ports, tap mapping) are supplied by
-        the caller; everything derivable from the node dict is computed here.
-        The caller must apply _merge_qemu_args on the returned list.
-        """
+        """Assemble the base QEMU argv (before user extra-args merge)."""
         node_id = int(node["id"])
         machine, max_nics, _ = self._resolve_qemu_machine(node)
         accel = _qemu_accel()
@@ -3134,10 +3726,6 @@ class NodeRuntimeService:
             cmd += ["-drive", f"file={overlay_path},if=ide,cache=writeback,format=qcow2"]
         else:
             cmd += ["-drive", f"file={overlay_path},if=virtio,cache=writeback,format=qcow2"]
-        # Issue #249: vEOS-class guests run their own hypervisor (KVM-in-KVM).
-        # With extras.nested_virt set, expose the host virt flags instead of
-        # masking vmx/svm off — otherwise the guest data plane never starts
-        # and front-panel interfaces never appear.
         if accel == "kvm":
             cpu_model = (
                 "host" if _extra_bool(extras, "nested_virt") else "host,vmx=off,svm=off"
@@ -3145,30 +3733,46 @@ class NodeRuntimeService:
             cmd += ["-cpu", cpu_model]
         else:
             cmd += ["-cpu", "max"]
-        # Primary console backend (#268): a vnc primary binds the QEMU VNC
-        # display, everything else (telnet and the paired-template serial)
-        # exposes a telnet server on the serial line. Console listeners
-        # always bind the wildcard explicitly on the node's fixed-range
-        # public port (#276) — the HTML5 path (guacd via
-        # host.docker.internal) and native clients (telnet://, vnc://,
-        # #269) share the same surface, so there is no loopback mode to
-        # switch between anymore. VNC lands on the allocated port through
-        # display arithmetic: display = port - 5900, so the TCP listener
-        # sits exactly on console_port (any port >= 5900 works).
-        if console_mode == "vnc":
-            cmd += ["-vnc", f"0.0.0.0:{console_port - 5900}"]
-        else:
-            cmd += ["-serial", f"telnet:0.0.0.0:{console_port},server,nowait"]
-        # Secondary console backend: QEMU keeps the primary backend and adds
-        # a second one — the VNC display coexists with the serial server, and
-        # a telnet secondary becomes serial1 (second ``-serial`` argument).
-        # The same #276 wildcard-on-range-port rule applies to the second
-        # listener.
-        if second_console_mode == "vnc" and second_console_port:
-            cmd += ["-vnc", f"0.0.0.0:{second_console_port - 5900}"]
-        elif second_console_mode == "telnet" and second_console_port:
-            cmd += ["-serial", f"telnet:0.0.0.0:{second_console_port},server,nowait"]
+
+        forward_roles = {
+            str(rule.get("console_role"))
+            for rule in (port_forwards or [])
+            if isinstance(rule, dict) and rule.get("console_role")
+        }
+        major_ver = _parse_qemu_major_version(qemu_binary, qemu_version=qemu_version)
+        vnc_pw_suffix = ""
+        if vnc_password_enabled:
+            vnc_pw_suffix = ",password" if (major_ver is not None and major_ver < 5) else ",password=on"
+
+        if "primary" not in forward_roles and console_mode in ("telnet", "serial", "vnc"):
+            if console_mode == "vnc":
+                cmd += ["-vnc", f"0.0.0.0:{console_port - 5900}{vnc_pw_suffix}"]
+            else:
+                cmd += ["-serial", f"telnet:0.0.0.0:{console_port},server,nowait"]
+        if (
+            "second" not in forward_roles
+            and second_console_mode in ("telnet", "serial", "vnc")
+            and second_console_port
+        ):
+            if second_console_mode == "vnc":
+                cmd += ["-vnc", f"0.0.0.0:{second_console_port - 5900}{vnc_pw_suffix}"]
+            else:
+                cmd += ["-serial", f"telnet:0.0.0.0:{second_console_port},server,nowait"]
         cmd += ["-qmp", f"unix:{qmp_path},server,nowait"]
+
+        mgmt_enabled, mgmt_pos, mgmt_idx = self._resolve_mgmt_nic_config(node)
+        mgmt_tap = host_net.mgmt_tap_name(lab_id, node_id) if mgmt_enabled else None
+
+        slirp_hostfwd_by_idx: dict[int, list[str]] = {}
+        for rule in port_forwards or []:
+            if isinstance(rule, dict) and rule.get("mode") == "slirp":
+                idx = int(rule.get("interface_index", 0))
+                proto = str(rule.get("protocol") or "tcp").lower()
+                host_port = int(rule["host_port"])
+                target_port = int(rule["target_port"])
+                slirp_hostfwd_by_idx.setdefault(idx, []).append(
+                    f"hostfwd={proto}:0.0.0.0:{host_port}-:{target_port}"
+                )
 
         if machine == "q35" and max_nics > 0:
             for i in range(max_nics):
@@ -3176,6 +3780,16 @@ class NodeRuntimeService:
                 cmd += ["-device", f"pcie-root-port,id=rp{i},chassis={slot},slot={slot}"]
 
         for index in range(ethernet_count):
+            if mgmt_enabled and mgmt_idx == index:
+                mgmt_mac = self._mgmt_mac(lab_id, node_id, first_mac, index)
+                device_args = f"{nic_model},netdev=net{index},mac={mgmt_mac}"
+                if machine == "q35" and index < max_nics:
+                    device_args += f",bus=rp{index}"
+                cmd += [
+                    "-netdev", f"tap,id=net{index},ifname={mgmt_tap},script=no,downscript=no",
+                    "-device", device_args,
+                ]
+                continue
             device_args = (
                 f"{nic_model},netdev=net{index},mac={self._mac_for_index(first_mac, index)}"
             )
@@ -3188,18 +3802,12 @@ class NodeRuntimeService:
                 device_args += f",host_mtu={mtu}"
 
             if self._interface_uplink(node_interfaces, index):
-                cmd += ["-netdev", f"user,id=net{index}", "-device", device_args]
+                netdev_arg = f"user,id=net{index}"
+                hostfwds = slirp_hostfwd_by_idx.get(index)
+                if hostfwds:
+                    netdev_arg += "," + ",".join(hostfwds)
+                cmd += ["-netdev", netdev_arg, "-device", device_args]
             else:
-                # Issue #174: every boot ethernet binds to a real TAP at start.
-                # Connected ifaces have the TAP on the target bridge; unconnected
-                # ifaces have the TAP without any master so the e1000 ↔ TAP peer
-                # is permanent and "connect" becomes a host-only op (link_master
-                # + link_up + QMP set_link up=true). Hubport placeholders
-                # orphaned the e1000 peer on netdev_del + netdev_add (see #174).
-                # Issue #175 (M4): defensive lookup. _interface_uplink should
-                # return identical results between the provisioning loop and
-                # here, but a stale node mutation between calls would cause
-                # KeyError mid-spawn — surface it as a typed runtime error.
                 tap = tap_names.get(index)
                 if tap is None:
                     raise NodeRuntimeError(
@@ -3212,6 +3820,16 @@ class NodeRuntimeService:
                     "-device", device_args,
                 ]
 
+        if mgmt_enabled and mgmt_idx is not None and mgmt_idx >= ethernet_count:
+            mgmt_mac = self._mgmt_mac(lab_id, node_id, first_mac, mgmt_idx)
+            device_args = f"{nic_model},netdev=net{mgmt_idx},mac={mgmt_mac}"
+            if machine == "q35" and ethernet_count < max_nics:
+                device_args += f",bus=rp{ethernet_count}"
+            cmd += [
+                "-netdev", f"tap,id=net{mgmt_idx},ifname={mgmt_tap},script=no,downscript=no",
+                "-device", device_args,
+            ]
+
         boot_order = _extra_str(extras, "boot_order")
         if iso_path:
             cmd += ["-cdrom", str(iso_path)]
@@ -3223,13 +3841,11 @@ class NodeRuntimeService:
     def _start_qemu_node(
         self, lab_data: dict[str, Any], node: dict[str, Any]
     ) -> dict[str, Any]:
-        # Issue #175 (C1): hold node mutex for the entire boot path so
-        # a concurrent reconcile/attach/detach cannot race the runtime write.
         lab_id = self._lab_id(lab_data)
         node_id = int(node["id"])
         from app.services.runtime_mutex import runtime_mutex
 
-        with runtime_mutex.acquire_node_sync(lab_id, node_id):
+        with runtime_mutex.acquire_node_sync(lab_id, node_id), self._reserve_console_ports():
             return self._start_qemu_node_locked(lab_data, node, lab_id, node_id)
 
     def _start_qemu_node_locked(
@@ -3239,18 +3855,13 @@ class NodeRuntimeService:
         lab_id: str,
         node_id: int,
     ) -> dict[str, Any]:
-        """Body of :meth:`_start_qemu_node`. Caller holds the per-(lab,
-        node) node-scoped mutex (issue #175 C1).
-        """
+        """Body of :meth:`_start_qemu_node`. Caller holds the per-(lab, node) mutex."""
         extras = _node_extras(node)
         architecture = _extra_str(extras, "architecture") or "x86_64"
         qemu_version = _extra_str(extras, "qemu_version")
         qemu_binary = self._resolve_qemu_binary(architecture, version=qemu_version)
         if not qemu_binary:
             if qemu_version:
-                # #278: the node pins a side-by-side QEMU version that is not
-                # installed on this host — a typed, actionable error instead
-                # of a raw file-not-found or a silent wrong-generation boot.
                 raise NodeRuntimeError(
                     f"QEMU version {qemu_version} is not installed on this host "
                     f"(no binary at {qemu_versions.version_binary(qemu_version, architecture)}). "
@@ -3262,10 +3873,6 @@ class NodeRuntimeService:
             )
         machine, max_nics, hotplug_capable = self._resolve_qemu_machine(node)
 
-        # US-302: per-NIC TAP attachments. Pre-flight every declared
-        # interface's bridge BEFORE we spawn QEMU so a missing bridge
-        # surfaces a typed NodeRuntimeError instead of leaking a half-
-        # started VM. SLIRP is opt-in via per-interface ``extras.uplink``.
         attachments = self._qemu_attachments(lab_data, node)
         self._ensure_attachment_bridges(lab_data, attachments)
 
@@ -3275,27 +3882,15 @@ class NodeRuntimeService:
         iso_path = self._resolve_qemu_iso(node)
         stdout_log = work_dir / "stdout.log"
         stderr_log = work_dir / "stderr.log"
-        console_mode = node.get("console", "telnet")
-        if console_mode == "rdp":
-            raise NodeRuntimeError(
-                "QEMU RDP consoles are not supported. Use VNC or telnet for QEMU nodes; "
-                "RDP is only supported for Docker nodes that publish an RDP service."
-            )
-        console_port = self._allocate_console_port(console_mode)
-        # #268 — optional second console. When the node declares one, QEMU
-        # exposes BOTH backends, so a second port is allocated with the same
-        # helper keyed on the secondary mode.
-        second_console_mode = node.get("second_console") or None
-        second_console_port: int | None = None
-        if second_console_mode:
-            if second_console_mode == "rdp":
-                raise NodeRuntimeError(
-                    "QEMU RDP consoles are not supported. Use VNC or telnet for QEMU nodes; "
-                    "RDP is only supported for Docker nodes that publish an RDP service."
-                )
-            second_console_port = self._allocate_console_port(second_console_mode)
-        accel = _qemu_accel()
 
+        console_mode = node.get("console", "telnet")
+        second_console_mode = node.get("second_console") or None
+        effective_rules = self._resolve_effective_port_forwards(node)
+        forward_roles = {
+            str(rule.get("console_role"))
+            for rule in effective_rules
+            if rule.get("console_role")
+        }
         qmp_socket_path = work_dir / "qmp.sock"
 
         attachment_by_index: dict[int, dict[str, Any]] = {
@@ -3303,22 +3898,72 @@ class NodeRuntimeService:
         }
         ethernet_count = int(node.get("ethernet", 0))
         node_interfaces = node.get("interfaces") or []
+        mgmt_enabled, mgmt_pos, mgmt_idx = self._resolve_mgmt_nic_config(node)
+        first_mac = node.get("firstmac") or extras.get("firstmac")
 
-        # Issue #174: provision a TAP for EVERY non-uplink boot ethernet
-        # before spawning QEMU. Connected ifaces also get attached to their
-        # bridge and brought UP. Unconnected ifaces are left with no master
-        # — the QEMU `set_link up=False` post-spawn keeps the guest carrier
-        # down. This makes the e1000 ↔ TAP peer permanent so "connect" is a
-        # host-only op (no QMP netdev swap needed).
+        mgmt_runtime: dict[str, Any] | None = None
+        mgmt_tap: str | None = None
+        mgmt_mac: str | None = None
+        if mgmt_enabled and mgmt_idx is not None:
+            mgmt_runtime = self._ensure_lab_mgmt_bridge(lab_id, node_id, lab_data)
+            mgmt_tap = host_net.mgmt_tap_name(lab_id, node_id)
+            mgmt_mac = self._mgmt_mac(lab_id, node_id, first_mac, mgmt_idx)
+
+        planned_forwards = self._plan_qemu_port_forwards(
+            lab_id=lab_id,
+            node=node,
+            attachments=attachments,
+            mgmt_info=mgmt_runtime,
+            effective_rules=effective_rules,
+            lab_data=lab_data,
+            allocate_ports=True,
+        )
+        forward_by_role = {
+            str(item["console_role"]): item
+            for item in planned_forwards
+            if item.get("console_role")
+        }
+        if "primary" in forward_by_role:
+            console_port = int(forward_by_role["primary"]["host_port"])
+        else:
+            console_port = self._allocate_console_port(console_mode)
+        second_console_port: int | None = None
+        if second_console_mode:
+            if "second" in forward_by_role:
+                second_console_port = int(forward_by_role["second"]["host_port"])
+            else:
+                second_console_port = self._allocate_console_port(second_console_mode)
+
+        native_vnc = (
+            (console_mode == "vnc" and "primary" not in forward_roles)
+            or (second_console_mode == "vnc" and "second" not in forward_roles)
+        )
+        vnc_password_raw = extras.get("vnc_password")
+        vnc_password = (
+            vnc_password_raw
+            if isinstance(vnc_password_raw, str) and vnc_password_raw != ""
+            else ""
+        )
+        vnc_password_enabled = bool(native_vnc and vnc_password)
+
         provisioned_taps: list[str] = []
         # #438: a TAP found already present survived an earlier run and may
         # still carry the shaping of a link that is gone since.
         reused_taps: set[int] = set()
         try:
             tap_names: dict[int, str] = {}
+            if mgmt_enabled and mgmt_tap and mgmt_runtime:
+                if not host_net.tap_exists(mgmt_tap):
+                    host_net.tap_add(mgmt_tap)
+                    provisioned_taps.append(mgmt_tap)
+                host_net.link_master_any(mgmt_tap, mgmt_runtime["bridge_name"])
+                host_net.link_up(mgmt_tap)
+
             for index in range(ethernet_count):
+                if mgmt_enabled and mgmt_idx == index:
+                    continue
                 if self._interface_uplink(node_interfaces, index):
-                    continue  # SLIRP user netdev, no TAP
+                    continue
                 tap = host_net.tap_name(lab_id, node_id, index)
                 if not host_net.tap_exists(tap):
                     host_net.tap_add(tap)
@@ -3334,10 +3979,6 @@ class NodeRuntimeService:
                     )
                     host_net.link_up(tap)
                 else:
-                    # Issue #174: ensure unconnected boot TAPs do not
-                    # inherit a stale bridge membership from a previous
-                    # run (e.g. links were deleted while the node was
-                    # stopped, or pre-#174 detach left orphans). Idempotent.
                     try:
                         host_net.link_set_nomaster(tap)
                     except host_net.HostNetError:
@@ -3372,6 +4013,9 @@ class NodeRuntimeService:
             attachment_by_index=attachment_by_index,
             second_console_mode=second_console_mode,
             second_console_port=second_console_port,
+            port_forwards=planned_forwards,
+            vnc_password_enabled=vnc_password_enabled,
+            qemu_version=qemu_version,
         )
         # Compute the NIC indices whose guest carrier starts OFF for the
         # post-spawn QMP set_link calls. Issue #174: every non-uplink iface
@@ -3379,23 +4023,30 @@ class NodeRuntimeService:
         # network) — not by tap_names. #438: a connected NIC whose link
         # control holds its carrier down starts off as well.
         held_down = lab_link_runtime.held_down_interfaces(lab_data, node_id)
-        unconnected_nic_indices = [
-            i for i in range(ethernet_count)
-            if not self._interface_uplink(node_interfaces, i)
-            and (i not in attachment_by_index or i in held_down)
-        ]
+        unconnected_nic_indices = self._unconnected_boot_nic_indices(
+            ethernet_count=ethernet_count,
+            node_interfaces=node_interfaces,
+            attachment_by_index=attachment_by_index,
+            mgmt_nic_index=mgmt_idx if mgmt_enabled else None,
+            held_down=held_down,
+        )
         # US-301: in-flight slot reservations for hot-plug race-window only
         # (between slot-pick and device_add visibility in query-pci).
         # Boot-time occupancy is detected live via query-pci; pre-seeding
         # this list would mark every slot occupied and block all hot-adds.
         allocated_slots: list[int] = []
-
+        if (
+            mgmt_enabled
+            and mgmt_idx is not None
+            and mgmt_idx >= ethernet_count
+            and machine == "q35"
+            and ethernet_count < max_nics
+        ):
+            allocated_slots.append(ethernet_count)
         extra_args = _extra_str(extras, "qemu_options")
         try:
             cmd = _merge_qemu_args(cmd, extra_args)
         except ValueError as exc:
-            # Sweep TAPs we already created so the lab does not leak
-            # kernel objects when arg parsing rejects the launch.
             for tap in provisioned_taps:
                 host_net.try_link_del(tap)
             raise NodeRuntimeError(f"Invalid qemu_options: {exc}") from exc
@@ -3424,10 +4075,6 @@ class NodeRuntimeService:
 
         process_info = psutil.Process(process.pid)
 
-        # Pin the carrier OFF on every unconnected NIC index. QMP may
-        # not be bound the very first ms after spawn, so we retry each
-        # call once on transport failure. Best-effort: if QMP still
-        # rejects, the next ``ensure_lab_bridges`` reconcile catches it.
         if unconnected_nic_indices:
             qmp_path = str(qmp_socket_path)
             for unconnected_index in unconnected_nic_indices:
@@ -3439,24 +4086,71 @@ class NodeRuntimeService:
                     except Exception:  # noqa: BLE001 — best-effort
                         if attempt == 0:
                             time.sleep(0.1)
-                        # else: give up, reconcile will retry.
 
-        # US-201/US-203: register the PID into the runtime registry. On
-        # registry failure we kill the QEMU process and sweep the TAPs to
-        # keep the rollback symmetric with the docker start path
-        # (``_start_docker_node`` step 4).
         try:
             runtime_pids.register(process.pid, "qemu", lab_id, node_id)
         except Exception as exc:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            self._terminate_qemu_process_on_rollback(process)
             for tap in provisioned_taps:
                 host_net.try_link_del(tap)
             raise NodeRuntimeError(
                 f"Failed to register QEMU PID in runtime registry: {exc}"
             ) from exc
+
+        forward_proxy_pids: list[int] = []
+        try:
+            if vnc_password_enabled:
+                self._apply_qemu_vnc_password(
+                    qmp_path=str(qmp_socket_path),
+                    password=vnc_password,
+                )
+            for idx, entry in enumerate(planned_forwards):
+                if entry.get("mode") != "proxy":
+                    continue
+                proxy_pid = host_net.console_proxy_start(
+                    node_pid=0,
+                    listen_port=int(entry["host_port"]),
+                    target_port=int(entry["target_port"]),
+                    log_id=host_net.console_proxy_log_id(
+                        lab_id, node_id, f"pf-{entry.get('id') or idx}"
+                    ),
+                    protocol=str(entry["protocol"]),
+                    target_ip=str(entry["target_ip"]),
+                    bind_bridge=str(entry["bind_bridge"]),
+                    watch_pid=int(process.pid),
+                )
+                entry["proxy_pid"] = proxy_pid
+                if proxy_pid:
+                    forward_proxy_pids.append(int(proxy_pid))
+        except Exception as exc:
+            for proxy_pid in forward_proxy_pids:
+                try:
+                    host_net.console_proxy_stop(proxy_pid)
+                except Exception:
+                    pass
+            self._terminate_qemu_process_on_rollback(process)
+            for tap in provisioned_taps:
+                host_net.try_link_del(tap)
+            self._unregister_pid(process.pid)
+            if isinstance(exc, NodeRuntimeError):
+                raise
+            raise NodeRuntimeError(f"QEMU port forward/VNC setup failed: {exc}") from exc
+
+        forward_by_role = {
+            str(item["console_role"]): item
+            for item in planned_forwards
+            if item.get("console_role")
+        }
+        console_proxy_pid = (
+            forward_by_role["primary"].get("proxy_pid")
+            if "primary" in forward_by_role
+            else None
+        )
+        second_console_proxy_pid = (
+            forward_by_role["second"].get("proxy_pid")
+            if "second" in forward_by_role
+            else None
+        )
 
         return {
             "lab_id": lab_id,
@@ -3465,8 +4159,12 @@ class NodeRuntimeService:
             "name": node.get("name"),
             "console": console_mode,
             "console_port": console_port,
+            "console_proxy_pid": console_proxy_pid,
             "second_console": second_console_mode,
             "second_console_port": second_console_port,
+            "second_console_proxy_pid": second_console_proxy_pid,
+            "port_forwards": planned_forwards,
+            "forward_proxy_pids": forward_proxy_pids,
             "pid": process.pid,
             "pid_create_time": process_info.create_time(),
             "overlay_path": str(overlay_path),
@@ -3477,20 +4175,35 @@ class NodeRuntimeService:
             "qmp_socket": str(qmp_socket_path),
             "command": cmd,
             "machine": machine,
-            # #278: what actually launched, for introspection/debugging.
             "qemu_binary": qemu_binary,
             "qemu_version": qemu_version or qemu_versions.default_version(),
             "max_nics": max_nics,
             "boot_ethernet": ethernet_count,
             "hotplug_capable": hotplug_capable,
             "allocated_slots": allocated_slots,
+            "mgmt_nic_index": mgmt_idx if mgmt_enabled else None,
+            "mgmt_tap_name": mgmt_tap,
+            "mgmt": (
+                {
+                    "iface": f"net{mgmt_idx}",
+                    "bridge": mgmt_runtime["bridge_name"],
+                    "bridge_name": mgmt_runtime["bridge_name"],
+                    "gateway_cidr": mgmt_runtime["gateway_cidr"],
+                    "ip": mgmt_runtime["container_ip_cidr"].split("/", 1)[0],
+                    "cidr": mgmt_runtime["container_ip_cidr"],
+                    "mac": mgmt_mac,
+                    "tap_name": mgmt_tap,
+                }
+                if mgmt_runtime and mgmt_enabled and mgmt_idx is not None
+                else None
+            ),
             # #438: TAPs left with a netem qdisc, so a later attach clears it.
             "shaped_taps": shaped_taps,
             # Issue #174: stop-time sweep needs every boot TAP, even those
             # we did not create this start (e.g. orphans recovered from a
             # prior run). ``tap_names.values()`` contains all of them;
             # ``provisioned_taps`` only newly-created.
-            "tap_names": list(tap_names.values()),
+            "tap_names": list(tap_names.values()) + ([mgmt_tap] if mgmt_tap else []),
             "interface_attachments": [
                 {
                     "interface_index": a["interface_index"],
@@ -3502,7 +4215,6 @@ class NodeRuntimeService:
             ],
             "started_at": time.time(),
         }
-
     def qemu_command_preview(
         self, lab_data: dict[str, Any], node_id: int
     ) -> dict[str, Any]:
@@ -3550,27 +4262,71 @@ class NodeRuntimeService:
             int(a["interface_index"]): a for a in attachments
         }
         node_interfaces = node.get("interfaces") or []
-        # Issue #174: every non-uplink boot iface uses a TAP (connected or not).
+        mgmt_enabled, _pos, mgmt_idx = self._resolve_mgmt_nic_config(node)
         tap_names = {
             index: host_net.tap_name(lab_id, node_id, index)
             for index in range(ethernet_count)
             if not self._interface_uplink(node_interfaces, index)
+            and not (mgmt_enabled and mgmt_idx == index)
         }
-
+        effective_rules = self._resolve_effective_port_forwards(node)
+        preview_forwards: list[dict[str, Any]] = []
+        for rule in effective_rules:
+            raw_idx = rule.get("interface_index")
+            eff_idx = (
+                int(raw_idx)
+                if raw_idx is not None
+                else (mgmt_idx if mgmt_enabled and mgmt_idx is not None else 0)
+            )
+            is_mgmt_iface = mgmt_enabled and mgmt_idx is not None and eff_idx == mgmt_idx
+            mode = "slirp" if (self._interface_uplink(node_interfaces, eff_idx) and not is_mgmt_iface) else "proxy"
+            role = rule.get("console_role")
+            role_mode = self._console_mode_for_role(node, role)
+            requested_host = int(rule.get("host_port") or 0)
+            placeholder_host = (
+                requested_host
+                if requested_host > 0
+                else (_console_port_range(role_mode)[0] if role_mode else _port_forward_range()[0])
+            )
+            preview_forwards.append(
+                {
+                    **rule,
+                    "mode": mode,
+                    "host_port": placeholder_host,
+                    "interface_index": eff_idx,
+                }
+            )
+        preview_roles = {
+            str(r.get("console_role"))
+            for r in preview_forwards
+            if r.get("console_role")
+        }
+        preview_console = str(node.get("console") or "telnet")
+        preview_second = node.get("second_console") or None
+        preview_vnc_pw = bool(
+            (
+                (preview_console == "vnc" and "primary" not in preview_roles)
+                or (preview_second == "vnc" and "second" not in preview_roles)
+            )
+            and isinstance(extras.get("vnc_password"), str)
+            and extras.get("vnc_password") != ""
+        )
         cmd = self._build_qemu_base_cmd(
             node=node,
             extras=extras,
             lab_id=lab_id,
             qemu_binary=qemu_binary,
-            console_port=5900,           # placeholder: VNC display :0, serial ::5900
+            console_port=5900,
             overlay_path="<work-dir>/overlay.qcow2",
             qmp_path="<work-dir>/qmp.sock",
             tap_names=tap_names,
             attachment_by_index=attachment_by_index,
-            second_console_mode=node.get("second_console") or None,
-            second_console_port=5901 if node.get("second_console") else None,
+            second_console_mode=preview_second,
+            second_console_port=5901 if preview_second else None,
+            port_forwards=preview_forwards,
+            vnc_password_enabled=preview_vnc_pw,
+            qemu_version=qemu_version,
         )
-
         extra_args = _extra_str(extras, "qemu_options")
         try:
             merged_cmd = _merge_qemu_args(cmd, extra_args)
@@ -3787,6 +4543,11 @@ class NodeRuntimeService:
                 if network_id:
                     link_map[interface_index] = network_id
 
+        mgmt_enabled, _mgmt_pos, mgmt_idx = (
+            self._resolve_mgmt_nic_config(node)
+            if node.get("type") == "qemu"
+            else (False, "last", None)
+        )
         attachments: list[dict[str, Any]] = []
         seen_indices: set[int] = set()
         interfaces = node.get("interfaces") or []
@@ -3795,6 +4556,8 @@ class NodeRuntimeService:
             if not isinstance(interface, dict):
                 continue
             interface_index = int(interface.get("index", index))
+            if mgmt_enabled and mgmt_idx is not None and interface_index == mgmt_idx:
+                continue
             if interface_index in seen_indices:
                 continue
             network_id = int(interface.get("network_id") or 0)
@@ -3827,6 +4590,8 @@ class NodeRuntimeService:
         # driven by ``ethernet`` and these still need a TAP.
         for interface_index, network_id in link_map.items():
             if interface_index in seen_indices:
+                continue
+            if mgmt_enabled and mgmt_idx is not None and interface_index == mgmt_idx:
                 continue
             if interface_index >= ethernet_count:
                 continue
@@ -3937,31 +4702,89 @@ class NodeRuntimeService:
         Docker plays NO role in networking — no ``docker network create``,
         no ``docker network connect``, no ``--network-alias``.
         """
+        with self._reserve_console_ports():
+            return self._start_docker_node_reserved(lab_data, node)
+
+    def _plan_docker_port_forwards(
+        self, node: dict[str, Any], effective_rules: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        planned_forwards: list[dict[str, Any]] = []
+        for rule in effective_rules:
+            proto = str(rule.get("protocol") or "tcp").lower()
+            role = rule.get("console_role")
+            role_mode = self._console_mode_for_role(node, role)
+            planned_forwards.append(
+                {
+                    "id": str(rule.get("id") or ""),
+                    "protocol": proto,
+                    "requested_host_port": int(rule.get("host_port") or 0),
+                    "host_port": 0,
+                    "target_port": int(rule["target_port"]),
+                    "interface_index": rule.get("interface_index"),
+                    "target_ip": str(rule.get("target_ip") or "").strip() or "127.0.0.1",
+                    "bind_bridge": None,
+                    "console_role": role,
+                    "console_mode": role_mode,
+                    "proxy_pid": None,
+                    "mode": "proxy",
+                }
+            )
+        for item in planned_forwards:
+            if item["requested_host_port"] > 0:
+                item["host_port"] = self._allocate_forward_port(
+                    item["protocol"],
+                    console_mode=item["console_mode"],
+                    requested_port=item["requested_host_port"],
+                )
+        for item in planned_forwards:
+            if item["requested_host_port"] <= 0:
+                item["host_port"] = self._allocate_forward_port(
+                    item["protocol"],
+                    console_mode=item["console_mode"],
+                )
+        for item in planned_forwards:
+            item.pop("requested_host_port", None)
+            item.pop("console_mode", None)
+        return planned_forwards
+
+    def _start_docker_node_reserved(self, lab_data: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
         docker_binary = self._resolve_binary("docker")
         if not docker_binary:
             raise NodeRuntimeError("Docker binary not found")
 
         lab_id = self._lab_id(lab_data)
+        node_id = int(node["id"])
         console_mode = node.get("console", "rdp")
-        console_port = self._allocate_console_port(console_mode)
+        second_console_mode = node.get("second_console") or None
         container_name = self._container_name(lab_id, node["id"])
         network_specs = self._docker_network_specs(lab_data, node)
         extras = _node_extras(node)
         persist_paths = _docker_persist_paths(extras)
-        mgmt_enabled = _mgmt_access_enabled(node)
-        container_console_port = self._docker_container_console_port(console_mode, extras)
-        # Optional second console (#268): publish and proxy a second host port
-        # into the container's secondary console service, mirroring the
-        # primary mapping.
-        second_console_mode = node.get("second_console") or None
+
+        effective_rules = self._resolve_effective_port_forwards(node)
+        planned_forwards = self._plan_docker_port_forwards(node, effective_rules)
+        forward_by_role = {
+            str(item["console_role"]): item
+            for item in planned_forwards
+            if item.get("console_role")
+        }
+        if "primary" in forward_by_role:
+            console_port = int(forward_by_role["primary"]["host_port"])
+            container_console_port = None
+        else:
+            console_port = self._allocate_console_port(console_mode)
+            container_console_port = self._docker_container_console_port(console_mode, extras)
         second_console_port: int | None = None
         second_container_console_port: int | None = None
         if second_console_mode:
-            second_console_port = self._allocate_console_port(second_console_mode)
-            second_container_console_port = self._docker_container_console_port(
-                second_console_mode, extras
-            )
-        node_id = int(node["id"])
+            if "second" in forward_by_role:
+                second_console_port = int(forward_by_role["second"]["host_port"])
+                second_container_console_port = None
+            else:
+                second_console_port = self._allocate_console_port(second_console_mode)
+                second_container_console_port = self._docker_container_console_port(
+                    second_console_mode, extras
+                )
 
         # ----- Step 1: pre-flight bridge presence check ---------------------
         # Every declared network must have its bridge present on the host
@@ -3972,18 +4795,14 @@ class NodeRuntimeService:
         self._ensure_attachment_bridges(lab_data, attachments)
 
         # ----- Step 1b: per-lab mgmt bridge ensure (#287) ------------------
-        # Opt-in via node extras ``mgmt_access``.  Runs before ``docker run``
-        # so a bridge/subnet failure surfaces while there is no container to
-        # roll back.  Yields the node's static mgmt0 address.
         mgmt_runtime: dict[str, Any] | None = None
-        if mgmt_enabled:
-            mgmt_runtime = self._ensure_docker_mgmt_bridge(lab_id, node_id, lab_data)
+        mgmt_iface_name: str | None = None
+        _mgmt_enabled, _mgmt_pos, mgmt_idx = self._resolve_mgmt_nic_config(node)
+        if _mgmt_enabled and mgmt_idx is not None:
+            mgmt_runtime = self._ensure_lab_mgmt_bridge(lab_id, node_id, lab_data)
+            ethernet_count = int(node.get("ethernet", 0) or 0)
+            mgmt_iface_name = "mgmt0" if mgmt_idx >= ethernet_count else f"eth{mgmt_idx}"
 
-        # ----- Build the docker run command (no networking flags) ----------
-        # No ``--rm``: it conflicts with ``--restart`` (docker rejects with
-        # "conflicting options: cannot specify both --restart and --rm"),
-        # and stop_node already runs ``docker rm -f`` so the auto-delete
-        # behavior was redundant anyway.
         cmd = [
             docker_binary,
             "--host",
@@ -4001,11 +4820,11 @@ class NodeRuntimeService:
             "--network",
             "none",
             "--privileged",
-            "-p",
-            f"{console_port}:{container_console_port}",
         ]
-        if second_console_port and second_container_console_port:
-            cmd += ["-p", f"{second_console_port}:{second_container_console_port}"]
+        if not planned_forwards:
+            cmd += ["-p", f"{console_port}:{container_console_port}"]
+            if second_console_port and second_container_console_port:
+                cmd += ["-p", f"{second_console_port}:{second_container_console_port}"]
 
         restart_policy = _extra_str(extras, "restart_policy")
         if restart_policy and restart_policy != "no":
@@ -4015,8 +4834,6 @@ class NodeRuntimeService:
 
         console_modes = {console_mode, second_console_mode}
         if _platform_desktop_kind(node) == "browser" and "rdp" in console_modes and "vnc" not in console_modes:
-            # An unexposed VNC display would start a second Firefox and can
-            # crowd out the RDP session at the template's 1 GiB memory limit.
             cmd += ["-e", "NOVA_VE_BROWSER_VNC=0"]
 
         for entry in extras.get("environment") or []:
@@ -4077,7 +4894,6 @@ class NodeRuntimeService:
         # ----- Step 3: resolve PID via docker inspect ----------------------
         pid = self._docker_container_pid(docker_binary, container_name)
         if not pid:
-            # Container started but we cannot find its PID — bail and clean.
             self._docker_force_remove(docker_binary, container_name)
             raise NodeRuntimeError(
                 "Could not resolve container PID via docker inspect; "
@@ -4088,9 +4904,6 @@ class NodeRuntimeService:
         try:
             pid_create_time = psutil.Process(pid).create_time()
         except psutil.Error:
-            # PID resolved but psutil cannot see it (privilege boundary in
-            # rootless docker). The helper still authorizes via the registry,
-            # so we keep the pid but skip the create_time fingerprint.
             pid_create_time = None
 
         # ----- Step 4: register PID BEFORE any helper-verb call ------------
@@ -4113,12 +4926,7 @@ class NodeRuntimeService:
                     attachment=attachment,
                     provisioned_host_ends=provisioned_host_ends,
                 )
-            # ----- Step 5b: opt-in mgmt0 attach (#287) ---------------------
-            # Same helper-verb sequence as lab interfaces, onto the per-lab
-            # mgmt bridge with a host-assigned static address.  The mgmt
-            # host end joins ``provisioned_host_ends`` so the rollback sweep
-            # and the stop-path ``veth_host_ends`` loop cover it unchanged.
-            if mgmt_runtime:
+            if mgmt_runtime and mgmt_iface_name:
                 self._attach_docker_mgmt_initial(
                     lab_id=lab_id,
                     node_id=node_id,
@@ -4126,9 +4934,9 @@ class NodeRuntimeService:
                     bridge_name=mgmt_runtime["bridge_name"],
                     container_ip_cidr=mgmt_runtime["container_ip_cidr"],
                     provisioned_host_ends=provisioned_host_ends,
+                    iface_name=mgmt_iface_name,
                 )
         except Exception:
-            # ----- Step 6: rollback on partial veth setup -----------------
             for host_end in provisioned_host_ends:
                 host_net.try_link_del(host_end)
             self._docker_force_remove(docker_binary, container_name)
@@ -4138,44 +4946,74 @@ class NodeRuntimeService:
                 pass
             raise
 
-        # ----- Step 7: console TCP forwarder -------------------------------
-        # docker run --network=none never spawns docker-proxy, so the
-        # advertised host port for the console (-p HOST:CONTAINER above) is
-        # unreachable.  Splice the host port into the container's netns via
-        # the privileged helper.  Best-effort: a missing/failed proxy still
-        # leaves the container usable for non-console operations.
+        # ----- Step 7: console & port_forwards setns proxies ---------------
         console_proxy_pid: int | None = None
-        try:
-            console_proxy_pid = host_net.console_proxy_start(
-                node_pid=pid,
-                listen_port=int(console_port),
-                target_port=int(container_console_port),
-                log_id=host_net.console_proxy_log_id(lab_id, node_id),
-            )
-        except Exception as exc:
-            _logger.warning(
-                "console proxy failed to start for lab=%s node=%s: %s",
-                lab_id,
-                node_id,
-                exc,
-            )
-
         second_console_proxy_pid: int | None = None
-        if second_console_mode and second_console_port:
+        forward_proxy_pids: list[int] = []
+        if planned_forwards:
             try:
-                second_console_proxy_pid = host_net.console_proxy_start(
+                for idx, entry in enumerate(planned_forwards):
+                    proxy_pid = host_net.console_proxy_start(
+                        node_pid=pid,
+                        listen_port=int(entry["host_port"]),
+                        target_port=int(entry["target_port"]),
+                        log_id=host_net.console_proxy_log_id(
+                            lab_id, node_id, f"pf-{entry.get('id') or idx}"
+                        ),
+                        protocol=str(entry["protocol"]),
+                        target_ip=str(entry["target_ip"]),
+                    )
+                    entry["proxy_pid"] = proxy_pid
+                    if proxy_pid:
+                        forward_proxy_pids.append(int(proxy_pid))
+            except Exception as exc:
+                for fp_pid in forward_proxy_pids:
+                    try:
+                        host_net.console_proxy_stop(fp_pid)
+                    except Exception:
+                        pass
+                for host_end in provisioned_host_ends:
+                    host_net.try_link_del(host_end)
+                self._docker_force_remove(docker_binary, container_name)
+                self._unregister_pid(pid)
+                raise NodeRuntimeError(f"Failed to start Docker port_forwards proxy: {exc}") from exc
+
+        if "primary" in forward_by_role:
+            console_proxy_pid = forward_by_role["primary"].get("proxy_pid")
+        else:
+            try:
+                console_proxy_pid = host_net.console_proxy_start(
                     node_pid=pid,
-                    listen_port=int(second_console_port),
-                    target_port=int(second_container_console_port),
-                    log_id=host_net.console_proxy_log_id(lab_id, node_id, "second"),
+                    listen_port=int(console_port),
+                    target_port=int(container_console_port),
+                    log_id=host_net.console_proxy_log_id(lab_id, node_id),
                 )
             except Exception as exc:
                 _logger.warning(
-                    "secondary console proxy failed to start for lab=%s node=%s: %s",
+                    "console proxy failed to start for lab=%s node=%s: %s",
                     lab_id,
                     node_id,
                     exc,
                 )
+
+        if second_console_mode and second_console_port:
+            if "second" in forward_by_role:
+                second_console_proxy_pid = forward_by_role["second"].get("proxy_pid")
+            else:
+                try:
+                    second_console_proxy_pid = host_net.console_proxy_start(
+                        node_pid=pid,
+                        listen_port=int(second_console_port),
+                        target_port=int(second_container_console_port),
+                        log_id=host_net.console_proxy_log_id(lab_id, node_id, "second"),
+                    )
+                except Exception as exc:
+                    _logger.warning(
+                        "secondary console proxy failed to start for lab=%s node=%s: %s",
+                        lab_id,
+                        node_id,
+                        exc,
+                    )
 
         work_dir = self._work_dir(lab_id, node_id)
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -4189,6 +5027,8 @@ class NodeRuntimeService:
             "second_console": second_console_mode,
             "second_console_port": second_console_port,
             "second_console_proxy_pid": second_console_proxy_pid,
+            "port_forwards": planned_forwards,
+            "forward_proxy_pids": forward_proxy_pids,
             "container_name": container_name,
             "container_id": result.stdout.strip(),
             "pid": pid,
@@ -4198,9 +5038,6 @@ class NodeRuntimeService:
             "stdout_log": str(work_dir / "stdout.log"),
             "stderr_log": str(work_dir / "stderr.log"),
             "command": cmd,
-            # network_names retained for backwards compatibility with
-            # existing readers (live-MAC, log readers); no Docker network
-            # actually exists post-US-203.
             "network_names": [spec["name"] for spec in network_specs],
             "veth_host_ends": list(provisioned_host_ends),
             "interface_attachments": [
@@ -4214,10 +5051,10 @@ class NodeRuntimeService:
                 }
                 for a in attachments
             ],
-            # US-287: opt-in management attachment (None when not opted in).
+            "mgmt_nic_index": mgmt_idx if mgmt_runtime else None,
             "mgmt": (
                 {
-                    "iface": "mgmt0",
+                    "iface": mgmt_iface_name or "mgmt0",
                     "bridge_name": mgmt_runtime["bridge_name"],
                     "gateway_cidr": mgmt_runtime["gateway_cidr"],
                     "container_ip": mgmt_runtime["container_ip_cidr"],
@@ -4278,33 +5115,131 @@ class NodeRuntimeService:
     # US-287: opt-in per-lab management attachment (mgmt0)
     # ------------------------------------------------------------------
 
-    def _ensure_docker_mgmt_bridge(
+    @staticmethod
+    def _resolve_mgmt_nic_config(node: dict[str, Any]) -> tuple[bool, str, int | None]:
+        """Resolve ``(enabled, position, target_index)`` for OOB management."""
+        if not _mgmt_access_enabled(node):
+            return False, "last", None
+        extras = _node_extras(node)
+        ethernet = int(node.get("ethernet", 0) or 0)
+        pos = _extra_str(extras, "mgmt_nic_position", "last").lower() or "last"
+        if pos not in ("last", "first", "manual"):
+            raise NodeRuntimeError(f"Invalid mgmt_nic_position: {pos}")
+        if pos == "last":
+            return True, "last", ethernet
+        if pos == "first":
+            if ethernet == 0:
+                raise NodeRuntimeError("mgmt_nic_position='first' cannot be used when ethernet is 0.")
+            return True, "first", 0
+        raw_idx = extras.get("mgmt_nic_index")
+        if raw_idx is None or raw_idx == "" or isinstance(raw_idx, (bool, float)):
+            raise NodeRuntimeError("mgmt_nic_index is required when mgmt_nic_position='manual'.")
+        try:
+            idx = int(str(raw_idx).strip())
+        except (TypeError, ValueError) as exc:
+            raise NodeRuntimeError("Invalid mgmt_nic_index.") from exc
+        if idx < 0 or idx > ethernet:
+            raise NodeRuntimeError(f"mgmt_nic_index must be between 0 and {ethernet}.")
+        return True, "manual", idx
+
+    @staticmethod
+    def _validate_mgmt_start_conflicts(
+        lab_data: dict[str, Any], node: dict[str, Any], mgmt_idx: int | None
+    ) -> None:
+        if mgmt_idx is None:
+            return
+        ethernet = int(node.get("ethernet", 0) or 0)
+        if not (0 <= mgmt_idx < ethernet):
+            return
+        node_id = int(node.get("id", 0))
+        for link in lab_data.get("links", []) or []:
+            for ep in (link.get("from"), link.get("to")):
+                if not isinstance(ep, dict) or "node_id" not in ep:
+                    continue
+                try:
+                    if int(ep["node_id"]) == node_id and int(ep.get("interface_index", 0)) == mgmt_idx:
+                        raise NodeRuntimeError(
+                            f"Interface {mgmt_idx} is reserved for out-of-band management (mgmt)"
+                        )
+                except (TypeError, ValueError):
+                    continue
+        for iface in node.get("interfaces", []) or []:
+            if not isinstance(iface, dict):
+                continue
+            try:
+                if int(iface.get("index", -1)) == mgmt_idx and int(iface.get("network_id") or 0) > 0:
+                    raise NodeRuntimeError(
+                        f"Interface {mgmt_idx} is reserved for out-of-band management (mgmt)"
+                    )
+            except (TypeError, ValueError):
+                continue
+
+    @classmethod
+    def _mgmt_mac(
+        cls, lab_id: str, node_id: int, first_mac: str | None, index: int
+    ) -> str:
+        if first_mac:
+            return cls._mac_for_index(first_mac, index)
+        digest = hashlib.blake2b(
+            f"{lab_id}:{node_id}:{index}".encode("utf-8"), digest_size=3
+        ).digest()
+        return f"52:54:00:{digest[0]:02x}:{digest[1]:02x}:{digest[2]:02x}"
+
+    @staticmethod
+    def _unconnected_boot_nic_indices(
+        *,
+        ethernet_count: int,
+        node_interfaces: list[Any],
+        attachment_by_index: dict[int, dict[str, Any]],
+        mgmt_nic_index: int | None = None,
+        held_down: set[int] | frozenset[int] = (),
+    ) -> list[int]:
+        return [
+            i
+            for i in range(ethernet_count)
+            if (i not in attachment_by_index or i in held_down)
+            and not NodeRuntimeService._interface_uplink(node_interfaces, i)
+            and (mgmt_nic_index is None or i != mgmt_nic_index)
+        ]
+
+    def _active_mgmt_octets_locked(self, lab_id: str, exclude_node_id: int, subnet: ipaddress.IPv4Network) -> set[int]:
+        used: set[int] = set()
+        with self._lock:
+            records = list(self._registry.values())
+        for rec in records:
+            if str(rec.get("lab_id") or "") != lab_id:
+                continue
+            if int(rec.get("node_id", -1)) == int(exclude_node_id):
+                continue
+            if rec.get("lab_cleanup_pending"):
+                continue
+            mgmt = rec.get("mgmt")
+            if not isinstance(mgmt, dict):
+                continue
+            raw_ip = str(mgmt.get("ip") or mgmt.get("container_ip") or "").split("/", 1)[0].strip()
+            if not raw_ip:
+                continue
+            if not self._is_runtime_alive(rec):
+                continue
+            try:
+                addr = ipaddress.IPv4Address(raw_ip)
+            except ValueError:
+                continue
+            if addr in subnet:
+                used.add(int(str(addr).rsplit(".", 1)[-1]))
+        return used
+
+    def _ensure_lab_mgmt_bridge(
         self, lab_id: str, node_id: int, lab_data: dict[str, Any]
     ) -> dict[str, Any]:
-        """Ensure the per-lab ``mgmt`` bridge exists and pick the node's address.
-
-        Subnet choice is deterministic per (instance, lab) with collision
-        avoidance: candidate third octets come from
-        ``host_net.mgmt_subnet_candidates`` and the first /24 of
-        172.16.0.0/16 not owned by another host interface wins.  An
-        existing mgmt bridge is reused as-is — its already-assigned
-        gateway keeps the lab's mgmt subnet stable across restarts; a
-        bridge without an address gets one added.
-
-        Returns ``{bridge_name, gateway_cidr, container_ip_cidr}`` where
-        ``container_ip_cidr`` is the static address handed to the node's
-        ``mgmt0``: ``172.16.X.<host octet>/24``, the node's deterministic octet. The bridge
-        gateway ``.1`` is never handed to a node.
-
-        Raises ``NodeRuntimeError`` when no candidate subnet is free, or when
-        another running container may hold the node's address.
-        """
+        """Ensure the per-lab ``mgmt`` bridge exists, apply bridge-guard, and pick the node's address."""
         bridge = host_net.mgmt_bridge_name(lab_id)
         owned: dict[str, str] = {}
         for iface, cidr in host_net.list_ipv4_addrs():
             owned.setdefault(iface, cidr)
 
         if host_net.bridge_exists(bridge):
+            host_net.bridge_guard_apply(bridge)
             gateway_cidr = owned.get(bridge)
             if not gateway_cidr:
                 gateway_cidr = self._pick_mgmt_gateway_cidr(lab_id, owned, owner=bridge)
@@ -4312,23 +5247,91 @@ class NodeRuntimeService:
         else:
             gateway_cidr = self._pick_mgmt_gateway_cidr(lab_id, owned, owner=bridge)
             host_net.bridge_add(bridge)
-            host_net.link_up(bridge)
-            host_net.bridge_addr_add(bridge, gateway_cidr)
-
+            try:
+                host_net.bridge_guard_apply(bridge)
+                host_net.link_up(bridge)
+                host_net.bridge_addr_add(bridge, gateway_cidr)
+            except Exception:
+                host_net.try_bridge_del(bridge)
+                try:
+                    host_net.bridge_guard_remove(bridge)
+                except host_net.HostNetError:
+                    pass
+                raise
         subnet = ipaddress.ip_network(gateway_cidr, strict=False)
-        host_octet = _mgmt_host_octet(node_id)
-        container_ip = f"{subnet.network_address + host_octet}/24"
+        used_octets = self._active_mgmt_octets_locked(lab_id, node_id, subnet)
+        preferred = _mgmt_host_octet(node_id)
+        chosen_octet: int | None = None
+        if preferred not in used_octets:
+            chosen_octet = preferred
+        else:
+            for candidate in range(_MGMT_FIRST_OCTET, _MGMT_FIRST_OCTET + _MGMT_OCTET_COUNT):
+                if candidate not in used_octets:
+                    chosen_octet = candidate
+                    break
+        if chosen_octet is None:
+            raise NodeRuntimeError(f"No free management IP addresses left in {subnet} for lab {lab_id}")
+        container_ip = f"{subnet.network_address + chosen_octet}/24"
         return {
             "bridge_name": bridge,
             "gateway_cidr": str(gateway_cidr),
             "container_ip_cidr": container_ip,
         }
 
+    def _sync_mgmt_dnsmasq_locked(
+        self, lab_id: str, mgmt_bridge: str, gateway_cidr: str
+    ) -> None:
+        """Sync static DHCP reservations for all live QEMU OOB nodes in ``lab_id``."""
+        with self._lock:
+            records = list(self._registry.values())
+        dhcp_hosts: list[tuple[str, str]] = []
+        resolved_gateway_cidr = gateway_cidr
+        for rec in records:
+            if str(rec.get("lab_id") or "") != lab_id:
+                continue
+            if rec.get("kind") != "qemu" or rec.get("lab_cleanup_pending"):
+                continue
+            mgmt = rec.get("mgmt")
+            if not isinstance(mgmt, dict):
+                continue
+            mac = str(mgmt.get("mac") or "").strip().lower()
+            ip_addr = str(mgmt.get("ip") or "").strip()
+            if not mac or not ip_addr:
+                continue
+            if not self._is_runtime_alive(rec):
+                continue
+            if not resolved_gateway_cidr:
+                resolved_gateway_cidr = str(mgmt.get("gateway_cidr") or "")
+            dhcp_hosts.append((mac, ip_addr))
+
+        if not dhcp_hosts:
+            host_net.dnsmasq_stop(mgmt_bridge)
+            return
+
+        if not resolved_gateway_cidr:
+            for iface, cidr in host_net.list_ipv4_addrs():
+                if iface == mgmt_bridge:
+                    resolved_gateway_cidr = cidr
+                    break
+        if not resolved_gateway_cidr:
+            raise NodeRuntimeError(f"Could not resolve gateway CIDR for mgmt bridge {mgmt_bridge}")
+        gw_iface = ipaddress.IPv4Interface(resolved_gateway_cidr)
+        net = gw_iface.network
+        dhcp_start = str(net.network_address + _MGMT_FIRST_OCTET)
+        dhcp_end = str(net.network_address + _MGMT_FIRST_OCTET + _MGMT_OCTET_COUNT - 1)
+        host_net.dnsmasq_start_isolated(
+            mgmt_bridge,
+            str(gw_iface.ip),
+            dhcp_start,
+            dhcp_end,
+            dhcp_hosts=dhcp_hosts,
+        )
+
     def _check_mgmt_address_available(self, lab_id: str, node_id: int) -> None:
-        """Fail closed if a running lab container could use the same address."""
+        """Fail closed if an untracked orphan Docker container uses the same preferred address."""
         binary = self._resolve_binary("docker")
         if not binary:
-            raise NodeRuntimeError("Docker binary not found")
+            return
         try:
             result = subprocess.run(
                 [binary, "--host", self.settings.DOCKER_HOST, "ps", "--format", "{{.Names}}"],
@@ -4339,11 +5342,26 @@ class NodeRuntimeService:
         if result.returncode != 0 or not isinstance(result.stdout, str):
             raise NodeRuntimeError("Could not inspect running containers")
         names = set(result.stdout.splitlines())
+        preferred_octet = _mgmt_host_octet(node_id)
+        with self._lock:
+            records = list(self._registry.values())
+        tracked_docker_ids = {
+            int(rec["node_id"])
+            for rec in records
+            if str(rec.get("lab_id") or "") == lab_id
+            and rec.get("kind") == "docker"
+            and not rec.get("lab_cleanup_pending")
+            and isinstance(rec.get("mgmt"), dict)
+            and self._is_runtime_alive(rec)
+        }
         for other_id in range(1, host_net.MAX_NODE_ID + 1):
-            if other_id != node_id and _mgmt_host_octet(other_id) == _mgmt_host_octet(node_id):
-                if self._container_name(lab_id, other_id) in names:
-                    raise NodeRuntimeError("A running node may already use this management address")
-
+            if (
+                other_id != node_id
+                and other_id not in tracked_docker_ids
+                and _mgmt_host_octet(other_id) == preferred_octet
+                and self._container_name(lab_id, other_id) in names
+            ):
+                raise NodeRuntimeError("A running node may already use this management address")
     def _pick_mgmt_gateway_cidr(
         self,
         lab_id: str,
@@ -4351,12 +5369,6 @@ class NodeRuntimeService:
         *,
         owner: str,
     ) -> str:
-        """Return ``172.16.X.1/24`` for the first candidate /24 with no clash.
-
-        Candidates come from ``host_net.mgmt_subnet_candidates``; a /24 is
-        rejected when a host interface other than ``owner`` already holds an
-        address overlapping it (partial ranges included).
-        """
         for x in host_net.mgmt_subnet_candidates(lab_id):
             network = ipaddress.ip_network(f"172.16.{x}.0/24")
             clash = next(
@@ -4385,17 +5397,9 @@ class NodeRuntimeService:
         bridge_name: str,
         container_ip_cidr: str,
         provisioned_host_ends: list[str],
+        iface_name: str = "mgmt0",
     ) -> None:
-        """Attach the opt-in ``mgmt0`` interface for a freshly-started container.
-
-        Same sequence shape as :meth:`_attach_docker_interface_initial` but
-        with a host-assigned static address and **no default route** —
-        ``mgmt0`` is on-link only (host + mgmt peers in the same lab), so a
-        lab node cannot silently reach the internet or other labs through
-        the management plane.  The host end is appended to
-        ``provisioned_host_ends`` BEFORE the kernel object is created so
-        the caller's rollback path sweeps a partially-created pair.
-        """
+        """Attach the opt-in OOB management interface for a freshly-started container."""
         host_end = host_net.mgmt_veth_host_name(lab_id, node_id)
         peer_end = host_net.mgmt_veth_peer_name(lab_id, node_id)
 
@@ -4404,10 +5408,9 @@ class NodeRuntimeService:
         host_net.link_master_any(host_end, bridge_name)
         host_net.link_up(host_end)
         host_net.link_netns(peer_end, pid)
-        host_net.link_set_name_in_netns(pid, peer_end, "mgmt0")
-        host_net.addr_add_in_netns(pid, "mgmt0", container_ip_cidr)
-        host_net.addr_up_in_netns(pid, "mgmt0")
-
+        host_net.link_set_name_in_netns(pid, peer_end, iface_name)
+        host_net.addr_add_in_netns(pid, iface_name, container_ip_cidr)
+        host_net.addr_up_in_netns(pid, iface_name)
     def attach_docker_interface(
         self,
         lab_id: str,
@@ -4526,6 +5529,11 @@ class NodeRuntimeService:
                 "container PID."
             )
 
+        mgmt_nic_idx = runtime.get("mgmt_nic_index")
+        if mgmt_nic_idx is not None and int(interface_index) == int(mgmt_nic_idx):
+            raise NodeRuntimeError(
+                f"Interface {interface_index} is reserved for out-of-band management (mgmt)"
+            )
         # Reject duplicate interface indices on the same node — the host_end
         # name only encodes (lab, node, iface), so re-attaching the same iface
         # would collide on ``ip link add``.
@@ -4932,6 +5940,11 @@ class NodeRuntimeService:
                 f"is {runtime.get('kind')!r}, expected 'qemu'."
             )
 
+        mgmt_nic_idx = runtime.get("mgmt_nic_index")
+        if mgmt_nic_idx is not None and int(interface_index) == int(mgmt_nic_idx):
+            raise NodeRuntimeError(
+                f"Interface {interface_index} is reserved for out-of-band management (mgmt)"
+            )
         socket_path = runtime.get("qmp_socket") or ""
         if not socket_path:
             work_dir = runtime.get("work_dir")
@@ -5962,6 +6975,8 @@ class NodeRuntimeService:
         boot_ethernet: int,
         expected: dict[int, dict],
         attachments: list[dict],
+        *,
+        mgmt_nic_index: int | None = None,
     ) -> dict[int, str]:
         """Apply planned host changes before setting a node's guest carrier."""
         changes: dict[str, host_net.TapChange] = {}
@@ -5974,12 +6989,19 @@ class NodeRuntimeService:
                 index = int(entry.get("interface_index", -1))
             except (TypeError, ValueError):
                 continue
-            if 0 <= index < boot_ethernet and index not in expected and entry.get("boot_nic"):
+            if (
+                0 <= index < boot_ethernet
+                and index not in expected
+                and entry.get("boot_nic")
+                and (mgmt_nic_index is None or index != mgmt_nic_index)
+            ):
                 tap = entry.get("tap_name") or host_net.tap_name(lab_id, node_id, index)
                 if recorded_taps.setdefault(index, tap) != tap:
                     failures[index] = "Conflicting stale TAP records for this interface."
 
         for index in range(boot_ethernet):
+            if mgmt_nic_index is not None and index == mgmt_nic_index:
+                continue
             if index in failures:
                 continue
             want = expected.get(index)
@@ -6010,7 +7032,6 @@ class NodeRuntimeService:
         for tap, error in errors.items():
             failures.update(dict.fromkeys(indices[tap], error))
         return failures
-
     def _reconcile_qemu_node_links_locked(
         self,
         lab_id: str,
@@ -6032,6 +7053,8 @@ class NodeRuntimeService:
             return {"node_id": node_id, "applied": [], "pinned_down": [], "removed": [], "warnings": [], "skipped_hotplug": []}
 
         boot_ethernet = int(runtime.get("boot_ethernet") or 0)
+        raw_mgmt_idx = runtime.get("mgmt_nic_index")
+        mgmt_nic_index = int(raw_mgmt_idx) if raw_mgmt_idx is not None else None
 
         # Build expected boot-iface attachments from the lab's links[].
         expected: dict[int, dict] = {}
@@ -6043,11 +7066,6 @@ class NodeRuntimeService:
             ):
                 if not isinstance(endpoint, dict) or not isinstance(peer, dict):
                     continue
-                # Issue #175 (C2): lab.json may carry node_id as str (manual
-                # edit / migration / 3rd-party tooling). A bare `!=` against
-                # an int silently skips the endpoint and Phase 2 then tears
-                # down ALL boot-NIC attachments. Match the int(...) pattern
-                # used by every other link-parsing loop in this file.
                 try:
                     if int(endpoint.get("node_id", -1)) != node_id:
                         continue
@@ -6059,8 +7077,7 @@ class NodeRuntimeService:
                     idx = int(endpoint["interface_index"])
                 except (TypeError, ValueError):
                     continue
-                # We only reconcile boot ifaces here.
-                if idx >= boot_ethernet:
+                if idx >= boot_ethernet or (mgmt_nic_index is not None and idx == mgmt_nic_index):
                     continue
                 # The peer must point at a network for this to be a TAP-on-bridge link.
                 if "network_id" not in peer:
@@ -6105,7 +7122,14 @@ class NodeRuntimeService:
             attachments = list(runtime.get("interface_attachments") or [])
 
         host_failures = (
-            self._reconcile_boot_taps(lab_id, node_id, boot_ethernet, expected, attachments)
+            self._reconcile_boot_taps(
+                lab_id,
+                node_id,
+                boot_ethernet,
+                expected,
+                attachments,
+                mgmt_nic_index=mgmt_nic_index,
+            )
             if batch_host else {}
         )
         warnings.extend(
@@ -6217,7 +7241,8 @@ class NodeRuntimeService:
         for idx in range(boot_ethernet):
             if idx in expected or idx in recorded_boot_indices or idx in host_failures:
                 continue
-
+            if mgmt_nic_index is not None and idx == mgmt_nic_index:
+                continue
             tap = host_net.tap_name(lab_id, node_id, idx)
             if socket_path:
                 try:
@@ -6252,6 +7277,8 @@ class NodeRuntimeService:
             except (TypeError, ValueError):
                 continue
             if idx in expected or idx in host_failures:
+                continue
+            if mgmt_nic_index is not None and idx == mgmt_nic_index:
                 continue
             if not bool(entry.get("boot_nic", False)) or idx >= boot_ethernet:
                 # Hot-add ifaces have their own US-304 path. We don't drive
@@ -6660,6 +7687,14 @@ class NodeRuntimeService:
         into nova-ve runtime state; stopped containers are stale and removed so
         a subsequent start can reuse the deterministic name.
         """
+        with self._reserve_console_ports():
+            return self._reconcile_docker_node_runtime_reserved(lab_data, node)
+
+    def _reconcile_docker_node_runtime_reserved(
+        self,
+        lab_data: dict[str, Any],
+        node: dict[str, Any],
+    ) -> dict[str, Any] | None:
         docker_binary = self._resolve_binary("docker")
         if not docker_binary:
             return None
@@ -6682,9 +7717,25 @@ class NodeRuntimeService:
             raise NodeRuntimeError(self.legacy_docker_message(node, state))
 
         console_mode = node.get("console", "rdp")
-        console_port = self._allocate_console_port(console_mode)
         second_console_mode = node.get("second_console") or None
-        second_console_port = self._allocate_console_port(second_console_mode) if second_console_mode else None
+        extras = _node_extras(node)
+        effective_rules = self._resolve_effective_port_forwards(node)
+        planned_forwards = self._plan_docker_port_forwards(node, effective_rules)
+        forward_by_role = {
+            str(item["console_role"]): item
+            for item in planned_forwards
+            if item.get("console_role")
+        }
+        console_port = (
+            int(forward_by_role["primary"]["host_port"])
+            if "primary" in forward_by_role
+            else self._allocate_console_port(console_mode)
+        )
+        second_console_port = (
+            int(forward_by_role["second"]["host_port"])
+            if second_console_mode and "second" in forward_by_role
+            else (self._allocate_console_port(second_console_mode) if second_console_mode else None)
+        )
 
         pid = state["pid"]
 
@@ -6702,51 +7753,122 @@ class NodeRuntimeService:
             pid_create_time = None
 
         console_proxy_pid: int | None = None
-        try:
-            console_proxy_pid = host_net.console_proxy_start(
-                node_pid=pid,
-                listen_port=int(console_port),
-                target_port=self._docker_container_console_port(console_mode, _node_extras(node)),
-                log_id=host_net.console_proxy_log_id(lab_id, node_id),
-            )
-        except Exception as exc:
-            _logger.warning(
-                "console proxy failed to start while reconciling lab=%s node=%s: %s",
-                lab_id,
-                node_id,
-                exc,
-            )
-
-        # Secondary console proxy (#268): re-spawned on adoption since the
-        # netns-spliced forwarder from the original start is gone after a
-        # backend restart.
         second_console_proxy_pid: int | None = None
-        if second_console_port is not None:
+        forward_proxy_pids: list[int] = []
+        for idx, entry in enumerate(planned_forwards):
             try:
-                second_console_proxy_pid = host_net.console_proxy_start(
+                fp_pid = host_net.console_proxy_start(
                     node_pid=pid,
-                    listen_port=int(second_console_port),
-                    target_port=int(
-                        self._docker_container_console_port(
-                            second_console_mode, _node_extras(node)
-                        )
+                    listen_port=int(entry["host_port"]),
+                    target_port=int(entry["target_port"]),
+                    log_id=host_net.console_proxy_log_id(
+                        lab_id, node_id, f"pf-{entry.get('id') or idx}"
                     ),
-                    log_id=host_net.console_proxy_log_id(lab_id, node_id, "second"),
+                    protocol=str(entry["protocol"]),
+                    target_ip=str(entry["target_ip"]),
                 )
+                entry["proxy_pid"] = fp_pid
+                if fp_pid:
+                    forward_proxy_pids.append(int(fp_pid))
             except Exception as exc:
                 _logger.warning(
-                    "secondary console proxy failed to start while reconciling "
-                    "lab=%s node=%s: %s",
+                    "port forward proxy failed to start while reconciling lab=%s node=%s: %s",
                     lab_id,
                     node_id,
                     exc,
                 )
 
-        attachments = self._docker_attachments(lab_data, node)
-        network_specs = self._docker_network_specs(lab_data, node)
-        work_dir = self._work_dir(lab_id, node_id)
-        work_dir.mkdir(parents=True, exist_ok=True)
-        quota_cpu, quota_ram = self._docker_state_quota_resources(state, node)
+        if "primary" in forward_by_role:
+            console_proxy_pid = forward_by_role["primary"].get("proxy_pid")
+        else:
+            try:
+                console_proxy_pid = host_net.console_proxy_start(
+                    node_pid=pid,
+                    listen_port=int(console_port),
+                    target_port=self._docker_container_console_port(console_mode, extras),
+                    log_id=host_net.console_proxy_log_id(lab_id, node_id),
+                )
+            except Exception as exc:
+                _logger.warning(
+                    "console proxy failed to start while reconciling lab=%s node=%s: %s",
+                    lab_id,
+                    node_id,
+                    exc,
+                )
+
+        if second_console_port is not None:
+            if "second" in forward_by_role:
+                second_console_proxy_pid = forward_by_role["second"].get("proxy_pid")
+            else:
+                try:
+                    second_console_proxy_pid = host_net.console_proxy_start(
+                        node_pid=pid,
+                        listen_port=int(second_console_port),
+                        target_port=int(
+                            self._docker_container_console_port(second_console_mode, extras)
+                        ),
+                        log_id=host_net.console_proxy_log_id(lab_id, node_id, "second"),
+                    )
+                except Exception as exc:
+                    _logger.warning(
+                        "secondary console proxy failed to start while reconciling "
+                        "lab=%s node=%s: %s",
+                        lab_id,
+                        node_id,
+                        exc,
+                    )
+
+        try:
+            attachments = self._docker_attachments(lab_data, node)
+            network_specs = self._docker_network_specs(lab_data, node)
+            work_dir = self._work_dir(lab_id, node_id)
+            work_dir.mkdir(parents=True, exist_ok=True)
+            quota_cpu, quota_ram = self._docker_state_quota_resources(state, node)
+            mgmt_enabled, _mgmt_pos, mgmt_idx = self._resolve_mgmt_nic_config(node)
+            veth_host_ends = [
+                host_net.veth_host_name(lab_id, node_id, a["interface_index"])
+                for a in attachments
+            ]
+            mgmt_block = None
+            if mgmt_enabled and mgmt_idx is not None:
+                mgmt_host_end = host_net.mgmt_veth_host_name(lab_id, node_id)
+                if mgmt_host_end not in veth_host_ends:
+                    veth_host_ends.append(mgmt_host_end)
+                ethernet_count = int(node.get("ethernet", 0) or 0)
+                mgmt_iface_name = "mgmt0" if mgmt_idx >= ethernet_count else f"eth{mgmt_idx}"
+                mgmt_bridge = host_net.mgmt_bridge_name(lab_id)
+                gateway_cidr = ""
+                container_ip = ""
+                try:
+                    for iface, cidr in host_net.list_ipv4_addrs():
+                        if iface == mgmt_bridge:
+                            gateway_cidr = cidr
+                            break
+                except host_net.HostNetError:
+                    gateway_cidr = ""
+                if gateway_cidr:
+                    try:
+                        subnet = ipaddress.ip_network(gateway_cidr, strict=False)
+                        container_ip = f"{subnet.network_address + _mgmt_host_octet(node_id)}/24"
+                    except ValueError:
+                        container_ip = ""
+                mgmt_block = {
+                    "iface": mgmt_iface_name,
+                    "bridge_name": mgmt_bridge,
+                    "gateway_cidr": gateway_cidr,
+                    "container_ip": container_ip,
+                    "host_end": mgmt_host_end,
+                }
+            container_id = self._docker_container_id(docker_binary, container_name) or container_name
+        except Exception:
+            self._stop_runtime_proxies(
+                {
+                    "console_proxy_pid": console_proxy_pid,
+                    "second_console_proxy_pid": second_console_proxy_pid,
+                    "forward_proxy_pids": forward_proxy_pids,
+                }
+            )
+            raise
         runtime = {
             "lab_id": lab_id,
             "node_id": node_id,
@@ -6759,9 +7881,10 @@ class NodeRuntimeService:
             "second_console": second_console_mode,
             "second_console_port": second_console_port,
             "second_console_proxy_pid": second_console_proxy_pid,
+            "port_forwards": planned_forwards,
+            "forward_proxy_pids": forward_proxy_pids,
             "container_name": container_name,
-            "container_id": self._docker_container_id(docker_binary, container_name)
-            or container_name,
+            "container_id": container_id,
             "pid": pid,
             "pid_create_time": pid_create_time,
             "console_proxy_pid": console_proxy_pid,
@@ -6770,10 +7893,7 @@ class NodeRuntimeService:
             "stderr_log": str(work_dir / "stderr.log"),
             "command": [],
             "network_names": [spec["name"] for spec in network_specs],
-            "veth_host_ends": [
-                host_net.veth_host_name(lab_id, node_id, a["interface_index"])
-                for a in attachments
-            ],
+            "veth_host_ends": veth_host_ends,
             "interface_attachments": [
                 {
                     "interface_index": a["interface_index"],
@@ -6785,6 +7905,8 @@ class NodeRuntimeService:
                 }
                 for a in attachments
             ],
+            "mgmt_nic_index": mgmt_idx if mgmt_enabled else None,
+            "mgmt": mgmt_block,
             "reconciled_from_host": True,
             "started_at": time.time(),
         }
@@ -6975,12 +8097,15 @@ class NodeRuntimeService:
                 if network_id:
                     link_map[interface_index] = network_id
 
+        mgmt_enabled, _mgmt_pos, mgmt_idx = self._resolve_mgmt_nic_config(node)
         attachments: list[dict[str, Any]] = []
         seen_indices: set[int] = set()
         for index, interface in enumerate(node.get("interfaces", []) or []):
             if not isinstance(interface, dict):
                 continue
             interface_index = int(interface.get("index", index))
+            if mgmt_enabled and mgmt_idx is not None and interface_index == mgmt_idx:
+                continue
             if interface_index in seen_indices:
                 continue
             network_id = int(interface.get("network_id") or 0)
@@ -7046,6 +8171,7 @@ class NodeRuntimeService:
             raise NodeRuntimeError("Could not confirm that the node process stopped.") from exc
 
     def _stop_qemu_runtime(self, runtime: dict[str, Any], *, confirm_stopped: bool = False) -> None:
+        self._stop_runtime_proxies(runtime)
         pid = runtime.get("pid")
         if not pid:
             if confirm_stopped:
@@ -7087,22 +8213,13 @@ class NodeRuntimeService:
         if confirm_stopped:
             self._confirm_process_exit(int(pid), runtime.get("pid_create_time"))
 
-        # US-302: sweep the per-NIC TAPs owned by this VM. Best-effort
-        # via ``try_link_del`` so already-removed TAPs (cleanup sweeper
-        # from US-206 ran first) do not raise.
         self._sweep_qemu_taps(runtime)
-
-        # US-201/US-203: drop the QEMU pid from the registry synchronously
-        # so a recycled pid cannot inherit this entry's authorization.
         self._unregister_pid(pid)
 
-        # US-206: sweep per-node TAP/veth host-ends left behind by this QEMU node.
-        # Best-effort — failures are logged inside sweep_node_host_ifaces.
         lab_id = runtime.get("lab_id", "")
         node_id = runtime.get("node_id")
         if lab_id and node_id is not None:
             host_net.sweep_node_host_ifaces(lab_id, int(node_id))
-
     @staticmethod
     def _sweep_qemu_taps(runtime: dict[str, Any]) -> None:
         for tap in runtime.get("tap_names", []) or []:
@@ -7140,6 +8257,7 @@ class NodeRuntimeService:
         return None
 
     def _stop_docker_runtime(self, runtime: dict[str, Any], *, confirm_stopped: bool = False) -> None:
+        self._stop_runtime_proxies(runtime)
         docker_binary = self._resolve_binary("docker")
         if not docker_binary:
             if confirm_stopped:
@@ -7160,24 +8278,6 @@ class NodeRuntimeService:
                     return
                 raise NodeRuntimeError("Docker runtime has no verified container ID for cleanup.")
             target = container_id
-
-        # Stop the console TCP forwarder before tearing down the container so
-        # in-flight client connections see a clean refused-after-stop instead
-        # of hanging until the proxy notices the netns is gone. The secondary
-        # console forwarder (#268), when present, goes first.
-        second_proxy_pid = runtime.get("second_console_proxy_pid")
-        if second_proxy_pid:
-            try:
-                host_net.console_proxy_stop(int(second_proxy_pid))
-            except Exception:
-                pass
-
-        proxy_pid = runtime.get("console_proxy_pid")
-        if proxy_pid:
-            try:
-                host_net.console_proxy_stop(int(proxy_pid))
-            except Exception:
-                pass
 
         try:
             subprocess.run(
@@ -7510,11 +8610,13 @@ class NodeRuntimeService:
         # spawn the console-proxy in no-setns mode (pid=0) so it
         # republishes the dynamips internal port on ``0.0.0.0:<console_port>``.
         try:
+            hypervisor_pid = launcher_record.get("hypervisor_pid")
             console_proxy_pid = host_net.console_proxy_start(
                 node_pid=0,
                 listen_port=console_port,
                 target_port=int(launcher_record["console_internal_port"]),
                 log_id=host_net.console_proxy_log_id(lab_id, node_id),
+                watch_pid=int(hypervisor_pid) if hypervisor_pid is not None else None,
             )
         except Exception:
             # If the proxy fails to start, tear the VM back down so the
@@ -7542,6 +8644,7 @@ class NodeRuntimeService:
             "vm_id": launcher_record["vm_id"],
             "platform": launcher_record["platform"],
             "hypervisor_port": launcher_record["hypervisor_port"],
+            "hypervisor_pid": launcher_record.get("hypervisor_pid"),
             "work_dir": launcher_record["work_dir"],
             "image": launcher_record["image"],
             "idle_pc": launcher_record["idle_pc"],
@@ -8152,47 +9255,92 @@ class NodeRuntimeService:
         ).hexdigest().upper()
         return f"/html5/#/client/{connection}?token={token}"
 
-    def _allocate_console_port(self, console_mode: str) -> int:
-        """First free public console port from the mode's fixed range (#276).
+    def _claimed_protocol_ports_locked(self) -> set[tuple[str, int]]:
+        claimed: set[tuple[str, int]] = set(self._reserved_console_ports)
+        for key, runtime in self._registry.items():
+            if key in self._observed_inactive:
+                continue
+            for port in (runtime.get("console_port"), runtime.get("second_console_port")):
+                if type(port) is int and port > 0:
+                    claimed.add(("tcp", port))
+            for entry in runtime.get("port_forwards") or []:
+                if not isinstance(entry, dict):
+                    continue
+                port = entry.get("host_port")
+                proto = str(entry.get("protocol") or "tcp").strip().lower()
+                if type(port) is int and port > 0:
+                    claimed.add((proto, port))
+        return claimed
 
-        Console listeners are wildcard-bound in every mode — the HTML5 path
-        (guacd via host.docker.internal) and native clients share the same
-        public surface — so the probe checks the wildcard address too. The
-        chosen port is persisted on the runtime record by the caller and
-        freed when the node stops.
-        """
-        lo, hi = _console_port_range(console_mode)
+    def _allocate_forward_port(
+        self,
+        protocol: str = "tcp",
+        *,
+        console_mode: str | None = None,
+        requested_port: int | None = None,
+    ) -> int:
+        proto = str(protocol or "tcp").strip().lower()
+        if proto not in ("tcp", "udp"):
+            raise NodeRuntimeError(f"Unsupported port forward protocol: {protocol!r}")
         scope = getattr(self._console_port_scope, "ports", None)
+        if requested_port is not None and requested_port > 0:
+            port = int(requested_port)
+            if not 1024 <= port <= 65535:
+                raise NodeRuntimeError(
+                    f"port_forwards host_port must be between 1024 and 65535 (got {port})."
+                )
+            with self._lock:
+                claimed = self._claimed_protocol_ports_locked()
+                if (proto, port) in claimed or not self._port_available_proto(port, protocol=proto, host="0.0.0.0"):
+                    raise NodeRuntimeError(
+                        f"Requested {proto.upper()} host_port {port} is already in use."
+                    )
+                if scope is not None:
+                    self._reserved_console_ports.add((proto, port))
+                    scope.add((proto, port))
+                return port
+
+        lo, hi = _console_port_range(console_mode) if console_mode else _port_forward_range()
         with self._lock:
-            # A listener may still be opening after runtime publication.
-            claimed = self._reserved_console_ports | {
-                port
-                for key, runtime in self._registry.items()
-                if key not in self._observed_inactive
-                for port in (runtime.get("console_port"), runtime.get("second_console_port"))
-                if type(port) is int
-            }
+            claimed = self._claimed_protocol_ports_locked()
             for port in range(lo, hi + 1):
-                if port in claimed or not self._port_available(port, "0.0.0.0"):
+                if (proto, port) in claimed or not self._port_available_proto(port, protocol=proto, host="0.0.0.0"):
                     continue
                 if scope is not None:
-                    self._reserved_console_ports.add(port)
-                    scope.add(port)
+                    self._reserved_console_ports.add((proto, port))
+                    scope.add((proto, port))
                 return port
-        raise NodeRuntimeError(
-            f"No {console_mode} console ports available in {lo}-{hi}."
-        )
+        label = f"{console_mode} console" if console_mode else f"{proto.upper()} forward"
+        raise NodeRuntimeError(f"No {label} ports available in {lo}-{hi}.")
+
+    def _allocate_console_port(self, console_mode: str) -> int:
+        """First free public console port from the mode's fixed range (#276)."""
+        return self._allocate_forward_port("tcp", console_mode=console_mode)
+
+    def _port_available_proto(self, port: int, *, protocol: str = "tcp", host: str = "0.0.0.0") -> bool:
+        try:
+            return self._port_available(port, protocol=protocol, host=host)
+        except TypeError:
+            return self._port_available(port, host)
 
     @staticmethod
-    def _port_available(port: int, bind_host: str = "127.0.0.1") -> bool:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    def _port_available(
+        port: int,
+        bind_host: str = "0.0.0.0",
+        *,
+        protocol: str = "tcp",
+        host: str | None = None,
+    ) -> bool:
+        target_host = host if host is not None else bind_host
+        sock_type = socket.SOCK_DGRAM if str(protocol).lower() == "udp" else socket.SOCK_STREAM
+        with socket.socket(socket.AF_INET, sock_type) as sock:
+            if sock_type == socket.SOCK_STREAM:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                sock.bind((bind_host, port))
+                sock.bind((target_host, port))
             except OSError:
                 return False
         return True
-
     @staticmethod
     def _resolve_binary(binary: str) -> str | None:
         if Path(binary).exists():

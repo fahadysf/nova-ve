@@ -287,6 +287,14 @@ def mgmt_veth_peer_name(lab_id: str, node_id: int) -> str:
     assert len(name) <= 14, f"mgmt_veth_peer_name overflow: {name!r} ({len(name)} chars)"
     return name
 
+def mgmt_tap_name(lab_id: str, node_id: int) -> str:
+    """Return the host TAP name for a QEMU node's OOB management NIC."""
+    instance_id = get_instance_id()
+    h = _lab_hash(lab_id, instance_id)
+    name = f"nve{h:04x}d{node_id}mt"
+    assert len(name) <= 14, f"mgmt_tap_name overflow: {name!r} ({len(name)} chars)"
+    return name
+
 
 def mgmt_subnet_candidates(lab_id: str, count: int = 8) -> list[int]:
     """Deterministic, collision-ordered mgmt /24 third octets for a lab (#287).
@@ -845,23 +853,31 @@ def console_proxy_log_id(lab_id: str, node_id: int, mode: str = "primary") -> st
     return hashlib.blake2s(identity.encode("utf-8"), digest_size=16).hexdigest()
 
 
-def console_proxy_start(node_pid: int, listen_port: int, target_port: int, *, log_id: str | None = None) -> int:
-    """Spawn the console TCP forwarder for a manual-veth Docker container.
-
-    Returns the daemonized proxy pid so the caller can persist it on the
-    runtime record and tear it down later via :func:`console_proxy_stop`.
-    Required because ``docker run --network=none -p`` does not bring up the
-    Docker userland proxy — there's no container IP to forward to — so the
-    advertised host port is unreachable until we splice in via setns.
-
-    Sandbox mode (#253): unreachable in practice (nodes never start), but
-    guarded anyway so a stray call gets a benign pid instead of an error.
-    """
+def console_proxy_start(
+    node_pid: int,
+    listen_port: int,
+    target_port: int,
+    *,
+    log_id: str | None = None,
+    protocol: str = "tcp",
+    target_ip: str = "127.0.0.1",
+    bind_bridge: str | None = None,
+    watch_pid: int | None = None,
+) -> int:
+    """Spawn the console TCP/UDP forwarder for a container, QEMU bridge, or Dynamips."""
     if sandbox_mode():
         return 0
     args = [str(int(node_pid)), str(int(listen_port)), str(int(target_port))]
     if log_id is not None:
         args.extend(["--log-id", log_id])
+    if protocol != "tcp":
+        args.extend(["--proto", str(protocol)])
+    if target_ip != "127.0.0.1":
+        args.extend(["--target-ip", str(target_ip)])
+    if bind_bridge is not None:
+        args.extend(["--bind-bridge", str(bind_bridge)])
+    if watch_pid is not None:
+        args.extend(["--watch-pid", str(int(watch_pid))])
     proc = _invoke_helper("console-proxy-start", *args)
     text = (proc.stdout or "").strip()
     if not text.isdigit():
@@ -983,12 +999,21 @@ def dnsmasq_start(bridge: str, gateway: str, dhcp_start: str, dhcp_end: str) -> 
     return int(text) if text.isdigit() else 0
 
 
-def dnsmasq_start_isolated(bridge: str, server: str, dhcp_start: str, dhcp_end: str) -> int:
+def dnsmasq_start_isolated(
+    bridge: str,
+    server: str,
+    dhcp_start: str,
+    dhcp_end: str,
+    *,
+    dhcp_hosts: list[tuple[str, str]] | None = None,
+) -> int:
     """Start DHCP for an isolated bridge: no router and no DNS option (#325)."""
-    proc = _invoke_helper("dnsmasq-start", bridge, server, dhcp_start, dhcp_end, "--no-router")
+    args = [bridge, server, dhcp_start, dhcp_end, "--no-router"]
+    for mac, ip_addr in dhcp_hosts or ():
+        args.extend(["--dhcp-host", f"{mac},{ip_addr}"])
+    proc = _invoke_helper("dnsmasq-start", *args)
     text = (proc.stdout or "").strip()
     return int(text) if text.isdigit() else 0
-
 
 def dnsmasq_stop(bridge: str) -> None:
     """Stop the per-NAT-Cloud dnsmasq instance for ``bridge``."""
@@ -1376,9 +1401,8 @@ import re as _re
 # Patterns that match nova-ve-owned kernel objects.
 # Bridges: nove<4-hex>n<network_id>
 _RE_BRIDGE = _re.compile(r"^nove[0-9a-f]{4}(n\d{1,5}|mg)$")
-# TAPs / veth host-ends: nve<4-hex>d<node_id>i<iface>[h|p]?
-_RE_NVE_IFACE = _re.compile(r"^nve[0-9a-f]{4}d\d{1,3}(i\d{1,2}[hp]?|mt[hp])$")
-
+# TAPs / veth host-ends: nve<4-hex>d<node_id>(i<iface>[h|p]?|mt[h|p]?)
+_RE_NVE_IFACE = _re.compile(r"^nve[0-9a-f]{4}d\d{1,3}(i\d{1,2}[hp]?|mt[hp]?)$")
 
 def _list_host_ifaces_prefixed(prefix: str) -> list[str]:
     """Return names of host interfaces whose name starts with ``prefix``.
@@ -1417,13 +1441,13 @@ def sweep_node_host_ifaces(lab_id: str, node_id: int) -> list[str]:
         instance_id = get_instance_id()
     except HostNetInstanceIdMissing:
         return []
-
     h = _lab_hash(lab_id, instance_id)
-    prefix = f"nve{h:04x}d{node_id}i"
+    prefix = f"nve{h:04x}d{node_id}"
     candidates = _list_host_ifaces_prefixed(prefix)
+    node_re = _re.compile(rf"^nve{h:04x}d{node_id}(i\d{{1,2}}[hp]?|mt[hp]?)$")
     removed: list[str] = []
     for name in candidates:
-        if not _RE_NVE_IFACE.match(name):
+        if not node_re.fullmatch(name):
             continue
         try:
             try_link_del(name)
