@@ -518,6 +518,11 @@ def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
         ("csr1000vng", ["csr1000vng-universalk9.16.12"], ["csr1000v-universalk9-15.4"]),
         ("fmc7", ["fmc7-7.7.0"], ["ftd7-FTD-7.7.0", "firepower6-FMC-7.0.0"]),
         ("aruba", ["aruba-VMC_8.4.0"], ["arubacx-10.14", "arubamm-8.12.0"]),
+        (
+            "c8000v",
+            ["c8000v-17.16.01a", "cat8000v-17.12.01", "csr8000v-17.9.01"],
+            ["csr1000v-universalk9-15.4", "csr1000vng-universalk9.16.12"],
+        ),
     ],
 )
 def test_builtin_qemu_image_patterns_match_the_appliance_family(

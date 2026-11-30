@@ -1121,7 +1121,6 @@ def test_shipped_templates_name_the_shipped_profiles(settings):
         ("qemu", "csr"): "ios",
         ("qemu", "csr1000v"): "ios",
         ("qemu", "csr1000vng"): "ios",
-        ("qemu", "csr8000v"): "ios",
         ("qemu", "vios"): "ios",
         ("qemu", "viosl2"): "ios",
         ("qemu", "c8000v"): "ios",
