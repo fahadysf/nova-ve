@@ -116,7 +116,7 @@ def editable_template_extras_schema(
 ) -> list[dict[str, Any]]:
     # CPU limit already has a top-level field. Dynamips platform identifies
     # the appliance and determines its slot schema. UUID and MAC are per-node.
-    excluded = _INSTANCE_EXTRA_FIELDS | {"cpulimit", "platform"}
+    excluded = _INSTANCE_EXTRA_FIELDS | {"cpulimit", "platform", "port_forwards"}
     return [field for field in _extras_schema_for(template_type, extras) if field["key"] not in excluded]
 
 
@@ -301,7 +301,31 @@ def _validate_new_template(
         minimum = 0 if field == "cpulimit" else 1
         if getattr(template, field) < minimum:
             raise TemplateUpdateInvalid(f"{field} must be an integer of at least {minimum}.")
+    _validate_template_oob_extras(template_type, template.ethernet, template.extras)
     return template
+
+
+def _validate_template_oob_extras(
+    template_type: str, ethernet: int, extras: dict[str, Any]
+) -> None:
+    if template_type not in {"qemu", "docker"}:
+        return
+    mgmt_raw = str(extras.get("mgmt_access", "false")).strip().lower()
+    mgmt_enabled = mgmt_raw in {"1", "true", "yes", "on"}
+    pos = extras.get("mgmt_nic_position")
+    if pos is not None:
+        pos_str = str(pos).strip()
+        if pos_str not in {"last", "first", "manual"}:
+            raise TemplateUpdateInvalid("extras.mgmt_nic_position must be one of: first, last, manual.")
+        if mgmt_enabled:
+            if pos_str == "first" and ethernet == 0:
+                raise TemplateUpdateInvalid("extras.mgmt_nic_position='first' cannot be used when ethernet is 0.")
+            if pos_str == "manual":
+                raw_idx = extras.get("mgmt_nic_index")
+                if raw_idx is None or raw_idx == "" or isinstance(raw_idx, (bool, float)) or not isinstance(raw_idx, int) or raw_idx < 0:
+                    raise TemplateUpdateInvalid("extras.mgmt_nic_index must be a non-negative integer when mgmt_nic_position='manual'.")
+                if raw_idx > ethernet:
+                    raise TemplateUpdateInvalid(f"extras.mgmt_nic_index must be between 0 and {ethernet}.")
 
 
 def _patched_template_payload(
@@ -838,6 +862,7 @@ class ImageLibraryService:
                 )
             except TemplateError as exc:
                 raise TemplateUpdateInvalid(f"Edit rejected: {exc}") from exc
+            _validate_template_oob_extras(validated.type, validated.ethernet, validated.extras)
             if template.type == "qemu":
                 _validate_qemu_machine_edit(template, validated)
             try:

@@ -860,3 +860,34 @@ async def test_remove_override_reveals_builtin_and_blocks_deleting_shipped_templ
     assert veos["source"] == "builtin"
     assert veos["name"] == "vEOS"
     assert _audited(audit_events, "template.delete")[0].detail["reverted_override"] is True
+
+
+@pytest.mark.asyncio
+async def test_patch_template_validates_oob_mgmt_bounds_and_excludes_port_forwards(client, lib_settings):
+    _seed_veos(lib_settings)
+    endpoint = "/api/library/templates/qemu/veos"
+
+    info = (await client.get("/api/library/templates")).json()["data"]["templates"][0]
+    schema_keys = {field["key"] for field in info["extras_schema"]}
+    assert "port_forwards" not in schema_keys
+    assert {"mgmt_access", "mgmt_nic_position", "mgmt_nic_index"} <= schema_keys
+
+    invalid = await client.patch(endpoint, json={
+        "extras": {"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": 99},
+    })
+    assert invalid.json()["code"] == 422
+
+    valid = await client.patch(endpoint, json={
+        "extras": {"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": 2},
+    })
+    assert valid.json()["code"] == 200
+
+    # Disabling mgmt_access must not fail 422 even when stale manual/out-of-range index remains
+    disabled = await client.patch(endpoint, json={
+        "extras": {"mgmt_access": "false", "mgmt_nic_position": "manual", "mgmt_nic_index": 99},
+    })
+    assert disabled.json()["code"] == 200
+
+    # Re-enabling mgmt_access with stale out-of-range index is rejected with 422
+    reenabled_invalid = await client.patch(endpoint, json={"extras": {"mgmt_access": "true"}})
+    assert reenabled_invalid.json()["code"] == 422

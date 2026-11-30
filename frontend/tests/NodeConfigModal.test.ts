@@ -432,27 +432,41 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
     expect(legacy.hotplug).toBe(false);
   });
 
-  it('does not offer rdp for qemu templates and falls back to vnc', async () => {
+  it('offers all 6 console modes for qemu templates and allows rdp with default port_forward', async () => {
     const catalog = makeCatalog(makeWindowsTemplate());
-    render(NodeConfigModal, { props: { open: true, mode: 'create', catalog, node: null } });
+    render(NodeConfigModalHarness, { props: { open: true, mode: 'create', catalog, node: null } });
     await tick();
 
     const select = consoleSelect();
-    expect(select.value).toBe('vnc');
-    expect([...select.options].map((option) => option.value)).toEqual(['vnc', 'telnet']);
+    expect(select.value).toBe('rdp');
+    expect([...select.options].map((option) => option.value)).toEqual([
+      'telnet',
+      'vnc',
+      'rdp',
+      'ssh',
+      'http',
+      'https',
+    ]);
   });
 
-  it('offers RDP for either console on a Docker node', async () => {
+  it('offers all 6 console modes for either console on a Docker node', async () => {
     const catalog = makeCatalog(makeDockerTemplate());
     render(NodeConfigModal, { props: { open: true, mode: 'create', catalog, node: null } });
     await tick();
 
     const primary = consoleSelect();
-    expect([...primary.options].map((option) => option.value)).toEqual(['telnet', 'vnc', 'rdp']);
-    expect(primary.querySelector('option[value="rdp"]')?.textContent).toBe('RDP');
+    expect([...primary.options].map((option) => option.value)).toEqual([
+      'telnet',
+      'vnc',
+      'rdp',
+      'ssh',
+      'http',
+      'https',
+    ]);
+    expect(primary.querySelector('option[value="rdp"]')?.textContent).toBe('rdp');
 
     const second = screen.getByTestId('node-second-console');
-    expect(second.querySelector('option[value="rdp"]')?.textContent).toBe('RDP');
+    expect(second.querySelector('option[value="rdp"]')?.textContent).toBe('rdp');
     await fireEvent.change(primary, { target: { value: 'rdp' } });
     expect(second.querySelector('option[value="rdp"]')).toBeNull();
   });
@@ -549,7 +563,7 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
     expect(screen.getByText('Installed')).toBeTruthy();
   });
 
-  it('normalizes legacy qemu rdp nodes to vnc on edit', async () => {
+  it('preserves qemu rdp console mode on edit', async () => {
     const catalog = makeCatalog(makeWindowsTemplate());
     const node = makeNode({
       template: 'win',
@@ -561,8 +575,15 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
     await tick();
 
     const select = consoleSelect();
-    expect(select.value).toBe('vnc');
-    expect([...select.options].map((option) => option.value)).toEqual(['vnc', 'telnet']);
+    expect(select.value).toBe('rdp');
+    expect([...select.options].map((option) => option.value)).toEqual([
+      'telnet',
+      'vnc',
+      'rdp',
+      'ssh',
+      'http',
+      'https',
+    ]);
   });
 
   it('offers registered icons and clears the persisted override to inherit the template', async () => {
@@ -810,3 +831,254 @@ it('keeps paired name overrides and blocks submission if the selected pair disap
   await rerender({ catalog: fullCatalog });
   expect(screen.getByLabelText('Name · first')).toHaveValue('Custom guest');
 });
+
+it('links QEMU rdp/ssh/telnet console selection with port_forwards rules and write-only credentials', async () => {
+  const base = makeTemplate();
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'create', catalog: makeCatalog(base) },
+  });
+  await tick();
+
+  // Switch primary console to rdp -> auto-creates primary port_forward target_port=3389 locked to tcp
+  await fireEvent.change(consoleSelect(), { target: { value: 'rdp' } });
+  await tick();
+  const primaryPortInput = screen.getByTestId('primary-console-target-port') as HTMLInputElement;
+  expect(primaryPortInput.value).toBe('3389');
+
+  // Override Guest port to 3390 and set RDP security=nla + password
+  await fireEvent.input(primaryPortInput, { target: { value: '3390' } });
+  await fireEvent.change(screen.getByLabelText('RDP security'), { target: { value: 'nla' } });
+  await fireEvent.input(screen.getByLabelText('RDP password'), { target: { value: 'WinPass!1' } });
+  await fireEvent.change(screen.getByLabelText('Management access'), { target: { value: 'true' } });
+  await fireEvent.change(screen.getByLabelText('Management NIC position'), { target: { value: 'manual' } });
+  await fireEvent.input(screen.getByLabelText('Management NIC index'), { target: { value: '0' } });
+
+  await fireEvent.click(screen.getByRole('button', { name: 'Add node' }));
+  await tick();
+  const submitted = JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null');
+  const payload = submitted.payload;
+  expect(payload.console).toBe('rdp');
+  expect(payload.extras.rdp_security).toBe('nla');
+  expect(payload.extras.rdp_password).toBe('WinPass!1');
+  expect(payload.extras.mgmt_access).toBe('true');
+  expect(payload.extras.mgmt_nic_position).toBe('manual');
+  expect(payload.extras.mgmt_nic_index).toBe(0);
+  expect(payload.extras.port_forwards).toEqual([
+    expect.objectContaining({ protocol: 'tcp', target_port: 3390, console_role: 'primary' }),
+  ]);
+});
+
+it('supports telnet/vnc guest port toggle, write-only credential masking & clear flags, OOB bounds, and generic port_forwards', async () => {
+  const dockerTemplate = makeDockerTemplate();
+  dockerTemplate.extras_schema = [
+    ...(dockerTemplate.extras_schema ?? []),
+    { key: 'environment', label: 'Environment variables', type: 'env', default: [], stoppedOnly: true },
+    { key: 'mgmt_access', label: 'Management access', type: 'select', default: 'false', options: [{ value: 'false' }, { value: 'true' }], stoppedOnly: true },
+    { key: 'mgmt_nic_position', label: 'Management NIC position', type: 'select', default: 'last', options: [{ value: 'last' }, { value: 'first' }, { value: 'manual' }], stoppedOnly: true },
+    { key: 'mgmt_nic_index', label: 'Management NIC index', type: 'number', default: 0, stoppedOnly: true },
+  ];
+  const node = makeNode({
+    id: 11,
+    type: 'docker',
+    template: 'docker',
+    image: 'accetto/ubuntu-vnc-xfce-firefox-g3:latest',
+    console: 'ssh',
+    secondConsole: 'telnet',
+    ethernet: 0,
+    extras: {
+      has_ssh_password: true,
+      has_telnet_password: true,
+      environment: [
+        { key: 'NOVA_VE_MGMT_PASSWORD', value: '', has_value: true },
+        { key: 'PLAIN_VAR', value: 'hello' },
+      ],
+      mgmt_access: 'true',
+      mgmt_nic_position: 'last',
+      port_forwards: [
+        { id: 'console-primary', protocol: 'tcp', host_port: 0, target_port: 2222, console_role: 'primary' },
+      ],
+    },
+  });
+
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'edit', catalog: makeCatalog(dockerTemplate), node },
+  });
+  await tick();
+
+  const sshPasswordInput = screen.getByLabelText('SSH password') as HTMLInputElement;
+  expect(sshPasswordInput.placeholder).toBe('(saved — leave blank to keep)');
+  expect(sshPasswordInput.value).toBe('');
+
+  const secretEnvValue = screen.getByLabelText('Environment variables value 1') as HTMLInputElement;
+  expect(secretEnvValue.placeholder).toBe('(saved — leave blank to keep)');
+
+  // When ethernet === 0, 'first' option must be disabled
+  const mgmtPosSelect = screen.getByLabelText('Management NIC position') as HTMLSelectElement;
+  const firstOption = mgmtPosSelect.querySelector('option[value="first"]') as HTMLOptionElement;
+  expect(firstOption.disabled).toBe(true);
+
+  // Clear saved telnet password and secret env value; add generic UDP forward
+  await fireEvent.click(screen.getByTestId('clear-telnet-password'));
+  await fireEvent.click(screen.getByTestId('clear-env-value-0'));
+
+  // Set 2nd console telnet guest port to 2323 -> creates second port_forward
+  const secondPortInput = screen.getByTestId('second-console-target-port') as HTMLInputElement;
+  expect(secondPortInput.value).toBe('');
+  await fireEvent.input(secondPortInput, { target: { value: '2323' } });
+
+  // Add generic UDP forward rule
+  await fireEvent.click(screen.getByRole('button', { name: 'Add port forward' }));
+  await tick();
+  const protoSelects = screen.getAllByTestId(/^port-forward-protocol-/) as HTMLSelectElement[];
+  // Primary console row is locked to tcp
+  expect(protoSelects[0].disabled).toBe(true);
+  const genericIdx = protoSelects.length - 1;
+  await fireEvent.change(protoSelects[genericIdx], { target: { value: 'udp' } });
+  await fireEvent.input(screen.getByTestId(`port-forward-host-port-${genericIdx}`), { target: { value: '41000' } });
+  await fireEvent.input(screen.getByTestId(`port-forward-target-port-${genericIdx}`), { target: { value: '500' } });
+
+  await fireEvent.click(screen.getByRole('button', { name: 'Save node' }));
+  await tick();
+  const submitted = JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null');
+  const payload = submitted.payload;
+  expect(payload.extras.clear_telnet_password).toBe(true);
+  expect(payload.extras.environment[0]).toMatchObject({
+    key: 'NOVA_VE_MGMT_PASSWORD',
+    clear_value: true,
+  });
+  expect(payload.extras.port_forwards).toEqual([
+    expect.objectContaining({ protocol: 'tcp', target_port: 2222, console_role: 'primary' }),
+    expect.objectContaining({ protocol: 'tcp', target_port: 2323, console_role: 'second' }),
+    expect.objectContaining({ protocol: 'udp', host_port: 41000, target_port: 500, console_role: null }),
+  ]);
+});
+
+it('disables extras controls and omits extras on running-node rename without schema drift', async () => {
+  const base = makeTemplate();
+  base.extras_schema = [
+    { key: 'mgmt_access', label: 'Management access', type: 'select', default: 'false', options: [{ value: 'false' }, { value: 'true' }], stoppedOnly: true },
+    { key: 'mgmt_nic_position', label: 'Management NIC position', type: 'select', default: 'last', options: [{ value: 'last' }, { value: 'first' }, { value: 'manual' }], stoppedOnly: true },
+    { key: 'mgmt_nic_index', label: 'Management NIC index', type: 'number', default: 0, stoppedOnly: true },
+    { key: 'port_forwards', label: 'Port forwards', type: 'port_forwards', default: [], stoppedOnly: true },
+  ];
+  const catalog = {
+    ...makeCatalog(base),
+    runtime_editability: { always: ['name', 'icon'], stopped_only: ['image', 'cpu', 'ram', 'ethernet', 'console', 'second_console', 'delay', 'extras'], immutable: [] },
+  };
+  const runningNode = makeNode({
+    id: 21,
+    name: 'old-router',
+    status: 2,
+    console: 'rdp',
+    extras: {},
+  });
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'edit', catalog, node: runningNode },
+  });
+  await tick();
+
+  expect(screen.getByTestId('primary-console-target-port')).toBeDisabled();
+  expect(screen.getByLabelText('RDP password')).toBeDisabled();
+  expect(screen.getByLabelText('Management access')).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Add port forward' })).toBeDisabled();
+
+  await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'renamed-router' } });
+  await fireEvent.click(screen.getByRole('button', { name: 'Save node' }));
+  await tick();
+  const submitted = JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null');
+  expect(submitted.payload.name).toBe('renamed-router');
+  expect(submitted.payload.extras).toBeUndefined();
+});
+
+it('clears primary port_forwards rule when switching Docker platform desktop from ssh back to rdp', async () => {
+  const desktopTemplate: NodeCatalogTemplate = {
+    ...makeDockerTemplate(),
+    key: 'desktop',
+    name: 'Lab Desktop',
+    defaults: {
+      ...makeDockerTemplate().defaults,
+      template: 'desktop',
+      image: 'nova-ve/desktop:latest',
+      console_type: 'rdp',
+    },
+    images: [{ image: 'nova-ve/desktop:latest', source: 'template-declared' }],
+  };
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'create', catalog: makeCatalog(desktopTemplate) },
+  });
+  await tick();
+
+  await fireEvent.change(consoleSelect(), { target: { value: 'ssh' } });
+  await tick();
+  expect((screen.getByTestId('primary-console-target-port') as HTMLInputElement).value).toBe('22');
+
+  await fireEvent.change(consoleSelect(), { target: { value: 'rdp' } });
+  await tick();
+  expect((screen.getByTestId('primary-console-target-port') as HTMLInputElement).value).toBe('');
+
+  await fireEvent.click(screen.getByRole('button', { name: 'Add node' }));
+  await tick();
+  const submitted = JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null');
+  expect(submitted.payload.extras.port_forwards).toEqual([]);
+});
+
+it('validates port_forwards bounds/duplicates/loopback and cleans clear/env flags', async () => {
+  const base = makeTemplate();
+  base.extras_schema = [
+    { key: 'environment', label: 'Environment variables', type: 'env', default: [], stoppedOnly: true },
+  ];
+  const node = makeNode({
+    id: 30,
+    console: 'rdp',
+    extras: {
+      has_rdp_password: true,
+      environment: [{ key: 'NOVA_VE_MGMT_PASSWORD', value: '', has_value: true }],
+      port_forwards: [{ id: 'console-primary', protocol: 'tcp', host_port: 35001, target_port: 3389, console_role: 'primary' }],
+    },
+  });
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'edit', catalog: makeCatalog(base), node },
+  });
+  await tick();
+
+  // Toggle Clear password on then off: clear_rdp_password must not linger in extras
+  const clearCb = screen.getByTestId('clear-rdp-password') as HTMLInputElement;
+  await fireEvent.click(clearCb);
+  await fireEvent.click(clearCb);
+
+  // Rename masked env key while value is blank: has_value placeholder must disappear
+  const envKeyInput = screen.getByLabelText('Environment variables key 1') as HTMLInputElement;
+  await fireEvent.input(envKeyInput, { target: { value: 'OTHER_VAR' } });
+  await tick();
+  expect((screen.getByLabelText('Environment variables value 1') as HTMLInputElement).placeholder).toBe('value');
+
+  // Add invalid privileged host_port -> submit disabled + alert shown
+  await fireEvent.click(screen.getByRole('button', { name: 'Add port forward' }));
+  await tick();
+  await fireEvent.input(screen.getByTestId('port-forward-host-port-1'), { target: { value: '80' } });
+  await tick();
+  expect(screen.getByRole('alert')).toHaveTextContent('host port must be 0 (auto) or an integer between 1024 and 65535');
+  expect(screen.getByRole('button', { name: 'Save node' })).toBeDisabled();
+
+  // Fix host_port to duplicate 35001 -> duplicate binding error
+  await fireEvent.input(screen.getByTestId('port-forward-host-port-1'), { target: { value: '35001' } });
+  await tick();
+  expect(screen.getByRole('alert')).toHaveTextContent('Duplicate port forward host binding: tcp/35001');
+  expect(screen.getByRole('button', { name: 'Save node' })).toBeDisabled();
+
+  // Fix host_port to valid 40200, verify loopback target_ip rejected on QEMU
+  await fireEvent.input(screen.getByTestId('port-forward-host-port-1'), { target: { value: '40200' } });
+  await fireEvent.input(screen.getByTestId('port-forward-target-ip-1'), { target: { value: '127.0.0.1' } });
+  await tick();
+  expect(screen.getByRole('alert')).toHaveTextContent('127.0.0.0/8');
+  expect(screen.getByRole('button', { name: 'Save node' })).toBeDisabled();
+
+  // Clear target_ip and submit valid form
+  await fireEvent.input(screen.getByTestId('port-forward-target-ip-1'), { target: { value: '' } });
+  await tick();
+  await fireEvent.click(screen.getByRole('button', { name: 'Save node' }));
+  await tick();
+  const submitted = JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null');
+  expect(submitted.payload.extras).not.toHaveProperty('clear_rdp_password');
+});
+
