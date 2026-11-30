@@ -19,7 +19,7 @@
  *   dismissed — never auto-hidden.
  */
 
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import type { Readable } from 'svelte/store';
 import { labState } from '$lib/stores/labState';
 import { authStore } from '$lib/stores/auth';
@@ -29,6 +29,7 @@ import {
   describeCaptureOutcome,
   downloadPcap,
   isCaptureCancelled,
+  type InterfaceCaptureResult,
   type InterfaceCaptureTarget,
 } from '$lib/services/interfaceCapture';
 
@@ -40,11 +41,22 @@ export interface CaptureSession {
   /** Display labels captured at start; the popover may be long gone. */
   interfaceName: string;
   nodeName: string | null;
+  /**
+   * Where the packets are observed (#473), e.g. "host TAP of R1 eth0" —
+   * shown with the outcome so the artifact names its real capture point.
+   */
+  capturePoint: string | null;
   durationS: number;
   startedAtMs: number;
   status: CaptureSessionStatus;
   /** Human outcome/error line for the persistent control. */
   message: string;
+  /**
+   * The finished PCAP of a `saved` session (#473), kept so it can be
+   * downloaded again from the link inspector after the automatic download.
+   * Dropped on dismiss, the next capture, a lab switch and logout.
+   */
+  result: InterfaceCaptureResult | null;
 }
 
 interface CaptureSessionState {
@@ -72,7 +84,12 @@ let abortMessage: string | null = null;
  */
 export function startCapture(
   target: InterfaceCaptureTarget,
-  options: { durationS?: number | string; interfaceName?: string; nodeName?: string | null } = {}
+  options: {
+    durationS?: number | string;
+    interfaceName?: string;
+    nodeName?: string | null;
+    capturePoint?: string | null;
+  } = {}
 ): void {
   if (controller) return;
   const token = ++sessionToken;
@@ -81,10 +98,12 @@ export function startCapture(
     target,
     interfaceName: options.interfaceName ?? `node ${target.nodeId} if${target.interfaceIndex}`,
     nodeName: options.nodeName ?? null,
+    capturePoint: options.capturePoint ?? null,
     durationS: Number(options.durationS) || 10,
     startedAtMs: Date.now(),
     status: 'capturing',
-    message: 'Capturing…'
+    message: 'Capturing…',
+    result: null
   };
   update((state) => ({ ...state, session }));
   void runCapture(session, token, controller.signal);
@@ -98,7 +117,7 @@ async function runCapture(session: CaptureSession, token: number, signal: AbortS
     });
     downloadPcap(result.blob, result.filename);
     const outcome = describeCaptureOutcome(result);
-    finish(token, 'saved', outcome);
+    finish(token, 'saved', outcome, result);
     toastStore.push(`Packet capture saved: ${result.filename}`, 'success');
   } catch (error) {
     if (isCaptureCancelled(error)) {
@@ -112,12 +131,29 @@ async function runCapture(session: CaptureSession, token: number, signal: AbortS
   }
 }
 
-function finish(token: number, status: CaptureSessionStatus, message: string): void {
+function finish(
+  token: number,
+  status: CaptureSessionStatus,
+  message: string,
+  result: InterfaceCaptureResult | null = null
+): void {
   if (token !== sessionToken) return;
   controller = null;
   update((state) => ({
-    session: state.session ? { ...state.session, status, message } : state.session
+    session: state.session ? { ...state.session, status, message, result } : state.session
   }));
+}
+
+/**
+ * Download the last saved PCAP again (#473). Returns false when there is
+ * nothing to download (no session, not saved, or already dismissed).
+ */
+export function downloadLastCapture(): boolean {
+  const session = get(captureSession);
+  const result = session?.status === 'saved' ? session.result : null;
+  if (!result) return false;
+  downloadPcap(result.blob, result.filename);
+  return true;
 }
 
 /** Explicit cancel: aborts the in-flight request (the host stops capturing). */
@@ -157,6 +193,10 @@ labState.subscribe((state) => {
     if (controller) {
       abortMessage = 'Capture stopped: lab changed.';
       controller.abort();
+    } else {
+      // A finished capture of the previous lab (and its PCAP) goes with it.
+      sessionToken += 1;
+      update(() => ({ session: null }));
     }
   }
 });

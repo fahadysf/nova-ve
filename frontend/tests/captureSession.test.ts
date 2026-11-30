@@ -130,6 +130,21 @@ describe('captureSession (#436 F6)', () => {
     expect(get(captureSession)?.message).toBe('Capture stopped: lab changed.');
   });
 
+  it('a finished capture of the previous lab is cleared, PCAP included, when the lab changes', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => pcapResponse()));
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, {
+      createObjectURL: vi.fn(() => 'blob:pcap'),
+      revokeObjectURL: vi.fn(),
+    }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    startCapture(target, { durationS: 10, interfaceName: 'Gi3' });
+    await waitFor(() => expect(get(captureSession)?.status).toBe('saved'));
+
+    labState.setLabId('other.json');
+    expect(get(captureSession)).toBeNull();
+    click.mockRestore();
+  });
+
   it('aborts on logout and leaves nothing on screen for the login page', async () => {
     const { signal } = pendingCapture();
     authStore.setUser({ id: 1, username: 'admin', role: 'admin', token: 'x' } as never);

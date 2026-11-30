@@ -130,6 +130,7 @@ app.include_router(folders.router)
 # spec documents the handlers that actually run.
 app.include_router(links.router)
 app.include_router(lab_link_runtime.router)
+app.include_router(lab_link_runtime.paired_router)
 app.include_router(networks.router)
 # #291: /recordings suffix routes must precede the labs catch-all.
 app.include_router(recordings.router)

@@ -15,6 +15,7 @@
  */
 
 import { ApiError, apiPostDownload } from '$lib/api';
+import type { NodeData } from '$lib/types';
 
 /** Mirror of the backend `CAPTURE_LIMITS['duration_s']` (default, min, max). */
 export const CAPTURE_DURATION_DEFAULT_S = 10;
@@ -96,6 +97,30 @@ export async function captureInterface(
     stopReason: response.headers.get('X-Capture-Stop-Reason') || null,
     packets: packets !== null && Number.isFinite(packets) ? packets : null,
   };
+}
+
+/**
+ * Why a capture on this node cannot start, or `''` when it can (#436/#473).
+ * Shared by the port popover and the link inspector so both explain the
+ * same refusals before Start: capture needs a running device on a host that
+ * can capture. Anything the read model does not prove — stopped, a
+ * non-running controller state (unknown/reserved), a host reporting
+ * `capture: false` — is explained instead of failing after Start. An absent
+ * host entry means "unknown", never "unsupported".
+ */
+export function captureUnavailableReason(
+  node: Pick<NodeData, 'status' | 'runtime_state' | 'assigned_host_id'> | null | undefined,
+  hostCapture: ReadonlyMap<string, boolean>
+): string {
+  if (!node) return '';
+  if (node.status !== 2) return 'Start the device to capture packets.';
+  const state = node.runtime_state;
+  if (state && state !== 'running') return `The device is ${state}; capture needs it running.`;
+  const hostId = node.assigned_host_id;
+  if (hostId && hostCapture.get(hostId) === false) {
+    return 'Packet capture is not available on the host running this device.';
+  }
+  return '';
 }
 
 /** True when the error is the caller's own cancel, not a failure. */

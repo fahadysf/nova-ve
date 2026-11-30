@@ -9,6 +9,7 @@
   import {
     CAPTURE_DURATION_CHOICES_S,
     CAPTURE_DURATION_DEFAULT_S,
+    captureUnavailableReason,
     type InterfaceCaptureTarget,
   } from '$lib/services/interfaceCapture';
   import { captureSession, startCapture, cancelCapture } from '$lib/services/captureSession';
@@ -174,17 +175,7 @@
   // read model does not prove (stopped, unknown/reserved, a host reporting
   // `capture: false`) is explained up front instead of failing after Start.
   $: captureNode = captureTarget ? $labState?.nodes?.[String(captureTarget.nodeId)] : null;
-  $: captureUnavailable = (() => {
-    if (!captureNode) return '';
-    if (captureNode.status !== 2) return 'Start the device to capture packets.';
-    const state = captureNode.runtime_state;
-    if (state && state !== 'running') return `The device is ${state}; capture needs it running.`;
-    const hostId = captureNode.assigned_host_id;
-    if (hostId && $hostCaptureStore.get(hostId) === false) {
-      return 'Packet capture is not available on the host running this device.';
-    }
-    return '';
-  })();
+  $: captureUnavailable = captureUnavailableReason(captureNode, $hostCaptureStore);
 
   function startPopoverCapture() {
     const target = captureTarget;

@@ -735,6 +735,22 @@ export interface LinkMetrics {
   jitter_ms?: number;
 }
 
+/**
+ * Runtime control of one link endpoint (#438/#473): the guest-visible carrier
+ * and the impairment the receiving TAP applies to traffic travelling toward
+ * that node. Saved on the link record by the link-runtime API and replayed
+ * on node start; appearance fields never feed into it.
+ */
+export interface LinkControl {
+  up: boolean;
+  delay_ms: number;
+  jitter_ms: number;
+  loss_pct: number;
+  /** 0 = unlimited. */
+  bandwidth_kbps: number;
+  updated_at?: string;
+}
+
 export interface Link {
   id: string;
   from: LinkEndpoint;
@@ -751,6 +767,8 @@ export interface Link {
   color?: string;
   width?: string;
   metrics?: LinkMetrics;
+  /** Saved runtime control of this endpoint; absent when never set (#473). */
+  control?: LinkControl;
 }
 
 /**

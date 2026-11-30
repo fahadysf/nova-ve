@@ -2681,9 +2681,17 @@ def cmd_read_iface_mac(args: argparse.Namespace) -> int:
 # A single netem root qdisc carries all four values. The command is fixed;
 # the only text a caller contributes is the TAP name, and every number is a
 # plain decimal integer checked against its range before ``tc`` runs.
+#
+# The helper owns only the root qdisc it installs: netem with handle 1:.
+# A root with handle 0: is the kernel's default for the device. Any other
+# root was attached by someone else; it is never replaced or removed.
 # ---------------------------------------------------------------------------
 
 LINK_SHAPE_LAYOUT = "netem-v1"
+# The handle every shaping qdisc of this helper is installed with.
+SHAPE_HANDLE = "1:"
+# The handle the kernel gives a device's default root qdisc.
+DEFAULT_ROOT_HANDLE = "0:"
 # Queue depth in packets: netem's own default, stated so readback is stable.
 NETEM_LIMIT_PACKETS = 1000
 MAX_DELAY_MS = 10000
@@ -2742,6 +2750,16 @@ def _qdisc_list(tap: str) -> list[dict]:
 def _root_qdisc(items: list[dict]) -> dict | None:
     """The listing's root qdisc; ``None`` when none is marked as the root."""
     return next((item for item in items if item.get("root") is True), None)
+
+
+def _owned(root: dict | None) -> bool:
+    """Whether ``root`` is the netem qdisc this helper installs."""
+    return isinstance(root, dict) and root.get("kind") == "netem" and root.get("handle") == SHAPE_HANDLE
+
+
+def _kernel_default(root: dict | None) -> bool:
+    """Whether ``root`` is the device's default: none listed, or handle 0:."""
+    return root is None or root.get("handle") == DEFAULT_ROOT_HANDLE
 
 
 def _whole(value: float | None) -> int | None:
@@ -2813,19 +2831,28 @@ def _shape_of(qdisc: dict | None) -> dict:
 
 
 def _apply_shape(tap: str, delay: int, jitter: int, loss: int, bandwidth: int) -> None:
-    """Install the netem root qdisc, or remove it when nothing is impaired."""
+    """Install the netem root qdisc, or remove it when nothing is impaired.
+
+    Removal deletes only this helper's own qdisc, so it is a no-op on a
+    device that has none and can be repeated. Installing replaces only this
+    helper's qdisc or the kernel default; a root qdisc attached by anything
+    else refuses the change and stays as it is.
+    """
+    current = _root_qdisc(_qdisc_list(tap))
     if not (delay or jitter or loss or bandwidth):
-        # Only a netem root is removed: the device's own default stays.
-        current = _root_qdisc(_qdisc_list(tap))
-        if current is None or current.get("kind") != "netem":
+        if not _owned(current):
             return
         _tc_capture("qdisc", "del", "dev", tap, "root")
-        remaining = _root_qdisc(_qdisc_list(tap))
-        if isinstance(remaining, dict) and remaining.get("kind") == "netem":
+        if _owned(_root_qdisc(_qdisc_list(tap))):
             raise _ShapeError("the netem qdisc is still attached")
         return
+    if not (_owned(current) or _kernel_default(current)):
+        raise _ShapeError(
+            f"a root qdisc not installed by nova-ve ({_describe_qdisc(current)}) is attached; "
+            "it is left in place"
+        )
     argv = [
-        TC_BIN, "qdisc", "replace", "dev", tap, "root", "handle", "1:", "netem",
+        TC_BIN, "qdisc", "replace", "dev", tap, "root", "handle", SHAPE_HANDLE, "netem",
         "limit", str(NETEM_LIMIT_PACKETS),
     ]
     if delay or jitter:
@@ -2839,6 +2866,16 @@ def _apply_shape(tap: str, delay: int, jitter: int, loss: int, bandwidth: int) -
     proc = _run_capture(argv)
     if proc.returncode != 0:
         raise _ShapeError((proc.stderr or "").strip()[:512] or "tc qdisc replace failed")
+
+
+def _describe_qdisc(qdisc: dict) -> str:
+    """``<kind> <handle>`` of a listed qdisc, printable and bounded."""
+    parts = []
+    for key in ("kind", "handle"):
+        value = qdisc.get(key)
+        text = value if isinstance(value, str) else "?"
+        parts.append("".join(ch for ch in text if ch.isprintable())[:32] or "?")
+    return " ".join(parts)
 
 
 def cmd_link_shape_version(args: argparse.Namespace) -> int:

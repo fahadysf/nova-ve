@@ -89,24 +89,29 @@ def test_set_emits_one_fixed_command_from_validated_numbers(helper, capsys, valu
     argv = ["tap-shape-set", TAP] + [part for name, value in values.items() for part in (f"--{name}", value)]
     # The listing before and after is read with the same tc binary; no qdisc is
     # replaced when nothing is impaired and the TAP is already clean.
-    helper._test_replies += [_listing(CLEAN), _listing(CLEAN)] if tail is None else [_reply(), _listing(NESTED)]
+    helper._test_replies += (
+        [_listing(CLEAN), _listing(CLEAN)] if tail is None else [_listing(CLEAN), _reply(), _listing(NESTED)]
+    )
 
     assert helper.main(argv) == 0
     commands = helper._test_capture_calls
     clean = dict(UNKNOWN, qdisc="pfifo_fast", delay_ms=0, jitter_ms=0, loss_pct=0, bandwidth_kbps=0)
+    show = [helper.TC_BIN, "-j", "qdisc", "show", "dev", TAP, "invisible"]
     if tail is None:
-        assert [command[1:] for command in commands] == [["-j", "qdisc", "show", "dev", TAP, "invisible"]] * 2
+        assert commands == [show] * 2
         assert json.loads(capsys.readouterr().out) == clean
     else:
-        assert len(commands) == 2
+        # The root is read first, to know whose it is.
+        assert len(commands) == 3 and commands[0] == show and commands[2] == show
         # The binary, fixed words, the TAP and the four numbers: nothing else.
-        assert commands[0] == [helper.TC_BIN, "qdisc", "replace", "dev", TAP, "root", "handle", "1:", *tail]
-        assert commands[1] == [helper.TC_BIN, "-j", "qdisc", "show", "dev", TAP, "invisible"]
+        assert commands[1] == [helper.TC_BIN, "qdisc", "replace", "dev", TAP, "root", "handle", "1:", *tail]
         assert json.loads(capsys.readouterr().out) == READBACK
 
 
 def test_set_reads_back_what_the_kernel_kept(helper, capsys):
-    helper._test_replies += [_reply(), _listing(dict(NESTED, options=dict(NESTED["options"], limit=7)))]
+    helper._test_replies += [
+        _listing(CLEAN), _reply(), _listing(dict(NESTED, options=dict(NESTED["options"], limit=7))),
+    ]
     argv = ["tap-shape-set", TAP, "--delay-ms", "50", "--jitter-ms", "5", "--loss-pct", "1",
             "--bandwidth-kbps", "10000"]
 
@@ -163,6 +168,110 @@ def test_removal_fails_while_netem_stays_attached(helper, capsys):
 
     assert helper.main(argv) == 1
     assert "still attached" in capsys.readouterr().err
+
+
+# -- whose root qdisc it is ----------------------------------------------------
+
+
+SHAPE_ARGV = ["tap-shape-set", TAP, "--delay-ms", "50", "--jitter-ms", "5", "--loss-pct", "1",
+              "--bandwidth-kbps", "10000"]
+RESET_ARGV = ["tap-shape-set", TAP, "--delay-ms", "0", "--jitter-ms", "0", "--loss-pct", "0",
+              "--bandwidth-kbps", "0"]
+# Roots attached by something else: another handle, or netem under a handle not 1:.
+FOREIGN = [
+    {"kind": "tbf", "handle": "8001:", "root": True, "options": {"rate": 1000}},
+    {"kind": "netem", "handle": "8002:", "root": True, "options": {"limit": 1000}},
+    {"kind": "htb", "handle": "1:", "root": True, "options": {}},
+    {"kind": "fq_codel", "root": True, "options": {}},  # no handle listed: not the default
+]
+# Kernel defaults: whatever the kind, the handle is 0:.
+DEFAULTS = [
+    CLEAN,
+    {"kind": "noqueue", "handle": "0:", "root": True, "refcnt": 2, "options": {}},
+    {"kind": "fq_codel", "handle": "0:", "root": True, "options": {}},
+    {"kind": "mq", "handle": "0:", "root": True, "options": {}},
+]
+
+
+def _verbs(helper) -> list[str]:
+    return [command[1] if command[1] != "-j" else "show" for command in helper._test_capture_calls]
+
+
+@pytest.mark.parametrize("root", FOREIGN, ids=lambda root: f"{root['kind']}-{root.get('handle')}")
+def test_shaping_refuses_a_root_qdisc_it_did_not_install(helper, capsys, root):
+    helper._test_replies.append(_listing(root))
+
+    assert helper.main(SHAPE_ARGV) == 1
+
+    err = capsys.readouterr().err
+    assert "a root qdisc not installed by nova-ve" in err and "it is left in place" in err
+    assert f"({root['kind']} {root.get('handle', '?')})" in err
+    # Read only: nothing was replaced.
+    assert _verbs(helper) == ["show"]
+
+
+@pytest.mark.parametrize("root", FOREIGN, ids=lambda root: f"{root['kind']}-{root.get('handle')}")
+def test_a_reset_preserves_a_root_qdisc_it_did_not_install(helper, capsys, root):
+    helper._test_replies += [_listing(root), _listing(root)]
+
+    assert helper.main(RESET_ARGV) == 0
+
+    assert _verbs(helper) == ["show", "show"]  # the check, then the readback: no delete
+    assert json.loads(capsys.readouterr().out)["qdisc"] == root["kind"]
+
+
+@pytest.mark.parametrize("root", [*DEFAULTS, None], ids=lambda root: root["kind"] if root else "none")
+def test_shaping_replaces_the_kernel_default(helper, root):
+    helper._test_replies += [_listing(root) if root else _listing(), _reply(), _listing(NESTED)]
+
+    assert helper.main(SHAPE_ARGV) == 0
+
+    assert _verbs(helper) == ["show", "qdisc", "show"]
+    assert helper._test_capture_calls[1][2:9] == ["replace", "dev", TAP, "root", "handle", "1:", "netem"]
+
+
+def test_shaping_replaces_its_own_qdisc(helper, capsys):
+    helper._test_replies += [_listing(NESTED), _reply(), _listing(NESTED)]
+
+    assert helper.main(SHAPE_ARGV) == 0
+
+    assert _verbs(helper) == ["show", "qdisc", "show"]
+    assert helper._test_capture_calls[1][2] == "replace"
+    assert json.loads(capsys.readouterr().out) == READBACK
+
+
+def test_a_reset_is_idempotent(helper, capsys):
+    # First: the helper's own qdisc is removed. Second: nothing is left to remove.
+    helper._test_replies += [_listing(NESTED), _reply(), _listing(CLEAN), _listing(CLEAN)]
+    helper._test_replies += [_listing(CLEAN), _listing(CLEAN)]
+
+    assert helper.main(RESET_ARGV) == 0
+    assert helper.main(RESET_ARGV) == 0
+
+    assert _verbs(helper) == ["show", "qdisc", "show", "show", "show", "show"]
+    assert [command[2] for command in helper._test_capture_calls if command[1] == "qdisc"] == ["del"]
+    first, second = (json.loads(line) for line in capsys.readouterr().out.splitlines())
+    assert first == second == dict(UNKNOWN, qdisc="pfifo_fast", delay_ms=0, jitter_ms=0, loss_pct=0,
+                                   bandwidth_kbps=0)
+
+
+def test_a_reset_of_a_device_with_no_root_listed_is_a_no_op(helper):
+    helper._test_replies += [_listing(), _listing()]
+
+    assert helper.main(RESET_ARGV) == 0
+
+    assert _verbs(helper) == ["show", "show"]
+
+
+def test_the_refusal_names_the_foreign_qdisc_in_printable_text_only(helper, capsys):
+    helper._test_replies.append(_listing({"kind": "tbf\n\x1b[31m" + "x" * 80, "handle": 7, "root": True}))
+
+    assert helper.main(SHAPE_ARGV) == 1
+
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and err.count("\n") == 1
+    # 32 printable characters at most: "tbf[31m" and 25 of the x.
+    assert "(tbf[31m" + "x" * 25 + " ?)" in err
 
 
 # -- refusals: nothing reaches the host ----------------------------------------
@@ -224,11 +333,11 @@ def test_set_refuses_jitter_above_delay(helper, capsys, delay, jitter):
 
 
 def test_set_accepts_each_number_at_its_bound(helper):
-    helper._test_replies += [_reply(), _listing(NESTED)]
+    helper._test_replies += [_listing(CLEAN), _reply(), _listing(NESTED)]
     argv = ["tap-shape-set", TAP, "--delay-ms", "10000", "--jitter-ms", "1000", "--loss-pct", "100",
             "--bandwidth-kbps", "10000000"]
     assert helper.main(argv) == 0
-    assert helper._test_capture_calls[0][8:] == [
+    assert helper._test_capture_calls[1][8:] == [
         "netem", "limit", "1000", "delay", "10000ms", "1000ms", "loss", "100%", "rate", "10000000kbit",
     ]
 
@@ -243,13 +352,26 @@ def test_set_requires_every_number(helper):
 
 
 def test_a_refused_command_is_reported_and_nothing_is_read_back(helper, capsys):
-    helper._test_replies.append(_reply(returncode=2, stderr="RTNETLINK answers: No such file or directory"))
+    helper._test_replies += [
+        _listing(CLEAN), _reply(returncode=2, stderr="RTNETLINK answers: No such file or directory"),
+    ]
     argv = ["tap-shape-set", TAP, "--delay-ms", "5", "--jitter-ms", "0", "--loss-pct", "0",
             "--bandwidth-kbps", "0"]
 
     assert helper.main(argv) == 1
 
     assert "No such file or directory" in capsys.readouterr().err
+    assert [command[1] for command in helper._test_capture_calls] == ["-j", "qdisc"]
+
+
+def test_a_device_that_cannot_be_listed_is_not_shaped(helper, capsys):
+    helper._test_replies.append(_reply(returncode=1, stderr="Cannot find device"))
+    argv = ["tap-shape-set", TAP, "--delay-ms", "5", "--jitter-ms", "0", "--loss-pct", "0",
+            "--bandwidth-kbps", "0"]
+
+    assert helper.main(argv) == 1
+
+    assert "Cannot find device" in capsys.readouterr().err
     assert len(helper._test_capture_calls) == 1
 
 
@@ -277,7 +399,7 @@ def test_an_unusable_listing_cannot_be_verified(helper, capsys, reply):
 
 
 def test_a_setting_stands_when_only_its_readback_fails(helper, capsys):
-    helper._test_replies += [_reply(), _reply(stdout="not json")]
+    helper._test_replies += [_listing(CLEAN), _reply(), _reply(stdout="not json")]
     argv = ["tap-shape-set", TAP, "--delay-ms", "5", "--jitter-ms", "0", "--loss-pct", "0",
             "--bandwidth-kbps", "0"]
 

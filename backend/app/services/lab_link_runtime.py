@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 
-"""Link runtime control (#438): the carrier and impairment of one link endpoint.
+"""Link runtime control (#438): the carrier and impairment of link endpoints.
 
 A link of the v2 schema joins one node interface to one network. Its control
 record, ``link["control"]``, states what the node should experience on that
@@ -22,14 +22,21 @@ from its record, and what it does right now is read back from the host (the
 kernel's qdisc, the TAP in sysfs). QEMU sets a netdev's carrier over QMP but
 has no query for it, so a carrier change is reported as acknowledged rather
 than verified; ``verification`` says how far the observation goes.
+
+One request may set one endpoint or two (#473), typically the two ends of a
+point-to-point link. Both are saved under one lab revision or neither is,
+and an endpoint changed on the host is given its previous settings again
+when the other one fails.
 """
 
 from __future__ import annotations
 
+import copy
 import logging
-from dataclasses import dataclass
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from app.services import audit_service, host_net
 from app.services import link_service as _links
@@ -42,7 +49,7 @@ from app.services.lab_service import (
     locked_lab_async,
 )
 from app.services.node_runtime_service import NodeRuntimeService
-from app.services.runtime_mutex import runtime_mutex
+from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.shared_network_service import bridge_identity
 from app.services.ws_hub import ws_hub
 
@@ -56,6 +63,8 @@ LIMITS = host_net.LINK_SHAPE_LIMITS
 # Runtime-record list of the node's TAPs this backend gave a netem qdisc.
 SHAPED_TAPS_KEY = "shaped_taps"
 MAX_MESSAGE_CHARS = 300
+# Endpoints one request may set: both ends of a point-to-point link.
+MAX_TARGETS = 2
 
 _LAB_MISSING = "Lab does not exist (60038)."
 _NO_ENDPOINT = (
@@ -74,6 +83,12 @@ _ACKNOWLEDGED = (
 )
 _CARRIER_UNKNOWN = (
     "QEMU has no query for link state, so the guest-visible carrier is not read back."
+)
+_DUPLICATE = "The same interface is named twice; a request sets each interface at most once."
+_NOT_APPLIED = "Nothing was changed: another endpoint of the request cannot be controlled here."
+_PUT_BACK = (
+    "The saved settings were restored, and every endpoint changed on the host was given "
+    "its previous settings again."
 )
 
 
@@ -508,13 +523,61 @@ def _not_running(state: str) -> dict[str, Any]:
     return {"node_state": state, "carrier": None, "tap": None, "impairment": None}
 
 
+def _check_mode(mode: str) -> None:
+    if mode not in ("preflight", "apply"):
+        raise ValueError(f"Unsupported link runtime mode: {mode}")
+
+
+def _why(error: Exception) -> str:
+    return error.message if isinstance(error, LinkRuntimeError) else _truncate(error)
+
+
+@dataclass(frozen=True)
+class EndpointChange:
+    """One endpoint of an apply: the link, the node interface the caller
+    names as its end, and the settings that change (only those present)."""
+
+    link_id: str
+    interface: tuple[int, int]
+    changes: Mapping[str, Any]
+
+
+@dataclass(eq=False)
+class _Plan:
+    """One endpoint of an apply, as worked out under the lab lock."""
+
+    target: Target
+    previous: Control | None
+    desired: Control
+    changed: bool
+    notes: list[str]
+    state: str = "stopped"
+    reasons: list[dict[str, str]] = field(default_factory=list)
+
+
+def _link_id(plan: _Plan) -> str:
+    return str(plan.target.link.get("id"))
+
+
+class _EnforceFailed(Exception):
+    """A host command failed after the interface was touched. ``restored``
+    says whether what had been changed was put back."""
+
+    def __init__(self, error: Exception, restored: bool) -> None:
+        super().__init__(str(error))
+        self.error = error
+        self.restored = restored
+
+
 class LabLinkRuntimeService:
-    """The one operation behind ``/links/{id}/runtime``.
+    """The operation behind ``/links/{id}/runtime`` and ``/link-runtime``.
 
     :meth:`inspect` reads a link endpoint without changing anything.
     :meth:`apply` is the same check with a resulting state: in ``preflight``
     mode it only reports; in ``apply`` mode it persists the settings and
     enforces them on a running node. All return the same report.
+    :meth:`apply_pair` does what :meth:`apply` does for one or two
+    endpoints at once and returns a report for each.
     """
 
     def __init__(self, runtime_service: Any | None = None) -> None:
@@ -889,125 +952,240 @@ class LabLinkRuntimeService:
         ``changes`` holds only the fields being set: ``up``, ``delay_ms``,
         ``jitter_ms``, ``loss_pct`` and ``bandwidth_kbps``.
         """
-        if mode not in ("preflight", "apply"):
-            raise ValueError(f"Unsupported link runtime mode: {mode}")
+        _check_mode(mode)
+        request = EndpointChange(str(link_id), interface, changes)
         normalized = _normalize_relative_lab_path(lab_path)
-        # Read once outside every lock to learn the node endpoint, which keys
-        # the per-interface mutex. All of it is resolved again under the lock.
-        data = _read(normalized)
-        probe = self._resolve(normalized, data, link_id, interface)
         if mode == "preflight":
-            return await _settled(
-                _Cancellation(), self._preflight, normalized, link_id, interface,
-                expected_revision, changes,
+            reports = await _settled(
+                _Cancellation(), self._preflight, normalized, [request], expected_revision, False,
             )
-        return await self._apply(
-            normalized, link_id, interface, expected_revision, actor, changes,
-            str(probe.lab_id), probe.node_id, probe.interface_index,
-        )
+        else:
+            reports = await self._apply(normalized, [request], expected_revision, actor, paired=False)
+        return reports[0]
+
+    async def apply_pair(
+        self,
+        lab_path: str,
+        targets: Sequence[EndpointChange],
+        *,
+        expected_revision: int,
+        mode: str = "apply",
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        """:meth:`apply` for one or two endpoints, as one change of the lab.
+
+        The usual pair is the two ends of a point-to-point link. Every
+        endpoint is checked before anything is written; all are saved under
+        one revision, or none is. Should enforcing one fail, the lab goes
+        back to its previous revision and every endpoint already changed on
+        the host is given its previous settings again. Returns the reports
+        in request order::
+
+            {"lab", "mode", "revision", "changed", "results": [report, ...]}
+        """
+        _check_mode(mode)
+        requests = list(targets)
+        if not 1 <= len(requests) <= MAX_TARGETS:
+            raise ValueError(f"A link runtime request names 1 to {MAX_TARGETS} endpoints, not {len(requests)}")
+        named: set[tuple[int, int]] = set()
+        for request in requests:
+            key = (int(request.interface[0]), int(request.interface[1]))
+            if key in named:
+                raise LinkRuntimeError(
+                    422, "duplicate_target", _DUPLICATE,
+                    data={"interface": {"node_id": key[0], "interface_index": key[1]}},
+                )
+            named.add(key)
+        normalized = _normalize_relative_lab_path(lab_path)
+        if mode == "preflight":
+            reports = await _settled(
+                _Cancellation(), self._preflight, normalized, requests, expected_revision, True,
+            )
+        else:
+            reports = await self._apply(normalized, requests, expected_revision, actor, paired=True)
+        return {
+            "lab": "/" + normalized.strip("/"),
+            "mode": mode,
+            "revision": reports[0]["revision"],
+            "changed": any(report["changed"] for report in reports),
+            "results": reports,
+        }
+
+    def _desired(self, previous: Control | None, request: EndpointChange, paired: bool) -> Control:
+        """The settings ``request`` results in; a paired refusal names its link."""
+        try:
+            return self._settings(previous, request.changes)
+        except LinkRuntimeError as exc:
+            if paired:
+                exc.data = {"link_id": request.link_id}
+            raise
 
     def _preflight(
-        self, lab_path: str, link_id: str, interface: tuple[int, int],
-        expected_revision: int, changes: dict[str, Any],
-    ) -> dict[str, Any]:
+        self, lab_path: str, requests: list[EndpointChange], expected_revision: int, paired: bool,
+    ) -> list[dict[str, Any]]:
         """Read-only: the checks of an apply, and what is in force now."""
         data = _read(lab_path)
-        target = self._resolve(lab_path, data, link_id, interface)
+        targets = [self._resolve(lab_path, data, request.link_id, request.interface) for request in requests]
         if _revision(data) != expected_revision:
             raise _revision_error(_revision(data), expected_revision)
-        previous, unusable = self._saved(target.link)
-        desired = self._settings(previous, changes)
-        notes: list[str] = []
-        if unusable:
-            notes.append(f"The saved settings of this link are unusable ({unusable}); applying replaces them.")
-        state = self._state(target)
-        reasons = self._reasons(target, state)
-        observed, found = self._observe(target, state)
-        changed = (previous or Control()) != desired or bool(unusable)
-        if changed:
-            notes.append("Nothing was changed; send the same request with mode=apply to save and enforce it.")
-        return self._report(
-            target, mode="preflight", revision=_revision(data), changed=changed, previous=previous,
-            desired=desired, reasons=reasons, observed=observed, notes=[*notes, *found],
-        )
+        planned = []
+        for request, target in zip(requests, targets):
+            previous, unusable = self._saved(target.link)
+            planned.append((target, previous, unusable, self._desired(previous, request, paired)))
+        reports = []
+        for target, previous, unusable, desired in planned:
+            notes: list[str] = []
+            if unusable:
+                notes.append(f"The saved settings of this link are unusable ({unusable}); applying replaces them.")
+            state = self._state(target)
+            reasons = self._reasons(target, state)
+            observed, found = self._observe(target, state)
+            changed = (previous or Control()) != desired or bool(unusable)
+            if changed:
+                notes.append("Nothing was changed; send the same request with mode=apply to save and enforce it.")
+            reports.append(self._report(
+                target, mode="preflight", revision=_revision(data), changed=changed, previous=previous,
+                desired=desired, reasons=reasons, observed=observed, notes=[*notes, *found],
+            ))
+        return reports
 
     async def _apply(
-        self, lab_path: str, link_id: str, interface: tuple[int, int], expected_revision: int,
-        actor: str | None, changes: dict[str, Any], lab_id: str, node_id: int, index: int,
-    ) -> dict[str, Any]:
+        self, lab_path: str, requests: list[EndpointChange], expected_revision: int,
+        actor: str | None, *, paired: bool,
+    ) -> list[dict[str, Any]]:
+        # Read once outside every lock to learn the node endpoints, which key
+        # the per-interface mutexes. All of it is resolved again under the lock.
+        data = _read(lab_path)
+        probes = [self._resolve(lab_path, data, request.link_id, request.interface) for request in requests]
+        lab_id = str(probes[0].lab_id)
         cancellation = _Cancellation()
-        # Interface mutex first, then the lab lock: the order create_link and
-        # delete_link take, so a link change on this interface cannot interleave.
-        async with runtime_mutex.acquire(lab_id, node_id, index):
-            async with locked_lab_async(lab_path, reader=_read) as locked:
-                target = self._resolve(lab_path, locked.data, link_id, interface)
-                if _revision(locked.data) != expected_revision:
-                    raise _revision_error(_revision(locked.data), expected_revision)
-                previous, unusable = self._saved(target.link)
-                desired = self._settings(previous, changes)
-                state = await _settled(cancellation, self._state, target)
-                reasons = await _settled(cancellation, self._reasons, target, state)
-                for reason in reasons:
-                    if reason["code"] in _BUSY_STATUSES:
-                        raise LinkRuntimeError(_BUSY_STATUSES[reason["code"]], "busy", reason["message"])
-                notes: list[str] = []
-                if unusable:
-                    notes.append(
-                        f"The saved settings of this link were unusable ({unusable}) and have been replaced."
-                    )
-                if reasons:
-                    raise LinkRuntimeError(
-                        422, "unsupported", reasons[0]["message"],
-                        data=self._report(
-                            target, mode="apply", revision=_revision(locked.data), changed=False,
-                            previous=previous, desired=desired, reasons=reasons,
-                            outcome="unsupported", notes=notes,
-                        ),
-                    )
-                changed = (previous or Control()) != desired or bool(unusable)
-                if changed:
-                    write_control(target.link, desired)
-                    locked.data.pop("topology", None)
-                    locked.save()
-                report = await self._converge(
-                    locked, target, previous, desired, state, changed, notes, expected_revision, cancellation
-                )
+        async with AsyncExitStack() as held:
+            # Interface mutexes first, then the lab lock: the order create_link
+            # and delete_link take, so a link change on these interfaces cannot
+            # interleave. The mutexes are taken in one order, so two requests
+            # naming the same two interfaces cannot each hold one.
+            for node_id, index in sorted((probe.node_id, probe.interface_index) for probe in probes):
+                await held.enter_async_context(runtime_mutex.acquire(lab_id, node_id, index))
+            locked = await held.enter_async_context(locked_lab_async(lab_path, reader=_read))
+            plans = await self._plan(locked, lab_path, requests, expected_revision, paired, cancellation)
+            changed = [plan for plan in plans if plan.changed]
+            snapshot = None
+            if changed:
+                snapshot = copy.deepcopy(locked.data)
+                snapshot.pop("topology", None)
+                for plan in changed:
+                    write_control(plan.target.link, plan.desired)
+                locked.data.pop("topology", None)
+                locked.save()
+            revision = locked.revision if changed else _revision(locked.data)
+            reports = await self._converge_all(
+                locked, plans, revision, snapshot, expected_revision, paired, cancellation,
+            )
         if changed:
-            await notify_after_mutation(self._announce(target, report, actor), cancellation.cancelled)
-        return report
+            await notify_after_mutation(self._announce_all(plans, reports, actor), cancellation.cancelled)
+        return reports
+
+    async def _plan(
+        self, locked: Any, lab_path: str, requests: list[EndpointChange], expected_revision: int,
+        paired: bool, cancellation: _Cancellation,
+    ) -> list[_Plan]:
+        """Resolve every endpoint again under the lab lock and check the
+        request. Raises before anything is written."""
+        targets = [self._resolve(lab_path, locked.data, request.link_id, request.interface) for request in requests]
+        if _revision(locked.data) != expected_revision:
+            raise _revision_error(_revision(locked.data), expected_revision)
+        plans: list[_Plan] = []
+        for request, target in zip(requests, targets):
+            previous, unusable = self._saved(target.link)
+            desired = self._desired(previous, request, paired)
+            notes = [
+                f"The saved settings of this link were unusable ({unusable}) and have been replaced."
+            ] if unusable else []
+            changed = (previous or Control()) != desired or bool(unusable)
+            plans.append(_Plan(target, previous, desired, changed, notes))
+        for plan in plans:
+            plan.state = await _settled(cancellation, self._state, plan.target)
+            plan.reasons = await _settled(cancellation, self._reasons, plan.target, plan.state)
+        for plan in plans:
+            for reason in plan.reasons:
+                if reason["code"] in _BUSY_STATUSES:
+                    raise LinkRuntimeError(_BUSY_STATUSES[reason["code"]], "busy", reason["message"])
+        refused = [plan for plan in plans if plan.reasons]
+        if refused:
+            reports = await _settled(cancellation, self._refusal_reports, plans, _revision(locked.data))
+            first = refused[0]
+            if not paired:
+                raise LinkRuntimeError(422, "unsupported", first.reasons[0]["message"], data=reports[0])
+            raise LinkRuntimeError(
+                422, "unsupported", f"Link {_link_id(first)}: {first.reasons[0]['message']}",
+                data={"results": reports},
+            )
+        return plans
+
+    def _refusal_reports(self, plans: list[_Plan], revision: int) -> list[dict[str, Any]]:
+        """The report of every endpoint of a request refused as unsupported."""
+        return [
+            self._report(
+                plan.target, mode="apply", revision=revision, changed=False, previous=plan.previous,
+                desired=plan.desired, reasons=plan.reasons,
+                notes=plan.notes if plan.reasons else [*plan.notes, _NOT_APPLIED],
+            )
+            for plan in plans
+        ]
+
+    async def _converge_all(
+        self, locked: Any, plans: list[_Plan], revision: int, snapshot: dict | None,
+        expected_revision: int, paired: bool, cancellation: _Cancellation,
+    ) -> list[dict[str, Any]]:
+        """Bring every endpoint to its saved settings, in request order. The
+        lab lock is held.
+
+        Should one fail, the lab is written back as ``snapshot`` and every
+        endpoint already brought to new settings is given its previous ones.
+        """
+        reports: list[dict[str, Any]] = []
+        applied: list[_Plan] = []
+        for index, plan in enumerate(plans):
+            try:
+                report, enforced = await self._converge(plan, revision, cancellation)
+            except Exception as exc:  # noqa: BLE001 - every failure is answered by putting things back
+                error, restored = (exc.error, exc.restored) if isinstance(exc, _EnforceFailed) else (exc, True)
+                failure = await self._failure(
+                    locked, plans, index, error, restored, applied, snapshot,
+                    revision, expected_revision, paired, cancellation,
+                )
+                raise failure
+            reports.append(report)
+            if enforced and plan.changed:
+                applied.append(plan)
+        return reports
 
     async def _converge(
-        self, locked: Any, target: Target, previous: Control | None, desired: Control, state: str,
-        changed: bool, notes: list[str], expected_revision: int, cancellation: _Cancellation,
-    ) -> dict[str, Any]:
-        """Make the node agree with the saved settings. The lab lock is held.
+        self, plan: _Plan, revision: int, cancellation: _Cancellation,
+    ) -> tuple[dict[str, Any], bool]:
+        """Make the node agree with the saved settings of one endpoint.
 
-        A running node is always told its carrier and shaping again: both
-        commands are idempotent, and only their readback shows whether the
-        settings were already in force.
+        Returns the report and whether the host was changed. A running node
+        is always told its carrier and shaping again: both commands are
+        idempotent, and only their readback shows whether the settings were
+        already in force.
         """
-        revision = locked.revision if changed else _revision(locked.data)
+        target, notes = plan.target, plan.notes
         common: dict[str, Any] = {
-            "mode": "apply", "revision": revision, "changed": changed,
-            "previous": previous, "desired": desired, "reasons": [],
+            "mode": "apply", "revision": revision, "changed": plan.changed,
+            "previous": plan.previous, "desired": plan.desired, "reasons": [],
         }
-        if state != "running":
+        if plan.state != "running":
             # Saved only. The reconciler applies it when the node starts.
             return self._report(
-                target, **common, observed=_not_running(state),
-                outcome="pending" if changed else "unchanged",
+                target, **common, observed=_not_running(plan.state),
+                outcome="pending" if plan.changed else "unchanged",
                 notes=[*notes, "The node is not running; the settings are saved and "
-                       "take effect when the node starts."] if changed else notes,
-            )
-        try:
-            observed, enforced = await _settled(
-                cancellation, self._enforce, target, desired, (previous or Control()).up
-            )
-        except Exception:
-            if changed:
-                # Neither a changed host nor a changed lab stays behind.
-                self._restore(locked, target.link, previous, expected_revision)
-            raise
+                       "take effect when the node starts."] if plan.changed else notes,
+            ), False
+        observed, enforced = await _settled(
+            cancellation, self._enforce, target, plan.desired, plan.previous or Control()
+        )
         notes = [*notes, *enforced]
         if observed.get("node_state") != "running":
             # The node stopped under the request; its TAPs went with it, and
@@ -1017,36 +1195,140 @@ class LabLinkRuntimeService:
                 notes=[*notes, "The node stopped while its settings were applied; "
                        "they take effect when it starts."],
                 carrier_acknowledged=True,
-            )
+            ), False
         return self._report(
-            target, **common, observed=observed, outcome="completed" if changed else "unchanged",
+            target, **common, observed=observed, outcome="completed" if plan.changed else "unchanged",
             notes=notes, carrier_acknowledged=True,
+        ), True
+
+    async def _failure(
+        self, locked: Any, plans: list[_Plan], index: int, error: Exception, restored: bool,
+        applied: list[_Plan], snapshot: dict | None, revision: int, expected_revision: int,
+        paired: bool, cancellation: _Cancellation,
+    ) -> Exception:
+        """Put the lab and the host back after endpoint ``index`` failed, and
+        return the error to raise. The lab lock is held.
+
+        ``restored`` says whether the failed endpoint put back what it had
+        changed. Each endpoint in ``applied`` holds its new settings and is
+        given its previous ones again. When anything could not be put back
+        the request fails as ``reconciliation_required``: an endpoint may not
+        match its saved settings.
+        """
+        lab_restored = snapshot is None or self._restore(locked, snapshot)
+        unrestored: list[_Plan] = [] if restored else [plans[index]]
+        undone: dict[_Plan, tuple[dict[str, Any] | None, str | None]] = {}
+        for plan in applied:
+            try:
+                observed, _ = await _settled(
+                    cancellation, self._enforce, plan.target, plan.previous or Control(), plan.desired,
+                )
+                undone[plan] = observed, None
+            except _EnforceFailed as exc:
+                unrestored.append(plan)
+                undone[plan] = None, _why(exc.error)
+            except LinkRuntimeError as exc:
+                if exc.reason == "busy":
+                    # The node stopped: its TAPs, and what was set on them, went with it.
+                    undone[plan] = None, None
+                else:
+                    unrestored.append(plan)
+                    undone[plan] = None, _why(exc)
+            except Exception as exc:  # noqa: BLE001 - reported below; the first failure stays the cause
+                unrestored.append(plan)
+                undone[plan] = None, _why(exc)
+        if not lab_restored:
+            unrestored.extend(plan for plan in plans if plan.changed and plan not in unrestored)
+        if not unrestored and not paired:
+            return error
+        why = _why(error)
+        reports = await _settled(
+            cancellation, self._failure_reports, plans, index, why, undone, unrestored,
+            expected_revision if lab_restored else revision, lab_restored,
         )
+        failed = _link_id(plans[index])
+        if unrestored:
+            names = [_link_id(plan) for plan in plans if plan in unrestored]
+            which = f"link {names[0]}" if len(names) == 1 else "links " + " and ".join(names)
+            return LinkRuntimeError(
+                500, "reconciliation_required",
+                f"Applying the link settings failed on link {failed}: {why} Putting the previous "
+                f"settings back did not complete, so {which} may not match the saved settings; "
+                "apply the settings again or reset them.",
+                data={"results": reports, "failed_targets": names},
+            )
+        message = f"Link {failed}: {why} {_PUT_BACK}"
+        if isinstance(error, RuntimeMutexContention):
+            # A start, stop or reconcile held the node: a retry, not a host refusal.
+            return LinkRuntimeError(409, "busy", message, data={"results": reports})
+        if isinstance(error, LinkRuntimeError):
+            return LinkRuntimeError(
+                error.status, error.reason, message, data={"results": reports}, headers=error.headers,
+            )
+        return LinkRuntimeError(500, "failed", message, data={"results": reports})
+
+    def _failure_reports(
+        self, plans: list[_Plan], index: int, why: str,
+        undone: Mapping[_Plan, tuple[dict[str, Any] | None, str | None]],
+        unrestored: list[_Plan], revision: int, lab_restored: bool,
+    ) -> list[dict[str, Any]]:
+        """The report of every endpoint of a request that failed, read after
+        everything was put back as far as it would go."""
+        reports = []
+        for position, plan in enumerate(plans):
+            observed, acknowledged = None, None
+            if position == index:
+                note = f"Enforcing these settings failed: {why}"
+                note += (
+                    " Putting the previous settings back on this endpoint failed too; it may still hold the new ones."
+                    if plan in unrestored else " What had been changed on this endpoint was put back."
+                )
+            elif plan in undone:
+                observed, problem = undone[plan]
+                if problem is not None:
+                    note = (f"The new settings were in force; putting the previous ones back failed ({problem}), "
+                            "so this endpoint may still hold the new ones.")
+                elif observed is None:
+                    note = "The node stopped while the request ran; nothing is in force on it."
+                else:
+                    note = "The new settings were in force and were taken back because another endpoint failed."
+                    acknowledged = True
+            elif position < index:
+                note = "Nothing on the host needed taking back for this endpoint."
+            else:
+                note = "Not attempted: an earlier endpoint of the request failed."
+            if not lab_restored and plan.changed:
+                note += " The lab file could not be put back and still holds the new settings."
+            reports.append(self._report(
+                plan.target, mode="apply", revision=revision, changed=False, previous=plan.previous,
+                desired=(plan.previous or Control()) if lab_restored else plan.desired, reasons=[],
+                observed=observed, outcome="failed", notes=[note], carrier_acknowledged=acknowledged,
+            ))
+        return reports
 
     @staticmethod
-    def _restore(locked: Any, link: dict, previous: Control | None, revision: int) -> None:
-        """Put the previous control back under the same lock. Not an edit:
-        the revision returns to what it was."""
+    def _restore(locked: Any, snapshot: dict) -> bool:
+        """Write the lab back as it was read under this lock. Not an edit:
+        the revision returns to what it was. Reports whether it worked."""
         try:
-            if previous is None:
-                link.pop(CONTROL_KEY, None)
-            else:
-                write_control(link, previous)
-            meta = locked.data.setdefault("meta", {})
-            meta["revision"] = revision
-            locked.data.pop("topology", None)
-            locked.save(bump_revision=False)
+            locked.restore(snapshot)
         except Exception:  # noqa: BLE001 - reported; it must not mask the failure
-            _logger.exception("link control: could not restore the settings of link %s", link.get("id"))
+            _logger.exception("link control: could not restore the saved settings of lab %s", locked.path)
+            return False
+        return True
 
-    def _enforce(self, target: Target, desired: Control, carrier_before: bool) -> tuple[dict[str, Any], list[str]]:
+    def _enforce(self, target: Target, desired: Control, previous: Control) -> tuple[dict[str, Any], list[str]]:
         """Bring a running node's interface to ``desired``, then read it back.
 
         Returns the observation and what could not be read. Runs in a worker
         while the caller holds the per-interface mutex. The node mutex is taken
         here, in that order, so a concurrent start, stop or reconcile pass
-        cannot interleave with these host commands. Should the shaping fail
-        after the carrier was dropped, the carrier is put back as well.
+        cannot interleave with these host commands.
+
+        A refusal before the interface is touched is raised as it is. Should a
+        command fail after that, the carrier and the shaping already changed
+        are given ``previous`` again, and the failure is raised as
+        :class:`_EnforceFailed`, which says whether that worked.
         """
         runtime_service = self.runtime
         lab_id, node_id, index = target.lab_id, target.node_id, target.interface_index
@@ -1070,34 +1352,52 @@ class LabLinkRuntimeService:
                         f"QEMU did not accept the carrier change for interface {index}: {_truncate(why)}",
                     )
 
-            # Down: drop the carrier before touching the shaping. Up: shape
-            # first, so traffic meets its impairment as soon as it flows.
-            flipped = False
-            try:
-                if not desired.up:
-                    carrier(False)
-                    flipped = True
-                shaped = shape_tap(runtime_service, runtime, lab_id, node_id, index, desired, force=True)
+            def shape(control: Control) -> dict[str, Any]:
+                shaped = shape_tap(runtime_service, runtime, lab_id, node_id, index, control, force=True)
                 if shaped["error"]:
                     raise LinkRuntimeError(
                         500, "failed",
                         f"The host did not accept the shaping for interface {index}: {shaped['error']}",
                     )
-            except Exception:
-                if flipped:
+                return shaped
+
+            # Down: drop the carrier before touching the shaping. Up: shape
+            # first, so traffic meets its impairment as soon as it flows.
+            carrier_set = reshaped = False
+            try:
+                if not desired.up:
+                    carrier(False)
+                    carrier_set = True
+                shaped = shape(desired)
+                reshaped = True
+                if desired.up:
+                    carrier(True)
+                    carrier_set = True
+                # The helper read the qdisc back after setting it: that is the
+                # observation, so the host is not asked once more.
+                return self._observe(target, "running", shaped["observed"])
+            except Exception as exc:  # noqa: BLE001 - put back, then raised with the outcome
+                put_back = True
+                for done, step, what in (
+                    (reshaped, lambda: shape(previous), "shaping"),
+                    (carrier_set, lambda: carrier(previous.up), "carrier"),
+                ):
+                    if not done:
+                        continue
                     try:
-                        carrier(carrier_before)
+                        step()
                     except Exception:  # noqa: BLE001 - the first failure is the one to report
+                        put_back = False
                         _logger.warning(
-                            "link control: could not restore the carrier of node %s interface %s",
-                            node_id, index,
+                            "link control: could not restore the %s of node %s interface %s",
+                            what, node_id, index,
                         )
-                raise
-            if desired.up:
-                carrier(True)
-            # The helper read the qdisc back after setting it: that is the
-            # observation, so the host is not asked once more.
-            return self._observe(target, "running", shaped["observed"])
+                raise _EnforceFailed(exc, put_back) from exc
+
+    async def _announce_all(self, plans: list[_Plan], reports: list[dict[str, Any]], actor: str | None) -> None:
+        for plan, report in zip(plans, reports):
+            if plan.changed:
+                await self._announce(plan.target, report, actor)
 
     async def _announce(self, target: Target, report: dict[str, Any], actor: str | None) -> None:
         before = report["previous"] or Control().as_dict()
@@ -1115,8 +1415,8 @@ class LabLinkRuntimeService:
                 },
             ),
         )
+        # The serialized link carries the control record just written.
         payload = _links._link_with_state(target.link)
-        payload["control"] = dict(target.link.get(CONTROL_KEY) or {})
         await ws_hub.publish(target.lab_path, "link_updated", {"link": payload, "revision": report["revision"]})
 
 
@@ -1127,9 +1427,11 @@ __all__ = [
     "CONTROL_KEY",
     "Control",
     "ControlRecordError",
+    "EndpointChange",
     "InvalidSettings",
     "LabLinkRuntimeService",
     "LinkRuntimeError",
+    "MAX_TARGETS",
     "Target",
     "clear_stale_shaping",
     "converge_at_start",

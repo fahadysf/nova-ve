@@ -4,6 +4,7 @@
 import type { Edge } from '@xyflow/svelte';
 import type { Obstacle } from './router';
 import type { Link, LinkReconciliation, LinkStyle } from '$lib/types';
+import { describeProfile, isCarrierDown, isImpaired, type EdgeEndpointRef } from './linkRuntime';
 
 export interface DeriveEdgesDefaults {
   link_style?: LinkStyle;
@@ -149,6 +150,40 @@ export function buildNetworkSlotMap(
 }
 
 /**
+ * #473: the controllable endpoint of a link record — the node interface it
+ * attaches — for the link inspector and the capture indicator.
+ */
+function endpointRef(link: Link): EdgeEndpointRef | null {
+  const nodeId = link.from?.node_id;
+  const interfaceIndex = link.from?.interface_index;
+  if (typeof nodeId !== 'number' || typeof interfaceIndex !== 'number') return null;
+  return {
+    link_id: String(link.id),
+    node_id: nodeId,
+    interface_index: interfaceIndex,
+    network_id: typeof link.to?.network_id === 'number' ? link.to.network_id : null,
+  };
+}
+
+/**
+ * #473: impaired / carrier-down summary from the saved ``control`` of the
+ * edge's link records. A pair edge is down when either end's carrier is
+ * down and impaired when either receiving TAP is shaped.
+ */
+export function controlIndicatorsFor(links: readonly Link[]): {
+  down: boolean;
+  impaired: boolean;
+  impaired_summary: string;
+} {
+  const shaped = links.filter((link) => isImpaired(link.control));
+  return {
+    down: links.some((link) => isCarrierDown(link.control)),
+    impaired: shaped.length > 0,
+    impaired_summary: [...new Set(shaped.map((link) => describeProfile(link.control)))].join('; '),
+  };
+}
+
+/**
  * Derive SvelteFlow edges from:
  *  1. ``links``           — declared links from ``lab.json`` (source of truth).
  *  2. ``divergentByLinkId`` — map of link_id → {@link LinkReconciliation} for
@@ -230,6 +265,10 @@ export function deriveEdges(
         width: a.width ?? '1',
         implicit_bridge_network_id: networkId,
         implicit_bridge_link_ids: [a.id, b.id],
+        endpoints: [srcLink, dstLink]
+          .map(endpointRef)
+          .filter((entry): entry is EdgeEndpointRef => entry !== null),
+        indicators: controlIndicatorsFor([a, b]),
       },
     });
   }
@@ -318,6 +357,8 @@ export function deriveEdges(
         divergent: isDivergent,
         orphan_implicit: isOrphanImplicit,
         last_checked: divEntry?.last_checked ?? null,
+        endpoints: [endpointRef(link)].filter((entry): entry is EdgeEndpointRef => entry !== null),
+        indicators: controlIndicatorsFor([link]),
       },
     });
   }
