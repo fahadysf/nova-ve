@@ -378,8 +378,30 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
     expect(JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null').payload).not.toHaveProperty('extras');
   });
 
-  it('shows IOL as restart-required even if the catalog marks hotplug true', async () => {
+  it('shows hot-plug supported for IOL when the catalog marks hotplug true', async () => {
     const catalog = makeCatalog(makeIolTemplate({ hotplug: true, max_nics: 8, machine: null }));
+    vi.mocked(apiGetData).mockResolvedValueOnce({
+      installed: true,
+      directory: '/var/lib/nova-ve/iourc',
+      path: '/var/lib/nova-ve/iourc/iourc',
+      filename: 'iourc',
+      size: 12,
+      hostname: 'nova-host',
+      fqdn: 'nova-host',
+      ips: ['192.0.2.10'],
+      host_id: '00000000',
+    });
+
+    render(NodeConfigModal, { props: { open: true, mode: 'create', catalog, node: null } });
+    await tick();
+
+    expect(screen.getByTestId('capabilities-banner')).toBeTruthy();
+    expect(screen.getByText('Hot-plug supported')).toBeTruthy();
+    expect(screen.queryByText('Live link changes: boot NICs only')).toBeNull();
+  });
+
+  it('shows boot NICs only for IOL when the catalog marks hotplug false', async () => {
+    const catalog = makeCatalog(makeIolTemplate({ hotplug: false, max_nics: 8, machine: null }));
     vi.mocked(apiGetData).mockResolvedValueOnce({
       installed: true,
       directory: '/var/lib/nova-ve/iourc',

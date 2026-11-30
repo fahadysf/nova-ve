@@ -79,18 +79,15 @@ template before instantiation.
 
 ## Link changes on a running node
 
-A link added to a running Dynamips node is plugged in live when the
-interface already has its TAP device, and deleting a link unplugs the
-interface. An interface without a TAP yet is connected at the node's
+A link added to a running Dynamips or IOL node is plugged in live when
+the interface already has its TAP device, and deleting a link unplugs
+the interface. An interface without a TAP yet is connected at the node's
 next start.
 
 The canvas refuses a link that would need a new NIC on a running node
-whose template sets `hotplug: false` (Dynamips templates default to
-`hotplug: true`) and shows a "Restart required to change topology"
+whose template sets `hotplug: false` (Dynamips and IOL templates default
+to `hotplug: true`) and shows a "Restart required to change topology"
 banner for a few seconds.
-
-Running IOL nodes cannot be rewired from the canvas. Stop the node,
-change the link, and start it again.
 
 ## Authoring a template by hand
 
@@ -154,5 +151,9 @@ license directory (`/var/lib/nova-ve/iourc/` by default). The IOL node add
 modal shows the system license status and can upload a license file into that
 directory.
 
-A running IOL node cannot be rewired from the canvas. Stop and restart the
-affected node after adding, removing, or moving an IOL link.
+A link added to a running IOL node is plugged in live when the interface
+already has its TAP device, and deleting a link unplugs the interface.
+An interface without a TAP yet is connected at the node's next start.
+When a template sets `hotplug: false`, the canvas refuses a link that
+would need a new NIC on a running node and shows the "Restart required
+to change topology" banner.

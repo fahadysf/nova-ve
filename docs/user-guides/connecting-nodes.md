@@ -25,7 +25,7 @@ In the canvas, networks are rendered as blue pill-shaped nodes with a connection
 3. Drop on:
     - a free port on another node — produces a peer link.
     - the open slot on a network — produces a node-to-network link.
-4. The canvas commits the link to the lab JSON and — for Docker, QEMU and Dynamips nodes that are running — hot-attaches the interface at runtime. A Dynamips interface that has no TAP device yet waits for the node's next start. Running IOL nodes cannot be rewired: the canvas blocks the drag and asks for a restart.
+4. The canvas commits the link to the lab JSON and — for Docker, QEMU, IOL and Dynamips nodes that are running — hot-attaches the interface at runtime. An IOL or Dynamips interface that has no TAP device yet waits for the node's next start.
 
 ## Pinned port labels
 

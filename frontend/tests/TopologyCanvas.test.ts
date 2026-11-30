@@ -184,11 +184,11 @@ function makeNetwork(id: number, name: string): NetworkData {
   };
 }
 
-function interfaceEndpoint(nodeId: number, interfaceName: string): InterfaceEndpoint {
+function interfaceEndpoint(nodeId: number, interfaceName: string, interfaceIndex = 0): InterfaceEndpoint {
   return {
     kind: 'interface',
     nodeId,
-    interfaceIndex: 0,
+    interfaceIndex,
     interfaceName,
     port: { side: 'right', offset: 0.5 },
   };
@@ -1273,9 +1273,9 @@ describe('TopologyCanvas hotplug gate', () => {
     expect(get(dragLinkStore).state).toBe('confirming');
   });
 
-  it('gates link confirm for running IOL nodes even on boot interfaces', async () => {
+  it('allows link confirm for a running IOL node when hotplug is true', async () => {
     const iolNode = {
-      ...makeNode(4, 'iol-a', 2, { hotplug: false, max_nics: 8, machine: null }),
+      ...makeNode(4, 'iol-a', 2, { hotplug: true, max_nics: 8, machine: null }, 2),
       type: 'iol' as const,
       template: 'iol',
     };
@@ -1284,7 +1284,55 @@ describe('TopologyCanvas hotplug gate', () => {
       { '9': makeNetwork(9, 'bridge-a') }
     );
 
-    driveConfirm(interfaceEndpoint(4, 'eth0'), networkEndpoint(9, 'bridge-a'));
+    driveConfirm(interfaceEndpoint(4, 'Ethernet0/0', 0), networkEndpoint(9, 'bridge-a'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('link-confirm-modal')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('topology-hotplug-banner')).toBeNull();
+    expect(get(dragLinkStore).state).toBe('confirming');
+  });
+
+  it('allows link confirm on a new NIC for a running IOL node when hotplug is true', async () => {
+    const iolNode = {
+      ...makeNode(4, 'iol-a', 2, { hotplug: true, max_nics: 8, machine: null }, 2),
+      type: 'iol' as const,
+      template: 'iol',
+    };
+    renderCanvas(
+      { '4': iolNode },
+      { '9': makeNetwork(9, 'bridge-a') }
+    );
+
+    driveConfirm(interfaceEndpoint(4, 'Ethernet1/0', 4), networkEndpoint(9, 'bridge-a'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('link-confirm-modal')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('topology-hotplug-banner')).toBeNull();
+    expect(get(dragLinkStore).state).toBe('confirming');
+  });
+
+  it('allows boot interface links and gates new NICs on a running IOL node when hotplug is false', async () => {
+    const iolNode = {
+      ...makeNode(4, 'iol-a', 2, { hotplug: false, max_nics: 8, machine: null }, 2),
+      type: 'iol' as const,
+      template: 'iol',
+    };
+    renderCanvas(
+      { '4': iolNode },
+      { '9': makeNetwork(9, 'bridge-a') }
+    );
+
+    driveConfirm(interfaceEndpoint(4, 'Ethernet0/0', 0), networkEndpoint(9, 'bridge-a'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('link-confirm-modal')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('topology-hotplug-banner')).toBeNull();
+
+    dragLinkStore.cancel();
+    driveConfirm(interfaceEndpoint(4, 'Ethernet1/0', 4), networkEndpoint(9, 'bridge-a'));
 
     const banner = await screen.findByTestId('topology-hotplug-banner');
     expect(banner).toHaveTextContent('Restart required to change topology');

@@ -535,13 +535,11 @@
 
   function resolveNodeCapabilities(node: NodeData): TemplateCapabilities {
     const templateCapabilities = node.capabilities ?? nodeCatalog?.templates.find(
-      (template) => template.key === node.template && template.type === node.type
+      (template) =>
+        template.key === node.template &&
+        (template.type === node.type || (node.type === 'iou' && template.type === 'iol'))
     )?.capabilities;
-    const capabilities = templateCapabilities ?? defaultTemplateCapabilities;
-    if (node.type === 'iol') {
-      return { ...capabilities, hotplug: false, machine: null };
-    }
-    return capabilities;
+    return templateCapabilities ?? defaultTemplateCapabilities;
   }
 
   function resolveEndpointNode(endpoint: DragEndpoint | null): NodeData | null {
@@ -579,8 +577,7 @@
       const node = resolveEndpointNode(endpoint);
       if (!node || node.status !== 2) continue;
       const blockedHere =
-        node.type === 'iol' ||
-        (endpointNeedsNewNic(endpoint) && resolveNodeCapabilities(node).hotplug === false);
+        endpointNeedsNewNic(endpoint) && resolveNodeCapabilities(node).hotplug === false;
       if (!blockedHere) continue;
       if (!seenNodeIds.has(node.id)) {
         seenNodeIds.add(node.id);

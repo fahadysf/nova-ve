@@ -36,7 +36,7 @@ def test_default_capabilities_qemu():
 
 def test_default_capabilities_iol():
     caps = _default_capabilities("iol")
-    assert caps["hotplug"] is False
+    assert caps["hotplug"] is True
     assert caps["max_nics"] == 8
     assert caps["machine"] is None
 
@@ -58,6 +58,11 @@ def test_validate_capabilities_none_returns_defaults_for_docker():
 
 def test_validate_capabilities_none_returns_defaults_for_iol():
     caps = _validate_capabilities(None, "iol", "test.yml")
+    assert caps == {"hotplug": True, "max_nics": 8, "machine": None}
+
+
+def test_validate_capabilities_iol_can_override_hotplug_false():
+    caps = _validate_capabilities({"hotplug": False}, "iol", "test.yml")
     assert caps == {"hotplug": False, "max_nics": 8, "machine": None}
 
 
