@@ -538,6 +538,11 @@ def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
             ["fortinet-FWB-v700-build0638", "fortiweb-7.0"],
             ["fortinet-FGT-v7.6.2", "fortinet-FAZ-v7.6.2", "fortinet-FMG-v7.6.2", "fortinet-FAD-v700"],
         ),
+        (
+            "c8000v",
+            ["c8000v-17.16.01a", "cat8000v-17.12.01", "csr8000v-17.9.01"],
+            ["csr1000v-universalk9-15.4", "csr1000vng-universalk9.16.12"],
+        ),
     ],
 )
 def test_builtin_qemu_image_patterns_match_the_appliance_family(
