@@ -127,6 +127,9 @@ nav:
       - Multi-host clusters: development/cluster.md
       - Design system adoption: development/design-system.md
       - Deployment contract: development/deployment-contract.md
+      - Research notes:
+          - Directional link impairment: development/link-research/link-impairment.md
+          - Endpoint packet capture: development/link-research/endpoint-packet-capture.md
       - CI — self-hosted runner: development/ci/self-hosted-runner.md
       - CI — Ubuntu 26.04 LTS ISO: development/ci/ubuntu-2604-iso.md
       - Contributing: development/contributing.md

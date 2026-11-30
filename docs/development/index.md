@@ -17,6 +17,11 @@ Contributor and architecture content. If you are an operator running labs, the r
 - [Multi-host clusters](cluster.md) — one controller with enrolled compute hosts: enrollment, agent upgrades, placement, maintenance and limits.
 - [Deployment contract](deployment-contract.md) — what every host-side install must satisfy, what may not change without a contract bump.
 
+## Research notes
+
+- [Directional link impairment](link-research/link-impairment.md)
+- [Endpoint packet capture](link-research/endpoint-packet-capture.md)
+
 ## CI
 
 - [Self-hosted runner](ci/self-hosted-runner.md) — how the GitHub Actions self-hosted runner is set up.
