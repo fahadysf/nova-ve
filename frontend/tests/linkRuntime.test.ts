@@ -158,7 +158,7 @@ describe('validateProfile', () => {
 });
 
 describe('profiles', () => {
-  it('compares only the four impairment fields', () => {
+  it('compares impairment separately from the carrier', () => {
     const base = { up: true, delay_ms: 5, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 };
     expect(profilesDiffer(base, { ...base, up: false })).toBe(false);
     expect(profilesDiffer(base, { ...base, loss_pct: 1 })).toBe(true);
@@ -263,12 +263,12 @@ describe('request builders', () => {
     expect('up' in targets[0]).toBe(false);
   });
 
-  it('reset zeroes the impairment of every selected endpoint and keeps the carrier', () => {
+  it('reset clears the impairment of every selected endpoint and keeps the carrier', () => {
     const targets = resetTargets([a, b]);
     expect(targets.map((target) => target.link_id)).toEqual(['lnk_a', 'lnk_b']);
     for (const target of targets) {
-      expect(target).toMatchObject({ delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 });
-      expect('up' in target).toBe(false);
+      expect(Object.keys(target).sort()).toEqual(['interface', 'link_id', 'reset_impairment']);
+      expect(target.reset_impairment).toBe(true);
     }
   });
 
@@ -337,6 +337,32 @@ describe('statusFor', () => {
         desired: { up: true, delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 },
         observed: { ...base, impairment: { qdisc: 'tbf', delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 } },
       })).label).toBe('Needs attention');
+    });
+
+    it('agrees with observable advanced settings while explaining the unreadable distribution', () => {
+      const base = healthy();
+      const advanced = {
+        version: 1 as const, jitter_distribution: 'normal' as const, jitter_correlation_pct: 25,
+        loss_correlation_pct: 0, burst_loss: { enter_pct: 2, exit_pct: 30, bad_loss_pct: 50, good_loss_pct: 1 },
+        duplicate_pct: 0, corrupt_pct: 0, reorder_pct: 0, queue_limit_packets: 1000,
+      };
+      const desired = { ...base.desired, advanced };
+      const impairment = {
+        ...base.observed.impairment!, loss_pct: 0,
+        advanced: { ...advanced, jitter_distribution: null, queue_limit_packets: 0 },
+      };
+      const observed = { ...base.observed, impairment };
+      expect(statusFor(healthy({ desired, observed }))).toMatchObject({
+        label: 'Applied',
+        detail: expect.stringContaining('Linux does not report the jitter distribution.'),
+      });
+      expect(statusFor(healthy({ desired, observed: {
+        ...observed, impairment: { ...impairment, advanced: { ...impairment.advanced, reorder_pct: 3 } },
+      } })).label).toBe('Needs attention');
+      expect(statusFor(healthy({ desired, observed: {
+        ...observed, impairment: { ...impairment, advanced: null },
+      } })).label).toBe('Needs attention');
+      expect(isImpaired({ advanced })).toBe(true);
     });
   });
 

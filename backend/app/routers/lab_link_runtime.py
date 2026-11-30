@@ -33,15 +33,16 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Path
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_serializer
 
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
 from app.routers.labs import LAB_ACCESS, _scoped_lab_path
+from app.schemas.link_impairment import AdvancedImpairment, ObservedAdvancedImpairment
 from app.schemas.user import UserRead
 from app.services import lab_link_runtime
 from app.services import host_net
-from app.services.lab_link_runtime import IMPAIRMENT_FIELDS, MAX_TARGETS, EndpointChange, LinkRuntimeError
+from app.services.lab_link_runtime import LINK_SETTING_FIELDS, MAX_TARGETS, EndpointChange, LinkRuntimeError
 from app.services.lab_lock import LabLockTimeout
 from app.services.lab_paths import LabMembershipPathError
 from app.services.lab_service import LEGACY_SCHEMA_ERROR
@@ -71,6 +72,12 @@ _Delay = Annotated[int, Field(ge=0, le=MAX_DELAY_MS, strict=True)] | None
 _Jitter = Annotated[int, Field(ge=0, le=MAX_JITTER_MS, strict=True)] | None
 _Loss = Annotated[int, Field(ge=0, le=MAX_LOSS_PCT, strict=True)] | None
 _Bandwidth = Annotated[int, Field(ge=0, le=MAX_BANDWIDTH_KBPS, strict=True)] | None
+_AdvancedSettings = Annotated[AdvancedImpairment | None, Field(
+    description="The versioned advanced profile. Omit it to preserve the saved profile.",
+)]
+_ResetImpairment = Annotated[StrictBool | None, Field(
+    description="Clear all basic and advanced impairment. Omit other impairment settings when resetting.",
+)]
 
 
 # -- request ------------------------------------------------------------------
@@ -104,6 +111,8 @@ class LinkRuntimeRequest(BaseModel):
     jitter_ms: _Jitter = None
     loss_pct: _Loss = None
     bandwidth_kbps: _Bandwidth = Field(None, description="0 leaves the bandwidth unlimited.")
+    advanced: _AdvancedSettings = None
+    reset_impairment: _ResetImpairment = None
 
 
 class LinkRuntimeTarget(BaseModel):
@@ -124,6 +133,8 @@ class LinkRuntimeTarget(BaseModel):
     jitter_ms: _Jitter = None
     loss_pct: _Loss = None
     bandwidth_kbps: _Bandwidth = Field(None, description="0 leaves the bandwidth unlimited.")
+    advanced: _AdvancedSettings = None
+    reset_impairment: _ResetImpairment = None
 
 
 class LinkRuntimePairRequest(BaseModel):
@@ -150,13 +161,21 @@ class InterfaceState(BaseModel):
 
 
 class LinkSettings(BaseModel):
-    """The settings of a link endpoint, all five always present."""
+    """The settings of a link endpoint, with advanced options when saved."""
 
     up: bool
     delay_ms: int
     jitter_ms: int
     loss_pct: int
     bandwidth_kbps: int
+    advanced: AdvancedImpairment | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.advanced is None:
+            data.pop("advanced", None)
+        return data
 
 
 class SupportReason(BaseModel):
@@ -182,6 +201,14 @@ class ImpairmentState(BaseModel):
     jitter_ms: int | None
     loss_pct: int | None
     bandwidth_kbps: int | None
+    advanced: ObservedAdvancedImpairment | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.advanced is None:
+            data.pop("advanced", None)
+        return data
 
 
 class LinkRuntimeObservation(BaseModel):
@@ -208,6 +235,8 @@ class LinkRuntimeResult(BaseModel):
     changed: bool = Field(description="Whether the saved settings differ from what was there before.")
     supported: bool
     reasons: list[SupportReason]
+    advanced_impairment_supported: bool
+    advanced_impairment_reason: str | None
     previous: LinkSettings | None = Field(None, description="The saved settings before the request; `null` when there were none.")
     desired: LinkSettings = Field(description="The saved settings now, or the ones the request would save.")
     outcome: Literal["observed", "supported", "unsupported", "unchanged", "pending", "completed", "failed"] = Field(
@@ -349,13 +378,18 @@ def _describe(settings: dict) -> str:
         impaired = True
         delay = f"{settings['delay_ms']} ms"
         parts.append(f"{delay} delay ±{settings['jitter_ms']} ms" if settings["jitter_ms"] else f"{delay} delay")
-    if settings["loss_pct"]:
+    advanced = settings.get("advanced")
+    if advanced and advanced["burst_loss"] is not None:
+        parts.append("burst loss")
+    elif settings["loss_pct"]:
         impaired = True
         parts.append(f"{settings['loss_pct']}% loss")
     if settings["bandwidth_kbps"]:
         impaired = True
         parts.append(_rate(settings["bandwidth_kbps"]))
-    if not impaired and settings["up"]:
+    if advanced:
+        parts.append("advanced impairment")
+    elif not impaired and settings["up"]:
         parts.append("no impairment")
     return ", ".join(parts)
 
@@ -393,7 +427,7 @@ def _message(result: LinkRuntimeResult) -> str:
 def _how(verification: str) -> str:
     return {
         "verified": " and confirmed by readback",
-        "acknowledged": "; QEMU accepted the carrier change and the shaping was confirmed by readback",
+        "acknowledged": "; QEMU accepted the carrier change and readable shaping was confirmed by readback",
         "unverified": ", but the readback is incomplete",
         "mismatch": ", but the readback differs from the request",
         "pending": "; they take effect when the node starts",
@@ -512,7 +546,7 @@ async def set_link_runtime(
     the settings are saved at `expected_revision` and enforced when the node
     runs; a stopped node keeps them until it starts.
     """
-    changes = body.model_dump(include={"up", *IMPAIRMENT_FIELDS})
+    changes = body.model_dump(include=LINK_SETTING_FIELDS, exclude_unset=True)
 
     def operation(scoped: str):
         return lab_link_runtime.lab_link_runtime.apply(
@@ -553,7 +587,7 @@ async def set_link_runtime_pair(
         EndpointChange(
             target.link_id,
             (target.interface.node_id, target.interface.interface_index),
-            target.model_dump(include={"up", *IMPAIRMENT_FIELDS}),
+            target.model_dump(include=LINK_SETTING_FIELDS, exclude_unset=True),
         )
         for target in body.targets
     ]

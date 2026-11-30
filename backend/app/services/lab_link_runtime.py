@@ -34,10 +34,11 @@ from __future__ import annotations
 import copy
 import logging
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+from app.schemas.link_impairment import AdvancedImpairment, DEFAULT_QUEUE_LIMIT_PACKETS
 from app.services import audit_service, host_net
 from app.services import link_service as _links
 from app.services.async_utils import notify_after_mutation, run_mutation
@@ -58,6 +59,7 @@ _logger = logging.getLogger("nova-ve.lab_link_runtime")
 CONTROL_KEY = "control"
 SUPPORTED_NODE_TYPE = "qemu"
 IMPAIRMENT_FIELDS = ("delay_ms", "jitter_ms", "loss_pct", "bandwidth_kbps")
+LINK_SETTING_FIELDS = {"up", "advanced", "reset_impairment", *IMPAIRMENT_FIELDS}
 # Shared with the helper through host_net; the helper re-validates each one.
 LIMITS = host_net.LINK_SHAPE_LIMITS
 # Runtime-record list of the node's TAPs this backend gave a netem qdisc.
@@ -84,6 +86,9 @@ _ACKNOWLEDGED = (
 _CARRIER_UNKNOWN = (
     "QEMU has no query for link state, so the guest-visible carrier is not read back."
 )
+_ADVANCED_UPGRADE = "Upgrade the network helper to use advanced impairment."
+_DISTRIBUTION_UNKNOWN = "Linux does not report the active jitter distribution."
+_FOREIGN_QDISC = "The host queue is managed outside Nova VE."
 _DUPLICATE = "The same interface is named twice; a request sets each interface at most once."
 _NOT_APPLIED = "Nothing was changed: another endpoint of the request cannot be controlled here."
 _PUT_BACK = (
@@ -104,11 +109,9 @@ class ControlRecordError(ValueError):
 class InvalidSettings(ValueError):
     """Settings that are each in range but do not go together."""
 
-    def __init__(self, control: "Control") -> None:
+    def __init__(self, control: "Control", message: str | None = None) -> None:
         self.control = control
-        super().__init__(
-            f"jitter_ms ({control.jitter_ms}) must not exceed delay_ms ({control.delay_ms})"
-        )
+        super().__init__(message or f"jitter_ms ({control.jitter_ms}) must not exceed delay_ms ({control.delay_ms})")
 
 
 @dataclass(frozen=True)
@@ -120,13 +123,64 @@ class Control:
     jitter_ms: int = 0
     loss_pct: int = 0
     bandwidth_kbps: int = 0
+    advanced: AdvancedImpairment | None = None
 
     @property
     def impaired(self) -> bool:
-        return any(getattr(self, field) for field in IMPAIRMENT_FIELDS)
+        return self.advanced is not None or any(getattr(self, field) for field in IMPAIRMENT_FIELDS)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"up": self.up, **{field: getattr(self, field) for field in IMPAIRMENT_FIELDS}}
+        data: dict[str, Any] = {"up": self.up, **{field: getattr(self, field) for field in IMPAIRMENT_FIELDS}}
+        if self.advanced is not None:
+            data["advanced"] = self.advanced.model_dump(mode="json")
+        return data
+
+
+def _validated_control(values: dict[str, Any]) -> Control:
+    raw_advanced = values.get("advanced")
+    try:
+        advanced = AdvancedImpairment.model_validate(raw_advanced) if raw_advanced is not None else None
+    except ValueError as exc:
+        raise ControlRecordError("advanced must be a version 1 profile with valid fields and ranges") from exc
+    control = Control(**{**values, "advanced": advanced if advanced is not None and advanced.active else None})
+    if control.jitter_ms > control.delay_ms:
+        raise InvalidSettings(control)
+    if control.advanced is not None:
+        try:
+            control.advanced.validate_dependencies(
+                delay_ms=control.delay_ms, jitter_ms=control.jitter_ms, loss_pct=control.loss_pct,
+            )
+        except ValueError as exc:
+            raise InvalidSettings(control, str(exc)) from exc
+    return control
+
+
+def _advanced_readback(desired: AdvancedImpairment | None, observed: Any) -> tuple[bool, bool]:
+    """Return whether advanced shaping differs, and whether a reading is missing."""
+    if not isinstance(observed, dict):
+        return False, desired is not None
+    expected = (desired or AdvancedImpairment()).model_dump(mode="json")
+    burst = expected.pop("burst_loss")
+    actual_burst = observed.get("burst_loss")
+    different = (burst is None) != (actual_burst is None)
+    unknown = False
+    for field, value in expected.items():
+        actual = observed.get(field)
+        if actual is None:
+            # Linux does not export the distribution table in qdisc readback.
+            unknown |= field != "jitter_distribution"
+        elif field == "queue_limit_packets" and {value, actual} <= {0, DEFAULT_QUEUE_LIMIT_PACKETS}:
+            continue
+        elif actual != value:
+            different = True
+    if burst is not None and isinstance(actual_burst, dict):
+        for field, value in burst.items():
+            actual = actual_burst.get(field)
+            if actual is None:
+                unknown = True
+            elif actual != value:
+                different = True
+    return different, unknown
 
 
 def read_control(link: Any) -> Control | None:
@@ -146,10 +200,10 @@ def read_control(link: Any) -> Control | None:
         if type(value) is not int or not 0 <= value <= LIMITS[field]:
             raise ControlRecordError(f"{field} is out of range")
         values[field] = value
-    control = Control(up=record["up"], **values)
-    if control.jitter_ms > control.delay_ms:
-        raise ControlRecordError("jitter_ms exceeds delay_ms")
-    return control
+    try:
+        return _validated_control({"up": record["up"], **values, "advanced": record.get("advanced")})
+    except InvalidSettings as exc:
+        raise ControlRecordError(str(exc)) from exc
 
 
 def resolve_settings(previous: Control | None, changes: Mapping[str, Any]) -> Control:
@@ -160,23 +214,23 @@ def resolve_settings(previous: Control | None, changes: Mapping[str, Any]) -> Co
     resets and never mean "keep". Every value is checked again here, so an
     in-process caller gets the same refusal as an HTTP one.
     """
-    if set(changes) - {"up", *IMPAIRMENT_FIELDS}:
+    if set(changes) - LINK_SETTING_FIELDS:
         raise ControlRecordError("unknown link setting")
-    merged = (previous or Control()).as_dict()
-    for field, value in changes.items():
-        if value is not None:
-            merged[field] = value
+    updates = {field: value for field, value in changes.items() if value is not None}
+    reset = updates.pop("reset_impairment", False)
+    if type(reset) is not bool:
+        raise ControlRecordError("reset_impairment must be a boolean")
+    current = previous or Control()
+    if reset and updates.keys() - {"up"}:
+        raise ControlRecordError("reset_impairment cannot be combined with impairment settings")
+    merged = (Control(up=current.up) if reset else current).as_dict()
+    merged.update(updates)
     if type(merged["up"]) is not bool or any(
         type(merged[field]) is not int or not 0 <= merged[field] <= LIMITS[field]
         for field in IMPAIRMENT_FIELDS
     ):
         raise ControlRecordError("a setting is outside its range")
-    control = Control(**merged)
-    # Jitter varies the delay by plus or minus its value; more would let the
-    # kernel see a negative delay.
-    if control.jitter_ms > control.delay_ms:
-        raise InvalidSettings(control)
-    return control
+    return _validated_control(merged)
 
 
 def write_control(link: dict, control: Control) -> None:
@@ -336,6 +390,11 @@ def shape_tap(
                 return dict(_IDLE)
             target = Control()
         tap = tap or interface_tap(lab_id, node_id, interface_index)
+        advanced_args = {}
+        if target.advanced is not None:
+            if not host_net.link_advanced_shaping_supported():
+                raise host_net.HostNetError(_ADVANCED_UPGRADE)
+            advanced_args["advanced"] = target.advanced.model_dump(mode="json")
         if target.impaired and runtime is not None:
             # Recorded first, so an interrupted call is still cleaned up later.
             _mark_shaped(runtime_service, runtime, tap)
@@ -345,6 +404,7 @@ def shape_tap(
             jitter_ms=target.jitter_ms,
             loss_pct=target.loss_pct,
             bandwidth_kbps=target.bandwidth_kbps,
+            **advanced_args,
         )
         if not target.impaired and runtime is not None:
             _unmark_shaped(runtime_service, runtime, tap)
@@ -551,8 +611,10 @@ class _Plan:
     desired: Control
     changed: bool
     notes: list[str]
+    carrier_only: bool = False
     state: str = "stopped"
     reasons: list[dict[str, str]] = field(default_factory=list)
+    advanced_reason: str | None = None
 
 
 def _link_id(plan: _Plan) -> str:
@@ -720,6 +782,24 @@ class LabLinkRuntimeService:
             ))
         return reasons
 
+    def _availability(
+        self, target: Target, state: str,
+        desired: Control | None = None, previous: Control | None = None,
+    ) -> tuple[list[dict[str, str]], str | None]:
+        reasons = self._reasons(target, state)
+        if reasons:
+            return reasons, reasons[0]["message"]
+        if host_net.link_advanced_shaping_supported():
+            return reasons, None
+        # A stopped endpoint can discard an advanced profile on the older
+        # helper. A live one might need its old profile restored on failure.
+        if desired is not None and (
+            desired.advanced is not None
+            or (state == "running" and previous is not None and previous.advanced is not None)
+        ):
+            reasons.append(_reason("advanced_helper_upgrade_required", _ADVANCED_UPGRADE))
+        return reasons, _ADVANCED_UPGRADE
+
     def _attachment(self, target: Target) -> dict | None:
         """The runtime record's attachment for this interface, when it names
         this link's network and the TAP derived for the interface."""
@@ -841,15 +921,21 @@ class LabLinkRuntimeService:
             unknown = True
         else:
             netem = impairment["qdisc"] == "netem"
-            if netem != desired.impaired:
+            if netem != desired.impaired or (netem and impairment.get("owned") is False):
                 differs = True
             elif netem:
+                burst = desired.advanced is not None and desired.advanced.burst_loss is not None
                 for field in IMPAIRMENT_FIELDS:
+                    if field == "loss_pct" and burst:
+                        continue  # saved random loss is dormant in burst mode
                     value = impairment.get(field)
                     if value is None:
                         unknown = True
                     elif value != getattr(desired, field):
                         differs = True
+                advanced_differs, advanced_unknown = _advanced_readback(desired.advanced, impairment.get("advanced"))
+                differs |= advanced_differs
+                unknown |= advanced_unknown
         if differs:
             return "mismatch"
         if unknown:
@@ -868,6 +954,7 @@ class LabLinkRuntimeService:
         previous: Control | None,
         desired: Control,
         reasons: list[dict[str, str]],
+        advanced_reason: str | None,
         observed: dict[str, Any] | None = None,
         outcome: str | None = None,
         notes: list[str] | None = None,
@@ -893,6 +980,20 @@ class LabLinkRuntimeService:
             _CARRIER_UNKNOWN in note for note in notes or []
         ):
             notes = [*(notes or []), _CARRIER_UNKNOWN]
+        if (
+            observed.get("node_state") == "running"
+            and desired.advanced is not None
+            and desired.advanced.jitter_distribution != "default"
+        ):
+            notes = [*(notes or []), _DISTRIBUTION_UNKNOWN]
+        impairment = observed.get("impairment")
+        if isinstance(impairment, dict) and "owned" in impairment:
+            if desired.impaired and impairment.get("owned") is False:
+                notes = [*(notes or []), _FOREIGN_QDISC]
+            observed = {
+                **observed,
+                "impairment": {field: value for field, value in impairment.items() if field != "owned"},
+            }
         return {
             "lab": "/" + target.lab_path.strip("/"),
             "link_id": str(target.link.get("id")),
@@ -903,6 +1004,8 @@ class LabLinkRuntimeService:
             "changed": bool(changed),
             "supported": not reasons,
             "reasons": reasons,
+            "advanced_impairment_supported": advanced_reason is None,
+            "advanced_impairment_reason": advanced_reason,
             "previous": previous.as_dict() if previous is not None and mode != "read" else None,
             "desired": desired.as_dict(),
             "outcome": outcome,
@@ -922,7 +1025,7 @@ class LabLinkRuntimeService:
 
     def _inspect(self, target: Target) -> dict[str, Any]:
         previous, unusable = self._saved(target.link)
-        reasons = self._reasons(target, self._state(target))
+        reasons, advanced_reason = self._availability(target, self._state(target))
         notes: list[str] = []
         if unusable:
             reasons.append(_reason("control_record_invalid", "The saved settings of this link are unusable."))
@@ -932,7 +1035,7 @@ class LabLinkRuntimeService:
             )
         return self._report(
             target, mode="read", revision=_revision(target.data), changed=False,
-            previous=None, desired=previous or Control(), reasons=reasons,
+            previous=None, desired=previous or Control(), reasons=reasons, advanced_reason=advanced_reason,
             outcome="observed" if not reasons else "unsupported", notes=notes,
         )
 
@@ -950,7 +1053,7 @@ class LabLinkRuntimeService:
         """Check, and with ``mode="apply"`` also save and enforce, settings.
 
         ``changes`` holds only the fields being set: ``up``, ``delay_ms``,
-        ``jitter_ms``, ``loss_pct`` and ``bandwidth_kbps``.
+        ``jitter_ms``, ``loss_pct``, ``bandwidth_kbps``, ``advanced`` and ``reset_impairment``.
         """
         _check_mode(mode)
         request = EndpointChange(str(link_id), interface, changes)
@@ -1038,14 +1141,15 @@ class LabLinkRuntimeService:
             if unusable:
                 notes.append(f"The saved settings of this link are unusable ({unusable}); applying replaces them.")
             state = self._state(target)
-            reasons = self._reasons(target, state)
+            reasons, advanced_reason = self._availability(target, state, desired, previous)
             observed, found = self._observe(target, state)
             changed = (previous or Control()) != desired or bool(unusable)
             if changed:
                 notes.append("Nothing was changed; send the same request with mode=apply to save and enforce it.")
             reports.append(self._report(
                 target, mode="preflight", revision=_revision(data), changed=changed, previous=previous,
-                desired=desired, reasons=reasons, observed=observed, notes=[*notes, *found],
+                desired=desired, reasons=reasons, advanced_reason=advanced_reason,
+                observed=observed, notes=[*notes, *found],
             ))
         return reports
 
@@ -1102,10 +1206,13 @@ class LabLinkRuntimeService:
                 f"The saved settings of this link were unusable ({unusable}) and have been replaced."
             ] if unusable else []
             changed = (previous or Control()) != desired or bool(unusable)
-            plans.append(_Plan(target, previous, desired, changed, notes))
+            carrier_only = {name for name, value in request.changes.items() if value is not None} == {"up"}
+            plans.append(_Plan(target, previous, desired, changed, notes, carrier_only=carrier_only))
         for plan in plans:
             plan.state = await _settled(cancellation, self._state, plan.target)
-            plan.reasons = await _settled(cancellation, self._reasons, plan.target, plan.state)
+            plan.reasons, plan.advanced_reason = await _settled(
+                cancellation, self._availability, plan.target, plan.state, plan.desired, plan.previous,
+            )
         for plan in plans:
             for reason in plan.reasons:
                 if reason["code"] in _BUSY_STATUSES:
@@ -1127,7 +1234,7 @@ class LabLinkRuntimeService:
         return [
             self._report(
                 plan.target, mode="apply", revision=revision, changed=False, previous=plan.previous,
-                desired=plan.desired, reasons=plan.reasons,
+                desired=plan.desired, reasons=plan.reasons, advanced_reason=plan.advanced_reason,
                 notes=plan.notes if plan.reasons else [*plan.notes, _NOT_APPLIED],
             )
             for plan in plans
@@ -1165,15 +1272,14 @@ class LabLinkRuntimeService:
     ) -> tuple[dict[str, Any], bool]:
         """Make the node agree with the saved settings of one endpoint.
 
-        Returns the report and whether the host was changed. A running node
-        is always told its carrier and shaping again: both commands are
-        idempotent, and only their readback shows whether the settings were
-        already in force.
+        Returns the report and whether the host was changed. Running
+        endpoints reconcile their host settings as part of the apply.
         """
         target, notes = plan.target, plan.notes
         common: dict[str, Any] = {
             "mode": "apply", "revision": revision, "changed": plan.changed,
             "previous": plan.previous, "desired": plan.desired, "reasons": [],
+            "advanced_reason": plan.advanced_reason,
         }
         if plan.state != "running":
             # Saved only. The reconciler applies it when the node starts.
@@ -1184,7 +1290,7 @@ class LabLinkRuntimeService:
                        "take effect when the node starts."] if plan.changed else notes,
             ), False
         observed, enforced = await _settled(
-            cancellation, self._enforce, target, plan.desired, plan.previous or Control()
+            cancellation, self._enforce, target, plan.desired, plan.previous or Control(), plan.carrier_only,
         )
         notes = [*notes, *enforced]
         if observed.get("node_state") != "running":
@@ -1222,6 +1328,7 @@ class LabLinkRuntimeService:
             try:
                 observed, _ = await _settled(
                     cancellation, self._enforce, plan.target, plan.previous or Control(), plan.desired,
+                    plan.carrier_only,
                 )
                 undone[plan] = observed, None
             except _EnforceFailed as exc:
@@ -1301,7 +1408,8 @@ class LabLinkRuntimeService:
                 note += " The lab file could not be put back and still holds the new settings."
             reports.append(self._report(
                 plan.target, mode="apply", revision=revision, changed=False, previous=plan.previous,
-                desired=(plan.previous or Control()) if lab_restored else plan.desired, reasons=[],
+                desired=(plan.previous or Control()) if lab_restored else plan.desired,
+                reasons=[], advanced_reason=plan.advanced_reason,
                 observed=observed, outcome="failed", notes=[note], carrier_acknowledged=acknowledged,
             ))
         return reports
@@ -1317,7 +1425,9 @@ class LabLinkRuntimeService:
             return False
         return True
 
-    def _enforce(self, target: Target, desired: Control, previous: Control) -> tuple[dict[str, Any], list[str]]:
+    def _enforce(
+        self, target: Target, desired: Control, previous: Control, carrier_only: bool = False,
+    ) -> tuple[dict[str, Any], list[str]]:
         """Bring a running node's interface to ``desired``, then read it back.
 
         Returns the observation and what could not be read. Runs in a worker
@@ -1361,6 +1471,24 @@ class LabLinkRuntimeService:
                     )
                 return shaped
 
+            impairment = None
+            if (
+                carrier_only and desired.up != previous.up and desired.jitter_ms > 0
+                and replace(previous, up=desired.up) == desired
+            ):
+                # The helper cannot identify the distribution in a jittered
+                # queue. Keep an owned queue during a carrier-only change
+                # when the saved profile and all readable values agree.
+                observed, _ = self._observe(target, "running")
+                current = observed.get("impairment")
+                if (
+                    isinstance(current, dict) and current.get("owned") is True
+                    and isinstance(current.get("advanced"), dict)
+                    and self._verification(desired, observed, carrier_acknowledged=True)
+                    in ("verified", "acknowledged")
+                ):
+                    impairment = current
+
             # Down: drop the carrier before touching the shaping. Up: shape
             # first, so traffic meets its impairment as soon as it flows.
             carrier_set = reshaped = False
@@ -1368,14 +1496,14 @@ class LabLinkRuntimeService:
                 if not desired.up:
                     carrier(False)
                     carrier_set = True
-                shaped = shape(desired)
-                reshaped = True
+                if impairment is None:
+                    shaped = shape(desired)
+                    impairment = shaped["observed"]
+                    reshaped = True
                 if desired.up:
                     carrier(True)
                     carrier_set = True
-                # The helper read the qdisc back after setting it: that is the
-                # observation, so the host is not asked once more.
-                return self._observe(target, "running", shaped["observed"])
+                return self._observe(target, "running", impairment)
             except Exception as exc:  # noqa: BLE001 - put back, then raised with the outcome
                 put_back = True
                 for done, step, what in (

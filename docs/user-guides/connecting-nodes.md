@@ -54,7 +54,7 @@ Set the label, the color and the line routing (straight, curved or orthogonal) o
 
 ### Link behavior
 
-Link behavior adds delay, jitter, loss and a bandwidth limit to traffic, and can bring a link's carrier down. It applies to QEMU nodes on the host that runs them. For any other endpoint the panel shows **Unavailable** with the reason.
+Link behavior adds delay, jitter, loss and a bandwidth limit to traffic, and can bring a link's carrier down. It applies to supported QEMU endpoints on the controller host. For other endpoints the panel shows **Unavailable** with the reason.
 
 Shaping acts on traffic as it **arrives** at an interface:
 
@@ -68,7 +68,7 @@ Shaping acts on traffic as it **arrives** at an interface:
 | Loss | 0–100 % | 0 |
 | Bandwidth | 0–10,000,000 kbit/s; 0 is unlimited | 0 |
 
-**Apply** saves the four values for the selected direction(s); **Reset impairment** sets them back to zero. The carrier is separate: **Bring link down** names the interface whose carrier changes and asks for confirmation, because it interrupts traffic through the interface; **Bring link up** restores it. A two-direction change is one operation: both endpoints change, or neither does.
+**Apply** saves the profile for the selected directions. **Reset impairment** clears the basic and advanced settings and leaves the carrier as saved. **Bring link down** names the interface whose carrier changes and asks for confirmation before interrupting traffic. **Bring link up** restores the carrier. A two-direction change applies both endpoint profiles as one operation.
 
 Each endpoint shows its state:
 
@@ -78,6 +78,30 @@ Each endpoint shows its state:
 - **Needs attention**: what the host reports differs from the saved settings, or an operation could not be completed. Apply again or reset.
 
 If someone else changed the lab after you opened the panel, nothing is overwritten: the panel offers **Reload and review**, and keeps your unsaved values. Links with shaping, a downed carrier or a running capture carry a small marker on the canvas: ≈ shaped, ⊘ carrier down, ◉ capturing.
+
+#### Advanced impairment
+
+Open **Advanced impairment** in **Link behavior** to edit the options for the selected direction. Editing the basic settings keeps each direction's advanced profile. Editing only advanced settings keeps each direction's basic values. Apply or discard a draft before switching directions. An older network helper can still apply basic profiles. The inspector explains when advanced settings require a helper upgrade.
+
+| Field | Meaning |
+|---|---|
+| Jitter distribution | The shape of the delay variation. Default and Uniform use uniform variation. Normal tends to cluster near the base delay. Pareto and Pareto-normal model longer delays in the tail. A non-default selection requires positive jitter. |
+| Jitter correlation | How strongly the next delay variation depends on the previous one. Enter 0–100%. A nonzero value requires positive jitter. |
+| Loss mode | Random uses the basic Loss percentage. Burst uses the four probabilities below and keeps the basic value for when you switch back to Random. |
+| Loss correlation | How strongly random loss decisions depend on the previous decision. Enter 0–100%. A nonzero value requires Random mode and positive basic Loss. |
+| Duplication, corruption, reordering | The percentage of packets to duplicate, corrupt or send ahead of queued packets. Enter 0–100% for each. Reordering requires a positive delay. |
+| Queue limit | The maximum number of queued packets. Enter 1–100,000 packets, or 0 for the default of 1,000 packets. |
+
+Burst loss uses the two-state Gilbert–Elliott model. It has a good state and a bad state, each with its own chance of dropping a packet.
+
+| Burst field | Probability |
+|---|---|
+| Enter burst | A transition from the good state to the bad state. |
+| Exit burst | A transition from the bad state to the good state. This must be greater than 0%. |
+| Bad-state loss | A packet is dropped while in the bad state. |
+| Good-state loss | A packet is dropped while in the good state. |
+
+Advanced percentages accept up to two decimal places. The host can report the numeric queue settings. The kernel does not expose the selected jitter distribution in its queue readback, so the inspector indicates when that selection cannot be verified. [Linux netem manual](https://github.com/iproute2/iproute2/blob/main/man/man8/tc-netem.8)
 
 ## Capturing packets on an interface
 

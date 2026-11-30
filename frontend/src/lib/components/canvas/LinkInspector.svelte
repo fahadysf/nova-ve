@@ -15,6 +15,7 @@
   import type { Edge } from '@xyflow/svelte';
   import { X } from 'lucide-svelte';
   import { apiRequest } from '$lib/api';
+  import LinkAdvancedImpairment from './LinkAdvancedImpairment.svelte';
   import { labState } from '$lib/stores/labState';
   import { hostCaptureStore } from '$lib/services/cluster';
   import {
@@ -32,6 +33,7 @@
     DEFAULT_CONTROL,
     IMPAIRMENT_FIELDS,
     LINK_SHAPE_LIMITS,
+    basicProfilesDiffer,
     capturePointLabel,
     carrierTargets,
     defaultDirection,
@@ -55,6 +57,13 @@
     type LinkRuntimeSettings,
     type LinkRuntimeTarget,
   } from '$lib/services/linkRuntime';
+  import {
+    advancedProfilesDiffer,
+    toAdvancedInput,
+    validateAdvanced,
+    type AdvancedErrors,
+    type AdvancedInput,
+  } from '$lib/services/linkAdvancedImpairment';
   import type { Link, LinkControl, LinkStyle } from '$lib/types';
 
   export let labPath: string;
@@ -224,9 +233,16 @@
 
   let form: FormValues = toForm(DEFAULT_CONTROL);
   let errors: Partial<Record<ImpairmentField, string>> = {};
-  let dirty = false;
+  let basicDirty = false;
+  let advancedForm = toAdvancedInput(null);
+  let advancedErrors: AdvancedErrors = {};
+  let advancedDirty = false;
+  let advancedOpen = false;
+  $: dirty = basicDirty || advancedDirty;
   let overwriteConfirmed = false;
   let confirmDown = false;
+  let pendingDirection: DirectionId | null = null;
+  let keepDirectionButton: HTMLButtonElement | null = null;
   let busy = false;
   let conflict = false;
   let banner: { tone: 'success' | 'warning' | 'error' | 'info'; message: string } | null = null;
@@ -235,39 +251,106 @@
   // Re-prefill from the saved profile when the direction or the saved
   // values change, unless the operator has unsaved edits (kept on failure
   // and across a reload).
-  $: prefillKey = `${direction}|${targets
-    .map((endpoint) => `${endpoint.linkId}:${JSON.stringify(profileOf(savedControlFrom(runtime, endpoint)))}`)
-    .join(',')}`;
+  $: saved = targets.map((endpoint) => savedControlFrom(runtime, endpoint));
+  $: prefillKey = JSON.stringify([
+    direction,
+    targets.map((endpoint) => endpoint.linkId),
+    saved.map((control) => [profileOf(control), toAdvancedInput(control.advanced)]),
+  ]);
   $: if (prefillKey !== lastPrefillKey) {
     lastPrefillKey = prefillKey;
     overwriteConfirmed = false;
     confirmDown = false;
-    if (!dirty) {
-      form = toForm(targets[0] ? savedControlFrom(runtime, targets[0]) : DEFAULT_CONTROL);
+    if (!basicDirty) {
+      form = toForm(saved[0]);
       errors = {};
+    }
+    if (!advancedDirty) {
+      advancedForm = toAdvancedInput(saved[0]?.advanced);
+      advancedErrors = {};
     }
   }
 
-  $: asymmetric = direction === 'both' && targets.length === 2
-    && profilesDiffer(savedControlFrom(runtime, targets[0]), savedControlFrom(runtime, targets[1]));
+  $: paired = direction === 'both' && saved.length === 2;
+  $: asymmetricBasic = paired && basicProfilesDiffer(saved[0], saved[1]);
+  $: asymmetricAdvanced = paired && advancedProfilesDiffer(saved[0].advanced, saved[1].advanced);
+  $: appliesBasic = basicDirty || !advancedDirty;
+  $: overwriteNeeded = (appliesBasic && asymmetricBasic) || (advancedDirty && asymmetricAdvanced);
+  $: burstSelected = advancedDirty
+    ? advancedForm.loss_model === 'burst'
+    : saved.some((control) => !!control.advanced?.burst_loss);
   $: unsupportedTargets = targets.filter((endpoint) => runtime[endpoint.linkId]?.supported === false);
   $: creating = targets.some((endpoint) => !isPersisted(endpoint));
-  $: behaviorLocked = readOnly || creating || unsupportedTargets.length > 0 || targets.length === 0;
+  $: behaviorLocked = readOnly || creating || unsupportedTargets.length > 0
+    || targets.length === 0 || pendingDirection !== null;
+  $: advancedReason = advancedCapabilityReason(runtime, targets, loadingRuntime);
+  $: advancedLocked = behaviorLocked || !!advancedReason;
   $: carrierUp = targets.some((endpoint) => savedControlFrom(runtime, endpoint).up !== false);
   $: carrierDown = targets.some((endpoint) => savedControlFrom(runtime, endpoint).up === false);
   $: targetNames = targets.map((endpoint) => endpoint.label).join(' and ');
 
+  function advancedCapabilityReason(
+    reports: Record<string, LinkRuntimeResult>,
+    endpoints: LinkEndpointInfo[],
+    loading: boolean,
+  ): string {
+    if (loading) return 'Checking advanced impairment support…';
+    const unavailable = endpoints.find((endpoint) => reports[endpoint.linkId]?.advanced_impairment_supported !== true);
+    if (!unavailable) return '';
+    const report = reports[unavailable.linkId];
+    if (!report) return 'Endpoint capability could not be read. Reopen Link settings to try again.';
+    return report.advanced_impairment_reason || report.reasons?.[0]?.message
+      || 'Update the network helper on this host to use advanced impairment.';
+  }
+
   function setField(field: ImpairmentField, value: string) {
+    if (!basicDirty && advancedDirty && asymmetricBasic) overwriteConfirmed = false;
     form = { ...form, [field]: value };
-    dirty = true;
+    basicDirty = true;
+    advancedErrors = {};
     if (errors[field]) {
       const { [field]: _removed, ...rest } = errors;
       errors = rest;
     }
   }
 
-  function selectDirection(id: DirectionId) {
-    direction = id;
+  function setAdvanced<K extends keyof AdvancedInput>(field: K, value: AdvancedInput[K]) {
+    if (!advancedDirty) overwriteConfirmed = false;
+    advancedForm = { ...advancedForm, [field]: value };
+    advancedDirty = true;
+    advancedErrors = {};
+  }
+
+  function directionInput(): HTMLInputElement | null {
+    return panelEl?.querySelector(`#${uid}-direction-${direction}`) ?? null;
+  }
+
+  async function selectDirection(id: DirectionId) {
+    if (id === direction) return;
+    if (!dirty) {
+      direction = id;
+      return;
+    }
+    // Keep the native radio group on the current draft's direction until
+    // the operator confirms discarding it.
+    const currentInput = directionInput();
+    if (currentInput) currentInput.checked = true;
+    confirmDown = false;
+    pendingDirection = id;
+    await tick();
+    keepDirectionButton?.focus();
+  }
+
+  async function finishDirectionChange(discard: boolean) {
+    const next = pendingDirection;
+    pendingDirection = null;
+    if (discard && next !== null) {
+      basicDirty = false;
+      advancedDirty = false;
+      direction = next;
+    }
+    await tick();
+    directionInput()?.focus();
   }
 
   type Action = 'apply' | 'reset' | 'down' | 'up';
@@ -276,14 +359,31 @@
     if (behaviorLocked || busy) return;
     let requestTargets: LinkRuntimeTarget[];
     if (action === 'apply') {
-      const validation = validateProfile(form);
-      if (!validation.ok || !validation.values) {
+      if ((advancedDirty && advancedLocked) || (overwriteNeeded && !overwriteConfirmed)) return;
+      const validation = appliesBasic ? validateProfile(form) : null;
+      if (validation && !validation.values) {
         errors = validation.errors;
         announce('Fix the highlighted link behavior fields before applying.');
         return;
       }
-      if (asymmetric && !overwriteConfirmed) return;
-      requestTargets = impairmentTargets(targets, validation.values);
+      const basic = validation?.values ?? null;
+      let advanced: LinkRuntimeTarget['advanced'];
+      for (const [index, control] of saved.entries()) {
+        const proposed = validateAdvanced(
+          advancedDirty ? advancedForm : toAdvancedInput(control.advanced),
+          basic ?? profileOf(control),
+        );
+        if (!proposed.values) {
+          if (advancedDirty || targets.length === 1) advancedErrors = proposed.errors;
+          advancedOpen = true;
+          const message = `${targets[index].label}: ${Object.values(proposed.errors)[0]}`;
+          banner = { tone: 'error', message };
+          announce(message);
+          return;
+        }
+        if (advancedDirty) advanced = proposed.values;
+      }
+      requestTargets = impairmentTargets(targets, basic, advanced);
     } else if (action === 'reset') {
       requestTargets = resetTargets(targets);
     } else {
@@ -300,7 +400,11 @@
         targets: requestTargets,
       });
       if (destroyed) return;
-      if (action === 'apply' || action === 'reset') dirty = false;
+      if (action === 'apply' || action === 'reset') {
+        basicDirty = false;
+        advancedDirty = false;
+        lastPrefillKey = '';
+      }
       confirmDown = false;
       adoptResults(response.data.results);
       baseRevision = response.data.revision;
@@ -391,11 +495,12 @@
     return `Arriving at ${endpoint.label}`;
   }
 
-  function fieldHint(field: ImpairmentField): string {
+  function fieldHint(field: ImpairmentField, burst: boolean): string {
     const limit = LINK_SHAPE_LIMITS[field];
     const range = `${limit.min}–${limit.max.toLocaleString('en-US')} ${limit.unit}`;
     if (field === 'bandwidth_kbps') return `Default ${limit.default} = unlimited · ${range}`;
     if (field === 'jitter_ms') return `Default ${limit.default} · ${range}, at most the delay`;
+    if (field === 'loss_pct' && burst) return 'This value applies only where Random loss is selected.';
     return `Default ${limit.default} · ${range}`;
   }
 
@@ -622,6 +727,10 @@
       void cancelBringDown();
       return;
     }
+    if (pendingDirection !== null) {
+      void finishDirectionChange(false);
+      return;
+    }
     onClose();
   }
 
@@ -831,6 +940,7 @@
           {#each options as option (option.id)}
             <label class="flex items-start gap-2 rounded-lg px-1 py-0.5 text-[11px] text-gray-200">
               <input
+                id={`${uid}-direction-${option.id}`}
                 type="radio"
                 name={`${uid}-direction`}
                 value={option.id}
@@ -846,6 +956,32 @@
             </label>
           {/each}
         </fieldset>
+
+        {#if pendingDirection !== null}
+          <div
+            class="space-y-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200"
+            role="group"
+            aria-labelledby={`${uid}-direction-discard`}
+            data-testid="link-direction-confirm"
+          >
+            <p id={`${uid}-direction-discard`}>
+              Discard unsaved link behavior changes and switch to {options.find((option) => option.id === pendingDirection)?.label}?
+            </p>
+            <div class="flex flex-wrap gap-2">
+              <button
+                type="button"
+                bind:this={keepDirectionButton}
+                class={buttonClass}
+                on:click={() => finishDirectionChange(false)}
+              >
+                Keep editing
+              </button>
+              <button type="button" class={dangerButtonClass} on:click={() => finishDirectionChange(true)}>
+                Discard and switch
+              </button>
+            </div>
+          </div>
+        {/if}
 
         <ul class="space-y-1.5" data-testid="link-endpoint-statuses" aria-label="Endpoint status">
           <!-- A pair lists the receiving endpoints in direction order: A → B (held by B) first. -->
@@ -891,7 +1027,7 @@
           </p>
         {/if}
 
-        {#if asymmetric}
+        {#if asymmetricBasic || asymmetricAdvanced}
           <div
             class="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200"
             data-testid="link-asymmetric"
@@ -904,16 +1040,20 @@
                 </li>
               {/each}
             </ul>
-            <label class="flex items-center gap-1.5 pt-1 text-amber-100">
-              <input
-                type="checkbox"
-                bind:checked={overwriteConfirmed}
-                disabled={behaviorLocked || busy}
-                data-testid="link-overwrite-both"
-              />
-              Overwrite both with a common profile
-            </label>
-            <p class="text-[10px] text-amber-200/80">Or choose one direction above to edit it on its own.</p>
+            {#if overwriteNeeded}
+              <label class="flex items-center gap-1.5 pt-1 text-amber-100">
+                <input
+                  type="checkbox"
+                  bind:checked={overwriteConfirmed}
+                  disabled={behaviorLocked || busy}
+                  data-testid="link-overwrite-both"
+                />
+                Replace {appliesBasic && advancedDirty ? 'basic and advanced' : appliesBasic ? 'basic' : 'advanced'} settings in both directions
+              </label>
+              <p class="text-[10px] text-amber-200/80">Or choose one direction above to edit it on its own.</p>
+            {:else}
+              <p class="text-[10px] text-amber-200/80">Each direction keeps its settings for fields outside this edit.</p>
+            {/if}
           </div>
         {/if}
 
@@ -940,12 +1080,23 @@
                 {#if errors[field]}
                   <span class="text-red-300" data-testid={`link-field-error-${field}`}>{errors[field]}</span>
                 {:else}
-                  {fieldHint(field)}
+                  {fieldHint(field, burstSelected)}
                 {/if}
               </span>
             </label>
           {/each}
         </div>
+
+        <LinkAdvancedImpairment
+          {uid}
+          form={advancedForm}
+          errors={advancedErrors}
+          bind:open={advancedOpen}
+          disabled={advancedLocked || busy}
+          reason={advancedReason}
+          {fieldClass}
+          onChange={setAdvanced}
+        />
 
         {#if banner}
           <div
@@ -972,8 +1123,8 @@
           <button
             type="button"
             class={primaryButtonClass}
-            disabled={behaviorLocked || busy || (asymmetric && !overwriteConfirmed)}
-            title={asymmetric && !overwriteConfirmed ? 'Confirm the overwrite of both directions first.' : undefined}
+            disabled={behaviorLocked || busy || (advancedDirty && advancedLocked) || (overwriteNeeded && !overwriteConfirmed)}
+            title={overwriteNeeded && !overwriteConfirmed ? 'Confirm replacing the settings in both directions first.' : undefined}
             data-testid="link-apply"
             on:click={() => submit('apply')}
           >
@@ -990,8 +1141,8 @@
           </button>
         </div>
         <p class="text-[10px] text-gray-500">
-          Apply and Reset change only delay, jitter, loss and bandwidth for {targetNames || 'the selected direction'};
-          the carrier keeps its saved state.
+          Reset clears basic and advanced impairment for {targetNames || 'the selected direction'}.
+          Apply and Reset keep the saved carrier state.
         </p>
 
         <div class="space-y-1.5 rounded-lg border border-gray-800 px-3 py-2" data-testid="link-carrier">

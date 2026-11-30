@@ -2676,20 +2676,16 @@ def cmd_read_iface_mac(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Link shaping (#438): delay, jitter, loss and bandwidth on one node TAP.
+# Link shaping (#438, #485): typed basic and advanced netem options on one TAP.
 #
-# A single netem root qdisc carries all four values. The command is fixed;
-# the only text a caller contributes is the TAP name, and every number is a
-# plain decimal integer checked against its range before ``tc`` runs.
-#
-# The helper owns only the root qdisc it installs: netem with handle 1:.
+# The helper owns only netem roots under one of its two reserved handles.
 # A root with handle 0: is the kernel's default for the device. Any other
 # root was attached by someone else; it is never replaced or removed.
 # ---------------------------------------------------------------------------
 
-LINK_SHAPE_LAYOUT = "netem-v1"
-# The handle every shaping qdisc of this helper is installed with.
+LINK_SHAPE_LAYOUT = "netem-v2"
 SHAPE_HANDLE = "1:"
+SHAPE_REPLACE_HANDLE = "b485:"
 # The handle the kernel gives a device's default root qdisc.
 DEFAULT_ROOT_HANDLE = "0:"
 # Queue depth in packets: netem's own default, stated so readback is stable.
@@ -2698,6 +2694,29 @@ MAX_DELAY_MS = 10000
 MAX_JITTER_MS = 1000
 MAX_LOSS_PCT = 100
 MAX_BANDWIDTH_KBPS = 10000000
+MAX_QUEUE_LIMIT_PACKETS = 100_000
+ADVANCED_IMPAIRMENT_VERSION = 1
+JITTER_DISTRIBUTIONS = ("default", "uniform", "normal", "pareto", "paretonormal")
+_ADVANCED_PERCENT_FIELDS = (
+    "jitter_correlation_pct", "loss_correlation_pct", "duplicate_pct", "corrupt_pct", "reorder_pct",
+)
+_BURST_FIELDS = ("enter_pct", "exit_pct", "bad_loss_pct", "good_loss_pct")
+_ADVANCED_DEFAULTS = {
+    "version": ADVANCED_IMPAIRMENT_VERSION,
+    "jitter_distribution": "default",
+    "burst_loss": None,
+    "queue_limit_packets": 0,
+    **dict.fromkeys(_ADVANCED_PERCENT_FIELDS, 0),
+}
+_NETEM_OPTION_GROUPS = {
+    "delay": {"delay", "jitter", "correlation"},
+    "loss-random": {"loss", "correlation"},
+    "loss-gemodel": {"p", "r", "1-h", "1-k"},
+    "duplicate": {"duplicate", "correlation"},
+    "corrupt": {"corrupt", "correlation"},
+    "reorder": {"reorder", "correlation"},
+    "rate": {"rate", "packetoverhead", "cellsize", "celloverhead"},
+}
 # Decimal digits only: no sign, no unit, no separator, nothing for a shell.
 RE_MILLISECONDS = re.compile(r"\A[0-9]{1,5}\Z")
 RE_LOSS_PERCENT = re.compile(r"\A[0-9]{1,3}\Z")
@@ -2723,6 +2742,50 @@ def _shape_number(value: str, pattern: re.Pattern[str], top: int, label: str) ->
     if number > top:
         raise _ValidationError(label)
     return number
+
+
+def _validate_percent(value: object, label: str) -> None:
+    if type(value) not in (int, float) or not 0 <= value <= 100 or round(value, 2) != value:
+        raise _ValidationError(f"{label} must be 0–100 percent with at most two decimal places")
+
+
+def _advanced_options(value: str | None, *, delay: int, jitter: int, loss: int) -> dict:
+    if value is None:
+        return _ADVANCED_DEFAULTS
+    if len(value) > 1024:
+        raise _ValidationError("advanced-json is too long")
+    try:
+        parsed = json.loads(value)
+    except (ValueError, RecursionError) as exc:
+        raise _ValidationError("advanced-json must be a JSON object") from exc
+    if not isinstance(parsed, dict) or parsed.keys() - _ADVANCED_DEFAULTS.keys():
+        raise _ValidationError("advanced-json must contain only known options")
+    options = _ADVANCED_DEFAULTS | parsed
+    if type(options["version"]) is not int or options["version"] != ADVANCED_IMPAIRMENT_VERSION:
+        raise _ValidationError("unsupported advanced impairment version")
+    distribution = options["jitter_distribution"]
+    if distribution not in JITTER_DISTRIBUTIONS:
+        raise _ValidationError("unknown jitter distribution")
+    for field in _ADVANCED_PERCENT_FIELDS:
+        _validate_percent(options[field], field)
+    queue_limit = options["queue_limit_packets"]
+    if type(queue_limit) is not int or not 0 <= queue_limit <= MAX_QUEUE_LIMIT_PACKETS:
+        raise _ValidationError("queue_limit_packets is out of range")
+    burst = options["burst_loss"]
+    if burst is not None:
+        if not isinstance(burst, dict) or burst.keys() != set(_BURST_FIELDS):
+            raise _ValidationError("burst_loss must contain the four burst loss probabilities")
+        for field in _BURST_FIELDS:
+            _validate_percent(burst[field], field)
+        if not burst["exit_pct"]:
+            raise _ValidationError("burst_loss.exit_pct must be positive")
+    if not jitter and (distribution != "default" or options["jitter_correlation_pct"]):
+        raise _ValidationError("jitter distribution and correlation require positive jitter")
+    if options["loss_correlation_pct"] and (not loss or burst is not None):
+        raise _ValidationError("loss correlation requires positive random loss")
+    if options["reorder_pct"] and not delay:
+        raise _ValidationError("reordering requires positive delay")
+    return options
 
 
 def _tc_capture(*args: str) -> subprocess.CompletedProcess[str]:
@@ -2754,7 +2817,10 @@ def _root_qdisc(items: list[dict]) -> dict | None:
 
 def _owned(root: dict | None) -> bool:
     """Whether ``root`` is the netem qdisc this helper installs."""
-    return isinstance(root, dict) and root.get("kind") == "netem" and root.get("handle") == SHAPE_HANDLE
+    return (
+        isinstance(root, dict) and root.get("kind") == "netem"
+        and root.get("handle") in (SHAPE_HANDLE, SHAPE_REPLACE_HANDLE)
+    )
 
 
 def _kernel_default(root: dict | None) -> bool:
@@ -2787,6 +2853,55 @@ def _milliseconds(value: object, *, seconds: bool) -> int | None:
     return _scaled(value, 1000 if seconds else 1 / 1000000)
 
 
+def _read_percent(value: object) -> float | None:
+    fraction = _reading(value)
+    if fraction is None or not 0 <= fraction <= 1:
+        return None
+    percent = fraction * 100
+    rounded = round(percent, 2)
+    # tc prints six significant digits. Allow its rounding at that precision,
+    # but do not round an out-of-band value into a supported profile.
+    return rounded if abs(percent - rounded) <= 0.00006 else None
+
+
+def _group_percent(options: dict, group: str, key: str) -> float | None:
+    values = options.get(group, {})
+    return _read_percent(values.get(key, 0)) if isinstance(values, dict) else None
+
+
+def _read_advanced(options: dict, jitter_ms: int | None) -> dict | None:
+    if "loss-state" in options:
+        return None
+    burst = None
+    if "loss-gemodel" in options:
+        values = options["loss-gemodel"]
+        if not isinstance(values, dict):
+            return None
+        # iproute2 prints all four as fractions, including the loss probabilities
+        # `1-h` and `1-k`. The user-facing fields already use those probabilities.
+        burst = {
+            field: _read_percent(values.get(key))
+            for field, key in zip(_BURST_FIELDS, ("p", "r", "1-h", "1-k"))
+        }
+        if any(value is None for value in burst.values()):
+            return None
+    limit = options.get("limit")
+    if type(limit) is not int or limit < 0:
+        limit = None
+    return {
+        "version": ADVANCED_IMPAIRMENT_VERSION,
+        # The kernel does not dump its configured jitter distribution table.
+        "jitter_distribution": "default" if jitter_ms == 0 else None,
+        "jitter_correlation_pct": _group_percent(options, "delay", "correlation"),
+        "loss_correlation_pct": _group_percent(options, "loss-random", "correlation"),
+        "burst_loss": burst,
+        "duplicate_pct": _group_percent(options, "duplicate", "duplicate"),
+        "corrupt_pct": _group_percent(options, "corrupt", "corrupt"),
+        "reorder_pct": _group_percent(options, "reorder", "reorder"),
+        "queue_limit_packets": 0 if limit == NETEM_LIMIT_PACKETS else limit,
+    }
+
+
 def _shape_of(qdisc: dict | None) -> dict:
     """Effective shaping of a root qdisc as whole units; ``None`` when unknown.
 
@@ -2804,6 +2919,8 @@ def _shape_of(qdisc: dict | None) -> dict:
         return observed
     kind = qdisc.get("kind")
     observed["qdisc"] = kind if isinstance(kind, str) and kind else None
+    if kind == "netem":
+        observed["owned"] = _owned(qdisc)
     options = qdisc.get("options")
     if not isinstance(options, dict):
         return observed
@@ -2812,7 +2929,11 @@ def _shape_of(qdisc: dict | None) -> dict:
         return observed
     if not options:
         return observed  # a netem listing without options says nothing
-    grouped = any(isinstance(options.get(key), dict) for key in ("delay", "loss-random", "rate"))
+    # Current tc always prints ecn as a boolean, including for queue-only profiles.
+    nonrandom_loss = "loss-state" in options or "loss-gemodel" in options
+    grouped = nonrandom_loss or type(options.get("ecn")) is bool or any(
+        isinstance(options.get(key), dict) for key in _NETEM_OPTION_GROUPS
+    )
     if grouped:
         delay = options["delay"] if isinstance(options.get("delay"), dict) else {}
         observed["delay_ms"] = _milliseconds(delay.get("delay", 0), seconds=True)
@@ -2822,6 +2943,12 @@ def _shape_of(qdisc: dict | None) -> dict:
         observed["loss_pct"] = _scaled(loss.get("loss", 0), 100)
         rate = options["rate"] if isinstance(options.get("rate"), dict) else {}
         observed["bandwidth_kbps"] = _scaled(rate.get("rate", 0), 8 / 1000)
+        advanced = _read_advanced(options, observed["jitter_ms"])
+        if advanced is not None:
+            observed["advanced"] = advanced
+        elif nonrandom_loss:
+            # An unreadable loss model does not prove that no packets are lost.
+            observed["loss_pct"] = None
         return observed
     observed["delay_ms"] = _milliseconds(options.get("delay", 0), seconds=False)
     observed["jitter_ms"] = _milliseconds(options.get("jitter", 0), seconds=False)
@@ -2830,7 +2957,48 @@ def _shape_of(qdisc: dict | None) -> dict:
     return observed
 
 
-def _apply_shape(tap: str, delay: int, jitter: int, loss: int, bandwidth: int) -> None:
+def _shape_matches(
+    root: dict, delay: int, jitter: int, loss: int, bandwidth: int, advanced: dict,
+) -> bool:
+    """Keep the live queue only when its complete supported profile is visible."""
+    options = root.get("options")
+    # Positive jitter can use a table that the kernel does not dump. In that
+    # case a fresh queue may be needed even when every visible value matches.
+    if jitter or not isinstance(options, dict) or options.get("ecn") is not False:
+        return False
+    if options.keys() - (_NETEM_OPTION_GROUPS.keys() | {"limit", "ecn", "gap", "seed"}):
+        return False
+    gap = options.get("gap")
+    if type(gap) is not int or gap != int(bool(advanced["reorder_pct"])):
+        return False
+    for group, fields in _NETEM_OPTION_GROUPS.items():
+        if group in options and (not isinstance(options[group], dict) or options[group].keys() != fields):
+            return False
+    # These settings are visible in tc but are outside the supported profile.
+    for group in ("duplicate", "corrupt", "reorder"):
+        correlation = options.get(group, {}).get("correlation", 0)
+        if type(correlation) not in (int, float) or correlation != 0:
+            return False
+    rate = options.get("rate", {})
+    overheads = (rate.get(key, 0) for key in ("packetoverhead", "cellsize", "celloverhead"))
+    if any(type(value) is not int or value != 0 for value in overheads):
+        return False
+
+    expected_advanced = advanced
+    if advanced["queue_limit_packets"] == NETEM_LIMIT_PACKETS:
+        expected_advanced = advanced | {"queue_limit_packets": 0}
+    return _shape_of(root) == {
+        "qdisc": "netem",
+        "owned": True,
+        "delay_ms": delay,
+        "jitter_ms": jitter,
+        "loss_pct": 0 if advanced["burst_loss"] is not None else loss,
+        "bandwidth_kbps": bandwidth,
+        "advanced": expected_advanced,
+    }
+
+
+def _apply_shape(tap: str, delay: int, jitter: int, loss: int, bandwidth: int, advanced: dict) -> None:
     """Install the netem root qdisc, or remove it when nothing is impaired.
 
     Removal deletes only this helper's own qdisc, so it is a no-op on a
@@ -2838,29 +3006,54 @@ def _apply_shape(tap: str, delay: int, jitter: int, loss: int, bandwidth: int) -
     helper's qdisc or the kernel default; a root qdisc attached by anything
     else refuses the change and stays as it is.
     """
-    current = _root_qdisc(_qdisc_list(tap))
-    if not (delay or jitter or loss or bandwidth):
+    qdiscs = _qdisc_list(tap)
+    current = _root_qdisc(qdiscs)
+    if not (delay or jitter or loss or bandwidth or advanced != _ADVANCED_DEFAULTS):
         if not _owned(current):
             return
-        _tc_capture("qdisc", "del", "dev", tap, "root")
+        _tc_capture("qdisc", "del", "dev", tap, "root", "handle", current["handle"])
         if _owned(_root_qdisc(_qdisc_list(tap))):
             raise _ShapeError("the netem qdisc is still attached")
         return
-    if not (_owned(current) or _kernel_default(current)):
+    owned = _owned(current)
+    if not (owned or _kernel_default(current)):
         raise _ShapeError(
             f"a root qdisc not installed by nova-ve ({_describe_qdisc(current)}) is attached; "
             "it is left in place"
         )
-    argv = [
-        TC_BIN, "qdisc", "replace", "dev", tap, "root", "handle", SHAPE_HANDLE, "netem",
-        "limit", str(NETEM_LIMIT_PACKETS),
-    ]
+    if owned and not any(
+        str(item.get("parent", "")).startswith(current["handle"]) for item in qdiscs
+    ) and _shape_matches(current, delay, jitter, loss, bandwidth, advanced):
+        return
+    # The kernel may keep omitted options when a same-handle qdisc is updated,
+    # including the previous distribution, rate, correlation, and corruption.
+    # Alternate handles to graft a fresh qdisc in a single kernel operation.
+    handle = SHAPE_HANDLE
+    if owned and current["handle"] == SHAPE_HANDLE:
+        handle = SHAPE_REPLACE_HANDLE
+    argv = [TC_BIN, "qdisc", "replace", "dev", tap, "root", "handle", handle, "netem",
+            "limit", str(advanced["queue_limit_packets"] or NETEM_LIMIT_PACKETS)]
     if delay or jitter:
         argv += ["delay", f"{delay}ms"]
         if jitter:
             argv += [f"{jitter}ms"]
-    if loss:
+            if advanced["jitter_correlation_pct"]:
+                argv.append(f"{advanced['jitter_correlation_pct']:g}%")
+            distribution = advanced["jitter_distribution"]
+            # Netem uses its built-in uniform distribution when no table is sent.
+            if distribution not in ("default", "uniform"):
+                argv += ["distribution", distribution]
+    burst = advanced["burst_loss"]
+    if burst is not None:
+        argv += ["loss", "gemodel", *(f"{burst[field]:g}%" for field in _BURST_FIELDS)]
+    elif loss:
         argv += ["loss", f"{loss}%"]
+        if advanced["loss_correlation_pct"]:
+            argv.append(f"{advanced['loss_correlation_pct']:g}%")
+    for field in ("duplicate", "corrupt", "reorder"):
+        percent = advanced[f"{field}_pct"]
+        if percent:
+            argv += [field, f"{percent:g}%"]
     if bandwidth:
         argv += ["rate", f"{bandwidth}kbit"]
     proc = _run_capture(argv)
@@ -2917,8 +3110,9 @@ def cmd_tap_shape_set(args: argparse.Namespace) -> int:
     # kernel see a negative delay.
     if jitter > delay:
         raise _ValidationError("jitter_ms>delay_ms")
+    advanced = _advanced_options(args.advanced_json, delay=delay, jitter=jitter, loss=loss)
     try:
-        _apply_shape(tap, delay, jitter, loss, bandwidth)
+        _apply_shape(tap, delay, jitter, loss, bandwidth, advanced)
     except _ShapeError as exc:
         print(f"link shaping failed: {exc}", file=sys.stderr)
         return 1
@@ -3373,13 +3567,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "tap-shape-set",
         help=(
-            "set delay, jitter, loss and rate on a node TAP with one netem root "
-            "qdisc, or remove it when all four are zero; prints the readback as JSON"
+            "set basic and advanced netem options on a node TAP, or remove "
+            "the owned qdisc for an inactive profile; prints the readback as JSON"
         ),
     )
     p.add_argument("tap")
     for name in ("--delay-ms", "--jitter-ms", "--loss-pct", "--bandwidth-kbps"):
         p.add_argument(name, required=True)
+    p.add_argument("--advanced-json")
 
     p = sub.add_parser("tap-shape-show", help="print the effective shaping of a node TAP as JSON")
     p.add_argument("tap")

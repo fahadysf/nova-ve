@@ -17,7 +17,7 @@ import { labState } from '$lib/stores/labState';
 import { resetCaptureSession } from '$lib/services/captureSession';
 import { PCAP_MEDIA_TYPE } from '$lib/services/interfaceCapture';
 import type { LinkRuntimeResult, LinkRuntimeSettings } from '$lib/services/linkRuntime';
-import type { Link, LinkControl, NetworkData, NodeData } from '$lib/types';
+import type { Link, LinkAdvancedImpairment, LinkControl, NetworkData, NodeData } from '$lib/types';
 
 function node(id: number, name: string, status: 0 | 2 = 2): NodeData {
   return {
@@ -36,6 +36,10 @@ const NETWORKS: Record<string, NetworkData> = {
 };
 
 const ZERO: LinkControl = { up: true, delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 };
+const ADVANCED: LinkAdvancedImpairment = {
+  version: 1, jitter_distribution: 'default', jitter_correlation_pct: 0, loss_correlation_pct: 0,
+  burst_loss: null, duplicate_pct: 0, corrupt_pct: 0, reorder_pct: 0, queue_limit_packets: 0,
+};
 
 function seed(controls: { a?: LinkControl; b?: LinkControl } = {}, nodeStatus: 0 | 2 = 2) {
   const links: Link[] = [
@@ -78,6 +82,7 @@ function report(linkId: string, desired: Partial<LinkRuntimeSettings> = {}, over
     lab: '/demo.json', link_id: linkId,
     interface: { node_id: nodeId, interface_index: index, name: `eth${index}`, node_type: 'qemu' },
     network_id: 10, mode: 'read', revision: 7, changed: false, supported: true, reasons: [],
+    advanced_impairment_supported: true,
     previous: null, desired: { ...ZERO, ...desired }, outcome: 'observed', verification: 'verified',
     observed: { node_state: 'running' }, notes: [],
     ...overrides,
@@ -208,7 +213,7 @@ describe('LinkInspector — merged point-to-point edge', () => {
     const post = calls.find((call) => call.method === 'POST')!;
     expect((post.body as { targets: Array<Record<string, unknown>> }).targets).toEqual([{
       link_id: 'lnk_a', interface: { node_id: 1, interface_index: 0 },
-      delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0,
+      reset_impairment: true,
     }]);
     await waitFor(() => {
       const row = byTestId('link-endpoint-status-lnk_a');
@@ -267,6 +272,183 @@ describe('LinkInspector — asymmetric profiles', () => {
     const targets = (calls.find((call) => call.method === 'POST')!.body as { targets: Array<{ link_id: string; delay_ms: number }> }).targets;
     expect(targets.map((target) => [target.link_id, target.delay_ms])).toEqual([['lnk_a', 30], ['lnk_b', 30]]);
     await waitFor(() => expect(queryTestId('link-asymmetric')).toBeNull());
+  });
+});
+
+describe('LinkInspector — advanced impairment', () => {
+  async function openAdvanced() {
+    const disclosure = byTestId('link-advanced-impairment') as HTMLDetailsElement;
+    await fireEvent.click(disclosure.querySelector('summary')!);
+    await waitFor(() => expect(disclosure.open).toBe(true));
+    return disclosure;
+  }
+
+  it('keeps the existing advanced profile of each direction when editing both basic profiles', async () => {
+    const advancedFor = (id: string) => ({ ...ADVANCED, duplicate_pct: id === 'lnk_a' ? 3 : 7 });
+    const { calls } = stubApi({
+      read: (id) => report(id, { advanced: advancedFor(id) }),
+      apply: applySuccess(({ targets }) => targets.map((target) => {
+        const id = String(target.link_id);
+        return report(id, { delay_ms: 20, advanced: advancedFor(id) }, { mode: 'apply', revision: 8 });
+      })),
+    });
+    renderInspector();
+    await waitFor(() => expect(byTestId('link-endpoint-status-lnk_b').textContent).toContain('7% duplication'));
+    await fireEvent.change(byTestId('link-direction-both'));
+    expect(byTestId('link-asymmetric').textContent).toContain('different saved profiles');
+    expect(queryTestId('link-overwrite-both')).toBeNull();
+    await setField('delay_ms', '20');
+    await fireEvent.click(byTestId('link-apply'));
+    const post = calls.find((call) => call.method === 'POST');
+    expect(post?.body).toMatchObject({
+      targets: [{ link_id: 'lnk_a', delay_ms: 20 }, { link_id: 'lnk_b', delay_ms: 20 }],
+    });
+    for (const target of (post?.body as { targets: Record<string, unknown>[] }).targets) {
+      expect(target).not.toHaveProperty('advanced');
+    }
+    await waitFor(() => expect(get(labState).links[1].control?.advanced?.duplicate_pct).toBe(7));
+    expect(get(labState).links[0].control?.advanced?.duplicate_pct).toBe(3);
+  });
+
+  it('keeps asymmetric basic settings when applying advanced options to both directions', async () => {
+    const delay = (id: string) => id === 'lnk_a' ? 50 : 90;
+    const { calls } = stubApi({
+      read: (id) => report(id, { delay_ms: delay(id) }),
+      apply: applySuccess(({ targets }) => targets.map((target) => {
+        const id = String(target.link_id);
+        return report(id, { delay_ms: delay(id), advanced: { ...ADVANCED, corrupt_pct: 1.25 } });
+      })),
+    });
+    renderInspector();
+    await openAdvanced();
+    await fireEvent.change(byTestId('link-direction-both'));
+    await waitFor(() => expect(byTestId('link-overwrite-both')).toBeTruthy());
+    await fireEvent.input(byTestId('link-advanced-corrupt_pct'), { target: { value: '1.25' } });
+    expect(queryTestId('link-overwrite-both')).toBeNull();
+    await fireEvent.click(byTestId('link-apply'));
+    const { targets } = calls.find((call) => call.method === 'POST')!.body as {
+      targets: Array<Record<string, unknown>>;
+    };
+    expect(targets.map((target) => target.link_id)).toEqual(['lnk_a', 'lnk_b']);
+    for (const target of targets) {
+      expect(Object.keys(target).sort()).toEqual(['advanced', 'interface', 'link_id']);
+      expect(target.advanced).toEqual({ ...ADVANCED, corrupt_pct: 1.25 });
+    }
+    await waitFor(() => expect(get(labState).links[1].control?.delay_ms).toBe(90));
+    expect(get(labState).links[0].control?.delay_ms).toBe(50);
+  });
+
+  it('keeps a draft on its original direction until explicitly discarded', async () => {
+    const reverse = { ...ADVANCED, corrupt_pct: 8, queue_limit_packets: 400 };
+    const forward = { ...ADVANCED, duplicate_pct: 1, queue_limit_packets: 150 };
+    const { calls } = stubApi({
+      read: (id) => report(id, { advanced: id === 'lnk_a' ? reverse : forward }),
+      apply: applySuccess(() => [report('lnk_a', { advanced: { ...reverse, duplicate_pct: 5 } })]),
+    });
+    const onClose = vi.fn();
+    renderInspector({ onClose });
+    await openAdvanced();
+    const duplicate = byTestId('link-advanced-duplicate_pct') as HTMLInputElement;
+    await waitFor(() => expect(duplicate.value).toBe('1'));
+    await fireEvent.input(duplicate, { target: { value: '12' } });
+
+    await fireEvent.click(byTestId('link-direction-reverse'));
+    const keep = within(byTestId('link-direction-confirm')).getByRole('button', { name: 'Keep editing' });
+    expect(document.activeElement).toBe(keep);
+    expect(byTestId('link-direction-forward')).toHaveProperty('checked', true);
+    expect(duplicate.value).toBe('12');
+    await fireEvent.keyDown(keep, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(queryTestId('link-direction-confirm')).toBeNull();
+    expect(duplicate.value).toBe('12');
+
+    await fireEvent.click(byTestId('link-direction-reverse'));
+    await fireEvent.click(within(byTestId('link-direction-confirm')).getByRole('button', { name: 'Discard and switch' }));
+    expect(byTestId('link-direction-reverse')).toHaveProperty('checked', true);
+    expect(duplicate.value).toBe('0');
+    expect(byTestId('link-advanced-corrupt_pct')).toHaveProperty('value', '8');
+    expect(byTestId('link-advanced-queue_limit_packets')).toHaveProperty('value', '400');
+
+    await fireEvent.input(duplicate, { target: { value: '5' } });
+    await fireEvent.click(byTestId('link-apply'));
+    expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({
+      targets: [{ link_id: 'lnk_a', advanced: { ...reverse, duplicate_pct: 5 } }],
+    });
+  });
+
+  it('validates jitter, reordering and loss dependencies and sends a typed burst profile', async () => {
+    const { calls } = stubApi({
+      read: (id) => report(id, { loss_pct: 3 }),
+      apply: applySuccess(({ targets }) => targets.map((target) =>
+        report(String(target.link_id), { ...target }, { mode: 'apply', revision: 8 }))),
+    });
+    renderInspector();
+    const disclosure = await openAdvanced();
+    const distribution = byTestId('link-advanced-jitter_distribution');
+    await waitFor(() => expect(distribution.matches(':disabled')).toBe(false));
+    await fireEvent.change(distribution, { target: { value: 'normal' } });
+    await fireEvent.input(byTestId('link-advanced-reorder_pct'), { target: { value: '3.25' } });
+    await fireEvent.click(byTestId('link-apply'));
+    expect(calls.some((call) => call.method === 'POST')).toBe(false);
+    expect(disclosure.textContent).toContain('Set Jitter above 0 ms');
+    expect(disclosure.textContent).toContain('Set Delay above 0 ms');
+
+    await setField('delay_ms', '20');
+    await setField('jitter_ms', '5');
+    await fireEvent.change(byTestId('link-advanced-loss_model'), { target: { value: 'burst' } });
+    expect(disclosure.textContent).toContain('The basic Loss value is saved for Random mode.');
+    await fireEvent.input(byTestId('link-advanced-exit_pct'), { target: { value: '0' } });
+    await fireEvent.click(byTestId('link-apply'));
+    expect(calls.some((call) => call.method === 'POST')).toBe(false);
+    expect(byTestId('link-advanced-exit_pct').getAttribute('aria-invalid')).toBe('true');
+
+    await fireEvent.input(byTestId('link-advanced-exit_pct'), { target: { value: '20' } });
+    await fireEvent.click(byTestId('link-apply'));
+    expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({
+      targets: [{
+        link_id: 'lnk_b', loss_pct: 3, delay_ms: 20, jitter_ms: 5,
+        advanced: {
+          ...ADVANCED, jitter_distribution: 'normal', reorder_pct: 3.25,
+          burst_loss: { enter_pct: 1, exit_pct: 20, bad_loss_pct: 100, good_loss_pct: 0 },
+        },
+      }],
+    });
+  });
+
+  it('resets advanced drafts and saved impairment with an explicit reset', async () => {
+    const { calls } = stubApi({
+      read: (id) => report(id, { advanced: { ...ADVANCED, queue_limit_packets: 500 } }),
+      apply: applySuccess(() => [report('lnk_b', {}, { mode: 'apply', revision: 8 })]),
+    });
+    renderInspector();
+    await openAdvanced();
+    const queue = byTestId('link-advanced-queue_limit_packets') as HTMLInputElement;
+    await waitFor(() => expect(queue.value).toBe('500'));
+    await fireEvent.input(queue, { target: { value: '420' } });
+    await fireEvent.click(byTestId('link-reset'));
+    expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({
+      targets: [{ link_id: 'lnk_b', interface: { node_id: 2, interface_index: 1 }, reset_impairment: true }],
+    });
+    await waitFor(() => expect(queue.value).toBe('0'));
+  });
+
+  it('explains why advanced options are unavailable while basic edits still work', async () => {
+    const { calls } = stubApi({
+      read: (id) => report(id, {}, {
+        advanced_impairment_supported: false,
+        advanced_impairment_reason: 'Upgrade the network helper to edit advanced impairment.',
+      }),
+      apply: applySuccess(() => [report('lnk_b', { delay_ms: 15 }, { mode: 'apply', revision: 8 })]),
+    });
+    renderInspector();
+    await openAdvanced();
+    await waitFor(() => expect(byTestId('link-advanced-unavailable').textContent).toContain('Upgrade the network helper'));
+    expect(byTestId('link-advanced-duplicate_pct').matches(':disabled')).toBe(true);
+    await setField('delay_ms', '15');
+    await fireEvent.click(byTestId('link-apply'));
+    expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({
+      targets: [{ link_id: 'lnk_b', delay_ms: 15 }],
+    });
   });
 });
 

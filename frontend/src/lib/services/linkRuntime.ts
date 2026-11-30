@@ -22,7 +22,8 @@
 import type { Edge } from '@xyflow/svelte';
 import { ApiError, apiRequest } from '$lib/api';
 import { formatInterfaceName } from '$lib/services/interfaceNaming';
-import type { Link, LinkControl, NetworkData, NodeData } from '$lib/types';
+import type { Link, LinkAdvancedImpairment, LinkControl, NetworkData, NodeData } from '$lib/types';
+import { advancedProfilesDiffer, advancedReadbackAgrees, describeAdvanced, type AdvancedReadback } from '$lib/services/linkAdvancedImpairment';
 
 // ── limits ──────────────────────────────────────────────────────────────────
 
@@ -58,13 +59,7 @@ export const DEFAULT_CONTROL: Readonly<LinkControl> = { up: true, ...ZERO_PROFIL
 
 // ── API shapes (mirror backend/app/routers/lab_link_runtime.py) ─────────────
 
-export interface LinkRuntimeSettings {
-  up: boolean;
-  delay_ms: number;
-  jitter_ms: number;
-  loss_pct: number;
-  bandwidth_kbps: number;
-}
+export type LinkRuntimeSettings = Omit<LinkControl, 'updated_at'>;
 
 export interface LinkRuntimeReason {
   code: string;
@@ -89,6 +84,8 @@ export interface LinkRuntimeResult {
   revision: number;
   changed: boolean;
   supported: boolean;
+  advanced_impairment_supported?: boolean;
+  advanced_impairment_reason?: string | null;
   reasons: LinkRuntimeReason[];
   previous: LinkRuntimeSettings | null;
   desired: LinkRuntimeSettings;
@@ -104,6 +101,7 @@ export interface LinkRuntimeResult {
       jitter_ms: number | null;
       loss_pct: number | null;
       bandwidth_kbps: number | null;
+      advanced?: AdvancedReadback | null;
     } | null;
   };
   notes: string[];
@@ -118,6 +116,8 @@ export interface LinkRuntimeTarget {
   jitter_ms?: number | null;
   loss_pct?: number | null;
   bandwidth_kbps?: number | null;
+  advanced?: LinkAdvancedImpairment;
+  reset_impairment?: boolean;
 }
 
 export interface LinkRuntimeBatchRequest {
@@ -206,8 +206,7 @@ export function profileOf(control: Partial<LinkControl> | Partial<LinkRuntimeSet
   return out;
 }
 
-/** True when any of the four impairment fields differ (carrier is separate). */
-export function profilesDiffer(
+export function basicProfilesDiffer(
   a: Partial<LinkControl> | Partial<LinkRuntimeSettings> | null | undefined,
   b: Partial<LinkControl> | Partial<LinkRuntimeSettings> | null | undefined
 ): boolean {
@@ -216,9 +215,16 @@ export function profilesDiffer(
   return IMPAIRMENT_FIELDS.some((field) => left[field] !== right[field]);
 }
 
+/** True when basic or advanced shaping differs. Carrier is separate. */
+export function profilesDiffer(
+  a: Partial<LinkControl> | Partial<LinkRuntimeSettings> | null | undefined,
+  b: Partial<LinkControl> | Partial<LinkRuntimeSettings> | null | undefined,
+): boolean {
+  return basicProfilesDiffer(a, b) || advancedProfilesDiffer(a?.advanced, b?.advanced);
+}
+
 export function isImpaired(control: Partial<LinkControl> | Partial<LinkRuntimeSettings> | null | undefined): boolean {
-  const profile = profileOf(control);
-  return IMPAIRMENT_FIELDS.some((field) => profile[field] !== 0);
+  return profilesDiffer(control, null);
 }
 
 export function isCarrierDown(control: Partial<LinkControl> | Partial<LinkRuntimeSettings> | null | undefined): boolean {
@@ -238,8 +244,9 @@ export function describeProfile(control: Partial<LinkControl> | Partial<LinkRunt
   if (p.delay_ms || p.jitter_ms) {
     parts.push(p.jitter_ms ? `${p.delay_ms} ms delay ±${p.jitter_ms} ms` : `${p.delay_ms} ms delay`);
   }
-  if (p.loss_pct) parts.push(`${p.loss_pct}% loss`);
+  if (p.loss_pct && !control?.advanced?.burst_loss) parts.push(`${p.loss_pct}% loss`);
   if (p.bandwidth_kbps) parts.push(`${formatRate(p.bandwidth_kbps)} limit`);
+  parts.push(...describeAdvanced(control?.advanced));
   return parts.length ? parts.join(', ') : 'no impairment';
 }
 
@@ -462,14 +469,18 @@ function targetBase(endpoint: LinkEndpointInfo): LinkRuntimeTarget {
   };
 }
 
-/** Apply: the four impairment fields only; carrier keeps its saved value. */
-export function impairmentTargets(endpoints: LinkEndpointInfo[], profile: ImpairmentProfile): LinkRuntimeTarget[] {
-  return endpoints.map((endpoint) => ({ ...targetBase(endpoint), ...profile }));
+/** Send only the profile sections being applied. */
+export function impairmentTargets(
+  endpoints: LinkEndpointInfo[],
+  profile: ImpairmentProfile | null,
+  advanced?: LinkAdvancedImpairment,
+): LinkRuntimeTarget[] {
+  return endpoints.map((endpoint) => ({ ...targetBase(endpoint), ...profile, ...(advanced ? { advanced } : {}) }));
 }
 
-/** Reset impairment: zeros for the four fields; carrier kept as saved. */
+/** Clear basic and advanced impairment while keeping carrier. */
 export function resetTargets(endpoints: LinkEndpointInfo[]): LinkRuntimeTarget[] {
-  return impairmentTargets(endpoints, { ...ZERO_PROFILE });
+  return endpoints.map((endpoint) => ({ ...targetBase(endpoint), reset_impairment: true }));
 }
 
 /** Carrier only; the shaping fields keep their saved values. */
@@ -514,11 +525,13 @@ export function kernelReadbackAgrees(result: LinkRuntimeResult): boolean {
   if (!tap || !(tap.present && tap.attached && tap.up)) return false;
   const impairment = observed.impairment;
   if (!impairment || impairment.qdisc == null) return false;
+  if (!isImpaired(result.desired)) return DEFAULT_QDISC_KINDS.has(impairment.qdisc);
   const desired = profileOf(result.desired);
-  const impaired = IMPAIRMENT_FIELDS.some((field) => desired[field] !== 0);
-  if (!impaired) return DEFAULT_QDISC_KINDS.has(impairment.qdisc);
+  const advanced = result.desired.advanced;
   return impairment.qdisc === 'netem'
-    && IMPAIRMENT_FIELDS.every((field) => impairment[field] === desired[field]);
+    && IMPAIRMENT_FIELDS.every((field) => field === 'loss_pct' && advanced?.burst_loss
+      || impairment[field] === desired[field])
+    && advancedReadbackAgrees(advanced, impairment.advanced);
 }
 
 /** Status chip for one endpoint report (read, preflight or apply). */
@@ -531,6 +544,12 @@ export function statusFor(result: LinkRuntimeResult): EndpointStatus {
     };
   }
   const notes = result.notes?.filter(Boolean).join(' ') ?? '';
+  const distribution = result.desired.advanced?.jitter_distribution;
+  const distributionUnread = distribution && distribution !== 'default'
+    && result.observed?.impairment?.advanced?.jitter_distribution == null;
+  const shapingDetail = distributionUnread
+    ? 'Kernel readback agrees for the fields Linux reports. Linux does not report the jitter distribution.'
+    : '';
   switch (result.verification) {
     case 'pending':
       return {
@@ -539,9 +558,12 @@ export function statusFor(result: LinkRuntimeResult): EndpointStatus {
         detail: 'The device is not running; the settings take effect when it starts.',
       };
     case 'verified':
-      return { kind: 'applied', label: 'Applied', detail: SHAPING_VERIFIED };
+      return { kind: 'applied', label: 'Applied', detail: shapingDetail || SHAPING_VERIFIED };
     case 'acknowledged':
-      return { kind: 'applied', label: 'Applied', detail: CARRIER_ACKNOWLEDGED };
+      return {
+        kind: 'applied', label: 'Applied',
+        detail: shapingDetail ? `${shapingDetail} QEMU acknowledged the carrier change.` : CARRIER_ACKNOWLEDGED,
+      };
     case 'mismatch':
       return {
         kind: 'attention',
@@ -553,7 +575,10 @@ export function statusFor(result: LinkRuntimeResult): EndpointStatus {
       // A read of a healthy running QEMU endpoint is `unverified` only
       // because the carrier cannot be read back: that is not a problem.
       if (result.verification === 'unverified' && kernelReadbackAgrees(result)) {
-        return { kind: 'applied', label: 'Applied', detail: CARRIER_UNREAD };
+        return {
+          kind: 'applied', label: 'Applied',
+          detail: shapingDetail ? `${shapingDetail} QEMU cannot report the carrier.` : CARRIER_UNREAD,
+        };
       }
       return {
         kind: 'attention',

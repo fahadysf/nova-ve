@@ -39,7 +39,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Literal, Sequence, TypedDict
+from typing import Any, Iterator, Literal, Mapping, Sequence, TypedDict
+
+from app.schemas.link_impairment import AdvancedImpairment, ObservedAdvancedImpairment
 
 logger = logging.getLogger("nova-ve")
 
@@ -721,7 +723,8 @@ def reconcile_taps(changes: dict[str, TapChange]) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 # Keep in step with nova-ve-net.py, which re-validates every bound.
-LINK_SHAPE_LAYOUT = "netem-v1"
+LINK_SHAPE_LAYOUT = "netem-v2"
+_BASIC_LINK_SHAPE_LAYOUT = "netem-v1"
 LINK_SHAPE_LIMITS = {
     "delay_ms": 10_000,
     "jitter_ms": 1_000,
@@ -731,19 +734,24 @@ LINK_SHAPE_LIMITS = {
 _SHAPE_FIELDS = ("delay_ms", "jitter_ms", "loss_pct", "bandwidth_kbps")
 
 
-def link_shaping_supported() -> bool:
-    """True when the installed helper offers the link-shaping verbs.
-
-    An older helper, a missing binary and sandbox mode all answer False, so
-    the caller reports link control as unsupported instead of guessing.
-    """
+def _link_shape_layout() -> str | None:
     if sandbox_mode():
-        return False
+        return None
     try:
         proc = _invoke_helper("link-shape-version")
     except (OSError, HostNetError):
-        return False
-    return (proc.stdout or "").strip() == LINK_SHAPE_LAYOUT
+        return None
+    return (proc.stdout or "").strip()
+
+
+def link_shaping_supported() -> bool:
+    """Whether the installed helper supports the four basic shaping options."""
+    return _link_shape_layout() in (_BASIC_LINK_SHAPE_LAYOUT, LINK_SHAPE_LAYOUT)
+
+
+def link_advanced_shaping_supported() -> bool:
+    """Whether the installed helper accepts versioned advanced options."""
+    return _link_shape_layout() == LINK_SHAPE_LAYOUT
 
 
 def _shape_readback(proc: "subprocess.CompletedProcess[str]") -> dict[str, Any]:
@@ -762,6 +770,15 @@ def _shape_readback(proc: "subprocess.CompletedProcess[str]") -> dict[str, Any]:
         value = observed.get(field)
         if value is not None and (type(value) is not int or value < 0):
             raise HostNetError("Invalid link shaping reply.")
+    if "owned" in observed and type(observed["owned"]) is not bool:
+        observed.pop("owned")
+    if observed.get("advanced") is not None:
+        try:
+            ObservedAdvancedImpairment.model_validate(observed["advanced"])
+        except ValueError:
+            # An unreadable extension must not turn a successful host write
+            # into an apparent failure before the runtime can reconcile it.
+            observed.pop("advanced")
     return observed
 
 
@@ -779,13 +796,12 @@ def tap_shape_set(
     jitter_ms: int,
     loss_pct: int,
     bandwidth_kbps: int,
+    advanced: AdvancedImpairment | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Install netem shaping on a node TAP, or remove it when all four are
-    zero; returns the same readback as :func:`tap_shape_show`.
+    """Install netem shaping on a node TAP, or remove an inactive profile.
 
-    ``name`` must be a TAP this backend derived for one of its own nodes;
-    the value of every argument is a plain integer within
-    :data:`LINK_SHAPE_LIMITS`.
+    The basic options work with a v1 helper. The advanced JSON argument is
+    sent only for an active advanced profile.
     """
     values = {
         "delay_ms": delay_ms, "jitter_ms": jitter_ms,
@@ -799,6 +815,14 @@ def tap_shape_set(
     args: list[str] = [name]
     for field in _SHAPE_FIELDS:
         args.extend([f"--{field.replace('_', '-')}", str(values[field])])
+    if advanced is not None:
+        try:
+            options = AdvancedImpairment.model_validate(advanced)
+            options.validate_dependencies(delay_ms=delay_ms, jitter_ms=jitter_ms, loss_pct=loss_pct)
+        except ValueError as exc:
+            raise HostNetValidationError(str(exc)) from exc
+        if options.active:
+            args.extend(["--advanced-json", options.model_dump_json()])
     return _shape_readback(_invoke_helper("tap-shape-set", *args))
 
 
