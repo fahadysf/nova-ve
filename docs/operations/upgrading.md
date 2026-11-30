@@ -24,6 +24,13 @@ The smoke check at the end exits non-zero if anything broke.
 
 If the service checkout has tracked edits or cannot fast-forward to the selected revision, the installer preserves those files and stops before provisioning. Set aside local changes or choose a clean application checkout before retrying. If the upstream ref changes during preparation, retry so the application and privileged inputs come from the same commit.
 
+## Running IOL nodes
+
+IOL nodes keep running, with their console, while `nova-ve-backend` or a compute agent restarts: each node's console is served by its own process. Browser console sessions that pass through the backend disconnect during the restart and can be reopened.
+
+!!! warning "Upgrading from a release without per-node IOL console processes"
+    IOL nodes that are running when you install the first release with them lose their console at that restart, and each one keeps a CPU core busy. Save their configuration (`write memory`) before upgrading, then stop and start them.
+
 ## Compute agents
 
 `install.sh` upgrades the controller only. After it finishes, upgrade each enrolled compute host from a checkout of the same commit, as described in [Upgrading an agent](../development/cluster.md#upgrading-an-agent).

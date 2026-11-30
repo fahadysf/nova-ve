@@ -7,18 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from app.services import runtime_pids
-from app.services.runtime.iol import (
-    _TELNET_DO,
-    _TELNET_ECHO,
-    _TELNET_IAC,
-    _TELNET_SB,
-    _TELNET_SE,
-    _TELNET_SERVER_NEGOTIATION,
-    _TELNET_SUPPRESS_GO_AHEAD,
-    _TelnetInputFilter,
-    IolError,
-    IolLauncher,
-)
+from app.services.runtime.iol import IolError, IolLauncher
+from tests.iol_fakes import console_reports, image_command
 
 
 def test_iol_application_id_is_deterministic_and_avoids_active_ids():
@@ -131,47 +121,6 @@ def test_iol_environment_is_inherited_when_iourc_is_absent(tmp_path: Path):
     assert env is None
 
 
-def test_iol_console_advertises_remote_echo_to_telnet_clients():
-    assert _TELNET_SERVER_NEGOTIATION == bytes(
-        [
-            _TELNET_IAC,
-            251,
-            _TELNET_ECHO,
-            _TELNET_IAC,
-            251,
-            _TELNET_SUPPRESS_GO_AHEAD,
-        ]
-    )
-
-
-def test_iol_telnet_filter_strips_negotiation_and_preserves_input():
-    parser = _TelnetInputFilter()
-
-    filtered = parser.feed(
-        bytes([_TELNET_IAC, _TELNET_DO, _TELNET_ECHO])
-        + b"show"
-        + bytes([_TELNET_IAC, _TELNET_DO, _TELNET_SUPPRESS_GO_AHEAD])
-        + b" clock\r"
-    )
-
-    assert filtered == b"show clock\r"
-
-
-def test_iol_telnet_filter_handles_split_subnegotiation():
-    parser = _TelnetInputFilter()
-
-    assert parser.feed(bytes([_TELNET_IAC, _TELNET_SB, 31, 0, 80])) == b""
-    assert parser.feed(bytes([0, 24, _TELNET_IAC, _TELNET_SE]) + b"x") == b"x"
-
-
-def test_iol_telnet_filter_preserves_escaped_iac_data():
-    parser = _TelnetInputFilter()
-
-    assert parser.feed(b"a" + bytes([_TELNET_IAC, _TELNET_IAC]) + b"b") == (
-        b"a" + bytes([_TELNET_IAC]) + b"b"
-    )
-
-
 def test_iol_exec_not_found_message_explains_existing_32_bit_image(tmp_path: Path):
     image = tmp_path / "i86bi-linux.bin"
     image.write_text("fake")
@@ -195,12 +144,15 @@ def test_runtime_pid_registry_accepts_iol_kind(tmp_path: Path, monkeypatch):
 _MISSING_CONFIG = object()
 
 
-class _FakeIolProcess:
+class _FakeProcess:
     def __init__(self, pid: int):
         self.pid = pid
 
     def poll(self):
         return None
+
+    def wait(self, timeout=None):
+        return 0
 
 
 def _native_iol_fixture(monkeypatch, tmp_path: Path):
@@ -216,7 +168,10 @@ def _native_iol_fixture(monkeypatch, tmp_path: Path):
 
     def fake_popen(command, **kwargs):
         popen_calls.append((list(command), kwargs))
-        return _FakeIolProcess(7000 + len(popen_calls))
+        process = _FakeProcess(7000 + len(popen_calls))
+        if "--" in command:  # the console process, which reports the image's PID
+            process.stdout = console_reports({"pid": process.pid + 1000}, {"ready": True})
+        return process
 
     class FakeUbridgeClient:
         def __init__(self, port):
@@ -228,16 +183,6 @@ def _native_iol_fixture(monkeypatch, tmp_path: Path):
         def close(self):
             return None
 
-    class FakeConsoleBridge:
-        def __init__(self, **kwargs):
-            pass
-
-        def start(self):
-            return None
-
-        def stop(self):
-            return None
-
     def unexpected_signal(*args):
         raise AssertionError(f"unexpected process signal: {args}")
 
@@ -247,17 +192,14 @@ def _native_iol_fixture(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("app.services.runtime.iol.os.killpg", unexpected_signal)
     monkeypatch.setattr("app.services.runtime.iol.os.kill", unexpected_signal)
     monkeypatch.setattr("app.services.runtime.iol._UbridgeClient", FakeUbridgeClient)
-    monkeypatch.setattr("app.services.runtime.iol.IolConsoleBridge", FakeConsoleBridge)
     monkeypatch.setattr(IolLauncher, "_free_tcp_port", staticmethod(lambda: 18000))
     monkeypatch.setattr(IolLauncher, "resolve_iourc", staticmethod(lambda image_path: None))
-    monkeypatch.setattr("app.services.runtime.iol.os.openpty", lambda: (101, 102))
-    monkeypatch.setattr("app.services.runtime.iol.os.close", lambda fd: None)
     monkeypatch.setattr("app.services.runtime.iol.time.sleep", lambda seconds: None)
     monkeypatch.setattr(
         "psutil.Process", lambda pid: SimpleNamespace(create_time=lambda: 1000.0 + pid)
     )
     monkeypatch.setattr(IolLauncher, "_processes", {})
-    monkeypatch.setattr(IolLauncher, "_bridges", {})
+    monkeypatch.setattr(IolLauncher, "_console_parents", {})
 
     def start(active_ids: set[int], config=_MISSING_CONFIG, prepare_attachments=None):
         extras = {"nvram": 1024}
@@ -301,7 +243,8 @@ def test_iol_unconfigured_start_reuses_preferred_native_nvram(monkeypatch, tmp_p
 
     assert record.application_id == fixture.preferred_id
     assert record.command[-1] == str(fixture.preferred_id)
-    assert fixture.popen_calls[1][0] == record.command
+    assert image_command(fixture.popen_calls[1][0]) == record.command
+    assert (record.pid, record.console_helper_pid) == (8002, 7002)
     assert fixture.popen_calls[1][1]["cwd"] == fixture.work_dir
     assert fixture.native_path.read_bytes() == b"native-state\x00\xff"
     assert list(fixture.work_dir.glob("nvram_*")) == [fixture.native_path]

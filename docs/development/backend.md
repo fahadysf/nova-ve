@@ -77,7 +77,7 @@ Each service owns one concern. Routers stay thin and delegate everywhere:
 | `shared_network_service` | Cross-lab network sharing (#319). |
 | `node_runtime_service` | Start / stop nodes, attach / detach interfaces at runtime, console ports and proxies. |
 | `node_catalog_service` | Background refresh of the per-lab node catalog. |
-| `runtime/` | Per-kind launchers (`iol`, `dynamips`) used by the runtime service. |
+| `runtime/` | Per-kind launchers (`iol`, `dynamips`) used by the runtime service, and `iol_console`, the standard-library-only process that owns one IOL node's console. |
 | `runtime_mutex` | Per-(lab, node, iface) async locks gating runtime mutations. |
 | `runtime_pids` | PID tracking and exit-watcher per running node. |
 | `host_net` | Shell-out to the privileged helper for bridge / veth / TAP ops. |

@@ -39,6 +39,7 @@ sudo bash /var/lib/nova-ve/nova-ve-git/deploy/scripts/smoke-check.sh
 | UI loads but every API call returns 401 | Session cookie expired or Postgres `novadb` is unreachable. | `sudo -u postgres psql -d novadb -c '\l'` |
 | Node will not start (`docker: conflicting options`) | An older lab JSON specifies both `--rm` and `--restart`. | Already fixed on `main`; if still seen, pull the latest commit. |
 | Console blank / disconnects | Guacamole stack flapping, or QEMU display set to `none`. | `sudo docker compose -f /var/lib/nova-ve/nova-ve-git/deploy/compose/guacamole-compose.yml logs --tail 100 guacamole` and check the node's VNC config. |
+| A running IOL node refuses console connections after a service restart and uses a full CPU core | The node was started by a release without per-node IOL console processes. | Stop and start the node. For a start that fails, read `stderr.log` in the node's work directory. |
 | Link create fails with `interface_index=0 already attached to network N` | Orphan runtime attachment (a previous detach failure). | nova-ve auto-heals on the next link change; if it persists, restart the node. |
 | Network name collision (HTTP 409 on create) | A network with the same display name already exists in the lab. | Pick a different name — the canvas's smart default auto-skips collisions. |
 | Lab editor hangs while loading | Backend WebSocket failed to upgrade. | Check Caddy is forwarding `/ws/*` and that `nova-ve-backend` is reachable on `127.0.0.1:8000`. |

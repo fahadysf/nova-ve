@@ -7060,7 +7060,11 @@ class NodeRuntimeService:
             if not runtime.get("pid") and not runtime.get("ubridge_pid"):
                 raise NodeRuntimeError("IOL runtime has no process identity to verify.")
             stop_record = runtime.copy()
-            for pid_key, time_key in (("pid", "pid_create_time"), ("ubridge_pid", "ubridge_create_time")):
+            for pid_key, time_key in (
+                ("pid", "pid_create_time"),
+                ("console_helper_pid", "console_helper_create_time"),
+                ("ubridge_pid", "ubridge_create_time"),
+            ):
                 if not runtime.get(pid_key):
                     continue
                 pid = runtime[pid_key]

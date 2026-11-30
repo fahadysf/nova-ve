@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from app.routers import labs
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.runtime.iol import IolError, IolLauncher
+from tests.iol_fakes import console_reports
 
 
 def _archive_payload(path: Path) -> bytes:
@@ -73,6 +74,7 @@ def saved_runtime(monkeypatch, tmp_path):
 
     live_pids: set[int] = set()
     popen_calls = []
+    console_outcome = [{"ready": True}]
 
     class FakePopen:
         def __init__(self, pid):
@@ -80,6 +82,9 @@ def saved_runtime(monkeypatch, tmp_path):
 
         def poll(self):
             return None if self.pid in live_pids else 0
+
+        def wait(self, timeout=None):
+            return 0
 
     class FakePsutilProcess:
         def __init__(self, pid):
@@ -105,7 +110,11 @@ def saved_runtime(monkeypatch, tmp_path):
         pid = 7000 + len(popen_calls)
         popen_calls.append((list(command), kwargs))
         live_pids.add(pid)
-        return FakePopen(pid)
+        process = FakePopen(pid)
+        if "--" in command:  # the console process, which starts the image
+            live_pids.add(pid + 1000)
+            process.stdout = console_reports({"pid": pid + 1000}, console_outcome[0])
+        return process
 
     class FakeUbridgeClient:
         def __init__(self, port):
@@ -115,16 +124,6 @@ def saved_runtime(monkeypatch, tmp_path):
             return None
 
         def close(self):
-            return None
-
-    class FakeConsoleBridge:
-        def __init__(self, **kwargs):
-            pass
-
-        def start(self):
-            return None
-
-        def stop(self):
             return None
 
     def unexpected_signal(*args):
@@ -138,22 +137,12 @@ def saved_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr("app.services.node_runtime_service.os.killpg", unexpected_signal)
     monkeypatch.setattr("app.services.node_runtime_service.os.kill", unexpected_signal)
     monkeypatch.setattr("app.services.runtime.iol._UbridgeClient", FakeUbridgeClient)
-    monkeypatch.setattr("app.services.runtime.iol.IolConsoleBridge", FakeConsoleBridge)
     monkeypatch.setattr(IolLauncher, "_free_tcp_port", staticmethod(lambda: 18000))
     monkeypatch.setattr(IolLauncher, "resolve_iourc", staticmethod(lambda image_path: None))
-    monkeypatch.setattr("app.services.runtime.iol.os.openpty", lambda: (101, 102))
-
-    close_fd = os.close
-
-    def close_except_fake_pty(fd):
-        if fd not in (101, 102):
-            close_fd(fd)
-
-    monkeypatch.setattr("app.services.runtime.iol.os.close", close_except_fake_pty)
     monkeypatch.setattr("app.services.runtime.iol.time.sleep", lambda seconds: None)
     monkeypatch.setattr("psutil.Process", FakePsutilProcess)
     monkeypatch.setattr(IolLauncher, "_processes", {})
-    monkeypatch.setattr(IolLauncher, "_bridges", {})
+    monkeypatch.setattr(IolLauncher, "_console_parents", {})
     monkeypatch.setattr("app.services.node_runtime_service.host_net.sandbox_mode", lambda: False)
     monkeypatch.setattr("app.services.node_runtime_service.host_net.try_link_del", lambda name: None)
     monkeypatch.setattr(
@@ -165,6 +154,7 @@ def saved_runtime(monkeypatch, tmp_path):
     service = NodeRuntimeService()
     yield SimpleNamespace(
         lab_data=lab_data,
+        console_outcome=console_outcome,
         live_pids=live_pids,
         native_path=native_path,
         popen_calls=popen_calls,
@@ -466,6 +456,7 @@ def _seed_stopped_runtime_with_old_marker(fixture):
     fixture.service._persist_runtime(runtime)
     fixture.service._registry[fixture.service._key(fixture.lab_data["id"], 7)] = runtime
     fixture.live_pids.discard(record.pid)
+    fixture.live_pids.discard(record.console_helper_pid)
     fixture.live_pids.discard(record.ubridge_pid)
     (record.work_dir / fixture.native_path.name).write_bytes(b"crash-runtime-state")
     fixture.native_path.write_bytes(b"old-root-state")
@@ -606,7 +597,7 @@ def test_iol_start_rollback_retains_new_work_when_termination_fails(
     with pytest.raises(NodeRuntimeError, match="Failed to register"):
         fixture.service.start_node(fixture.lab_data, 7)
 
-    assert len(fixture.live_pids) == 2
+    assert len(fixture.live_pids) == 3
     assert len(list(fixture.work_dir.glob(".saved-*"))) == 2
     assert (fixture.work_dir / ".iol-source.json").read_bytes() == previous_marker
 
@@ -619,32 +610,12 @@ def test_iol_post_popen_failure_retains_work_until_both_processes_exit(
     fixture.lab_data["nodes"]["7"]["extras"]["config"] = "Saved"
     monkeypatch.setattr(IolLauncher, "_terminate_pid", staticmethod(lambda pid: None))
 
-    class FailedBridge:
-        def __init__(self, **kwargs):
-            pass
-
-        def start(self):
-            raise RuntimeError("fixture post-Popen failure")
-
-        def stop(self):
-            return None
-
-    class WorkingBridge:
-        def __init__(self, **kwargs):
-            pass
-
-        def start(self):
-            return None
-
-        def stop(self):
-            return None
-
-    monkeypatch.setattr("app.services.runtime.iol.IolConsoleBridge", FailedBridge)
+    fixture.console_outcome[0] = {"error": "fixture post-Popen failure"}
 
     with pytest.raises(NodeRuntimeError, match="post-Popen failure"):
         fixture.service.start_node(fixture.lab_data, 7)
 
-    assert len(fixture.live_pids) == 2
+    assert len(fixture.live_pids) == 3
     staged_work = list(fixture.work_dir.glob(".saved-*"))
     assert len(staged_work) == 1
     persisted = json.loads(fixture.service._state_path(fixture.lab_data["id"], 7).read_text())
@@ -683,7 +654,7 @@ def test_iol_post_popen_failure_retains_work_until_both_processes_exit(
         fixture.lab_data["id"], 7, include_stopped=True
     ) is None
 
-    monkeypatch.setattr("app.services.runtime.iol.IolConsoleBridge", WorkingBridge)
+    fixture.console_outcome[0] = {"ready": True}
     retried = fixture.service.start_node(fixture.lab_data, 7)
 
     assert len(fixture.popen_calls) == popen_count + 2
@@ -1089,3 +1060,26 @@ async def test_iol_snapshot_download_pins_archive_and_closes(
 
     assert len(opened) == 1
     assert opened[0].closed
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["console-process", "started-before-465"])
+def test_iol_node_survives_a_service_restart_and_stays_stoppable(saved_runtime, legacy):
+    fixture = saved_runtime
+    record = fixture.service.start_node(fixture.lab_data, 7)
+    if legacy:  # An older release recorded no console process.
+        fixture.live_pids.discard(record.pop("console_helper_pid"))
+        record.pop("console_helper_create_time")
+        fixture.service._persist_runtime(record)
+    # What a restart forgets: the registry and the processes the launcher spawned.
+    NodeRuntimeService.reset_registry()
+    IolLauncher._processes.clear()
+    IolLauncher._console_parents.clear()
+    restarted = NodeRuntimeService()
+
+    assert restarted._active_iol_application_ids() == {record["application_id"]}
+    assert restarted._allocate_console_port("telnet") != record["console_port"]
+
+    restarted.stop_node(fixture.lab_data, 7)
+
+    assert fixture.live_pids == set()
+    assert restarted._runtime_record(fixture.lab_data["id"], 7, include_stopped=True) is None
