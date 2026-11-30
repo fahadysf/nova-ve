@@ -3,7 +3,7 @@ name: SonicWall NSv
 image_aliases:
   - "sonicwall-nsv*"
   - "sonicwall-snv*"
-description: SonicWall NSv
+description: SonicWall Network Security virtual (NSv)
 icon_type: firewall
 cpu: 4
 ram: 6144

@@ -2,7 +2,7 @@ type: qemu
 name: Cisco Firepower
 image_aliases:
   - "firepower-*"
-description: Cisco Firepower
+description: Cisco Secure Firewall (Firepower)
 icon_type: firewall
 cpu: 4
 ram: 4096

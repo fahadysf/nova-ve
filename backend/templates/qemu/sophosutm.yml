@@ -2,7 +2,7 @@ type: qemu
 name: Sophos UTM
 image_aliases:
   - "sophosutm-*"
-description: Sophos UTM
+description: Sophos Unified Threat Management (UTM)
 icon_type: firewall
 cpu: 2
 ram: 4096

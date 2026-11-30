@@ -2,7 +2,7 @@ type: qemu
 name: Cisco ASAv
 image_aliases:
   - "asav-*"
-description: Cisco ASAv
+description: Cisco Adaptive Security Virtual Appliance (ASAv)
 icon_type: firewall
 cpu: 1
 ram: 2048

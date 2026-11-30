@@ -2,7 +2,7 @@ type: qemu
 name: ExtremeXOS
 image_aliases:
   - "extremexos-*"
-description: ExtremeXOS
+description: Extreme Networks ExtremeXOS
 icon_type: switch
 cpu: 1
 ram: 2048

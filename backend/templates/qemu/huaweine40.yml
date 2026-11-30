@@ -1,9 +1,9 @@
 type: qemu
-name: Huawei NE40
+name: Huawei NetEngine 40
 image_aliases:
   - "huaweine40-*"
   - "ne40e*"
-description: Huawei NE40
+description: Huawei NetEngine 40 Series Router
 icon_type: router
 cpu: 2
 ram: 2048

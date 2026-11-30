@@ -1,5 +1,6 @@
 type: qemu
-name: CSR1000v
+name: Cisco CSR 1000v
+description: Cisco Cloud Services Router 1000v
 image_aliases:
   - "csr1000v-*"
   - "csr1000vng-*"

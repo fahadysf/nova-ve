@@ -1,5 +1,6 @@
 type: dynamips
 name: C7200
+description: Cisco 7200 Series Router (Dynamips)
 image_aliases:
   - "c7200-*"
 cpulimit: 1

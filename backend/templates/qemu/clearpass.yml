@@ -2,7 +2,7 @@ type: qemu
 name: Aruba ClearPass
 image_aliases:
   - "clearpass-*"
-description: Aruba ClearPass
+description: HPE Aruba Networking ClearPass Policy Manager
 icon_type: server
 cpu: 2
 ram: 4096

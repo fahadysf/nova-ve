@@ -3,7 +3,7 @@ name: Aruba Virtual Mobility Controller
 image_aliases:
   - "aruba-vmc-*"
   - "aruba-vmc_*"
-description: Aruba Virtual Mobility Controller
+description: HPE Aruba Networking Virtual Mobility Controller
 icon_type: router
 cpu: 3
 ram: 4096
