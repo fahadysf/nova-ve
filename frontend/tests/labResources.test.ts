@@ -37,6 +37,7 @@ function listing() {
         file: 'busy.json',
         path: '/busy.json',
         mtime: '30 Nov 2026 08:00',
+        umtime: 1764502740,
         owner: 'admin',
         nodes_running: 2,
         resources: { cpu_usage: 275, ram_usage: 6 * GB, disk_usage: 11.5 * GB }
@@ -93,5 +94,17 @@ describe('labs folder view resources column (#477)', () => {
     expect(legacy).toBeTruthy();
     // Running count present but no totals: em-dash, no NaN.
     expect(legacy.querySelector('[data-testid="lab-resources"]')?.textContent).not.toContain('NaN');
+  });
+
+  it('renders the compact local-time stamp (#479)', async () => {
+    render(LabsPage);
+
+    // umtime present: YYYY-mm-dd HH:MM in the viewer's timezone.
+    const busy = await screen.findByTestId('lab-row-busy.json');
+    expect(busy.textContent).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
+
+    // No umtime: falls back to the server-rendered mtime string.
+    const idle = await screen.findByTestId('lab-row-idle.json');
+    expect(idle).toHaveTextContent('30 Nov 2026 07:00');
   });
 });
