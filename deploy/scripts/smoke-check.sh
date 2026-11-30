@@ -3,7 +3,6 @@ set -euo pipefail
 
 HOST="${NOVA_VE_SMOKE_HOST:-127.0.0.1}"
 SKIP_OS_CHECK="${NOVA_VE_SKIP_OS_CHECK:-0}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 retry() {
   local attempts="$1"
@@ -80,12 +79,21 @@ retry 20 2 bash -lc "curl -fsS 'http://${HOST}/api/health' | grep -q '\"database
 retry 20 2 bash -lc "curl -fsS 'http://${HOST}/' | grep -qi '<!doctype html'"
 retry 20 2 bash -lc "curl -fsS 'http://${HOST}/html5/' | grep -qi 'guacamole'"
 
-# #457: the front door forwards the root-level version routes to the backend.
-# The answer must be this checkout's version, not the single-page app's
-# index.html, which is what every unproxied root path returns.
-EXPECTED_VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "${SCRIPT_DIR}/../../backend/app/main.py")"
-test -n "${EXPECTED_VERSION}"
-retry 10 2 bash -lc "curl -fsS 'http://${HOST}/VERSION' | grep -qx '\"${EXPECTED_VERSION}\"'"
+# #457: compare the proxy's version routes with the backend being served.
+expected_version=$(curl -fsS 'http://127.0.0.1:8000/VERSION')
+[[ "$expected_version" == \"*\" ]]
+for version_route in VERSION local_version online_version; do
+  [[ "$(curl -fsS "http://${HOST}/${version_route}")" == "$expected_version" ]]
+done
+
+mcp_check=$(curl -sS "http://${HOST}/mcp" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"ping"}')
+if ! grep -qE '"reason":"(mcp_disabled|unauthorized)"' <<< "$mcp_check"; then
+  echo 'The MCP path did not reach its backend handler' >&2
+  exit 1
+fi
 retry 10 2 curl -fsS -c /tmp/nova-ve-smoke.cookies \
   -H 'content-type: application/json' \
   -d "{\"username\":\"${ADMIN_USERNAME}\",\"password\":\"${NOVA_VE_ADMIN_PASSWORD}\"}" \

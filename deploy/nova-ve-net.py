@@ -82,6 +82,7 @@ OVERLAY_TRUST_PATH = Path(
 )
 NSENTER_BIN = os.environ.get("NOVA_VE_NSENTER_BIN") or "nsenter"
 NFT_BIN = os.environ.get("NOVA_VE_NFT_BIN") or "nft"
+TC_BIN = os.environ.get("NOVA_VE_TC_BIN") or "tc"
 DNSMASQ_BIN = os.environ.get("NOVA_VE_DNSMASQ_BIN") or "/usr/sbin/dnsmasq"
 DNSMASQ_USER = "nobody"
 CAP_NET_RAW = 1 << 13
@@ -2644,6 +2645,228 @@ def cmd_read_iface_mac(args: argparse.Namespace) -> int:
     return _nsenter_cat_address(pid, iface)
 
 
+# ---------------------------------------------------------------------------
+# Link shaping (#438): delay, jitter, loss and bandwidth on one node TAP.
+#
+# A single netem root qdisc carries all four values. The command is fixed;
+# the only text a caller contributes is the TAP name, and every number is a
+# plain decimal integer checked against its range before ``tc`` runs.
+# ---------------------------------------------------------------------------
+
+LINK_SHAPE_LAYOUT = "netem-v1"
+# Queue depth in packets: netem's own default, stated so readback is stable.
+NETEM_LIMIT_PACKETS = 1000
+MAX_DELAY_MS = 10000
+MAX_JITTER_MS = 1000
+MAX_LOSS_PCT = 100
+MAX_BANDWIDTH_KBPS = 10000000
+# Decimal digits only: no sign, no unit, no separator, nothing for a shell.
+RE_MILLISECONDS = re.compile(r"\A[0-9]{1,5}\Z")
+RE_LOSS_PERCENT = re.compile(r"\A[0-9]{1,3}\Z")
+RE_BANDWIDTH_KBPS = re.compile(r"\A[0-9]{1,8}\Z")
+_UINT32_MAX = 0xFFFFFFFF
+
+
+class _ShapeError(Exception):
+    """A shaping step failed; the message is the diagnostic."""
+
+
+def validate_node_tap(value: str) -> str:
+    """A TAP name, with the whole string matched (no trailing newline)."""
+    if not isinstance(value, str) or not RE_TAP_NAME.fullmatch(value):
+        raise _ValidationError("tap_name")
+    return value
+
+
+def _shape_number(value: str, pattern: re.Pattern[str], top: int, label: str) -> int:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise _ValidationError(label)
+    number = int(value)
+    if number > top:
+        raise _ValidationError(label)
+    return number
+
+
+def _tc_capture(*args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return _run_capture([TC_BIN, *args])
+    except OSError as exc:
+        raise _ShapeError(f"required binary not found: {exc}") from exc
+
+
+def _qdisc_list(tap: str) -> list[dict]:
+    # ``invisible`` lists the implicit noqueue qdisc too, so a device that was
+    # never shaped reads as clean instead of as unknown.
+    proc = _tc_capture("-j", "qdisc", "show", "dev", tap, "invisible")
+    if proc.returncode != 0:
+        raise _ShapeError((proc.stderr or "").strip()[:512] or "tc qdisc show failed")
+    try:
+        items = json.loads(proc.stdout or "")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise _ShapeError("tc did not return a qdisc listing as JSON") from exc
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise _ShapeError("tc qdisc listing has an unexpected shape")
+    return items
+
+
+def _root_qdisc(items: list[dict]) -> dict | None:
+    """The listing's root qdisc; ``None`` when none is marked as the root."""
+    return next((item for item in items if item.get("root") is True), None)
+
+
+def _whole(value: float | None) -> int | None:
+    """The integer a reading rounds to, or ``None`` when it is not one."""
+    if value is None or value != value or value in (float("inf"), float("-inf")) or value < 0:
+        return None
+    rounded = round(value)
+    return rounded if abs(value - rounded) < 0.01 else None
+
+
+def _reading(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _scaled(value: object, factor: float) -> int | None:
+    """A reading times ``factor`` as a whole unit, or ``None``."""
+    reading = _reading(value)
+    return None if reading is None else _whole(reading * factor)
+
+
+def _milliseconds(value: object, *, seconds: bool) -> int | None:
+    """Milliseconds in a ``tc -j`` time: seconds, or kernel ticks (ns)."""
+    return _scaled(value, 1000 if seconds else 1 / 1000000)
+
+
+def _shape_of(qdisc: dict | None) -> dict:
+    """Effective shaping of a root qdisc as whole units; ``None`` when unknown.
+
+    Current iproute2 groups the netem options (``delay`` in seconds,
+    ``loss-random`` as a share of 1, ``rate`` in bytes per second) and
+    omits a group that is not set. Older releases print them flat: delay in
+    kernel ticks (nanoseconds) and loss as a share of 2**32. Both are read.
+    Only netem shapes, so any other root qdisc means no impairment.
+    """
+    observed: dict = {
+        "qdisc": None, "delay_ms": None, "jitter_ms": None,
+        "loss_pct": None, "bandwidth_kbps": None,
+    }
+    if qdisc is None:
+        return observed
+    kind = qdisc.get("kind")
+    observed["qdisc"] = kind if isinstance(kind, str) and kind else None
+    options = qdisc.get("options")
+    if not isinstance(options, dict):
+        return observed
+    if kind != "netem":
+        observed.update(delay_ms=0, jitter_ms=0, loss_pct=0, bandwidth_kbps=0)
+        return observed
+    if not options:
+        return observed  # a netem listing without options says nothing
+    grouped = any(isinstance(options.get(key), dict) for key in ("delay", "loss-random", "rate"))
+    if grouped:
+        delay = options["delay"] if isinstance(options.get("delay"), dict) else {}
+        observed["delay_ms"] = _milliseconds(delay.get("delay", 0), seconds=True)
+        observed["jitter_ms"] = _milliseconds(delay.get("jitter", 0), seconds=True)
+        loss = options["loss-random"] if isinstance(options.get("loss-random"), dict) else {}
+        # tc stores the rate in bytes per second; 1 kbit/s is 125 of them.
+        observed["loss_pct"] = _scaled(loss.get("loss", 0), 100)
+        rate = options["rate"] if isinstance(options.get("rate"), dict) else {}
+        observed["bandwidth_kbps"] = _scaled(rate.get("rate", 0), 8 / 1000)
+        return observed
+    observed["delay_ms"] = _milliseconds(options.get("delay", 0), seconds=False)
+    observed["jitter_ms"] = _milliseconds(options.get("jitter", 0), seconds=False)
+    observed["loss_pct"] = _scaled(options.get("loss", 0), 100 / (_UINT32_MAX + 1))
+    observed["bandwidth_kbps"] = _scaled(options.get("rate", 0), 8 / 1000)
+    return observed
+
+
+def _apply_shape(tap: str, delay: int, jitter: int, loss: int, bandwidth: int) -> None:
+    """Install the netem root qdisc, or remove it when nothing is impaired."""
+    if not (delay or jitter or loss or bandwidth):
+        # Only a netem root is removed: the device's own default stays.
+        current = _root_qdisc(_qdisc_list(tap))
+        if current is None or current.get("kind") != "netem":
+            return
+        _tc_capture("qdisc", "del", "dev", tap, "root")
+        remaining = _root_qdisc(_qdisc_list(tap))
+        if isinstance(remaining, dict) and remaining.get("kind") == "netem":
+            raise _ShapeError("the netem qdisc is still attached")
+        return
+    argv = [
+        TC_BIN, "qdisc", "replace", "dev", tap, "root", "handle", "1:", "netem",
+        "limit", str(NETEM_LIMIT_PACKETS),
+    ]
+    if delay or jitter:
+        argv += ["delay", f"{delay}ms"]
+        if jitter:
+            argv += [f"{jitter}ms"]
+    if loss:
+        argv += ["loss", f"{loss}%"]
+    if bandwidth:
+        argv += ["rate", f"{bandwidth}kbit"]
+    proc = _run_capture(argv)
+    if proc.returncode != 0:
+        raise _ShapeError((proc.stderr or "").strip()[:512] or "tc qdisc replace failed")
+
+
+def cmd_link_shape_version(args: argparse.Namespace) -> int:
+    """Report link shaping support without touching host state."""
+    print(LINK_SHAPE_LAYOUT)
+    return 0
+
+
+def _read_shape(tap: str) -> dict:
+    """The root qdisc's shaping; raises :class:`_ShapeError` when unreadable."""
+    try:
+        return _shape_of(_root_qdisc(_qdisc_list(tap)))
+    except _ShapeError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - an unexpected reply is unknown, never a crash
+        raise _ShapeError("tc qdisc listing could not be interpreted") from exc
+
+
+def cmd_tap_shape_show(args: argparse.Namespace) -> int:
+    tap = validate_node_tap(args.tap)
+    try:
+        observed = _read_shape(tap)
+    except _ShapeError as exc:
+        print(f"link shaping could not be read: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(observed, sort_keys=True))
+    return 0
+
+
+def cmd_tap_shape_set(args: argparse.Namespace) -> int:
+    tap = validate_node_tap(args.tap)
+    delay = _shape_number(args.delay_ms, RE_MILLISECONDS, MAX_DELAY_MS, "delay_ms")
+    jitter = _shape_number(args.jitter_ms, RE_MILLISECONDS, MAX_JITTER_MS, "jitter_ms")
+    loss = _shape_number(args.loss_pct, RE_LOSS_PERCENT, MAX_LOSS_PCT, "loss_pct")
+    bandwidth = _shape_number(
+        args.bandwidth_kbps, RE_BANDWIDTH_KBPS, MAX_BANDWIDTH_KBPS, "bandwidth_kbps"
+    )
+    # Jitter varies the delay by plus or minus its value; more would let the
+    # kernel see a negative delay.
+    if jitter > delay:
+        raise _ValidationError("jitter_ms>delay_ms")
+    try:
+        _apply_shape(tap, delay, jitter, loss, bandwidth)
+    except _ShapeError as exc:
+        print(f"link shaping failed: {exc}", file=sys.stderr)
+        return 1
+    try:
+        observed = _read_shape(tap)
+    except _ShapeError as exc:
+        # The setting is in place; only its readback is missing.
+        observed = {
+            "qdisc": None, "delay_ms": None, "jitter_ms": None,
+            "loss_pct": None, "bandwidth_kbps": None, "error": str(exc),
+        }
+    print(json.dumps(observed, sort_keys=True))
+    return 0
+
+
 def _validate_port(value: str, *, label: str) -> int:
     """Reject anything that isn't a 1-5 digit base-10 TCP port."""
     if not RE_PORT.fullmatch(value):
@@ -2849,6 +3072,9 @@ VERB_TABLE: Mapping[str, Callable[[argparse.Namespace], int]] = {
     "addr-up-in-netns": cmd_addr_up_in_netns,
     "list-ipv4-addrs": cmd_list_ipv4_addrs,
     "read-iface-mac": cmd_read_iface_mac,
+    "link-shape-version": cmd_link_shape_version,
+    "tap-shape-show": cmd_tap_shape_show,
+    "tap-shape-set": cmd_tap_shape_set,
     "overlay-version": cmd_overlay_version,
     "overlay-fence": cmd_overlay_fence,
     "link-mtu-in-netns": cmd_link_mtu_in_netns,
@@ -3069,6 +3295,22 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("link-mtu-in-netns", help="set a container interface MTU")
     for name in ("pid", "iface", "mtu"):
         p.add_argument(name)
+
+    sub.add_parser("link-shape-version", help="report the supported link shaping layout")
+
+    p = sub.add_parser(
+        "tap-shape-set",
+        help=(
+            "set delay, jitter, loss and rate on a node TAP with one netem root "
+            "qdisc, or remove it when all four are zero; prints the readback as JSON"
+        ),
+    )
+    p.add_argument("tap")
+    for name in ("--delay-ms", "--jitter-ms", "--loss-pct", "--bandwidth-kbps"):
+        p.add_argument(name, required=True)
+
+    p = sub.add_parser("tap-shape-show", help="print the effective shaping of a node TAP as JSON")
+    p.add_argument("tap")
 
     # #436: service verbs on a cross-host bridge must name the current revision.
     for verb in ("bridge-addr-add", "nat-apply", "forward-apply", "dnsmasq-start"):

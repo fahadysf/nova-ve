@@ -35,6 +35,11 @@ def sys_settings(tmp_path, monkeypatch):
         GUACAMOLE_TERMINAL_FONT_NAME="Roboto Mono",
         GUACAMOLE_TERMINAL_FONT_SIZE=10,
         SECRET_KEY="abcdefgh-very-secret-value-for-tests-000",
+        MCP_ENABLED=False,
+        MCP_ALLOWED_ROLES=["admin", "editor", "user"],
+        LAB_ASSISTANT_ENABLED=False,
+        LAB_ASSISTANT_BASE_URL="",
+        LAB_ASSISTANT_MODEL="",
     )
     settings.TMP_DIR.mkdir(parents=True)
     settings.BASE_DATA_DIR.mkdir(parents=True)
@@ -156,6 +161,10 @@ async def test_settings_get_reports_effective_values(client, sys_settings):
     assert data["reconciliation"]["discovery_cadence_seconds"] == 30
     assert data["networking"]["nat_cloud_pool"] == "10.255.0.0/16"
     assert data["restart_required"] is False
+    automation = data["lab_automation"]
+    assert automation["mcp_allowed_roles"] == ["admin", "editor", "user"]
+    assert automation["token_policy"]["max_expiry_days"] > 0
+    assert set(automation["mcp_status"]) == {"active_requests", "active_subscriptions", "failed_requests"}
 
 
 @pytest.mark.asyncio
@@ -390,3 +399,22 @@ async def test_settings_put_rejects_absurd_terminal_font(client, sys_settings):
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_automation_switches_are_independent_and_wait_for_restart(client, sys_settings):
+    _as("admin")
+    saved = await client.put("/api/system/settings", json={"MCP_ENABLED": True})
+    assert saved.status_code == 200
+    automation = (await client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    expected = {
+        "mcp_enabled": True, "mcp_effective": False,
+        "assistant_enabled": False, "assistant_effective": False, "assistant_configured": False,
+    }
+    assert {field: automation[field] for field in expected} == expected
+
+    _as("user")
+    basic = (await client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert basic == expected
+    denied = await client.put("/api/system/settings", json={"LAB_ASSISTANT_ENABLED": True})
+    assert denied.status_code == 403

@@ -8,6 +8,12 @@
     root * __FRONTEND_ROOT__
 
     route {
+        handle /mcp {
+            reverse_proxy 127.0.0.1:8000 {
+                flush_interval -1
+            }
+        }
+
         @api path /api/*
         handle @api {
             reverse_proxy 127.0.0.1:8000

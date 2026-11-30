@@ -1,0 +1,979 @@
+/*
+ * Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Lab assistant (#438): the typed client of `/api/lab-assistant`, its event
+ * stream and the presentation helpers the panel and canvas overlay share.
+ *
+ * Everything here talks to the same-origin API and trusts only what the
+ * server hands back: a plan is applied by id, never by content, and the model
+ * endpoint is named by the server's status response — no function takes a URL
+ * for it.
+ */
+
+import { apiRequest, ApiError } from '$lib/api';
+
+// ---------------------------------------------------------------------------
+// Types (wire shapes)
+// ---------------------------------------------------------------------------
+
+export type AssistantUsage = {
+  limit: number;
+  used: number;
+  reserved: number;
+  remaining: number | null;
+  unlimited: boolean;
+};
+
+export type AssistantLimits = {
+  max_request_chars: number;
+  max_turns_per_conversation: number;
+  max_active_per_user: number;
+};
+
+export type AssistantTarget =
+  | { kind: 'none' }
+  | { kind: 'lab'; path: string; name?: string; revision?: number };
+
+export type AssistantStatus = {
+  enabled: boolean;
+  configured: boolean;
+  provider: { url: string; model: string } | null;
+  usage: AssistantUsage | null;
+  active_requests: number;
+  limits: AssistantLimits;
+  can_send: boolean;
+  blocked_reason: string | null;
+  target: AssistantTarget | null;
+};
+
+export type AssistantDesignError = { loc?: string[]; message: string };
+
+export type AssistantTurnStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export type AssistantTurnUsage = {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total: number;
+  estimated: boolean;
+};
+
+export type AssistantTurn = {
+  id: string;
+  conversation_id: string;
+  status: AssistantTurnStatus;
+  reason: string | null;
+  message: string | null;
+  reply: string | null;
+  plan_id: string | null;
+  design_error: AssistantDesignError[] | null;
+  usage: AssistantTurnUsage | null;
+  created_at: string | null;
+  finished_at: string | null;
+};
+
+export type AssistantMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  at: string | null;
+  design_error?: AssistantDesignError[];
+};
+
+export type AssistantEndpoint = { node_id?: number; interface_index?: number; network_id?: number };
+
+export type AssistantPlanNode = {
+  id: number;
+  ref: string | null;
+  name: string;
+  type: string;
+  template: string;
+  image: string;
+  cpu: number;
+  ram: number;
+  left: number;
+  top: number;
+  interface_count: number;
+  interfaces: { index: number; name: string }[];
+};
+
+export type AssistantPlanNetwork = {
+  id: number;
+  ref: string | null;
+  name: string;
+  type: string;
+  left: number;
+  top: number;
+  implicit: boolean;
+};
+
+export type AssistantPlanLink = {
+  id: string;
+  /** Stored link records behind this connection (two for a node-to-node link). */
+  ids: string[];
+  ref: string | null;
+  from: AssistantEndpoint;
+  to: AssistantEndpoint;
+  /** Hidden bridge of a node-to-node connection. */
+  via?: number;
+  label: string;
+};
+
+export type AssistantTopology = {
+  nodes: AssistantPlanNode[];
+  networks: AssistantPlanNetwork[];
+  links: AssistantPlanLink[];
+};
+
+export type AssistantPlanStatus =
+  | 'proposed'
+  | 'applying'
+  | 'applied'
+  | 'failed'
+  | 'discarded'
+  | 'superseded'
+  | 'expired';
+
+/** One existing object and the position the plan gives it. */
+export type AssistantPosition = { id: number; left: number; top: number };
+
+export type AssistantPositions = {
+  nodes: AssistantPosition[];
+  networks: AssistantPosition[];
+};
+
+/** Where a moved object is now and where the plan puts it. */
+export type AssistantMove = {
+  id: number;
+  name: string;
+  from: { left: number; top: number };
+  to: { left: number; top: number };
+};
+
+export type AssistantPlanTarget =
+  | { kind: 'new_lab'; path: string; filename: string; name: string }
+  | { kind: 'lab'; path: string; name: string; lab_id: string; revision: number };
+
+export interface AssistantBuildPreview {
+  kind: 'build';
+  target: { kind: 'new_lab'; path: string; filename: string; name: string };
+  lab: { name: string; description: string; body: string };
+  topology: AssistantTopology;
+  diff: {
+    adds: {
+      nodes: { id: number; ref: string | null; name: string; type: string; template: string; image: string }[];
+      networks: { id: number; ref: string | null; name: string; type: string }[];
+      links: { id: string; ids: string[]; ref: string | null; label: string }[];
+    };
+    removes: { nodes: unknown[]; networks: unknown[]; links: unknown[] };
+    changes: unknown[];
+  };
+  resources: { cpu: number; ram_mb: number };
+  /** The server-written text diff: the accessible form of the review. */
+  text: string;
+}
+
+export interface AssistantLayoutPreview {
+  kind: 'layout';
+  target: { kind: 'lab'; path: string; name: string; lab_id: string; revision: number };
+  moves: { nodes: AssistantMove[]; networks: AssistantMove[] };
+  /** Objects the proposal named at the position they already have. */
+  unchanged: { kind: string; id: number; name: string }[];
+  /** The server-written before/after: the accessible form of the review. */
+  text: string;
+}
+
+/** A node an edit plan adds or removes. */
+export type AssistantEditNode = {
+  id: number;
+  ref?: string | null;
+  name: string;
+  type: string;
+  template: string;
+  image: string;
+  cpu: number;
+  ram: number;
+  left: number;
+  top: number;
+  interface_count: number;
+};
+
+export type AssistantEditNetwork = {
+  id: number;
+  ref?: string | null;
+  name: string;
+  type: string;
+  left: number;
+  top: number;
+  /** The hidden bridge behind a node-to-node connection. */
+  implicit?: boolean;
+};
+
+/** One side of a connection an edit plan adds or removes. */
+export type AssistantEditEnd = {
+  kind: 'node' | 'network';
+  id: number;
+  name: string;
+  /** Added by this plan. */
+  new: boolean;
+  left: number;
+  top: number;
+  interface_index: number | null;
+  label: string;
+  implicit: boolean;
+};
+
+export type AssistantEditLink = {
+  id: string;
+  ids?: string[];
+  ref?: string | null;
+  from: AssistantEditEnd;
+  to: AssistantEditEnd;
+  label: string;
+};
+
+export type AssistantEditRename = {
+  kind: 'node' | 'network';
+  id: number;
+  from: string | null;
+  to: string;
+  left: number;
+  top: number;
+};
+
+export type AssistantEditObjects = {
+  nodes: AssistantEditNode[];
+  networks: AssistantEditNetwork[];
+  links: AssistantEditLink[];
+};
+
+export interface AssistantEditPreview {
+  kind: 'edit';
+  target: { kind: 'lab'; path: string; name: string; lab_id: string; revision: number };
+  diff: { added: AssistantEditObjects; removed: AssistantEditObjects; renamed: AssistantEditRename[] };
+  /** True when the plan removes anything. */
+  destructive: boolean;
+  resources: { cpu: number; ram_mb: number };
+  lab_resources: { cpu: number; ram_mb: number };
+  /** The server-written diff: the accessible form of the review. */
+  text: string;
+}
+
+interface AssistantPlanBase {
+  id: string;
+  conversation_id: string;
+  status: AssistantPlanStatus;
+  stale: boolean;
+  errors: AssistantDesignError[];
+  valid: boolean;
+  /** A save ended without an answer; applying again returns or completes it, once. */
+  recovery?: boolean;
+  created_at: string | null;
+  expires_at: string | null;
+  expires_in: number;
+}
+
+/** A complete new lab, exactly as the build operation accepted it. */
+export interface AssistantBuildPlan extends AssistantPlanBase {
+  kind: 'build';
+  design: Record<string, unknown>;
+  positions: null;
+  lab: null;
+  preview: AssistantBuildPreview;
+}
+
+/** Positions in the open lab, pinned to that lab's identity and revision. */
+export interface AssistantLayoutPlan extends AssistantPlanBase {
+  kind: 'layout';
+  design: null;
+  positions: AssistantPositions;
+  lab: { path: string; name: string | null; lab_id: string; revision: number };
+  preview: AssistantLayoutPreview;
+}
+
+/** Additions, renames and removals in the open lab, bound to its identity and revision. */
+export interface AssistantEditPlan extends AssistantPlanBase {
+  kind: 'edit';
+  /** The exact edit batch the server will save. */
+  design: Record<string, unknown>;
+  positions: null;
+  lab: { path: string; name: string | null; lab_id: string; revision: number };
+  preview: AssistantEditPreview;
+}
+
+export type AssistantPlan = AssistantBuildPlan | AssistantLayoutPlan | AssistantEditPlan;
+
+export type AssistantConversation = {
+  id: string;
+  target: AssistantTarget;
+  messages: AssistantMessage[];
+  plan: AssistantPlan | null;
+  active_turn_id: string | null;
+  turns_used: number;
+  max_turns: number;
+  usage: AssistantUsage;
+  limits: AssistantLimits;
+};
+
+export type AssistantBuildResult = {
+  mode: string;
+  lab: { id: string | null; filename: string; path: string };
+  revision: number | null;
+  refs: { nodes: Record<string, number>; networks: Record<string, number>; links: Record<string, string[]> };
+  resources: { cpu: number; ram_mb: number };
+  provisioning: string;
+  replayed: boolean;
+};
+
+export type AssistantLayoutResult = {
+  revision: number;
+  node_ids: number[];
+  network_ids: number[];
+};
+
+export interface AssistantBuildApplyResult {
+  plan_id: string;
+  kind: 'build';
+  replayed: boolean;
+  build: AssistantBuildResult;
+}
+
+export interface AssistantLayoutApplyResult {
+  plan_id: string;
+  kind: 'layout';
+  replayed: boolean;
+  layout: AssistantLayoutResult;
+}
+
+export interface AssistantEditApplyResult {
+  plan_id: string;
+  kind: 'edit';
+  replayed: boolean;
+  edit: { revision: number; base_revision: number };
+}
+
+export type AssistantApplyResult =
+  | AssistantBuildApplyResult
+  | AssistantLayoutApplyResult
+  | AssistantEditApplyResult;
+export type AssistantTurnEventName =
+  | 'accepted'
+  | 'reset'
+  | 'progress'
+  | 'message'
+  | 'plan'
+  | 'design_error'
+  | 'usage'
+  | 'done';
+
+export type AssistantTurnEvent = {
+  id: number | null;
+  event: AssistantTurnEventName;
+  data: unknown;
+};
+
+export type AssistantProgress = { received_chars: number; elapsed_ms: number };
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+const BASE = '/api/lab-assistant';
+
+function idPath(id: string): string {
+  if (!/^[0-9a-f]+$/.test(id)) throw new Error('Invalid assistant identifier.');
+  return `/${id}`;
+}
+
+export async function loadLabAssistantStatus(lab: string | null, signal?: AbortSignal): Promise<AssistantStatus> {
+  const params = new URLSearchParams();
+  if (lab) params.set('lab', lab);
+  const query = params.toString();
+  const response = await apiRequest<AssistantStatus>(`${BASE}/status${query ? `?${query}` : ''}`, {
+    signal,
+    retry: 0,
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function startAssistantTurn(body: {
+  message: string;
+  conversation_id?: string | null;
+  lab?: string | null;
+}): Promise<AssistantTurn> {
+  const response = await apiRequest<AssistantTurn>(`${BASE}/turns`, {
+    method: 'POST',
+    body,
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function loadAssistantTurn(turnId: string, signal?: AbortSignal): Promise<AssistantTurn> {
+  const response = await apiRequest<AssistantTurn>(`${BASE}/turns${idPath(turnId)}`, {
+    signal,
+    retry: 0,
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function cancelAssistantTurn(turnId: string): Promise<AssistantTurn> {
+  const response = await apiRequest<AssistantTurn>(`${BASE}/turns${idPath(turnId)}/cancel`, {
+    method: 'POST',
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function loadAssistantConversation(
+  conversationId: string,
+  signal?: AbortSignal
+): Promise<AssistantConversation> {
+  const response = await apiRequest<AssistantConversation>(`${BASE}/conversations${idPath(conversationId)}`, {
+    signal,
+    retry: 0,
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function loadAssistantPlan(planId: string, signal?: AbortSignal): Promise<AssistantPlan> {
+  const response = await apiRequest<AssistantPlan>(`${BASE}/plans${idPath(planId)}`, {
+    signal,
+    retry: 0,
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function refreshAssistantPlan(planId: string): Promise<AssistantPlan> {
+  const response = await apiRequest<AssistantPlan>(`${BASE}/plans${idPath(planId)}/refresh`, {
+    method: 'POST',
+    suppressToast: true
+  });
+  return response.data;
+}
+
+/** Apply the server-stored plan. Nothing but its id is sent. */
+export async function applyAssistantPlan(planId: string): Promise<AssistantApplyResult> {
+  const response = await apiRequest<AssistantApplyResult>(`${BASE}/plans${idPath(planId)}/apply`, {
+    method: 'POST',
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function discardAssistantPlan(planId: string): Promise<void> {
+  await apiRequest(`${BASE}/plans${idPath(planId)}`, { method: 'DELETE', suppressToast: true });
+}
+
+// ---------------------------------------------------------------------------
+// Event stream
+// ---------------------------------------------------------------------------
+
+export type AssistantEventHandlers = {
+  onEvent: (event: AssistantTurnEvent) => void;
+  /** The stream closed for good (refused or unreachable); the server will not retry. */
+  onClosed: () => void;
+};
+
+export type EventSourceLike = {
+  readyState: number;
+  lastEventId: string;
+  addEventListener: (type: string, listener: (event: MessageEvent) => void) => void;
+  onerror: ((this: unknown, event: Event) => void) | null;
+  close: () => void;
+};
+
+const EVENT_NAMES: AssistantTurnEventName[] = [
+  'accepted',
+  'reset',
+  'progress',
+  'message',
+  'plan',
+  'design_error',
+  'usage',
+  'done'
+];
+
+function defaultEventSource(url: string): EventSourceLike {
+  // Same origin: the session cookie rides along, no credential is ever in the URL.
+  return new EventSource(url) as unknown as EventSourceLike;
+}
+
+/**
+ * Follow one turn. The browser reconnects on its own and sends ``Last-Event-ID``,
+ * so the server replays whatever was missed. Returns an unsubscribe function.
+ */
+export function subscribeAssistantTurn(
+  turnId: string,
+  handlers: AssistantEventHandlers,
+  sourceFactory: (url: string) => EventSourceLike = defaultEventSource
+): () => void {
+  const source = sourceFactory(`${BASE}/turns${idPath(turnId)}/events`);
+  let closed = false;
+  let reported = false;
+  for (const name of EVENT_NAMES) {
+    source.addEventListener(name, (event) => {
+      if (closed) return;
+      handlers.onEvent({ id: Number(source.lastEventId) || null, event: name, data: parseEventData(event.data) });
+    });
+  }
+  source.onerror = () => {
+    // A refused stream (signed out, unknown turn) closes for good; a network
+    // hiccup keeps ``CONNECTING`` and reconnects by itself.
+    if (!closed && !reported && source.readyState === 2) {
+      reported = true;
+      handlers.onClosed();
+    }
+  };
+  return () => {
+    closed = true;
+    source.close();
+  };
+}
+
+function parseEventData(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Presentation
+// ---------------------------------------------------------------------------
+
+const BLOCKED_TEXT: Record<string, string> = {
+  assistant_disabled: 'The lab assistant is turned off on this instance.',
+  assistant_unconfigured: 'The lab assistant has no model endpoint configured.',
+  usage_limit: 'You reached today’s assistant usage limit.',
+  busy: 'You already have a request in progress.'
+};
+
+const TURN_FAILURE_TEXT: Record<string, string> = {
+  cancelled: 'The request was cancelled.',
+  usage_limit: 'You reached today’s assistant usage limit.',
+  busy: 'The assistant is busy. Try again shortly.',
+  timeout: 'The model did not answer in time.',
+  bad_output: 'The model did not answer in the expected form. Try rephrasing the request.',
+  output_limit: 'The model’s answer was too long. Ask for a smaller design.',
+  provider_rejected: 'The model endpoint rejected the request. Ask an administrator to check the assistant settings.',
+  provider_busy: 'The model endpoint is busy. Try again shortly.',
+  provider_unreachable: 'The model endpoint could not be reached. Ask an administrator to check the assistant settings.',
+  provider_error: 'The model endpoint reported an error. Try again shortly.',
+  catalog_unavailable: 'The node catalog is unavailable. Try again shortly.',
+  lab_not_found: 'The lab this conversation was about no longer exists.',
+  access_denied: 'You may not open this lab.',
+  internal_error: 'The request ended because of an unexpected server error.'
+};
+
+export function describeBlockedReason(reason: string | null): string {
+  if (!reason) return '';
+  return BLOCKED_TEXT[reason] ?? reason.replace(/_/g, ' ');
+}
+
+export function describeTurnFailure(turn: { reason: string | null; message: string | null }): string {
+  return turn.message || TURN_FAILURE_TEXT[turn.reason ?? ''] || 'The request failed.';
+}
+
+export function formatTokens(count: number): string {
+  return count.toLocaleString('en-US');
+}
+
+export function describeUsage(usage: AssistantUsage | null): string {
+  if (!usage) return '';
+  if (usage.unlimited) return `${formatTokens(usage.used)} tokens used today · no daily limit`;
+  const reserved = usage.reserved > 0 ? ` (+${formatTokens(usage.reserved)} reserved)` : '';
+  return `${formatTokens(usage.used)}${reserved} of ${formatTokens(usage.limit)} tokens used today`;
+}
+
+export function describeDesignErrors(errors: AssistantDesignError[]): string {
+  return errors
+    .map((error) => (error.loc && error.loc.length ? `${error.loc.join('.')}: ${error.message}` : error.message))
+    .join('\n');
+}
+
+export function planTargetPath(plan: AssistantPlan): string {
+  return plan.preview.target.path;
+}
+
+/** The lab a plan is about, by name when the server knows it. */
+export function planLabName(plan: AssistantPlan): string {
+  return plan.kind === 'build' ? plan.preview.lab.name : plan.lab.name ?? plan.lab.path;
+}
+
+function describeObjects(objects: AssistantEditObjects): string {
+  const parts: string[] = [];
+  if (objects.nodes.length) {
+    parts.push(`${count(objects.nodes.length, 'node')} (${objects.nodes.map((node) => node.name).join(', ')})`);
+  }
+  const networks = objects.networks.filter((network) => !network.implicit);
+  if (networks.length) {
+    parts.push(`${count(networks.length, 'network')} (${networks.map((network) => `“${network.name}”`).join(', ')})`);
+  }
+  if (objects.links.length) {
+    parts.push(`${count(objects.links.length, 'link')} (${objects.links.map((link) => link.label).join(', ')})`);
+  }
+  return parts.join(', ');
+}
+
+function describeEditEffects(plan: AssistantEditPlan): string {
+  const { added, removed, renamed } = plan.preview.diff;
+  const effects: string[] = [];
+  const removes = describeObjects(removed);
+  if (removes) effects.push(`Removes ${removes}. Removal cannot be undone here.`);
+  const adds = describeObjects(added);
+  if (adds) {
+    effects.push(`Adds ${adds} (${plan.preview.resources.cpu} vCPU, ${plan.preview.resources.ram_mb} MB).`);
+  }
+  if (renamed.length) {
+    effects.push(`Renames ${renamed.map((change) => `“${change.from ?? ''}” to “${change.to}”`).join(', ')}.`);
+  }
+  if (added.nodes.length) effects.push('New nodes are saved stopped.');
+  return `In lab “${planLabName(plan)}” (${plan.lab.path}, revision ${plan.lab.revision}): ${effects.join(' ')}`;
+}
+
+/** One sentence with the exact target and effects, shown before confirmation. */
+export function describePlanEffects(plan: AssistantPlan): string {
+  if (plan.kind === 'edit') return describeEditEffects(plan);
+  if (plan.kind === 'layout') {
+    const point = (at: { left: number; top: number }) => `${at.left},${at.top}`;
+    const changes = [
+      ...plan.preview.moves.nodes.map((move) => `${move.name} ${point(move.from)} → ${point(move.to)}`),
+      ...plan.preview.moves.networks.map((move) => `“${move.name}” ${point(move.from)} → ${point(move.to)}`)
+    ];
+    return (
+      `Moves ${count(plan.preview.moves.nodes.length, 'node')} and ${count(plan.preview.moves.networks.length, 'network')}` +
+      ` in lab “${planLabName(plan)}” (${plan.lab.path}, revision ${plan.lab.revision}): ${changes.join('; ')}.` +
+      ' Nothing is added, removed, renamed or connected.'
+    );
+  }
+  const preview = plan.preview;
+  const nodes = preview.diff.adds.nodes.length;
+  const networks = preview.diff.adds.networks.length;
+  const links = preview.diff.adds.links.length;
+  const resources = `${preview.resources.cpu} vCPU, ${preview.resources.ram_mb} MB`;
+  return `Creates lab “${preview.lab.name}” at ${preview.target.path} with ${count(nodes, 'node')}, ${count(
+    networks,
+    'network'
+  )} and ${count(links, 'link')} (${resources}). Nodes are created stopped.`;
+}
+
+/**
+ * True while the open lab's revision differs from the one a layout or edit plan
+ * was reviewed at: someone edited the lab, so the preview no longer matches. A
+ * plan awaiting recovery is exempt: its own save may be what moved the lab.
+ */
+export function planOutlivedRevision(plan: AssistantPlan | null, labRevision: number | null): boolean {
+  return (
+    plan !== null && plan.kind !== 'build' && !plan.recovery && labRevision !== null && plan.lab.revision !== labRevision
+  );
+}
+
+function count(amount: number, noun: string): string {
+  return `${amount} ${noun}${amount === 1 ? '' : 's'}`;
+}
+
+/** Whole seconds left, never negative. */
+export function planSecondsLeft(plan: AssistantPlan, now: number = Date.now()): number {
+  if (!plan.expires_at) return 0;
+  return Math.max(0, Math.ceil((Date.parse(plan.expires_at) - now) / 1000));
+}
+
+export function planIsExpired(plan: AssistantPlan, now: number = Date.now()): boolean {
+  return planSecondsLeft(plan, now) === 0;
+}
+
+export function formatCountdown(seconds: number): string {
+  const whole = Math.max(0, seconds);
+  const minutes = Math.floor(whole / 60);
+  return `${minutes}:${String(whole % 60).padStart(2, '0')}`;
+}
+
+/** A plan the user may still apply. */
+export function planIsApplicable(plan: AssistantPlan | null, now: number = Date.now()): plan is AssistantPlan {
+  return plan !== null && plan.status === 'proposed' && !plan.stale && !planIsExpired(plan, now);
+}
+
+export interface OverlayBox {
+  left: number;
+  top: number;
+  /** Stored card width, when the lab has one (nodes keep it as a string). */
+  width?: number | string;
+}
+
+function boxWidth(box: OverlayBox): number {
+  const parsed = typeof box.width === 'string' ? Number.parseInt(box.width, 10) : box.width;
+  return typeof parsed === 'number' && Number.isFinite(parsed) && parsed > 0 ? parsed : ASSISTANT_NODE_WIDTH;
+}
+
+export const ASSISTANT_NODE_WIDTH = 170;
+export const ASSISTANT_NODE_HEIGHT = 58;
+export const ASSISTANT_NETWORK_SIZE = 56;
+export const ASSISTANT_PREVIEW_GAP = 240;
+
+/**
+ * Where a proposed *new* lab is drawn on the current canvas: beside the lab
+ * on screen, never on top of it. An empty canvas gets the origin (0, 0).
+ */
+export function planOverlayOrigin(
+  plan: AssistantPlan,
+  currentNodes: OverlayBox[],
+  currentNetworks: OverlayBox[]
+): { x: number; y: number } {
+  // Positions of the open lab are already in the canvas' coordinates.
+  if (plan.kind !== 'build') return { x: 0, y: 0 };
+  const boxes = [...currentNodes, ...currentNetworks];
+  if (!boxes.length) return { x: 0, y: 0 };
+  const right = Math.max(...boxes.map((box) => box.left + boxWidth(box)));
+  const top = Math.min(...boxes.map((box) => box.top));
+  return { x: right + ASSISTANT_PREVIEW_GAP, y: Math.min(0, top) };
+}
+
+export type OverlayItemKind = 'node' | 'network';
+
+/** What an edit plan does to the thing drawn. */
+export type OverlayTone = 'add' | 'remove' | 'rename';
+
+/** One ghost on the canvas: a proposed object at the position it would have. */
+export type OverlayItem = {
+  key: string;
+  kind: OverlayItemKind;
+  x: number;
+  y: number;
+  title: string;
+  detail: string;
+  tone?: OverlayTone;
+};
+
+export type OverlayLink = {
+  id: string;
+  label: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  tone?: OverlayTone;
+};
+
+/** A move: from where the object is to where the plan puts it. */
+export type OverlayTrail = { id: string; label: string; x1: number; y1: number; x2: number; y2: number };
+
+export type OverlayGeometry = {
+  title: string;
+  items: OverlayItem[];
+  links: OverlayLink[];
+  trails: OverlayTrail[];
+  bounds: { x: number; y: number; width: number; height: number };
+};
+
+function size(kind: OverlayItemKind): { width: number; height: number } {
+  return kind === 'node'
+    ? { width: ASSISTANT_NODE_WIDTH, height: ASSISTANT_NODE_HEIGHT }
+    : { width: ASSISTANT_NETWORK_SIZE, height: ASSISTANT_NETWORK_SIZE };
+}
+
+function centre(kind: OverlayItemKind, x: number, y: number): { x: number; y: number } {
+  const box = size(kind);
+  return { x: x + box.width / 2, y: y + box.height / 2 };
+}
+
+function boundsOf(boxes: { kind: OverlayItemKind; x: number; y: number }[]): OverlayGeometry['bounds'] {
+  const x = Math.min(...boxes.map((box) => box.x));
+  const y = Math.min(...boxes.map((box) => box.y));
+  return {
+    x,
+    y,
+    width: Math.max(...boxes.map((box) => box.x + size(box.kind).width)) - x,
+    height: Math.max(...boxes.map((box) => box.y + size(box.kind).height)) - y,
+  };
+}
+
+/**
+ * The connections to draw. A node-to-node connection being removed is two
+ * records through a hidden bridge the canvas does not show: draw it once,
+ * between the two nodes.
+ */
+function editLines(links: AssistantEditLink[], tone: OverlayTone): OverlayLink[] {
+  const hidden = new Map<number, { link: AssistantEditLink; end: AssistantEditEnd }[]>();
+  const lines: OverlayLink[] = [];
+  const line = (id: string, label: string, from: AssistantEditEnd, to: AssistantEditEnd) => {
+    const start = centre(from.kind, from.left, from.top);
+    const end = centre(to.kind, to.left, to.top);
+    lines.push({ id: `${tone}-${id}`, label, x1: start.x, y1: start.y, x2: end.x, y2: end.y, tone });
+  };
+  const verb = tone === 'remove' ? 'Remove' : 'Add';
+  for (const link of links) {
+    const ends = [link.from, link.to];
+    const bridge = ends.find((end) => end.implicit);
+    if (!bridge) {
+      line(link.id, `${verb} ${link.label}`, link.from, link.to);
+      continue;
+    }
+    const other = ends.find((end) => end !== bridge) ?? bridge;
+    hidden.set(bridge.id, [...(hidden.get(bridge.id) ?? []), { link, end: other }]);
+  }
+  for (const halves of hidden.values()) {
+    if (halves.length !== 2) continue;
+    const [first, second] = halves;
+    line(first.link.id, `${verb} ${first.end.label} ↔ ${second.end.label}`, first.end, second.end);
+  }
+  return lines;
+}
+
+function editGeometry(plan: AssistantEditPlan): OverlayGeometry {
+  const { added, removed, renamed } = plan.preview.diff;
+  const objects = (tone: 'add' | 'remove', source: AssistantEditObjects): OverlayItem[] => {
+    const word = tone === 'add' ? '+ add' : '− remove';
+    return [
+      ...source.nodes.map((node) => ({
+        key: `${tone}-node-${node.id}`, kind: 'node' as const, x: node.left, y: node.top, title: node.name,
+        detail: `${word} · ${node.image}`, tone
+      })),
+      ...source.networks
+        .filter((network) => !network.implicit)
+        .map((network) => ({
+          key: `${tone}-network-${network.id}`, kind: 'network' as const, x: network.left, y: network.top,
+          title: `${tone === 'add' ? '+' : '−'} ${network.name || network.type}`, detail: '', tone
+        }))
+    ];
+  };
+  const items: OverlayItem[] = [
+    ...objects('remove', removed),
+    ...objects('add', added),
+    ...renamed.map((change) => ({
+      key: `rename-${change.kind}-${change.id}`, kind: change.kind, x: change.left, y: change.top, title: change.to,
+      detail: `renamed from ${change.from ?? ''}`, tone: 'rename' as const
+    }))
+  ];
+  const links = [...editLines(removed.links, 'remove'), ...editLines(added.links, 'add')];
+  // A plan that only changes connections has no ghost to measure.
+  const ends = [...removed.links, ...added.links]
+    .flatMap((link) => [link.from, link.to])
+    .filter((end) => !end.implicit)
+    .map((end) => ({ kind: end.kind, x: end.left, y: end.top }));
+  const boxes = [...items, ...ends];
+  return {
+    title: `Proposed lab changes: ${planLabName(plan)}`,
+    items,
+    links,
+    trails: [],
+    bounds: boxes.length ? boundsOf(boxes) : { x: 0, y: 0, width: 0, height: 0 }
+  };
+}
+
+/** The proposed topology in flow coordinates, shifted by ``origin``. */
+export function planOverlayGeometry(plan: AssistantPlan, origin: { x: number; y: number }): OverlayGeometry {
+  if (plan.kind === 'edit') return editGeometry(plan);
+  if (plan.kind === 'layout') {
+    // Each moved object: a ghost where it goes, a trail from where it is.
+    const moved = (kind: OverlayItemKind, moves: AssistantMove[]) =>
+      moves.map((move) => {
+        const start = centre(kind, move.from.left, move.from.top);
+        const end = centre(kind, move.to.left, move.to.top);
+        return {
+          item: {
+            key: `${kind}-${move.id}`, kind, x: move.to.left, y: move.to.top, title: move.name,
+            detail: `from ${move.from.left},${move.from.top}`
+          },
+          trail: {
+            id: `${kind}-${move.id}`,
+            label: `${move.name}: ${move.from.left},${move.from.top} → ${move.to.left},${move.to.top}`,
+            x1: start.x, y1: start.y, x2: end.x, y2: end.y
+          },
+          boxes: [{ kind, x: move.from.left, y: move.from.top }, { kind, x: move.to.left, y: move.to.top }]
+        };
+      });
+    const entries = [...moved('node', plan.preview.moves.nodes), ...moved('network', plan.preview.moves.networks)];
+    return {
+      title: `Proposed layout changes: ${planLabName(plan)}`,
+      items: entries.map((entry) => entry.item),
+      links: [],
+      trails: entries.map((entry) => entry.trail),
+      bounds: boundsOf(entries.flatMap((entry) => entry.boxes))
+    };
+  }
+  const nodes: OverlayItem[] = plan.preview.topology.nodes.map((node) => ({
+    key: `node-${node.id}`,
+    kind: 'node' as const,
+    x: node.left + origin.x,
+    y: node.top + origin.y,
+    title: node.name,
+    detail: `${node.type} · ${node.image}`
+  }));
+  const networks: OverlayItem[] = plan.preview.topology.networks
+    .filter((network) => !network.implicit)
+    .map((network) => ({
+      key: `network-${network.id}`,
+      kind: 'network' as const,
+      x: network.left + origin.x,
+      y: network.top + origin.y,
+      title: network.name || network.type,
+      detail: ''
+    }));
+  const centreOf = (id: number, kind: OverlayItemKind, items: OverlayItem[]) => {
+    const item = items.find((entry) => entry.key === `${kind}-${id}`);
+    return item ? centre(kind, item.x, item.y) : { x: origin.x, y: origin.y };
+  };
+  const links = plan.preview.topology.links.map((link) => {
+    const anchors = [link.from, link.to].map((endpoint) =>
+      endpoint.node_id !== undefined
+        ? centreOf(endpoint.node_id, 'node', nodes)
+        : centreOf(endpoint.network_id ?? 0, 'network', networks)
+    );
+    return { id: link.id, label: link.label, x1: anchors[0].x, y1: anchors[0].y, x2: anchors[1].x, y2: anchors[1].y };
+  });
+  return {
+    title: `Proposed new lab: ${plan.preview.lab.name}`,
+    items: [...nodes, ...networks],
+    links,
+    trails: [],
+    bounds: boundsOf([...nodes, ...networks])
+  };
+}
+/** Per-conversation key so a reload finds the same conversation for the same lab. */
+export function conversationStorageKey(labId: string | null): string {
+  return `lab-assistant:conversation:${labId ?? ''}`;
+}
+
+export function readStoredConversation(storage: Storage | null | undefined, labId: string | null): string | null {
+  try {
+    return storage?.getItem(conversationStorageKey(labId)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function storeConversation(storage: Storage | null | undefined, labId: string | null, id: string | null): void {
+  try {
+    if (id) storage?.setItem(conversationStorageKey(labId), id);
+    else storage?.removeItem(conversationStorageKey(labId));
+  } catch {
+    // Private-mode storage failures are non-fatal.
+  }
+}
+
+const APPLY_REFUSALS: Record<string, string> = {
+  plan_expired: 'This plan expired. Ask again to review a fresh one.',
+  plan_stale: 'The server changed since this plan was reviewed.',
+  plan_unavailable: 'This plan was already applied or discarded.'
+};
+
+/** The refusal an apply endpoint returned: the server's words, with the way forward. */
+export function describeApplyError(error: unknown): string {
+  if (error instanceof ApiError) {
+    const known = error.reason ? APPLY_REFUSALS[error.reason] : undefined;
+    if (!known) return error.message || 'The plan could not be applied.';
+    // The server names what changed (for a layout plan, the revisions); keep that.
+    const message = error.message || known;
+    if (error.reason !== 'plan_stale') return message;
+    return message.includes('Check it again') ? message : `${message} Check it again before applying.`;
+  }
+  return error instanceof Error && error.message ? error.message : 'The plan could not be applied.';
+}

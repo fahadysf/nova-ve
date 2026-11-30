@@ -55,6 +55,7 @@
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
   import NetworkNode from '$lib/components/canvas/NetworkNode.svelte';
   import LinkEdge from '$lib/components/canvas/LinkEdge.svelte';
+  import AnnotationLayer from '$lib/components/canvas/AnnotationLayer.svelte';
   import LinkPreview from '$lib/components/canvas/LinkPreview.svelte';
   import LinkConfirmModal from '$lib/components/canvas/LinkConfirmModal.svelte';
   import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
@@ -2856,6 +2857,7 @@
     }}
   >
     <Background patternColor="var(--canvas-grid)" gap={20} />
+    <AnnotationLayer notes={$labState.meta?.annotations ?? []} />
     <!-- #273: the minimap starts collapsed to a small floating box (same
          style as the top-right legend). Expanding swaps the minimap INTO
          that corner spot — the box is replaced by the minimap itself,

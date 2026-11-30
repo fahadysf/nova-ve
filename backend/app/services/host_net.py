@@ -716,6 +716,92 @@ def reconcile_taps(changes: dict[str, TapChange]) -> dict[str, str]:
     return failures
 
 
+# ---------------------------------------------------------------------------
+# Link shaping (#438): one netem root qdisc on a node TAP
+# ---------------------------------------------------------------------------
+
+# Keep in step with nova-ve-net.py, which re-validates every bound.
+LINK_SHAPE_LAYOUT = "netem-v1"
+LINK_SHAPE_LIMITS = {
+    "delay_ms": 10_000,
+    "jitter_ms": 1_000,
+    "loss_pct": 100,
+    "bandwidth_kbps": 10_000_000,
+}
+_SHAPE_FIELDS = ("delay_ms", "jitter_ms", "loss_pct", "bandwidth_kbps")
+
+
+def link_shaping_supported() -> bool:
+    """True when the installed helper offers the link-shaping verbs.
+
+    An older helper, a missing binary and sandbox mode all answer False, so
+    the caller reports link control as unsupported instead of guessing.
+    """
+    if sandbox_mode():
+        return False
+    try:
+        proc = _invoke_helper("link-shape-version")
+    except (OSError, HostNetError):
+        return False
+    return (proc.stdout or "").strip() == LINK_SHAPE_LAYOUT
+
+
+def _shape_readback(proc: "subprocess.CompletedProcess[str]") -> dict[str, Any]:
+    """Validate a shaping readback: whole units, or ``None`` where unknown."""
+    try:
+        observed = json.loads(proc.stdout or "")
+    except (TypeError, ValueError) as exc:
+        raise HostNetError("Invalid link shaping reply.") from exc
+    if (
+        not isinstance(observed, dict)
+        or "qdisc" not in observed
+        or not isinstance(observed["qdisc"], (str, type(None)))
+    ):
+        raise HostNetError("Invalid link shaping reply.")
+    for field in _SHAPE_FIELDS:
+        value = observed.get(field)
+        if value is not None and (type(value) is not int or value < 0):
+            raise HostNetError("Invalid link shaping reply.")
+    return observed
+
+
+def tap_shape_show(name: str) -> dict[str, Any]:
+    """Effective shaping of a node TAP as ``delay_ms``, ``jitter_ms``,
+    ``loss_pct`` and ``bandwidth_kbps`` (whole units, ``None`` where unknown)
+    under ``qdisc`` (the root qdisc kind)."""
+    return _shape_readback(_invoke_helper("tap-shape-show", name))
+
+
+def tap_shape_set(
+    name: str,
+    *,
+    delay_ms: int,
+    jitter_ms: int,
+    loss_pct: int,
+    bandwidth_kbps: int,
+) -> dict[str, Any]:
+    """Install netem shaping on a node TAP, or remove it when all four are
+    zero; returns the same readback as :func:`tap_shape_show`.
+
+    ``name`` must be a TAP this backend derived for one of its own nodes;
+    the value of every argument is a plain integer within
+    :data:`LINK_SHAPE_LIMITS`.
+    """
+    values = {
+        "delay_ms": delay_ms, "jitter_ms": jitter_ms,
+        "loss_pct": loss_pct, "bandwidth_kbps": bandwidth_kbps,
+    }
+    for field, value in values.items():
+        if type(value) is not int or not 0 <= value <= LINK_SHAPE_LIMITS[field]:
+            raise HostNetValidationError(f"{field} is outside the link shaping range")
+    if values["jitter_ms"] > values["delay_ms"]:
+        raise HostNetValidationError("jitter_ms exceeds delay_ms")
+    args: list[str] = [name]
+    for field in _SHAPE_FIELDS:
+        args.extend([f"--{field.replace('_', '-')}", str(values[field])])
+    return _shape_readback(_invoke_helper("tap-shape-set", *args))
+
+
 def link_set_nomaster(iface: str) -> None:
     """Detach ``iface`` from its current master."""
     _invoke_helper("link-set-nomaster", iface)

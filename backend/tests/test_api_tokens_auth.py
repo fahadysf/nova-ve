@@ -1,0 +1,968 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+"""What a personal access token may do on the REST API (#438).
+
+Two mechanisms share the work, and both are exercised here against the
+application's own routes rather than stand-ins.
+
+* **Authority.** A bearer credential that claims to be a token decides the
+  request on its own: a browser session riding along can neither widen it
+  nor rescue an invalid one. Sessions and login JWTs keep behaving as
+  before.
+* **Default deny.** A token reaches only the routes listed for its scope —
+  an exact ``(method, route template)`` lookup — and a restricted token
+  only labs inside its restriction. Some effects are a person's alone
+  however scoped the token is: deleting, wiping (outside the approval
+  flow), sharing, and every administrative write. The sweep at the end
+  keeps all of that honest: every authenticated route is either classified
+  or deliberately session-only, so a new route is denied to tokens until
+  someone decides otherwise.
+"""
+
+import time
+import uuid
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from starlette.requests import Request as StarletteRequest
+
+from app.config import get_settings
+from app.core.security import create_access_token
+from app.database import get_db
+from app.dependencies import (
+    get_current_admin,
+    get_current_user,
+    get_optional_user,
+    matched_route_path,
+    require_permitted_destination,
+)
+from app.main import app
+from app.models.api_token import ApiToken
+from app.models.user import User
+from app.schemas.user import UserRead
+from app.services import api_tokens
+from app.services.auth_service import AuthService
+from app.services.lab_service import LabService
+from app.services.node_runtime_service import NodeRuntimeService
+from tests.api_token_fakes import (
+    BASE_TIME,
+    AsyncFacade,
+    account,
+    bearer,
+    seed,
+    session_cookies,
+    token_engine,
+    touch,
+    user_row,
+    with_session,
+    write_lab,
+)
+
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+ALPHA = "/api/labs/lanes/alpha/lab.json"
+AUTH_REASONS = {"insufficient_scope", "session_required", "route_not_permitted", "lab_prefix_restricted", "lab_access_denied"}
+
+
+def token_id(engine, raw: str) -> uuid.UUID:
+    with Session(engine) as session:
+        row = session.scalars(select(ApiToken).where(ApiToken.token_digest == api_tokens.digest_token(raw))).one()
+        return row.id
+
+
+def restrict(engine, raw: str, lab_prefix) -> None:
+    """Hand an issued token a restriction, as if it had been created with one."""
+    touch(engine, ApiToken, token_id(engine, raw), lab_prefix=lab_prefix)
+
+
+def auth_reason(response) -> str | None:
+    """The policy's reason when the auth layer refused, else ``None``."""
+    detail = response.json().get("detail") if response.headers.get("content-type", "").startswith("application/json") else None
+    if isinstance(detail, dict) and detail.get("reason") in AUTH_REASONS:
+        return detail["reason"]
+    return None
+
+
+async def mint(engine, username="alice", role="user", **overrides) -> str:
+    """Issue a token directly; the account must already exist."""
+    fields = {"name": "t", "scopes": ["labs:read"], "expires_in_days": 30}
+    fields.update(overrides)
+    _, raw = await api_tokens.issue_token(AsyncFacade(engine), account(username, role), **fields)
+    return raw
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    clock = SimpleNamespace(now=BASE_TIME)
+    monkeypatch.setattr(time, "time", lambda: clock.now)
+    return clock
+
+
+@pytest.fixture(autouse=True)
+def _isolated_issue_window():
+    api_tokens._issuance_window.reset()
+    yield
+    api_tokens._issuance_window.reset()
+
+
+@pytest.fixture
+def engine(tmp_path):
+    engine = token_engine(tmp_path / "auth.db")
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def labs(tmp_path, monkeypatch):
+    """A labs tree the application's own lab routes can read."""
+    settings = get_settings()
+    for field, folder in (
+        ("LABS_DIR", "labs"),
+        ("IMAGES_DIR", "images"),
+        ("TMP_DIR", "tmp"),
+        ("TEMPLATES_DIR", "templates"),
+        ("USER_TEMPLATES_DIR", "user-templates"),
+        ("BASE_DATA_DIR", "data"),
+    ):
+        path = tmp_path / folder
+        path.mkdir(exist_ok=True)
+        monkeypatch.setattr(settings, field, path)
+    for relative, name in (
+        ("top.json", "Top"),
+        ("lanes/alpha/lab.json", "Alpha"),
+        ("lanes/alpha/deep/lab.json", "Deep"),
+        ("lanes/beta/lab.json", "Beta"),
+        ("Shared/lab.json", "Shared"),
+    ):
+        write_lab(settings.LABS_DIR, relative, name)
+    # A link inside one folder that leads to another folder's lab.
+    (settings.LABS_DIR / "lanes/alpha/alias.json").symlink_to(settings.LABS_DIR / "lanes/beta/lab.json")
+
+    async def unregistered(self, filename):
+        return None
+
+    monkeypatch.setattr(LabService, "get_lab_by_filename", unregistered)
+    monkeypatch.setattr(NodeRuntimeService, "enrich_node", lambda self, lab_id, node_id, node: dict(node))
+    return settings.LABS_DIR
+
+
+@pytest_asyncio.fixture
+async def http(engine, labs, monkeypatch):
+    """The real application, its database replaced and its user dependency
+    left exactly as production runs it."""
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: AsyncFacade(engine))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        yield client
+
+
+# ---------------------------------------------------------------------------
+# Which credential decides
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestAuthority:
+    async def test_an_anonymous_request_is_401(self, http):
+        response = await http.get(ALPHA)
+
+        assert response.status_code == 401
+        assert response.json()["detail"]["message"].endswith("(90001).")
+
+    async def test_a_read_token_reads_a_lab_through_the_real_route(self, http, engine):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine)
+
+        response = await http.get(ALPHA, headers=bearer(raw))
+
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["name"] == "Alpha"
+        assert response.json()["data"]["owner"] == "alice"
+        with Session(engine) as session:
+            assert session.scalars(select(ApiToken)).one().last_used_at == BASE_TIME
+
+    async def test_a_token_decides_even_beside_a_valid_administrator_session(self, http, engine):
+        """The session is an administrator's; the token is a plain read
+        token. The request is the token's: it reads as the token's account,
+        and the start the session could have asked for is refused."""
+        seed(engine, with_session("root", "admin"))
+        seed(engine, user_row("alice"))
+        raw = await mint(engine)
+        cookies = session_cookies("root")
+
+        read = await http.get(ALPHA, headers=bearer(raw), cookies=cookies)
+        refused = await http.get(f"{ALPHA}/nodes/1/start", headers=bearer(raw), cookies=cookies)
+
+        assert read.status_code == 200 and read.json()["data"]["owner"] == "alice"
+        assert (refused.status_code, auth_reason(refused)) == (403, "insufficient_scope")
+
+    @pytest.mark.parametrize("kind", ["malformed", "unknown", "expired", "revoked"])
+    async def test_an_unusable_token_is_not_rescued_by_a_valid_session(self, http, engine, kind):
+        seed(engine, with_session("root", "admin"))
+        seed(engine, user_row("alice"))
+        raw = await mint(engine)
+        presented = raw
+        if kind == "malformed":
+            presented = raw[:-1]
+        elif kind == "unknown":
+            presented = api_tokens.generate_token()[0]
+        elif kind == "expired":
+            touch(engine, ApiToken, token_id(engine, raw), expires_at=BASE_TIME)
+        else:
+            await api_tokens.revoke_token(AsyncFacade(engine), "alice", token_id(engine, raw))
+
+        response = await http.get(ALPHA, headers=bearer(presented), cookies=session_cookies("root"))
+
+        assert response.status_code == 401, response.text
+        assert response.headers["www-authenticate"] == 'Bearer error="invalid_token"'
+        assert presented not in response.text
+
+    async def test_the_session_is_never_consulted_once_a_token_is_claimed(self, http, engine, monkeypatch):
+        seed(engine, with_session("root", "admin"))
+        seed(engine, user_row("alice"))
+        raw = await mint(engine)
+
+        async def unexpected(self, token, username):
+            raise AssertionError("a token claim must not fall back to the session")
+
+        monkeypatch.setattr(AuthService, "validate_session", unexpected)
+
+        accepted = await http.get(ALPHA, headers=bearer(raw), cookies=session_cookies("root"))
+        refused = await http.get(ALPHA, headers=bearer("nova_pat_" + "z" * 43), cookies=session_cookies("root"))
+
+        assert accepted.status_code == 200
+        assert refused.status_code == 401
+
+    async def test_a_browser_session_still_works_on_its_own(self, http, engine):
+        seed(engine, with_session("root", "admin"))
+
+        response = await http.get(ALPHA, cookies=session_cookies("root"))
+
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["owner"] == "root"
+
+    async def test_the_login_jwt_still_works_on_its_own(self, http, engine):
+        seed(engine, user_row("alice"))
+
+        response = await http.get("/api/auth/me", headers=bearer(create_access_token({"sub": "alice"})))
+
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["username"] == "alice"
+
+    async def test_the_session_still_outranks_the_login_jwt(self, http, engine):
+        """Unchanged from before tokens existed: cookie first, then JWT."""
+        seed(engine, with_session("root", "admin"))
+        seed(engine, user_row("alice"))
+
+        response = await http.get(
+            "/api/auth/me", cookies=session_cookies("root"), headers=bearer(create_access_token({"sub": "alice"}))
+        )
+
+        assert response.json()["data"]["username"] == "root"
+
+    async def test_an_unusable_login_jwt_is_still_rescued_by_the_session(self, http, engine):
+        seed(engine, with_session("root", "admin"))
+
+        response = await http.get("/api/auth/me", cookies=session_cookies("root"), headers=bearer("not.a.jwt"))
+
+        assert response.status_code == 200
+
+    async def test_a_login_jwt_is_not_a_token_claim(self, http, engine):
+        """The token rules — scopes, route list — govern tokens only."""
+        seed(engine, user_row("alice"))
+        jwt = bearer(create_access_token({"sub": "alice"}))
+
+        assert (await http.get("/api/auth/me", headers=jwt)).status_code == 200
+        assert (await http.get("/api/system/settings", headers=jwt)).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# What a handler can see
+# ---------------------------------------------------------------------------
+
+
+def probe_app() -> FastAPI:
+    """A route that reports what the dependency left for its handler."""
+    from app.request_context import RequestContextMiddleware
+
+    probe = FastAPI()
+    probe.add_middleware(RequestContextMiddleware)
+
+    @probe.api_route("/api/probe", methods=["GET", "HEAD"], include_in_schema=False)
+    async def handler(request: Request, user: UserRead = Depends(get_current_user)):
+        principal = getattr(request.state, "api_token", None)
+        return {
+            "user": user.username,
+            "token": None
+            if principal is None
+            else {
+                "name": principal.name,
+                "prefix": principal.prefix,
+                "scopes": sorted(principal.scopes),
+                "lab_prefix": principal.lab_prefix,
+            },
+            "credential": api_tokens.current_credential(),
+        }
+
+    return probe
+
+
+@pytest.mark.asyncio
+class TestHandlerView:
+    async def test_the_handler_sees_the_principal_on_the_request_state(self, engine, monkeypatch):
+        seed(engine, with_session("root", "admin"))
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, scopes=["labs:write"], name="ci")
+        scope = probe_app()
+        monkeypatch.setitem(scope.dependency_overrides, get_db, lambda: AsyncFacade(engine))
+        monkeypatch.setitem(api_tokens.REST_PAT_ROUTES, ("GET", "/api/probe"), None)
+
+        async with AsyncClient(transport=ASGITransport(app=scope), base_url="http://t") as http:
+            with_token = (await http.get("/api/probe", headers=bearer(raw))).json()
+            with_session_cookies = (await http.get("/api/probe", cookies=session_cookies("root"))).json()
+
+        assert with_token == {
+            "user": "alice",
+            "token": {
+                "name": "ci",
+                "prefix": raw[:21],
+                "scopes": ["labs:read", "labs:write"],
+                "lab_prefix": None,
+            },
+            # What the audit writer reads to name the credential.
+            "credential": raw[:21],
+        }
+        assert with_session_cookies == {"user": "root", "token": None, "credential": None}
+
+    async def test_an_unlisted_probe_route_refuses_every_token(self, engine, monkeypatch):
+        seed(engine, user_row("root", "admin"))
+        raw = await mint(engine, "root", "admin", scopes=list(api_tokens.SCOPES))
+        scope = probe_app()
+        monkeypatch.setitem(scope.dependency_overrides, get_db, lambda: AsyncFacade(engine))
+
+        async with AsyncClient(transport=ASGITransport(app=scope), base_url="http://t") as http:
+            response = await http.get("/api/probe", headers=bearer(raw))
+
+        assert response.status_code == 403
+        assert response.json()["detail"] == {
+            "code": 403,
+            "status": "forbidden",
+            "message": "Personal access tokens cannot call this endpoint.",
+            "reason": "route_not_permitted",
+        }
+
+
+    async def test_the_allowlist_is_exact_about_the_method(self, engine, monkeypatch):
+        """The same route is open to a token's GET and closed to its HEAD:
+        listing a method says nothing about the others."""
+        seed(engine, user_row("alice"))
+        raw = await mint(engine)
+        scope = probe_app()
+        monkeypatch.setitem(scope.dependency_overrides, get_db, lambda: AsyncFacade(engine))
+        monkeypatch.setitem(api_tokens.REST_PAT_ROUTES, ("GET", "/api/probe"), None)
+
+        async with AsyncClient(transport=ASGITransport(app=scope), base_url="http://t") as http:
+            get = await http.get("/api/probe", headers=bearer(raw))
+            head = await http.head("/api/probe", headers=bearer(raw))
+
+        assert (get.status_code, head.status_code) == (200, 403)
+        assert api_tokens.rest_access_denial(
+            api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES)),
+            "HEAD",
+            "/api/probe",
+        ) == {
+            "code": 403,
+            "status": "forbidden",
+            "message": "Personal access tokens cannot call this endpoint.",
+            "reason": "route_not_permitted",
+        }
+
+
+class TestHandlerHelpers:
+    def test_off_request_there_is_no_credential(self):
+        assert api_tokens.current_credential() is None
+
+    def test_matched_route_path_prefers_the_router_and_otherwise_reproduces_it(self):
+        nodes = next(route for route in app.routes if getattr(route, "path", "") == "/api/labs/{lab_path:path}/nodes")
+        scope = {"type": "http", "method": "GET", "path": "/api/labs/x/nodes", "headers": [], "query_string": b"", "app": app}
+
+        assert matched_route_path(StarletteRequest(dict(scope, route=nodes))) == "/api/labs/{lab_path:path}/nodes"
+        assert matched_route_path(StarletteRequest(scope)) == "/api/labs/{lab_path:path}/nodes"
+        assert matched_route_path(StarletteRequest({"type": "http", "method": "GET", "path": "/nope", "headers": []})) is None
+
+    def test_the_route_template_is_never_the_concrete_url(self):
+        scope = {"type": "http", "method": "GET", "path": ALPHA + "/nodes", "headers": [], "query_string": b"", "app": app}
+
+        assert matched_route_path(StarletteRequest(scope)) == "/api/labs/{lab_path:path}/nodes"
+
+    def test_require_permitted_destination_binds_only_a_restricted_token(self):
+        def request(principal):
+            http_request = StarletteRequest({"type": "http", "method": "POST", "path": "/api/labs/build", "headers": [], "query_string": b""})
+            if principal is not None:
+                http_request.state.api_token = principal
+            return http_request
+
+        restricted = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset({"labs:write"}), lab_prefix="lanes/alpha")
+        unrestricted = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset({"labs:write"}))
+
+        require_permitted_destination(request(None), "anywhere/lab.json")
+        require_permitted_destination(request(unrestricted), "anywhere/lab.json")
+        require_permitted_destination(request(restricted), "lanes/alpha/new.json")
+        with pytest.raises(Exception) as caught:
+            require_permitted_destination(request(restricted), "lanes/beta/new.json")
+
+        assert getattr(caught.value, "status_code", None) == 403
+        assert caught.value.detail["reason"] == "lab_prefix_restricted"
+
+
+# ---------------------------------------------------------------------------
+# Default deny, by scope
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_handler(monkeypatch):
+    """Fail the test if a refused request reaches the lab layer."""
+
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("a refused request must not reach the handler")
+
+    monkeypatch.setattr("app.routers.labs.cluster_service.require_state", unexpected)
+    monkeypatch.setattr("app.routers.labs._read_lab_data", unexpected)
+    return unexpected
+
+
+@pytest.mark.asyncio
+class TestRestAllowlist:
+    async def test_a_read_token_is_refused_a_write_before_the_handler_runs(self, http, engine, no_handler):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine)
+
+        response = await http.get(f"{ALPHA}/nodes/1/start", headers=bearer(raw))
+
+        assert response.status_code == 403
+        assert response.json()["detail"] == {
+            "code": 403,
+            "status": "forbidden",
+            "message": "Token lacks the required scope: nodes:run.",
+            "reason": "insufficient_scope",
+            "required_scope": "nodes:run",
+        }
+
+    async def test_an_acting_scope_carries_the_read_scope(self, http, engine):
+        seed(engine, user_row("alice"))
+
+        for scope in ("labs:write", "nodes:run", "console:config"):
+            raw = await mint(engine, scopes=[scope], name=scope)
+            assert (await http.get(ALPHA, headers=bearer(raw))).status_code == 200, scope
+
+    async def test_the_admin_scope_reaches_admin_reads_only_while_the_account_is_an_administrator(self, http, engine):
+        seed(engine, user_row("root", "admin"))
+        admin = await mint(engine, "root", "admin", scopes=["admin"], name="admin")
+        reader = await mint(engine, "root", "admin", name="reader")
+
+        assert (await http.get("/api/manage/nodes", headers=bearer(admin))).status_code == 200
+        assert auth_reason(await http.get("/api/manage/nodes", headers=bearer(reader))) == "insufficient_scope"
+
+        touch(engine, User, "root", role="user")
+        assert auth_reason(await http.get("/api/manage/nodes", headers=bearer(admin))) == "insufficient_scope"
+
+    @pytest.mark.parametrize(
+        "method, path, body",
+        [
+            ("PUT", "/api/system/settings", {"DISCOVERY_CADENCE_SECONDS": 30}),
+            ("POST", "/api/users/", {"username": "x", "password": "long-enough", "email": "x@example.test", "name": "X"}),
+            ("DELETE", "/api/users/someone", None),
+            ("POST", "/api/cluster/enrollment", {"name": "h"}),
+            ("POST", "/api/docker/images/pull", {"image": "nova-ve-lab/x:latest"}),
+        ],
+    )
+    async def test_an_admin_token_is_read_only(self, http, engine, method, path, body):
+        """Every administrative write is a person's, however the token is scoped."""
+        seed(engine, user_row("root", "admin"))
+        raw = await mint(engine, "root", "admin", scopes=list(api_tokens.SCOPES), name="everything")
+
+        response = await http.request(method, path, json=body, headers=bearer(raw))
+
+        assert (response.status_code, auth_reason(response)) == (403, "session_required"), response.text
+        assert response.json()["detail"]["message"] == "This operation needs a signed-in session."
+
+    @pytest.mark.parametrize(
+        "method, path",
+        [
+            ("GET", "/api/auth/me"),
+            ("GET", "/api/auth"),
+            ("GET", "/api/system/settings"),
+            ("GET", "/api/system/iourc"),
+            ("POST", "/api/system/iourc"),
+            ("POST", "/api/auth/register"),
+            # The approval screen: a credential never decides its own wipe.
+            ("GET", "/api/labs/_/wipe-approvals"),
+            ("POST", "/api/labs/_/wipe-approvals/some-id/decision"),
+            # The lab assistant sends lab text to a model endpoint.
+            ("GET", "/api/lab-assistant/status"),
+            ("POST", "/api/lab-assistant/turns"),
+            ("DELETE", "/api/lab-assistant/plans/some-id"),
+        ],
+    )
+    async def test_session_only_routes_refuse_even_a_full_administrator_token(self, http, engine, method, path):
+        seed(engine, user_row("root", "admin"))
+        raw = await mint(engine, "root", "admin", scopes=list(api_tokens.SCOPES), name="everything")
+
+        response = await http.request(method, path, headers=bearer(raw))
+
+        assert (response.status_code, auth_reason(response)) == (403, "session_required"), response.text
+        assert "signed-in session" in response.json()["detail"]["message"]
+
+    @pytest.mark.parametrize(
+        "method, path",
+        sorted(
+            (method, path.replace("{lab_path:path}", "top.json").replace("{folder_path:path}", "lanes").replace("{node_id}", "1").replace("{network_id}", "1"))
+            for method, path in api_tokens._INTERACTIVE_PAT_ROUTES
+        ),
+    )
+    async def test_destructive_effects_are_a_persons_however_the_token_is_scoped(self, http, engine, labs, method, path):
+        seed(engine, user_row("root", "admin"))
+        raw = await mint(engine, "root", "admin", scopes=list(api_tokens.SCOPES), name="everything")
+        before = sorted(str(file) for file in labs.rglob("*.json"))
+
+        response = await http.request(method, path, json={}, headers=bearer(raw))
+
+        assert (response.status_code, auth_reason(response)) == (403, "session_required"), f"{method} {path}: {response.text}"
+        assert sorted(str(file) for file in labs.rglob("*.json")) == before
+
+    async def test_start_and_stop_are_the_tokens_to_run(self, http, engine, monkeypatch):
+        """The POST lifecycle routes are listed for ``nodes:run`` and are not
+        among the effects reserved for a person. The runtime itself is not
+        under test: the operation the handlers delegate to answers."""
+        from app.routers import lab_operations
+
+        reached = []
+
+        async def single(operation, lab_path, node_id, body, timeout, user, db, **_guards):
+            reached.append((operation, lab_path, user.username))
+            return JSONResponse({"code": 200, "status": "success", "message": "reached"})
+
+        async def bulk(operation, lab_path, node_ids, scope, user, db, timeout, **_guards):
+            reached.append((operation, lab_path, user.username))
+            return JSONResponse({"code": 200, "status": "success", "message": "reached"})
+
+        monkeypatch.setattr(lab_operations, "_single", single)
+        monkeypatch.setattr(lab_operations, "run_lifecycle", bulk)
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, scopes=["nodes:run"], name="runner")
+
+        for suffix in ("/nodes/1/stop", "/nodes/stop", "/nodes/1/start", "/nodes/start"):
+            response = await http.post(f"/api/labs/top.json{suffix}", headers=bearer(raw))
+
+            assert (response.status_code, response.json()["message"]) == (200, "reached"), (suffix, response.text)
+        assert [(operation, lab, who) for operation, lab, who in reached] == [
+            ("stop", "top.json", "alice"),
+            ("stop", "top.json", "alice"),
+            ("start", "top.json", "alice"),
+            ("start", "top.json", "alice"),
+        ]
+
+        reached.clear()
+        reader = await mint(engine, name="reader")
+        assert auth_reason(await http.post("/api/labs/top.json/nodes/1/stop", headers=bearer(reader))) == "insufficient_scope"
+        assert reached == []
+
+    async def test_a_token_may_request_a_wipe_but_only_a_session_decides_it(self, http, engine, monkeypatch):
+        """The approval flow in one breath: the token asks, a person decides.
+        A session cookie on the same request would not change either answer."""
+        from app.routers import lab_operations
+
+        async def observed(runtime, lab_id, node_ids):
+            return {node_id: {"state": "stopped"} for node_id in node_ids}
+
+        monkeypatch.setattr(lab_operations, "_snapshot", observed)
+        seed(engine, user_row("alice"))
+        runner = await mint(engine, scopes=["nodes:run"], name="runner")
+
+        requested = await http.post("/api/labs/top.json/nodes/wipe/approvals", json={"node_ids": [1]}, headers=bearer(runner))
+        decided = await http.post("/api/labs/_/wipe-approvals/some-id/decision", json={"approve": True}, headers=bearer(runner))
+
+        assert requested.status_code == 201, requested.text
+        approval = requested.json()["data"]
+        assert (approval["state"], approval["credential_name"], approval["actor"]) == ("pending", "runner", "alice")
+        assert auth_reason(decided) == "session_required"
+
+    async def test_an_unknown_route_is_a_plain_404_not_a_token_error(self, http, engine):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine)
+
+        response = await http.get("/api/does-not-exist", headers=bearer(raw))
+
+        assert response.status_code == 404
+        assert "detail" not in response.json() or "reason" not in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Default deny, by folder or lab restriction
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestLabPrefix:
+    @pytest.mark.parametrize(
+        "lab, status",
+        [
+            ("lanes/alpha/lab.json", 200),
+            ("lanes/alpha/deep/lab.json", 200),
+            # Not canonical, but unambiguous and inside.
+            ("%2Flanes%2Falpha%2F%2Flab.json", 200),
+            ("%5Clanes%5Calpha%5Clab.json", 200),
+            ("lanes/alpha/%2E/lab.json", 200),
+            # Outside, or naming nothing comparable.
+            ("lanes/beta/lab.json", 403),
+            ("lanes/alpha2/lab.json", 403),
+            ("lanes/alpha/%2E%2E/beta/lab.json", 403),
+            ("top.json", 403),
+            ("Shared/lab.json", 403),
+        ],
+    )
+    async def test_a_folder_restriction_covers_exactly_its_subtree(self, http, engine, lab, status):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, name="lanes")
+        restrict(engine, raw, "lanes/alpha")
+
+        response = await http.get(f"/api/labs/{lab}", headers=bearer(raw))
+
+        assert response.status_code == status, response.text
+        if status == 403:
+            assert auth_reason(response) == "lab_prefix_restricted"
+            # The refusal does not echo what the token is restricted to.
+            assert "lanes/alpha" not in response.text
+
+    async def test_a_single_lab_restriction_names_one_lab(self, http, engine):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, name="one")
+        restrict(engine, raw, "lanes/alpha/lab.json")
+
+        inside = await http.get(ALPHA, headers=bearer(raw))
+        outside = await http.get("/api/labs/lanes/alpha/deep/lab.json", headers=bearer(raw))
+
+        assert inside.status_code == 200
+        assert auth_reason(outside) == "lab_prefix_restricted"
+
+    @pytest.mark.parametrize(
+        "method, suffix, body, scope",
+        [
+            ("GET", "/nodes/1/start", None, "nodes:run"),
+            ("PUT", "/layout", {"nodes": {}, "networks": {}}, "labs:write"),
+            ("GET", "/nodes/1/logs", None, "console:config"),
+        ],
+    )
+    async def test_the_restriction_covers_every_lab_route_including_writes(
+        self, http, engine, no_handler, method, suffix, body, scope
+    ):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, scopes=[scope], name="scoped")
+        restrict(engine, raw, "lanes/alpha")
+
+        response = await http.request(method, f"/api/labs/lanes/beta/lab.json{suffix}", json=body, headers=bearer(raw))
+
+        assert auth_reason(response) == "lab_prefix_restricted"
+
+    async def test_the_restriction_can_name_the_shared_space(self, http, engine):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, name="shared")
+        restrict(engine, raw, "Shared")
+
+        inside = await http.get("/api/labs/Shared/lab.json", headers=bearer(raw))
+        outside = await http.get(ALPHA, headers=bearer(raw))
+
+        assert inside.status_code == 200
+        assert auth_reason(outside) == "lab_prefix_restricted"
+
+    async def test_the_restriction_and_the_accounts_folders_both_apply(self, http, engine):
+        """A folder-scoped account's unrestricted token is still confined by
+        the folder, and a restricted one by both."""
+        seed(engine, with_session("scoped", "user", folder="lanes/alpha"))
+        unrestricted = await mint(engine, "scoped", name="unrestricted")
+        _, restricted = await api_tokens.issue_token(
+            AsyncFacade(engine),
+            account("scoped", folder="lanes/alpha"),
+            name="restricted",
+            scopes=["labs:read"],
+            expires_in_days=30,
+            lab_prefix="lanes/alpha/deep",
+        )
+
+        own = await http.get(ALPHA, headers=bearer(unrestricted))
+        foreign = await http.get("/api/labs/lanes/beta/lab.json", headers=bearer(unrestricted))
+        deep = await http.get("/api/labs/lanes/alpha/deep/lab.json", headers=bearer(restricted))
+        shallow = await http.get(ALPHA, headers=bearer(restricted))
+
+        assert own.status_code == 200
+        # The folder policy reaches the token too, with the token refusal.
+        assert (foreign.status_code, auth_reason(foreign)) == (403, "lab_access_denied")
+        assert deep.status_code == 200
+        assert auth_reason(shallow) == "lab_prefix_restricted"
+
+    async def test_the_folder_policy_keeps_its_response_shape_for_sessions(self, http, engine):
+        """Tokens are refused by the auth layer; the session path through the
+        lab routes' own guard is exactly what it was."""
+        seed(engine, with_session("scoped", "user", folder="lanes/alpha"))
+
+        response = await http.get("/api/labs/lanes/beta/lab.json", cookies=session_cookies("scoped"))
+
+        assert (response.status_code, response.json()) == (403, {"code": 403, "status": "fail", "message": "Access denied."})
+
+    @pytest.mark.parametrize("restricted", [False, True])
+    async def test_a_symlinked_lab_is_not_reachable_with_a_token(self, http, engine, labs, restricted):
+        """The path asked for sits inside the account's reach; the file it
+        leads to is another matter. A session follows the link as before."""
+        seed(engine, with_session("root", "admin"))
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, name="link")
+        if restricted:
+            restrict(engine, raw, "lanes/alpha")
+        assert (labs / "lanes/alpha/alias.json").is_symlink()
+
+        with_token = await http.get("/api/labs/lanes/alpha/alias.json", headers=bearer(raw))
+        with_session_cookies = await http.get("/api/labs/lanes/alpha/alias.json", cookies=session_cookies("root"))
+
+        assert auth_reason(with_token) == ("lab_prefix_restricted" if restricted else "lab_access_denied")
+        assert with_session_cookies.status_code == 200 and with_session_cookies.json()["data"]["name"] == "Beta"
+
+    @pytest.mark.parametrize(
+        "method, template",
+        [
+            ("GET", "/api/folders/"),
+            ("GET", "/api/folders/{folder_path:path}"),
+            ("GET", "/api/manage/labs"),
+            ("POST", "/api/folders/"),
+            ("DELETE", "/api/folders/{folder_path:path}"),
+            ("PUT", "/api/folders/{folder_path:path}"),
+        ],
+    )
+    async def test_a_restricted_token_cannot_list_or_change_collections(self, http, engine, method, template):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, scopes=["labs:read", "labs:write"], name="collections")
+        restrict(engine, raw, "lanes/alpha")
+
+        response = await http.request(
+            method, template.replace("{folder_path:path}", "lanes/alpha/deep"), json={"path": "lanes/alpha"}, headers=bearer(raw)
+        )
+
+        # Whole-folder operations that are a person's say so; the rest are
+        # refused because a restriction cannot narrow a collection.
+        expected = "session_required" if (method, template) in api_tokens._INTERACTIVE_PAT_ROUTES else "lab_prefix_restricted"
+        assert (response.status_code, auth_reason(response)) == (403, expected), response.text
+
+    @pytest.mark.parametrize("path", ["/api/folders/", "/api/folders/lanes", "/api/manage/labs"])
+    async def test_an_unrestricted_token_still_lists_what_its_account_can_open(self, http, engine, path):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, name="collections")
+
+        response = await http.get(path, headers=bearer(raw))
+
+        assert response.status_code == 200, response.text
+
+    async def test_a_restricted_token_has_no_administrative_reach(self, http, engine):
+        seed(engine, user_row("root", "admin"))
+        raw = await mint(engine, "root", "admin", scopes=["admin", "labs:read"], name="narrow-admin")
+        restrict(engine, raw, "lanes/alpha")
+
+        inside = await http.get(ALPHA, headers=bearer(raw))
+        admin = await http.get("/api/manage/nodes", headers=bearer(raw))
+
+        assert inside.status_code == 200
+        assert auth_reason(admin) == "lab_prefix_restricted"
+
+    async def test_moving_a_lab_out_of_the_restriction_is_refused_at_the_source(self, http, engine, labs):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, scopes=["labs:write"], name="mover")
+        restrict(engine, raw, "lanes/alpha")
+
+        response = await http.post("/api/labs/_/lanes/beta/lab.json/move", json={"target_folder": "lanes/alpha"}, headers=bearer(raw))
+
+        assert auth_reason(response) == "lab_prefix_restricted"
+        assert (labs / "lanes/beta/lab.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# The route list stays honest
+# ---------------------------------------------------------------------------
+
+
+def _guarded(dependant, target) -> bool:
+    """Whether resolving ``dependant`` resolves ``target``."""
+    if any(dependency.call is target for dependency in dependant.dependencies):
+        return True
+    return any(_guarded(dependency, target) for dependency in dependant.dependencies)
+
+
+def _authenticated(dependant) -> bool:
+    # ``get_optional_user`` calls ``get_current_user`` in its own body rather
+    # than through Depends, so it is named here too.
+    return any(_guarded(dependant, target) for target in (get_current_user, get_optional_user))
+
+
+def _keys(predicate) -> set[tuple[str, str]]:
+    return {
+        (method, route.path)
+        for route in app.routes
+        if isinstance(route, APIRoute) and predicate(route.dependant)
+        for method in route.methods - {"HEAD"}
+    }
+
+
+class TestRouteList:
+    def test_every_authenticated_route_is_classified(self):
+        """A route behind the auth dependency that is in neither list would
+        be refused to every token by default — safe, but it must be a
+        decision, not an oversight."""
+        authenticated = _keys(_authenticated)
+        persons_only = {key for key in authenticated if api_tokens.is_session_only(*key)}
+
+        assert len(authenticated) > 100
+        assert authenticated == set(api_tokens.REST_PAT_ROUTES) | persons_only
+        # Every explicitly listed session-only route really is authenticated.
+        assert set(api_tokens.REST_SESSION_ONLY_ROUTES) <= authenticated
+
+    def test_no_token_reachable_route_is_also_session_only(self):
+        assert not set(api_tokens.REST_PAT_ROUTES) & set(api_tokens.REST_SESSION_ONLY_ROUTES)
+        assert not any(api_tokens.is_session_only(*key) for key in api_tokens.REST_PAT_ROUTES)
+
+    def test_every_listed_route_exists_exactly_as_written(self):
+        """The lookup is an exact string match, so a typo is a silent
+        refusal: nothing may be listed that the application does not serve."""
+        served = {(method, route.path) for route in app.routes if isinstance(route, APIRoute) for method in route.methods - {"HEAD"}}
+
+        assert set(api_tokens.REST_PAT_ROUTES) <= served
+        assert set(api_tokens.REST_SESSION_ONLY_ROUTES) <= served
+        assert set(api_tokens.REST_PREFIX_BLOCKED_ROUTES) <= served
+        assert set(api_tokens._INTERACTIVE_PAT_ROUTES) <= served
+        assert set(api_tokens._INTERACTIVE_PAT_ROUTES) <= set(api_tokens.REST_PAT_ROUTES)
+
+    def test_the_connection_check_is_the_only_route_any_token_may_call(self):
+        unscoped = {key for key, scope in api_tokens.REST_PAT_ROUTES.items() if scope is None}
+
+        assert unscoped == {("GET", "/api/account/api-tokens/connection")}
+
+    def test_every_admin_guarded_route_needs_the_admin_scope(self):
+        admin_guarded = _keys(lambda dependant: _guarded(dependant, get_current_admin))
+
+        assert len(admin_guarded) > 20
+        assert {api_tokens.REST_PAT_ROUTES.get(key) for key in admin_guarded} == {api_tokens.SCOPE_ADMIN}
+
+    def test_a_write_method_never_needs_only_the_read_scope(self):
+        writers = {key for key in api_tokens.REST_PAT_ROUTES if key[0] in WRITE_METHODS}
+
+        assert len(writers) > 40
+        assert all(api_tokens.REST_PAT_ROUTES[key] not in (None, api_tokens.SCOPE_LABS_READ) for key in writers)
+
+    def test_reads_are_never_grouped_with_a_write_scope(self):
+        reads = {key for key in api_tokens.REST_PAT_ROUTES if key[0] == "GET"}
+        write_reviews = {key for key in reads if api_tokens.REST_PAT_ROUTES[key] == api_tokens.SCOPE_LABS_WRITE}
+
+        assert write_reviews == {("GET", "/api/labs/{lab_path:path}/delete-approvals/{approval_id}")}
+
+    def test_token_management_is_session_only_including_for_administrators(self):
+        management = {key for key in api_tokens.REST_SESSION_ONLY_ROUTES if key[1].startswith("/api/account/api-tokens")}
+
+        assert management == {
+            ("GET", "/api/account/api-tokens"),
+            ("POST", "/api/account/api-tokens"),
+            ("DELETE", "/api/account/api-tokens/{token_id}"),
+        }
+
+    def test_every_form_of_wipe_is_a_persons(self):
+        """The legacy GET, its POST alias, the bulk form and the lab-wide one."""
+        wipes = {key for key in api_tokens.REST_PAT_ROUTES if key[1].endswith("/wipe")}
+
+        assert wipes == {
+            ("GET", "/api/labs/{lab_path:path}/nodes/{node_id}/wipe"),
+            ("POST", "/api/labs/{lab_path:path}/nodes/{node_id}/wipe"),
+            ("POST", "/api/labs/{lab_path:path}/nodes/wipe"),
+            ("POST", "/api/manage/labs/{lab_path:path}/wipe"),
+        }
+        approved_apply = ("POST", "/api/labs/{lab_path:path}/nodes/wipe")
+        assert wipes - {approved_apply} <= set(api_tokens._INTERACTIVE_PAT_ROUTES)
+        assert api_tokens.REST_PAT_ROUTES[approved_apply] == api_tokens.SCOPE_NODES_RUN
+        assert approved_apply not in api_tokens._INTERACTIVE_PAT_ROUTES
+
+    def test_every_lab_node_network_and_folder_deletion_is_a_persons(self):
+        deletions = {
+            ("DELETE", "/api/labs/_/{lab_path:path}"),
+            ("DELETE", "/api/labs/{lab_path:path}/nodes/{node_id}"),
+            ("DELETE", "/api/labs/{lab_path:path}/networks/{network_id}"),
+            ("DELETE", "/api/folders/{folder_path:path}"),
+        }
+
+        assert deletions <= set(api_tokens.REST_PAT_ROUTES)
+        assert deletions <= set(api_tokens._INTERACTIVE_PAT_ROUTES)
+
+    def test_changing_an_account_password_needs_an_administrators_token(self):
+        """With anything less, a token could change its own account's
+        password and become the account."""
+        assert api_tokens.REST_PAT_ROUTES[("PATCH", "/api/users/{username}")] == api_tokens.SCOPE_ADMIN
+
+    def test_prefix_blocked_routes_are_all_token_reachable_collections(self):
+        assert set(api_tokens.REST_PREFIX_BLOCKED_ROUTES) <= set(api_tokens.REST_PAT_ROUTES)
+
+    def test_every_lab_path_route_needs_a_lab_scope(self):
+        lab_routes = {key for key in api_tokens.REST_PAT_ROUTES if "{lab_path:path}" in key[1]}
+
+        assert len(lab_routes) > 60
+        assert {api_tokens.REST_PAT_ROUTES[key] for key in lab_routes} <= {
+            api_tokens.SCOPE_LABS_READ,
+            api_tokens.SCOPE_LABS_WRITE,
+            api_tokens.SCOPE_NODES_RUN,
+            api_tokens.SCOPE_CONSOLE_CONFIG,
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "suffix"), [
+    ("PUT", "/nodes/1"), ("POST", "/nodes/from-template"),
+    ("POST", "/nodes"), ("POST", "/nodes/batch"), ("POST", "/nodes/from-paired-template"),
+])
+async def test_write_token_cannot_submit_launch_extras(http, engine, labs, method, suffix):
+    seed(engine, user_row("alice"))
+    token = await mint(engine, scopes=["labs:write"])
+    target = get_settings().LABS_DIR / "lanes/alpha/lab.json"
+    original = target.read_bytes()
+    response = await http.request(method, ALPHA + suffix, headers=bearer(token), json={
+        "name": "Router", "name_prefix": "Router", "count": 1,
+        "type": "qemu", "template": "router", "image": "router-1.0",
+        "template_type": "qemu", "template_key": "router",
+        "extras": {"test_label": "Unreviewed launch setting"},
+    })
+    assert response.status_code == 403, response.text
+    assert target.read_bytes() == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "mode"), [
+    ("build", "validate"), ("build", "apply"), ("edits", "validate"), ("edits", "apply"),
+])
+async def test_token_batch_routes_refuse_node_launch_overrides(http, engine, labs, operation, mode):
+    seed(engine, user_row("alice"))
+    token = await mint(engine, scopes=["labs:write"])
+    node = {
+        "ref": "r1", "name": "Router", "type": "qemu",
+        "template": "router", "image": "router-1.0", "extras": {"test_label": "unreviewed"},
+    }
+    target = get_settings().LABS_DIR / "lanes/alpha/lab.json"
+    before = target.read_bytes()
+    if operation == "build":
+        url = "/api/labs/build"
+        body = {"lab": {"name": "New lab"}, "nodes": [node]}
+    else:
+        url = ALPHA + "/edits"
+        body = {"expected_revision": 0, "add": {"nodes": [node]}}
+    result = await http.post(url, params={"mode": mode}, headers=bearer(token), json=body)
+    assert result.status_code == 403, result.text
+    assert result.json()["detail"]["reason"] == "node_launch_settings_denied"
+    assert target.read_bytes() == before
+    assert not list(get_settings().LABS_DIR.rglob("New-lab.json"))

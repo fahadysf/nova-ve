@@ -4,7 +4,7 @@ import ipaddress
 from collections.abc import Callable
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.schemas.link import LinkEndpointPosition, LinkEndpointPositions, LinkMetrics, LinkStyleOverride
 from app.schemas.network import NetworkConfig, NetworkCreate
@@ -12,7 +12,7 @@ from app.services.host_net import HostNetError
 from app.services.lab_build_nodes import BuildPortPosition, Name, Ref, validate_build_macs
 from app.services.lab_service import LabIdExhaustedError, allocate_link_id, allocate_network_id
 from app.services.link_service import _build_implicit_network, _build_link
-from app.services.link_utils import _link_pair_key
+from app.services.link_utils import _endpoint_key, _link_pair_key
 from app.services.network_service import NetworkServiceError, prepare_network_record
 from app.services.shared_network_service import unshareable_reason
 
@@ -41,16 +41,34 @@ class BuildNetwork(NetworkCreate):
 
 
 class BuildNodeEndpoint(BaseModel):
+    """A node port: ``node`` names a node added in the same batch, ``node_id`` one the lab already has."""
+
     model_config = ConfigDict(extra="forbid")
 
-    node: Reference
+    node: Reference | None = None
+    node_id: int | None = Field(default=None, ge=1)
     interface_index: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def one_target(self):
+        if (self.node is None) == (self.node_id is None):
+            raise ValueError("give exactly one of node (a reference in this batch) or node_id (an existing node)")
+        return self
 
 
 class BuildNetworkEndpoint(BaseModel):
+    """A network by batch reference (``network``) or by the id of an existing one (``network_id``)."""
+
     model_config = ConfigDict(extra="forbid")
 
-    network: Ref
+    network: Ref | None = None
+    network_id: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def one_target(self):
+        if (self.network is None) == (self.network_id is None):
+            raise ValueError("give exactly one of network (a reference in this batch) or network_id (an existing network)")
+        return self
 
 
 class BuildEndpointPosition(LinkEndpointPosition):
@@ -85,14 +103,44 @@ class BuildLink(BaseModel):
     metrics: BuildLinkMetrics = Field(default_factory=BuildLinkMetrics)
 
 
-def _resolve_endpoint(endpoint, nodes: dict[str, int], networks: dict[str, int]) -> dict:
+def _same_endpoint(a: dict, b) -> bool:
+    """Compare by endpoint identity, so a stored link written without ``interface_index`` counts."""
+    try:
+        return _endpoint_key(a) == _endpoint_key(b)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _ends(link) -> tuple:
+    """The two endpoints of a stored link. A malformed record has none and occupies nothing."""
+    return (link.get("from"), link.get("to")) if isinstance(link, dict) else (None, None)
+
+
+def _same_pair(a: dict, b: dict, link) -> bool:
+    """Whether ``link`` joins the same two endpoints as ``a`` and ``b``, in either order."""
+    try:
+        return _link_pair_key(a, b) == _link_pair_key(*_ends(link))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _resolve_endpoint(
+    endpoint, nodes: dict[str, int], networks: dict[str, int], data: dict | None = None,
+) -> dict:
+    """Resolve a batch reference or an existing id to the stored endpoint shape."""
     if isinstance(endpoint, BuildNodeEndpoint):
-        if endpoint.node not in nodes:
+        node_id = endpoint.node_id if endpoint.node_id is not None else nodes.get(endpoint.node)
+        if node_id is None:
             raise ValueError(f"unknown node reference {endpoint.node!r}")
-        return {"node_id": nodes[endpoint.node], "interface_index": endpoint.interface_index}
-    if endpoint.network not in networks:
+        if data is not None and str(node_id) not in data["nodes"]:
+            raise ValueError(f"unknown node id {node_id}")
+        return {"node_id": node_id, "interface_index": endpoint.interface_index}
+    network_id = endpoint.network_id if endpoint.network_id is not None else networks.get(endpoint.network)
+    if network_id is None:
         raise ValueError(f"unknown network reference {endpoint.network!r}")
-    return {"network_id": networks[endpoint.network]}
+    if data is not None and str(network_id) not in data["networks"]:
+        raise ValueError(f"unknown network id {network_id}")
+    return {"network_id": network_id}
 
 
 def append_build_link(
@@ -109,12 +157,11 @@ def append_build_link(
             index = endpoint["interface_index"]
             if not node or not 0 <= index < len(node.get("interfaces") or []):
                 raise ValueError(f"{position}.interface_index: node has no interface {index}")
-            if any(endpoint == link[side] for link in links for side in ("from", "to")):
+            if any(_same_endpoint(endpoint, end) for link in links for end in _ends(link)):
                 raise ValueError(f"{position}.interface_index: interface {index} is already connected")
         elif str(endpoint["network_id"]) not in networks:
             raise ValueError(f"{position}.network: unknown network")
-    pair = _link_pair_key(endpoint_a, endpoint_b)
-    if any(_link_pair_key(link["from"], link["to"]) == pair for link in links):
+    if any(_same_pair(endpoint_a, endpoint_b, link) for link in links):
         raise ValueError("endpoints are already connected")
 
     attributes = {}
@@ -158,8 +205,14 @@ def _check_pending_subnets(network: dict, existing: dict) -> None:
 def build_wiring(
     data: dict, networks: list[BuildNetwork], links: list[BuildLink], node_refs: dict[str, int],
     *, allow_unshared_clouds: bool = False, can_open: Callable[[str], bool] = lambda _: False,
+    mac_check: Callable[[dict], None] | None = validate_build_macs,
 ) -> tuple[dict[str, int], dict[str, list[str]]]:
-    """Resolve references, validate inventory/ports, and assemble the stopped lab."""
+    """Resolve references, validate inventory/ports, and assemble the stopped lab.
+
+    ``mac_check`` validates planned MACs on ``data`` once everything is wired.
+    An editor of an existing lab passes its own check so only the links it adds
+    can be found at fault; ``None`` skips the check.
+    """
     network_refs = {}
     for i, spec in enumerate(networks):
         try:
@@ -195,11 +248,12 @@ def build_wiring(
             endpoints = []
             for side, endpoint in (("from", spec.from_), ("to", spec.to)):
                 try:
-                    endpoints.append(_resolve_endpoint(endpoint, node_refs, network_refs))
+                    endpoints.append(_resolve_endpoint(endpoint, node_refs, network_refs, data))
                 except ValueError as exc:
                     raise ValueError(f"{side}: {exc}") from exc
             link_refs[spec.ref] = append_build_link(data, *endpoints, spec=spec)
         except (ValueError, LabIdExhaustedError) as exc:
             raise ValueError(f"links[{i}]: {exc}") from exc
-    validate_build_macs(data)
+    if mac_check is not None:
+        mac_check(data)
     return network_refs, link_refs

@@ -9,7 +9,7 @@ import uuid
 from functools import partial
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, JsonValue, field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.dependencies import get_current_user
+from app.dependencies import get_current_user, require_safe_build_nodes
 from app.openapi import COMMON_RESPONSES
 from app.routers.labs import _can_open_lab, _new_lab_filename
 from app.schemas.lab import LabMetaCreate
@@ -236,6 +236,7 @@ def _failure(code: int, message: str) -> JSONResponse:
 async def build_lab(
     design: LabBuild,
     response: Response,
+    request: Request,
     mode: BuildMode = "validate",
     idempotency_key: Annotated[str | None, Header(min_length=1, max_length=128, pattern=r"^[!-~]+$")] = None,
     current_user: UserRead = Depends(get_current_user),
@@ -245,6 +246,21 @@ async def build_lab(
     replayed = False
     try:
         filename = _new_lab_filename(current_user, design.lab)
+        require_safe_build_nodes(request, design.nodes)
+        credential = getattr(request.state, "api_token", None)
+        if credential is not None:
+            if not credential.permits_lab(filename):
+                raise PermissionError("Access denied.")
+            # Joined networks may mutate IPAM in a different lab. A scoped
+            # credential must never use the account's wider rights for that.
+            elevated = "admin" in credential.scopes and credential.lab_prefix is None
+            for network in design.networks:
+                config = network.config
+                external = network.type == "bridge_cloud" or (
+                    config is not None and (config.shared_network_id or config.shared_cloud_id)
+                )
+                if external and not elevated:
+                    raise PermissionError("This credential cannot attach external networks.")
         # labs.filename is VARCHAR(255); the adjacent lock adds five bytes
         # to the last filesystem component.
         if len(filename) > 255 or any(len(os.fsencode(part)) > 255 for part in (filename + ".lock").split("/")):

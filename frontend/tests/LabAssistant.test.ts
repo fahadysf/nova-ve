@@ -1,0 +1,549 @@
+// Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * Lab assistant panel (#438).
+ *
+ * 1. before anything is sent it says where the request goes and what is left
+ *    of today's usage, and it stays silent when the server blocks the user;
+ * 2. it follows one turn over the event stream, can cancel it, and reports a
+ *    failure in words;
+ * 3. a plan is reviewed from the keyboard: the exact target and effects, the
+ *    server's text diff, then an explicit confirmation that applies the plan
+ *    by id only — never by content and never through the model.
+ */
+
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '$lib/api';
+import type { AssistantEventHandlers, AssistantTurnEventName } from '$lib/services/labAssistant';
+import LabAssistant from '$lib/components/labs/LabAssistant.svelte';
+import {
+  CONVERSATION_ID, EDIT_PLAN_ID, LAB, LAYOUT_PLAN_ID, PLAN_ID, TURN_ID, buildResult, editPlan, editResult, layoutPlan,
+  layoutResult, plan, status, turn, usage
+} from './labAssistantFixtures';
+
+const loadLabAssistantStatus = vi.fn();
+const startAssistantTurn = vi.fn();
+const subscribeAssistantTurn = vi.fn();
+const cancelAssistantTurn = vi.fn();
+const applyAssistantPlan = vi.fn();
+const discardAssistantPlan = vi.fn();
+const refreshAssistantPlan = vi.fn();
+const loadAssistantConversation = vi.fn();
+const loadAssistantTurn = vi.fn();
+const loadAssistantPlan = vi.fn();
+
+vi.mock('$lib/services/labAssistant', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('$lib/services/labAssistant')>();
+  return {
+    ...actual,
+    // Only the network calls and the stream are doubled; the review text stays
+    // the real helper so the panel is tested against the shared contract.
+    loadLabAssistantStatus: (...args: unknown[]) => loadLabAssistantStatus(...args),
+    startAssistantTurn: (...args: unknown[]) => startAssistantTurn(...args),
+    subscribeAssistantTurn: (...args: unknown[]) => subscribeAssistantTurn(...args),
+    cancelAssistantTurn: (...args: unknown[]) => cancelAssistantTurn(...args),
+    applyAssistantPlan: (...args: unknown[]) => applyAssistantPlan(...args),
+    discardAssistantPlan: (...args: unknown[]) => discardAssistantPlan(...args),
+    refreshAssistantPlan: (...args: unknown[]) => refreshAssistantPlan(...args),
+    loadAssistantConversation: (...args: unknown[]) => loadAssistantConversation(...args),
+    loadAssistantTurn: (...args: unknown[]) => loadAssistantTurn(...args),
+    loadAssistantPlan: (...args: unknown[]) => loadAssistantPlan(...args)
+  };
+});
+
+let stream: AssistantEventHandlers | null = null;
+
+async function emit(event: AssistantTurnEventName, data: unknown): Promise<void> {
+  await act(async () => stream?.onEvent({ id: 1, event, data }));
+}
+
+function typeRequest(text: string): void {
+  const input = screen.getByTestId('assistant-input');
+  fireEvent.input(input, { target: { value: text } });
+}
+
+async function send(text = 'Build a two-router lab'): Promise<void> {
+  await screen.findByTestId('assistant-provider');
+  typeRequest(text);
+  await fireEvent.click(screen.getByTestId('assistant-send'));
+}
+
+/** Drive a turn to the point where a plan is on review. */
+async function reachPlan(): Promise<void> {
+  await send();
+  await emit('progress', { received_chars: 120, elapsed_ms: 400 });
+  await emit('message', { message: { id: 'm1', role: 'assistant', text: 'Two routers on a LAN.', at: null } });
+  await emit('plan', { plan: plan() });
+  await emit('done', { status: 'succeeded' });
+  await screen.findByTestId('assistant-plan');
+}
+
+/** Spies of the most recently rendered panel, for assertions inside helpers. */
+let panelSpies = { onClose: vi.fn(), onPlan: vi.fn(), onApplied: vi.fn() };
+
+function renderPanel(props: Record<string, unknown> = {}) {
+  panelSpies = { onClose: vi.fn(), onPlan: vi.fn(), onApplied: vi.fn() };
+  const view = render(LabAssistant, {
+    props: { labId: LAB, labName: 'Existing lab', onClose: panelSpies.onClose, onPlan: panelSpies.onPlan, onApplied: panelSpies.onApplied, ...props }
+  });
+  return { ...panelSpies, ...view };
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  window.sessionStorage.clear();
+  stream = null;
+  loadLabAssistantStatus.mockResolvedValue(status());
+  startAssistantTurn.mockResolvedValue(turn());
+  applyAssistantPlan.mockResolvedValue({ plan_id: PLAN_ID, kind: 'build', replayed: false, build: buildResult() });
+  discardAssistantPlan.mockResolvedValue(undefined);
+  subscribeAssistantTurn.mockImplementation((_id: string, handlers: AssistantEventHandlers) => {
+    stream = handlers;
+    return () => {
+      stream = null;
+    };
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('LabAssistant before sending', () => {
+  it('says where requests go and what is left of today’s usage, and names the lab it is about', async () => {
+    renderPanel();
+    expect(await screen.findByTestId('assistant-provider')).toHaveTextContent(
+      'Requests go to http://model.test:11434/v1 · model test-model'
+    );
+    expect(screen.getByTestId('assistant-usage')).toHaveTextContent('1,234 of 100,000 tokens used today');
+    expect(screen.getByTestId('assistant-context')).toHaveTextContent('Existing lab');
+    expect(screen.getByTestId('assistant-send')).toBeDisabled();
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+  });
+
+  it('stays silent when the server blocks the user', async () => {
+    loadLabAssistantStatus.mockResolvedValue(status({ can_send: false, blocked_reason: 'usage_limit' }));
+    renderPanel();
+    expect(await screen.findByTestId('assistant-blocked')).toHaveTextContent('You reached today’s assistant usage limit.');
+    expect(screen.getByTestId('assistant-input')).toBeDisabled();
+    expect(screen.getByTestId('assistant-send')).toBeDisabled();
+    expect(screen.getByTestId('assistant-input')).toHaveAttribute(
+      'placeholder', 'You reached today’s assistant usage limit.'
+    );
+  });
+
+  it('shows a status failure and a way to retry instead of a form', async () => {
+    loadLabAssistantStatus.mockRejectedValueOnce(new Error('Unable to reach the API.'));
+    renderPanel();
+    expect(await screen.findByTestId('assistant-status-error')).toHaveTextContent('Unable to reach the API.');
+    expect(screen.queryByTestId('assistant-form')).toBeNull();
+    loadLabAssistantStatus.mockResolvedValue(status());
+    await fireEvent.click(screen.getByText('Try again'));
+    expect(await screen.findByTestId('assistant-form')).toBeTruthy();
+  });
+});
+
+describe('LabAssistant turn', () => {
+  it('sends the request for the selected lab and follows the turn', async () => {
+    renderPanel();
+    await send();
+    expect(startAssistantTurn).toHaveBeenCalledTimes(1);
+    expect(startAssistantTurn).toHaveBeenCalledWith({ message: 'Build a two-router lab', conversation_id: null, lab: LAB });
+    expect(subscribeAssistantTurn).toHaveBeenCalledWith(TURN_ID, expect.objectContaining({ onEvent: expect.any(Function) }));
+
+    await screen.findByTestId('assistant-progress');
+    expect(screen.getByTestId('assistant-progress')).toHaveTextContent('Waiting for the model');
+    expect(screen.queryByTestId('assistant-send')).toBeNull();
+    expect(screen.getByTestId('assistant-cancel')).toBeTruthy();
+
+    await emit('progress', { received_chars: 120, elapsed_ms: 400 });
+    expect(screen.getByTestId('assistant-progress')).toHaveTextContent('120 characters received');
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'Thinking about it.', at: null } });
+    expect(screen.getByTestId('assistant-log')).toHaveTextContent('Thinking about it.');
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a running turn on request and frees the form', async () => {
+    cancelAssistantTurn.mockResolvedValue(turn({ status: 'cancelled', reason: 'cancelled', message: 'The request was cancelled.' }));
+    renderPanel();
+    await send();
+    await screen.findByTestId('assistant-cancel');
+    await fireEvent.click(screen.getByTestId('assistant-cancel'));
+    expect(cancelAssistantTurn).toHaveBeenCalledWith(TURN_ID);
+    await waitFor(() => expect(screen.queryByTestId('assistant-progress')).toBeNull());
+    expect(screen.getByTestId('assistant-send')).toBeDisabled(); // nothing typed yet
+  });
+
+  it('reports a failed turn in words and lets the user try again', async () => {
+    renderPanel();
+    await send();
+    await emit('done', { status: 'failed', reason: 'provider_unreachable', message: null });
+    expect(await screen.findByTestId('assistant-error')).toHaveTextContent('The model endpoint could not be reached');
+    expect(screen.getByTestId('assistant-send')).toBeDisabled();
+    typeRequest('Try again');
+    expect(screen.getByTestId('assistant-send')).toBeEnabled();
+  });
+
+  it('shows design errors under the answer and keeps the earlier plan on review', async () => {
+    renderPanel();
+    await reachPlan();
+    typeRequest('Add a third router');
+    startAssistantTurn.mockResolvedValue(turn({ id: 'ab'.repeat(16) }));
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await emit('message', { message: { id: 'm3', role: 'assistant', text: 'Done.', at: null } });
+    await emit('design_error', { errors: [{ loc: ['nodes', '2', 'image'], message: 'not installed' }], message: 'The proposed design is not valid' });
+    await emit('done', { status: 'succeeded' });
+    const notes = await screen.findAllByTestId('assistant-design-error');
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toHaveTextContent('nodes.2.image: not installed');
+    expect(screen.getByTestId('assistant-plan')).toHaveAttribute('data-status', 'proposed');
+    expect(panelSpies.onPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to the conversation when the stream is refused', async () => {
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'lab', path: '/' + LAB }, messages: [
+        { id: 'm1', role: 'user', text: 'Build a two-router lab', at: null },
+        { id: 'm2', role: 'assistant', text: 'Recovered from the server.', at: null }
+      ],
+      plan: plan(), active_turn_id: null, turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits
+    });
+    loadAssistantTurn.mockResolvedValue(turn({ status: 'succeeded' }));
+    renderPanel();
+    await send();
+    await act(async () => stream?.onClosed());
+    expect(await screen.findByText('Recovered from the server.')).toBeTruthy();
+    expect(screen.getByTestId('assistant-plan')).toBeTruthy();
+    expect(screen.queryByTestId('assistant-progress')).toBeNull();
+  });
+
+  it('restores the conversation of this lab on open and follows a turn still running', async () => {
+    window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'lab', path: '/' + LAB }, messages: [
+        { id: 'm1', role: 'user', text: 'Earlier request', at: null }
+      ],
+      plan: plan(), active_turn_id: TURN_ID, turns_used: 2, max_turns: 20, usage: usage(), limits: status().limits
+    });
+    renderPanel();
+    expect(await screen.findByText('Earlier request')).toBeTruthy();
+    expect(loadAssistantConversation).toHaveBeenCalledWith(CONVERSATION_ID, expect.any(AbortSignal));
+    expect(subscribeAssistantTurn).toHaveBeenCalledWith(TURN_ID, expect.objectContaining({ onEvent: expect.any(Function) }));
+    expect(screen.getByTestId('assistant-plan')).toHaveTextContent('Proposed lab: Routing exercise');
+    await emit('done', { status: 'succeeded' });
+    await waitFor(() => expect(screen.queryByTestId('assistant-cancel')).toBeNull());
+  });
+});
+
+describe('LabAssistant plan review', () => {
+  it('shows the reviewed plan with its text diff and moves focus to it', async () => {
+    const panel = renderPanel();
+    await reachPlan();
+    const section = screen.getByTestId('assistant-plan');
+    expect(section).toHaveTextContent('/team/Routing-exercise.json');
+    expect(screen.getByTestId('assistant-plan-text')).toHaveTextContent('+ node Router A (qemu router / router-1.0, 2 vCPU, 256 MB, 2 interfaces) at 48,96');
+    expect(screen.getByTestId('assistant-plan-text')).toHaveAttribute('tabindex', '0');
+    expect(screen.getByTestId('assistant-plan-text')).toHaveAttribute('role', 'region');
+    expect(document.activeElement).toBe(section);
+    expect(panel.onPlan).toHaveBeenCalledWith(expect.objectContaining({ id: PLAN_ID }));
+    expect(screen.getByTestId('assistant-plan-expiry')).toHaveTextContent(/Expires in \d+:\d\d/);
+  });
+
+  it('applies by id only after an explicit confirmation, without another model call', async () => {
+    const panel = renderPanel();
+    await reachPlan();
+    const applyButton = screen.getByTestId('assistant-apply');
+    applyButton.focus();
+    await fireEvent.click(applyButton);
+
+    const confirm = screen.getByTestId('assistant-confirm');
+    expect(confirm).toHaveTextContent(
+      'Creates lab “Routing exercise” at /team/Routing-exercise.json with 2 nodes, 1 network and 2 links (4 vCPU, 512 MB). Nodes are created stopped.'
+    );
+    expect(applyAssistantPlan).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByTestId('assistant-confirm-apply'));
+    expect(applyAssistantPlan).toHaveBeenCalledTimes(1);
+    expect(applyAssistantPlan).toHaveBeenCalledWith(PLAN_ID);
+    // One model call for the whole exchange: the turn. Apply made none.
+    expect(startAssistantTurn).toHaveBeenCalledTimes(1);
+    expect(await screen.findByTestId('assistant-applied')).toHaveTextContent('Lab created at /team/Routing-exercise.json');
+
+    expect(screen.getByTestId('assistant-finish')).toHaveTextContent('Open the new lab');
+    await fireEvent.click(screen.getByTestId('assistant-finish'));
+    expect(panel.onApplied).toHaveBeenCalledWith({ plan_id: PLAN_ID, kind: 'build', replayed: false, build: buildResult() });
+    expect(screen.getByTestId('assistant-plan')).toHaveAttribute('data-status', 'applied');
+    expect(screen.queryByTestId('assistant-apply')).toBeNull();
+  });
+
+  it('steps back from the confirmation without applying', async () => {
+    renderPanel();
+    await reachPlan();
+    await fireEvent.click(screen.getByTestId('assistant-apply'));
+    await fireEvent.click(screen.getByTestId('assistant-confirm-back'));
+    expect(screen.queryByTestId('assistant-confirm')).toBeNull();
+    expect(applyAssistantPlan).not.toHaveBeenCalled();
+    expect(screen.getByTestId('assistant-apply')).toBeEnabled();
+  });
+
+  it('reloads a build plan after an uncertain apply so it can use its recovery window', async () => {
+    applyAssistantPlan.mockRejectedValueOnce(
+      new ApiError('The build ended without an answer.', { statusCode: 503, reason: 'apply_uncertain' })
+    );
+    loadAssistantPlan.mockResolvedValue(
+      plan({ recovery: true, errors: [{ message: 'Confirm the same build again to get its result.' }] })
+    );
+    renderPanel();
+    await reachPlan();
+    await confirmApply();
+    expect(await screen.findByTestId('assistant-plan-errors')).toHaveTextContent('Confirm the same build again');
+    expect(loadAssistantPlan).toHaveBeenCalledWith(PLAN_ID);
+    expect(screen.getByTestId('assistant-apply')).toBeEnabled();
+    expect(applyAssistantPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not apply an expired plan and says why', async () => {
+    renderPanel();
+    await send();
+    await emit('plan', { plan: plan({ expires_at: new Date(Date.now() - 1000).toISOString(), expires_in: 0 }) });
+    await emit('done', { status: 'succeeded' });
+    await screen.findByTestId('assistant-plan');
+    expect(screen.getByTestId('assistant-plan-expiry')).toHaveTextContent('Expired');
+    expect(screen.getByTestId('assistant-apply')).toBeDisabled();
+  });
+
+  it('counts the plan down and locks it when the time is up', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderPanel();
+    await send();
+    await emit('plan', { plan: plan({ expires_at: new Date(Date.now() + 1300).toISOString(), expires_in: 1 }) });
+    await emit('done', { status: 'succeeded' });
+    const applyButton = await screen.findByTestId('assistant-apply');
+    expect(applyButton).toBeEnabled();
+    await waitFor(() => expect(screen.getByTestId('assistant-plan-expiry')).toHaveTextContent('Expired'), { timeout: 4000 });
+    expect(screen.getByTestId('assistant-apply')).toBeDisabled();
+  });
+
+  it('marks the plan stale after a check and refuses to apply it', async () => {
+    renderPanel();
+    await reachPlan();
+    refreshAssistantPlan.mockResolvedValue(plan({ stale: true, valid: false, errors: [{ message: 'A lab already exists at the requested path.' }] }));
+    await fireEvent.click(screen.getByTestId('assistant-refresh'));
+    await waitFor(() => expect(screen.getByTestId('assistant-plan-expiry')).toHaveTextContent('Stale'));
+    expect(screen.getByTestId('assistant-plan-errors')).toHaveTextContent('A lab already exists at the requested path.');
+    expect(screen.getByTestId('assistant-apply')).toBeDisabled();
+    expect(refreshAssistantPlan).toHaveBeenCalledWith(PLAN_ID);
+  });
+
+  it('shows a refusal from apply and reloads the plan the server now has', async () => {
+    renderPanel();
+    await reachPlan();
+    applyAssistantPlan.mockRejectedValue(new ApiError('The server changed since this plan was reviewed.', { statusCode: 409, reason: 'plan_stale' }));
+    loadAssistantPlan.mockResolvedValue(plan({ stale: true, valid: false, errors: [] }));
+    await fireEvent.click(screen.getByTestId('assistant-apply'));
+    await fireEvent.click(screen.getByTestId('assistant-confirm-apply'));
+    expect(await screen.findByTestId('assistant-apply-error')).toHaveTextContent('Check it again before applying');
+    expect(loadAssistantPlan).toHaveBeenCalledWith(PLAN_ID);
+    await waitFor(() => expect(screen.getByTestId('assistant-apply')).toBeDisabled());
+  });
+
+  it('discards the plan on request and returns focus to the request field', async () => {
+    const panel = renderPanel();
+    await reachPlan();
+    await fireEvent.click(screen.getByTestId('assistant-discard'));
+    expect(discardAssistantPlan).toHaveBeenCalledWith(PLAN_ID);
+    await waitFor(() => expect(screen.queryByTestId('assistant-plan')).toBeNull());
+    expect(panel.onPlan).toHaveBeenLastCalledWith(null);
+    expect(document.activeElement).toBe(screen.getByTestId('assistant-input'));
+  });
+
+  it('asks the canvas to show the plan', async () => {
+    const onShowPlan = vi.fn();
+    renderPanel({ onShowPlan });
+    await reachPlan();
+    await fireEvent.click(screen.getByTestId('assistant-show-plan'));
+    expect(onShowPlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts a new conversation that forgets the old plan', async () => {
+    const panel = renderPanel();
+    await reachPlan();
+    await fireEvent.click(screen.getByTestId('assistant-new'));
+    expect(screen.queryByTestId('assistant-plan')).toBeNull();
+    expect(panel.onPlan).toHaveBeenLastCalledWith(null);
+    expect(window.sessionStorage.getItem(`lab-assistant:conversation:${LAB}`)).toBeNull();
+    typeRequest('Another lab');
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    expect(startAssistantTurn).toHaveBeenLastCalledWith({ message: 'Another lab', conversation_id: null, lab: LAB });
+  });
+
+  it('refuses to send an empty request or one the form cannot submit', async () => {
+    renderPanel();
+    await screen.findByTestId('assistant-provider');
+    typeRequest('   ');
+    expect(screen.getByTestId('assistant-send')).toBeDisabled();
+  });
+});
+
+/** Drive a turn to the point where a layout plan is on review. */
+async function reachLayoutPlan(): Promise<void> {
+  await send('Put R1 at 240,120 and the LAN at 400,400');
+  await emit('message', { message: { id: 'm2', role: 'assistant', text: 'Moved R1 and the LAN.', at: null } });
+  await emit('plan', { plan: layoutPlan() });
+  await emit('done', { status: 'succeeded' });
+  await screen.findByTestId('assistant-plan');
+}
+
+describe('LabAssistant layout plan', () => {
+  it('reviews the moves against the open lab and the revision they were pinned to', async () => {
+    const panel = renderPanel({ labRevision: 4 });
+    await reachLayoutPlan();
+    const section = screen.getByTestId('assistant-plan');
+    expect(section).toHaveAttribute('data-kind', 'layout');
+    expect(section).toHaveTextContent('Proposed layout changes: Existing');
+    expect(screen.getByTestId('assistant-plan-target')).toHaveTextContent('/team/existing.json · reviewed at revision 4');
+    expect(screen.getByTestId('assistant-plan-text')).toHaveTextContent('+ node R1 (id 1) at 240,120');
+    expect(screen.getByTestId('assistant-plan-text')).toHaveAttribute(
+      'aria-label', 'Text diff of the proposed layout changes'
+    );
+    expect(panel.onPlan).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'layout', id: LAYOUT_PLAN_ID }));
+    expect(screen.getByTestId('assistant-apply')).toBeEnabled();
+  });
+
+  it('confirms the exact moves, then applies the stored positions by id without another model call', async () => {
+    applyAssistantPlan.mockResolvedValue(layoutResult(5));
+    const panel = renderPanel({ labRevision: 4 });
+    await reachLayoutPlan();
+    await fireEvent.click(screen.getByTestId('assistant-apply'));
+    expect(screen.getByTestId('assistant-confirm')).toHaveTextContent(
+      'Moves 1 node and 1 network in lab “Existing” (/team/existing.json, revision 4): R1 10,10 → 240,120; “LAN” 150,200 → 400,400.'
+    );
+    expect(applyAssistantPlan).not.toHaveBeenCalled();
+    const confirm = screen.getByTestId('assistant-confirm-apply');
+    expect(confirm).toHaveTextContent('Confirm and move the objects');
+    await fireEvent.click(confirm);
+    expect(applyAssistantPlan).toHaveBeenCalledTimes(1);
+    expect(applyAssistantPlan).toHaveBeenCalledWith(LAYOUT_PLAN_ID);
+    expect(startAssistantTurn).toHaveBeenCalledTimes(1);
+    expect(await screen.findByTestId('assistant-applied')).toHaveTextContent('Layout updated: revision 4 → 5.');
+    expect(screen.getByTestId('assistant-finish')).toHaveTextContent('Done');
+    await fireEvent.click(screen.getByTestId('assistant-finish'));
+    expect(panel.onApplied).toHaveBeenCalledWith(layoutResult(5));
+  });
+
+  it('marks the preview stale as soon as the open lab moves on, until it is checked again', async () => {
+    refreshAssistantPlan.mockResolvedValue(layoutPlan({ lab: { path: '/team/existing.json', name: 'Existing', lab_id: 'x', revision: 5 } }));
+    const view = renderPanel({ labRevision: 4 });
+    await reachLayoutPlan();
+    expect(screen.getByTestId('assistant-apply')).toBeEnabled();
+    expect(screen.queryByTestId('assistant-plan-stale-revision')).toBeNull();
+
+    // Another canvas saves a change: the page reports the lab's new revision.
+    await view.rerender({ props: { labRevision: 5 } });
+    await waitFor(() => expect(screen.getByTestId('assistant-plan-expiry')).toHaveTextContent('Stale'));
+    expect(screen.getByTestId('assistant-plan-stale-revision')).toHaveTextContent('now at revision 5');
+    expect(screen.getByTestId('assistant-apply')).toBeDisabled();
+
+    await fireEvent.click(screen.getByTestId('assistant-refresh'));
+    await waitFor(() => expect(screen.getByTestId('assistant-apply')).toBeEnabled());
+    expect(refreshAssistantPlan).toHaveBeenCalledWith(LAYOUT_PLAN_ID);
+    expect(screen.queryByTestId('assistant-plan-stale-revision')).toBeNull();
+  });
+
+  it('explains a refusal from apply when the lab changed unseen, and keeps the plan for another check', async () => {
+    // The page has not reported a new revision (say, the event stream was
+    // down), so only the server knows the lab moved on.
+    applyAssistantPlan.mockRejectedValue(
+      new ApiError('The lab changed since this plan was reviewed (revision 4 → 6). Check it again before applying.', { statusCode: 409, reason: 'plan_stale' })
+    );
+    loadAssistantPlan.mockResolvedValue(layoutPlan({ stale: true, valid: false }));
+    renderPanel();
+    await reachLayoutPlan();
+    await fireEvent.click(screen.getByTestId('assistant-apply'));
+    await fireEvent.click(screen.getByTestId('assistant-confirm-apply'));
+    expect(await screen.findByTestId('assistant-apply-error')).toHaveTextContent('Check it again before applying');
+    await waitFor(() => expect(screen.getByTestId('assistant-apply')).toBeDisabled());
+    expect(screen.queryByTestId('assistant-applied')).toBeNull();
+  });
+});
+
+async function reachEditPlan(overrides: Parameters<typeof editPlan>[0] = {}): Promise<void> {
+  await send('Add a router and remove R4');
+  await emit('plan', { plan: editPlan(overrides) });
+  await emit('done', { status: 'succeeded' });
+  await screen.findByTestId('assistant-plan');
+}
+
+async function confirmApply(): Promise<void> {
+  await fireEvent.click(screen.getByTestId('assistant-apply'));
+  await fireEvent.click(await screen.findByTestId('assistant-confirm-apply'));
+}
+
+describe('LabAssistant edit plan', () => {
+  it('warns about removals, shows the text diff and applies by id after confirmation', async () => {
+    applyAssistantPlan.mockResolvedValue(editResult());
+    const panel = renderPanel({ labRevision: 4 });
+    await reachEditPlan();
+    const section = screen.getByTestId('assistant-plan');
+    expect(section).toHaveAttribute('data-kind', 'edit');
+    expect(section).toHaveTextContent('Proposed lab changes: Existing');
+    expect(section).toHaveTextContent('reviewed at revision 4');
+    expect(screen.getByTestId('assistant-plan-destructive')).toHaveTextContent('removes objects');
+    expect(screen.getByRole('region', { name: 'Text diff of the proposed lab changes' })).toHaveTextContent(
+      '- node R4'
+    );
+
+    await fireEvent.click(screen.getByTestId('assistant-apply'));
+    expect(await screen.findByTestId('assistant-confirm')).toHaveTextContent('Removes 1 node (R4)');
+    expect(screen.getByTestId('assistant-confirm-apply')).toHaveTextContent('Confirm removal and save changes');
+    expect(applyAssistantPlan).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByTestId('assistant-confirm-apply'));
+    await waitFor(() => expect(screen.getByTestId('assistant-applied')).toHaveTextContent('Lab updated: revision 4 → 5.'));
+    expect(applyAssistantPlan).toHaveBeenCalledWith(EDIT_PLAN_ID);
+    await fireEvent.click(screen.getByTestId('assistant-finish'));
+    expect(panel.onApplied).toHaveBeenCalledWith(editResult());
+  });
+
+  it('keeps a plan with an unknown outcome confirmable after the lab revision moved', async () => {
+    applyAssistantPlan.mockRejectedValueOnce(new ApiError('The save ended without an answer.', { statusCode: 503, reason: 'apply_uncertain' }));
+    applyAssistantPlan.mockResolvedValueOnce(editResult(true));
+    loadAssistantPlan.mockResolvedValue(
+      editPlan({ recovery: true, errors: [{ message: 'Apply the same plan again to get its result.' }] })
+    );
+    const view = renderPanel({ labRevision: 4 });
+    await reachEditPlan();
+    await confirmApply();
+    expect(await screen.findByTestId('assistant-plan-errors')).toHaveTextContent('Apply the same plan again');
+    await view.rerender({ labRevision: 5 });
+    expect(screen.queryByTestId('assistant-plan-stale-revision')).toBeNull();
+    expect(screen.getByTestId('assistant-apply')).toBeEnabled();
+    await confirmApply();
+    await waitFor(() =>
+      expect(screen.getByTestId('assistant-applied')).toHaveTextContent('already saved by an earlier confirmation')
+    );
+  });
+
+  it('reads the stored result when the reply to a saved edit was lost', async () => {
+    applyAssistantPlan.mockRejectedValueOnce(new Error('Unable to reach the API.'));
+    applyAssistantPlan.mockResolvedValueOnce(editResult(true));
+    loadAssistantPlan.mockResolvedValue(editPlan({ status: 'applied', valid: false }));
+    renderPanel({ labRevision: 4 });
+    await reachEditPlan();
+    await confirmApply();
+    await waitFor(() => expect(screen.getByTestId('assistant-applied')).toHaveTextContent('revision 4 → 5'));
+    expect(screen.queryByTestId('assistant-apply-error')).toBeNull();
+    expect(applyAssistantPlan).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the plan on screen when the server cannot be reached at all', async () => {
+    applyAssistantPlan.mockRejectedValue(new Error('Unable to reach the API.'));
+    loadAssistantPlan.mockRejectedValue(new Error('Unable to reach the API.'));
+    renderPanel({ labRevision: 4 });
+    await reachEditPlan();
+    await confirmApply();
+    expect(await screen.findByTestId('assistant-apply-error')).toHaveTextContent('Unable to reach the API.');
+    expect(screen.getByTestId('assistant-apply')).toBeEnabled();
+  });
+});

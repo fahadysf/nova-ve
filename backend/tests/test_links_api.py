@@ -266,10 +266,12 @@ async def test_create_link_idempotency_key_replay(
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         resp1 = await c.post(f"/api/labs/{lab_name}/links", json=body, headers=headers)
         resp2 = await c.post(f"/api/labs/{lab_name}/links", json=body, headers=headers)
+        reused = await c.post(f"/api/labs/{lab_name}/links", json={**body, "style_override": "straight"}, headers=headers)
 
     assert resp1.status_code == 201
     assert resp2.status_code == 200
     assert resp1.json()["link"]["id"] == resp2.json()["link"]["id"]
+    assert reused.status_code == 409 and reused.json()["reason"] == "idempotency_conflict"
 
     saved = json.loads((patched_route_settings.LABS_DIR / lab_name).read_text())
     assert len(saved["links"]) == 1

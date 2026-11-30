@@ -1,0 +1,217 @@
+"""Lab assistant (#438): opt-in assistant beside the canvas.
+
+The HTTP surface is thin on purpose. Every rule lives in
+:mod:`app.services.lab_assistant`: one model call per turn; a design validated
+by the #439 build operation, positions checked against the open lab's identity
+and revision, or an edit batch drafted by the shared edit operation, before they
+become a plan; and an apply that replays the stored plan through the canonical
+operation with no model call.
+
+Request bodies never carry a model endpoint, a design or positions to apply.
+The endpoint comes from server settings only, and an apply names a plan by id.
+"""
+
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Path, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.dependencies import get_current_user
+from app.openapi import COMMON_RESPONSES
+from app.schemas.user import UserRead
+from app.services import lab_assistant_model as model
+from app.services.lab_assistant import AssistantRefusal, lab_assistant
+
+router = APIRouter(prefix="/api/lab-assistant", tags=["labs"], responses=COMMON_RESPONSES)
+
+_ID = Path(min_length=1, max_length=64, pattern=r"^[0-9a-f]+$")
+SSE_HEADERS = {"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"}
+
+
+class TurnRequest(BaseModel):
+    """One user message. ``lab`` is the lab the assistant is open in, if any."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1, max_length=model.MAX_REQUEST_CHARS * 10)
+    conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
+    lab: str | None = Field(default=None, max_length=1024)
+
+
+def _credential(request: Request) -> Any:
+    """A personal access token in use, if any: the build operation rechecks it."""
+    return getattr(request.state, "api_token", None)
+
+
+def _ok(status: int, data: Any, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"code": status, "status": "success", "message": message, "data": data})
+
+
+def _failure(status: int, reason: str, message: str, **extra: Any) -> JSONResponse:
+    return JSONResponse(
+        status_code=status, content={"code": status, "status": "fail", "message": message, "reason": reason, **extra}
+    )
+
+
+def _refusal(exc: AssistantRefusal) -> JSONResponse:
+    return _failure(exc.status, exc.reason, exc.message)
+
+
+@router.get("/status", summary="Lab assistant availability, model endpoint and usage")
+async def assistant_status(
+    request: Request,
+    lab: str | None = None,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """What the user should know before sending anything: whether the assistant is on, where the request will go and how much of today's usage remains."""
+    try:
+        data = await lab_assistant.status(current_user, lab, _credential(request))
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Lab assistant status.")
+
+
+@router.post("/turns", status_code=202, summary="Start one assistant turn")
+async def start_turn(
+    body: TurnRequest,
+    request: Request,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Ask the configured model once. Progress and the result arrive on the turn's event stream; planning never changes a lab."""
+    try:
+        data = await lab_assistant.start_turn(
+            current_user, body.message, conversation_id=body.conversation_id or None, lab=body.lab, credential=_credential(request)
+        )
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return JSONResponse(status_code=202, content={"code": 202, "status": "success", "message": "Request started.", "data": data})
+
+
+@router.get("/turns/{turn_id}/events", summary="Server-sent progress of one assistant turn")
+async def turn_events(
+    turn_id: Annotated[str, _ID],
+    request: Request,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Replays from ``Last-Event-ID`` and ends after the turn's ``done`` event. A client that missed more than the retained journal first receives a ``reset`` snapshot."""
+    stream = lab_assistant.events(current_user, turn_id, request.headers.get("last-event-id"))
+    try:
+        first = await anext(stream)
+    except StopAsyncIteration:
+        first = None
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+
+    async def body():
+        if first is not None:
+            yield first
+        async for chunk in stream:
+            yield chunk
+
+    return StreamingResponse(body(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@router.post("/turns/{turn_id}/cancel", summary="Cancel a running assistant turn")
+async def cancel_turn(
+    turn_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Stops the model request; its usage is settled to an estimate. Safe to repeat."""
+    try:
+        data = await lab_assistant.cancel_turn(current_user, turn_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Request cancelled.")
+
+
+@router.get("/turns/{turn_id}", summary="Snapshot of one assistant turn")
+async def get_turn(
+    turn_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """The turn's state, reply, plan or design error and usage — for a client that cannot follow the event stream."""
+    try:
+        data = lab_assistant.turn(current_user, turn_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Request loaded.")
+
+
+@router.get("/conversations/{conversation_id}", summary="One assistant conversation")
+async def get_conversation(
+    conversation_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Messages so far, the plan awaiting review and whether a turn is still running."""
+    try:
+        data = lab_assistant.conversation(current_user, conversation_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Conversation loaded.")
+
+
+@router.get("/plans/{plan_id}", summary="The stored plan awaiting review")
+async def get_plan(
+    plan_id: Annotated[str, _ID],
+    request: Request,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """The exact plan and its normalized diff: the design and topology a build would create, the before/after of every move, or the objects an edit adds and renames. A plan for the open lab is compared with the lab's current revision on every read."""
+    try:
+        data = await lab_assistant.plan(current_user, plan_id, _credential(request))
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Plan loaded.")
+
+
+@router.post("/plans/{plan_id}/refresh", summary="Check the stored plan against the server again")
+async def refresh_plan(
+    plan_id: Annotated[str, _ID],
+    request: Request,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """A build plan is validated again. A layout or edit plan is reviewed again at the lab's current revision, when the stored changes still apply; otherwise it is marked stale with the reason."""
+    try:
+        data = await lab_assistant.refresh_plan(current_user, plan_id, _credential(request))
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Plan checked.")
+
+
+@router.post("/plans/{plan_id}/apply", summary="Apply a reviewed plan")
+async def apply_plan(
+    plan_id: Annotated[str, _ID],
+    request: Request,
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Applies the stored plan once, exactly as reviewed. The body is empty: the content comes from the plan. A build creates the lab through the same operation as `POST /api/labs/build?mode=apply`, nodes stopped; a layout moves existing objects through the same operation as `PUT /api/labs/{lab}/layout`, with the reviewed revision as `If-Match`, so a concurrent edit refuses it (`plan_stale`); an edit sends the stored batch through the same operation as `POST /api/labs/{lab}/edits?mode=apply`, bound to the reviewed lab and revision and keyed by the plan. A repeated call returns the stored outcome. An edit that failed without saving, or ended without an answer (`apply_uncertain`), stays confirmable."""
+    try:
+        status, payload = await lab_assistant.apply_plan(current_user, plan_id, request=request, db=db)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    if status >= 400:
+        return JSONResponse(status_code=status, content={**payload, "code": status, "status": "fail"})
+    kind = payload.get("kind")
+    message = {
+        "build": "Lab created." if status == 201 else "Plan already applied.",
+        "layout": "Layout updated." if not payload.get("replayed") else "Plan already applied.",
+        "edit": "Lab updated." if not payload.get("replayed") else "Plan already applied.",
+    }.get(kind, "Plan applied.")
+    return _ok(status, payload, message)
+
+
+@router.delete("/plans/{plan_id}", summary="Discard a plan")
+async def discard_plan(
+    plan_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Drops the proposal; nothing was changed by planning."""
+    try:
+        data = await lab_assistant.discard_plan(current_user, plan_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Plan discarded.")

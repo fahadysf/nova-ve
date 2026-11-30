@@ -3,6 +3,7 @@
 Reference-style pages — flat lists, tables, definitions.
 
 - [Full-lab build API](lab-build-api.md)
+- [MCP and the lab assistant](mcp.md)
 - [CLI — `import-eveng-templates`](cli-import-eveng.md)
 - [Filesystem layout](filesystem.md)
 - [Glossary](glossary.md)

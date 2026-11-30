@@ -24,6 +24,10 @@ from __future__ import annotations
 import contextvars
 import ipaddress
 from typing import Any, Mapping, Optional
+from uuid import uuid4
+
+CREDENTIAL_SCOPE_KEY = "nova_ve_credential"
+_CORRELATION_SCOPE_KEY = "nova_ve_correlation"
 
 _current_scope: "contextvars.ContextVar[Optional[Mapping[str, Any]]]" = contextvars.ContextVar(
     "nova_ve_request_scope", default=None
@@ -40,6 +44,9 @@ class RequestContextMiddleware:
         if scope.get("type") not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
+        # Nested ASGI dispatch (e.g. MCP to REST) runs in the same process
+        # and inherits this context. Wire headers never select this ID.
+        scope[_CORRELATION_SCOPE_KEY] = correlation_id() or uuid4().hex
         token = _current_scope.set(scope)
         try:
             await self.app(scope, receive, send)
@@ -50,6 +57,17 @@ class RequestContextMiddleware:
 def current_scope() -> Optional[Mapping[str, Any]]:
     """The ASGI scope of the request being handled, or ``None`` off-request."""
     return _current_scope.get()
+
+
+def correlation_id() -> str | None:
+    scope = current_scope()
+    return scope.get(_CORRELATION_SCOPE_KEY) if scope else None
+
+
+def current_credential() -> str | None:
+    """Return the accepted token's public prefix for this request."""
+    scope = current_scope()
+    return scope.get(CREDENTIAL_SCOPE_KEY) if scope else None
 
 
 def _is_loopback(value: str) -> bool:

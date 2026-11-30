@@ -40,7 +40,7 @@ LEGACY_SCHEMA_ERROR = "Lab uses legacy schema; run scripts/migrate_lab_v1_to_v2.
 
 # ``meta`` keys recording the highest id handed out of each kind (#332).
 # Internal: never returned to clients.
-HIGH_WATER_FIELDS = ("last_node_id", "last_network_id", "last_link_id")
+HIGH_WATER_FIELDS = ("last_node_id", "last_network_id", "last_link_id", "last_annotation_id")
 
 # Fields that read_lab_json_static synthesises into the in-memory dict so that
 # legacy router code keeps working. They MUST be stripped before persisting.

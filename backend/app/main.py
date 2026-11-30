@@ -10,18 +10,26 @@ from fastapi.responses import JSONResponse
 from app.services.lab_paths import iter_lab_json_files
 from app.services.cluster.protocol import RELEASE_VERSION, ClusterError
 from app.routers import (
+    api_tokens,
     auth,
     capture,
     cluster,
     docker_images,
     dynamips,
     folders,
+    lab_assistant,
     lab_build,
+    lab_console_automation,
+    lab_edits,
+    lab_link_runtime,
+    lab_operations,
+    lab_startup_config,
     labs,
     library,
     links,
     listing,
     manage,
+    mcp_endpoint,
     networks,
     recordings,
     snippet_library,
@@ -81,6 +89,21 @@ app = FastAPI(
     },
 )
 
+class McpCorsMiddleware:
+    """Allow configured browser clients only on the token-only MCP endpoint."""
+
+    def __init__(self, app, *, origins):
+        self.app = app
+        self.mcp = CORSMiddleware(
+            app, allow_origins=[origin for origin in origins if origin not in {"*", "null"}],
+            allow_methods=["POST"], allow_headers=["*"], allow_credentials=False,
+        )
+
+    async def __call__(self, scope, receive, send):
+        handler = self.mcp if scope.get("type") == "http" and scope.get("path") == "/mcp" else self.app
+        await handler(scope, receive, send)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://localhost:4173"],
@@ -88,10 +111,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(McpCorsMiddleware, origins=settings.MCP_ALLOWED_ORIGINS)
 # #297: expose the request scope (client address) to the audit writer.
 app.add_middleware(RequestContextMiddleware)
 
 app.include_router(auth.router)
+app.include_router(api_tokens.router)
+app.include_router(mcp_endpoint.router)
 app.include_router(cluster.router)
 # #436: the capture suffix route must precede the labs catch-all.
 app.include_router(capture.router)
@@ -103,12 +129,18 @@ app.include_router(folders.router)
 # The shadowed labs.py handlers set include_in_schema=False, so the generated
 # spec documents the handlers that actually run.
 app.include_router(links.router)
+app.include_router(lab_link_runtime.router)
 app.include_router(networks.router)
 # #291: /recordings suffix routes must precede the labs catch-all.
 app.include_router(recordings.router)
 # #429: same for /snippets (eligible, preview, runs) before the labs catch-all.
 app.include_router(snippets.router)
+app.include_router(lab_assistant.router)
 app.include_router(lab_build.router)
+app.include_router(lab_console_automation.router)
+app.include_router(lab_edits.router)
+app.include_router(lab_operations.history_router)
+app.include_router(lab_startup_config.router)
 app.include_router(labs.router)
 app.include_router(listing.router)
 # #429: the snippet definition library (/api/library/snippets) precedes the
@@ -290,13 +322,24 @@ async def start_cluster():
     cluster_service.start_background()
 
 
+@app.on_event("startup")
+async def recover_lifecycle_operations():
+    from app.services.lifecycle_operations import service
+
+    await service.recover()
+
+
 @app.on_event("shutdown")
 async def shutdown():
     from app.services.console_recording import get_console_recorder
     from app.services.console_snippets import get_snippet_runner
 
     from app.services.cluster.service import cluster_service
+    from app.services.lifecycle_operations import service as lifecycle_operations
+    from app.services.lab_startup_config import get_startup_config
 
+    await lifecycle_operations.shutdown()
+    await get_startup_config().wait_for_saves(timeout=15)
     await cluster_service.stop_background()
     await labs.node_catalog_service.close()
     retention_task = getattr(app.state, "recording_retention_task", None)

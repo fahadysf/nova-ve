@@ -32,6 +32,10 @@ export default defineConfig({
 				changeOrigin: true,
 				ws: true,
 			},
+			'^/mcp(?:[?].*)?$': {
+				target: process.env.NOVA_VE_BACKEND_ORIGIN || 'http://127.0.0.1:8000',
+				changeOrigin: true,
+			},
 			// Root-level version routes (#457): served by the backend at the origin root.
 			'/VERSION': {
 				target: process.env.NOVA_VE_BACKEND_ORIGIN || 'http://127.0.0.1:8000',

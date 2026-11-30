@@ -3076,6 +3076,9 @@ class NodeRuntimeService:
         # down. This makes the e1000 ↔ TAP peer permanent so "connect" is a
         # host-only op (no QMP netdev swap needed).
         provisioned_taps: list[str] = []
+        # #438: a TAP found already present survived an earlier run and may
+        # still carry the shaping of a link that is gone since.
+        reused_taps: set[int] = set()
         try:
             tap_names: dict[int, str] = {}
             for index in range(ethernet_count):
@@ -3085,6 +3088,8 @@ class NodeRuntimeService:
                 if not host_net.tap_exists(tap):
                     host_net.tap_add(tap)
                     provisioned_taps.append(tap)
+                else:
+                    reused_taps.add(index)
                 tap_names[index] = tap
                 if index in attachment_by_index:
                     attachment = attachment_by_index[index]
@@ -3110,6 +3115,16 @@ class NodeRuntimeService:
                 host_net.try_link_del(tap)
             raise
 
+        # #438: give every TAP the shaping its link's control record asks for,
+        # before the guest can send. Best-effort: a host that cannot shape
+        # still starts the node, and the saved settings are retried by the
+        # next reconcile pass.
+        from app.services import lab_link_runtime
+
+        shaped_taps = lab_link_runtime.converge_at_start(
+            lab_data, lab_id, node_id, tap_names, reused_taps
+        )
+
         cmd = self._build_qemu_base_cmd(
             node=node,
             extras=extras,
@@ -3123,12 +3138,16 @@ class NodeRuntimeService:
             second_console_mode=second_console_mode,
             second_console_port=second_console_port,
         )
-        # Compute unconnected indices for post-spawn QMP set_link calls.
-        # Issue #174: every non-uplink iface now has a TAP, so distinguish by
-        # the attachment map (declared link to a network) — not by tap_names.
+        # Compute the NIC indices whose guest carrier starts OFF for the
+        # post-spawn QMP set_link calls. Issue #174: every non-uplink iface
+        # has a TAP, so distinguish by the attachment map (declared link to a
+        # network) — not by tap_names. #438: a connected NIC whose link
+        # control holds its carrier down starts off as well.
+        held_down = lab_link_runtime.held_down_interfaces(lab_data, node_id)
         unconnected_nic_indices = [
             i for i in range(ethernet_count)
-            if i not in attachment_by_index and not self._interface_uplink(node_interfaces, i)
+            if not self._interface_uplink(node_interfaces, i)
+            and (i not in attachment_by_index or i in held_down)
         ]
         # US-301: in-flight slot reservations for hot-plug race-window only
         # (between slot-pick and device_add visibility in query-pci).
@@ -3230,6 +3249,8 @@ class NodeRuntimeService:
             "boot_ethernet": ethernet_count,
             "hotplug_capable": hotplug_capable,
             "allocated_slots": allocated_slots,
+            # #438: TAPs left with a netem qdisc, so a later attach clears it.
+            "shaped_taps": shaped_taps,
             # Issue #174: stop-time sweep needs every boot TAP, even those
             # we did not create this start (e.g. orphans recovered from a
             # prior run). ``tap_names.values()`` contains all of them;
@@ -4733,6 +4754,14 @@ class NodeRuntimeService:
                 host_net.link_master_any(tap, bridge, driver=runtime_driver)
                 bridge_attached = True
                 host_net.link_up(tap)
+                if not tap_provisioned:
+                    # #438: a boot TAP outlives its links. One this backend
+                    # shaped for a link that is gone since is cleaned here.
+                    from app.services import lab_link_runtime
+
+                    lab_link_runtime.clear_stale_shaping(
+                        self, runtime, lab_id, int(node_id), int(interface_index)
+                    )
 
                 # Drive guest-visible carrier UP. Best-effort — errors
                 # surface via the reconciler instead of the attach call.
@@ -5724,6 +5753,10 @@ class NodeRuntimeService:
         """Body of :meth:`reconcile_qemu_node_links`. Caller holds the
         per-(lab, node) node-scoped mutex (issue #175 C1).
         """
+        # #438: the links' control records shape each TAP and may hold a
+        # carrier down; the reconciler converges to them like to the links.
+        from app.services import lab_link_runtime
+
         runtime = self._runtime_record(lab_id, node_id)
         if runtime is None or runtime.get("kind") != "qemu":
             return {"node_id": node_id, "applied": [], "pinned_down": [], "removed": [], "warnings": [], "skipped_hotplug": []}
@@ -5773,6 +5806,8 @@ class NodeRuntimeService:
                 rt = net.get("runtime") or {}
                 if isinstance(rt.get("bridge_name"), str) and rt["bridge_name"]:
                     bridge = rt["bridge_name"]
+                # #438: a link's control record may hold this carrier down.
+                control = lab_link_runtime.saved_control(link)
                 expected[idx] = {
                     "interface_index": idx,
                     "network_id": network_id,
@@ -5780,6 +5815,8 @@ class NodeRuntimeService:
                     "driver": rt.get("driver"),
                     "tap_name": host_net.tap_name(lab_id, node_id, idx),
                     "attach_generation": int(attach_gen) if attach_gen else 1,
+                    "up": True if control is None else control.up,
+                    "control": control,
                 }
 
         applied: list[dict] = []
@@ -5824,19 +5861,26 @@ class NodeRuntimeService:
                         host_net.link_master_any(tap, bridge, driver=want.get("driver"))
                     if not admin_up:
                         host_net.link_up(tap)
+                # #438: converge the link's saved shaping onto the TAP. One
+                # that was just attached again may carry the shaping of a
+                # link deleted while the node kept running.
+                lab_link_runtime.shape_tap(
+                    self, runtime, lab_id, node_id, idx, want.get("control"),
+                    force=not batch_host and exists and master != bridge,
+                )
                 if socket_path:
                     try:
                         self._qmp_command(
-                            socket_path, "set_link", {"name": f"net{idx}", "up": True}
+                            socket_path, "set_link", {"name": f"net{idx}", "up": want["up"]}
                         )
                     except Exception:  # noqa: BLE001 — best-effort
                         _logger.debug(
-                            "reconciler: set_link(net%d, up=True) failed for node=%s (best-effort)",
-                            idx, node_id,
+                            "reconciler: set_link(net%d, up=%s) failed for node=%s (best-effort)",
+                            idx, want["up"], node_id,
                         )
                         warnings.append({
                             "interface_index": idx,
-                            "reason": "set_link up=True failed (best-effort)",
+                            "reason": f"set_link up={want['up']} failed (best-effort)",
                         })
             except host_net.HostNetError as exc:
                 warnings.append({"interface_index": idx, "reason": str(exc)})

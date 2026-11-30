@@ -12,14 +12,18 @@ from fastapi.responses import JSONResponse
 
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
+from app.request_context import current_credential
 from app.routers.labs import LAB_ACCESS
+from app.schemas.lab_operations import LAB_IDENTITY_REASON, ExpectedLabId
 from app.schemas.user import UserRead
 from app.services import audit_service, host_net
 from app.services.lab_service import LEGACY_SCHEMA_ERROR, LabIdExhaustedError, LabService
 from app.services.link_service import (
     DuplicateLinkError,
     InterfaceAlreadyAttachedError,
+    LabIdentityChanged,
     LinkContentionError,
+    LinkRetryConflict,
     link_service,
 )
 from app.services.node_runtime_service import NodeRuntimeError
@@ -35,6 +39,12 @@ def _legacy_schema_response(lab_path: str) -> dict:
         "message": LEGACY_SCHEMA_ERROR,
         "lab_path": lab_path,
     }
+
+
+def _identity_refusal(exc: LabIdentityChanged) -> JSONResponse:
+    return JSONResponse(status_code=412, content={
+        "code": 412, "status": "fail", "reason": LAB_IDENTITY_REASON, "message": str(exc),
+    })
 
 
 def _read_lab_or_error(lab_path: str):
@@ -83,6 +93,7 @@ async def create_link(
     body: Dict[str, Any] = Body(...),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     current_user: UserRead = Depends(get_current_user),
+    expected_lab_id: ExpectedLabId = None,
 ):
     data, err = _read_lab_or_error(lab_path)
     if err is not None:
@@ -108,7 +119,15 @@ async def create_link(
             to_endpoint,
             style_override=style_override,
             idempotency_key=idempotency_key,
+            actor=f"{current_user.username}:{current_credential() or ''}",
+            expected_lab_id=expected_lab_id,
         )
+    except LabIdentityChanged as exc:
+        return _identity_refusal(exc)
+    except LinkRetryConflict as exc:
+        return JSONResponse(status_code=409, content={
+            "code": 409, "status": "fail", "reason": "idempotency_conflict", "message": str(exc),
+        })
     except DuplicateLinkError as exc:
         return JSONResponse(
             status_code=409,
@@ -214,6 +233,7 @@ async def delete_link(
     lab_path: str,
     link_id: str,
     current_user: UserRead = Depends(get_current_user),
+    expected_lab_id: ExpectedLabId = None,
 ):
     data, err = _read_lab_or_error(lab_path)
     if err is not None:
@@ -224,7 +244,9 @@ async def delete_link(
     existed = any(str(l.get("id")) == str(link_id) for l in pre_links)
 
     try:
-        await link_service.delete_link(lab_path, link_id)
+        await link_service.delete_link(lab_path, link_id, expected_lab_id=expected_lab_id)
+    except LabIdentityChanged as exc:
+        return _identity_refusal(exc)
     except LinkContentionError as exc:
         # US-303 codex iter1 MEDIUM: bounded mutex wait expired.
         return JSONResponse(

@@ -39,7 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.config import get_settings
 from app.models.audit import AuditLog
-from app.request_context import client_ip
+from app.request_context import client_ip, correlation_id, current_credential
 
 _logger = logging.getLogger(__name__)
 
@@ -138,19 +138,20 @@ def _redact(value: Any) -> Any:
     return value
 
 
-def _serialize_detail(detail: Optional[dict[str, Any]]) -> Optional[str]:
-    if not detail:
+def _serialize_detail(detail: Optional[dict[str, Any]], context: dict[str, Any] | None = None) -> Optional[str]:
+    context = context or {}
+    if not detail and not context:
         return None
     try:
-        text = json.dumps(_redact(detail), default=str)
+        text = json.dumps({**_redact(detail or {}), **context}, default=str)
     except (TypeError, ValueError):
-        return json.dumps({"unserializable": True})
+        return json.dumps({"unserializable": True, **context})
     if len(text) > _MAX_DETAIL_CHARS:
-        return json.dumps({"truncated": True, "keys": sorted(str(k) for k in detail)[:50]})
+        return json.dumps({"truncated": True, "keys": sorted(str(k) for k in detail or {})[:50], **context})
     return text
 
 
-def _to_row(entry: AuditEvent, *, created_at: int, ip: Optional[str]) -> AuditLog:
+def _to_row(entry: AuditEvent, *, created_at: int, ip: Optional[str], context: dict | None = None) -> AuditLog:
     """Build the ORM row for ``entry``. Raises ``ValueError`` on a malformed
     event name — a programming error that must surface in tests, not be
     swallowed by the writer's best-effort handling."""
@@ -172,7 +173,7 @@ def _to_row(entry: AuditEvent, *, created_at: int, ip: Optional[str]) -> AuditLo
         lab_path=_clean(entry.lab_path, _LAB_PATH_MAX_CHARS),
         lab_name=_clean(entry.lab_name, _MAX_LEN["lab_name"]),
         ip=_clean(ip, _MAX_LEN["ip"]),
-        detail=_serialize_detail(entry.detail),
+        detail=_serialize_detail(entry.detail, context),
     )
 
 
@@ -182,8 +183,12 @@ async def record_batch(entries: Sequence[AuditEvent]) -> None:
         return
     created_at = int(time.time())
     ip = client_ip()
+    context = {
+        key: value for key, value in (("credential_id", current_credential()), ("correlation_id", correlation_id()))
+        if value is not None
+    }
     # Row construction stays outside the guard on purpose (see _to_row).
-    rows = [_to_row(entry, created_at=created_at, ip=ip) for entry in entries]
+    rows = [_to_row(entry, created_at=created_at, ip=ip, context=context) for entry in entries]
     try:
         async with async_session_maker() as session:
             session.add_all(rows)
