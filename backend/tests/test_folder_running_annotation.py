@@ -61,6 +61,46 @@ def _registry_reports(monkeypatch, running: dict[str, int]) -> None:
     monkeypatch.setattr(NodeRuntimeService, "running_nodes_by_lab", lambda self: dict(running))
 
 
+def _resources_report(monkeypatch, totals: dict[str, dict]) -> None:
+    """The #468 metrics cache already knows the per-lab sums (#477)."""
+    monkeypatch.setattr(NodeRuntimeService, "__init__", lambda self: None)
+    monkeypatch.setattr(NodeRuntimeService, "resources_by_lab", lambda self: dict(totals))
+
+
+def test_resources_sums_come_from_the_metrics_cache(labs, monkeypatch):
+    _lab(labs, "tracked.json", "id-tracked")
+    _lab(labs, "idle.json", "id-idle")
+    _resources_report(
+        monkeypatch,
+        {"id-tracked": {"cpu_usage": 275, "ram_usage": 6 * 2**30, "disk_usage": 11 * 2**30}},
+    )
+    listed = _scan()
+
+    FolderService.annotate_resources(listed, {"/tracked.json": "id-tracked", "/idle.json": "id-idle"})
+
+    assert {lab["path"]: lab["resources"] for lab in listed} == {
+        "/tracked.json": {"cpu_usage": 275, "ram_usage": 6 * 2**30, "disk_usage": 11 * 2**30},
+        "/idle.json": {"cpu_usage": 0, "ram_usage": 0, "disk_usage": 0},
+    }
+
+
+def test_resources_fallback_resolves_untracked_labs_from_files(labs, monkeypatch):
+    _lab(labs, "alpha.json", "id-alpha")
+    _lab(labs, "imported.json", "id-imported")
+    _resources_report(monkeypatch, {"id-imported": {"cpu_usage": 42, "ram_usage": 1024, "disk_usage": 2048}})
+    reads = _track_lab_file_reads(monkeypatch)
+    listed = _scan()
+
+    FolderService.annotate_resources(listed, {})
+
+    assert listed[0]["path"] == "/alpha.json"
+    assert listed[0]["resources"] == {"cpu_usage": 0, "ram_usage": 0, "disk_usage": 0}
+    assert listed[1]["path"] == "/imported.json"
+    assert listed[1]["resources"] == {"cpu_usage": 42, "ram_usage": 1024, "disk_usage": 2048}
+    # The scan stops once every lab with running nodes is accounted for.
+    assert reads == [labs / "alpha.json", labs / "imported.json"]
+
+
 def _track_lab_file_reads(monkeypatch) -> list[Path]:
     reads: list[Path] = []
     real_read_text = Path.read_text
@@ -244,6 +284,15 @@ def listing(labs, monkeypatch):
     _registry_reports(
         monkeypatch, {"id-tracked": 5, "id-imported": 1, "id-own": 2, "id-team": 9}
     )
+    _resources_report(
+        monkeypatch,
+        {
+            "id-tracked": {"cpu_usage": 275, "ram_usage": 6 * 2**30, "disk_usage": 11 * 2**30},
+            "id-imported": {"cpu_usage": 42, "ram_usage": 1024, "disk_usage": 2048},
+            "id-own": {"cpu_usage": 90, "ram_usage": 2 * 2**30, "disk_usage": 3 * 2**30},
+            "id-team": {"cpu_usage": 610, "ram_usage": 20 * 2**30, "disk_usage": 40 * 2**30},
+        },
+    )
     app.dependency_overrides[get_db] = lambda: None
     yield
     app.dependency_overrides.clear()
@@ -265,6 +314,23 @@ async def test_root_listing_carries_nodes_running_for_every_lab(listing, monkeyp
         "/idle.json": 0,
         "/imported.json": 1,
         "/tracked.json": 5,
+    }
+
+
+@pytest.mark.asyncio
+async def test_root_listing_carries_resources_totals(listing, monkeypatch):
+    """#477: every listed lab row carries summed cpu/ram/disk for its running
+    nodes (bytes for memory/disk), straight from the metrics cache."""
+    app.dependency_overrides[get_current_user] = _admin
+
+    data = await _get("/api/folders/")
+
+    assert {lab["path"]: lab["resources"] for lab in data["labs"]} == {
+        "/Shared/team.json": {"cpu_usage": 610, "ram_usage": 20 * 2**30, "disk_usage": 40 * 2**30},
+        "/alice/own.json": {"cpu_usage": 90, "ram_usage": 2 * 2**30, "disk_usage": 3 * 2**30},
+        "/idle.json": {"cpu_usage": 0, "ram_usage": 0, "disk_usage": 0},
+        "/imported.json": {"cpu_usage": 42, "ram_usage": 1024, "disk_usage": 2048},
+        "/tracked.json": {"cpu_usage": 275, "ram_usage": 6 * 2**30, "disk_usage": 11 * 2**30},
     }
 
 

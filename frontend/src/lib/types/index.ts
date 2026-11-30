@@ -459,6 +459,8 @@ export interface LabListItem {
   owner?: string;
   /** Live nodes in this lab, from the runtime registry (#365). */
   nodes_running?: number;
+  /** #477 — cpu/ram/disk summed over the lab's running nodes (%, bytes, bytes). */
+  resources?: { cpu_usage: number; ram_usage: number; disk_usage: number };
 }
 
 export interface FolderListing {

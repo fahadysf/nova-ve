@@ -213,6 +213,43 @@ class FolderService:
             lab["nodes_running"] = resolved.get(lab["path"], 0)
 
     @staticmethod
+    def annotate_resources(labs: list[dict], lab_ids: dict[str, str]) -> None:
+        """Attach ``resources`` totals to every listed lab (#477).
+
+        Sums come straight from the #468 metrics cache — no lab file is
+        parsed unless a lab with running nodes has no DB row mapping its
+        id to a path (same fallback shape as :meth:`annotate_running`).
+        Labs with nothing running get all-zero totals; the UI renders an
+        em-dash for those.
+        """
+        from app.services.lab_service import _lab_file_path
+        from app.services.node_runtime_service import NodeRuntimeService
+
+        totals = NodeRuntimeService().resources_by_lab()
+        resolved: dict[str, dict[str, int]] = {}
+        for lab in labs:
+            bucket = totals.pop(lab_ids.get(lab["path"]), None)
+            if bucket:
+                resolved[lab["path"]] = bucket
+        if totals:
+            for lab in labs:
+                if lab["path"] in lab_ids:
+                    continue
+                try:
+                    data = json.loads(_lab_file_path(lab["path"]).read_text())
+                except (OSError, ValueError):
+                    continue
+                lab_id = str(data.get("id", "")).strip() if isinstance(data, dict) else ""
+                bucket = totals.pop(lab_id, None)
+                if bucket:
+                    resolved[lab["path"]] = bucket
+                if not totals:
+                    break
+        zero = {"cpu_usage": 0, "ram_usage": 0, "disk_usage": 0}
+        for lab in labs:
+            lab["resources"] = resolved.get(lab["path"], dict(zero))
+
+    @staticmethod
     def create_folder(folder_path: str) -> Path:
         """Create a new folder."""
         with folder_namespace_lock(_labs_dir(), shared=True):

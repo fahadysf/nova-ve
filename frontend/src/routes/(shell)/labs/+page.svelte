@@ -7,7 +7,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { FileText, Folder, FolderPlus, FilePlus, ChevronUp, Users, Shield } from 'lucide-svelte';
+  import { Cpu, FileText, Folder, FolderPlus, FilePlus, ChevronUp, HardDrive, MemoryStick, Users, Shield } from 'lucide-svelte';
   import { apiGetData, apiRequest, ApiError, moveLab } from '$lib/api';
   import { authStore } from '$lib/stores/auth';
   import { toastStore } from '$lib/stores/toasts';
@@ -86,6 +86,16 @@
     if (next.has(path)) next.delete(path);
     else next.add(path);
     expanded = next;
+  }
+
+  // #477 — per-lab resource totals: summed over the lab's running nodes by
+  // the backend metrics poller, refreshed with the folder listing.
+  function fmtCpuSum(value: number | undefined): string {
+    return `${Number(value ?? 0).toFixed(0)}%`;
+  }
+
+  function fmtGb(bytes: number | undefined): string {
+    return `${(Number(bytes ?? 0) / 1024 ** 3).toFixed(1)} GB`;
   }
 
   function openLab(lab: LabListItem) {
@@ -276,11 +286,12 @@
 
       <section class="flex min-w-0 flex-col">
         <div
-          class="grid grid-cols-[minmax(0,1fr)_10rem_11rem_11rem] items-center gap-4 border-b border-gray-800 px-4 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-500"
+          class="grid grid-cols-[minmax(0,1fr)_10rem_11rem_13rem_11rem] items-center gap-4 border-b border-gray-800 px-4 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-500"
         >
           <div>Name</div>
           <div>Owner</div>
           <div>Modified</div>
+          <div>Resources</div>
           <div class="text-right normal-case tracking-normal">{current.folders.length} folders · {current.labs.length} labs</div>
         </div>
 
@@ -290,7 +301,7 @@
               role="option"
               aria-selected={selected === folder.path}
               tabindex="0"
-              class="group grid cursor-default grid-cols-[minmax(0,1fr)_10rem_11rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
+              class="group grid cursor-default grid-cols-[minmax(0,1fr)_10rem_11rem_13rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
               folder.path
                 ? 'bg-blue-500/15'
                 : 'hover:bg-gray-800/60'}"
@@ -312,6 +323,7 @@
                 {ownerLabel(folder.owner)}
               </div>
               <div class="text-gray-500">{folder.mtime ?? '—'}</div>
+              <div class="text-gray-600" aria-hidden="true">—</div>
               <div class="flex justify-end gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700" on:click|stopPropagation={() => navigate(folder.path)}>Open</button>
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700 disabled:opacity-30" disabled={isStatic(folder)} on:click|stopPropagation={() => renameFolder(folder)}>Rename</button>
@@ -326,7 +338,7 @@
               aria-selected={selected === lab.path}
               tabindex="0"
               data-testid={`lab-row-${lab.file}`}
-              class="group grid cursor-default grid-cols-[minmax(0,1fr)_10rem_11rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
+              class="group grid cursor-default grid-cols-[minmax(0,1fr)_10rem_11rem_13rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
               lab.path
                 ? 'bg-blue-500/15'
                 : 'hover:bg-gray-800/60'}"
@@ -349,6 +361,27 @@
               </div>
               <div class="truncate text-gray-400">{ownerLabel(lab.owner)}</div>
               <div class="text-gray-500">{lab.mtime}</div>
+              <div class="flex min-w-0 items-center gap-2.5 text-[11px] text-gray-400" data-testid="lab-resources">
+                {#if (lab.nodes_running ?? 0) > 0 && lab.resources}
+                  <span
+                    class="inline-flex items-center gap-1"
+                    title="CPU summed over the lab's running nodes (per-process %, can exceed 100% per node)"
+                  >
+                    <Cpu size={12} class="shrink-0 text-sky-300" />
+                    {fmtCpuSum(lab.resources.cpu_usage)}
+                  </span>
+                  <span class="inline-flex items-center gap-1" title="Memory summed over the lab's running nodes (last-polled RSS)">
+                    <MemoryStick size={12} class="shrink-0 text-violet-300" />
+                    {fmtGb(lab.resources.ram_usage)}
+                  </span>
+                  <span class="inline-flex items-center gap-1" title="Disk summed over the lab's nodes (work dir, recordings, snippet runs)">
+                    <HardDrive size={12} class="shrink-0 text-amber-300" />
+                    {fmtGb(lab.resources.disk_usage)}
+                  </span>
+                {:else}
+                  <span class="text-gray-600">—</span>
+                {/if}
+              </div>
               <div class="flex justify-end gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700" on:click|stopPropagation={() => openLab(lab)}>Open</button>
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700 disabled:opacity-30" disabled={busy} on:click|stopPropagation={() => openMovePicker(lab)}>Move…</button>

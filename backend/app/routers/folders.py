@@ -152,12 +152,13 @@ async def _merge_db_labs(
 
 
 async def _annotate_running(result: dict, lab_ids: dict[str, str]) -> None:
-    """Attach ``nodes_running`` to the listed labs (#365).
+    """Attach ``nodes_running`` (#365) and ``resources`` totals (#477).
 
-    Only the fallback read of a lab file for a running lab without a DB
-    row can block, and it stays off the event loop (#277).
+    Only the fallback read of a lab file for a lab without a DB row can
+    block, and it stays off the event loop (#277).
     """
     await asyncio.to_thread(FolderService.annotate_running, result["labs"], lab_ids)
+    await asyncio.to_thread(FolderService.annotate_resources, result["labs"], lab_ids)
 
 
 @router.get("/", summary="List the root folder")
