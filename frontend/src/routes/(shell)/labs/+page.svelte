@@ -98,6 +98,16 @@
     return `${(Number(bytes ?? 0) / 1024 ** 3).toFixed(1)} GB`;
   }
 
+  // #479 — compact `YYYY-mm-dd HH:MM` stamp in the viewer's local timezone
+  // (from the listing's unix `umtime`); falls back to the server-rendered
+  // string when a row predates the field.
+  function fmtStamp(row: { umtime?: number; mtime?: string }): string {
+    if (!row.umtime) return row.mtime ?? '—';
+    const stamp = new Date(row.umtime * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${stamp.getFullYear()}-${pad(stamp.getMonth() + 1)}-${pad(stamp.getDate())} ${pad(stamp.getHours())}:${pad(stamp.getMinutes())}`;
+  }
+
   function openLab(lab: LabListItem) {
     goto(`/labs${lab.path}`);
   }
@@ -286,7 +296,7 @@
 
       <section class="flex min-w-0 flex-col">
         <div
-          class="grid grid-cols-[minmax(0,1fr)_10rem_11rem_13rem_11rem] items-center gap-4 border-b border-gray-800 px-4 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-500"
+          class="grid grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] items-center gap-4 border-b border-gray-800 px-4 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-500"
         >
           <div>Name</div>
           <div>Owner</div>
@@ -301,7 +311,7 @@
               role="option"
               aria-selected={selected === folder.path}
               tabindex="0"
-              class="group grid cursor-default grid-cols-[minmax(0,1fr)_10rem_11rem_13rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
+              class="group grid cursor-default grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
               folder.path
                 ? 'bg-blue-500/15'
                 : 'hover:bg-gray-800/60'}"
@@ -311,7 +321,7 @@
             >
               <div class="flex min-w-0 items-center gap-3">
                 <Folder size={18} class="shrink-0 fill-amber-400/20 text-amber-400" />
-                <span class="truncate text-gray-100">{folder.name}</span>
+                <span class="whitespace-normal break-words text-gray-100">{folder.name}</span>
                 {#if folder.running > 0}<RunningDot count={folder.running} />{/if}
                 <span class="text-[10px] text-gray-600">{countLabs(folder)} labs</span>
                 {#if folder.path === '/Shared'}
@@ -322,7 +332,7 @@
                 {#if folder.owner === SHARED_OWNER}<Users size={13} class="text-blue-300" />{:else if folder.owner === SYSTEM_OWNER}<Shield size={13} />{/if}
                 {ownerLabel(folder.owner)}
               </div>
-              <div class="text-gray-500">{folder.mtime ?? '—'}</div>
+              <div class="whitespace-normal break-words text-gray-500">{fmtStamp(folder)}</div>
               <div class="text-gray-600" aria-hidden="true">—</div>
               <div class="flex justify-end gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700" on:click|stopPropagation={() => navigate(folder.path)}>Open</button>
@@ -338,7 +348,7 @@
               aria-selected={selected === lab.path}
               tabindex="0"
               data-testid={`lab-row-${lab.file}`}
-              class="group grid cursor-default grid-cols-[minmax(0,1fr)_10rem_11rem_13rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
+              class="group grid cursor-default grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
               lab.path
                 ? 'bg-blue-500/15'
                 : 'hover:bg-gray-800/60'}"
@@ -348,7 +358,7 @@
             >
               <div class="flex min-w-0 items-center gap-3">
                 <FileText size={18} class="shrink-0 text-sky-400" />
-                <span class="truncate text-gray-100">{labDisplayName(lab)}</span>
+                <span class="whitespace-normal break-words text-gray-100">{labDisplayName(lab)}</span>
                 {#if (lab.nodes_running ?? 0) > 0}
                   <span
                     class="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-emerald-300"
@@ -360,21 +370,23 @@
                 {/if}
               </div>
               <div class="truncate text-gray-400">{ownerLabel(lab.owner)}</div>
-              <div class="text-gray-500">{lab.mtime}</div>
-              <div class="flex min-w-0 items-center gap-2.5 text-[11px] text-gray-400" data-testid="lab-resources">
+              <div class="whitespace-normal break-words text-gray-500">{fmtStamp(lab)}</div>
+              <!-- #479 — stacked vertically to keep the column narrow; the
+                   name column takes the freed horizontal space. -->
+              <div class="flex min-w-0 flex-col gap-1 text-[11px] leading-tight text-gray-400" data-testid="lab-resources">
                 {#if (lab.nodes_running ?? 0) > 0 && lab.resources}
                   <span
-                    class="inline-flex items-center gap-1"
+                    class="inline-flex items-center gap-1.5"
                     title="CPU summed over the lab's running nodes (per-process %, can exceed 100% per node)"
                   >
                     <Cpu size={12} class="shrink-0 text-sky-300" />
                     {fmtCpuSum(lab.resources.cpu_usage)}
                   </span>
-                  <span class="inline-flex items-center gap-1" title="Memory summed over the lab's running nodes (last-polled RSS)">
+                  <span class="inline-flex items-center gap-1.5" title="Memory summed over the lab's running nodes (last-polled RSS)">
                     <MemoryStick size={12} class="shrink-0 text-violet-300" />
                     {fmtGb(lab.resources.ram_usage)}
                   </span>
-                  <span class="inline-flex items-center gap-1" title="Disk summed over the lab's nodes (work dir, recordings, snippet runs)">
+                  <span class="inline-flex items-center gap-1.5" title="Disk summed over the lab's nodes (work dir, recordings, snippet runs)">
                     <HardDrive size={12} class="shrink-0 text-amber-300" />
                     {fmtGb(lab.resources.disk_usage)}
                   </span>
