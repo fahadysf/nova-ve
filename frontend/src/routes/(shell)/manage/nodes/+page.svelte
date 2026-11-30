@@ -5,6 +5,9 @@
   Node management (#263). Live cross-lab node inventory from
   /api/manage/nodes with usage from the runtime registry, filters
   (lab/template/state), aggregate header, and per-row stop action.
+  #468: CPU/RAM render the backend's last-polled process sample, which
+  the server refreshes on its own cadence; this page keeps its
+  existing 5s re-fetch.
 -->
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
@@ -294,8 +297,16 @@
                     {hostLabel(node, hostNames)}
                   </td>
                 {/if}
-                <td class="px-3 py-3 text-[12px] text-gray-300">{fmtCpu(node.cpu_usage)}</td>
-                <td class="px-3 py-3 text-[12px] text-gray-300">{ramGb(node.ram_allocated_mb)}</td>
+                <td class="px-3 py-3 text-[12px] text-gray-300" title="Last-polled CPU usage (sampled server-side every few seconds)">{fmtCpu(node.cpu_usage)}</td>
+                <td class="px-3 py-3 text-[12px] text-gray-300">
+                  {#if node.state === 'running' && node.ram_usage}
+                    <!-- #468 — measured RSS of the node process; allocated stays visible as the baseline. -->
+                    <div title="Last-polled memory usage (RSS) of the node process">{ramGb(node.ram_usage / 1024 ** 2)}</div>
+                    <div class="text-[10px] text-gray-500">{ramGb(node.ram_allocated_mb)} alloc.</div>
+                  {:else}
+                    {ramGb(node.ram_allocated_mb)}
+                  {/if}
+                </td>
                 <td class="px-3 py-3 text-[12px] text-gray-300">
                   {node.disk_usage ? `${(node.disk_usage / 1024 ** 3).toFixed(2)} GB` : '\u2014'}
                 </td>

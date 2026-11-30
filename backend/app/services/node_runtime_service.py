@@ -72,6 +72,22 @@ _MGMT_OCTET_COUNT = 250
 _HEARTBEAT_INTERVAL_S: float = 5.0
 _TRANSITION_SUPPRESS_S: float = 30.0
 
+# #468: last-polled per-node usage, written by the background metrics
+# poller (one cycle at a time) and served read-only to API requests, so
+# the hot path never touches psutil. Values are whole dicts, replaced
+# atomically per key; readers can never see a torn sample.
+_METRICS_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+# psutil keeps the cpu_percent baseline on the Process object itself, so
+# the sampler must reuse one instance per pid — a fresh object's first
+# cpu_percent call is a baseline (0.0) with nothing to diff against,
+# which is exactly why request-time sampling always reported 0% CPU.
+_METRICS_PROCESSES: dict[int, psutil.Process] = {}
+# A cached sample older than this is ignored and requests fall back to a
+# live point-in-time read (cpu stays 0 there; the poller fills it in).
+# The poll interval is capped at 60s in settings, so two missed cycles
+# still land inside the window.
+_METRICS_CACHE_TTL_S: float = 120.0
+
 _logger = logging.getLogger("nova-ve.heartbeat")
 _discovery_logger = logging.getLogger("nova-ve.discovery")
 
@@ -524,6 +540,12 @@ class NodeRuntimeService:
         cls._transition_timestamps.clear()
         cls._discovery_generation.clear()
         cls._divergent_links.clear()
+
+    @classmethod
+    def reset_metrics_cache(cls) -> None:
+        """Clear the #468 last-polled usage cache (tests, backend resets)."""
+        _METRICS_CACHE.clear()
+        _METRICS_PROCESSES.clear()
 
     @classmethod
     def get_discovery_generation(cls, lab_id: str) -> int:
@@ -7333,8 +7355,92 @@ class NodeRuntimeService:
     def _resolve_qemu_iso(self, node: dict[str, Any]) -> Path | None:
         return _resolve_qemu_media(self.settings.IMAGES_DIR, str(node.get("image", "")).strip(), iso=True)
 
+    def poll_node_metrics_once(self) -> int:
+        """Sample cpu/ram/disk for every live runtime record (#468).
+
+        Runs inside the background poller's ``asyncio.to_thread`` call —
+        never on the event loop. ``cpu_percent`` diffs against the previous
+        call on the *same* ``Process`` object, so per-pid instances persist
+        in ``_METRICS_PROCESSES``; the first cycle for a (re)started node
+        only baselines, and real numbers appear from the next cycle on.
+        Returns the number of running nodes sampled.
+        """
+        sampled_keys: set[tuple[str, int]] = set()
+        live_pids: set[int] = set()
+        now = time.time()
+
+        for runtime in list(self._registry.values()):
+            lab_id = runtime.get("lab_id")
+            try:
+                node_id = int(runtime.get("node_id"))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            try:
+                live = self._runtime_record(lab_id, node_id)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not live:
+                continue
+
+            cache_key = (str(lab_id), node_id)
+            sample: dict[str, Any] = {
+                "cpu_usage": 0,
+                "ram_usage": 0,
+                "disk_usage": self._disk_usage(Path(live.get("overlay_path", ""))),
+                "polled_at": now,
+            }
+            pid = live.get("pid")
+            if pid:
+                try:
+                    process = _METRICS_PROCESSES.get(pid)
+                    if process is None:
+                        process = psutil.Process(pid)
+                        process.cpu_percent(interval=None)  # baseline, no delta yet
+                        _METRICS_PROCESSES[pid] = process
+                    else:
+                        sample["cpu_usage"] = int(process.cpu_percent(interval=None))
+                    sample["ram_usage"] = int(process.memory_info().rss)
+                    live_pids.add(pid)
+                except psutil.Error:
+                    # Node exited mid-cycle or the pid was recycled: drop the
+                    # baseline so a successor pid starts fresh next cycle.
+                    _METRICS_PROCESSES.pop(pid, None)
+
+            sampled_keys.add(cache_key)
+            _METRICS_CACHE[cache_key] = sample
+
+        # Prune samples and process baselines for runtimes that stopped or
+        # restarted; a restarted node's new pid re-baselines cleanly.
+        for key in list(_METRICS_CACHE.keys()):
+            if key not in sampled_keys:
+                _METRICS_CACHE.pop(key, None)
+        for pid in list(_METRICS_PROCESSES.keys()):
+            if pid not in live_pids:
+                _METRICS_PROCESSES.pop(pid, None)
+
+        return len(sampled_keys)
+
     def _runtime_metrics(self, runtime: dict[str, Any]) -> dict[str, Any]:
-        metrics = {
+        # #468: serve the background poller's last sample. Request-time
+        # sampling was a fresh-Process cpu_percent every call — always the
+        # meaningless first-call 0.0 — and put /proc reads on the API hot
+        # path. Without a fresh cached sample, fall back to a live
+        # point-in-time read (rss/disk; cpu stays 0 until the poller's
+        # next cycle).
+        try:
+            cache_key = (str(runtime.get("lab_id")), int(runtime.get("node_id")))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            cache_key = None
+        if cache_key is not None:
+            cached = _METRICS_CACHE.get(cache_key)
+            if cached and (time.time() - cached.get("polled_at", 0)) <= _METRICS_CACHE_TTL_S:
+                return {
+                    "cpu_usage": cached.get("cpu_usage", 0),
+                    "ram_usage": cached.get("ram_usage", 0),
+                    "disk_usage": cached.get("disk_usage", 0),
+                }
+
+        metrics: dict[str, Any] = {
             "cpu_usage": 0,
             "ram_usage": 0,
             "disk_usage": self._disk_usage(Path(runtime.get("overlay_path", ""))),
@@ -7346,7 +7452,6 @@ class NodeRuntimeService:
 
         try:
             process = psutil.Process(pid)
-            metrics["cpu_usage"] = int(process.cpu_percent(interval=0.0))
             metrics["ram_usage"] = process.memory_info().rss
         except psutil.Error:
             return metrics
