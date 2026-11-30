@@ -214,10 +214,10 @@
     if (source.capabilities) {
       const capabilities: Partial<TemplateCapabilities> = {};
       if (values.max_nics !== source.capabilities.max_nics) capabilities.max_nics = values.max_nics;
-      if (source.type === 'qemu') {
-        if (values.machine !== source.capabilities.machine) capabilities.machine = values.machine;
-        if (values.hotplug !== source.capabilities.hotplug) capabilities.hotplug = values.hotplug;
+      if (source.type === 'qemu' && values.machine !== source.capabilities.machine) {
+        capabilities.machine = values.machine;
       }
+      if (values.hotplug !== source.capabilities.hotplug) capabilities.hotplug = values.hotplug;
       if (Object.keys(capabilities).length) changed.capabilities = capabilities;
     }
 
@@ -534,8 +534,11 @@
                   </select>
                   <p class="mt-1 text-gray-400">When changing the machine, update or remove any conflicting <code>-machine</code> flag in the QEMU arguments.</p>
                 </div>
-                <label class="flex items-center gap-2 self-end py-2 text-xs text-gray-300" title={draft.machine === 'pc' ? 'PCIe hotplug requires q35.' : undefined}>
-                  <input type="checkbox" bind:checked={draft.hotplug} disabled={draft.machine === 'pc'} />
+              {/if}
+              {#if template.capabilities}
+                {@const hotplugDisabled = template.type === 'qemu' && draft.machine === 'pc'}
+                <label class="flex items-center gap-2 self-end py-2 text-xs text-gray-300" title={hotplugDisabled ? 'PCIe hotplug requires q35.' : undefined}>
+                  <input type="checkbox" bind:checked={draft.hotplug} disabled={hotplugDisabled} />
                   Allow NIC hotplug
                 </label>
               {/if}

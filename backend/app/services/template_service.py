@@ -313,7 +313,7 @@ def _default_capabilities(template_type: str) -> dict[str, Any]:
     if template_type == "docker":
         return {"hotplug": True, "max_nics": _DOCKER_MAX_NICS_DEFAULT, "machine": None}
     if template_type == "iol":
-        return {"hotplug": False, "max_nics": _QEMU_MAX_NICS_DEFAULT, "machine": None}
+        return {"hotplug": True, "max_nics": _QEMU_MAX_NICS_DEFAULT, "machine": None}
     # qemu and older/unknown runtime templates default to the runtime-capable q35 profile
     return {"hotplug": True, "max_nics": _QEMU_MAX_NICS_DEFAULT, "machine": "q35"}
 

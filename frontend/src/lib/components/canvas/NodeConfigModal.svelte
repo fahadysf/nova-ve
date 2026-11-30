@@ -239,11 +239,7 @@
   }
 
   function displayedCapabilitiesFor(template: NodeCatalogTemplate | undefined) {
-    if (!template?.capabilities) return null;
-    if (template.type === 'iol') {
-      return { ...template.capabilities, hotplug: false, machine: null };
-    }
-    return template.capabilities;
+    return template?.capabilities ?? null;
   }
 
   function pairedTemplates(): NodeCatalogPairedTemplate[] {

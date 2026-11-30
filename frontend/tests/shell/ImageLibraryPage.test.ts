@@ -611,4 +611,35 @@ describe('Images & Templates library page (#264, live)', () => {
       body: { extras: { environment: [{ key: 'TZ', value: 'UTC' }] } },
     });
   });
+
+  it('allows overriding Allow NIC hotplug on an IOL template (#456)', async () => {
+    mockApi([{
+      ...TEMPLATES[0],
+      type: 'iol',
+      key: 'iol',
+      name: 'IOL',
+      console_type: 'telnet',
+      interface_naming: null,
+      capabilities: { machine: null, hotplug: true, max_nics: 8 },
+      extras: {},
+      extras_schema: [],
+    }]);
+    render(LibraryPage);
+    await fireEvent.click(await screen.findByTestId('template-edit-iol'));
+
+    expect(screen.queryByLabelText('QEMU machine')).not.toBeInTheDocument();
+    const hotplug = screen.getByLabelText('Allow NIC hotplug');
+    expect(hotplug).toBeEnabled();
+    expect(hotplug).toBeChecked();
+
+    await fireEvent.click(hotplug);
+    expect(hotplug).not.toBeChecked();
+    await fireEvent.click(screen.getByTestId('template-dialog-save'));
+
+    expect(apiRequest).toHaveBeenCalledWith('/library/templates/iol/iol', {
+      method: 'PATCH',
+      suppressToast: true,
+      body: { capabilities: { hotplug: false } },
+    });
+  });
 });
