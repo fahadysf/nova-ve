@@ -8,20 +8,26 @@ server checked it:
   build operation accepted (the same code ``POST /api/labs/build`` runs);
 * a ``layout`` plan carries typed positions for nodes and networks of the
   **open** lab, checked against that lab's identity and revision as they were
-  when the model saw them.
+  when the model saw them;
+* an ``edit`` plan carries one typed batch of additions, renames and removals
+  for the **open** lab, bound to that identity and revision and drafted by the shared
+  edit operation without writing.
 
 Only :meth:`LabAssistantService.apply_plan` writes, and only the stored plan:
 a build is replayed through the build operation with a key derived from the
-plan, and a layout is sent once through the canonical layout operation
-(``PUT /api/labs/{lab}/layout``) with the pinned revision as ``If-Match``. A
-concurrent edit therefore makes the write fail instead of landing on a lab the
-user never saw. There is no second model call and no client-supplied content at
-that point.
+plan, a layout is sent once through the canonical layout operation
+(``PUT /api/labs/{lab}/layout``) with the pinned revision as ``If-Match``, and
+an edit replays the stored batch through the edit operation
+(``POST /api/labs/{lab}/edits?mode=apply``) under a key derived from the plan.
+A concurrent edit therefore makes the write fail instead of landing on a lab
+the user never saw. There is no second model call and no client-supplied
+content at that point.
 
 Boundaries the service keeps:
 
-* The model has no tools. Its only output is one JSON object; a design or a
-  set of moves in it becomes a plan only after the server accepted it.
+* The model has no tools. Its only output is one JSON object; a design, a set
+  of moves or a batch of edits in it becomes a plan only after the server
+  accepted it.
 * The user confirms a plan by id. A plan is bound to its author and target,
   expires, and is consumed by its first successful apply; later calls return
   the stored outcome.
@@ -49,7 +55,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
-from fastapi import Response
+from fastapi import HTTPException, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
@@ -57,6 +63,10 @@ from app.config import get_settings
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services import lab_assistant_model as model
+from app.services import lab_edits
+from app.services.cluster.protocol import ClusterError
+from app.services.cluster.service import cluster_service
+from app.services.host_net import HostNetError, HostNetInstanceIdMissing
 from app.services.lab_service import LabService, _normalize_relative_lab_path
 
 logger = logging.getLogger(__name__)
@@ -79,9 +89,20 @@ IDEMPOTENCY_PREFIX = "assistant-plan-"
 
 # What a plan applies. ``build`` creates a new lab (#439); ``layout`` moves
 # existing nodes and networks of the open lab through the canonical layout
-# operation.
+# operation; ``edit`` adds, renames or removes in the open lab through the
+# shared edit batch.
 KIND_BUILD = "build"
 KIND_LAYOUT = "layout"
+KIND_EDIT = "edit"
+# Node fields a model may not choose, in a new lab or an existing one: they
+# change how or where a node is launched and the review does not show them.
+_LAUNCH_FIELDS = ("extras", "placement_host_id")
+# Edit refusals about the state of the lab or its host: nothing was saved, and
+# the same changes can be checked again once the state allows them.
+_RECHECKABLE_REASONS = (
+    "stale_revision", "lab_identity_changed", "identity_mismatch", "node_running", "node_has_runtime_data",
+    "network_in_use_on_host", "operation_pending",
+)
 
 TURN_RUNNING = "running"
 TURN_SUCCEEDED = "succeeded"
@@ -113,7 +134,7 @@ class AssistantRefusal(Exception):
 
 
 class DesignRejected(Exception):
-    """The model's proposal (a design or a set of moves) is not applicable."""
+    """The model's proposal (a design, moves or edits) is not applicable."""
 
     def __init__(self, message: str, errors: list[dict] | None = None) -> None:
         super().__init__(message)
@@ -135,9 +156,9 @@ class CredentialView:
 class PinnedRequest:
     """The apply request with the plan's pinned revision as ``If-Match``.
 
-    The canonical layout operation reads only ``request.headers``; everything
-    else is delegated to the caller's request, so a later check there still
-    sees the real credential and client.
+    The canonical layout and edit operations take the precondition from
+    ``request.headers``; everything else is delegated to the caller's request,
+    so a later check there still sees the real credential and client.
     """
 
     def __init__(self, request: Any, revision: int, lab_id: str | None = None) -> None:
@@ -228,11 +249,15 @@ class Plan:
     status: str = PLAN_PROPOSED
     stale: bool = False
     errors: list[dict] = field(default_factory=list)
-    # A layout plan only: the lab identity and revision its positions were
-    # reviewed against, and the exact body the layout operation will receive.
+    # Layout and edit plans: the lab identity and revision they were reviewed
+    # against. A layout plan keeps the exact body the layout operation will
+    # receive in ``positions``; an edit plan keeps its batch in ``design``.
     lab_id: str | None = None
     revision: int | None = None
     positions: dict | None = None
+    # An edit apply ended without an answer. Sending the same batch with the
+    # same key again either returns the saved result or saves it once.
+    recovery: bool = False
     result: dict | None = None
     result_status: int | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -329,6 +354,11 @@ def _count(amount: int, noun: str) -> str:
     return f"{amount} {noun}{'' if amount == 1 else 's'}"
 
 
+def _diff_text(lines: list[str]) -> str:
+    """One review entry per line: a stored name cannot start a line of its own."""
+    return "\n".join(" ".join(line.splitlines()) for line in lines)
+
+
 def _layout_preview(moves: model.Moves, data: dict, scoped: str) -> tuple[str, int, dict, dict]:
     """Check ``moves`` against the lab document ``data`` and build the review.
 
@@ -407,9 +437,229 @@ def _layout_preview(moves: model.Moves, data: dict, scoped: str) -> tuple[str, i
         },
         "moves": moved,
         "unchanged": unchanged,
-        "text": "\n".join(lines),
+        "text": _diff_text(lines),
     }
     return lab_id, revision, positions, preview
+
+
+def _proposal_errors(message: str) -> list[dict]:
+    """An indexed refusal of the edit operation, such as ``add.links[0]: …``."""
+    return [{"loc": ["edits"], "message": message}]
+
+
+def _pin_removals(changes: dict, data: dict) -> dict:
+    """Give each proposed link removal the endpoints the reviewed lab has.
+
+    The shared operation refuses a removal whose identity differs from the lab,
+    so a stored plan can only ever remove the connection that was reviewed.
+    """
+    links = (changes.get("remove") or {}).get("links")
+    if not links:
+        return changes
+    stored = {str(link.get("id")): link for link in data.get("links") or [] if isinstance(link, dict)}
+    pinned = []
+    for index, entry in enumerate(links):
+        link = stored.get(entry["link_id"])
+        if link is None:
+            raise DesignRejected(
+                f"The proposed edits are not valid — remove.links[{index}]: the lab has no link {entry['link_id']}",
+                _proposal_errors(f"remove.links[{index}]: the lab has no link {entry['link_id']}"),
+            )
+        pinned.append({
+            "link_id": entry["link_id"],
+            **{
+                side: {
+                    key: value for key, value in (link.get(side) or {}).items()
+                    if key in ("node_id", "interface_index", "network_id")
+                }
+                for side in ("from", "to")
+            },
+        })
+    return {**changes, "remove": {**changes["remove"], "links": pinned}}
+
+
+def _unpinned(batch: dict) -> dict:
+    """A stored batch as the changes it was drafted from: without the server's lab binding."""
+    return {key: value for key, value in batch.items() if not key.startswith("expected_")}
+
+
+def _edit_batch(changes: dict, lab_id: str, revision: int) -> lab_edits.LabEditBatch:
+    """The typed batch for ``changes``, bound by the server to one lab and revision."""
+    pinned = {**changes, "expected_revision": revision}
+    if lab_id:
+        pinned["expected_lab_id"] = lab_id
+    return lab_edits.LabEditBatch.model_validate(pinned)
+
+
+def _stored_batch(batch: lab_edits.LabEditBatch) -> dict:
+    """Exactly the fields that were set, so a replay has the same request digest."""
+    return json.loads(json.dumps(batch.model_dump(by_alias=True, exclude_unset=True), allow_nan=False))
+
+
+def _node_card(node: dict) -> dict:
+    interfaces = node.get("interfaces") or []
+    return {
+        "id": int(node["id"]), "name": str(node.get("name") or ""), "type": node.get("type"),
+        "template": node.get("template"), "image": node.get("image"),
+        "cpu": node.get("cpu"), "ram": node.get("ram"),
+        "left": _coordinate(node.get("left")), "top": _coordinate(node.get("top")),
+        "interface_count": len(interfaces),
+    }
+
+
+def _network_card(network: dict) -> dict:
+    return {
+        "id": int(network["id"]), "name": str(network.get("name") or ""), "type": network.get("type"),
+        "left": _coordinate(network.get("left")), "top": _coordinate(network.get("top")),
+    }
+
+
+def _link_end(data: dict, endpoint: dict, added: dict[str, set[int]]) -> dict:
+    """One side of a connection as the review and the canvas overlay show it."""
+    kind = "node" if endpoint.get("node_id") is not None else "network"
+    target = int(endpoint[f"{kind}_id"])
+    record = (data.get(f"{kind}s") or {}).get(str(target)) or {}
+    implicit = kind == "network" and bool(record.get("implicit"))
+    name = str(record.get("name") or (f"hidden bridge {target}" if implicit else f"{kind} {target}"))
+    view = {
+        "kind": kind, "id": target, "name": name, "new": target in added[kind],
+        "left": _coordinate(record.get("left")), "top": _coordinate(record.get("top")),
+        "interface_index": None, "label": f'"{name}"', "implicit": implicit,
+    }
+    if kind == "node":
+        index = endpoint.get("interface_index")
+        interface = next(
+            (item.get("name") for item in record.get("interfaces") or []
+             if isinstance(item, dict) and item.get("index") == index),
+            None,
+        )
+        view["interface_index"] = index
+        view["label"] = f"{name} {interface or f'interface {index}'}"
+    return view
+
+
+def _removed_review(removed: dict, live: dict) -> dict:
+    """What the batch takes away, described from the lab as it is now."""
+    nothing: dict[str, set[int]] = {"node": set(), "network": set()}
+    nodes = [_node_card(live["nodes"][str(entry["id"])]) for entry in removed.get("nodes") or []]
+    networks = []
+    for entry in removed.get("networks") or []:
+        card = _network_card(live["networks"][str(entry["id"])])
+        card["implicit"] = bool(entry.get("implicit"))
+        networks.append(card)
+    links = []
+    for entry in removed.get("links") or []:
+        ends = [_link_end(live, entry[side], nothing) for side in ("from", "to")]
+        links.append({
+            "id": str(entry["id"]), "from": ends[0], "to": ends[1],
+            "label": f"{ends[0]['label']} ↔ {ends[1]['label']}",
+        })
+    return {"nodes": nodes, "networks": networks, "links": links}
+
+
+def _edit_preview(
+    batch: lab_edits.LabEditBatch, candidate: dict, result: dict, live: dict, scoped: str,
+) -> dict:
+    """The structured and text review of a drafted batch: exactly what apply saves.
+
+    Raises ``DesignRejected`` for a batch that would change nothing.
+    """
+    diff, refs = result["diff"], result["refs"]
+    node_ids = [int(value) for value in diff["added"]["nodes"]]
+    network_ids = [int(value) for value in diff["added"]["networks"]]
+    added = {"node": set(node_ids), "network": set(network_ids)}
+    nodes = [_node_card(candidate["nodes"][str(node_id)]) for node_id in node_ids]
+    networks = [_network_card(candidate["networks"][str(network_id)]) for network_id in network_ids]
+    node_ref = {node_id: ref for ref, node_id in refs["nodes"].items()}
+    network_ref = {network_id: ref for ref, network_id in refs["networks"].items()}
+    for card in nodes:
+        card["ref"] = node_ref.get(card["id"])
+    for card in networks:
+        card["ref"] = network_ref.get(card["id"])
+
+    links = []
+    for spec in batch.add.links:
+        ends = []
+        for side in (spec.from_, spec.to):
+            data = side.model_dump(exclude_none=True)
+            if "node" in data:
+                data["node_id"] = refs["nodes"][data.pop("node")]
+            if "network" in data:
+                data["network_id"] = refs["networks"][data.pop("network")]
+            ends.append(_link_end(candidate, data, added))
+        ids = [str(value) for value in refs["links"][spec.ref]]
+        links.append({
+            "id": ids[0], "ids": ids, "ref": spec.ref, "from": ends[0], "to": ends[1],
+            "label": f"{ends[0]['label']} ↔ {ends[1]['label']}",
+        })
+
+    renamed = []
+    for change in diff["renamed"]:
+        record = candidate[f"{change['kind']}s"][str(change["id"])]
+        renamed.append({
+            "kind": change["kind"], "id": change["id"], "from": change["from"], "to": change["to"],
+            "left": _coordinate(record.get("left")), "top": _coordinate(record.get("top")),
+        })
+    removed = _removed_review(diff.get("removed") or {}, live)
+    removals = sum(len(entries) for entries in removed.values())
+    if not (nodes or networks or links or renamed or removals):
+        raise DesignRejected("The proposal matches the lab as it is, so nothing would change.")
+
+    meta = live.get("meta") if isinstance(live.get("meta"), dict) else {}
+    lab_name = str(meta.get("name") or scoped)
+    revision = batch.expected_revision
+    resources, totals = result["resources"], result["lab_resources"]
+    lines = [f'  lab "{lab_name}" ({scoped}) at revision {revision}']
+    for link in removed["links"]:
+        lines.append(f"- link {link['label']} (id {link['id']})")
+    for node in removed["nodes"]:
+        lines.append(f"- node {node['name']} (id {node['id']}, {node['type']} {node['template']} / {node['image']})")
+    for network in removed["networks"]:
+        hidden = ", hidden bridge of a node-to-node connection" if network["implicit"] else ""
+        lines.append(f"- network \"{network['name']}\" (id {network['id']}{hidden})")
+    for node in nodes:
+        lines.append(
+            f"+ node {node['name']} ({node['type']} {node['template']} / {node['image']}, "
+            f"{node['cpu']} vCPU, {node['ram']} MB, {node['interface_count']} interfaces) at {node['left']},{node['top']}"
+        )
+    for network in networks:
+        lines.append(f"+ network \"{network['name']}\" ({network['type']}) at {network['left']},{network['top']}")
+    for link in links:
+        lines.append(f"+ link {link['label']}")
+    for change in renamed:
+        lines.append(f"- {change['kind']} \"{change['from']}\" (id {change['id']})")
+        lines.append(f"+ {change['kind']} \"{change['to']}\" (id {change['id']})")
+    lines.append(
+        f"  adds {_count(len(nodes), 'node')}, {_count(len(networks), 'network')} and {_count(len(links), 'link')}"
+        f" · renames {len(renamed)}"
+    )
+    lines.append(
+        f"  removes {_count(len(removed['nodes']), 'node')}, {_count(len(removed['networks']), 'network')}"
+        f" and {_count(len(removed['links']), 'link record')}"
+        if removals else "  removes nothing"
+    )
+    lines.append(
+        f"  resources added: {resources['cpu']} vCPU, {resources['ram_mb']} MB"
+        f" · lab total: {totals['cpu']} vCPU, {totals['ram_mb']} MB"
+    )
+    if nodes or links:
+        lines.append("  new nodes are saved stopped; host networking is set up when an affected node next starts")
+    return {
+        "kind": KIND_EDIT,
+        "target": {
+            "kind": "lab", "path": "/" + scoped, "name": lab_name,
+            "lab_id": str(live.get("id") or ""), "revision": revision,
+        },
+        "diff": {
+            "added": {"nodes": nodes, "networks": networks, "links": links},
+            "removed": removed,
+            "renamed": renamed,
+        },
+        "destructive": bool(removals),
+        "resources": resources,
+        "lab_resources": totals,
+        "text": _diff_text(lines),
+    }
 
 
 def _stored_positions(plan: Plan) -> model.Moves:
@@ -867,7 +1117,12 @@ class LabAssistantService:
         proposal = None
         if plan is not None:
             # The pending proposal, so a follow-up can revise it.
-            proposal = {"moves": plan.positions} if plan.kind == KIND_LAYOUT else model.bounded_proposal(plan.design)
+            if plan.kind == KIND_LAYOUT:
+                proposal = {"moves": plan.positions}
+            elif plan.kind == KIND_EDIT:
+                proposal = {"edits": model.bounded_proposal(_unpinned(plan.design))}
+            else:
+                proposal = model.bounded_proposal(plan.design)
         messages = model.build_messages(
             lab=lab_context,
             catalog=model.bounded_catalog_context(snapshot),
@@ -905,21 +1160,25 @@ class LabAssistantService:
             self._usage.settle(turn.user, reserved, turn.usage["total"])
         self._emit(turn, "usage", {"turn": turn.usage, "today": self._usage_view(turn.user)})
 
-        reply, design, moves = model.parse_reply(completion.text)
+        reply, design, moves, edits = model.parse_reply(completion.text)
         entry = Message(id=secrets.token_hex(8), role=ROLE_ASSISTANT, text=reply, at=_now())
         conversation.messages.append(entry)
         turn.reply = reply
-        if design is not None or moves is not None:
-            # One thing at a time: a new lab, or positions in the open lab.
-            subject = "moves" if moves is not None else "design"
+        proposed = next(
+            ((subject, value, create) for subject, value, create in (
+                ("design", design, self._create_plan),
+                ("moves", moves, self._create_layout_plan),
+                ("edits", edits, self._create_edit_plan),
+            ) if value is not None),
+            None,
+        )
+        if proposed is not None:
+            # One thing at a time: a new lab, positions, or changes in the open lab.
+            subject, value, create = proposed
             try:
-                plan = (
-                    await self._create_layout_plan(turn, conversation, moves)
-                    if moves is not None
-                    else await self._create_plan(turn, conversation, design)
-                )
+                plan = await create(turn, conversation, value)
             except DesignRejected as exc:
-                conversation.rejected = {subject: moves if moves is not None else design, "errors": exc.errors}
+                conversation.rejected = {subject: value, "errors": exc.errors}
                 entry.text = reply or exc.message
                 entry.design_error = turn.design_error = exc.errors
                 self._emit(turn, "message", {"message": self._message_view(entry)})
@@ -973,6 +1232,8 @@ class LabAssistantService:
 
     async def _create_plan(self, turn: Turn, conversation: Conversation, design: dict) -> Plan:
         canonical = self._canonical_design(design)
+        if any(field in node for node in canonical.get("nodes") or [] for field in _LAUNCH_FIELDS):
+            raise DesignRejected("The assistant cannot set launcher overrides (extras) or host placement.")
         filename, validated, topology = await self._validate_design(turn.principal, canonical, turn.credential)
         self._supersede(conversation)
         now = _now()
@@ -1020,6 +1281,72 @@ class LabAssistantService:
         self._plans[plan.id] = plan
         return plan
 
+    async def _create_edit_plan(self, turn: Turn, conversation: Conversation, edits: dict) -> Plan:
+        """Draft proposed changes against the open lab, writing nothing, and pin them."""
+        if conversation.lab is None:
+            raise DesignRejected("Changes can only be proposed for the lab the assistant is open in.")
+        try:
+            parsed = model.ProposedEdits.model_validate(edits)
+        except ValidationError as exc:
+            raise DesignRejected(_validation_message(exc, "edits", "edits"), _validation_errors(exc, "edits")) from None
+        changes = parsed.model_dump(by_alias=True, exclude_unset=True)
+        # Access is rechecked here, with the principal and credential of the turn.
+        scoped = self._scoped_target(turn.principal, conversation.lab, turn.credential)
+        data = await asyncio.to_thread(self._read_lab, scoped)
+        stored, preview = await self._draft_edit(turn.principal, scoped, changes, data)
+        self._supersede(conversation)
+        now = _now()
+        plan = Plan(
+            id=secrets.token_hex(16),
+            user=turn.user,
+            conversation_id=conversation.id,
+            design=stored,
+            target=scoped,
+            preview=preview,
+            created_at=now,
+            expires_at=now + PLAN_TTL_SECONDS,
+            kind=KIND_EDIT,
+            lab_id=preview["target"]["lab_id"],
+            revision=preview["target"]["revision"],
+        )
+        self._plans[plan.id] = plan
+        return plan
+
+    async def _draft_edit(self, user: UserRead, scoped: str, changes: dict, data: dict) -> tuple[dict, dict]:
+        """Validate ``changes`` against the snapshot ``data`` with the shared edit
+        operation's own checks. Returns the batch to store and its review.
+        """
+        try:
+            batch = _edit_batch(_pin_removals(changes, data), str(data.get("id") or ""), _revision(data))
+        except ValidationError as exc:
+            raise DesignRejected(_validation_message(exc, "edits", "edits"), _validation_errors(exc, "edits")) from None
+
+        def review(result: dict) -> dict:
+            # The same draft again, for the records the review names.
+            candidate, _ = lab_edits.draft(batch, data, user=user, filename=scoped)
+            return _edit_preview(batch, candidate, result, data, scoped)
+
+        try:
+            if batch.remove.count():
+                # A removal is checked against where each node lives, as the route does.
+                async with self._db() as db:
+                    await cluster_service.require_state(db)
+            # The shared operation's validate mode: every check apply runs, no write.
+            outcome = await lab_edits.validate_edit(scoped, batch, user=user)
+            preview = await asyncio.to_thread(review, outcome.result)
+        except lab_edits.EditError as exc:
+            raise DesignRejected(
+                f"The proposed edits are not valid — {exc.message}", _proposal_errors(exc.message)
+            ) from None
+        except ClusterError as exc:
+            raise AssistantRefusal(exc.status, exc.reason, exc.message) from None
+        except (HostNetError, HostNetInstanceIdMissing):
+            logger.exception("lab assistant: host networking unavailable while drafting edits")
+            raise AssistantRefusal(
+                503, "host_unavailable", "Host networking could not be verified. Try again shortly."
+            ) from None
+        return _stored_batch(batch), preview
+
     @staticmethod
     def _canonical_design(design: dict) -> dict:
         """The design as the build operation will see it: validated, aliases, only set fields."""
@@ -1061,10 +1388,10 @@ class LabAssistantService:
         visible = [network for network in networks if not network["implicit"]]
         filename = validated["lab"]["filename"]
         lines = [f"+ lab \"{lab.get('name', '')}\" → /{filename}"]
-        if lab.get("description"):
-            lines.append(f"    description: {lab['description']}")
-        if lab.get("body"):
-            lines.append(f"    instructions: {lab['body']}")
+        # Continuation lines of free text stay indented, so none reads as a change.
+        for key, label in (("description", "description"), ("body", "instructions")):
+            if lab.get(key):
+                lines.append(f"    {label}: " + "\n      ".join(str(lab[key]).splitlines()))
         for node in nodes:
             lines.append(
                 f"+ node {node['name']} ({node['type']} {node['template']} / {node['image']}, "
@@ -1175,6 +1502,7 @@ class LabAssistantService:
 
     def _plan_view(self, plan: Plan) -> dict:
         layout = plan.kind == KIND_LAYOUT
+        existing = plan.kind in (KIND_LAYOUT, KIND_EDIT)
         return {
             "id": plan.id,
             "kind": plan.kind,
@@ -1183,6 +1511,7 @@ class LabAssistantService:
             "stale": plan.stale,
             "errors": plan.errors,
             "valid": plan.status == PLAN_PROPOSED and not plan.stale,
+            "recovery": plan.recovery and plan.status == PLAN_PROPOSED,
             "created_at": _iso(plan.created_at),
             "expires_at": _iso(plan.expires_at),
             "expires_in": max(0, int(plan.expires_at - _now())),
@@ -1193,24 +1522,27 @@ class LabAssistantService:
                 "name": (plan.preview.get("target") or {}).get("name"),
                 "lab_id": plan.lab_id,
                 "revision": plan.revision,
-            } if layout else None,
+            } if existing else None,
             "preview": plan.preview,
         }
 
     async def plan(self, user: UserRead, plan_id: str, credential: Any = None) -> dict:
-        """The stored plan. A layout plan is compared with the lab as it is now."""
+        """The stored plan. A plan for the open lab is compared with the lab as it is now."""
         self._require_enabled()
         plan = self._get_plan(user, plan_id)
-        if plan.kind == KIND_LAYOUT and plan.status == PLAN_PROPOSED:
-            await self._refresh_layout(user, plan, credential, repin=False)
+        if plan.status == PLAN_PROPOSED:
+            if plan.kind == KIND_LAYOUT:
+                await self._refresh_layout(user, plan, credential, repin=False)
+            elif plan.kind == KIND_EDIT:
+                await self._refresh_edit(user, plan, credential, repin=False)
         return self._plan_view(plan)
 
     async def refresh_plan(self, user: UserRead, plan_id: str, credential: Any = None) -> dict:
         """Check the stored plan against the server as it is now.
 
-        A build plan is validated again. A layout plan is reviewed again at the
-        lab's current revision when every moved object still exists, so the
-        user sees the exact before/after before confirming once more.
+        A build plan is validated again. A layout or edit plan is reviewed again
+        at the lab's current revision when the stored changes still apply, so
+        the user sees the exact effect before confirming once more.
         """
         self._require_enabled()
         plan = self._get_plan(user, plan_id)
@@ -1218,6 +1550,9 @@ class LabAssistantService:
             async with plan.lock:
                 if plan.kind == KIND_LAYOUT:
                     await self._refresh_layout(user, plan, credential, repin=True)
+                    return self._plan_view(plan)
+                if plan.kind == KIND_EDIT:
+                    await self._refresh_edit(user, plan, credential, repin=True)
                     return self._plan_view(plan)
                 try:
                     filename, validated, topology = await self._validate_design(user, plan.design, credential)
@@ -1266,6 +1601,50 @@ class LabAssistantService:
         plan.lab_id, plan.revision, plan.positions, plan.preview = lab_id, revision, positions, preview
         plan.stale, plan.errors = False, []
 
+    async def _refresh_edit(self, user: UserRead, plan: Plan, credential: Any, *, repin: bool) -> None:
+        """Compare an edit plan with the lab as it is now; writes nothing.
+
+        Without ``repin`` a moved revision only marks the plan stale. With it
+        the stored changes are drafted again against the current document and,
+        if they still apply, the plan is bound to that revision with a new
+        review. A plan awaiting recovery is left as reviewed: only sending the
+        same batch again can tell whether it was saved.
+        """
+        try:
+            scoped = self._scoped_target(user, plan.target, credential)
+            data = await asyncio.to_thread(self._read_lab, scoped)
+        except AssistantRefusal as exc:
+            plan.stale, plan.errors = True, [{"message": f"{exc.message} Ask again for a fresh plan."}]
+            return
+        if plan.status != PLAN_PROPOSED:
+            return
+        if str(data.get("id") or "") != plan.lab_id:
+            plan.stale, plan.errors = True, [{
+                "message": "The lab at this path was replaced since this plan was reviewed. Ask again for a fresh plan."
+            }]
+            return
+        if plan.recovery:
+            return
+        revision = _revision(data)
+        if not repin:
+            if revision != plan.revision:
+                plan.stale, plan.errors = True, [{
+                    "message": f"The lab changed since this plan was reviewed (revision {plan.revision} → {revision})."
+                               " Check it again before applying."
+                }]
+            return
+        try:
+            stored, preview = await self._draft_edit(user, scoped, _unpinned(plan.design), data)
+        except DesignRejected as exc:
+            plan.stale, plan.errors = True, exc.errors
+            return
+        except AssistantRefusal as exc:
+            plan.stale, plan.errors = True, [{"message": exc.message}]
+            return
+        plan.design, plan.preview = stored, preview
+        plan.revision = preview["target"]["revision"]
+        plan.stale, plan.errors = False, []
+
     async def discard_plan(self, user: UserRead, plan_id: str) -> dict:
         self._require_enabled()
         plan = self._get_plan(user, plan_id)
@@ -1296,6 +1675,8 @@ class LabAssistantService:
                 raise AssistantRefusal(409, "plan_stale", "The server changed since this plan was reviewed. Refresh it first.")
             if plan.kind == KIND_LAYOUT:
                 return await self._apply_layout(user, plan, request)
+            if plan.kind == KIND_EDIT:
+                return await self._apply_edit(user, plan, request, db)
             return await self._apply_build(user, plan, request, db)
 
     async def _apply_build(self, user: UserRead, plan: Plan, request: Any, db: Any) -> tuple[int, dict]:
@@ -1409,13 +1790,119 @@ class LabAssistantService:
         await self._audit_apply(user, plan, "success", 200, False)
         return self._success(plan, replayed=False)
 
+    async def _apply_edit(self, user: UserRead, plan: Plan, request: Any, db: Any) -> tuple[int, dict]:
+        """Replay the reviewed batch through the canonical edit operation.
+
+        The operation binds it to the reviewed lab identity and revision under
+        the lab lock, saves it as one revision with a receipt under the plan's
+        key, and audits and publishes it. An attempt that ends without an
+        answer leaves the plan confirmable: the same batch and key then return
+        the saved result instead of saving twice.
+        """
+        from app.routers import lab_edits as edit_router
+
+        try:
+            scoped = self._scoped_target(user, plan.target, _credential_of(request))
+            data = await asyncio.to_thread(self._read_lab, scoped)
+        except AssistantRefusal as exc:
+            if plan.recovery:
+                raise
+            await self._store_failure(user, plan, exc.status, f"{exc.message} The plan was not applied.", reason=exc.reason)
+            return self._stored(plan, exc.status, replayed=False)
+        if str(data.get("id") or "") != plan.lab_id:
+            plan.recovery = False
+            return await self._stale_failure(
+                user, plan, "The lab at this path was replaced since this plan was reviewed. Ask again for a fresh plan."
+            )
+        current = _revision(data)
+        if current != plan.revision and not plan.recovery:
+            return await self._stale_failure(
+                user, plan,
+                f"The lab changed since this plan was reviewed (revision {plan.revision} → {current})."
+                " Check it again before applying.",
+            )
+        plan.status = PLAN_APPLYING
+        interrupted = (
+            "The save ended without an answer. Apply the same plan again to get its result; it cannot be saved twice."
+        )
+        try:
+            result = await edit_router.edit_lab(
+                lab_path=scoped,
+                batch=lab_edits.LabEditBatch.model_validate(plan.design),
+                request=PinnedRequest(request, plan.revision),
+                response=Response(),
+                mode="apply",
+                idempotency_key=IDEMPOTENCY_PREFIX + plan.id,
+                current_user=user,
+                db=db,
+            )
+        except asyncio.CancelledError:
+            self._await_recovery(plan, interrupted)
+            await self._audit_apply(user, plan, "failed", 503, False)
+            raise
+        except HTTPException as exc:
+            # A request guard refused it before anything was saved.
+            detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+            await self._store_failure(
+                user, plan, exc.status_code, str(detail.get("message") or "The plan was refused."),
+                reason=detail.get("reason"),
+            )
+            return self._stored(plan, exc.status_code, replayed=False)
+        except Exception:
+            logger.exception("lab assistant plan %s: edit apply raised", plan.id)
+            self._await_recovery(plan, interrupted)
+            return await self._retryable_failure(user, plan, 503, "apply_uncertain", interrupted)
+        if isinstance(result, JSONResponse):
+            status = int(result.status_code)
+            body = json.loads(bytes(result.body))
+            message = str(body.get("message") or "The plan was refused.")
+            reason = str(body.get("reason") or _FAILURE_REASONS.get(status, "apply_failed"))
+            if status == 503:
+                # Nothing was saved this time; the reviewed batch can be sent again.
+                plan.status = PLAN_PROPOSED
+                return await self._retryable_failure(user, plan, status, reason, message)
+            if status == 412 or reason in _RECHECKABLE_REASONS:
+                # No receipt answered, so nothing was ever saved under this key.
+                plan.status, plan.recovery = PLAN_PROPOSED, False
+                return await self._stale_failure(
+                    user, plan, f"{message} Check it again before applying.",
+                    reason="plan_stale" if reason in ("stale_revision", "lab_identity_changed") else reason,
+                )
+            await self._store_failure(user, plan, status, message, reason=reason)
+            return self._stored(plan, status, replayed=False)
+        saved = result.data.model_dump(mode="json", by_alias=True)
+        plan.status, plan.recovery, plan.errors = PLAN_APPLIED, False, []
+        plan.result_status = int(result.code)
+        plan.result = saved
+        self._detach_plan(plan)
+        await self._audit_apply(user, plan, "success", plan.result_status, bool(saved.get("replayed")))
+        return self._success(plan, replayed=bool(saved.get("replayed")))
+
+    @staticmethod
+    def _await_recovery(plan: Plan, message: str) -> None:
+        """Keep a plan whose save may or may not have landed confirmable."""
+        plan.status, plan.recovery, plan.stale = PLAN_PROPOSED, True, False
+        plan.errors = [{"message": message}]
+        plan.expires_at = max(plan.expires_at, _now() + PLAN_TTL_SECONDS)
+
+    async def _retryable_failure(
+        self, user: UserRead, plan: Plan, status: int, reason: str, message: str
+    ) -> tuple[int, dict]:
+        """Report a failed attempt without consuming the plan."""
+        await self._audit_apply(user, plan, "failed", status, False)
+        return status, {
+            "code": status, "status": "fail", "message": message, "reason": reason,
+            "plan_id": plan.id, "kind": plan.kind, "replayed": False,
+        }
+
     async def _stale_failure(
         self, user: UserRead, plan: Plan, message: str, *, status: int = 409, reason: str = "plan_stale"
     ) -> tuple[int, dict]:
         """Refuse an apply that no longer matches the server, without consuming the plan.
 
-        Nothing was written, so the user may check the plan again (a layout plan
-        is reviewed again at the current revision) and confirm once more.
+        Nothing was written, so the user may check the plan again (a plan for the
+        open lab is reviewed again at the current revision) and confirm once
+        more.
         """
         plan.stale = True
         plan.errors = [{"message": message}]
@@ -1428,10 +1915,8 @@ class LabAssistantService:
     def _success(self, plan: Plan, *, replayed: bool) -> tuple[int, dict]:
         # The first apply answers with the operation's own status; a replay is 200.
         status = 200 if replayed else int(plan.result_status or 200)
-        return status, {
-            "plan_id": plan.id, "kind": plan.kind, "replayed": replayed,
-            "layout" if plan.kind == KIND_LAYOUT else "build": plan.result,
-        }
+        # The result sits under the plan's kind: ``build``, ``layout`` or ``edit``.
+        return status, {"plan_id": plan.id, "kind": plan.kind, "replayed": replayed, plan.kind: plan.result}
 
     @staticmethod
     def _resolve_target(user: UserRead, design: dict) -> str | None:
@@ -1467,6 +1952,22 @@ class LabAssistantService:
                 "nodes": len(moves.get("nodes") or []),
                 "networks": len(moves.get("networks") or []),
                 "links": 0,
+                "lab_id": plan.lab_id,
+                "revision": plan.revision,
+                "revision_after": (plan.result or {}).get("revision") if plan.result else None,
+            }
+        elif plan.kind == KIND_EDIT:
+            diff = (plan.preview or {}).get("diff") or {}
+            added = diff.get("added") or {}
+            removed = diff.get("removed") or {}
+            counts = {
+                "nodes": len(added.get("nodes") or []),
+                "networks": len(added.get("networks") or []),
+                "links": sum(len(link["ids"]) for link in added.get("links") or []),
+                "removed_nodes": len(removed.get("nodes") or []),
+                "removed_networks": len(removed.get("networks") or []),
+                "removed_links": len(removed.get("links") or []),
+                "renamed": len(diff.get("renamed") or []),
                 "lab_id": plan.lab_id,
                 "revision": plan.revision,
                 "revision_after": (plan.result or {}).get("revision") if plan.result else None,

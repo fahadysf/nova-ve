@@ -171,6 +171,8 @@
     <ApiTokens />
     <LabApprovalPanel />
     <LabApprovalPanel operation="console" />
+    <LabApprovalPanel operation="delete" />
+    <LabApprovalPanel operation="startup" />
 
     <!-- #421: per-browser appearance themes; independent of the profile load. -->
     <AppearanceSettings />

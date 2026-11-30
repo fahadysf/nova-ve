@@ -19,7 +19,8 @@ import { ApiError } from '$lib/api';
 import type { AssistantEventHandlers, AssistantTurnEventName } from '$lib/services/labAssistant';
 import LabAssistant from '$lib/components/labs/LabAssistant.svelte';
 import {
-  CONVERSATION_ID, LAB, LAYOUT_PLAN_ID, PLAN_ID, TURN_ID, buildResult, layoutPlan, layoutResult, plan, status, turn, usage
+  CONVERSATION_ID, EDIT_PLAN_ID, LAB, LAYOUT_PLAN_ID, PLAN_ID, TURN_ID, buildResult, editPlan, editResult, layoutPlan,
+  layoutResult, plan, status, turn, usage
 } from './labAssistantFixtures';
 
 const loadLabAssistantStatus = vi.fn();
@@ -449,5 +450,84 @@ describe('LabAssistant layout plan', () => {
     expect(await screen.findByTestId('assistant-apply-error')).toHaveTextContent('Check it again before applying');
     await waitFor(() => expect(screen.getByTestId('assistant-apply')).toBeDisabled());
     expect(screen.queryByTestId('assistant-applied')).toBeNull();
+  });
+});
+
+async function reachEditPlan(overrides: Parameters<typeof editPlan>[0] = {}): Promise<void> {
+  await send('Add a router and remove R4');
+  await emit('plan', { plan: editPlan(overrides) });
+  await emit('done', { status: 'succeeded' });
+  await screen.findByTestId('assistant-plan');
+}
+
+async function confirmApply(): Promise<void> {
+  await fireEvent.click(screen.getByTestId('assistant-apply'));
+  await fireEvent.click(await screen.findByTestId('assistant-confirm-apply'));
+}
+
+describe('LabAssistant edit plan', () => {
+  it('warns about removals, shows the text diff and applies by id after confirmation', async () => {
+    applyAssistantPlan.mockResolvedValue(editResult());
+    const panel = renderPanel({ labRevision: 4 });
+    await reachEditPlan();
+    const section = screen.getByTestId('assistant-plan');
+    expect(section).toHaveAttribute('data-kind', 'edit');
+    expect(section).toHaveTextContent('Proposed lab changes: Existing');
+    expect(section).toHaveTextContent('reviewed at revision 4');
+    expect(screen.getByTestId('assistant-plan-destructive')).toHaveTextContent('removes objects');
+    expect(screen.getByRole('region', { name: 'Text diff of the proposed lab changes' })).toHaveTextContent(
+      '- node R4'
+    );
+
+    await fireEvent.click(screen.getByTestId('assistant-apply'));
+    expect(await screen.findByTestId('assistant-confirm')).toHaveTextContent('Removes 1 node (R4)');
+    expect(screen.getByTestId('assistant-confirm-apply')).toHaveTextContent('Confirm removal and save changes');
+    expect(applyAssistantPlan).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByTestId('assistant-confirm-apply'));
+    await waitFor(() => expect(screen.getByTestId('assistant-applied')).toHaveTextContent('Lab updated: revision 4 → 5.'));
+    expect(applyAssistantPlan).toHaveBeenCalledWith(EDIT_PLAN_ID);
+    await fireEvent.click(screen.getByTestId('assistant-finish'));
+    expect(panel.onApplied).toHaveBeenCalledWith(editResult());
+  });
+
+  it('keeps a plan with an unknown outcome confirmable after the lab revision moved', async () => {
+    applyAssistantPlan.mockRejectedValueOnce(new ApiError('The save ended without an answer.', { statusCode: 503, reason: 'apply_uncertain' }));
+    applyAssistantPlan.mockResolvedValueOnce(editResult(true));
+    loadAssistantPlan.mockResolvedValue(
+      editPlan({ recovery: true, errors: [{ message: 'Apply the same plan again to get its result.' }] })
+    );
+    const view = renderPanel({ labRevision: 4 });
+    await reachEditPlan();
+    await confirmApply();
+    expect(await screen.findByTestId('assistant-plan-errors')).toHaveTextContent('Apply the same plan again');
+    await view.rerender({ labRevision: 5 });
+    expect(screen.queryByTestId('assistant-plan-stale-revision')).toBeNull();
+    expect(screen.getByTestId('assistant-apply')).toBeEnabled();
+    await confirmApply();
+    await waitFor(() =>
+      expect(screen.getByTestId('assistant-applied')).toHaveTextContent('already saved by an earlier confirmation')
+    );
+  });
+
+  it('reads the stored result when the reply to a saved edit was lost', async () => {
+    applyAssistantPlan.mockRejectedValueOnce(new Error('Unable to reach the API.'));
+    applyAssistantPlan.mockResolvedValueOnce(editResult(true));
+    loadAssistantPlan.mockResolvedValue(editPlan({ status: 'applied', valid: false }));
+    renderPanel({ labRevision: 4 });
+    await reachEditPlan();
+    await confirmApply();
+    await waitFor(() => expect(screen.getByTestId('assistant-applied')).toHaveTextContent('revision 4 → 5'));
+    expect(screen.queryByTestId('assistant-apply-error')).toBeNull();
+    expect(applyAssistantPlan).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the plan on screen when the server cannot be reached at all', async () => {
+    applyAssistantPlan.mockRejectedValue(new Error('Unable to reach the API.'));
+    loadAssistantPlan.mockRejectedValue(new Error('Unable to reach the API.'));
+    renderPanel({ labRevision: 4 });
+    await reachEditPlan();
+    await confirmApply();
+    expect(await screen.findByTestId('assistant-apply-error')).toHaveTextContent('Unable to reach the API.');
+    expect(screen.getByTestId('assistant-apply')).toBeEnabled();
   });
 });

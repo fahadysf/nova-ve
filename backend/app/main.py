@@ -22,6 +22,8 @@ from app.routers import (
     lab_console_automation,
     lab_edits,
     lab_link_runtime,
+    lab_operations,
+    lab_startup_config,
     labs,
     library,
     links,
@@ -137,6 +139,8 @@ app.include_router(lab_assistant.router)
 app.include_router(lab_build.router)
 app.include_router(lab_console_automation.router)
 app.include_router(lab_edits.router)
+app.include_router(lab_operations.history_router)
+app.include_router(lab_startup_config.router)
 app.include_router(labs.router)
 app.include_router(listing.router)
 # #429: the snippet definition library (/api/library/snippets) precedes the
@@ -318,13 +322,24 @@ async def start_cluster():
     cluster_service.start_background()
 
 
+@app.on_event("startup")
+async def recover_lifecycle_operations():
+    from app.services.lifecycle_operations import service
+
+    await service.recover()
+
+
 @app.on_event("shutdown")
 async def shutdown():
     from app.services.console_recording import get_console_recorder
     from app.services.console_snippets import get_snippet_runner
 
     from app.services.cluster.service import cluster_service
+    from app.services.lifecycle_operations import service as lifecycle_operations
+    from app.services.lab_startup_config import get_startup_config
 
+    await lifecycle_operations.shutdown()
+    await get_startup_config().wait_for_saves(timeout=15)
     await cluster_service.stop_background()
     await labs.node_catalog_service.close()
     retention_task = getattr(app.state, "recording_retention_task", None)

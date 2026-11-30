@@ -17,7 +17,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api';
-import { layoutPlan, plan, status, turn, usage } from './labAssistantFixtures';
+import { editPlan, layoutPlan, plan, status, turn, usage } from './labAssistantFixtures';
 
 const apiRequest = vi.fn();
 
@@ -368,5 +368,51 @@ describe('labAssistant presentation', () => {
     const refusing = { getItem: () => { throw new Error('no'); } } as unknown as Storage;
     expect(readStoredConversation(refusing, null)).toBeNull();
     expect(() => storeConversation({ setItem: () => { throw new Error('no'); } } as unknown as Storage, null, 'c')).not.toThrow();
+  });
+});
+
+describe('edit plans', () => {
+  it('states every addition, rename and removal before confirmation', () => {
+    const text = describePlanEffects(editPlan());
+    expect(text).toContain('In lab “Existing” (/team/existing.json, revision 4)');
+    expect(text).toContain('Removes 1 node (R4), 2 links');
+    expect(text).toContain('Removal cannot be undone here.');
+    expect(text).toContain('Adds 1 node (R3), 1 link (R3 eth0 ↔ "LAN") (1 vCPU, 128 MB).');
+    expect(text).toContain('Renames “R2” to “Edge”.');
+    expect(text).toContain('New nodes are saved stopped.');
+  });
+
+  it('goes stale when the lab moves on, unless its own save may have moved it', () => {
+    expect(planOutlivedRevision(editPlan(), 4)).toBe(false);
+    expect(planOutlivedRevision(editPlan(), 5)).toBe(true);
+    expect(planOutlivedRevision(editPlan({ recovery: true }), 5)).toBe(false);
+  });
+
+  it('draws changes in place and a removed node-to-node connection once', () => {
+    const current = editPlan();
+    expect(planOverlayOrigin(current, [{ left: 600, top: 10 }], [])).toEqual({ x: 0, y: 0 });
+    const geometry = planOverlayGeometry(current, { x: 0, y: 0 });
+    expect(geometry.title).toBe('Proposed lab changes: Existing');
+    expect(geometry.items.map((item) => [item.key, item.tone, item.x, item.y])).toEqual([
+      ['remove-node-4', 'remove', 600, 10],
+      ['add-node-6', 'add', 240, 300],
+      ['rename-node-2', 'rename', 300, 10]
+    ]);
+    // The hidden bridge is neither a ghost nor an end of a drawn line.
+    expect(geometry.links.map((link) => [link.tone, link.label])).toEqual([
+      ['remove', 'Remove R1 eth0 ↔ R4 eth0'],
+      ['add', 'Add R3 eth0 ↔ "LAN"']
+    ]);
+    expect([geometry.links[0].x1, geometry.links[0].x2]).toEqual([95, 685]);
+  });
+
+  it('keeps finite bounds when only connections change', () => {
+    const current = editPlan();
+    current.preview.diff.added = { nodes: [], networks: [], links: [] };
+    current.preview.diff.removed = { ...current.preview.diff.removed, nodes: [], networks: [] };
+    current.preview.diff.renamed = [];
+    const { bounds } = planOverlayGeometry(current, { x: 0, y: 0 });
+    expect(bounds.x).toBe(10);
+    expect(Number.isFinite(bounds.width) && bounds.width > 0).toBe(true);
   });
 });

@@ -28,8 +28,6 @@ stack trace, never the credential.
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict, deque
-import time
 import logging
 import traceback
 from typing import Any
@@ -40,7 +38,8 @@ from starlette.requests import ClientDisconnect
 
 from app.config import get_settings
 from app.database import get_db
-from app.request_context import client_ip
+from app.request_context import CREDENTIAL_SCOPE_KEY, client_ip
+from app.services.auth_throttle import AuthThrottled, THROTTLED_REASON, auth_throttle
 from app.services.mcp import http, server
 from app.services.mcp.jsonrpc import INTERNAL_ERROR, NO_ID, McpError, dump, error_body, parse_message
 from app.services.mcp.negotiation import Negotiated, error_status, negotiate
@@ -91,6 +90,10 @@ class Inflight:
     def __init__(self) -> None:
         self._total = 0
         self._per_credential: dict[Any, int] = {}
+        self.failures = 0
+
+    def status(self) -> dict[str, int]:
+        return {"active_requests": self._total, "failed_requests": self.failures}
 
     def acquire(self, credential: Any, *, per_credential: int, total: int) -> int | None:
         """Reserve a slot: ``None`` when taken, otherwise the status to answer."""
@@ -114,32 +117,12 @@ class Inflight:
 
 _inflight = Inflight()
 
-# Limit invalid credentials before they can consume DB and audit connections.
-_AUTH_WINDOW_SECONDS = 60
-_AUTH_FAILURE_LIMIT = 30
-_auth_failures: OrderedDict[str, deque[float]] = OrderedDict()
 
+def connection_status() -> dict[str, int]:
+    """Process-local MCP request counts for the administrator's settings."""
+    from app.services.mcp.subscriptions import active_count
 
-def _auth_retry_after(peer: str, *, record: bool = False) -> int:
-    now = time.monotonic()
-    failures = _auth_failures.get(peer)
-    if failures is not None:
-        while failures and now - failures[0] >= _AUTH_WINDOW_SECONDS:
-            failures.popleft()
-        if not failures:
-            del _auth_failures[peer]
-            failures = None
-    if record:
-        if failures is None:
-            if len(_auth_failures) >= 4096:
-                _auth_failures.popitem(last=False)
-            failures = _auth_failures.setdefault(peer, deque(maxlen=_AUTH_FAILURE_LIMIT))
-        failures.append(now)
-        _auth_failures.move_to_end(peer)
-    if failures and len(failures) >= _AUTH_FAILURE_LIMIT:
-        return max(1, int(_AUTH_WINDOW_SECONDS - (now - failures[0])) + 1)
-    return 0
-
+    return {**_inflight.status(), "active_subscriptions": active_count()}
 
 def _limits(settings: Any) -> dict[str, Any]:
     def whole(name: str, default: int) -> int:
@@ -155,6 +138,8 @@ def _limits(settings: Any) -> dict[str, Any]:
 
 
 def _json(status: int, body: dict[str, Any], **headers: str) -> Response:
+    if "error" in body:
+        _inflight.failures += 1
     return Response(dump(body), status_code=status, media_type="application/json", headers={**_BASE_HEADERS, **headers})
 
 
@@ -249,9 +234,6 @@ async def mcp_endpoint(request: Request, db: AsyncSession = Depends(get_db)) -> 
         return _refused(403, "origin_not_allowed", "Forbidden: this Origin is not allowed to call the MCP endpoint.")
 
     peer = client_ip() or "unknown"
-    retry = _auth_retry_after(peer)
-    if retry:
-        return _refused(429, "authentication_throttled", "Too many invalid credentials. Retry later.", retry_after=retry)
     raw_token = http.parse_bearer(request.headers.getlist("authorization"))
     if raw_token is None:
         return _json(
@@ -263,16 +245,17 @@ async def mcp_endpoint(request: Request, db: AsyncSession = Depends(get_db)) -> 
     # Checked against the database on every request: a token that was revoked
     # or has expired is refused from its next call on.
     try:
-        principal = await get_mcp_authenticator()(db, raw_token)
+        principal = await auth_throttle.guard(raw_token, lambda: get_mcp_authenticator()(db, raw_token), peer=peer)
         if isinstance(db, AsyncSession) and db.in_transaction():
             # The operation may call a REST handler in-process and obtain a
             # separate DB connection. Release the authentication read first.
             await db.rollback()
+    except AuthThrottled as exc:
+        return _refused(429, THROTTLED_REASON, str(exc), retry_after=exc.retry_after)
     except Exception as exc:
         _log_failure("token authentication failed", exc, raw_token)
         return _refused(500, "internal_error", "Internal Server Error.")
     if principal is None:
-        _auth_retry_after(peer, record=True)
         logger.warning("mcp: refused bearer credential from %s", peer)
         return _json(
             401,
@@ -283,8 +266,6 @@ async def mcp_endpoint(request: Request, db: AsyncSession = Depends(get_db)) -> 
     # Name the credential the way the REST dependency does, so that an audit
     # row written for an operation reached directly (not through the REST
     # loopback) records the same credential identifier as its REST twin.
-    from app.services.api_tokens import CREDENTIAL_SCOPE_KEY
-
     allowed_roles = getattr(settings, "MCP_ALLOWED_ROLES", None)
     if allowed_roles is not None and principal.user.role not in allowed_roles:
         return _refused(403, "role_not_allowed", "This account's role cannot access the MCP endpoint.")
@@ -351,6 +332,8 @@ async def mcp_endpoint(request: Request, db: AsyncSession = Depends(get_db)) -> 
             if result is None:
                 raise McpError(INTERNAL_ERROR, "Internal error: the method returned no result")
             body = server.encode(message, call, result, limits["response"])
+            if result.get("isError"):
+                _inflight.failures += 1
         finally:
             _inflight.release(credential)
         return Response(body, media_type="application/json", headers=_BASE_HEADERS)

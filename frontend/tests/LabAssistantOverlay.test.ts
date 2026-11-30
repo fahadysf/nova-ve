@@ -11,7 +11,7 @@
 import { render, screen } from '@testing-library/svelte';
 import { describe, expect, it } from 'vitest';
 import LabAssistantOverlayHarness from './LabAssistantOverlayHarness.svelte';
-import { layoutPlan, plan } from './labAssistantFixtures';
+import { editPlan, layoutPlan, plan } from './labAssistantFixtures';
 
 describe('LabAssistantOverlay', () => {
   it('draws every proposed node and connection, and only visible networks', () => {
@@ -65,5 +65,21 @@ describe('LabAssistantOverlay', () => {
     // From the centre of where the object is to the centre of where it goes.
     expect(['x1', 'y1', 'x2', 'y2'].map((name) => trails[0].getAttribute(name))).toEqual(['95', '39', '325', '149']);
     expect(['x1', 'y1', 'x2', 'y2'].map((name) => trails[1].getAttribute(name))).toEqual(['178', '228', '428', '428']);
+  });
+
+  it('draws an edit plan in place, saying and crossing out what is removed', () => {
+    render(LabAssistantOverlayHarness, { props: { plan: editPlan() } });
+    expect(screen.getByTestId('lab-assistant-overlay-title')).toHaveTextContent('Proposed lab changes: Existing');
+    const nodes = screen.getAllByTestId('lab-assistant-overlay-node');
+    expect(nodes.map((node) => [node.getAttribute('data-tone'), node.getAttribute('transform')])).toEqual([
+      ['remove', 'translate(600, 10)'],
+      ['add', 'translate(240, 300)'],
+      ['rename', 'translate(300, 10)']
+    ]);
+    expect(nodes[0]).toHaveTextContent('− remove');
+    expect(nodes[0].querySelectorAll('line')).toHaveLength(1);
+    expect(nodes[2]).toHaveTextContent('renamed from R2');
+    const links = screen.getAllByTestId('lab-assistant-overlay-link');
+    expect(links.map((link) => link.getAttribute('data-tone'))).toEqual(['remove', 'add']);
   });
 });

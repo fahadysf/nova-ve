@@ -2,9 +2,10 @@
 
 The HTTP surface is thin on purpose. Every rule lives in
 :mod:`app.services.lab_assistant`: one model call per turn; a design validated
-by the #439 build operation, or positions checked against the open lab's
-identity and revision, before they become a plan; and an apply that replays the
-stored plan through the canonical operation with no model call.
+by the #439 build operation, positions checked against the open lab's identity
+and revision, or an edit batch drafted by the shared edit operation, before they
+become a plan; and an apply that replays the stored plan through the canonical
+operation with no model call.
 
 Request bodies never carry a model endpoint, a design or positions to apply.
 The endpoint comes from server settings only, and an apply names a plan by id.
@@ -158,7 +159,7 @@ async def get_plan(
     request: Request,
     current_user: UserRead = Depends(get_current_user),
 ):
-    """The exact plan and its normalized diff: the design and topology a build would create, or the before/after of every move. A layout plan is compared with the lab's current revision on every read."""
+    """The exact plan and its normalized diff: the design and topology a build would create, the before/after of every move, or the objects an edit adds and renames. A plan for the open lab is compared with the lab's current revision on every read."""
     try:
         data = await lab_assistant.plan(current_user, plan_id, _credential(request))
     except AssistantRefusal as exc:
@@ -172,7 +173,7 @@ async def refresh_plan(
     request: Request,
     current_user: UserRead = Depends(get_current_user),
 ):
-    """A build plan is validated again. A layout plan is reviewed again at the lab's current revision, when every moved object still exists; otherwise it is marked stale with the reason."""
+    """A build plan is validated again. A layout or edit plan is reviewed again at the lab's current revision, when the stored changes still apply; otherwise it is marked stale with the reason."""
     try:
         data = await lab_assistant.refresh_plan(current_user, plan_id, _credential(request))
     except AssistantRefusal as exc:
@@ -187,7 +188,7 @@ async def apply_plan(
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Applies the stored plan once, exactly as reviewed. The body is empty: the content comes from the plan. A build creates the lab through the same operation as `POST /api/labs/build?mode=apply`, nodes stopped; a layout moves existing objects through the same operation as `PUT /api/labs/{lab}/layout`, with the reviewed revision as `If-Match`, so a concurrent edit refuses it (`plan_stale`). A repeated call returns the stored outcome."""
+    """Applies the stored plan once, exactly as reviewed. The body is empty: the content comes from the plan. A build creates the lab through the same operation as `POST /api/labs/build?mode=apply`, nodes stopped; a layout moves existing objects through the same operation as `PUT /api/labs/{lab}/layout`, with the reviewed revision as `If-Match`, so a concurrent edit refuses it (`plan_stale`); an edit sends the stored batch through the same operation as `POST /api/labs/{lab}/edits?mode=apply`, bound to the reviewed lab and revision and keyed by the plan. A repeated call returns the stored outcome. An edit that failed without saving, or ended without an answer (`apply_uncertain`), stays confirmable."""
     try:
         status, payload = await lab_assistant.apply_plan(current_user, plan_id, request=request, db=db)
     except AssistantRefusal as exc:
@@ -198,6 +199,7 @@ async def apply_plan(
     message = {
         "build": "Lab created." if status == 201 else "Plan already applied.",
         "layout": "Layout updated." if not payload.get("replayed") else "Plan already applied.",
+        "edit": "Lab updated." if not payload.get("replayed") else "Plan already applied.",
     }.get(kind, "Plan applied.")
     return _ok(status, payload, message)
 

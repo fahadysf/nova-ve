@@ -7,6 +7,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.database import get_db
 from app.routers.labs import _scoped_lab_path
+from app.services.auth_throttle import AuthThrottled, auth_throttle
 from app.services.ws_hub import ws_hub
 from app.services.lab_paths import lab_identity, read_canonical_lab
 from app.services.lab_service import LabService, _labs_dir, _normalize_relative_lab_path
@@ -22,7 +23,7 @@ async def _lab_event_principal(token):
     from app.services.api_tokens import authenticate_pat
 
     async for db in get_db():
-        return await authenticate_pat(db, token)
+        return await auth_throttle.guard(token, lambda: authenticate_pat(db, token))
 
 
 async def _lookup_event_principal(token_id):
@@ -84,8 +85,12 @@ class _TokenSubscriber:
         async with self.lock:
             if not await self.check():
                 raise WebSocketDisconnect(code=1008)
+            cursor = {key: event[key] for key in ("type", "seq") if key in event}
+            revision = (event.get("payload") or {}).get("revision")
+            if type(revision) is int and revision >= 0:
+                cursor["revision"] = revision
             async with asyncio.timeout(5):
-                await self.socket.send_json({key: event[key] for key in ("type", "seq") if key in event})
+                await self.socket.send_json(cursor)
 
     async def wait(self):
         async def read():
@@ -143,6 +148,10 @@ async def lab_ws(websocket: WebSocket, lab: str, last_seq: int = 0):
                         from app.schemas.user import UserRead
                         user = UserRead.model_validate(db_user)
                 break
+    except AuthThrottled:
+        # "Try again later": the credential was not checked.
+        await websocket.close(code=1013)
+        return
     except Exception:
         pass
 

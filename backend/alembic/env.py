@@ -7,7 +7,8 @@ from alembic import context
 from app.database import Base
 from app.config import get_settings
 from app.models import cluster  # noqa: F401
-from app.models import User, LabMeta, Pod, Html5Session, AuditLog  # noqa: F401 — register tables in metadata
+from app.models import User, LabMeta, Pod, Html5Session, AuditLog, LifecycleOperationRecord  # noqa: F401
+from app.models.api_token import ApiToken  # noqa: F401 — register table in metadata
 
 settings = get_settings()
 config = context.config

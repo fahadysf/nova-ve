@@ -185,6 +185,82 @@ export interface AssistantLayoutPreview {
   text: string;
 }
 
+/** A node an edit plan adds or removes. */
+export type AssistantEditNode = {
+  id: number;
+  ref?: string | null;
+  name: string;
+  type: string;
+  template: string;
+  image: string;
+  cpu: number;
+  ram: number;
+  left: number;
+  top: number;
+  interface_count: number;
+};
+
+export type AssistantEditNetwork = {
+  id: number;
+  ref?: string | null;
+  name: string;
+  type: string;
+  left: number;
+  top: number;
+  /** The hidden bridge behind a node-to-node connection. */
+  implicit?: boolean;
+};
+
+/** One side of a connection an edit plan adds or removes. */
+export type AssistantEditEnd = {
+  kind: 'node' | 'network';
+  id: number;
+  name: string;
+  /** Added by this plan. */
+  new: boolean;
+  left: number;
+  top: number;
+  interface_index: number | null;
+  label: string;
+  implicit: boolean;
+};
+
+export type AssistantEditLink = {
+  id: string;
+  ids?: string[];
+  ref?: string | null;
+  from: AssistantEditEnd;
+  to: AssistantEditEnd;
+  label: string;
+};
+
+export type AssistantEditRename = {
+  kind: 'node' | 'network';
+  id: number;
+  from: string | null;
+  to: string;
+  left: number;
+  top: number;
+};
+
+export type AssistantEditObjects = {
+  nodes: AssistantEditNode[];
+  networks: AssistantEditNetwork[];
+  links: AssistantEditLink[];
+};
+
+export interface AssistantEditPreview {
+  kind: 'edit';
+  target: { kind: 'lab'; path: string; name: string; lab_id: string; revision: number };
+  diff: { added: AssistantEditObjects; removed: AssistantEditObjects; renamed: AssistantEditRename[] };
+  /** True when the plan removes anything. */
+  destructive: boolean;
+  resources: { cpu: number; ram_mb: number };
+  lab_resources: { cpu: number; ram_mb: number };
+  /** The server-written diff: the accessible form of the review. */
+  text: string;
+}
+
 interface AssistantPlanBase {
   id: string;
   conversation_id: string;
@@ -192,6 +268,8 @@ interface AssistantPlanBase {
   stale: boolean;
   errors: AssistantDesignError[];
   valid: boolean;
+  /** A save ended without an answer; applying again returns or completes it, once. */
+  recovery?: boolean;
   created_at: string | null;
   expires_at: string | null;
   expires_in: number;
@@ -215,7 +293,17 @@ export interface AssistantLayoutPlan extends AssistantPlanBase {
   preview: AssistantLayoutPreview;
 }
 
-export type AssistantPlan = AssistantBuildPlan | AssistantLayoutPlan;
+/** Additions, renames and removals in the open lab, bound to its identity and revision. */
+export interface AssistantEditPlan extends AssistantPlanBase {
+  kind: 'edit';
+  /** The exact edit batch the server will save. */
+  design: Record<string, unknown>;
+  positions: null;
+  lab: { path: string; name: string | null; lab_id: string; revision: number };
+  preview: AssistantEditPreview;
+}
+
+export type AssistantPlan = AssistantBuildPlan | AssistantLayoutPlan | AssistantEditPlan;
 
 export type AssistantConversation = {
   id: string;
@@ -259,7 +347,17 @@ export interface AssistantLayoutApplyResult {
   layout: AssistantLayoutResult;
 }
 
-export type AssistantApplyResult = AssistantBuildApplyResult | AssistantLayoutApplyResult;
+export interface AssistantEditApplyResult {
+  plan_id: string;
+  kind: 'edit';
+  replayed: boolean;
+  edit: { revision: number; base_revision: number };
+}
+
+export type AssistantApplyResult =
+  | AssistantBuildApplyResult
+  | AssistantLayoutApplyResult
+  | AssistantEditApplyResult;
 export type AssistantTurnEventName =
   | 'accepted'
   | 'reset'
@@ -507,11 +605,43 @@ export function planTargetPath(plan: AssistantPlan): string {
 
 /** The lab a plan is about, by name when the server knows it. */
 export function planLabName(plan: AssistantPlan): string {
-  return plan.kind === 'layout' ? plan.lab.name ?? plan.lab.path : plan.preview.lab.name;
+  return plan.kind === 'build' ? plan.preview.lab.name : plan.lab.name ?? plan.lab.path;
+}
+
+function describeObjects(objects: AssistantEditObjects): string {
+  const parts: string[] = [];
+  if (objects.nodes.length) {
+    parts.push(`${count(objects.nodes.length, 'node')} (${objects.nodes.map((node) => node.name).join(', ')})`);
+  }
+  const networks = objects.networks.filter((network) => !network.implicit);
+  if (networks.length) {
+    parts.push(`${count(networks.length, 'network')} (${networks.map((network) => `“${network.name}”`).join(', ')})`);
+  }
+  if (objects.links.length) {
+    parts.push(`${count(objects.links.length, 'link')} (${objects.links.map((link) => link.label).join(', ')})`);
+  }
+  return parts.join(', ');
+}
+
+function describeEditEffects(plan: AssistantEditPlan): string {
+  const { added, removed, renamed } = plan.preview.diff;
+  const effects: string[] = [];
+  const removes = describeObjects(removed);
+  if (removes) effects.push(`Removes ${removes}. Removal cannot be undone here.`);
+  const adds = describeObjects(added);
+  if (adds) {
+    effects.push(`Adds ${adds} (${plan.preview.resources.cpu} vCPU, ${plan.preview.resources.ram_mb} MB).`);
+  }
+  if (renamed.length) {
+    effects.push(`Renames ${renamed.map((change) => `“${change.from ?? ''}” to “${change.to}”`).join(', ')}.`);
+  }
+  if (added.nodes.length) effects.push('New nodes are saved stopped.');
+  return `In lab “${planLabName(plan)}” (${plan.lab.path}, revision ${plan.lab.revision}): ${effects.join(' ')}`;
 }
 
 /** One sentence with the exact target and effects, shown before confirmation. */
 export function describePlanEffects(plan: AssistantPlan): string {
+  if (plan.kind === 'edit') return describeEditEffects(plan);
   if (plan.kind === 'layout') {
     const point = (at: { left: number; top: number }) => `${at.left},${at.top}`;
     const changes = [
@@ -536,11 +666,14 @@ export function describePlanEffects(plan: AssistantPlan): string {
 }
 
 /**
- * True while the open lab's revision differs from the one a layout plan was
- * reviewed at: someone edited the lab, so the preview no longer matches.
+ * True while the open lab's revision differs from the one a layout or edit plan
+ * was reviewed at: someone edited the lab, so the preview no longer matches. A
+ * plan awaiting recovery is exempt: its own save may be what moved the lab.
  */
 export function planOutlivedRevision(plan: AssistantPlan | null, labRevision: number | null): boolean {
-  return plan !== null && plan.kind === 'layout' && labRevision !== null && plan.lab.revision !== labRevision;
+  return (
+    plan !== null && plan.kind !== 'build' && !plan.recovery && labRevision !== null && plan.lab.revision !== labRevision
+  );
 }
 
 function count(amount: number, noun: string): string {
@@ -595,7 +728,7 @@ export function planOverlayOrigin(
   currentNetworks: OverlayBox[]
 ): { x: number; y: number } {
   // Positions of the open lab are already in the canvas' coordinates.
-  if (plan.kind === 'layout') return { x: 0, y: 0 };
+  if (plan.kind !== 'build') return { x: 0, y: 0 };
   const boxes = [...currentNodes, ...currentNetworks];
   if (!boxes.length) return { x: 0, y: 0 };
   const right = Math.max(...boxes.map((box) => box.left + boxWidth(box)));
@@ -605,6 +738,9 @@ export function planOverlayOrigin(
 
 export type OverlayItemKind = 'node' | 'network';
 
+/** What an edit plan does to the thing drawn. */
+export type OverlayTone = 'add' | 'remove' | 'rename';
+
 /** One ghost on the canvas: a proposed object at the position it would have. */
 export type OverlayItem = {
   key: string;
@@ -613,9 +749,18 @@ export type OverlayItem = {
   y: number;
   title: string;
   detail: string;
+  tone?: OverlayTone;
 };
 
-export type OverlayLink = { id: string; label: string; x1: number; y1: number; x2: number; y2: number };
+export type OverlayLink = {
+  id: string;
+  label: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  tone?: OverlayTone;
+};
 
 /** A move: from where the object is to where the plan puts it. */
 export type OverlayTrail = { id: string; label: string; x1: number; y1: number; x2: number; y2: number };
@@ -650,8 +795,82 @@ function boundsOf(boxes: { kind: OverlayItemKind; x: number; y: number }[]): Ove
   };
 }
 
+/**
+ * The connections to draw. A node-to-node connection being removed is two
+ * records through a hidden bridge the canvas does not show: draw it once,
+ * between the two nodes.
+ */
+function editLines(links: AssistantEditLink[], tone: OverlayTone): OverlayLink[] {
+  const hidden = new Map<number, { link: AssistantEditLink; end: AssistantEditEnd }[]>();
+  const lines: OverlayLink[] = [];
+  const line = (id: string, label: string, from: AssistantEditEnd, to: AssistantEditEnd) => {
+    const start = centre(from.kind, from.left, from.top);
+    const end = centre(to.kind, to.left, to.top);
+    lines.push({ id: `${tone}-${id}`, label, x1: start.x, y1: start.y, x2: end.x, y2: end.y, tone });
+  };
+  const verb = tone === 'remove' ? 'Remove' : 'Add';
+  for (const link of links) {
+    const ends = [link.from, link.to];
+    const bridge = ends.find((end) => end.implicit);
+    if (!bridge) {
+      line(link.id, `${verb} ${link.label}`, link.from, link.to);
+      continue;
+    }
+    const other = ends.find((end) => end !== bridge) ?? bridge;
+    hidden.set(bridge.id, [...(hidden.get(bridge.id) ?? []), { link, end: other }]);
+  }
+  for (const halves of hidden.values()) {
+    if (halves.length !== 2) continue;
+    const [first, second] = halves;
+    line(first.link.id, `${verb} ${first.end.label} ↔ ${second.end.label}`, first.end, second.end);
+  }
+  return lines;
+}
+
+function editGeometry(plan: AssistantEditPlan): OverlayGeometry {
+  const { added, removed, renamed } = plan.preview.diff;
+  const objects = (tone: 'add' | 'remove', source: AssistantEditObjects): OverlayItem[] => {
+    const word = tone === 'add' ? '+ add' : '− remove';
+    return [
+      ...source.nodes.map((node) => ({
+        key: `${tone}-node-${node.id}`, kind: 'node' as const, x: node.left, y: node.top, title: node.name,
+        detail: `${word} · ${node.image}`, tone
+      })),
+      ...source.networks
+        .filter((network) => !network.implicit)
+        .map((network) => ({
+          key: `${tone}-network-${network.id}`, kind: 'network' as const, x: network.left, y: network.top,
+          title: `${tone === 'add' ? '+' : '−'} ${network.name || network.type}`, detail: '', tone
+        }))
+    ];
+  };
+  const items: OverlayItem[] = [
+    ...objects('remove', removed),
+    ...objects('add', added),
+    ...renamed.map((change) => ({
+      key: `rename-${change.kind}-${change.id}`, kind: change.kind, x: change.left, y: change.top, title: change.to,
+      detail: `renamed from ${change.from ?? ''}`, tone: 'rename' as const
+    }))
+  ];
+  const links = [...editLines(removed.links, 'remove'), ...editLines(added.links, 'add')];
+  // A plan that only changes connections has no ghost to measure.
+  const ends = [...removed.links, ...added.links]
+    .flatMap((link) => [link.from, link.to])
+    .filter((end) => !end.implicit)
+    .map((end) => ({ kind: end.kind, x: end.left, y: end.top }));
+  const boxes = [...items, ...ends];
+  return {
+    title: `Proposed lab changes: ${planLabName(plan)}`,
+    items,
+    links,
+    trails: [],
+    bounds: boxes.length ? boundsOf(boxes) : { x: 0, y: 0, width: 0, height: 0 }
+  };
+}
+
 /** The proposed topology in flow coordinates, shifted by ``origin``. */
 export function planOverlayGeometry(plan: AssistantPlan, origin: { x: number; y: number }): OverlayGeometry {
+  if (plan.kind === 'edit') return editGeometry(plan);
   if (plan.kind === 'layout') {
     // Each moved object: a ghost where it goes, a trail from where it is.
     const moved = (kind: OverlayItemKind, moves: AssistantMove[]) =>

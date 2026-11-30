@@ -26,6 +26,7 @@ import {
   TOKEN_PLACEHOLDER,
   TOKEN_SCOPES,
   checkApiTokenConnection,
+  testApiTokenConnection,
   classifyConnectionFailure,
   clientConfigExample,
   connectionFailure,
@@ -155,6 +156,7 @@ describe('MCP endpoint settings', () => {
   it('reads the connection payload: endpoint switch, scope catalog and token policy', () => {
     const settings = parseMcpSettings(connectionPayload());
     expect(settings).toEqual({
+      allowedRoles: null,
       enabled: true,
       configuredEnabled: null,
       endpoint: '/mcp',
@@ -451,6 +453,28 @@ describe('connection check classification', () => {
     expect(classifyConnectionFailure(refusal(401, { reason: 'revoked' })).state).toBe('unauthorized');
   });
 
+  it('keeps a refused role, a missing scope and throttling apart from other refusals', () => {
+    expect(classifyConnectionFailure(refusal(403, { reason: 'role_not_allowed' })).state).toBe('role');
+    expect(classifyConnectionFailure(refusal(403, { reason: 'insufficient_scope' })).state).toBe('scope');
+    expect(classifyConnectionFailure(refusal(429, { reason: 'authentication_throttled' })).state).toBe('throttled');
+    expect(classifyConnectionFailure(refusal(429)).state).toBe('throttled');
+  });
+
+  it('never mistakes a credential’s own scopes for the grantable catalog', () => {
+    const result = connectionFromPayload({
+      auth: 'token',
+      enabled: true,
+      endpoint: '/mcp',
+      allowed_roles: ['admin'],
+      scopes: ['labs:read'],
+      identity: { username: 'alice', role: 'admin' }
+    });
+    expect(result.endpoint).toBe('/mcp');
+    expect(result.identity?.scopes).toEqual(['labs:read']);
+    expect(result.settings).toMatchObject({ enabled: true, allowedRoles: ['admin'], scopes: null });
+    expect(connectionFromPayload({ auth: 'session', allowed_roles: [], scopes: [] }).settings?.allowedRoles).toEqual([]);
+  });
+
   it('maps other failures honestly', () => {
     // fetch() rejects with a TypeError before any response exists.
     expect(classifyConnectionFailure(new TypeError('Failed to fetch')).state).toBe('unavailable');
@@ -482,7 +506,7 @@ describe('connection check classification', () => {
     const result = connectionFromPayload(connectionPayload(), '2026-11-29T17:05:00Z');
     expect(result).toMatchObject({
       state: 'ok',
-      title: 'Connected',
+      title: 'Credential accepted',
       httpStatus: 200,
       auth: 'session',
       identity: { username: 'alice', role: 'editor', scopes: [] },
@@ -640,6 +664,106 @@ describe('requests', () => {
 
     fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
     expect((await checkApiTokenConnection()).state).toBe('unavailable');
+  });
+
+  describe('testing a token', () => {
+    /** `data` of the connection route as the backend answers a bearer token. */
+    const verified = (overrides: Record<string, unknown> = {}) => ({
+      enabled: true,
+      assistant_enabled: false,
+      endpoint: '/mcp',
+      allowed_roles: ['admin', 'editor', 'user'],
+      auth: 'token',
+      identity: { username: 'alice', role: 'editor' },
+      scopes: ['labs:read'],
+      token: { id: 't1', name: 'Script', prefix: 'nova_pat_abc', expires_at: '2026-12-01T00:00:00Z' },
+      ...overrides
+    });
+
+    it('sends only the token, without the browser session, and keeps the secret out of the result', async () => {
+      const fetchMock = vi.fn(async () => ok(verified()));
+      vi.stubGlobal('fetch', fetchMock);
+      const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) => vi.spyOn(console, level));
+
+      const result = await testApiTokenConnection(`  ${SECRET}\n`);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledWith('/api/account/api-tokens/connection', {
+        method: 'GET',
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+        headers: { Authorization: `Bearer ${SECRET}` }
+      });
+      expect(result).toMatchObject({ state: 'ok', title: 'Token accepted', auth: 'token', endpoint: '/mcp' });
+      expect(result.explanation).toMatch(/does not test the \/mcp transport/);
+      expect(JSON.stringify(result)).not.toContain(SECRET);
+      for (const log of logs) expect(log).not.toHaveBeenCalled();
+    });
+
+    it('does not send something that is not a token secret', async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+
+      for (const value of ['', 'eyJhbGciOiJIUzI1NiJ9.a.b', 'nova_pat_abc def', 'nova_pat_…']) {
+        expect(await testApiTokenConnection(value)).toMatchObject({ state: 'unauthorized', title: 'Not a personal access token', httpStatus: null });
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['disabled', () => ok(verified({ enabled: false }))],
+      ['scope', () => ok(verified({ scopes: [] }))],
+      ['unauthorized', () => refused(401, { code: 401, status: 'unauthorized', message: 'Invalid, expired or revoked token (90001).' })],
+      ['role', () => refused(403, { code: 403, status: 'forbidden', message: 'Role refused.', reason: 'role_not_allowed' })],
+      ['unavailable', () => refused(503, { code: 503, status: 'fail', message: 'Down.' })],
+      ['failed', () => ok(verified({ auth: 'session' }))],
+      ['failed', () => new Response('<!doctype html>', { status: 200 })]
+    ] as const)('reports %s', async (state, answer) => {
+      vi.stubGlobal('fetch', vi.fn(async () => answer()));
+
+      expect((await testApiTokenConnection(SECRET)).state).toBe(state);
+    });
+
+    it('leaves the signed-in session alone when the token is refused', async () => {
+      const { goto } = await import('$app/navigation');
+      vi.mocked(goto).mockClear();
+      authStore.setUser({ username: 'alice', role: 'editor' });
+      vi.stubGlobal('fetch', vi.fn(async () => refused(401, { code: 401, status: 'unauthorized', message: `No: ${SECRET}` })));
+
+      const result = await testApiTokenConnection(SECRET);
+
+      expect(result.detail).toBe('No: [redacted]');
+      expect(goto).not.toHaveBeenCalled();
+      expect(get(authStore).user).toMatchObject({ username: 'alice' });
+      authStore.clear();
+    });
+
+    it('says how long a throttled address must wait', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          new Response(JSON.stringify({ detail: { code: 429, status: 'fail', message: 'Too many invalid credentials. Retry later.', reason: 'authentication_throttled' } }), {
+            status: 429,
+            headers: { 'Retry-After': '42' }
+          })
+        )
+      );
+
+      expect(await testApiTokenConnection(SECRET)).toMatchObject({
+        state: 'throttled',
+        detail: 'Too many invalid credentials. Retry later. Try again in 42 seconds.'
+      });
+    });
+
+    it('drops the text of a network rejection', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError(`bad header ${SECRET}`))));
+
+      const result = await testApiTokenConnection(SECRET);
+
+      expect(result.state).toBe('unavailable');
+      expect(JSON.stringify(result)).not.toContain(SECRET);
+    });
   });
 
   it('reads the configured switches from system settings', async () => {

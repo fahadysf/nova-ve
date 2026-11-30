@@ -61,6 +61,16 @@ def _guard_link_shaping_helper(monkeypatch):
     monkeypatch.setattr(host_net, "_invoke_helper", shaped)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_auth_throttle():
+    """#438: refused credentials are counted process-wide; no test inherits another's."""
+    from app.services.auth_throttle import auth_throttle
+
+    auth_throttle.reset()
+    yield
+    auth_throttle.reset()
+
+
 def _unregistered_lab_db():
     """Model an imported lab with no registered owner."""
     from unittest.mock import AsyncMock, Mock

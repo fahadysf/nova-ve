@@ -1,25 +1,32 @@
 """Revision-bound atomic edits to a lab that already exists (#438).
 
 ``POST /api/labs/{lab_path}/edits?mode=validate|apply`` takes one bounded
-batch: renames, layout, and template nodes, plain L2 bridges and links that
-address new objects by a batch alias and existing ones by id. Validate drafts
-the batch against one snapshot and writes nothing. Apply re-checks the batch
-under the lab's membership lock against the file as it is, saves it as one
-revision, and audits and publishes once. Nodes are added stopped; nothing is
-done on the host here. Removals, rewiring, settings and managed networks are
-out of scope and refused: use the granular node, network and link routes.
+batch: removals, renames, layout, plain-text canvas notes, and template nodes,
+plain L2 bridges and links that address new objects by a batch alias and
+existing ones by id.
+Validate drafts the batch against one snapshot and writes nothing. Apply
+re-checks the batch under the lab's membership lock against the file as it is,
+saves it as one revision, and audits and publishes once. Nodes are added
+stopped; nothing is changed on the host here. A removal is accepted only when
+no host holds anything of what goes; settings, managed networks and teardown
+are refused: use the granular node, network and link routes.
+
+Two reads support authoring: ``GET .../auto-layout`` proposes positions as such
+a batch without saving anything, and ``GET .../annotations`` lists the notes.
 """
 
 import asyncio
 import json
 import logging
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database import get_db
 from app.dependencies import get_current_user, require_safe_build_nodes
 from app.openapi import COMMON_RESPONSES
 from app.routers.lab_build import (
@@ -29,13 +36,17 @@ from app.routers.lab_build import (
     BuildTarget,
     ResourceEstimate,
 )
-from app.routers.labs import LAB_ACCESS, _scoped_lab_path
+from app.routers.labs import LAB_ACCESS, _lab_revision, _scoped_lab_path
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services.async_utils import notify_after_mutation
+from app.services.cluster.protocol import ClusterError
+from app.services.cluster.service import cluster_service
 from app.services.host_net import HostNetError, HostNetInstanceIdMissing
-from app.services.lab_edits import EditError, EditOutcome, LabEditBatch, apply_edit, validate_edit
-from app.services.lab_service import LabIdExhaustedError
+from app.services.lab_annotations import Annotation, AnnotationDiff, read_annotations
+from app.services.lab_auto_layout import LayoutOptions, preview_layout
+from app.services.lab_edits import EditError, EditOutcome, LabEditBatch, apply_edit, read_lab, validate_edit
+from app.services.lab_service import LabIdExhaustedError, _validate_lab_membership_path
 from app.services.ws_hub import ws_hub
 
 logger = logging.getLogger(__name__)
@@ -58,9 +69,10 @@ class EditRoute(BuildRoute):
             except RequestValidationError as exc:
                 # Report field locations without echoing opaque values back.
                 errors = [{"loc": error["loc"], "msg": error["msg"], "type": error["type"]} for error in exc.errors()]
+                read = request.method == "GET"
                 return JSONResponse(status_code=422, content={
-                    "code": 422, "status": "fail", "reason": "invalid_batch",
-                    "message": "Invalid edit batch.", "detail": errors,
+                    "code": 422, "status": "fail", "reason": "invalid_request" if read else "invalid_batch",
+                    "message": "Invalid request." if read else "Invalid edit batch.", "detail": errors,
                 })
             except HTTPException as exc:
                 if exc.status_code != 413:
@@ -91,14 +103,41 @@ class EditMoved(BaseModel):
     networks: list[int]
 
 
+class EditRemovedNode(BaseModel):
+    id: int
+    name: str
+
+
+class EditRemovedNetwork(EditRemovedNode):
+    implicit: bool
+
+
+class EditRemovedLink(BaseModel):
+    id: str
+    from_: dict[str, int] = Field(alias="from")
+    to: dict[str, int]
+
+
+class EditRemoved(BaseModel):
+    """What goes. ``implicit`` marks the hidden bridge of a removed node-to-node link."""
+
+    nodes: list[EditRemovedNode] = Field(default_factory=list)
+    networks: list[EditRemovedNetwork] = Field(default_factory=list)
+    links: list[EditRemovedLink] = Field(default_factory=list)
+
+
 class EditDiff(BaseModel):
     """What the batch changes. Only real changes are listed."""
 
     added: EditAdded
+    # Defaulted: a receipt saved before removals existed has no such key.
+    removed: EditRemoved = Field(default_factory=EditRemoved)
     renamed: list[EditRenamed]
     moved: EditMoved
     viewport: dict[str, float] | None
     defaults: dict[str, str] | None
+    # Defaulted for receipts saved before notes existed, as ``removed`` is.
+    annotations: AnnotationDiff = Field(default_factory=AnnotationDiff)
 
 
 class EditResult(BaseModel):
@@ -143,15 +182,24 @@ def _audit_detail(outcome: EditOutcome, batch: LabEditBatch) -> dict:
     """What one applied batch did, small enough for the audit writer to keep."""
     result = outcome.result
     diff = result["diff"]
+    removed = diff.get("removed") or {}
     detail = {
         "via": "edits", "lab_id": result["lab"]["id"],
         "revision_before": batch.expected_revision, "revision": result["revision"],
         "added": diff["added"], "renamed": diff["renamed"], "moved": diff["moved"],
         "canvas": [key for key in ("viewport", "defaults") if diff.get(key)],
     }
+    if any(removed.values()):
+        detail["removed"] = removed
+    notes = diff.get("annotations") or {}
+    if any(notes.values()):
+        # Ids only: note text is lab content, not part of the trail.
+        detail["annotations"] = {change: [note["id"] for note in items] for change, items in notes.items()}
     if len(json.dumps(detail, default=str)) > MAX_AUDIT_DETAIL_CHARS:
         # Long names in a large batch: which objects were renamed still fits.
         detail["renamed"] = [{"kind": change["kind"], "id": change["id"]} for change in diff["renamed"]]
+        if "removed" in detail:
+            detail["removed"] = {kind: [item["id"] for item in items] for kind, items in removed.items()}
     return detail
 
 
@@ -179,13 +227,16 @@ async def edit_lab(
     mode: EditMode = "validate",
     idempotency_key: Annotated[str | None, Header(min_length=1, max_length=128, pattern=r"^[!-~]+$")] = None,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Validate or save one batch of up to 200 changes to an existing lab.
 
     Validate drafts the batch against one snapshot and writes nothing. Apply
     saves it as exactly one revision and reports the new one; nodes it adds
-    are stopped and nothing is done on the host. Send the reviewed body
-    unchanged with an `Idempotency-Key` to recover a lost reply.
+    are stopped and nothing is changed on the host. Removals are explicit,
+    refused for anything a host still holds, and for nodes and networks need a
+    signed-in session. Send the reviewed body unchanged with an
+    `Idempotency-Key` to recover a lost reply.
     """
     try:
         filename = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
@@ -193,6 +244,14 @@ async def edit_lab(
         credential = getattr(request.state, "api_token", None)
         if credential is not None and not credential.permits_lab(filename):
             raise PermissionError("Access denied.")
+        # The granular node and network deletes are session-only for tokens;
+        # a batch must not be a way around that. Link removal is not.
+        if credential is not None and (batch.remove.nodes or batch.remove.networks):
+            return _failure(
+                403, "Removing a node or network needs a signed-in session.", "session_required",
+            )
+        if batch.remove.count():
+            await cluster_service.require_state(db)
         if_match = request.headers.get("if-match")
         if_match = if_match.strip().strip('"') if if_match is not None else None
         if mode == "validate":
@@ -209,6 +268,8 @@ async def edit_lab(
         replayed = outcome.replayed
     except EditError as exc:
         return _failure(exc.status, exc.message, exc.reason, **exc.extra)
+    except ClusterError as exc:
+        return _failure(exc.status, exc.message, exc.reason)
     except (HostNetError, HostNetInstanceIdMissing):
         logger.exception("Network inventory unavailable during a lab edit")
         return _failure(503, "Unable to verify host networking. Retry when the network service is available.", "host_net_unavailable")
@@ -222,3 +283,98 @@ async def edit_lab(
     return EditResponse(code=status, data=EditResult(
         mode=mode, replayed=replayed, **outcome.result,
     ))
+
+
+class AutoLayout(BaseModel):
+    """A proposal. ``batch`` goes unchanged to the edit route; ``null`` when nothing would move."""
+
+    lab: BuildTarget
+    revision: int
+    changed: bool
+    objects: int
+    moved: int
+    batch: dict[str, Any] | None
+
+
+class AutoLayoutResponse(BaseModel):
+    code: int
+    status: Literal["success"] = "success"
+    data: AutoLayout
+
+
+class LabAnnotations(BaseModel):
+    lab: BuildTarget
+    revision: int
+    annotations: list[Annotation]
+    #: Other text object records, kept as they are and not editable here.
+    unsupported: int
+    editable: bool
+
+
+class LabAnnotationsResponse(BaseModel):
+    code: int
+    status: Literal["success"] = "success"
+    data: LabAnnotations
+
+
+def _readable_lab(request: Request, user: UserRead, lab_path: str) -> str:
+    """The lab's filename, if both the account and any token may open it."""
+    filename = _scoped_lab_path(user, lab_path, treat_as_absolute=True)
+    credential = getattr(request.state, "api_token", None)
+    if credential is not None and not credential.permits_lab(filename):
+        raise PermissionError("Access denied.")
+    _validate_lab_membership_path(filename)
+    return filename
+
+
+async def _read_view(request: Request, user: UserRead, lab_path: str, view):
+    try:
+        filename = _readable_lab(request, user, lab_path)
+        live = await asyncio.to_thread(read_lab, filename)
+        return await asyncio.to_thread(view, live, filename)
+    except EditError as exc:
+        return _failure(exc.status, exc.message, exc.reason, **exc.extra)
+    except PermissionError:
+        return _failure(403, "Access denied.", "access_denied")
+
+
+@router.get(
+    "/{lab_path:path}/auto-layout", dependencies=[LAB_ACCESS], response_model=AutoLayoutResponse,
+    responses={422: {"model": EditFailure}},
+)
+async def auto_layout(
+    lab_path: str,
+    request: Request,
+    options: Annotated[LayoutOptions, Query()],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Propose a tidy arrangement of a lab's nodes and visible networks. Saves nothing.
+
+    The reply carries an edit batch pinned to the lab's id and revision. Review
+    it with `POST .../edits?mode=validate` and save it with `mode=apply`.
+    """
+
+    def view(live, filename):
+        return AutoLayoutResponse(code=200, data=AutoLayout(**preview_layout(live, options, filename=filename)))
+
+    return await _read_view(request, current_user, lab_path, view)
+
+
+@router.get(
+    "/{lab_path:path}/annotations", dependencies=[LAB_ACCESS], response_model=LabAnnotationsResponse,
+    responses={422: {"model": EditFailure}},
+)
+async def lab_annotations(
+    lab_path: str,
+    request: Request,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """List a lab's plain-text canvas notes. Change them with an edit batch."""
+
+    def view(live, filename):
+        return LabAnnotationsResponse(code=200, data=LabAnnotations(
+            lab={"id": str(live.get("id") or ""), "path": "/" + filename, "filename": filename},
+            revision=_lab_revision(live), **read_annotations(live),
+        ))
+
+    return await _read_view(request, current_user, lab_path, view)

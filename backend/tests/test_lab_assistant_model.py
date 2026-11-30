@@ -175,21 +175,21 @@ async def test_on_text_may_stop_the_call():
 
 
 def test_reply_is_parsed_from_one_json_object():
-    reply, design, moves = model.parse_reply(json.dumps({"reply": "Two routers.", "design": {"lab": {"name": "x"}}}))
-    assert reply == "Two routers." and design == {"lab": {"name": "x"}} and moves is None
-    assert model.parse_reply('{"reply": "Just text.", "design": null}') == ("Just text.", None, None)
-    assert model.parse_reply('{"reply": "Just text."}') == ("Just text.", None, None)
+    reply, design, moves, edits = model.parse_reply(json.dumps({"reply": "Two routers.", "design": {"lab": {"name": "x"}}}))
+    assert reply == "Two routers." and design == {"lab": {"name": "x"}} and moves is None and edits is None
+    assert model.parse_reply('{"reply": "Just text.", "design": null}') == ("Just text.", None, None, None)
+    assert model.parse_reply('{"reply": "Just text."}') == ("Just text.", None, None, None)
 
 
 def test_moves_are_returned_as_sent_for_the_caller_to_check():
     proposal = {"reply": "Tidied.", "moves": {"nodes": [{"id": 1, "left": 240, "top": 160}], "networks": []}}
-    reply, design, moves = model.parse_reply(json.dumps(proposal))
+    reply, design, moves, _edits = model.parse_reply(json.dumps(proposal))
     assert (reply, design) == ("Tidied.", None)
     assert moves == {"nodes": [{"id": 1, "left": 240, "top": 160}], "networks": []}
-    assert model.parse_reply('{"reply": "ok", "design": null, "moves": null}') == ("ok", None, None)
+    assert model.parse_reply('{"reply": "ok", "design": null, "moves": null}') == ("ok", None, None, None)
     # No tool, function or command channel exists in the protocol: anything
     # else the model adds is ignored and never becomes something to apply.
-    assert model.parse_reply('{"reply": "ok", "tools": [{"name": "wipe"}], "tool_calls": [1]}') == ("ok", None, None)
+    assert model.parse_reply('{"reply": "ok", "tools": [{"name": "wipe"}], "tool_calls": [1]}') == ("ok", None, None, None)
 
 
 def test_a_reply_cannot_carry_a_new_lab_and_moves_at_once():
@@ -200,6 +200,47 @@ def test_a_reply_cannot_carry_a_new_lab_and_moves_at_once():
     with pytest.raises(model.ProviderError) as caught:
         model.parse_reply('{"reply": "ok", "moves": [1, 2]}')
     assert caught.value.reason == "bad_output"
+
+
+def test_edits_are_returned_as_sent_and_exclude_other_proposals():
+    changes = {"rename": [{"node_id": 1, "name": "Edge"}]}
+    assert model.parse_reply(json.dumps({"reply": "Renamed.", "edits": changes})) == ("Renamed.", None, None, changes)
+    for text in [
+        {"reply": "ok", "edits": changes, "moves": {"nodes": []}},
+        {"reply": "ok", "edits": changes, "design": {"lab": {"name": "x"}}},
+        {"reply": "ok", "edits": [1]},
+    ]:
+        with pytest.raises(model.ProviderError) as caught:
+            model.parse_reply(json.dumps(text))
+        assert caught.value.reason == "bad_output"
+
+
+@pytest.mark.parametrize("changes", [
+    {"expected_revision": 4, "rename": [{"node_id": 1, "name": "x"}]},   # the server pins the revision
+    {"expected_lab_id": "other", "rename": [{"node_id": 1, "name": "x"}]},
+    {"layout": {"nodes": [{"id": 1, "left": 1}]}},                       # positions go through "moves"
+    {"add": {"nodes": [{"ref": "r", "name": "R", "type": "qemu", "template": "t", "image": "i", "extras": {}}]}},
+    {"add": {"nodes": [{"ref": "r", "name": "R", "type": "qemu", "template": "t", "image": "i", "placement_host_id": "h"}]}},
+    {"add": {"nodes": [{"ref": "p", "type": "paired", "template": "t"}]}},
+    {"add": {"networks": [{"ref": "n", "name": "N", "type": "nat_cloud"}]}},
+    {"add": {"networks": [{"ref": "n", "name": "N", "config": {"dhcp": True}}]}},
+    {"remove": {"links": [{"link_id": "lnk_001", "force": True}]}},
+    {"remove": {"nodes": [{"node_id": 1}]}},                             # the name is the cross-check
+    {"start": [1]},
+])
+def test_edit_proposals_accept_only_reviewable_fields(changes):
+    with pytest.raises(ValidationError):
+        model.ProposedEdits.model_validate(changes)
+
+
+def test_lab_context_names_links_so_a_removal_can_address_them():
+    summary = model.lab_summary({"links": [{"id": "lnk_007", "from": {"network_id": 1}, "to": {"network_id": 2}}]})
+    assert summary["links"][0]["id"] == "lnk_007"
+
+
+def test_the_prompt_states_the_limits_of_existing_lab_edits():
+    for phrase in ['"edits"', "link_id", "linux_bridge", "cannot change node, network or lab settings"]:
+        assert phrase in model.SYSTEM_PROMPT
 
 
 def test_moves_are_typed_positions_only():
@@ -221,11 +262,11 @@ def test_moves_are_typed_positions_only():
 
 
 def test_fenced_json_and_bare_designs_are_accepted():
-    reply, design, moves = model.parse_reply('```json\n{"reply": "ok", "design": {"lab": {}}}\n```')
+    reply, design, moves, _edits = model.parse_reply('```json\n{"reply": "ok", "design": {"lab": {}}}\n```')
     assert (reply, design, moves) == ("ok", {"lab": {}}, None)
-    reply, design, _moves = model.parse_reply('{"reply": "ok", "lab": {"name": "x"}, "nodes": []}')
+    reply, design, _moves, _edits = model.parse_reply('{"reply": "ok", "lab": {"name": "x"}, "nodes": []}')
     assert reply == "ok" and design == {"lab": {"name": "x"}, "nodes": []}
-    assert model.parse_reply('{"lab": {"name": "x"}}') == ("", {"lab": {"name": "x"}}, None)
+    assert model.parse_reply('{"lab": {"name": "x"}}') == ("", {"lab": {"name": "x"}}, None, None)
 
 
 @pytest.mark.parametrize("text", ["", "not json", "[1, 2]", '{"reply": "ok", "design": 5}', '{"answer": 4}', "null"])
@@ -236,7 +277,7 @@ def test_unusable_output_is_refused(text):
 
 
 def test_reply_is_clipped():
-    reply, _design, _moves = model.parse_reply(json.dumps({"reply": "x" * 5000, "design": None}))
+    reply, _design, _moves, _edits = model.parse_reply(json.dumps({"reply": "x" * 5000, "design": None}))
     assert len(reply) == model.MAX_REPLY_CHARS
 
 

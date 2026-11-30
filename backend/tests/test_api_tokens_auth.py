@@ -863,8 +863,9 @@ class TestRouteList:
 
     def test_reads_are_never_grouped_with_a_write_scope(self):
         reads = {key for key in api_tokens.REST_PAT_ROUTES if key[0] == "GET"}
+        write_reviews = {key for key in reads if api_tokens.REST_PAT_ROUTES[key] == api_tokens.SCOPE_LABS_WRITE}
 
-        assert all(api_tokens.REST_PAT_ROUTES[key] != api_tokens.SCOPE_LABS_WRITE for key in reads)
+        assert write_reviews == {("GET", "/api/labs/{lab_path:path}/delete-approvals/{approval_id}")}
 
     def test_token_management_is_session_only_including_for_administrators(self):
         management = {key for key in api_tokens.REST_SESSION_ONLY_ROUTES if key[1].startswith("/api/account/api-tokens")}

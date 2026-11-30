@@ -43,6 +43,9 @@
       assistant_enabled: boolean;
       assistant_effective: boolean;
       assistant_configured: boolean;
+      mcp_allowed_roles?: string[];
+      mcp_status?: { active_requests: number; active_subscriptions: number; failed_requests: number };
+      token_policy?: { max_active_tokens: number; max_expiry_days: number };
     };
     paths: Record<string, string>;
     overrides: string[];
@@ -234,6 +237,22 @@
                 <p class="text-xs text-gray-400">
                   Endpoint <code>/mcp</code>. Currently {settings.lab_automation.mcp_effective ? 'enabled' : 'disabled'}.
                 </p>
+                {#if settings.lab_automation.mcp_allowed_roles}
+                  <p class="text-xs text-gray-400">
+                    Allowed roles {settings.lab_automation.mcp_allowed_roles.join(', ') || 'none'}.
+                    {#if settings.lab_automation.token_policy}
+                      Up to {settings.lab_automation.token_policy.max_active_tokens} active tokens per account,
+                      expiring within {settings.lab_automation.token_policy.max_expiry_days} days.
+                    {/if}
+                  </p>
+                {/if}
+                {#if settings.lab_automation.mcp_status}
+                  <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-gray-400">
+                    <dt>Active MCP requests</dt><dd>{settings.lab_automation.mcp_status.active_requests}</dd>
+                    <dt>Active subscriptions</dt><dd>{settings.lab_automation.mcp_status.active_subscriptions}</dd>
+                    <dt>Failed requests since restart</dt><dd>{settings.lab_automation.mcp_status.failed_requests}</dd>
+                  </dl>
+                {/if}
                 <label class="flex items-center gap-2 text-sm text-gray-200">
                   <input type="checkbox" bind:checked={assistantEnabled} />
                   Enable the canvas assistant

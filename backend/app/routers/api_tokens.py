@@ -33,9 +33,10 @@ router = APIRouter(prefix="/api/account/api-tokens", tags=["auth"], responses=CO
 
 #: Where this backend serves MCP, on the same origin as the API.
 MCP_ENDPOINT_PATH = "/mcp"
-#: Every signed-in role may hold tokens; what a token then does is bounded
-#: by the account's own rights, not by a role gate of its own.
-ALLOWED_ROLES = ("admin", "editor", "user")
+#: The roles reported when the deployment does not restrict them. Every
+#: signed-in role may *hold* tokens; ``MCP_ALLOWED_ROLES`` limits which may
+#: use the endpoint.
+ALL_ROLES = ("admin", "editor", "user")
 
 _STATUS_WORDS = {403: "forbidden", 409: "fail", 422: "error", 429: "fail"}
 
@@ -93,24 +94,31 @@ def _switch(name: str) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _allowed_roles() -> list[str]:
+    """The roles ``/mcp`` admits, as the running backend is configured. An
+    empty list admits nobody; an undefined setting restricts nobody."""
+    configured = getattr(get_settings(), "MCP_ALLOWED_ROLES", None)
+    return list(ALL_ROLES if configured is None else configured)
+
+
 def _endpoint_state() -> dict:
     return {
         "enabled": _switch("MCP_ENABLED"),
         "assistant_enabled": _switch("LAB_ASSISTANT_ENABLED"),
         "endpoint": MCP_ENDPOINT_PATH,
+        "allowed_roles": _allowed_roles(),
     }
 
 
 def _settings(role: str | None) -> dict:
-    """The endpoint's switches, the scope catalog and the issuance policy.
+    """The endpoint's state, the scope catalog and the issuance policy.
 
     Published by the server because it is the authority on all three: the
     scope names the API accepts, the longest lifetime it will issue, and
-    the roles that may hold a token.
+    the roles that may use the endpoint.
     """
     return {
         **_endpoint_state(),
-        "allowed_roles": list(ALLOWED_ROLES),
         "scopes": api_tokens.scope_catalog(role),
         **api_tokens.token_policy(),
         # The name the settings page reads to drop its "no expiry" choice:
@@ -127,18 +135,24 @@ async def connection(
 ):
     """The identity and capabilities request behind "Test connection".
 
-    Works with any credential, and the three outcomes the page distinguishes
-    are three different answers: an unusable credential is a 401 before this
-    runs; a disabled endpoint is a 200 with ``enabled: false``; anything else
-    reports who is calling and what they may do. A personal access token in
-    the bearer header answers for the token (its effective scopes, its
-    restriction, its expiry); a browser session answers for the session. The
-    identity is minimal — username and role.
+    Works with any credential, and the outcomes the page distinguishes are
+    different answers: an unusable credential is a 401 before this runs; a
+    disabled endpoint is a 200 with ``enabled: false``; a token whose account
+    role the endpoint does not admit is a 403 ``role_not_allowed``; anything
+    else reports who is calling and what they may do, so a token left without
+    any effective scope shows as one. A personal access token in the bearer
+    header answers for the token (its effective scopes, its restriction, its
+    expiry); a browser session answers for the session. The identity is
+    minimal — username and role.
+
+    This is a REST request. It says nothing about whether a client can reach
+    ``/mcp`` itself: the network path, TLS, the reverse proxy and the Origin
+    allow-list are not exercised.
     """
     principal = getattr(request.state, "api_token", None)
     state = _endpoint_state()
-    allowed_roles = getattr(get_settings(), "MCP_ALLOWED_ROLES", None)
-    if principal is not None and allowed_roles is not None and current_user.role not in allowed_roles:
+    # In the order ``/mcp`` decides: switched off first, then the role.
+    if principal is not None and state["enabled"] is not False and current_user.role not in state["allowed_roles"]:
         raise HTTPException(status_code=403, detail={
             "code": 403, "status": "forbidden", "reason": "role_not_allowed",
             "message": "This account's role cannot access the MCP endpoint.",

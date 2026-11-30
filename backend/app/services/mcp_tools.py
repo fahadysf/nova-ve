@@ -1,24 +1,40 @@
 """Scoped MCP operations for nova-ve's authored labs (#438)."""
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, get_args
 from urllib.parse import quote, unquote
 
 import httpx
 import psutil
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 from app.config import get_settings
 from app.request_context import client_ip
 from app.routers import labs
-from app.routers.lab_build import LabBuild
+from app.routers.lab_authoring import CloneResult, DeleteApproval, DeleteApprovalRequest, DeleteOutcome
+from app.routers.lab_build import BuildResult, LabBuild
+from app.routers.lab_edits import AutoLayout, EditResult, LabAnnotations
 from app.routers.lab_link_runtime import LinkRuntimeRequest
+from app.routers.lab_startup_config import (
+    StartupApplyBody,
+    StartupApproval,
+    StartupApprovalBody,
+    StartupCapability,
+    StartupConfigRead,
+    StartupReadBody,
+    StartupSaveResult,
+)
+from app.schemas.lab_operations import OperationDetail, OperationPage, OperationRequest
+from app.schemas.network import NetworkType
+from app.services.lab_auto_layout import LayoutOptions
+from app.services.lab_authoring import CloneRequest
 from app.services.lab_edits import LabEditBatch
 from app.services.lab_paths import iter_lab_json_files, read_canonical_lab
 from app.services.lab_service import _labs_dir, _normalize_relative_lab_path
@@ -27,12 +43,15 @@ from app.services.ws_hub import ws_hub
 
 
 class ToolError(ValueError):
-    def __init__(self, code: int, message: str, details=None, revision=None, outcome=None):
+    def __init__(self, code: int, message: str, details=None, revision=None, outcome=None, *,
+                 reason=None, retry_after=None):
         super().__init__(message)
         self.code = code
         self.details = details
         self.revision = revision
         self.outcome = outcome
+        self.reason = reason
+        self.retry_after = retry_after
 
 
 class Args(BaseModel):
@@ -50,10 +69,43 @@ class LabTarget(Args):
 
 class LabView(Page, LabTarget):
     detail: Literal["summary", "full"] = "summary"
+    fields: set[Literal["nodes", "networks", "links"]] | None = Field(
+        default=None, description="Topology collections to include. Omitting this returns all three.",
+    )
+
+
+class LabTopologyResult(BaseModel):
+    lab: str
+    lab_id: str | None
+    revision: int
+    nodes: list[dict] | None = None
+    networks: list[dict] | None = None
+    links: list[dict] | None = None
+    next_offset: int | None
+
+
+class BuildValidationResult(BuildResult):
+    plan_id: str
+
+
+class EditValidationResult(EditResult):
+    plan_id: str
 
 
 class LabEvents(LabTarget):
     since: int = Field(0, ge=0)
+
+
+class AutoLayoutRequest(LabTarget, LayoutOptions):
+    pass
+
+
+class AnnotationView(Page, LabTarget):
+    pass
+
+
+class AnnotationPage(LabAnnotations):
+    next_offset: int | None
 
 
 class Catalog(Page):
@@ -84,8 +136,13 @@ class Position(Args):
     top: int
 
 
-class Layout(LabTarget):
+class SingleEdit(LabTarget):
+    expected_lab_id: str = Field(min_length=1, max_length=255)
     expected_revision: int = Field(ge=0)
+    idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[!-~]+$")
+
+
+class Layout(SingleEdit):
     nodes: list[Position] = Field(default_factory=list, max_length=200)
     networks: list[Position] = Field(default_factory=list, max_length=200)
 
@@ -94,12 +151,29 @@ class MoveLab(LabTarget):
     target_folder: str = Field(min_length=1, max_length=255)
 
 
+class CloneLab(CloneRequest):
+    idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[!-~]+$")
+
+
+class RequestLabDeletion(LabTarget, DeleteApprovalRequest):
+    pass
+
+
+class LabDeletionTarget(LabTarget):
+    approval_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class LabDeletionResult(DeleteOutcome):
+    approval_id: str
+    replayed: bool
+
+
 class LabInstructions(LabTarget):
     description: str | None = Field(default=None, max_length=2000)
     body: str | None = Field(default=None, max_length=10000)
 
 
-class AddNode(LabTarget):
+class AddNode(SingleEdit):
     name: str = Field(min_length=1, max_length=255)
     template_type: Literal["qemu", "docker", "iol", "dynamips"]
     template_key: str = Field(min_length=1, max_length=255)
@@ -123,13 +197,34 @@ class Connect(LabTarget):
     idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[!-~]+$")
 
 
-class Rename(LabTarget):
+class Rename(SingleEdit):
     node_id: int = Field(ge=1)
+    name: str = Field(min_length=1, max_length=255)
+
+
+class RenameNetwork(SingleEdit):
+    network_id: int = Field(ge=1)
     name: str = Field(min_length=1, max_length=255)
 
 
 class NodeTarget(LabTarget):
     node_id: int = Field(ge=1)
+
+
+class CaptureInterface(NodeTarget):
+    interface_index: int = Field(ge=0, le=99)
+    duration_s: int = Field(3, ge=1, le=15)
+    max_bytes: int = Field(16384, ge=4096, le=65536)
+    max_packets: int = Field(128, ge=1, le=1000)
+    snaplen: int = Field(128, ge=64, le=1500)
+
+
+class InterfaceCaptureResult(BaseModel):
+    encoding: Literal["base64"]
+    media_type: Literal["application/vnd.tcpdump.pcap"]
+    pcap: str
+    packets: int | None
+    stop_reason: str | None
 
 
 class HeadlessExport(NodeTarget):
@@ -154,6 +249,26 @@ class ConsoleWrite(ConsoleApprovalTarget):
     wait_seconds: int = Field(60, ge=0, le=110)
 
 
+class ReadStartup(NodeTarget, StartupReadBody):
+    pass
+
+
+class ReadStartupRun(NodeTarget):
+    run_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class RequestStartupSave(NodeTarget, StartupApprovalBody):
+    pass
+
+
+class ApplyStartupSave(NodeTarget, StartupApplyBody):
+    pass
+
+
+class AppliedStartupSave(StartupSaveResult):
+    replayed: bool
+
+
 class NodeLogs(NodeTarget):
     lines: int = Field(80, ge=1, le=200)
 
@@ -169,6 +284,27 @@ class ConsoleCapture(ConsoleRunTarget):
 class Lifecycle(LabTarget):
     node_ids: list[int] | None = Field(None, min_length=1, max_length=200)
     timeout: int = Field(0, ge=0, le=90)
+
+
+class SubmitOperation(LabTarget, OperationRequest):
+    idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[!-~]+$")
+
+
+class SubmittedOperation(OperationDetail):
+    replayed: bool
+
+
+class ListOperations(LabTarget):
+    limit: int = Field(20, ge=1, le=50)
+    offset: int = Field(0, ge=0, le=10_000)
+
+
+class OperationTarget(LabTarget):
+    operation_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class ReadOperation(OperationTarget):
+    wait: float = Field(0, ge=0, le=60)
 
 
 class LinkTarget(LabTarget):
@@ -238,6 +374,10 @@ async def _capacity(request, principal, credential, args):
             "available_ram_mb": memory.available // (1024**2)}
 
 
+async def _network_types(request, principal, credential, args):
+    return {"network_types": list(get_args(NetworkType))}
+
+
 async def _list_labs(request, principal, credential, args):
     def entries():
         if principal.lab_prefix and principal.lab_prefix.endswith(".json"):
@@ -274,26 +414,27 @@ async def _list_labs(request, principal, credential, args):
 async def _lab(request, principal, credential, args):
     filename = _filename(principal, args.lab)
     data = await asyncio.to_thread(_snapshot, filename)
-    enriched = await asyncio.to_thread(NodeRuntimeService().enrich_nodes, data)
-    fields = "id name type template status runtime_state"
-    if args.detail == "full":
-        fields += " image cpu ram ethernet left top"
-    nodes = [_subset(node, fields) for node in enriched.values()]
-    network_fields = "id name type implicit"
-    link_fields = "id from to"
-    if args.detail == "full":
-        network_fields += " left top"
-        link_fields += " label style_override metrics"
-    networks = [_subset(network, network_fields) for network in data["networks"].values()]
-    links = [_subset(link, link_fields) for link in data["links"]]
-    nodes, next_nodes = _page(nodes, args.offset, args.limit)
-    networks, next_networks = _page(networks, args.offset, args.limit)
-    links, next_links = _page(links, args.offset, args.limit)
-    return {
+    result = {
         "lab": filename, "lab_id": data.get("id"), "revision": (data.get("meta") or {}).get("revision", 0),
-        "nodes": nodes, "networks": networks, "links": links,
-        "next_offset": next((n for n in (next_nodes, next_networks, next_links) if n is not None), None),
+        "next_offset": None,
     }
+    collections = (
+        ("nodes", data["nodes"].values(), "id name type template status runtime_state", " image cpu ram ethernet left top"),
+        ("networks", data["networks"].values(), "id name type implicit", " left top"),
+        ("links", data["links"], "id from to", " label style_override metrics"),
+    )
+    for name, records, summary, extra in collections:
+        if args.fields is not None and name not in args.fields:
+            continue
+        if name == "nodes":
+            enriched = await asyncio.to_thread(NodeRuntimeService().enrich_nodes, data)
+            records = enriched.values()
+        fields = summary + (extra if args.detail == "full" else "")
+        items, offset = _page(list(records), args.offset, args.limit)
+        result[name] = [_subset(item, fields) for item in items]
+        if offset is not None:
+            result["next_offset"] = offset
+    return result
 
 
 async def _catalog(request, principal, credential, args):
@@ -314,13 +455,17 @@ async def _catalog(request, principal, credential, args):
     return {"templates": entries, "next_offset": next_offset, "pending": pending}
 
 
-async def _rest(request, credential, method, path, *, body=None, headers=None, params=None):
+async def _rest(request, credential, method, path, *, body=None, headers=None, params=None, binary_type=None):
     transport = httpx.ASGITransport(
         app=request.app, raise_app_exceptions=False, client=(client_ip() or "127.0.0.1", 0),
     )
     extra = {"Authorization": f"Bearer {credential}", **(headers or {})}
     async with httpx.AsyncClient(transport=transport, base_url="http://nova-ve.internal") as client:
         response = await client.request(method, path, json=body, headers=extra, params=params)
+    if binary_type and response.is_success:
+        if response.headers.get("Content-Type") != binary_type:
+            raise ToolError(502, "The capture response has an unexpected content type.")
+        return response
     try:
         payload = response.json()
     except ValueError:
@@ -329,17 +474,25 @@ async def _rest(request, credential, method, path, *, body=None, headers=None, p
     if code >= 400:
         detail = payload.get("detail")
         message = payload.get("message")
+        reason = payload.get("reason")
+        revision = payload.get("revision")
+        fields = payload.get("fields")
         if isinstance(detail, dict):
             message = detail.get("message", message)
-        if isinstance(detail, list):
-            detail = [_subset(item, "loc msg type") for item in detail if isinstance(item, dict)]
-        else:
-            detail = None
+            reason = detail.get("reason", reason)
+            revision = detail.get("revision", revision)
+            fields = detail.get("fields", fields)
+        elif isinstance(detail, list):
+            fields = [_subset(item, "loc msg type") for item in detail if isinstance(item, dict)]
+        elif isinstance(detail, str):
+            message = message or detail
         data = payload.get("data")
         outcome = data if isinstance(data, dict) and "results" in data and "operation" in data else None
+        retry = response.headers.get("Retry-After", "")
         raise ToolError(
-            code, message or "The nova-ve operation failed.", detail,
-            revision=payload.get("revision"), outcome=outcome,
+            code, message or "The nova-ve operation failed.", fields,
+            revision=revision, outcome=outcome, reason=reason,
+            retry_after=int(retry) if retry.isascii() and retry.isdecimal() and len(retry) <= 8 else None,
         )
     return payload
 
@@ -399,14 +552,21 @@ async def _edit(request, principal, credential, args):
     return data
 
 
-async def _layout(request, principal, credential, args):
+async def _apply_single_edit(request, principal, credential, args, changes):
     lab = quote(_filename(principal, args.lab))
-    payload = await _rest(
-        request, credential, "PUT", f"/api/labs/{lab}/layout",
-        body=args.model_dump(include={"nodes", "networks"}),
-        headers={"If-Match": str(args.expected_revision)},
+    result = await _rest(
+        request, credential, "POST", f"/api/labs/{lab}/edits",
+        body={**changes, "expected_lab_id": args.expected_lab_id, "expected_revision": args.expected_revision},
+        headers={"Idempotency-Key": args.idempotency_key},
+        params={"mode": "apply"},
     )
-    return _subset(payload, "revision message")
+    return result["data"]
+
+
+async def _layout(request, principal, credential, args):
+    return await _apply_single_edit(request, principal, credential, args, {
+        "layout": args.model_dump(include={"nodes", "networks"}),
+    })
 
 
 async def _move_lab(request, principal, credential, args):
@@ -415,6 +575,57 @@ async def _move_lab(request, principal, credential, args):
         request, credential, "POST", f"/api/labs/_/{lab}/move", body={"target_folder": args.target_folder},
     )
     return result["data"]
+
+
+async def _plan_layout(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "GET", f"/api/labs/{lab}/auto-layout",
+        params=args.model_dump(exclude={"lab"}),
+    )
+    return result["data"]
+
+
+async def _annotations(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(request, credential, "GET", f"/api/labs/{lab}/annotations")
+    data = result["data"]
+    notes, offset = _page(data["annotations"], args.offset, args.limit)
+    return {**data, "annotations": notes, "next_offset": offset}
+
+
+async def _clone_lab(request, principal, credential, args):
+    body = args.model_dump(exclude={"idempotency_key"}, exclude_none=True)
+    body["source"] = _filename(principal, args.source)
+    body["destination"] = _filename(principal, args.destination)
+    result = await _rest(
+        request, credential, "POST", "/api/labs/clone", body=body,
+        headers={"Idempotency-Key": args.idempotency_key},
+    )
+    return result["data"]
+
+
+async def _request_lab_deletion(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "POST", f"/api/labs/{lab}/delete-approvals",
+        body=args.model_dump(exclude={"lab"}, exclude_none=True),
+    )
+    return result["data"]
+
+
+async def _get_lab_deletion(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(request, credential, "GET", f"/api/labs/{lab}/delete-approvals/{args.approval_id}")
+    return result["data"]
+
+
+async def _delete_lab(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(request, credential, "POST", f"/api/labs/{lab}/delete", body={
+        "approval_id": args.approval_id,
+    })
+    return {**result["data"], "approval_id": args.approval_id, "replayed": result.get("replayed", False)}
 
 
 async def _instructions(request, principal, credential, args):
@@ -427,14 +638,9 @@ async def _instructions(request, principal, credential, args):
 
 
 async def _add_node(request, principal, credential, args):
-    lab = quote(_filename(principal, args.lab))
-    result = await _rest(
-        request, credential, "POST", f"/api/labs/{lab}/nodes/from-template",
-        body=args.model_dump(exclude={"lab"}),
-    )
-    node = result.get("data")
-    safe_node = _subset(node, "id name type template image left top") if isinstance(node, dict) else {}
-    return {**_subset(result, "revision message"), "node": safe_node}
+    node = args.model_dump(include={"name", "image", "left", "top"})
+    node.update(ref="node", type=args.template_type, template=args.template_key)
+    return await _apply_single_edit(request, principal, credential, args, {"add": {"nodes": [node]}})
 
 
 async def _connect(request, principal, credential, args):
@@ -449,11 +655,8 @@ async def _connect(request, principal, credential, args):
 
 
 async def _rename(request, principal, credential, args):
-    lab = quote(_filename(principal, args.lab))
-    result = await _rest(
-        request, credential, "PUT", f"/api/labs/{lab}/nodes/{args.node_id}", body={"name": args.name}
-    )
-    return _subset(result, "revision message")
+    change = args.model_dump(include={"node_id", "network_id", "name"})
+    return await _apply_single_edit(request, principal, credential, args, {"rename": [change]})
 
 
 async def _interfaces(request, principal, credential, args):
@@ -514,6 +717,45 @@ async def _apply_console_config(request, principal, credential, args):
     return result["data"]
 
 
+def _startup_path(principal, args):
+    lab = quote(_filename(principal, args.lab))
+    return f"/api/labs/{lab}/nodes/{args.node_id}/startup-config"
+
+
+async def _startup_capabilities(request, principal, credential, args):
+    result = await _rest(request, credential, "GET", _startup_path(principal, args))
+    return result["data"]
+
+
+async def _read_startup(request, principal, credential, args):
+    result = await _rest(request, credential, "POST", _startup_path(principal, args) + "/read",
+                         body={"wait_seconds": args.wait_seconds})
+    return result["data"]
+
+
+async def _read_startup_run(request, principal, credential, args):
+    result = await _rest(request, credential, "GET", _startup_path(principal, args) + f"/reads/{args.run_id}")
+    return result["data"]
+
+
+async def _request_startup(request, principal, credential, args):
+    result = await _rest(request, credential, "POST", _startup_path(principal, args) + "/approvals",
+                         body={"read_run_id": args.read_run_id})
+    return result["data"]
+
+
+async def _get_startup_approval(request, principal, credential, args):
+    result = await _rest(request, credential, "GET",
+                         _startup_path(principal, args) + f"/approvals/{args.approval_id}")
+    return result["data"]
+
+
+async def _apply_startup(request, principal, credential, args):
+    result = await _rest(request, credential, "POST", _startup_path(principal, args) + "/apply",
+                         body={"approval_id": args.approval_id, "wait_seconds": args.wait_seconds})
+    return {**result["data"], "replayed": result.get("replayed", False)}
+
+
 async def _node_logs(request, principal, credential, args):
     lab = quote(_filename(principal, args.lab))
     result = await _rest(
@@ -546,12 +788,38 @@ async def _console_capture(request, principal, credential, args):
     return {**_subset(result["data"], "name text truncated"), "uri": "nova-ve://console/" + resource}
 
 
+async def _capture_interface(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    media_type = "application/vnd.tcpdump.pcap"
+    response = await _rest(
+        request, credential, "POST", f"/api/labs/{lab}/nodes/{args.node_id}/interfaces/{args.interface_index}/capture",
+        params=args.model_dump(include={"duration_s", "max_bytes", "max_packets", "snaplen"}),
+        binary_type=media_type,
+    )
+    if len(response.content) > args.max_bytes:
+        raise ToolError(502, "The capture exceeded its requested byte limit.")
+    count = response.headers.get("X-Capture-Packets", "")
+    return {
+        "encoding": "base64",
+        "media_type": media_type,
+        "pcap": base64.b64encode(response.content).decode("ascii"),
+        "packets": int(count) if count.isascii() and count.isdecimal() and len(count) <= 8 else None,
+        "stop_reason": response.headers.get("X-Capture-Stop-Reason"),
+    }
+
+
 async def _events(request, principal, credential, args):
     lab = _filename(principal, args.lab)
     data = await asyncio.to_thread(_snapshot, lab)
     events, gap = ws_hub.replay_since(lab, args.since, identity=data.get("id"))
-    return {"events": [{"seq": e.seq, "type": e.type} for e in events],
-            "head": ws_hub.head_seq(lab), "snapshot_required": gap}
+    cursors = []
+    for event in events:
+        cursor = {"seq": event.seq, "type": event.type}
+        revision = event.payload.get("revision")
+        if type(revision) is int and revision >= 0:
+            cursor["revision"] = revision
+        cursors.append(cursor)
+    return {"events": cursors, "head": ws_hub.head_seq(lab), "snapshot_required": gap}
 
 
 async def _lifecycle(request, principal, credential, args, operation):
@@ -570,6 +838,40 @@ async def _start(request, principal, credential, args):
 
 async def _stop(request, principal, credential, args):
     return await _lifecycle(request, principal, credential, args, "stop")
+
+
+async def _submit_operation(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "POST", f"/api/labs/{lab}/operations",
+        body=args.model_dump(include={"operation", "node_ids", "expected_revision"}, exclude_none=True),
+        headers={"Idempotency-Key": args.idempotency_key},
+    )
+    return {**result["data"], "replayed": result.get("replayed", False)}
+
+
+async def _list_operations(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "GET", f"/api/labs/{lab}/operations",
+        params={"limit": args.limit, "offset": args.offset},
+    )
+    return result["data"]
+
+
+async def _get_operation(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "GET", f"/api/labs/{lab}/operations/{args.operation_id}",
+        params={"wait": args.wait},
+    )
+    return result["data"]
+
+
+async def _cancel_operation(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(request, credential, "POST", f"/api/labs/{lab}/operations/{args.operation_id}/cancel")
+    return result["data"]
 
 
 async def _disconnect_link(request, principal, credential, args):
@@ -640,14 +942,21 @@ class Tool:
     readonly: bool = True
     idempotent: bool = True
     destructive: bool = False
+    output: type[BaseModel] | None = None
 
 
 TOOLS = {
     "whoami": Tool("Show the token's current identity, grants and account quotas.", "labs:read", Args, _identity),
     "host_capacity": Tool("Read the controller's CPU and memory capacity.", "admin", Args, _capacity),
     "list_labs": Tool("List labs visible to this token.", "labs:read", Page, _list_labs),
-    "get_lab": Tool("Read a topology summary and observed node status.", "labs:read", LabView, _lab),
+    "get_lab": Tool("Read a topology summary and observed node status.", "labs:read", LabView, _lab,
+                    output=LabTopologyResult),
+    "plan_auto_layout": Tool("Propose a lab layout as a reviewable batch without saving.", "labs:read",
+                             AutoLayoutRequest, _plan_layout, output=AutoLayout),
+    "list_lab_annotations": Tool("Read plain-text annotations for the selected lab.", "labs:read",
+                                  AnnotationView, _annotations, output=AnnotationPage),
     "list_templates": Tool("List template/image combinations for authoring.", "labs:read", Catalog, _catalog),
+    "list_network_types": Tool("List supported topology network type identifiers.", "labs:read", Args, _network_types),
     "get_node_interfaces": Tool("Read interface indexes and names for one node.", "labs:read", NodeTarget, _interfaces),
     "get_headless_console": Tool("List approved template console operations and local eligibility.", "console:config", NodeTarget, _headless_capabilities),
     "export_running_config": Tool("Export running configuration using the packaged read-only snippet.", "console:config", HeadlessExport, _export_running_config, idempotent=False),
@@ -655,24 +964,71 @@ TOOLS = {
     "request_console_config": Tool("Request signed-in review of a versioned configuration snippet.", "console:config", HeadlessSnippet, _request_console_config, False, False),
     "get_console_approval": Tool("Read the state of a configuration approval.", "console:config", ConsoleApprovalTarget, _get_console_approval),
     "apply_console_config": Tool("Apply the exact approved node and snippet parameters.", "console:config", ConsoleWrite, _apply_console_config, False, destructive=True),
+    "get_startup_config_capabilities": Tool("Check whether the node supports startup configuration reads and saves.",
+                                           "console:config", NodeTarget, _startup_capabilities,
+                                           output=StartupCapability),
+    "read_startup_config": Tool("Read and compare the selected guest's running and startup configuration.",
+                                "console:config", ReadStartup, _read_startup, idempotent=False,
+                                output=StartupConfigRead),
+    "get_startup_config_read": Tool("Read the completed output of a started configuration comparison.",
+                                    "console:config", ReadStartupRun, _read_startup_run, output=StartupConfigRead),
+    "request_startup_config_save": Tool("Request human approval to persist the reviewed running configuration.",
+                                       "console:config", RequestStartupSave, _request_startup, False, False,
+                                       output=StartupApproval),
+    "get_startup_config_approval": Tool("Get the status of the reviewed startup configuration save.",
+                                         "console:config", ConsoleApprovalTarget, _get_startup_approval,
+                                         output=StartupApproval),
+    "save_startup_config": Tool("Persist the exact reviewed configuration after approval and verify the result.",
+                                "console:config", ApplyStartupSave, _apply_startup, False, destructive=True,
+                                output=AppliedStartupSave),
     "get_node_logs": Tool("Read bounded runtime log output for one node.", "console:config", NodeLogs, _node_logs),
     "get_console_run": Tool("Read the status, outcomes and capture names of an authorized snippet run.", "console:config", ConsoleRunTarget, _console_run),
     "cancel_console_run": Tool("Cancel a running console snippet and read its recorded state.", "console:config", ConsoleRunTarget, _cancel_console_run, False),
     "read_console_capture": Tool("Read a previously published console snippet capture.", "console:config", ConsoleCapture, _console_capture),
+    "capture_interface": Tool("Collect a bounded PCAP on an explicitly selected running lab interface.",
+                              "console:config", CaptureInterface, _capture_interface, idempotent=False,
+                              output=InterfaceCaptureResult),
     "get_lab_events": Tool("Read event cursors for an explicitly selected lab.", "labs:read", LabEvents, _events),
-    "validate_lab_build": Tool("Validate a complete new-lab design without saving.", "labs:write", ValidateBuild, _build),
-    "build_lab": Tool("Save a reviewed new-lab design with its nodes stopped.", "labs:write", ApplyBuild, _build, False),
-    "validate_lab_edit": Tool("Preview a batch against the lab's current identity and revision.", "labs:write", ReviewEdit, _edit),
-    "apply_lab_edit": Tool("Apply one validated topology edit batch at its reviewed revision.", "labs:write", ApplyEdit, _edit, False, destructive=True),
-    "set_lab_layout": Tool("Save node and network positions at an expected revision.", "labs:write", Layout, _layout, False, destructive=True),
+    "validate_lab_build": Tool("Validate a complete new-lab design without saving.", "labs:write", ValidateBuild,
+                               _build, output=BuildValidationResult),
+    "build_lab": Tool("Save a reviewed new-lab design with its nodes stopped.", "labs:write", ApplyBuild,
+                      _build, False, output=BuildResult),
+    "validate_lab_edit": Tool("Preview a batch against the lab's current identity and revision.",
+                              "labs:write", ReviewEdit, _edit, output=EditValidationResult),
+    "apply_lab_edit": Tool("Apply one validated topology edit batch at its reviewed revision.",
+                           "labs:write", ApplyEdit, _edit, False, destructive=True, output=EditResult),
+    "set_lab_layout": Tool("Save node and network positions at an expected revision.", "labs:write", Layout,
+                           _layout, False, destructive=True, output=EditResult),
     "move_lab": Tool("Move an authorized lab to another visible folder.", "labs:write", MoveLab, _move_lab, False, False, True),
+    "clone_lab": Tool("Copy an authorized lab to a new path with stopped nodes.", "labs:write", CloneLab,
+                      _clone_lab, False, output=CloneResult),
+    "request_lab_deletion": Tool("Ask the signed-in account to review deletion of a whole lab.",
+                                 "labs:write", RequestLabDeletion, _request_lab_deletion, False, False,
+                                 output=DeleteApproval),
+    "get_lab_deletion_approval": Tool("Read the state of a whole-lab deletion approval.",
+                                      "labs:write", LabDeletionTarget, _get_lab_deletion, output=DeleteApproval),
+    "delete_lab": Tool("Apply an approved whole-lab deletion.", "labs:write", LabDeletionTarget,
+                       _delete_lab, False, destructive=True, output=LabDeletionResult),
     "set_lab_instructions": Tool("Update a lab's description or exercise instructions.", "labs:write", LabInstructions, _instructions, False),
-    "add_node": Tool("Place one template node in an existing lab.", "labs:write", AddNode, _add_node, False, False),
+    "add_node": Tool("Place one template node in an existing lab.", "labs:write", AddNode, _add_node,
+                     False, output=EditResult),
     "disconnect": Tool("Disconnect a link in the selected lab.", "labs:write", LinkTarget, _disconnect_link, False, destructive=True),
     "connect": Tool("Connect one interface to another interface or an existing network.", "labs:write", Connect, _connect, False),
-    "rename_node": Tool("Change one node's display name.", "labs:write", Rename, _rename, False, destructive=True),
+    "rename_node": Tool("Change one node's display name.", "labs:write", Rename, _rename,
+                        False, destructive=True, output=EditResult),
+    "rename_network": Tool("Change one network's display name.", "labs:write", RenameNetwork, _rename,
+                           False, destructive=True, output=EditResult),
     "start_nodes": Tool("Start selected nodes, or all nodes in the named lab.", "nodes:run", Lifecycle, _start, False),
     "stop_nodes": Tool("Stop selected nodes, or all nodes in the named lab.", "nodes:run", Lifecycle, _stop, False, destructive=True),
+    "submit_lifecycle_operation": Tool("Queue a durable start or stop with an idempotency key.", "nodes:run",
+                                       SubmitOperation, _submit_operation, False, destructive=True,
+                                       output=SubmittedOperation),
+    "list_lifecycle_operations": Tool("List reconnectable operations for this lab and credential.", "labs:read",
+                                      ListOperations, _list_operations, output=OperationPage),
+    "get_lifecycle_operation": Tool("Read a recorded operation, including each node's outcome.", "labs:read",
+                                    ReadOperation, _get_operation, output=OperationDetail),
+    "cancel_lifecycle_operation": Tool("Cancel pending nodes in a recorded start or stop.", "nodes:run",
+                                       OperationTarget, _cancel_operation, False, output=OperationDetail),
     "get_link_runtime": Tool("Read the link's supported controls, saved intent and observed settings.", "labs:read", LinkTarget, _read_link_runtime),
     "set_link_runtime": Tool("Preflight or apply carrier and impairment at an expected revision.", "nodes:run", LinkControl, _set_link_runtime, False, destructive=True),
     "request_node_wipe": Tool("Request a human review of an exact set of nodes before wiping them.", "nodes:run", WipeDraft, _request_wipe, False, False),
@@ -681,11 +1037,17 @@ TOOLS = {
     "wait_for_node": Tool("Wait for an observed running or stopped state.", "nodes:run", WaitNode, _wait),
 }
 
+_OUTPUT_SCHEMAS = {
+    tool.output: create_model(tool.output.__name__ + "Envelope", data=(tool.output, ...)).model_json_schema()
+    for tool in TOOLS.values() if tool.output is not None
+}
+_GENERIC_OUTPUT = {"type": "object", "required": ["data"], "properties": {"data": {"type": "object"}}}
+
 
 def list_tools(principal):
     return [{
         "name": name, "description": tool.description, "inputSchema": tool.input.model_json_schema(),
-        "outputSchema": {"type": "object", "required": ["data"], "properties": {"data": {"type": "object"}}},
+        "outputSchema": _OUTPUT_SCHEMAS.get(tool.output, _GENERIC_OUTPUT),
         "annotations": {"readOnlyHint": tool.readonly, "destructiveHint": tool.destructive,
                         "idempotentHint": tool.idempotent, "openWorldHint": False},
     } for name, tool in TOOLS.items() if tool.scope in principal.scopes]
@@ -716,15 +1078,19 @@ async def call_tool(request, principal, raw_token, name, args):
             error["revision"] = exc.revision
         if exc.outcome is not None:
             error["outcome"] = exc.outcome
+        if exc.reason is not None:
+            error["reason"] = exc.reason
+        if exc.retry_after is not None:
+            error["retry_after_seconds"] = exc.retry_after
     except (TypeError, ValueError):
         error = {"code": 422, "message": "Arguments or results contain unsupported JSON values."}
     return {"isError": True, "content": [{"type": "text", "text": json.dumps(error, separators=(",", ":"))}]}
 
 
 def list_resources(principal):
-    if "labs:read" not in principal.scopes:
-        return []
-    resources = [{"uri": "nova-ve://catalog/templates", "name": "Template catalog", "mimeType": "application/json"}]
+    resources = []
+    if "labs:read" in principal.scopes:
+        resources.append({"uri": "nova-ve://catalog/templates", "name": "Template catalog", "mimeType": "application/json"})
     if "admin" in principal.scopes and principal.user.role == "admin":
         resources.append({"uri": "nova-ve://host/capacity", "name": "Controller capacity", "mimeType": "application/json"})
     return resources
@@ -745,11 +1111,12 @@ def list_resource_templates(principal):
 
 
 async def read_resource(request, principal, raw_token, uri):
-    if "labs:read" not in principal.scopes:
+    capacity = uri == "nova-ve://host/capacity"
+    if ("admin" if capacity else "labs:read") not in principal.scopes:
         raise ToolError(403, "Resource unavailable to this credential.")
     if uri == "nova-ve://catalog/templates":
         data = await _catalog(request, principal, raw_token, Catalog())
-    elif uri == "nova-ve://host/capacity" and "admin" in principal.scopes:
+    elif capacity:
         data = await _capacity(request, principal, raw_token, Args())
     elif uri.startswith("nova-ve://console/") and "console:config" in principal.scopes:
         try:

@@ -12,6 +12,7 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
@@ -54,6 +55,26 @@ function connection(enabled: boolean | null = true, role = 'editor') {
   };
 }
 
+/** `data` of the connection route as the backend answers a bearer token. */
+function tokenConnection(overrides: Record<string, unknown> = {}) {
+  return {
+    enabled: true,
+    endpoint: '/mcp',
+    allowed_roles: ['admin', 'editor', 'user'],
+    auth: 'token',
+    identity: { username: 'alice', role: 'editor' },
+    scopes: ['labs:read'],
+    token: { id: 'tok-1', name: 'Laptop client', prefix: 'nova_pat_9f3a1c7e5b2d', expires_at: '2026-12-29T17:05:00Z' },
+    ...overrides
+  };
+}
+
+async function testPastedToken(value: string = SECRET): Promise<HTMLElement> {
+  await fireEvent.input(screen.getByTestId('api-token-test-secret'), { target: { value } });
+  await fireEvent.click(screen.getByTestId('api-token-check-connection'));
+  return screen.findByTestId('api-token-connection-result');
+}
+
 interface Refusal {
   status: number;
   detail: unknown;
@@ -64,6 +85,9 @@ interface FakeState {
   listStatus: number;
   connectionData: unknown;
   connectionRefusal: Refusal | null;
+  /** The connection route's answer to a bearer token rather than the session. */
+  tokenData: unknown;
+  tokenRefusal: Refusal | null;
   /** `data` of `GET /api/system/settings`; a refusal when it carries `status`. */
   system: Record<string, unknown> | Refusal;
   createRefusal: Refusal | null;
@@ -106,6 +130,8 @@ function fakeApi(initial: Partial<FakeState> = {}): FakeState {
     listStatus: 200,
     connectionData: connection(),
     connectionRefusal: null,
+    tokenData: tokenConnection(),
+    tokenRefusal: null,
     system: {},
     createRefusal: null,
     revokeRefusal: null,
@@ -155,6 +181,10 @@ function fakeApi(initial: Partial<FakeState> = {}): FakeState {
       return row ? ok(revoked) : refused(404, { code: 404, status: 'fail', message: 'Token not found.' });
     }
     if (url === '/api/account/api-tokens/connection') {
+      if (new Headers(init?.headers).has('Authorization')) {
+        if (state.tokenRefusal) return refused(state.tokenRefusal.status, state.tokenRefusal.detail);
+        return ok(state.tokenData);
+      }
       if (state.connectionRefusal) return refused(state.connectionRefusal.status, state.connectionRefusal.detail);
       return ok(state.connectionData);
     }
@@ -591,42 +621,74 @@ describe('ApiTokens (#438)', () => {
   });
 
   describe('connection check', () => {
-    it('reports who the backend saw and the endpoint switch', async () => {
+    it('tests a pasted token on its own and forgets the pasted secret', async () => {
       fakeApi();
       render(ApiTokens);
       await screen.findByTestId('api-token-list');
+      expect(screen.getByTestId('api-token-check-connection')).toBeDisabled();
 
-      await fireEvent.click(screen.getByTestId('api-token-check-connection'));
+      const result = await testPastedToken();
 
-      const result = await screen.findByTestId('api-token-connection-result');
       expect(result).toHaveAttribute('data-state', 'ok');
-      expect(screen.getByTestId('api-token-connection-title')).toHaveTextContent('Connected');
-      expect(screen.getByTestId('api-token-connection-identity')).toHaveTextContent('Verified your signed-in session as alice (role: editor)');
+      expect(screen.getByTestId('api-token-connection-title')).toHaveTextContent('Token accepted');
+      expect(result).toHaveTextContent('does not test the /mcp transport');
+      expect(screen.getByTestId('api-token-connection-identity')).toHaveTextContent('Verified the token as alice (role: editor)');
       expect(screen.getByTestId('api-token-connection-endpoint')).toHaveTextContent('Endpoint /mcp: enabled');
-      expect(screen.getByTestId('mcp-endpoint')).toHaveAttribute('data-state', 'enabled');
-      expect(fetchCalls('GET').filter(([url]) => url === '/api/account/api-tokens/connection')).toHaveLength(2);
+      const probes = fetchCalls('GET').filter(([url]) => url === '/api/account/api-tokens/connection');
+      expect(probes).toHaveLength(2);
+      expect(probes[1][1]).toMatchObject({ credentials: 'omit', headers: { Authorization: `Bearer ${SECRET}` } });
+      expect(screen.getByTestId('api-token-test-secret')).toHaveValue('');
+      expect(document.body.textContent).not.toContain(SECRET);
+      expect(browserStorage()).not.toContain(SECRET);
+      // The token's own scopes do not narrow what a new token may be granted.
+      await openCreateForm();
+      expect(screen.getByTestId('api-token-scope-input-nodes:run')).toBeEnabled();
     });
 
-    it.each([
-      ['a 401 with the detail envelope', 401, { code: 401, status: 'unauthorized', message: 'User is not authenticated or session timed out (90001).' }, 'unauthorized', 'Invalid credentials (401)'],
-      ['a 403', 403, { code: 403, status: 'forbidden', message: 'Tokens are managed from a signed-in session; a token cannot list, create or revoke tokens.', reason: 'session_required' }, 'forbidden', 'Insufficient permission (403)'],
-      ['a 404', 404, { code: 404, status: 'fail', message: 'Not Found.' }, 'unavailable', 'Endpoint unavailable'],
-      ['a 503', 503, { code: 503, status: 'fail', message: 'Down.' }, 'unavailable', 'Endpoint unavailable'],
-      ['a 503 naming the switch', 503, { code: 503, status: 'fail', message: 'Off.', reason: 'mcp_disabled' }, 'disabled', 'MCP endpoint disabled'],
-      ['an odd status', 418, { code: 418, status: 'fail', message: 'Short and stout.' }, 'failed', 'Connection check failed']
-    ] as const)('distinguishes %s', async (_label, status, detail, state, title) => {
-      // The mount probe must not answer 401 (that is an expired session); only the explicit check does.
-      const f = fakeApi({ connectionRefusal: { status: 503, detail: { code: 503, status: 'fail', message: 'Down.' } } });
+    it('tests the newly created token, and only until its secret is dismissed', async () => {
+      fakeApi();
       render(ApiTokens);
       await screen.findByTestId('api-token-list');
-      f.connectionRefusal = { status, detail };
+      await openCreateForm();
+      await fillCreateForm({ name: 'Fresh' });
+      await fireEvent.click(screen.getByTestId('api-token-submit'));
+      await screen.findByTestId('api-token-created');
 
       await fireEvent.click(screen.getByTestId('api-token-check-connection'));
       await screen.findByTestId('api-token-connection-result');
 
-      expect(screen.getByTestId('api-token-connection-result')).toHaveAttribute('data-state', state);
+      const probe = fetchCalls('GET').filter(([url]) => url === '/api/account/api-tokens/connection')[1];
+      expect(probe[1]).toMatchObject({ credentials: 'omit', headers: { Authorization: `Bearer ${SECRET}` } });
+      await fireEvent.click(screen.getByTestId('api-token-created-dismiss'));
+      expect(screen.getByTestId('api-token-check-connection')).toBeDisabled();
+    });
+
+    it.each([
+      ['an invalid token', 401, { code: 401, status: 'unauthorized', message: 'Invalid, expired or revoked token (90001).' }, 'unauthorized', 'Invalid credentials (401)'],
+      ['a refused role', 403, { code: 403, status: 'forbidden', message: 'Role refused.', reason: 'role_not_allowed' }, 'role', 'Role not allowed (403)'],
+      ['a missing scope', 403, { code: 403, status: 'forbidden', message: 'Token lacks the required scope.', reason: 'insufficient_scope' }, 'scope', 'No usable permission'],
+      ['a throttled address', 429, { code: 429, status: 'fail', message: 'Too many invalid credentials. Retry later.', reason: 'authentication_throttled' }, 'throttled', 'Too many invalid attempts (429)'],
+      ['a 404', 404, { code: 404, status: 'fail', message: 'Not Found.' }, 'unavailable', 'Endpoint unavailable'],
+      ['an odd status', 418, { code: 418, status: 'fail', message: 'Short and stout.' }, 'failed', 'Connection check failed']
+    ] as const)('distinguishes %s and keeps the session', async (_label, status, detail, state, title) => {
+      fakeApi({ tokenRefusal: { status, detail } });
+      render(ApiTokens);
+      await screen.findByTestId('api-token-list');
+
+      const result = await testPastedToken();
+
+      expect(result).toHaveAttribute('data-state', state);
       expect(screen.getByTestId('api-token-connection-title')).toHaveTextContent(title);
-      if (state !== 'ok') expect(screen.getByTestId('api-token-connection-detail')).toHaveTextContent(String(detail.message));
+      expect(screen.getByTestId('api-token-connection-detail')).toHaveTextContent(detail.message);
+      expect(get(authStore).user).toMatchObject({ username: 'alice' });
+    });
+
+    it('names the roles the endpoint admits and says when yours is not one', async () => {
+      fakeApi({ connectionData: { ...connection(), allowed_roles: ['admin'] } });
+      render(ApiTokens);
+      await screen.findByTestId('api-token-list');
+
+      expect(screen.getByTestId('mcp-allowed-roles')).toHaveTextContent('Roles allowed to connect: admin. Your role (editor) is not one of them.');
     });
 
     it('tells an unreachable backend and a switch that is off apart', async () => {
@@ -634,11 +696,11 @@ describe('ApiTokens (#438)', () => {
       render(ApiTokens);
       await screen.findByTestId('api-token-list');
       expect(screen.getByTestId('mcp-endpoint')).toHaveAttribute('data-state', 'unknown');
+      expect(await testPastedToken()).toHaveAttribute('data-state', 'unavailable');
 
       f.unreachable = [];
-      f.connectionData = connection(false);
-      await fireEvent.click(screen.getByTestId('api-token-check-connection'));
-      await screen.findByTestId('api-token-connection-result');
+      f.tokenData = tokenConnection({ enabled: false });
+      await testPastedToken();
       expect(screen.getByTestId('api-token-connection-result')).toHaveAttribute('data-state', 'disabled');
       expect(screen.getByTestId('api-token-connection-title')).toHaveTextContent('MCP endpoint disabled');
       expect(screen.getByTestId('api-token-connection-endpoint')).toHaveTextContent('Endpoint /mcp: disabled');

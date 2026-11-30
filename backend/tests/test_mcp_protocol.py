@@ -9,7 +9,6 @@ Streamable HTTP is in ``test_mcp_endpoint.py``.
 
 import base64
 import json
-from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
@@ -235,38 +234,6 @@ def test_limits_are_never_zero_or_negative_so_a_request_can_always_complete():
                                                   MCP_MAX_INFLIGHT_PER_TOKEN=-1, MCP_MAX_INFLIGHT_GLOBAL=0,
                                                   MCP_REQUEST_TIMEOUT_SECONDS=0))
     assert broken == {"body": 1, "response": 1, "per_token": 1, "global": 1, "timeout": 0.001}
-
-
-def test_the_credential_throttle_closes_after_the_limit_and_lapses_with_its_window(monkeypatch):
-    from app.routers import mcp_endpoint
-
-    clock = SimpleNamespace(now=1000.0)
-    monkeypatch.setattr(mcp_endpoint, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    failures = OrderedDict()
-    monkeypatch.setattr(mcp_endpoint, "_auth_failures", failures)
-
-    for _ in range(mcp_endpoint._AUTH_FAILURE_LIMIT):
-        # The router ignores this return value when it records: the request
-        # that reaches the limit is still refused on its own merits.
-        mcp_endpoint._auth_retry_after("peer", record=True)
-    clock.now += 10
-    # The next request from that address is told how long to wait.
-    assert mcp_endpoint._auth_retry_after("peer") == mcp_endpoint._AUTH_WINDOW_SECONDS - 10 + 1
-    assert "other" not in failures and mcp_endpoint._auth_retry_after("other") == 0  # by address
-    clock.now += mcp_endpoint._AUTH_WINDOW_SECONDS
-    assert mcp_endpoint._auth_retry_after("peer") == 0 and "peer" not in failures
-
-
-def test_the_credential_throttle_forgets_the_oldest_address_at_its_cap(monkeypatch):
-    from app.routers import mcp_endpoint
-
-    failures = OrderedDict()
-    monkeypatch.setattr(mcp_endpoint, "_auth_failures", failures)
-    for index in range(4096):
-        mcp_endpoint._auth_retry_after(f"peer-{index}", record=True)
-    assert len(failures) == 4096 and "peer-0" in failures
-    mcp_endpoint._auth_retry_after("one-more", record=True)
-    assert len(failures) == 4096 and "peer-0" not in failures and "one-more" in failures
 
 
 def test_in_flight_slots_are_counted_per_credential_and_released_exactly():

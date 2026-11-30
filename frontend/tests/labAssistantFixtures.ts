@@ -10,6 +10,9 @@
 
 import type {
   AssistantBuildResult,
+  AssistantEditApplyResult,
+  AssistantEditEnd,
+  AssistantEditPlan,
   AssistantLayoutApplyResult,
   AssistantLayoutPlan,
   AssistantPlan,
@@ -205,4 +208,74 @@ export function buildResult(overrides: Partial<AssistantBuildResult> = {}): Assi
     replayed: false,
     ...overrides
   };
+}
+
+export const EDIT_PLAN_ID = 'd'.repeat(32);
+
+function end(overrides: Partial<AssistantEditEnd> & Pick<AssistantEditEnd, 'kind' | 'id' | 'name'>): AssistantEditEnd {
+  return { new: false, left: 0, top: 0, interface_index: null, label: overrides.name, implicit: false, ...overrides };
+}
+
+/** Adds R3 to the LAN, renames R2 and removes the R1–R4 connection with R4. */
+export function editPlan(overrides: Partial<AssistantEditPlan> = {}): AssistantEditPlan {
+  const expires = Date.now() + 600_000;
+  const target = { kind: 'lab' as const, path: '/' + EXISTING_LAB, name: 'Existing', lab_id: EXISTING_LAB_ID, revision: 4 };
+  const card = { type: 'qemu', template: 'router', image: 'router-1.0', cpu: 1, ram: 128, interface_count: 2 };
+  const r1 = end({ kind: 'node', id: 1, name: 'R1', left: 10, top: 10, interface_index: 0, label: 'R1 eth0' });
+  const r4 = end({ kind: 'node', id: 4, name: 'R4', left: 600, top: 10, interface_index: 0, label: 'R4 eth0' });
+  const bridge = end({ kind: 'network', id: 5, name: 'hidden bridge 5', implicit: true });
+  return {
+    id: EDIT_PLAN_ID,
+    kind: 'edit',
+    conversation_id: CONVERSATION_ID,
+    status: 'proposed',
+    stale: false,
+    errors: [],
+    valid: true,
+    recovery: false,
+    created_at: new Date(expires - 600_000).toISOString(),
+    expires_at: new Date(expires).toISOString(),
+    expires_in: 600,
+    design: { expected_revision: 4, expected_lab_id: EXISTING_LAB_ID },
+    positions: null,
+    lab: { path: '/' + EXISTING_LAB, name: 'Existing', lab_id: EXISTING_LAB_ID, revision: 4 },
+    preview: {
+      kind: 'edit',
+      target,
+      destructive: true,
+      diff: {
+        added: {
+          nodes: [{ id: 6, ref: 'r3', name: 'R3', ...card, left: 240, top: 300 }],
+          networks: [],
+          links: [{
+            id: 'lnk_009', ids: ['lnk_009'], ref: 'up', label: 'R3 eth0 ↔ "LAN"',
+            from: end({ kind: 'node', id: 6, name: 'R3', new: true, left: 240, top: 300, interface_index: 0 }),
+            to: end({ kind: 'network', id: 3, name: 'LAN', left: 150, top: 200 })
+          }]
+        },
+        removed: {
+          nodes: [{ id: 4, name: 'R4', ...card, left: 600, top: 10 }],
+          networks: [{ id: 5, name: '', type: 'linux_bridge', left: 0, top: 0, implicit: true }],
+          links: [
+            { id: 'lnk_004', from: r1, to: bridge, label: 'R1 eth0 ↔ "hidden bridge 5"' },
+            { id: 'lnk_005', from: r4, to: bridge, label: 'R4 eth0 ↔ "hidden bridge 5"' }
+          ]
+        },
+        renamed: [{ kind: 'node', id: 2, from: 'R2', to: 'Edge', left: 300, top: 10 }]
+      },
+      resources: { cpu: 1, ram_mb: 128 },
+      lab_resources: { cpu: 3, ram_mb: 384 },
+      text: [
+        '  lab "Existing" (team/existing.json) at revision 4',
+        '- link R1 eth0 ↔ "hidden bridge 5" (id lnk_004)',
+        '- node R4 (id 4, qemu router / router-1.0)',
+        '+ node R3 (qemu router / router-1.0, 1 vCPU, 128 MB, 2 interfaces) at 240,300'
+      ].join('\n')
+    },
+    ...overrides
+  };
+}
+
+export function editResult(replayed = false): AssistantEditApplyResult {
+  return { plan_id: EDIT_PLAN_ID, kind: 'edit', replayed, edit: { base_revision: 4, revision: 5 } };
 }

@@ -11,6 +11,10 @@ canvas relies on. This layer only parses the handler's envelope into one
 structured result per target and reports each node's observed state, with an
 optional bounded wait for the requested state.
 
+``history_router`` adds the durable form: submit an operation under an
+idempotency key, then read it back or cancel it by id while it runs in the
+background (``services.lifecycle_operations``).
+
 Wipe is destructive and is not reachable from here: the single-node POST
 route is refused, and the bulk route is owned by ``lab_approvals``, which
 applies a wipe under a human-approved, credential-bound approval.
@@ -22,7 +26,7 @@ import asyncio
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, Header, Path, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,18 +42,26 @@ from app.routers.labs import (
     _read_lab_data,
 )
 from app.schemas.lab_operations import (
+    MAX_OPERATION_PAGE,
+    MAX_OPERATION_WAIT_SECONDS,
     MAX_WAIT_SECONDS,
     LifecycleErrorResponse,
+    LifecycleFailure,
     LifecycleOperation,
     LifecycleRequest,
     LifecycleResponse,
     LifecycleResult,
     LifecycleScope,
     ObservedState,
+    OperationListResponse,
+    OperationPage,
+    OperationRequest,
+    OperationResponse,
     OutcomeSummary,
     TargetResult,
 )
 from app.schemas.user import UserRead
+from app.services import lifecycle_operations
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import cluster_service
 from app.services.lab_lock import LabLockTimeout
@@ -302,8 +314,13 @@ async def _await_states(runtime: NodeRuntimeService, lab_id: str, targets: list[
 
 async def _run_targets(handler_name: str, lab_path: str, selected: list[int], targets: dict[int, _Target],
                        runtime: NodeRuntimeService, lab_id: str, desired: ObservedState,
-                       user: UserRead, db: AsyncSession) -> None:
+                       user: UserRead, db: AsyncSession,
+                       fingerprints: dict[int, list] | None = None) -> None:
     """Run the existing per-node handler for each target, in order.
+
+    Start and stop are bound to ``lab_id`` and to each node as it was
+    selected (``fingerprints``, else the target's own node), so a target that
+    was moved, replaced or edited while queued is refused by the handler.
 
     Fills each target's outcome; a refusal or error of one node never stops
     the others and never raises.
@@ -311,8 +328,11 @@ async def _run_targets(handler_name: str, lab_path: str, selected: list[int], ta
     handler = getattr(labs, handler_name)
     for node_id in selected:
         target = targets[node_id]
+        fingerprint = (fingerprints[node_id] if fingerprints is not None
+                       else labs._node_fingerprint(target.node))
         try:
-            response = await handler(lab_path, node_id, current_user=user, db=db)
+            with labs.selected_node(lab_id, fingerprint):
+                response = await handler(lab_path, node_id, current_user=user, db=db)
         except LabLockTimeout as exc:
             target.failed("busy", str(exc) or "Lab is busy; retry in 2s", 503)
         except LabMembershipPathError:
@@ -500,3 +520,108 @@ async def stop_nodes(lab_path: str, body: LifecycleRequest | None = None, timeou
 
 labs.router.include_router(router)
 import app.routers.lab_approvals  # noqa: E402,F401
+
+# ---- durable operations -------------------------------------------------------
+# A separate router: its GET routes must be registered ahead of the labs
+# catch-all ``GET /{lab_path:path}``, so the application includes it before the
+# labs router.
+history_router = APIRouter(prefix="/api/labs", tags=["labs"], responses=COMMON_RESPONSES)
+
+_OperationId = Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
+_OPERATION_FAILURES = {
+    code: {"model": LifecycleFailure, "description": text}
+    for code, text in (
+        (403, "Lab access denied, or the credential cannot run background operations."),
+        (404, "No such lab, or no such operation for this lab and credential."),
+        (409, "`idempotency_conflict` or `revision_conflict`; nothing was changed."),
+        (422, "Invalid selection or body; nothing was attempted."),
+        (429, "Too many running or retained operations."),
+        (503, "Shutting down, or progress could not be recorded."),
+    )
+}
+
+
+def _refused(error: lifecycle_operations.OperationError) -> JSONResponse:
+    return _failure(error.code, error.message, reason=error.reason, data=error.data, headers=error.headers)
+
+
+@history_router.post("/{lab_path:path}/operations", dependencies=[LAB_ACCESS], status_code=202,
+                     response_model=OperationResponse,
+                     responses={**_OPERATION_FAILURES, 200: {"model": OperationResponse,
+                                                            "description": "Replay of an earlier submission."}})
+async def submit_operation(
+    lab_path: str, body: OperationRequest, request: Request,
+    idempotency_key: Annotated[str, Header(min_length=1, max_length=128, pattern=r"^[!-~]+$")],
+    current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Start or stop nodes in the background. Retrying with the same key never runs it twice."""
+    try:
+        credential = await lifecycle_operations.resolve_credential(request, current_user, db)
+        operation, replayed = await lifecycle_operations.service.submit(
+            db, current_user, credential, lab_path, body, idempotency_key,
+        )
+    except lifecycle_operations.OperationError as error:
+        return _refused(error)
+    code = 200 if replayed else 202
+    response = OperationResponse(
+        code=code, data=operation, replayed=replayed,
+        message="Operation already submitted." if replayed else "Operation accepted.",
+    )
+    return JSONResponse(status_code=code, content=response.model_dump(mode="json"))
+
+
+@history_router.get("/{lab_path:path}/operations", dependencies=[LAB_ACCESS],
+                    response_model=OperationListResponse, responses=_OPERATION_FAILURES)
+async def list_operations(
+    lab_path: str, request: Request,
+    limit: Annotated[int, Query(ge=1, le=MAX_OPERATION_PAGE)] = 20,
+    offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
+    current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """The lab's operations visible to this credential, newest first, without targets."""
+    try:
+        credential = await lifecycle_operations.resolve_credential(request, current_user, db)
+        operations, next_offset = await lifecycle_operations.service.history(
+            db, current_user, credential, lab_path, limit, offset,
+        )
+    except lifecycle_operations.OperationError as error:
+        return _refused(error)
+    return OperationListResponse(message="Operations listed.",
+                                 data=OperationPage(operations=operations, next_offset=next_offset))
+
+
+@history_router.get("/{lab_path:path}/operations/{operation_id}", dependencies=[LAB_ACCESS],
+                    response_model=OperationResponse, responses=_OPERATION_FAILURES)
+async def get_operation(
+    lab_path: str, operation_id: _OperationId, request: Request,
+    wait: Annotated[float, Query(ge=0, le=MAX_OPERATION_WAIT_SECONDS, description=(
+        "Seconds to wait for the operation to finish before answering."
+    ))] = 0,
+    current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """One operation with every target's outcome."""
+    try:
+        credential = await lifecycle_operations.resolve_credential(request, current_user, db)
+        operation = await lifecycle_operations.service.get(
+            db, current_user, credential, lab_path, operation_id, wait,
+        )
+    except lifecycle_operations.OperationError as error:
+        return _refused(error)
+    return OperationResponse(message=f"Operation is {operation.state}.", data=operation)
+
+
+@history_router.post("/{lab_path:path}/operations/{operation_id}/cancel", dependencies=[LAB_ACCESS],
+                     response_model=OperationResponse, responses=_OPERATION_FAILURES)
+async def cancel_operation(
+    lab_path: str, operation_id: _OperationId, request: Request,
+    current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    """Skip nodes that have not started. A node already in flight finishes."""
+    try:
+        credential = await lifecycle_operations.resolve_credential(request, current_user, db)
+        operation = await lifecycle_operations.service.cancel(
+            db, current_user, credential, lab_path, operation_id,
+        )
+    except lifecycle_operations.OperationError as error:
+        return _refused(error)
+    return OperationResponse(message=f"Operation is {operation.state}.", data=operation)

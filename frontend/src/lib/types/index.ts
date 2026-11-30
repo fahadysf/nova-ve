@@ -1176,7 +1176,16 @@ export interface TopologyLink {
   destination_jitter?: number;
 }
 
+/** #438: a plain-text canvas note, as the lab read returns it. */
+export interface LabAnnotation {
+  id: number;
+  text: string;
+  left: number;
+  top: number;
+}
+
 export interface LabMeta {
+  annotations?: LabAnnotation[];
   id: string;
   name: string;
   filename: string;

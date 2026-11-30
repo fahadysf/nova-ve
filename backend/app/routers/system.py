@@ -8,12 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.dependencies import get_current_admin, get_current_user
 from app.openapi import COMMON_RESPONSES
+from app.routers import mcp_endpoint
 from app.routers.labs import _scoped_lab_path
 from app.schemas.user import UserRead
 from app.services.cloud_inventory_service import list_nat_clouds
 from app.services.bridge_cloud_service import list_bridge_clouds
 from app.services.shared_network_service import list_shared_networks
 from app.services import audit_service, iourc_service, qemu_versions
+from app.services.api_tokens import token_policy
 from app.services.node_runtime_service import NodeRuntimeService
 import ipaddress
 import json
@@ -312,6 +314,11 @@ async def get_settings_route(
                 "assistant_enabled": overrides.get("LAB_ASSISTANT_ENABLED", settings.LAB_ASSISTANT_ENABLED),
                 "assistant_effective": settings.LAB_ASSISTANT_ENABLED,
                 "assistant_configured": bool(settings.LAB_ASSISTANT_BASE_URL and settings.LAB_ASSISTANT_MODEL),
+                **({
+                    "mcp_allowed_roles": settings.MCP_ALLOWED_ROLES,
+                    "mcp_status": mcp_endpoint.connection_status(),
+                    "token_policy": token_policy(),
+                } if current_user.role == "admin" else {}),
             },
             "paths": {
                 "labs_dir": str(settings.LABS_DIR),

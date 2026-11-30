@@ -118,7 +118,7 @@
   $: canSend =
     !!status?.can_send && !running && !sending && !applied && draft.trim().length > 0 && draft.length <= (status?.limits.max_request_chars ?? 0);
   $: expiresLeft = plan ? planSecondsLeft(plan, now) : 0;
-  // Someone edited the open lab after a layout plan was reviewed.
+  // Someone edited the open lab after a plan for it was reviewed.
   $: revisionStale = planOutlivedRevision(plan, labRevision);
   $: planUsable = planIsApplicable(plan, now) && !revisionStale && !applying && !applied;
   $: blockedText = status && !status.can_send ? describeBlockedReason(status.blocked_reason) : '';
@@ -376,6 +376,48 @@
     if (!destroyed && confirmButton) confirmButton.focus();
   }
 
+  function confirmLabel(kind: AssistantPlan['kind'], destructive: boolean): string {
+    if (kind === 'layout') return 'Confirm and move the objects';
+    if (kind === 'build') return 'Confirm and create the lab';
+    return destructive ? 'Confirm removal and save changes' : 'Confirm and save the changes';
+  }
+
+  /**
+   * After a failed edit the server knows whether the plan can still be applied,
+   * must be checked again, or was saved after all. A plan that cannot be read
+   * stays on screen so it can be confirmed again.
+   */
+  async function reconcileEdit() {
+    if (!plan) return;
+    try {
+      const latest = await loadAssistantPlan(plan.id);
+      if (destroyed) return;
+      if (latest.status !== 'applied') {
+        adoptPlan(latest);
+        return;
+      }
+      // Applying an applied plan only returns the stored result.
+      const result = await applyAssistantPlan(latest.id);
+      if (destroyed) return;
+      markApplied(result);
+    } catch (failure) {
+      if ((failure as { reason?: string }).reason === 'plan_expired') adoptPlan(null);
+    }
+  }
+
+  function markApplied(result: AssistantApplyResult) {
+    if (!plan) return;
+    applied = result;
+    // Applying replays the stored plan: no model call, so the usage is unchanged.
+    plan = { ...plan, status: 'applied', valid: false };
+    stopExpiryTicker();
+    // The canvas shows the saved result itself; the ghosts have done their job.
+    onPlan(null);
+    confirming = false;
+    applyError = '';
+    error = '';
+  }
+
   async function apply() {
     if (!plan || !planUsable || applying) return;
     applying = true;
@@ -383,19 +425,14 @@
     try {
       const result = await applyAssistantPlan(plan.id);
       if (destroyed) return;
-      applied = result;
-      // Applying replays the stored plan: no model call, so the usage is unchanged.
-      plan = { ...plan, status: 'applied', valid: false };
-      stopExpiryTicker();
-      // The canvas shows the saved result itself; the ghosts have done their job.
-      onPlan(null);
-      confirming = false;
-      error = '';
+      markApplied(result);
     } catch (failure) {
       if (destroyed) return;
       applyError = describeApplyError(failure);
       confirming = false;
-      if ((failure as { reason?: string }).reason === 'plan_expired' || (failure as { reason?: string }).reason === 'plan_stale') {
+      if (plan.kind === 'edit') {
+        await reconcileEdit();
+      } else if ((failure as { reason?: string }).reason === 'plan_expired' || (failure as { reason?: string }).reason === 'plan_stale') {
         await reloadPlan();
       }
     } finally {
@@ -584,7 +621,7 @@
       >
         <div class="flex items-start justify-between gap-2">
           <h3 id="assistant-plan-heading" class="text-xs font-semibold text-gray-100">
-            {#if plan.kind === 'layout'}Proposed layout changes: {planLabName(plan)}{:else}Proposed lab: {planLabName(plan)}{/if}
+            {#if plan.kind === 'layout'}Proposed layout changes: {planLabName(plan)}{:else if plan.kind === 'edit'}Proposed lab changes: {planLabName(plan)}{:else}Proposed lab: {planLabName(plan)}{/if}
           </h3>
           {#if plan.status === 'proposed'}
             <span class={`shrink-0 text-[11px] ${planUsable ? 'text-gray-400' : 'text-amber-300'}`} data-testid="assistant-plan-expiry">
@@ -593,8 +630,14 @@
           {/if}
         </div>
         <p class="mt-1 break-all text-[11px] text-gray-300" data-testid="assistant-plan-target">
-          {planTargetPath(plan)}{#if plan.kind === 'layout'}{' · reviewed at revision '}{plan.lab.revision}{/if}
+          {planTargetPath(plan)}{#if plan.kind !== 'build'}{' · reviewed at revision '}{plan.lab.revision}{/if}
         </p>
+
+        {#if plan.kind === 'edit' && plan.preview.destructive && plan.status === 'proposed'}
+          <p role="note" class="mt-1 rounded-md border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] text-red-200" data-testid="assistant-plan-destructive">
+            This plan removes objects from the lab. Check every line starting with “-” before confirming.
+          </p>
+        {/if}
 
         {#if revisionStale && plan.status === 'proposed'}
           <p role="status" class="mt-1 text-[11px] text-amber-200" data-testid="assistant-plan-stale-revision">
@@ -613,7 +656,11 @@
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <div
           role="region"
-          aria-label={plan.kind === 'layout' ? 'Text diff of the proposed layout changes' : 'Text diff of the proposed lab'}
+          aria-label={plan.kind === 'layout'
+            ? 'Text diff of the proposed layout changes'
+            : plan.kind === 'edit'
+              ? 'Text diff of the proposed lab changes'
+              : 'Text diff of the proposed lab'}
           tabindex="0"
           class="mt-2 max-h-40 overflow-auto rounded-md border border-gray-800 bg-gray-950 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
           data-testid="assistant-plan-text"
@@ -625,7 +672,7 @@
             <div class="mt-2 flex flex-wrap justify-end gap-2">
               <button type="button" class={buttonClass} on:click={() => (confirming = false)} disabled={applying} data-testid="assistant-confirm-back">Back</button>
               <button type="button" bind:this={confirmButton} class={primaryButtonClass} on:click={apply} disabled={applying || !planUsable} data-testid="assistant-confirm-apply">
-                {applying ? 'Applying…' : plan.kind === 'layout' ? 'Confirm and move the objects' : 'Confirm and create the lab'}
+                {applying ? 'Applying…' : confirmLabel(plan.kind, plan.kind === 'edit' && plan.preview.destructive)}
               </button>
             </div>
           </div>
@@ -633,13 +680,15 @@
           <p role="status" class="mt-2 text-xs text-emerald-300" data-testid="assistant-applied">
             {#if applied.kind === 'layout'}
               Layout updated: revision {plan.kind === 'layout' ? plan.lab.revision : ''} → {applied.layout.revision}{applied.replayed ? ' (already saved by an earlier confirmation)' : ''}.
+            {:else if applied.kind === 'edit'}
+              Lab updated: revision {applied.edit.base_revision} → {applied.edit.revision}{applied.replayed ? ' (already saved by an earlier confirmation)' : ''}.
             {:else}
               Lab created at {applied.build.lab.path}{applied.replayed ? ' (already created by an earlier confirmation)' : ''}. Nodes are stopped.
             {/if}
           </p>
           <div class="mt-2 flex flex-wrap justify-end gap-2">
             <button type="button" class={primaryButtonClass} on:click={finishApplied} data-testid="assistant-finish">
-              {applied.kind === 'layout' ? 'Done' : 'Open the new lab'}
+              {applied.kind === 'build' ? 'Open the new lab' : 'Done'}
             </button>
           </div>
         {:else if plan.status === 'proposed'}

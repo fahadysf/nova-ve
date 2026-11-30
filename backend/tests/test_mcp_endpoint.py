@@ -14,7 +14,6 @@ import asyncio
 import base64
 import json
 import logging
-from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -190,7 +189,6 @@ async def client(settings, monkeypatch):
     monkeypatch.setattr(mcp_endpoint, "get_mcp_authenticator", lambda: auth)
     monkeypatch.setattr(mcp_endpoint, "get_mcp_registry", lambda: registry)
     monkeypatch.setattr(mcp_endpoint, "_inflight", mcp_endpoint.Inflight())
-    monkeypatch.setattr(mcp_endpoint, "_auth_failures", OrderedDict())  # the refusal throttle starts empty
     app = FastAPI()
     app.dependency_overrides[get_db] = fake_db
     app.include_router(mcp_endpoint.router)
@@ -432,13 +430,15 @@ async def test_refused_credentials_are_throttled_per_client_address(monkeypatch,
     before the database or the audit trail are touched again."""
     monkeypatch.setattr(mcp_endpoint, "client_ip", lambda: "203.0.113.9")
     wrong = {**BASE, "Authorization": "Bearer wrong"}
-    burst = [await client.post("/mcp", headers=wrong, json=rpc("ping")) for _ in range(mcp_endpoint._AUTH_FAILURE_LIMIT)]
+    from app.services.auth_throttle import FAILURE_LIMIT
+
+    burst = [await client.post("/mcp", headers=wrong, json=rpc("ping")) for _ in range(FAILURE_LIMIT)]
     assert {response.status_code for response in burst} == {401}
     throttled = await client.post("/mcp", headers=wrong, json=rpc("ping"))
     assert throttled.status_code == 429
     assert throttled.json()["error"]["data"] == {"reason": "authentication_throttled"}
     assert int(throttled.headers["retry-after"]) >= 1
-    assert len(client.mcp_auth.calls) == mcp_endpoint._AUTH_FAILURE_LIMIT  # it never reached the lookup
+    assert len(client.mcp_auth.calls) == FAILURE_LIMIT  # it never reached the lookup
     # The throttle is by address, not by credential: while it holds, that
     # address is refused even with a valid token, and another is untouched.
     assert (await client.post("/mcp", headers=LEGACY, json=rpc("ping"))).status_code == 429
@@ -447,8 +447,10 @@ async def test_refused_credentials_are_throttled_per_client_address(monkeypatch,
 
 
 async def test_only_a_presented_and_refused_credential_counts_toward_the_throttle(monkeypatch, client):
+    from app.services.auth_throttle import FAILURE_LIMIT
+
     monkeypatch.setattr(mcp_endpoint, "client_ip", lambda: "203.0.113.9")
-    for _ in range(mcp_endpoint._AUTH_FAILURE_LIMIT):
+    for _ in range(FAILURE_LIMIT):
         assert (await client.post("/mcp", headers=BASE, json=rpc("ping"))).status_code == 401
         assert (await client.post("/mcp", headers={**BASE, "Authorization": "Basic x"}, json=rpc("ping"))).status_code == 401
     assert (await client.post("/mcp", headers=LEGACY, json=rpc("ping"))).status_code == 200

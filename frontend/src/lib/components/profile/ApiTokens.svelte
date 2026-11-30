@@ -7,13 +7,14 @@
   The section shows the endpoint and the instance's MCP switch, lists the
   account's tokens with lifetime, last use and revoke/replace controls, and
   offers the client-neutral connection example from the quick start plus a
-  connection check (the backend's identity and capabilities request with the
-  signed-in account). The read scope is the locked default; every other
-  grant is an explicit opt-in.
+  connection check: the backend's identity and capabilities request made with
+  a newly created or pasted token alone, without the browser session. The
+  read scope is the locked default; every other grant is an explicit opt-in.
 
   A new token's secret is shown once, in component memory only: it never
   reaches browser storage, the copyable examples (they carry a placeholder)
-  or the console, and it is dropped the moment the reveal is dismissed.
+  or the console, and it is dropped the moment the reveal is dismissed. A
+  pasted secret is cleared from its field as soon as the test starts.
 -->
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
@@ -46,6 +47,7 @@
     revokeApiToken,
     scopeCatalog,
     sortTokens,
+    testApiTokenConnection,
     tokenStatus,
     validateTokenDraft,
     type ApiTokenEntry,
@@ -76,7 +78,10 @@
     ok: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200',
     disabled: 'border-amber-500/40 bg-amber-500/10 text-amber-200',
     unauthorized: 'border-red-500/40 bg-red-500/10 text-red-200',
+    role: 'border-red-500/40 bg-red-500/10 text-red-200',
+    scope: 'border-amber-500/40 bg-amber-500/10 text-amber-200',
     forbidden: 'border-red-500/40 bg-red-500/10 text-red-200',
+    throttled: 'border-amber-500/40 bg-amber-500/10 text-amber-200',
     unavailable: 'border-amber-500/40 bg-amber-500/10 text-amber-200',
     failed: 'border-[var(--border-default)] bg-[var(--surface-1)] text-[var(--fg-2)]'
   };
@@ -176,6 +181,8 @@
   let copyFailedFor: CopyKind | null = null;
   let checking = false;
   let connection: ConnectionResult | null = null;
+  /** A secret pasted to be tested; held only until the test starts. */
+  let pastedToken = '';
   let endpointState: EndpointState = 'unknown';
 
   $: catalog = scopeCatalog(settings);
@@ -185,6 +192,9 @@
   $: configExample = clientConfigExample(endpointUrl);
   $: callExample = firstCallExample(endpointUrl);
   $: isAdmin = $authStore.user?.role === 'admin';
+  $: ownRole = $authStore.user?.role ?? null;
+  /** The pasted secret wins; otherwise the one just created. */
+  $: testableToken = pastedToken.trim() || created?.token || '';
 
   /** The backend marks a scope unavailable to the account's role; mirror that before it reports. */
   function scopeUnavailable(scope: { id: string; available: boolean | null }): boolean {
@@ -261,6 +271,8 @@
   }
 
   function markRevoked(id: string, revokedAt: string | null) {
+    // An earlier test result may describe the token that just ended.
+    connection = null;
     tokens = sortTokens(tokens.map((token) => (token.id === id ? { ...token, revoked_at: revokedAt ?? new Date().toISOString() } : token)), now);
   }
 
@@ -445,9 +457,13 @@
   // ── Connection check ──────────────────────────────────────────────────────
 
   async function runCheck() {
+    const secret = testableToken;
+    if (!secret || checking) return;
+    pastedToken = '';
+    connection = null;
     checking = true;
     try {
-      const result = await checkApiTokenConnection();
+      const result = await testApiTokenConnection(secret);
       connection = result;
       applyConnectionEvidence(result);
     } finally {
@@ -553,7 +569,15 @@
       </p>
     {:else if endpointState === 'unknown'}
       <p class="mt-2 text-[11px] text-gray-500" data-testid="mcp-endpoint-unknown-note">
-        This backend did not report whether the MCP endpoint is enabled. Test the connection to find out.
+        This backend did not report whether the MCP endpoint is enabled. Test the connection with a token to find out.
+      </p>
+    {/if}
+    {#if settings?.allowedRoles}
+      <p class="mt-1 text-[11px] text-gray-500" data-testid="mcp-allowed-roles">
+        {settings.allowedRoles.length > 0 ? `Roles allowed to connect: ${settings.allowedRoles.join(', ')}.` : 'No account role is allowed to connect.'}
+        {#if ownRole && settings.allowedRoles.length > 0 && !settings.allowedRoles.includes(ownRole)}
+          <span class="text-amber-300">Your role ({ownRole}) is not one of them.</span>
+        {/if}
       </p>
     {/if}
     {#if settings?.configuredEnabled != null && settings.configuredEnabled !== settings.enabled}
@@ -949,20 +973,39 @@
       {/if}
 
       <div class="mt-4 border-t border-gray-800 pt-3">
-        <div class="flex flex-wrap items-center gap-2">
+        <label class="block text-[10px] uppercase tracking-[0.05em] text-gray-500" for="api-token-test-secret">
+          Token to test
+          <!-- Outside any form, so the browser is not invited to save it. -->
+          <input
+            id="api-token-test-secret"
+            type="password"
+            bind:value={pastedToken}
+            on:keydown={(event) => {
+              if (event.key === 'Enter') void runCheck();
+            }}
+            class={inputClass(false, 'font-mono normal-case')}
+            placeholder={created?.token ? 'The new token above, or paste another' : 'Paste a token secret'}
+            autocomplete="off"
+            spellcheck="false"
+            disabled={checking}
+            data-testid="api-token-test-secret"
+          />
+        </label>
+        <div class="mt-2 flex flex-wrap items-center gap-2">
           <button
             type="button"
             class={actionButton}
             on:click={() => void runCheck()}
-            disabled={checking}
+            disabled={checking || !testableToken}
             aria-describedby="api-token-check-help"
             data-testid="api-token-check-connection"
           >
             <Plug class="h-3 w-3" aria-hidden="true" />
             {checking ? 'Checking…' : 'Test connection'}
           </button>
-          <span class="text-[11px] text-gray-500" id="api-token-check-help">
-            Runs the identity and capabilities request with your signed-in account; it sends no lab data.
+          <span class="min-w-0 flex-1 text-[11px] text-gray-500" id="api-token-check-help">
+            Asks the REST API about that token alone, without your session. It sends no lab data and does not test the
+            <code class="text-[10px]">/mcp</code> transport.
           </span>
         </div>
         {#if connection}
@@ -977,7 +1020,7 @@
             <p class="mt-1">{connection.explanation}</p>
             {#if connection.identity}
               <p class="mt-1" data-testid="api-token-connection-identity">
-                Verified {connection.auth === 'token' ? 'the token' : 'your signed-in session'} as {connection.identity.username ?? 'unknown'}{connection.identity.role ? ` (role: ${connection.identity.role})` : ''}
+                Verified the token as {connection.identity.username ?? 'unknown'}{connection.identity.role ? ` (role: ${connection.identity.role})` : ''}
                 {#if connection.token?.name}
                   — “{connection.token.name}”
                 {/if}

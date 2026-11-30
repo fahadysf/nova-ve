@@ -9,6 +9,12 @@ from app.services.api_tokens import (
     is_pat_attempt,
     rest_access_denial,
 )
+from app.services.auth_throttle import (
+    THROTTLED_MESSAGE,
+    THROTTLED_REASON,
+    AuthThrottled,
+    auth_throttle,
+)
 from app.services.auth_service import AuthService
 from app.schemas.user import UserRead
 from app.core.security import verify_access_token
@@ -79,7 +85,17 @@ async def _authenticate_token(request: Request, db: AsyncSession, raw_token: str
     its scope unlocks and to its folder/lab restriction — before the
     handler runs, so a refused request never reaches the lab or the host.
     """
-    principal = await authenticate_pat(db, raw_token)
+    try:
+        principal = await auth_throttle.guard(raw_token, lambda: authenticate_pat(db, raw_token))
+    except AuthThrottled as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": 429, "status": "fail",
+                "message": THROTTLED_MESSAGE, "reason": THROTTLED_REASON,
+            },
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
     if principal is None:
         raise _unauthorized(
             "Invalid, expired or revoked token (90001).",

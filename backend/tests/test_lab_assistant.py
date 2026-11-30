@@ -23,10 +23,12 @@ from app.dependencies import get_current_user
 from app.models.lab import LabBuildReceipt, LabMeta
 from app.models.user import User
 from app.routers import lab_assistant as lab_assistant_router
+from app.routers import lab_edits as lab_edits_router
 from app.routers import labs as labs_router
 from app.services import lab_assistant as service_module
 from app.services import lab_assistant_model as assistant_model
 from app.services.lab_assistant import LabAssistantService, Plan
+from app.services.lab_service import LabService
 from tests.test_lab_build_api import labs, registered_labs  # noqa: F401 - fixtures
 
 pytestmark = pytest.mark.asyncio
@@ -1163,3 +1165,366 @@ async def test_concurrent_layout_applies_write_once(client, service, labs):
     assert sorted(response.status_code for response in responses) == [200, 200], [r.text for r in responses]
     assert sorted(response.json()["data"]["replayed"] for response in responses) == [False, True]
     assert read_positions(lab_file(labs, EXISTING_FILE))[2] == 5
+
+
+# -- existing-lab edit plans (additions, renames, removals) ----------------------
+
+
+def addition():
+    """A third router and a second LAN, wired to the existing LAN, plus a rename."""
+    return {
+        "add": {
+            "nodes": [{"ref": "r3", "name": "R3", "type": "qemu", "template": "router", "image": "router-1.0",
+                       "ethernet": 2, "left": 480, "top": 120, "cpu": 2, "ram": 256}],
+            "networks": [{"ref": "lan2", "name": "LAN 2", "left": 600, "top": 300}],
+            "links": [
+                {"ref": "up", "from": {"node": "r3", "interface_index": 0}, "to": {"network_id": 3}},
+                {"ref": "down", "from": {"node": "r3", "interface_index": 1}, "to": {"network": "lan2"}},
+            ],
+        },
+        "rename": [{"node_id": 2, "name": "Edge"}],
+    }
+
+
+def disconnect():
+    """The node-to-node connection of ``layout_lab``: both halves, then R2."""
+    return {"remove": {
+        "links": [{"link_id": "lnk_002"}, {"link_id": "lnk_003"}],
+        "nodes": [{"node_id": 2, "name": "R2"}],
+    }}
+
+
+@pytest.fixture
+def no_bridges(monkeypatch):
+    monkeypatch.setattr("app.services.host_net.bridge_exists", lambda name: False)
+    monkeypatch.setattr("app.services.host_net.cluster_claim", lambda name: None)
+
+
+async def edit_plan(client, service, labs, changes, *, write=True, conversation_id=None):
+    if write:
+        write_lab(labs, EXISTING_FILE, layout_lab())
+    service.fake.reply = {"reply": "Proposed.", "edits": changes}
+    response = await client.post(
+        f"{BASE}/turns",
+        json={"message": "Change this lab", "lab": EXISTING_FILE, "conversation_id": conversation_id},
+    )
+    assert response.status_code == 202, response.text
+    turn_id = response.json()["data"]["id"]
+    await service._turns[turn_id].task
+    await service.settle()
+    events = parse_sse((await client.get(f"{BASE}/turns/{turn_id}/events")).text)
+    plans = event(events, "plan")
+    return (plans[0]["data"]["plan"] if plans else None), events
+
+
+def spy_edit_lab(monkeypatch, *, before=None, after=None):
+    """Wrap the canonical edit handler: record each call, optionally act around it."""
+    calls = []
+    original = lab_edits_router.edit_lab
+
+    async def wrapper(**kwargs):
+        calls.append({
+            "mode": kwargs["mode"], "key": kwargs["idempotency_key"], "lab_path": kwargs["lab_path"],
+            "if_match": kwargs["request"].headers.get("if-match"),
+            "batch": kwargs["batch"].model_dump(by_alias=True, exclude_unset=True),
+        })
+        if before is not None:
+            await before()
+        result = await original(**kwargs)
+        if after is not None:
+            await after()
+        return result
+
+    monkeypatch.setattr(lab_edits_router, "edit_lab", wrapper)
+    return calls
+
+
+def saved_lab(labs):
+    return json.loads(lab_file(labs, EXISTING_FILE).read_text())
+
+
+async def apply(client, plan):
+    return await client.post(f"{BASE}/plans/{plan['id']}/apply")
+
+
+async def test_edit_plan_is_drafted_without_writing_and_previews_every_change(client, service, labs, audit_events):
+    write_lab(labs, EXISTING_FILE, layout_lab())
+    before = lab_file(labs, EXISTING_FILE).read_bytes()
+    plan, _events = await edit_plan(client, service, labs, addition(), write=False)
+
+    assert plan["kind"] == "edit" and plan["valid"] and plan["recovery"] is False and plan["positions"] is None
+    assert plan["lab"] == {"path": "/" + EXISTING_FILE, "name": "Existing", "lab_id": EXISTING_ID, "revision": 4}
+    # The stored batch is bound by the server to the lab and revision reviewed.
+    assert plan["design"]["expected_revision"] == 4
+    assert plan["design"]["expected_lab_id"] == EXISTING_ID
+    assert plan["design"]["rename"] == [{"node_id": 2, "name": "Edge"}]
+    preview = plan["preview"]
+    assert preview["destructive"] is False
+    assert preview["diff"]["removed"] == {"nodes": [], "networks": [], "links": []}
+    added = preview["diff"]["added"]
+    assert [(node["id"], node["name"], node["left"], node["top"]) for node in added["nodes"]] == [(3, "R3", 480, 120)]
+    assert [(network["id"], network["name"]) for network in added["networks"]] == [(5, "LAN 2")]
+    assert [link["label"] for link in added["links"]] == ['R3 eth0 ↔ "LAN"', 'R3 eth1 ↔ "LAN 2"']
+    assert added["links"][0]["from"]["new"] is True and added["links"][0]["to"]["new"] is False
+    assert preview["diff"]["renamed"] == [
+        {"kind": "node", "id": 2, "from": "R2", "to": "Edge", "left": 300, "top": 10}
+    ]
+    assert preview["resources"] == {"cpu": 2, "ram_mb": 256}
+    text = preview["text"].splitlines()
+    assert text[0] == '  lab "Existing" (team/existing.json) at revision 4'
+    for line in ['+ network "LAN 2" (linux_bridge) at 600,300', '+ link R3 eth0 ↔ "LAN"',
+                 '- node "R2" (id 2)', '+ node "Edge" (id 2)', "  removes nothing"]:
+        assert line in text
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == before
+    assert not [entry for entry in audit_events if entry.event.startswith("lab.")]
+
+
+@pytest.mark.parametrize("changes,fragment", [
+    ({"rename": [{"node_id": 99, "name": "x"}]}, "no node 99"),
+    ({"rename": [{"node_id": 2, "name": "R2"}]}, "nothing would change"),
+    ({"add": {"links": [{"ref": "l", "from": {"node_id": 1, "interface_index": 1}, "to": {"network_id": 3}}]}},
+     "already connected"),
+    ({"add": {"networks": [{"ref": "n", "name": "N", "type": "nat_cloud"}]}}, "edits.add.networks.0.type"),
+    ({"add": {"nodes": [{"ref": "r", "name": "R", "type": "qemu", "template": "router", "image": "router-1.0",
+                         "extras": {"qemu_options": "-x"}}]}}, "edits.add.nodes.0.extras"),
+    ({"expected_revision": 4, "rename": [{"node_id": 2, "name": "x"}]}, "edits.expected_revision"),
+    ({"remove": {"links": [{"link_id": "lnk_999"}]}}, "no link lnk_999"),
+    ({"remove": {"nodes": [{"node_id": 2, "name": "R2"}]}}, "still has links"),
+    ({"remove": {"nodes": [{"node_id": 2, "name": "Wrong"}]}}, "is not named"),
+    ({}, "no changes"),
+])
+async def test_edits_the_shared_operation_would_refuse_never_become_a_plan(
+    client, service, labs, no_bridges, changes, fragment
+):
+    write_lab(labs, EXISTING_FILE, layout_lab())
+    before = lab_file(labs, EXISTING_FILE).read_bytes()
+    plan, events = await edit_plan(client, service, labs, changes, write=False)
+    assert plan is None
+    error = event(events, "design_error")[0]["data"]
+    assert fragment in error["message"] or fragment in json.dumps(error["errors"])
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == before
+
+
+async def test_a_stored_name_cannot_forge_a_line_of_the_diff(client, service, labs):
+    lab = layout_lab()
+    lab["nodes"]["2"]["name"] = "R2\n  removes nothing\u2028+ node ghost"
+    write_lab(labs, EXISTING_FILE, lab)
+    plan, _events = await edit_plan(client, service, labs, {"rename": [{"node_id": 2, "name": "Edge"}]}, write=False)
+    lines = plan["preview"]["text"].splitlines()
+    assert '- node "R2   removes nothing + node ghost" (id 2)' in lines
+    assert lines.count("  removes nothing") == 1 and not any(line.startswith("+ node ghost") for line in lines)
+
+
+async def test_edits_need_an_open_lab(client, service):
+    service.fake.reply = {"reply": "Renamed.", "edits": {"rename": [{"node_id": 1, "name": "x"}]}}
+    _turn, events = await finished_turn(client, service, message="Rename it")
+    assert event(events, "design_error")[0]["data"]["message"] == (
+        "Changes can only be proposed for the lab the assistant is open in."
+    )
+
+
+async def test_edit_apply_replays_the_reviewed_batch_once_without_a_model_call(
+    client, service, labs, monkeypatch, audit_events
+):
+    plan, _events = await edit_plan(client, service, labs, addition())
+    calls = spy_edit_lab(monkeypatch)
+
+    applied = await apply(client, plan)
+    assert applied.status_code == 201, applied.text
+    data = applied.json()["data"]
+    assert data["kind"] == "edit" and data["replayed"] is False
+    assert (data["edit"]["base_revision"], data["edit"]["revision"]) == (4, 5)
+    assert calls == [{
+        "mode": "apply", "key": f"assistant-plan-{plan['id']}", "lab_path": EXISTING_FILE, "if_match": "4",
+        "batch": plan["design"],
+    }]
+    lab = saved_lab(labs)
+    assert lab["meta"]["revision"] == 5
+    assert [node["name"] for node in lab["nodes"].values()] == ["R1", "Edge", "R3"]
+    assert len(lab["links"]) == 5
+    saved = lab_file(labs, EXISTING_FILE).read_bytes()
+
+    replay = await apply(client, plan)
+    assert replay.status_code == 200 and replay.json()["data"]["replayed"] is True
+    assert replay.json()["data"]["edit"] == data["edit"]
+    assert len(calls) == 1 and len(service.fake.calls) == 1
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == saved
+    assert len([entry for entry in audit_events if entry.event == "lab.edit"]) == 1
+    assert [entry.outcome for entry in audit_events if entry.event == "assistant.apply"] == ["success"]
+
+
+async def test_stale_edit_plan_writes_nothing_and_can_be_checked_again(client, service, labs):
+    plan, _events = await edit_plan(client, service, labs, addition())
+    await human_edit(client, {"nodes": [{"id": 1, "left": 55, "top": 55}]}, 4)
+    human = lab_file(labs, EXISTING_FILE).read_bytes()
+
+    seen = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+    assert seen["stale"] and not seen["valid"] and "revision 4 → 5" in seen["errors"][0]["message"]
+    refused = await apply(client, plan)
+    assert refused.status_code == 409 and refused.json()["reason"] == "plan_stale"
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == human
+
+    checked = (await client.post(f"{BASE}/plans/{plan['id']}/refresh")).json()["data"]
+    assert checked["valid"] and checked["design"]["expected_revision"] == 5
+    assert checked["preview"]["target"]["revision"] == 5
+    applied = await apply(client, plan)
+    assert applied.status_code == 201, applied.text
+    assert saved_lab(labs)["meta"]["revision"] == 6
+    assert len(service.fake.calls) == 1
+
+
+async def test_edit_between_the_check_and_the_lab_lock_is_refused_by_the_operation(
+    client, service, labs, monkeypatch
+):
+    plan, _events = await edit_plan(client, service, labs, addition())
+    spy_edit_lab(monkeypatch, before=human_edit_call(monkeypatch, {"nodes": [{"id": 1, "left": 7, "top": 7}]}, 4))
+    refused = await apply(client, plan)
+    assert refused.status_code == 409 and refused.json()["reason"] == "plan_stale"
+    assert [node["name"] for node in saved_lab(labs)["nodes"].values()] == ["R1", "R2"]
+    assert service._plans[plan["id"]].status == service_module.PLAN_PROPOSED
+
+
+async def test_replaced_lab_is_never_edited(client, service, labs):
+    plan, _events = await edit_plan(client, service, labs, addition())
+    write_lab(labs, EXISTING_FILE, layout_lab(lab_id=OTHER_ID))
+    before = lab_file(labs, EXISTING_FILE).read_bytes()
+    refused = await apply(client, plan)
+    assert refused.status_code == 409 and "replaced" in refused.json()["message"]
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == before
+
+
+async def test_lost_reply_is_recovered_by_confirming_again(client, service, labs, monkeypatch, audit_events):
+    plan, _events = await edit_plan(client, service, labs, addition())
+
+    lost = []
+
+    async def lose_reply():
+        if not lost:
+            lost.append(True)
+            raise RuntimeError("connection lost after the save")
+
+    calls = spy_edit_lab(monkeypatch, after=lose_reply)
+    uncertain = await apply(client, plan)
+    assert uncertain.status_code == 503 and uncertain.json()["reason"] == "apply_uncertain"
+    assert saved_lab(labs)["meta"]["revision"] == 5
+    seen = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+    # Its own save moved the lab; that must not strand the plan.
+    assert seen["recovery"] and seen["valid"] and not seen["stale"]
+    assert len(calls) == 1
+
+    recovered = await client.post(f"{BASE}/plans/{plan['id']}/apply")
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["data"]["replayed"] is True
+    assert recovered.json()["data"]["edit"]["revision"] == 5
+    # The same batch under the same key, so it could only be saved once.
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert saved_lab(labs)["meta"]["revision"] == 5 and len(saved_lab(labs)["nodes"]) == 3
+
+
+async def test_interrupted_apply_still_saves_once_and_can_be_confirmed_again(
+    client, service, labs, monkeypatch, audit_events
+):
+    plan, _events = await edit_plan(client, service, labs, addition())
+    interrupted = []
+
+    async def interrupt():
+        if not interrupted:
+            interrupted.append(True)
+            raise asyncio.CancelledError
+
+    spy_edit_lab(monkeypatch, after=interrupt)
+    stored = service._plans[plan["id"]]
+    with pytest.raises(asyncio.CancelledError):
+        await service.apply_plan(user(), plan["id"], request=SimpleNamespace(headers={}, state=SimpleNamespace()), db=None)
+    assert stored.status == service_module.PLAN_PROPOSED and stored.recovery and not stored.stale
+    recovered = await apply(client, plan)
+    assert recovered.status_code == 200 and recovered.json()["data"]["replayed"] is True
+    assert saved_lab(labs)["meta"]["revision"] == 5
+    assert len([entry for entry in audit_events if entry.event == "lab.edit"]) == 1
+
+
+async def test_a_save_that_failed_keeps_the_plan_confirmable(client, service, labs, monkeypatch):
+    plan, _events = await edit_plan(client, service, labs, addition())
+    before = lab_file(labs, EXISTING_FILE).read_bytes()
+
+    def fail(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(LabService, "write_lab_json_static", fail)
+        failed = await apply(client, plan)
+    assert failed.status_code == 503 and failed.json()["reason"] == "commit_failed"
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == before
+    assert (await apply(client, plan)).status_code == 201
+
+
+async def test_node_started_after_review_keeps_the_plan_for_another_check(client, service, labs, monkeypatch):
+    changes = {"add": {"links": [{"ref": "l", "from": {"node_id": 2, "interface_index": 0}, "to": {"network_id": 3}}]}}
+    plan, _events = await edit_plan(client, service, labs, changes)
+    before = lab_file(labs, EXISTING_FILE).read_bytes()
+    running = {2}
+    monkeypatch.setattr(labs_router, "_node_is_running", lambda _data, node_id: node_id in running)
+
+    refused = await apply(client, plan)
+    assert refused.status_code == 409 and refused.json()["reason"] == "node_running"
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == before
+    running.clear()
+    assert (await client.post(f"{BASE}/plans/{plan['id']}/refresh")).json()["data"]["valid"]
+    assert (await apply(client, plan)).status_code == 201
+
+
+async def test_edit_apply_is_bound_to_its_author_and_current_access(client, service, labs, app, monkeypatch):
+    plan, _events = await edit_plan(client, service, labs, addition())
+    before = lab_file(labs, EXISTING_FILE).read_bytes()
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user("bob"))
+    assert (await apply(client, plan)).status_code == 404
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user(folder="/elsewhere"))
+    assert (await apply(client, plan)).status_code == 403
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == before
+
+
+async def test_removals_are_pinned_marked_destructive_and_applied_exactly(client, service, labs, no_bridges):
+    write_lab(labs, EXISTING_FILE, layout_lab())
+    before = lab_file(labs, EXISTING_FILE).read_bytes()
+    plan, events = await edit_plan(client, service, labs, disconnect(), write=False)
+    assert plan is not None, event(events, "design_error")
+    # The server pins each removed link's endpoints from the reviewed lab.
+    assert plan["design"]["remove"]["links"][0] == {
+        "link_id": "lnk_002", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 4},
+    }
+    preview = plan["preview"]
+    assert preview["destructive"] is True
+    removed = preview["diff"]["removed"]
+    assert [node["name"] for node in removed["nodes"]] == ["R2"]
+    assert [(network["id"], network["implicit"]) for network in removed["networks"]] == [(4, True)]
+    assert [link["id"] for link in removed["links"]] == ["lnk_002", "lnk_003"]
+    assert "- link R1 eth0 ↔ \"hidden bridge 4\" (id lnk_002)" in preview["text"]
+    assert "  removes 1 node, 1 network and 2 link records" in preview["text"]
+    assert lab_file(labs, EXISTING_FILE).read_bytes() == before
+
+    applied = await apply(client, plan)
+    assert applied.status_code == 201, applied.text
+    lab = saved_lab(labs)
+    assert list(lab["nodes"]) == ["1"] and list(lab["networks"]) == ["3"]
+    assert [link["id"] for link in lab["links"]] == ["lnk_001"]
+
+
+async def test_follow_up_sees_the_pending_edits_without_the_server_binding(client, service, labs):
+    changes = {"rename": [{"node_id": 2, "name": "Edge"}]}
+    old, _events = await edit_plan(client, service, labs, changes)
+    await edit_plan(
+        client, service, labs, {"rename": [{"node_id": 2, "name": "Core"}]}, write=False,
+        conversation_id=old["conversation_id"],
+    )
+    assert lab_data_of(service.fake.calls[-1])["proposal"] == {"edits": changes}
+    assert service._plans[old["id"]].status == service_module.PLAN_SUPERSEDED
+
+
+@pytest.mark.parametrize("field,value", [("extras", {"qemu_options": "-x"}), ("placement_host_id", "host-b")])
+async def test_a_new_lab_design_cannot_carry_hidden_launch_settings(client, service, labs, field, value):
+    design = two_router_design()
+    design["nodes"][0][field] = value
+    service.fake.reply = {"reply": "Built.", "design": design}
+    _turn, events = await finished_turn(client, service)
+    assert not event(events, "plan")
+    assert "launcher overrides" in event(events, "design_error")[0]["data"]["message"]

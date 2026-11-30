@@ -7,12 +7,13 @@
  * Typed helpers behind the account "Personal access tokens" section
  * (components/profile/ApiTokens.svelte): the requests, tolerant parsing of
  * entries and endpoint settings, draft validation, the client-neutral
- * examples and the connection-check classification that keeps invalid
- * credentials (401), insufficient permission (403), a disabled endpoint and
- * an unavailable one apart.
+ * examples and the connection check, whose classification keeps invalid
+ * credentials, a refused role, missing permission, throttling, a disabled
+ * endpoint and an unavailable one apart.
  *
- * The secret passes through `parseTokenEntry` on the creation response only.
- * Nothing here writes to browser storage or logs.
+ * A secret arrives on the creation response, or is pasted to be tested, and
+ * leaves only as that test's `Authorization` header. Nothing here writes to
+ * browser storage or logs.
  */
 
 import { goto } from '$app/navigation';
@@ -165,6 +166,8 @@ export interface McpEndpointSettings {
   assistantEnabled: boolean | null;
   /** The assistant has a model endpoint and model configured. */
   assistantConfigured: boolean | null;
+  /** Account roles the endpoint admits; empty admits nobody, null = not reported. */
+  allowedRoles: string[] | null;
   scopes: TokenScopeInfo[] | null;
   defaultScopes: string[] | null;
   minExpiryDays: number | null;
@@ -204,6 +207,7 @@ const NO_SETTINGS: McpEndpointSettings = {
   endpoint: null,
   assistantEnabled: null,
   assistantConfigured: null,
+  allowedRoles: null,
   scopes: null,
   defaultScopes: null,
   minExpiryDays: null,
@@ -238,6 +242,7 @@ export function parseMcpSettings(source: unknown): McpEndpointSettings | null {
     endpoint: firstText(endpoint?.path, endpoint?.url, data.path, data.endpoint),
     assistantEnabled: firstBool(data.assistant_effective, data.assistant_enabled),
     assistantConfigured: bool(data.assistant_configured),
+    allowedRoles: stringList(data.allowed_roles ?? data.mcp_allowed_roles),
     scopes: parseScopeCatalog(capabilities?.scopes ?? data.scopes),
     defaultScopes: stringList(capabilities?.default_scopes ?? data.default_scopes),
     minExpiryDays: positiveInt(limits?.min_expiry_days ?? data.min_expires_in_days),
@@ -595,7 +600,16 @@ export function firstCallExample(endpointUrl: string, protocolVersion: string = 
 
 // --- Connection check -------------------------------------------------------
 
-export type ConnectionState = 'ok' | 'disabled' | 'unauthorized' | 'forbidden' | 'unavailable' | 'failed';
+export type ConnectionState =
+  | 'ok'
+  | 'disabled'
+  | 'unauthorized'
+  | 'role'
+  | 'scope'
+  | 'forbidden'
+  | 'throttled'
+  | 'unavailable'
+  | 'failed';
 
 export interface ConnectionIdentity {
   username: string | null;
@@ -630,8 +644,9 @@ export interface ConnectionResult {
 
 const CONNECTION_COPY: Record<ConnectionState, { title: string; explanation: string }> = {
   ok: {
-    title: 'Connected',
-    explanation: 'The backend verified the credential and reported what it may do. A client configured with a token reaches the endpoint the same way.'
+    title: 'Credential accepted',
+    explanation:
+      'The REST API accepted the credential and reports the MCP endpoint as available to it. This does not test the /mcp transport itself: a client’s network path, TLS, the reverse proxy and the Origin policy are not exercised.'
   },
   disabled: {
     title: 'MCP endpoint disabled',
@@ -639,11 +654,23 @@ const CONNECTION_COPY: Record<ConnectionState, { title: string; explanation: str
   },
   unauthorized: {
     title: 'Invalid credentials (401)',
-    explanation: 'The endpoint did not accept the credentials. Sign in again; a client seeing this must be given a new, unexpired token.'
+    explanation: 'The credential was not accepted: it is mistyped, expired or revoked, or its account can no longer sign in. Give the client a new, unexpired token.'
+  },
+  role: {
+    title: 'Role not allowed (403)',
+    explanation: 'The token is valid, but its account’s role may not use the MCP endpoint. Ask an administrator.'
+  },
+  scope: {
+    title: 'No usable permission',
+    explanation: 'The token is valid, but the permissions it was granted do not allow this. Create a token with the permissions the client needs.'
   },
   forbidden: {
     title: 'Insufficient permission (403)',
-    explanation: 'The credentials are valid, but this account is not permitted to use the MCP endpoint. Ask an administrator.'
+    explanation: 'The credentials are valid, but this request is not permitted for them. Review the detail below or ask an administrator.'
+  },
+  throttled: {
+    title: 'Too many invalid attempts (429)',
+    explanation: 'Too many refused credentials came from this address, so this one was not checked. Wait, then test it again.'
   },
   unavailable: {
     title: 'Endpoint unavailable',
@@ -657,7 +684,7 @@ const CONNECTION_COPY: Record<ConnectionState, { title: string; explanation: str
 
 const DISABLED_REASONS = new Set(['disabled', 'mcp_disabled', 'feature_disabled', 'endpoint_disabled', 'mcp_endpoint_disabled']);
 const UNAUTHORIZED_REASONS = new Set(['invalid_credentials', 'unauthorized', 'invalid_token', 'token_invalid', 'not_authenticated', 'unknown', 'revoked', 'expired']);
-const FORBIDDEN_REASONS = new Set(['forbidden', 'insufficient_permission', 'insufficient_permissions', 'permission_denied', 'session_required', 'role_not_allowed', 'origin_not_allowed']);
+const FORBIDDEN_REASONS = new Set(['forbidden', 'insufficient_permission', 'insufficient_permissions', 'permission_denied', 'session_required', 'origin_not_allowed']);
 const UNAVAILABLE_REASONS = new Set(['unavailable', 'endpoint_unavailable', 'unreachable', 'not_found', 'not_mounted']);
 
 export interface ConnectionClassification {
@@ -675,9 +702,10 @@ function statusOf(error: ApiError): number | null {
 
 /**
  * Map a failed check onto the outcomes the UI distinguishes: an explicit
- * "disabled" reason wins, then 401 (invalid credentials), 403 (insufficient
- * permission), and unreachable/5xx/404 (endpoint unavailable). A bare
- * `TypeError` is `fetch` rejecting before any response.
+ * "disabled" reason wins, then 429 (throttled), 401 (invalid credentials),
+ * the role and scope refusals, any other 403 (insufficient permission), and
+ * unreachable/5xx/404 (endpoint unavailable). A bare `TypeError` is `fetch`
+ * rejecting before any response.
  */
 export function classifyConnectionFailure(error: unknown): ConnectionClassification {
   if (!(error instanceof ApiError)) {
@@ -686,9 +714,12 @@ export function classifyConnectionFailure(error: unknown): ConnectionClassificat
   const reason = firstText(error.reason, record(error.data)?.reason)?.toLowerCase() ?? null;
   const httpStatus = statusOf(error);
   if (reason && DISABLED_REASONS.has(reason)) return { state: 'disabled', httpStatus, reason };
+  if (httpStatus === 429 || reason === 'authentication_throttled') return { state: 'throttled', httpStatus, reason };
   if (httpStatus === 401 || error.unauthorized || (reason && UNAUTHORIZED_REASONS.has(reason))) {
     return { state: 'unauthorized', httpStatus, reason };
   }
+  if (reason === 'role_not_allowed') return { state: 'role', httpStatus, reason };
+  if (reason === 'insufficient_scope') return { state: 'scope', httpStatus, reason };
   if (httpStatus === 403 || (reason && FORBIDDEN_REASONS.has(reason))) return { state: 'forbidden', httpStatus, reason };
   if (httpStatus === null || httpStatus === 404 || httpStatus >= 500 || (reason && UNAVAILABLE_REASONS.has(reason))) {
     return { state: 'unavailable', httpStatus, reason };
@@ -749,9 +780,11 @@ export function connectionFromPayload(data: unknown, checkedAt: string = new Dat
     token: token
       ? { name: text(token.name), prefix: text(token.prefix), expiresAt: text(token.expires_at) }
       : null,
-    endpoint: firstText(endpoint?.path, endpoint?.url, payload.url),
+    endpoint: firstText(endpoint?.path, endpoint?.url, payload.endpoint, payload.url),
     endpointEnabled,
-    settings: parseMcpSettings(payload),
+    // The payload's own `scopes` are what this credential holds, not the
+    // catalog of scopes a new token may be granted.
+    settings: parseMcpSettings(auth === null ? payload : { ...payload, scopes: undefined }),
     checkedAt
   };
 }
@@ -804,6 +837,18 @@ async function expireSession(): Promise<void> {
 
 type TokenRequestMethod = 'GET' | 'POST' | 'DELETE';
 
+/** Whether a response refuses the request, by HTTP status or by its envelope. */
+function isRefusal(response: Response, envelope: Envelope): boolean {
+  return (
+    !response.ok ||
+    (envelope.code ?? 0) >= 400 ||
+    envelope.status === 'fail' ||
+    envelope.status === 'error' ||
+    envelope.status === 'unauthorized' ||
+    envelope.status === 'forbidden'
+  );
+}
+
 /**
  * Request against the account token routes and resolve to the envelope's
  * `data`. Refusals become `ApiError` with the server's message, reason and
@@ -835,13 +880,7 @@ export async function tokenRequest<T = unknown>(path: string, init: { method?: T
       reason: envelope.reason
     });
   }
-  const refused =
-    !response.ok ||
-    code >= 400 ||
-    envelope.status === 'fail' ||
-    envelope.status === 'error' ||
-    envelope.status === 'forbidden';
-  if (refused) {
+  if (isRefusal(response, envelope)) {
     throw new ApiError(envelope.message ?? 'Request failed.', {
       statusCode: response.status,
       responseCode: envelope.code,
@@ -870,7 +909,68 @@ export async function revokeApiToken(id: string): Promise<ApiTokenEntry | null> 
   return parseTokenEntry(data);
 }
 
-/** `GET /api/account/api-tokens/connection` — never throws; the outcome is the result. */
+/** The characters a secret can hold; anything else is not sent anywhere. */
+const TOKEN_SHAPE = /^nova_pat_[A-Za-z0-9_-]+$/;
+
+/**
+ * "Test connection": the identity and capabilities request made with a
+ * token's own secret and nothing else — `credentials: 'omit'` keeps the
+ * browser session out, so the answer is about that token. A refused token
+ * never ends the signed-in session. The secret goes into the one request
+ * header and is not stored, logged or repeated in the result. Never throws.
+ */
+export async function testApiTokenConnection(secret: string): Promise<ConnectionResult> {
+  const checkedAt = new Date().toISOString();
+  const token = secret.trim();
+  if (!TOKEN_SHAPE.test(token)) {
+    return {
+      ...connectionFailure(new ApiError('Paste the whole secret; it starts with nova_pat_.', { unauthorized: true }), checkedAt),
+      title: 'Not a personal access token'
+    };
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${TOKENS_PATH}/connection`, {
+      method: 'GET',
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'error',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+  } catch {
+    // The rejection's own text is dropped: it may quote the request.
+    return connectionFailure(new ApiError('Unable to reach the API. Check the backend connection and try again.', { statusCode: 0 }), checkedAt);
+  }
+  const payload = await response.json().catch(() => null);
+  const envelope = envelopeOf(payload);
+  const redact = (value: string) => value.split(token).join('[redacted]');
+  if (isRefusal(response, envelope)) {
+    const wait = response.headers.get('Retry-After');
+    const message = envelope.message ?? 'Request failed.';
+    const error = new ApiError(redact(wait && /^\d+$/.test(wait) ? `${message} Try again in ${wait} seconds.` : message), {
+      statusCode: response.status,
+      responseCode: envelope.code,
+      reason: envelope.reason
+    });
+    return connectionFailure(error, checkedAt);
+  }
+  const data = record(record(payload)?.data);
+  if (data?.auth !== 'token') {
+    return connectionFailure(new ApiError('The response did not verify a token.', { statusCode: response.status }), checkedAt);
+  }
+  const result = connectionFromPayload(data, checkedAt);
+  if (result.state === 'ok') {
+    if (stringList(data.scopes)?.length === 0) return { ...result, state: 'scope', ...CONNECTION_COPY.scope };
+    return { ...result, title: 'Token accepted' };
+  }
+  return result;
+}
+
+/**
+ * `GET /api/account/api-tokens/connection` with the signed-in session: how the
+ * page learns the endpoint's state. It says nothing about any token. Never
+ * throws; the outcome is the result.
+ */
 export async function checkApiTokenConnection(): Promise<ConnectionResult> {
   const checkedAt = new Date().toISOString();
   try {

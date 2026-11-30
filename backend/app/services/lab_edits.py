@@ -7,16 +7,20 @@ re-applies the very same checks to the file as it is under the lock, and saves
 the whole batch, with its receipt, in one write: the lab moves forward by
 exactly one revision or not at all.
 
-Nothing here touches the host. Nodes the batch adds are saved stopped and a
+Nothing here changes the host. Nodes the batch adds are saved stopped and a
 bridge appears when a node on it next starts, so no runtime reconciliation is
-attempted or reported. The one change that would need the host right away, a
-new link on a running node, is refused before anything is saved.
+attempted or reported. A change that would need the host right away, such as a
+new link on a running node or removing anything a host still holds, is refused
+before anything is saved.
 
 Supported: renaming a node or a non-implicit network, moving existing nodes and
 networks, the canvas viewport and default link style, template nodes, plain
-``linux_bridge`` networks, and links between new (batch alias) and existing
-(id) node ports and networks. Removals, rewiring, settings, lab metadata and
-managed or shared networks stay with the granular routes.
+``linux_bridge`` networks, links between new (batch alias) and existing (id)
+node ports and networks, plain-text canvas notes
+(:mod:`app.services.lab_annotations`), and the removals
+:mod:`app.services.lab_edit_removals` can make with the file alone. Settings,
+lab metadata, managed or shared networks and anything that needs teardown stay
+with the granular routes.
 """
 
 import asyncio
@@ -24,6 +28,7 @@ import copy
 import hashlib
 import json
 import logging
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import Literal
@@ -31,8 +36,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 from app.services.async_utils import wait_for_mutation
+from app.services.lab_annotations import EditAnnotations, edit_annotations
 from app.services.lab_build_nodes import BuildNodeSpec, Name, build_nodes
+from app.services.cluster.protocol import ClusterError
+from app.services.cluster.registry import cluster_registry
+from app.services.cluster.service import cluster_service
 from app.services.lab_build_wiring import BuildLink, BuildNetwork, build_wiring
+from app.services.lab_edit_removals import EditError, EditRemovals, collect_implicit, remove
 from app.services.lab_service import (
     LEGACY_SCHEMA_ERROR,
     LabIdExhaustedError,
@@ -45,23 +55,12 @@ from app.services.network_service import _network_name_in_use
 
 logger = logging.getLogger(__name__)
 
-#: One operation per rename, move, canvas setting or added definition.
+#: One operation per removal, rename, move, canvas setting, note change or added definition.
 MAX_OPERATIONS = 200
 #: Keyed edits a lab remembers, so the reply to one of them can be replayed.
 RECEIPT_LIMIT = 16
 #: Machine-owned, like ``revision`` and the ``last_*_id`` marks beside it.
 RECEIPTS_FIELD = "edit_receipts"
-
-
-class EditError(Exception):
-    """A refusal with a stable reason. Raising it means nothing was written."""
-
-    def __init__(self, status: int, reason: str, message: str, **extra) -> None:
-        super().__init__(message)
-        self.status = status
-        self.reason = reason
-        self.message = message
-        self.extra = extra
 
 
 class _Authored(BaseModel):
@@ -164,22 +163,29 @@ class LabEditBatch(_Authored):
 
     expected_revision: int = Field(ge=0)
     expected_lab_id: str | None = Field(default=None, min_length=1, max_length=255)
+    remove: EditRemovals = Field(default_factory=EditRemovals)
     rename: list[EditRename] = Field(default_factory=list)
     layout: EditLayout | None = None
     add: EditAdditions = Field(default_factory=EditAdditions)
+    annotations: EditAnnotations = Field(default_factory=EditAnnotations)
 
     @model_validator(mode="after")
     def bounded(self):
         layout = self.layout or EditLayout()
         operations = (
-            len(self.rename) + len(self.add.nodes) + len(self.add.networks) + len(self.add.links)
-            + len(layout.nodes) + len(layout.networks)
+            self.remove.count() + len(self.rename)
+            + len(self.add.nodes) + len(self.add.networks) + len(self.add.links)
+            + len(layout.nodes) + len(layout.networks) + self.annotations.count()
             + (layout.viewport is not None) + (layout.defaults is not None)
         )
         if not operations:
             raise ValueError("The batch contains no changes.")
         if operations > MAX_OPERATIONS:
             raise ValueError(f"An edit batch accepts up to {MAX_OPERATIONS} operations; this one has {operations}.")
+        if self.remove.count() and self.expected_lab_id is None:
+            raise ValueError("A batch that removes anything must give expected_lab_id.")
+        if (self.annotations.update or self.annotations.remove) and self.expected_lab_id is None:
+            raise ValueError("A batch that changes or removes a note must give expected_lab_id.")
         return self
 
 
@@ -210,6 +216,8 @@ def read_lab(filename: str) -> dict:
     except ValueError as exc:
         if str(exc).startswith(LEGACY_SCHEMA_ERROR):
             raise EditError(422, "unsupported_schema", LEGACY_SCHEMA_ERROR, lab_path=filename) from exc
+        raise EditError(422, "unreadable_lab", "The lab file could not be read.") from exc
+    except (KeyError, TypeError, AttributeError) as exc:
         raise EditError(422, "unreadable_lab", "The lab file could not be read.") from exc
 
 
@@ -399,8 +407,11 @@ def draft(batch: LabEditBatch, live: dict, *, user, filename: str) -> tuple[dict
     candidate = copy.deepcopy(live)
     candidate.pop("topology", None)
     _meta(candidate)
+    # First, so the rest of the batch can reuse a freed port or name.
+    removed = remove(batch.remove, candidate, live)
     renames = _rename(batch, candidate)
     moved, canvas = _layout(batch, candidate)
+    annotations = edit_annotations(batch.annotations, candidate)
     try:
         node_refs = build_nodes(candidate, batch.add.nodes)
         network_refs, link_refs = build_wiring(
@@ -422,6 +433,7 @@ def draft(batch: LabEditBatch, live: dict, *, user, filename: str) -> tuple[dict
         link_id: index for index, spec in enumerate(batch.add.links) for link_id in link_refs[spec.ref]
     }
     _check_new_macs(candidate, set(authored), authored)
+    collect_implicit(candidate, live, removed)
     new_nodes = [candidate["nodes"][str(node_id)] for node_id in node_refs.values()]
     result = {
         "lab": {"id": str(live.get("id") or ""), "path": "/" + filename, "filename": filename},
@@ -433,10 +445,12 @@ def draft(batch: LabEditBatch, live: dict, *, user, filename: str) -> tuple[dict
                 "networks": list(network_refs.values()),
                 "links": [link_id for ids in link_refs.values() for link_id in ids],
             },
+            "removed": removed,
             "renamed": renames,
             "moved": moved,
             "viewport": canvas.get("viewport"),
             "defaults": canvas.get("defaults"),
+            "annotations": annotations,
         },
         "resources": _resources(new_nodes),
         "lab_resources": _resources(candidate["nodes"].values()),
@@ -513,6 +527,32 @@ def _commit(filename: str, candidate: dict, result: dict) -> None:
     _recompute_mac_registry(filename, candidate)
 
 
+def _require_cluster_state(batch: LabEditBatch) -> None:
+    """A removal needs to know which host holds a node; an unloaded cluster cannot say."""
+    if batch.remove.count() and not cluster_registry.loaded:
+        raise EditError(
+            503, "host_unknown_state",
+            "Cluster state is not loaded, so it is unknown what a host still holds. Nothing was changed.",
+        )
+
+
+@asynccontextmanager
+async def _hold_removed_nodes(batch: LabEditBatch):
+    """Keep starts away from the nodes a batch removes or unplugs, as node delete does.
+
+    Taken before the lab lock, the order a start takes the two in.
+    """
+    node_ids = batch.remove.node_ids()
+    if not node_ids:
+        yield
+        return
+    try:
+        async with cluster_service.exclusive(batch.expected_lab_id, node_ids):
+            yield
+    except ClusterError as exc:
+        raise EditError(exc.status, exc.reason, exc.message) from exc
+
+
 async def validate_edit(
     filename: str, batch: LabEditBatch, *, user, if_match: str | None = None,
 ) -> EditOutcome:
@@ -520,6 +560,7 @@ async def validate_edit(
     _validate_lab_membership_path(filename)
     live = await asyncio.to_thread(read_lab, filename)
     check_precondition(batch, live, if_match)
+    _require_cluster_state(batch)
     _, result = await asyncio.to_thread(draft, batch, live, user=user, filename=filename)
     meta = live.get("meta")
     return EditOutcome(result, False, meta.get("name") if isinstance(meta, dict) else None)
@@ -542,7 +583,7 @@ async def apply_edit(
     owner = user.username
 
     async def store() -> EditOutcome:
-        async with lab_membership_lock(filename):
+        async with _hold_removed_nodes(batch), lab_membership_lock(filename):
             live = await asyncio.to_thread(read_lab, filename)
             _check_identity(batch, live)
             if key_hash:
@@ -550,6 +591,7 @@ async def apply_edit(
                 if receipt is not None:
                     return _replay(receipt, live, owner=owner, digest=digest)
             check_precondition(batch, live, if_match)
+            _require_cluster_state(batch)
             candidate, result = await asyncio.to_thread(draft, batch, live, user=user, filename=filename)
             # The precondition held, so this is the revision the write will land.
             result["revision"] = batch.expected_revision + 1

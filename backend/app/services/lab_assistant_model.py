@@ -5,13 +5,15 @@ model may see, the one system prompt it is given, the streaming call to an
 OpenAI-compatible endpoint and the parsing of its single JSON reply.
 
 The model gets **no tools**. It can only return ``{"reply": text, "design":
-lab build body | null, "moves": positions | null}``. A design is validated by
-the caller (#439 build operation) before it becomes a plan. Moves are typed
-positions for ids that already exist in the open lab; the caller checks every
-id against a pinned snapshot before they become a plan. Nothing is ever written
-from model output alone. Lab text that reaches the model (names, descriptions,
-instructions) is untrusted: it is carried as a JSON document that the system
-prompt declares to be data, and it is bounded on every axis.
+lab build body | null, "moves": positions | null, "edits": changes | null}``.
+A design is validated by the caller (#439 build operation) before it becomes a
+plan. Moves are typed positions for ids that already exist in the open lab, and
+edits are typed additions and renames for it; the caller checks both against a
+pinned snapshot (edits through the shared lab edit batch) before they become a
+plan. Nothing is ever written from model output alone. Lab text that reaches
+the model (names, descriptions, instructions) is untrusted: it is carried as a
+JSON document that the system prompt declares to be data, and it is bounded on
+every axis.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -60,6 +62,91 @@ class Moves(BaseModel):
 
     nodes: list[MovePosition] = Field(default_factory=list, max_length=MAX_MOVE_ENTRIES)
     networks: list[MovePosition] = Field(default_factory=list, max_length=MAX_MOVE_ENTRIES)
+
+class _Proposed(BaseModel):
+    """A part of an edit proposal. Unlisted fields are refused, never dropped."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ProposedRename(_Proposed):
+    node_id: StrictInt | None = None
+    network_id: StrictInt | None = None
+    name: str
+
+
+class ProposedNode(_Proposed):
+    """A template node to add: only the fields the review shows. No launcher
+    overrides, host placement or credentials can be proposed."""
+
+    ref: str
+    name: str
+    type: Literal["qemu", "docker", "iol", "dynamips"]
+    template: str
+    image: str
+    left: StrictInt = Field(default=0, ge=-MAX_COORDINATE, le=MAX_COORDINATE)
+    top: StrictInt = Field(default=0, ge=-MAX_COORDINATE, le=MAX_COORDINATE)
+    cpu: StrictInt | None = None
+    ram: StrictInt | None = None
+    ethernet: StrictInt | None = None
+
+
+class ProposedNetwork(_Proposed):
+    ref: str
+    name: str
+    type: Literal["linux_bridge"] = "linux_bridge"
+    left: StrictInt = Field(default=0, ge=-MAX_COORDINATE, le=MAX_COORDINATE)
+    top: StrictInt = Field(default=0, ge=-MAX_COORDINATE, le=MAX_COORDINATE)
+
+
+class ProposedLink(_Proposed):
+    """Endpoint shapes are checked by the shared edit batch."""
+
+    ref: str
+    from_: dict = Field(alias="from")
+    to: dict
+
+
+class ProposedAdditions(_Proposed):
+    nodes: list[ProposedNode] = Field(default_factory=list, max_length=MAX_MOVE_ENTRIES)
+    networks: list[ProposedNetwork] = Field(default_factory=list, max_length=MAX_MOVE_ENTRIES)
+    links: list[ProposedLink] = Field(default_factory=list, max_length=MAX_MOVE_ENTRIES)
+
+
+class ProposedLinkRemoval(_Proposed):
+    """A stored link by id; the server pins its endpoints from the reviewed lab."""
+
+    link_id: str
+
+
+class ProposedNodeRemoval(_Proposed):
+    """Id and current name, so a wrong id cannot silently name another node."""
+
+    node_id: StrictInt
+    name: str
+
+
+class ProposedNetworkRemoval(_Proposed):
+    network_id: StrictInt
+    name: str
+
+
+class ProposedRemovals(_Proposed):
+    links: list[ProposedLinkRemoval] = Field(default_factory=list, max_length=MAX_MOVE_ENTRIES)
+    nodes: list[ProposedNodeRemoval] = Field(default_factory=list, max_length=MAX_MOVE_ENTRIES)
+    networks: list[ProposedNetworkRemoval] = Field(default_factory=list, max_length=MAX_MOVE_ENTRIES)
+
+
+class ProposedEdits(_Proposed):
+    """The changes the model may propose to the structure of the open lab.
+
+    The model never names the lab or its revision: the server pins both.
+    """
+
+    rename: list[ProposedRename] = Field(default_factory=list, max_length=MAX_MOVE_ENTRIES)
+    add: ProposedAdditions = Field(default_factory=ProposedAdditions)
+    remove: ProposedRemovals = Field(default_factory=ProposedRemovals)
+
 
 # Everything the model may learn about one lab: names, types, wiring. Never a
 # configuration, a console line or a credential.
@@ -200,6 +287,7 @@ def lab_summary(data: dict, *, scale: float = 1.0) -> dict:
     ]
     links = [
         {
+            **({"id": clip(link["id"], 64)} if isinstance(link.get("id"), str) else {}),
             "from": _endpoint_label(data, link.get("from")),
             "to": _endpoint_label(data, link.get("to")),
             "label": clip(link.get("label"), 60),
@@ -301,14 +389,16 @@ def bounded_proposal(design: Any, limit: int = MAX_PROPOSAL_CHARS) -> dict | Non
 
 SYSTEM_PROMPT = f"""You are the lab assistant of nova-ve, a network lab platform. You help people design network labs.
 
-You never change anything yourself. When the user wants a lab built, you describe a complete design; nova-ve validates it, the user reviews every node, network and link, and only the user's confirmation creates the lab. New nodes are created stopped; starting them is a separate user action. The only change you may propose to a lab that already exists is where its nodes and networks sit on the canvas ("moves"). You cannot run commands, configure devices, read consoles, or add, remove, rename, connect or configure anything in an existing lab. If asked for any of those, say so in "reply".
+You never change anything yourself. When the user wants a lab built, you describe a complete design; nova-ve validates it, the user reviews every node, network and link, and only the user's confirmation creates the lab. New nodes are created stopped; starting them is a separate user action. For a lab that already exists you may propose either new canvas positions ("moves") or structural changes ("edits": add nodes, plain networks and links, rename nodes or networks, and remove links, never-started nodes or unused plain networks). You cannot change node, network or lab settings, wipe disks, add NAT, DHCP, cloud or shared networks to an existing lab, run commands, configure devices, read consoles, or start or stop nodes. If asked for any of those, say so in "reply" and do not substitute a different change.
 
 Answer with exactly one JSON object and nothing else — no markdown, no code fences:
-{{"reply": "<text for the user>", "design": <lab design or null>, "moves": <positions or null>}}
+{{"reply": "<text for the user>", "design": <lab design or null>, "moves": <positions or null>, "edits": <changes or null>}}
 
 - "reply": plain text of at most {MAX_REPLY_CHARS} characters. Say what you propose, or ask at most one short question when something essential is missing. Otherwise choose sensible defaults and mention them.
-- "design": a complete NEW lab, only when the user asked to build one or to revise your last proposal. Use null for questions, explanations and moves.
-- "moves": new canvas positions for nodes or networks that already exist in the open lab, only when the user asked to move, arrange or tidy them. Use null otherwise. Never send both a "design" and "moves" in one answer.
+- "design": a complete NEW lab, only when the user asked to build one or to revise that proposal. Use null otherwise.
+- "moves": new canvas positions for nodes or networks that already exist in the open lab, only when the user asked to move, arrange or tidy them. Use null otherwise.
+- "edits": additions, renames or removals in the open lab, only when the user asked to change it or to revise that proposal. Use null otherwise.
+- Send at most one of "design", "moves" and "edits" in one answer.
 
 Moves (fields not listed here are rejected; every value is an integer):
 {{
@@ -318,6 +408,28 @@ Moves (fields not listed here are rejected; every value is an integer):
 - Use ids exactly as listed under "lab_data.current_lab"; an id that is not there is an error. List each id at most once and leave out anything that should stay where it is.
 - Do not move networks marked "implicit": true (hidden bridges).
 - Without an open lab ("current_lab" is null) "moves" must be null.
+
+Edits of the open lab (fields not listed here are rejected; omit what you do not need):
+{{
+  "remove": {{
+    "links": [{{"link_id": "<id from current_lab.links>"}}],
+    "nodes": [{{"node_id": 2, "name": "<its current name>"}}],
+    "networks": [{{"network_id": 4, "name": "<its current name>"}}]
+  }},
+  "rename": [{{"node_id": 1, "name": "R1"}}, {{"network_id": 3, "name": "LAN"}}],
+  "add": {{
+    "nodes": [{{"ref": "r3", "name": "R3", "type": "qemu", "template": "<catalog template>", "image": "<installed image>", "left": 480, "top": 160, "ethernet": 2, "cpu": 1, "ram": 512}}],
+    "networks": [{{"ref": "lan2", "name": "LAN 2", "type": "linux_bridge", "left": 600, "top": 300}}],
+    "links": [{{"ref": "l1", "from": {{"node": "r3", "interface_index": 0}}, "to": {{"network_id": 3}}}}]
+  }}
+}}
+- Address an existing object by "node_id" / "network_id" exactly as listed under "lab_data.current_lab", and an object this answer adds by "node" / "network" with its "ref".
+- A link connects a free node interface to another free node interface or to a network. Existing nodes that are "running" cannot receive a new link; ask the user to stop them first.
+- Remove only what the user asked to remove or rewire. Nothing is removed implicitly: to remove a node or network, also list every link that touches it. A connection between two nodes is stored as two links through a hidden ("implicit": true) network: list both links and never list that hidden network.
+- Only stopped nodes can lose links; only nodes that are stopped and have no saved runtime data, and plain unused networks, can be removed. nova-ve refuses the rest; do not claim otherwise.
+- To rewire, remove the old link and add the new one in the same answer.
+- The only network type you can add to an existing lab is "linux_bridge". Place new objects clear of existing ones. Up to 200 changes combined.
+- Without an open lab ("current_lab" is null) "edits" must be null.
 
 Lab design (fields not listed here are rejected):
 {{
@@ -378,15 +490,15 @@ def _strip_fences(text: str) -> str:
     return stripped.strip()
 
 
-def parse_reply(text: str) -> tuple[str, dict | None, dict | None]:
-    """``(reply, design_or_none, moves_or_none)`` from the model's single JSON object.
+def parse_reply(text: str) -> tuple[str, dict | None, dict | None, dict | None]:
+    """``(reply, design, moves, edits)`` from the model's single JSON object.
 
     Raises ``ProviderError("bad_output")`` when the text is not one JSON object
-    with a usable reply, or when it carries both a design and moves (one thing
-    is reviewed at a time). A model that answers with the bare design (no
-    ``design`` key, but a ``lab`` object) is accepted as well. ``moves`` is
-    returned as the object the model sent; the caller checks it against the
-    open lab before anything is stored.
+    with a usable reply, or when it carries more than one of a design, moves
+    and edits (one thing is reviewed at a time). A model that answers with the
+    bare design (no ``design`` key, but a ``lab`` object) is accepted as well.
+    ``moves`` and ``edits`` are returned as the objects the model sent; the
+    caller checks them against the open lab before anything is stored.
     """
 
     try:
@@ -400,17 +512,21 @@ def parse_reply(text: str) -> tuple[str, dict | None, dict | None]:
         reply = ""
     design = payload.get("design")
     moves = payload.get("moves")
-    if design is None and moves is None and isinstance(payload.get("lab"), dict):
+    edits = payload.get("edits")
+    if design is None and moves is None and edits is None and isinstance(payload.get("lab"), dict):
         design = {key: value for key, value in payload.items() if key != "reply"}
     if design is not None and not isinstance(design, dict):
         raise ProviderError("bad_output", "The model's design was not an object.")
     if moves is not None and not isinstance(moves, dict):
         raise ProviderError("bad_output", "The model's moves were not an object.")
-    if design is not None and moves is not None:
-        raise ProviderError("bad_output", "The model proposed a new lab and layout changes at once.")
-    if not reply.strip() and design is None and moves is None:
-        raise ProviderError("bad_output", "The model returned neither a reply, a design nor moves.")
-    return reply.strip()[:MAX_REPLY_CHARS], design, moves
+    if edits is not None and not isinstance(edits, dict):
+        raise ProviderError("bad_output", "The model's edits were not an object.")
+    proposals = sum(value is not None for value in (design, moves, edits))
+    if proposals > 1:
+        raise ProviderError("bad_output", "The model proposed more than one kind of change at once.")
+    if not reply.strip() and not proposals:
+        raise ProviderError("bad_output", "The model returned neither a reply nor a proposal.")
+    return reply.strip()[:MAX_REPLY_CHARS], design, moves, edits
 
 
 # ---------------------------------------------------------------------------

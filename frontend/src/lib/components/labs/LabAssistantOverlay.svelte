@@ -10,7 +10,10 @@
   * a plan for a *new* lab is drawn as dashed ghosts beside the lab on screen,
     never on top of it;
   * a plan that moves existing objects draws each one where it would go, with
-    a trail from where it is now.
+    a trail from where it is now;
+  * a plan that edits the open lab draws additions, renames and removals in
+    place. Removals are red and crossed out, and each ghost also says in words
+    what happens to it.
 
   Purely visual: it ignores the pointer and is hidden from assistive
   technology, because the panel's text diff is the accessible form of the same
@@ -41,6 +44,17 @@
   // Line weights and text stay the same size on screen at every zoom level.
   $: zoom = $viewport.zoom || 1;
   $: stroke = 1.5 / zoom;
+
+  const nodeTone = {
+    add: 'fill-gray-900/90 stroke-blue-400',
+    rename: 'fill-gray-900/90 stroke-amber-300',
+    remove: 'fill-red-950/80 stroke-red-400'
+  };
+  const networkTone = {
+    add: 'fill-blue-500/15 stroke-blue-400',
+    rename: 'fill-amber-500/15 stroke-amber-300',
+    remove: 'fill-red-500/15 stroke-red-400'
+  };
 
   /** Bring the proposed changes into view. */
   export async function focus(): Promise<boolean> {
@@ -94,23 +108,28 @@
           y1={link.y1}
           x2={link.x2}
           y2={link.y2}
-          class="stroke-blue-300/80"
+          class={link.tone === 'remove' ? 'stroke-red-400' : 'stroke-blue-300/80'}
           stroke-dasharray={`5 ${4 / zoom}`}
-          stroke-width={stroke}
+          stroke-width={link.tone === 'remove' ? stroke * 2 : stroke}
+          data-testid="lab-assistant-overlay-link"
+          data-tone={link.tone ?? 'add'}
         ><title>{link.label}</title></line>
       {/each}
 
       {#each geometry.items as item (item.key)}
         {#if item.kind === 'network'}
-          <g transform={`translate(${item.x}, ${item.y})`} data-testid="lab-assistant-overlay-network">
+          <g transform={`translate(${item.x}, ${item.y})`} data-testid="lab-assistant-overlay-network" data-tone={item.tone ?? 'add'}>
             <rect
               width={ASSISTANT_NETWORK_SIZE}
               height={ASSISTANT_NETWORK_SIZE}
               rx={12 / zoom}
-              class="fill-blue-500/15 stroke-blue-400"
+              class={networkTone[item.tone ?? 'add']}
               stroke-dasharray={`5 ${4 / zoom}`}
               stroke-width={stroke}
             />
+            {#if item.tone === 'remove'}
+              <line x1="0" y1="0" x2={ASSISTANT_NETWORK_SIZE} y2={ASSISTANT_NETWORK_SIZE} class="stroke-red-400" stroke-width={stroke} />
+            {/if}
             <text
               x={ASSISTANT_NETWORK_SIZE / 2}
               y={ASSISTANT_NETWORK_SIZE + 12 / zoom}
@@ -120,15 +139,18 @@
             >{item.title}</text>
           </g>
         {:else}
-          <g transform={`translate(${item.x}, ${item.y})`} data-testid="lab-assistant-overlay-node">
+          <g transform={`translate(${item.x}, ${item.y})`} data-testid="lab-assistant-overlay-node" data-tone={item.tone ?? 'add'}>
             <rect
               width={ASSISTANT_NODE_WIDTH}
               height={ASSISTANT_NODE_HEIGHT}
               rx={8 / zoom}
-              class="fill-gray-900/90 stroke-blue-400"
+              class={nodeTone[item.tone ?? 'add']}
               stroke-dasharray={`5 ${4 / zoom}`}
               stroke-width={stroke}
             />
+            {#if item.tone === 'remove'}
+              <line x1="0" y1="0" x2={ASSISTANT_NODE_WIDTH} y2={ASSISTANT_NODE_HEIGHT} class="stroke-red-400" stroke-width={stroke} />
+            {/if}
             <text x={12} y={24} font-size={12 / zoom} font-weight="600" class="fill-gray-100">{item.title}</text>
             {#if item.detail}
               <text x={12} y={42} font-size={10 / zoom} class="fill-gray-400">{item.detail}</text>

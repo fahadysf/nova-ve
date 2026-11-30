@@ -110,6 +110,103 @@ class LifecycleErrorResponse(BaseModel):
     data: LifecycleResult | None = None
 
 
+# ---- durable start/stop operations -------------------------------------------
+# Submitted once under an idempotency key, run in the background one target at a
+# time, and read back (or cancelled) by id. Wipe is never one of them.
+
+OperationState = Literal[
+    "pending", "running", "cancelling", "succeeded", "partial", "failed", "cancelled", "interrupted",
+]
+OperationTargetStatus = Literal[
+    "pending", "running", "applied", "unchanged", "failed", "cancelled", "interrupted",
+]
+MAX_OPERATION_TARGETS = 500
+MAX_OPERATION_WAIT_SECONDS = 60.0
+MAX_OPERATION_PAGE = 50
+
+
+class OperationRequest(LifecycleRequest):
+    """Start or stop the listed nodes, or every node when ``node_ids`` is omitted."""
+
+    operation: Literal["start", "stop"]
+    expected_revision: Annotated[int, Field(ge=0, strict=True)] | None = None
+
+
+class OperationTarget(BaseModel):
+    """One node. ``before``/``state`` are null until the target has run."""
+
+    node_id: int
+    name: str
+    type: str
+    status: OperationTargetStatus
+    before: ObservedState | None = None
+    state: ObservedState | None = None
+    runtime_state: str | None = None
+    host_id: str | None = None
+    host_name: str | None = None
+    error: str | None = None
+    code: str | None = None
+    message: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+
+
+class OperationCounts(BaseModel):
+    targets: int
+    pending: int = 0
+    running: int = 0
+    applied: int = 0
+    unchanged: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    interrupted: int = 0
+
+
+class OperationSummary(BaseModel):
+    id: str
+    operation: Literal["start", "stop"]
+    scope: Literal["selected", "all"]
+    state: OperationState
+    done: bool
+    lab: str
+    lab_id: str
+    lab_name: str
+    revision: int
+    actor: str
+    credential_kind: Literal["token", "session", "login"]
+    credential_id: str | None = None
+    cancel_requested: bool = False
+    cancel_reason: str | None = None
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    summary: OperationCounts
+
+
+class OperationDetail(OperationSummary):
+    targets: list[OperationTarget]
+
+
+class OperationResponse(BaseModel):
+    code: int = 200
+    status: Literal["success"] = "success"
+    message: str
+    data: OperationDetail
+    replayed: bool = False
+
+
+class OperationPage(BaseModel):
+    operations: list[OperationSummary]
+    next_offset: int | None = None
+
+
+class OperationListResponse(BaseModel):
+    code: int = 200
+    status: Literal["success"] = "success"
+    message: str
+    data: OperationPage
+
+
 # ---- wipe approvals -----------------------------------------------------------
 # A token asks for a draft bound to itself; a signed-in person approves or
 # denies it; the token then applies it once, by opaque id only.

@@ -2,7 +2,22 @@
   import { onMount } from 'svelte';
   import { apiRequest } from '$lib/api';
 
-  export let operation: 'wipe' | 'console' = 'wipe';
+  const operationInfo = {
+    wipe: { path: 'wipe-approvals', title: 'Node wipe approvals', action: 'Wipe', button: 'Approve wipe' },
+    console: {
+      path: 'console-approvals', title: 'Console configuration approvals',
+      action: 'Configuration change', button: 'Approve configuration'
+    },
+    delete: {
+      path: 'delete-approvals', title: 'Lab deletion approvals',
+      action: 'Lab deletion', button: 'Approve lab deletion'
+    },
+    startup: {
+      path: 'startup-config-approvals', title: 'Startup configuration approvals',
+      action: 'Startup configuration save', button: 'Approve startup configuration save'
+    }
+  };
+  export let operation: keyof typeof operationInfo = 'wipe';
 
   interface Approval {
     id: string;
@@ -18,8 +33,8 @@
     expires_at: string;
   }
 
-  $: path = operation === 'wipe' ? '/labs/_/wipe-approvals' : '/labs/_/console-approvals';
-  $: heading = operation === 'wipe' ? 'Node wipe approvals' : 'Console configuration approvals';
+  $: info = operationInfo[operation];
+  $: path = '/labs/_/' + info.path;
   let approvals: Approval[] = [];
   let loading = false;
   let active: string | null = null;
@@ -49,8 +64,9 @@
       await apiRequest(path + '/' + encodeURIComponent(approval.id) + '/decision', {
         method: 'POST', body: { approve }, suppressToast: true
       });
-      const action = operation === 'wipe' ? 'Wipe' : 'Configuration change';
-      message = approve ? `${action} approved. The requesting token can now apply it.` : `${action} denied.`;
+      message = approve
+        ? `${info.action} approved. The requesting token can now apply it.`
+        : `${info.action} denied.`;
     } catch {
       message = 'The request could not be decided. Check its latest status.';
     } finally {
@@ -68,7 +84,7 @@
 
 <section aria-labelledby={operation + "-approvals-heading"} class="rounded-2xl border border-gray-800 bg-gray-900/95 p-5">
   <div class="flex items-start justify-between gap-3">
-    <h2 id={operation + "-approvals-heading"} class="text-base font-medium text-gray-100">{heading}</h2>
+    <h2 id={operation + "-approvals-heading"} class="text-base font-medium text-gray-100">{info.title}</h2>
     <button type="button" class="rounded-md border border-gray-700 px-3 py-1 text-sm text-gray-200"
       on:click={refresh} disabled={loading || active !== null}>Refresh</button>
   </div>
@@ -106,13 +122,13 @@
             {/each}
           </ul>
           {#each approval.effects as effect}
-            <p class="mt-2 text-sm text-gray-300">{effect}</p>
+            <p class="mt-2 whitespace-pre-wrap break-words text-sm text-gray-300">{effect}</p>
           {/each}
           <div class="mt-4 flex flex-wrap gap-2">
             <button type="button" class="rounded-md border border-gray-700 px-3 py-1.5 text-sm text-gray-200"
               on:click={() => decide(approval, false)} disabled={active !== null}>Deny request</button>
             <button type="button" class="rounded-md border border-red-400 px-3 py-1.5 text-sm text-gray-100"
-              on:click={() => decide(approval, true)} disabled={active !== null}>{operation === 'wipe' ? 'Approve wipe' : 'Approve configuration'}</button>
+              on:click={() => decide(approval, true)} disabled={active !== null}>{info.button}</button>
           </div>
         </details>
       </li>

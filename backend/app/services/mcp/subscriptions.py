@@ -24,6 +24,10 @@ _MAX_STREAM_SECONDS = 300
 _streams: Counter = Counter()
 
 
+def active_count() -> int:
+    return sum(_streams.values())
+
+
 class _Notice:
     def __init__(self, wake: asyncio.Event):
         self.wake = wake

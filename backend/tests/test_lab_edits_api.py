@@ -22,9 +22,14 @@ from app.dependencies import get_current_user
 from app.main import app
 from app.routers import labs
 from app.services import audit_service, lab_edits
+from app.services.cluster.protocol import ClusterError
+from app.services.cluster.registry import cluster_registry
+from app.services.cluster.service import cluster_service
 from app.services.host_net import HostNetInstanceIdMissing
 from app.services.lab_edits import RECEIPT_LIMIT, LabEditBatch, request_digest
 from app.services.lab_service import LabService
+from app.services.node_runtime_service import NodeRuntimeService
+from app.services.shared_network_service import SHARED_NETWORK_PREFIX
 from app.services.ws_hub import ws_hub
 
 pytestmark = pytest.mark.asyncio
@@ -203,10 +208,12 @@ async def test_apply_commits_renames_layout_and_additions_as_one_revision(client
     }
     assert data["diff"] == {
         "added": {"nodes": [3], "networks": [2], "links": ["lnk_003", "lnk_004", "lnk_005"]},
+        "removed": {"nodes": [], "networks": [], "links": []},
         "renamed": [{"kind": "node", "id": 1, "from": "R1", "to": "R1-core"},
                     {"kind": "network", "id": 1, "from": "LAN", "to": "Campus"}],
         "moved": {"nodes": [1], "networks": [1]},
         "viewport": {"x": 0.0, "y": 0.0, "zoom": 1.5}, "defaults": {"link_style": "bezier"},
+        "annotations": {"added": [], "updated": [], "removed": []},
     }
     assert data["resources"] == {"cpu": 2, "ram_mb": 256}
     assert data["lab_resources"] == {"cpu": 4, "ram_mb": 768}
@@ -877,3 +884,350 @@ async def test_a_refusal_after_a_success_does_not_undo_it(client, lab_root, trai
     assert refused.status_code == 422
     assert (lab_root / LAB).read_bytes() == committed, "nothing of the refused batch lands"
     assert len(trail.audit) == 1 and len(trail.published) == 1
+
+
+# --- removals ----------------------------------------------------------------------------
+
+PORT_1 = {"node_id": 1, "interface_index": 0}
+PORT_2 = {"node_id": 2, "interface_index": 0}
+LINK_1 = {"link_id": "lnk_001", "from": PORT_1, "to": {"network_id": 1}}
+LINK_2 = {"link_id": "lnk_002", "from": PORT_2, "to": {"network_id": 1}}
+
+
+def removal(**sections):
+    extra = {key: sections.pop(key) for key in ("add", "rename", "layout") if key in sections}
+    return batch(expected_lab_id=LAB_ID, remove=sections, **extra)
+
+
+def write_peer_lab(lab_root, **options):
+    """R1 and R2 joined node to node (two links over a hidden bridge), plus the plain LAN on spare ports."""
+    return write_lab(
+        lab_root,
+        networks={"1": _network(1, "LAN"), "2": _network(2, "", implicit=True, visibility=False)},
+        links=[_link("lnk_001", 1, 0, 2), _link("lnk_002", 2, 0, 2)],
+        **options,
+    )
+
+
+@pytest.fixture
+def bridges(monkeypatch):
+    """The bridges this host holds, by name; none unless a test adds one."""
+    present = set()
+    monkeypatch.setattr("app.services.host_net.bridge_exists", lambda name: name in present)
+    monkeypatch.setattr("app.services.host_net.cluster_claim", lambda name: None)
+    return present
+
+
+async def refused(client, lab_root, trail, body, status, reason, text=""):
+    """Both modes refuse alike, and nothing is written, audited or published."""
+    before = (lab_root / LAB).read_bytes()
+    for mode in ("validate", "apply"):
+        response = await client.post(EDIT, params={"mode": mode}, json=body)
+        assert response.status_code == status, response.text
+        assert response.json()["reason"] == reason, response.text
+        assert text in response.text, response.text
+    assert (lab_root / LAB).read_bytes() == before and trail.audit == [] and trail.published == []
+    return response.json()
+
+
+async def test_removals_are_reviewed_then_saved_as_one_revision(client, lab_root, trail, bridges, monkeypatch):
+    write_lab(lab_root)
+    before = (lab_root / LAB).read_bytes()
+    body = removal(links=[LINK_1, LINK_2], nodes=[{"node_id": 2, "name": "R2"}], networks=[{"network_id": 1, "name": "LAN"}])
+    reviewed = await client.post(EDIT, json=body)
+    assert reviewed.status_code == 200, reviewed.text
+    assert (lab_root / LAB).read_bytes() == before and trail.audit == []
+
+    writes = []
+    write = LabService.write_lab_json_static
+    monkeypatch.setattr(
+        LabService, "write_lab_json_static",
+        staticmethod(lambda *args, **kwargs: writes.append(args[0]) or write(*args, **kwargs)),
+    )
+    response = await client.post(EDIT, params={"mode": "apply"}, json=body)
+    assert response.status_code == 201, response.text
+    data = response.json()["data"]
+    assert data["diff"]["removed"] == reviewed.json()["data"]["diff"]["removed"] == {
+        "nodes": [{"id": 2, "name": "R2"}],
+        "networks": [{"id": 1, "name": "LAN", "implicit": False}],
+        "links": [
+            {"id": "lnk_001", "from": PORT_1, "to": {"network_id": 1}},
+            {"id": "lnk_002", "from": PORT_2, "to": {"network_id": 1}},
+        ],
+    }
+    assert data["revision"] == 8 and data["lab_resources"] == {"cpu": 1, "ram_mb": 256}
+    doc = saved(lab_root)
+    assert writes == [LAB] and doc["meta"]["revision"] == 8
+    assert list(doc["nodes"]) == ["1"] and doc["networks"] == {} and doc["links"] == []
+    # What the batch did not name is as it was.
+    assert doc["nodes"]["1"] == json.loads(before)["nodes"]["1"]
+    assert doc["tasks"] == [{"text": "Read the wiring"}]
+    assert [event.event for event in trail.audit] == ["lab.edit"]
+    assert trail.audit[0].detail["removed"]["nodes"] == [{"id": 2, "name": "R2"}]
+    assert trail.published == [(LAB, "topology_updated", {"revision": 8})]
+
+
+async def test_removed_ids_are_never_handed_out_again(client, lab_root, bridges):
+    # A lab written before the high-water marks existed has only its objects to go by.
+    write_lab(lab_root)
+    body = removal(
+        links=[LINK_2], nodes=[{"node_id": 2, "name": "R2"}],
+        add={
+            "nodes": [NODE | {"name": "R2"}], "networks": [NETWORK],
+            "links": [{"ref": "again", "from": {"node": "r3", "interface_index": 0}, "to": {"network_id": 1}}],
+        },
+    )
+    response = await client.post(EDIT, params={"mode": "apply"}, json=body)
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["refs"] == {"nodes": {"r3": 3}, "networks": {"lan": 2}, "links": {"again": ["lnk_003"]}}
+
+
+async def test_a_port_can_be_rewired_in_one_batch(client, lab_root, bridges):
+    write_lab(lab_root)
+    response = await client.post(EDIT, params={"mode": "apply"}, json=removal(
+        links=[{"link_id": "lnk_001", "from": {"network_id": 1}, "to": PORT_1}],
+        add={"networks": [NETWORK], "links": [{"ref": "moved", "from": {"node_id": 1, "interface_index": 0}, "to": {"network": "lan"}}]},
+    ))
+    assert response.status_code == 201, response.text
+    assert [(link["id"], link["to"]) for link in saved(lab_root)["links"]] == [
+        ("lnk_002", {"network_id": 1}), ("lnk_003", {"network_id": 2}),
+    ]
+
+
+async def test_both_halves_of_a_node_to_node_link_retire_its_hidden_bridge(client, lab_root, bridges):
+    write_peer_lab(lab_root)
+    legs = [
+        {"link_id": "lnk_001", "from": PORT_1, "to": {"network_id": 2}},
+        {"link_id": "lnk_002", "from": PORT_2, "to": {"network_id": 2}},
+    ]
+    response = await client.post(EDIT, params={"mode": "apply"}, json=removal(links=legs))
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["diff"]["removed"]["networks"] == [{"id": 2, "name": "", "implicit": True}]
+    doc = saved(lab_root)
+    assert list(doc["networks"]) == ["1"] and doc["links"] == []
+
+
+async def test_one_half_of_a_node_to_node_link_is_not_cascaded(client, lab_root, trail, bridges):
+    write_peer_lab(lab_root)
+    leg = {"link_id": "lnk_001", "from": PORT_1, "to": {"network_id": 2}}
+    body = await refused(client, lab_root, trail, removal(links=[leg]), 422, "invalid_edit", "lnk_002")
+    assert body["path"] == "remove.links[0]"
+
+
+async def test_a_hidden_bridge_present_on_the_host_keeps_its_links(client, lab_root, trail, bridges):
+    write_peer_lab(lab_root)
+    bridges.add("nove0001n2")
+    legs = [
+        {"link_id": "lnk_001", "from": PORT_1, "to": {"network_id": 2}},
+        {"link_id": "lnk_002", "from": PORT_2, "to": {"network_id": 2}},
+    ]
+    await refused(client, lab_root, trail, removal(links=legs), 409, "network_in_use_on_host")
+
+
+@pytest.mark.parametrize("sections,status,reason,text", [
+    ({"links": [LINK_1 | {"from": {"node_id": 1, "interface_index": 1}}]}, 409, "identity_mismatch", "remove.links[0]"),
+    ({"links": [LINK_1 | {"to": {"network_id": 2}}]}, 409, "identity_mismatch", "lnk_001"),
+    ({"links": [LINK_1 | {"link_id": "lnk_009"}]}, 422, "invalid_edit", "no link"),
+    ({"links": [LINK_1, LINK_1]}, 422, "invalid_edit", "remove.links[1]"),
+    ({"nodes": [{"node_id": 2, "name": "R1"}]}, 409, "identity_mismatch", "remove.nodes[0]"),
+    ({"nodes": [{"node_id": 9, "name": "R9"}]}, 422, "invalid_edit", "no node 9"),
+    ({"nodes": [{"node_id": 2, "name": "R2"}]}, 422, "invalid_edit", "lnk_002"),
+    ({"networks": [{"network_id": 1, "name": "LAN"}]}, 422, "invalid_edit", "lnk_001, lnk_002"),
+    ({"networks": [{"network_id": 1, "name": "WAN"}]}, 409, "identity_mismatch", "remove.networks[0]"),
+    ({"links": [LINK_1], "rename": [{"node_id": 9, "name": "X"}]}, 422, "invalid_edit", "rename[0]"),
+])
+async def test_a_removal_must_name_exactly_what_is_there(client, lab_root, trail, bridges, sections, status, reason, text):
+    write_lab(lab_root)
+    await refused(client, lab_root, trail, removal(**sections), status, reason, text)
+
+
+@pytest.mark.parametrize("body", [
+    batch(remove={"links": [LINK_1]}),  # no expected_lab_id
+    removal(),
+    removal(links=[{"link_id": "lnk_001"}]),
+    removal(links=[LINK_1 | {"from": {"node_id": 1}}]),
+    removal(links=[LINK_1 | {"to": {"network_id": 1, "interface_index": 0}}]),
+    removal(links=[LINK_1 | {"from": {"node_id": 1, "interface_index": 0, "network_id": 1}}]),
+    removal(links=[LINK_1 | {"force": True}]),
+    removal(nodes=[{"node_id": 2}]),
+    removal(nodes=[{"node_id": 2, "name": "R2", "wipe": True}]),
+    removal(links=[LINK_1] * 101, nodes=[{"node_id": 2, "name": "R2"}] * 100),
+])
+async def test_a_malformed_removal_is_not_a_batch(client, lab_root, trail, bridges, body):
+    write_lab(lab_root)
+    await refused(client, lab_root, trail, body, 422, "invalid_batch")
+
+
+@pytest.mark.parametrize("sections", [
+    {"links": [LINK_2]},
+    {"links": [LINK_2], "nodes": [{"node_id": 2, "name": "R2"}]},
+])
+async def test_nothing_of_a_running_node_is_removed(client, lab_root, trail, bridges, monkeypatch, sections):
+    write_lab(lab_root)
+    monkeypatch.setattr(labs, "_node_is_running", lambda data, node_id: node_id == 2)
+    body = await refused(client, lab_root, trail, removal(**sections), 409, "node_running")
+    assert (body["path"], body["node_id"]) == ("remove.links[0]", 2)
+
+
+async def test_a_leftover_runtime_record_blocks_unplugging(client, lab_root, trail, bridges, monkeypatch):
+    write_lab(lab_root)
+    monkeypatch.setattr(
+        NodeRuntimeService, "_runtime_record",
+        lambda self, lab_id, node_id, include_stopped=False, **_: {"kind": "iol"} if include_stopped else None,
+    )
+    await refused(client, lab_root, trail, removal(links=[LINK_1]), 409, "node_has_runtime_data")
+
+
+@pytest.mark.parametrize("held", ["disks", "assigned", "placement"])
+async def test_a_node_a_host_holds_anything_of_is_not_removed(client, lab_root, trail, bridges, held):
+    path = write_lab(lab_root, links=[])
+    if held == "disks":
+        (get_settings().TMP_DIR / LAB_ID / "2").mkdir(parents=True)
+    elif held == "assigned":
+        doc = json.loads(path.read_text())
+        doc["nodes"]["2"]["assigned_host_id"] = "host-b"
+        path.write_text(json.dumps(doc))
+    else:
+        cluster_registry.put({"lab_id": LAB_ID, "node_id": 2, "state": "stopped", "host_id": "host-b"}, dirty=False)
+    await refused(client, lab_root, trail, removal(nodes=[{"node_id": 2, "name": "R2"}]), 409, "node_has_runtime_data")
+    if held == "disks":
+        assert (get_settings().TMP_DIR / LAB_ID / "2").is_dir()
+
+
+async def test_a_starting_node_is_left_alone(client, lab_root, trail, bridges, monkeypatch):
+    write_lab(lab_root, links=[])
+    monkeypatch.setattr(cluster_service, "_starting", {(LAB_ID, 2)})
+    body = removal(nodes=[{"node_id": 2, "name": "R2"}])
+    await refused(client, lab_root, trail, body, 409, "operation_pending")
+
+
+async def test_unknown_cluster_state_removes_nothing(client, lab_root, trail, bridges, monkeypatch):
+    write_lab(lab_root)
+
+    async def unavailable(db):
+        raise ClusterError("host_unknown_state", "Cluster state cannot be loaded.", status=503)
+
+    monkeypatch.setattr(cluster_service, "require_state", unavailable)
+    await refused(client, lab_root, trail, removal(links=[LINK_1]), 503, "host_unknown_state")
+    # The service refuses by itself too, for a caller that skips the route.
+    monkeypatch.setattr(cluster_registry, "loaded", False)
+    with pytest.raises(lab_edits.EditError) as caught:
+        await lab_edits.apply_edit(LAB, LabEditBatch.model_validate(removal(links=[LINK_1])), user=alice())
+    assert caught.value.reason == "host_unknown_state"
+
+
+@pytest.mark.parametrize("extra,reason", [
+    ({"type": "nat_cloud"}, "removal_unsupported"),
+    ({"type": "bridge_cloud"}, "removal_unsupported"),
+    ({"type": "pnet0"}, "removal_unsupported"),
+    ({"config": {"dhcp": True}}, "removal_unsupported"),
+    ({"shared": True}, "removal_unsupported"),
+    ({"config": {"shared_network_id": "other:1"}}, "removal_unsupported"),
+])
+async def test_only_a_plain_unshared_bridge_is_removed(client, lab_root, trail, bridges, extra, reason):
+    write_lab(lab_root, links=[], networks={"1": _network(1, "LAN") | extra})
+    await refused(client, lab_root, trail, removal(networks=[{"network_id": 1, "name": "LAN"}]), 409, reason)
+
+
+@pytest.mark.parametrize("where", ["bridge", "claim", "cluster"])
+async def test_a_network_a_host_may_hold_is_not_removed(client, lab_root, trail, bridges, monkeypatch, where):
+    write_lab(lab_root, links=[])
+    if where == "bridge":
+        bridges.add("nove0001n1")
+    elif where == "claim":
+        monkeypatch.setattr("app.services.host_net.cluster_claim", lambda name: {"state": "active"})
+    else:
+        monkeypatch.setitem(cluster_registry.hosts, "host-b", {"id": "host-b", "is_local": False, "name": "b"})
+    await refused(
+        client, lab_root, trail, removal(networks=[{"network_id": 1, "name": "LAN"}]), 409, "network_in_use_on_host",
+    )
+
+
+async def test_a_network_another_lab_joins_is_not_removed(client, lab_root, trail, bridges):
+    write_lab(lab_root, links=[])
+    member = _document(lab_id="other-lab", nodes={}, links=[])
+    member["networks"]["1"]["config"] = {"shared_network_id": f"{SHARED_NETWORK_PREFIX}{LAB_ID}:1"}
+    (lab_root / "team" / "member.json").write_text(json.dumps(member))
+    await refused(client, lab_root, trail, removal(networks=[{"network_id": 1, "name": "LAN"}]), 409, "removal_unsupported")
+
+
+async def test_a_removed_link_frees_its_address(client, lab_root, bridges):
+    network = _network(1, "LAN")
+    network["runtime"]["used_ips"] = ["10.0.0.2", "10.0.0.3"]
+    write_lab(lab_root, networks={"1": network}, links=[_link("lnk_001", 1, 0, 1, runtime={"ip": "10.0.0.2"})])
+    response = await client.post(EDIT, params={"mode": "apply"}, json=removal(links=[LINK_1]))
+    assert response.status_code == 201, response.text
+    assert saved(lab_root)["networks"]["1"]["runtime"]["used_ips"] == ["10.0.0.3"]
+
+
+async def test_a_lost_removal_reply_is_replayed_and_a_stale_plan_is_refused(client, lab_root, trail, bridges, monkeypatch):
+    write_lab(lab_root)
+    body = removal(links=[LINK_2], nodes=[{"node_id": 2, "name": "R2"}])
+    headers = {"Idempotency-Key": "remove-r2"}
+    first = await client.post(EDIT, params={"mode": "apply"}, json=body, headers=headers)
+    assert first.status_code == 201, first.text
+    after = (lab_root / LAB).read_bytes()
+    # The replay answers from the receipt, whatever the lab's nodes do since.
+    monkeypatch.setattr(labs, "_node_is_running", lambda data, node_id: True)
+    again = await client.post(EDIT, params={"mode": "apply"}, json=body, headers=headers)
+    assert again.status_code == 200 and again.json()["data"]["replayed"] is True, again.text
+    assert again.json()["data"]["diff"] == first.json()["data"]["diff"]
+    for mode in ("validate", "apply"):
+        stale = await client.post(EDIT, params={"mode": mode}, json=body)
+        assert stale.status_code == 412 and stale.json()["revision"] == 8, stale.text
+    assert (lab_root / LAB).read_bytes() == after and len(trail.audit) == 1 and len(trail.published) == 1
+
+
+async def test_a_receipt_saved_before_removals_existed_still_replays(client, lab_root):
+    write_lab(lab_root)
+    body = batch(rename=[{"node_id": 1, "name": "X"}])
+    headers = {"Idempotency-Key": "old"}
+    assert (await client.post(EDIT, params={"mode": "apply"}, json=body, headers=headers)).status_code == 201
+    doc = saved(lab_root)
+    for receipt in doc["meta"]["edit_receipts"].values():
+        del receipt["result"]["diff"]["removed"]
+    write_raw(lab_root, json.dumps(doc))
+    again = await client.post(EDIT, params={"mode": "apply"}, json=body, headers=headers)
+    assert again.status_code == 200, again.text
+    assert again.json()["data"]["diff"]["removed"] == {"nodes": [], "networks": [], "links": []}
+
+
+async def test_a_replaced_lab_loses_nothing(client, lab_root, trail, bridges):
+    write_lab(lab_root, lab_id="replacement")
+    await refused(client, lab_root, trail, removal(links=[LINK_1]), 409, "lab_identity_changed")
+
+
+async def test_a_failed_commit_of_a_removal_changes_nothing(client, lab_root, trail, bridges, monkeypatch):
+    write_lab(lab_root)
+    before = (lab_root / LAB).read_bytes()
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(LabService, "write_lab_json_static", staticmethod(fail))
+    response = await client.post(EDIT, params={"mode": "apply"}, json=removal(links=[LINK_1]))
+    assert response.status_code == 503 and response.json()["reason"] == "commit_failed", response.text
+    assert (lab_root / LAB).read_bytes() == before and trail.audit == [] and trail.published == []
+
+
+@pytest.mark.parametrize("sections,status", [
+    ({"links": [LINK_1]}, 201),
+    ({"links": [LINK_2], "nodes": [{"node_id": 2, "name": "R2"}]}, 403),
+    ({"links": [LINK_1, LINK_2], "networks": [{"network_id": 1, "name": "LAN"}]}, 403),
+])
+async def test_a_token_removes_links_but_not_nodes_or_networks(client, lab_root, trail, bridges, monkeypatch, sections, status):
+    write_lab(lab_root)
+    before = (lab_root / LAB).read_bytes()
+    principal = SimpleNamespace(permits_lab=lambda filename: True)
+
+    async def bearer(request: Request):
+        request.state.api_token = principal
+        return alice()
+
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, bearer)
+    if status == 403:
+        await refused(client, lab_root, trail, removal(**sections), 403, "session_required")
+        assert (lab_root / LAB).read_bytes() == before
+    else:
+        response = await client.post(EDIT, params={"mode": "apply"}, json=removal(**sections))
+        assert response.status_code == 201, response.text

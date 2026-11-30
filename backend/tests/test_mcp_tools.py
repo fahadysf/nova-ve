@@ -1,11 +1,13 @@
 """Verify scope filtering, safe projections, and API reuse for MCP (#438)."""
 
 import json
+from base64 import b64decode
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import FastAPI, Header
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import Response
 from starlette.requests import Request
 
 from app.config import get_settings
@@ -96,6 +98,66 @@ async def test_compact_projection_uses_observed_status_and_omits_private_fields(
     assert set(data["networks"][0]) == {"id", "name", "type"}
     assert "hidden" not in str(result) and "sensitive" not in str(result)
     assert len(result["content"][0]["text"]) < 1024
+
+
+@pytest.mark.asyncio
+async def test_topology_projection_pages_the_requested_collections(authored_labs, monkeypatch):
+    def unexpected_runtime_lookup(*args):
+        raise AssertionError("The network-only read must skip node runtime lookups")
+
+    monkeypatch.setattr(mcp_tools.NodeRuntimeService, "enrich_nodes", unexpected_runtime_lookup)
+    read = principal("labs:read")
+    result = await mcp_tools.call_tool(request(), read, "opaque", "get_lab", {
+        "lab": "alice/class/routing.json", "fields": ["networks"], "limit": 1,
+    })
+    data = content(result)
+    assert data["networks"] == [{"id": 1, "name": "LAN", "type": "linux_bridge"}]
+    assert data["next_offset"] is None
+    assert {"nodes", "links"}.isdisjoint(data)
+    schema = next(tool["outputSchema"] for tool in mcp_tools.list_tools(read) if tool["name"] == "get_lab")
+    assert "revision" in schema["$defs"]["LabTopologyResult"]["required"]
+
+
+@pytest.mark.asyncio
+async def test_tool_errors_preserve_api_reason_and_retry_guidance():
+    app = FastAPI()
+
+    @app.post("/api/labs/build")
+    async def build():
+        raise HTTPException(503, {
+            "message": "Try the operation again.", "reason": "lab_busy", "revision": 8,
+        }, headers={"Retry-After": "2"})
+
+    response = await mcp_tools.call_tool(
+        request(app), principal("labs:write"), "opaque", "validate_lab_build",
+        {"design": {"lab": {"name": "Lab"}}},
+    )
+    assert response["isError"]
+    assert content(response) == {
+        "code": 503, "message": "Try the operation again.", "reason": "lab_busy",
+        "revision": 8, "retry_after_seconds": 2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_packet_capture_uses_authorized_interface_and_bounded_pcap():
+    app = FastAPI()
+    pcap = b"\xd4\xc3\xb2\xa1" + bytes(20)
+
+    @app.post("/api/labs/alice/class/routing.json/nodes/1/interfaces/0/capture")
+    async def capture(max_bytes: int, snaplen: int, authorization: str = Header()):
+        assert authorization == "Bearer opaque" and max_bytes == 16384 and snaplen == 128
+        return Response(pcap, media_type="application/vnd.tcpdump.pcap", headers={
+            "X-Capture-Stop-Reason": "duration", "X-Capture-Packets": "0",
+        })
+
+    params = {"lab": "alice/class/routing.json", "node_id": 1, "interface_index": 0}
+    for read in (principal("labs:read"), principal("console:config", prefix="alice/private.json")):
+        denied = await mcp_tools.call_tool(request(app), read, "opaque", "capture_interface", params)
+        assert denied["isError"] and content(denied)["code"] == 403
+    allowed = await mcp_tools.call_tool(request(app), principal("console:config"), "opaque", "capture_interface", params)
+    data = content(allowed)
+    assert b64decode(data["pcap"], validate=True) == pcap and data["stop_reason"] == "duration"
 
 
 @pytest.mark.asyncio

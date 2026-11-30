@@ -35,9 +35,11 @@ from app.main import app
 from app.models.audit import AuditLog
 from app.models.user import User
 from app.request_context import (
+    CREDENTIAL_SCOPE_KEY,
     RequestContextMiddleware,
     _current_scope,
     client_ip,
+    correlation_id,
     current_scope,
 )
 from app.routers import folders, labs, links, manage, networks
@@ -251,6 +253,29 @@ class TestWriterPersistence:
 
         assert [row.event for row in store["rows"]] == ["node.stop", "lab.stop"]
         assert store["committed"] is True
+
+    async def test_credential_and_correlation_follow_internal_dispatch(self, monkeypatch):
+        _real_writer(monkeypatch)
+        store = {}
+        monkeypatch.setattr(audit_service, "async_session_maker", _fake_session_maker(store))
+        seen = []
+
+        async def rest(scope, receive, send):
+            scope[CREDENTIAL_SCOPE_KEY] = "public-token-prefix"
+            await audit_service.record("node.update", actor="alice", detail={"token": "private"})
+
+        async def mcp(scope, receive, send):
+            seen.append(correlation_id())
+            await RequestContextMiddleware(rest)({"type": "http", "headers": []}, None, None)
+
+        await RequestContextMiddleware(mcp)({
+            "type": "http", "headers": [(b"x-correlation-id", b"client-selected-id")],
+        }, None, None)
+        assert len(seen[0]) == 32
+        assert json.loads(store["rows"][0].detail) == {
+            "token": "[redacted]", "credential_id": "public-token-prefix", "correlation_id": seen[0],
+        }
+        assert correlation_id() is None
 
     async def test_a_database_failure_never_reaches_the_caller(
         self, audit_events, monkeypatch, caplog

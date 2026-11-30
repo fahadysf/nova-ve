@@ -1640,8 +1640,8 @@
               onClose={() => (assistantOpen = false)}
               onPlan={(plan) => (assistantPlan = plan)}
               onApplied={(result) => {
-                if (result.kind === 'layout') {
-                  // The open lab moved: pick up the saved layout where it is.
+                if (result.kind !== 'build') {
+                  // The open lab changed: pick up what was saved where it is.
                   void loadLab({ blocking: false });
                   return;
                 }

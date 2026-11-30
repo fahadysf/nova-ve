@@ -11,10 +11,12 @@ import re
 import shutil
 import subprocess
 import uuid
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, Query, Request
@@ -49,6 +51,7 @@ from app.services.console_recording import (
 from app.services.docker_image_service import DockerImageError
 from app.services import audit_service
 from app.services.html5_service import Html5SessionError, Html5SessionService, terminal_color_scheme
+from app.services.lab_annotations import read_annotations
 from app.services.lab_paths import find_runtime_lab_path, publish_runtime_event
 from app.services.lab_service import (
     HIGH_WATER_FIELDS,
@@ -1076,6 +1079,22 @@ async def update_topology(
     }
 
 
+_TOKEN_NODE_FIELDS = frozenset({
+    "id", "name", "type", "template", "image", "status", "runtime_state", "cpu", "ram",
+    "ethernet", "left", "top", "icon", "console", "second_console",
+})
+
+
+def _visible_node(node: dict) -> dict:
+    # Console scope authorizes the supported config operations. Launcher
+    # environment, arbitrary extras and host endpoints are session data.
+    from app.request_context import current_credential
+
+    if not current_credential():
+        return node
+    return {key: value for key, value in node.items() if key in _TOKEN_NODE_FIELDS}
+
+
 @router.get("/{lab_path:path}/nodes", dependencies=[LAB_ACCESS])
 async def list_nodes(
     lab_path: str,
@@ -1107,7 +1126,7 @@ async def list_nodes(
         "code": 200,
         "status": "success",
         "message": "Successfully listed nodes (60026).",
-        "data": nodes,
+        "data": {key: _visible_node(node) for key, node in nodes.items()},
     }
 
 
@@ -1245,7 +1264,7 @@ async def create_node(
         "code": 200,
         "status": "success",
         "message": "Node created successfully.",
-        "data": node,
+        "data": _visible_node(node),
         # #248: post-write revision for the editor's next If-Match write.
         "revision": lab.revision,
     }
@@ -1998,7 +2017,7 @@ async def get_node(
         "code": 200,
         "status": "success",
         "message": "Node fetched successfully.",
-        "data": enriched,
+        "data": _visible_node(enriched),
     }
 
 
@@ -2111,7 +2130,7 @@ async def update_node(
         "code": 200,
         "status": "success",
         "message": "Node updated successfully.",
-        "data": enriched,
+        "data": _visible_node(enriched),
         # #248: post-write revision for the editor's next If-Match write.
         "revision": lab.revision,
     }
@@ -2235,6 +2254,42 @@ async def delete_node(
     }
 
 
+def _node_fingerprint(node: dict) -> list:
+    """What must still hold for a node id to name the node that was selected."""
+    values = [*_node_identity(node), node.get("name"), node.get("image")]
+    return json.loads(json.dumps(values, default=str))
+
+
+# The (lab id, node fingerprint) a queued start or stop was selected as. A
+# context variable keeps the route signatures unchanged; plain route calls
+# select by path and node id and have none.
+_selection: ContextVar[tuple[str, list] | None] = ContextVar("node_selection", default=None)
+
+
+@contextmanager
+def selected_node(lab_id: str, fingerprint: list):
+    """Bind the start or stop handler called inside to one selected node."""
+    token = _selection.set((lab_id, fingerprint))
+    try:
+        yield
+    finally:
+        _selection.reset(token)
+
+
+def _require_selection(data: dict, node_id: int, selection: tuple[str, list] | None) -> None:
+    """Refuse a lab snapshot in which the path and node id name something else."""
+    if selection is None:
+        return
+    lab_id, fingerprint = selection
+    if str(data.get("id") or "").strip() != lab_id:
+        raise ClusterError("lab_changed", "The lab was replaced after the node was selected.")
+    node = (data.get("nodes") or {}).get(str(node_id))
+    if not isinstance(node, dict):
+        raise ClusterError("node_missing", "Node does not exist.", status=404)
+    if _node_fingerprint(node) != fingerprint:
+        raise ClusterError("node_changed", "The node changed after it was selected.")
+
+
 @router.get("/{lab_path:path}/nodes/{node_id}/start", dependencies=[LAB_ACCESS],
           summary="Start a node", description="State-changing GET, kept for API compatibility.")
 async def start_node(
@@ -2250,13 +2305,17 @@ async def start_node(
             data = _read_lab_data(scoped_path)
         except FileNotFoundError:
             return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+        # Checked on this read, which keys the cluster placement, and again on
+        # the read made under the admission locks.
+        selection = _selection.get()
+        _require_selection(data, node_id, selection)
         target = (data.get("nodes") or {}).get(str(node_id))
         if isinstance(target, dict) and cluster_service.should_handle(target):
             # Cluster starts lock the lab and quota only while they reserve;
             # image transfer and launch happen without them.
             placed = await cluster_service.start_node(
                 db, data, node_id, lab_path=scoped_path, quota=None,
-                admission=partial(_start_admission, db, scoped_path, node_id),
+                admission=partial(_start_admission, db, scoped_path, node_id, selection),
             )
             cancelled = False
         else:
@@ -2264,6 +2323,7 @@ async def start_node(
                 if error is not None:
                     return error
                 data = lab.data
+                _require_selection(data, node_id, selection)
                 # Hold both locks through runtime publication, even if the caller
                 # disconnects during launch. Different owners can start in parallel.
                 async with resource_quota_service.admission(
@@ -2331,11 +2391,15 @@ async def _on_owner(lab_id: str, node_id: int, call):
 
 
 @asynccontextmanager
-async def _start_admission(db: AsyncSession, scoped_path: str, node_id: int):
+async def _start_admission(
+    db: AsyncSession, scoped_path: str, node_id: int, selection: tuple[str, list] | None = None,
+):
     """The lab file and owner quota locks, for one placement reservation."""
     async with _locked_lab(scoped_path) as (lab, error):
         if error is not None:
             raise ClusterError("node_missing", error["message"], status=error["code"])
+        # Before the quota, the reservation and the host assignment.
+        _require_selection(lab.data, node_id, selection)
         async with resource_quota_service.admission(
             db, scoped_path, str(lab.data.get("id", "")).strip(),
         ) as quota:
@@ -2383,6 +2447,8 @@ async def stop_node(
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)
+        # The snapshot verified here is the one dispatched to the runtime.
+        _require_selection(data, node_id, _selection.get())
         await _lifecycle(NodeRuntimeService().stop_node, data, node_id, db)
     except ClusterError as exc:
         return exc.envelope()
@@ -3845,6 +3911,12 @@ async def put_layout(
     }
 
 
+def _canvas_notes(data: dict) -> dict:
+    """``{"annotations": [...]}`` for the canvas, or nothing for a lab without notes."""
+    notes = read_annotations(data)["annotations"]
+    return {"annotations": notes} if notes else {}
+
+
 @router.get("/{lab_path:path}", dependencies=[LAB_ACCESS])
 async def get_lab(
     lab_path: str,
@@ -3901,6 +3973,7 @@ async def get_lab(
             if isinstance(file_revision, int):
                 data["revision"] = file_revision
             data["defaults"] = file_data.get("defaults") or {}
+            data.update(_canvas_notes(file_data))
         except (FileNotFoundError, NotADirectoryError, IsADirectoryError, LegacyLabSchemaError, ValueError):
             pass
         return {
@@ -3927,10 +4000,11 @@ async def get_lab(
             "message": "Lab does not exist (60038).",
         }
 
+    from app.services.lab_edits import RECEIPTS_FIELD
+
     relative_path = lab_path.strip("/").replace("\\", "/")
-    # The branch above lists what it returns; this one passes the file's
-    # meta through, minus the server's own id bookkeeping (#332).
-    meta = {k: v for k, v in data.get("meta", {}).items() if k not in HIGH_WATER_FIELDS}
+    internal_fields = {*HIGH_WATER_FIELDS, RECEIPTS_FIELD}
+    meta = {k: v for k, v in data.get("meta", {}).items() if k not in internal_fields}
     meta["id"] = data.get("id")
     meta["filename"] = relative_path
     meta["path"] = f"/{relative_path}"
@@ -3939,6 +4013,8 @@ async def get_lab(
     meta["viewport"] = data.get("viewport")
     meta["viewport_authored"] = meta.get("viewport_authored") is True
     meta.setdefault("shared", [])
+    meta.pop("annotations", None)
+    meta.update(_canvas_notes(data))
 
     return {
         "code": 200,
@@ -3959,6 +4035,22 @@ async def delete_lab(
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    return await delete_lab_guarded(lab_path, current_user, db)
+
+
+async def delete_lab_guarded(
+    lab_path: str,
+    current_user: UserRead,
+    db: AsyncSession,
+    precondition: Callable[[str, str, Any], Awaitable[dict | None]] | None = None,
+):
+    """The lab delete, with an optional last check (#438).
+
+    ``precondition(scoped_path, lab_id, lab_row)`` runs under the same locks
+    that cover the deletion, so what it verified is what gets deleted.
+    ``lab_id`` is the identity whose nodes the delete reserved. Returning a
+    response refuses the delete and nothing is changed.
+    """
     lab_service = LabService(db)
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
@@ -3989,6 +4081,10 @@ async def delete_lab(
             try:
                 async with lab_membership_lock(scoped_path, ipam=True):
                     lab = await lab_service.get_lab_by_filename(scoped_path)
+                    if precondition is not None:
+                        refusal = await precondition(scoped_path, deleted_id, lab)
+                        if refusal is not None:
+                            return refusal
                     if lab is not None:
                         if lab.owner != current_user.username and current_user.role != "admin":
                             return {"code": 403, "status": "fail", "message": "Access denied."}
@@ -4188,3 +4284,5 @@ async def move_lab(
 # above. Keep this import last in the module: that module mounts its router
 # here and reads names defined above while it is being imported.
 import app.routers.lab_operations  # noqa: E402,F401
+# #438: whole-lab clone and approved delete mount themselves the same way.
+import app.routers.lab_authoring  # noqa: E402,F401

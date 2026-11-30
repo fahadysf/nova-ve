@@ -41,7 +41,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.api_token import ApiToken
 from app.models.user import User
-from app.request_context import current_scope
+from app.request_context import CREDENTIAL_SCOPE_KEY as CREDENTIAL_SCOPE_KEY
+from app.request_context import current_credential as current_credential
 from app.schemas.api_token import (
     MAX_EXPIRES_IN_DAYS,
     MIN_EXPIRES_IN_DAYS,
@@ -447,24 +448,6 @@ async def lookup_pat(db: AsyncSession, token_id: uuid.UUID) -> PatPrincipal | No
 
 
 # ---------------------------------------------------------------------------
-# Credential in audit context
-# ---------------------------------------------------------------------------
-
-#: Key the auth dependency writes into the request scope, so code with no
-#: ``Request`` at hand (the audit writer) can name the credential behind an
-#: action. Lives on the per-request scope rather than a ContextVar, so it
-#: cannot outlive the request on a kept-alive connection.
-CREDENTIAL_SCOPE_KEY = "nova_ve_credential"
-
-
-def current_credential() -> str | None:
-    """The public prefix of the token behind the current request, or ``None``."""
-    scope = current_scope()
-    value = scope.get(CREDENTIAL_SCOPE_KEY) if scope else None
-    return str(value) if value else None
-
-
-# ---------------------------------------------------------------------------
 # Issuance
 # ---------------------------------------------------------------------------
 
@@ -743,11 +726,15 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         (
             _LAB,
             f"{_LAB}/topology",
+            f"{_LAB}/auto-layout",
+            f"{_LAB}/annotations",
             f"{_LAB}/node-catalog",
             f"{_LAB}/network-runtime",
             f"{_LAB}/networks",
             f"{_LAB}/networks/{{network_id}}/info",
             f"{_LAB}/links",
+            f"{_LAB}/operations",
+            f"{_LAB}/operations/{{operation_id}}",
             f"{_LAB}/nodes",
             _NODE,
             f"{_NODE}/interfaces",
@@ -765,6 +752,8 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             "/api/folders/",
             _FOLDER,
             "/api/manage/labs",
+            f"{_LAB}/auto-layout",
+            f"{_LAB}/annotations",
         ),
         SCOPE_LABS_READ,
     ),
@@ -799,11 +788,15 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             # ``request.state.api_token.permits_lab``.
             "/api/labs/",
             "/api/labs/build",
+            "/api/labs/clone",
             f"{_LAB}/edits",
+            f"{_LAB}/delete-approvals",
+            f"{_LAB}/delete",
             "/api/labs/_/{lab_path:path}/move",
         ),
         SCOPE_LABS_WRITE,
     ),
+    **_routes("GET", (f"{_LAB}/delete-approvals/{{approval_id}}",), SCOPE_LABS_WRITE),
     **_routes(
         "PATCH",
         (
@@ -831,6 +824,8 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_LAB}/nodes/start",
             f"{_LAB}/nodes/stop",
             f"{_LAB}/nodes/wipe",
+            f"{_LAB}/operations",
+            f"{_LAB}/operations/{{operation_id}}/cancel",
             f"{_LAB}/runtime/reconcile",
             "/api/manage/labs/{lab_path:path}/stop",
             "/api/manage/labs/{lab_path:path}/wipe",
@@ -849,10 +844,13 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
     **_routes("POST", (f"{_LAB}/links/{{link_id}}/runtime",), SCOPE_NODES_RUN),
     **_routes("GET", (
         f"{_NODE}/console/headless", f"{_NODE}/console/headless/config/approvals/{{approval_id}}",
+        f"{_NODE}/startup-config", f"{_NODE}/startup-config/reads/{{run_id}}",
+        f"{_NODE}/startup-config/approvals/{{approval_id}}",
     ), SCOPE_CONSOLE_CONFIG),
     **_routes("POST", (
         f"{_NODE}/console/headless/export", f"{_NODE}/console/headless/snippets/{{snippet_id}}/runs",
         f"{_NODE}/console/headless/config/approvals", f"{_NODE}/console/headless/config",
+        f"{_NODE}/startup-config/read", f"{_NODE}/startup-config/approvals", f"{_NODE}/startup-config/apply",
     ), SCOPE_CONSOLE_CONFIG),
     # ---- console:config: configure and observe ----------------------------
     **_routes(
@@ -988,6 +986,10 @@ REST_SESSION_ONLY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         # or decide one — a credential never attests to its own approval.
         ("GET", "/api/labs/_/wipe-approvals"),
         ("GET", "/api/labs/_/console-approvals"),
+        ("GET", "/api/labs/_/delete-approvals"),
+        ("GET", "/api/labs/_/startup-config-approvals"),
+        ("POST", "/api/labs/_/delete-approvals/{approval_id}/decision"),
+        ("POST", "/api/labs/_/startup-config-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/console-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/wipe-approvals/{approval_id}/decision"),
     }

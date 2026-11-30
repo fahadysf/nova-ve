@@ -1048,6 +1048,7 @@ class TestConnection:
             "enabled": True,
             "assistant_enabled": False,
             "endpoint": "/mcp",
+            "allowed_roles": ["admin", "editor", "user"],
             "auth": "token",
             "identity": {"username": "alice", "role": "user"},
             "scopes": ["labs:read", "labs:write"],
@@ -1078,6 +1079,7 @@ class TestConnection:
             "enabled": True,
             "assistant_enabled": True,
             "endpoint": "/mcp",
+            "allowed_roles": ["admin", "editor", "user"],
             "auth": "session",
             "identity": {"username": "alice", "role": "user"},
             "scopes": [],
@@ -1118,6 +1120,42 @@ class TestConnection:
             assert set(response.json()) == {"detail"}
             assert 'error="invalid_token"' in response.headers["www-authenticate"]
         assert raw not in expired.text and malformed not in invalid.text
+
+    @pytest.mark.parametrize("configured", [["admin"], []])
+    async def test_the_configured_roles_are_published_and_enforced_for_tokens(
+        self, api, client, engine, monkeypatch, configured
+    ):
+        seed(engine, user_row("alice"))
+        _, raw = await issue(AsyncFacade(engine), account("alice"))
+        monkeypatch.setattr(
+            "app.routers.api_tokens.get_settings",
+            lambda: SimpleNamespace(MCP_ENABLED=True, MCP_ALLOWED_ROLES=configured),
+        )
+
+        refused = await client.get(f"{TOKENS}/connection", headers=bearer(raw))
+
+        assert refused.status_code == 403
+        assert detail(refused)["reason"] == "role_not_allowed"
+        assert raw not in refused.text
+        # The page learns the real list, and a session is answered, not refused.
+        signed_in(api, monkeypatch, account("alice"))
+        session = (await client.get(f"{TOKENS}/connection")).json()["data"]
+        assert session["allowed_roles"] == configured
+        assert (await client.get(TOKENS)).json()["data"]["settings"]["allowed_roles"] == configured
+
+    async def test_an_admitted_role_verifies_and_a_disabled_endpoint_outranks_the_role(
+        self, client, engine, monkeypatch
+    ):
+        seed(engine, user_row("alice"))
+        _, raw = await issue(AsyncFacade(engine), account("alice"))
+        settings = SimpleNamespace(MCP_ENABLED=True, MCP_ALLOWED_ROLES=["user"])
+        monkeypatch.setattr("app.routers.api_tokens.get_settings", lambda: settings)
+
+        assert (await client.get(f"{TOKENS}/connection", headers=bearer(raw))).status_code == 200
+        settings.MCP_ENABLED, settings.MCP_ALLOWED_ROLES = False, ["admin"]
+        off = await client.get(f"{TOKENS}/connection", headers=bearer(raw))
+
+        assert off.status_code == 200 and off.json()["data"]["enabled"] is False
 
     async def test_a_valid_token_whose_scopes_no_longer_count_still_verifies(self, client, engine):
         seed(engine, user_row("root", "admin"))

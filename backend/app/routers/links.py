@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
+from app.request_context import current_credential
 from app.routers.labs import LAB_ACCESS
 from app.schemas.user import UserRead
 from app.services import audit_service, host_net
@@ -20,6 +21,7 @@ from app.services.link_service import (
     DuplicateLinkError,
     InterfaceAlreadyAttachedError,
     LinkContentionError,
+    LinkRetryConflict,
     link_service,
 )
 from app.services.node_runtime_service import NodeRuntimeError
@@ -108,7 +110,12 @@ async def create_link(
             to_endpoint,
             style_override=style_override,
             idempotency_key=idempotency_key,
+            actor=f"{current_user.username}:{current_credential() or ''}",
         )
+    except LinkRetryConflict as exc:
+        return JSONResponse(status_code=409, content={
+            "code": 409, "status": "fail", "reason": "idempotency_conflict", "message": str(exc),
+        })
     except DuplicateLinkError as exc:
         return JSONResponse(
             status_code=409,
