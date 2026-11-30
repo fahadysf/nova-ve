@@ -29,7 +29,7 @@ def _resolve(svc: NodeRuntimeService, *, iso: bool) -> Path | None:
 @pytest.mark.parametrize(
     ("iso", "canonical", "alternative"),
     [
-        pytest.param(False, "hda.qcow2", "boot.qcow2", id="disk"),
+        pytest.param(False, "hda.qcow2", "virtioa.qcow2", id="disk"),
         pytest.param(True, "cdrom.iso", "boot.iso", id="iso"),
     ],
 )
@@ -58,7 +58,7 @@ def test_untyped_canonical_media_is_ignored(tmp_path: Path, iso: bool, canonical
 @pytest.mark.parametrize(
     ("iso", "alternative"),
     [
-        pytest.param(False, "boot.qcow2", id="disk"),
+        pytest.param(False, "virtioa.qcow2", id="disk"),
         pytest.param(True, "boot.iso", id="iso"),
     ],
 )
@@ -72,11 +72,11 @@ def test_untyped_glob_media_is_ignored(tmp_path: Path, iso: bool, alternative: s
 @pytest.mark.parametrize(
     ("iso", "canonical", "alternative"),
     [
-        pytest.param(False, "hda.qcow2", "boot.qcow2", id="disk"),
-        pytest.param(True, "cdrom.iso", "boot.iso", id="iso"),
+        pytest.param(False, "hda.qcow2", "virtioa.qcow2", id="disk"),
+        pytest.param(True, "boot.iso", "z-cdrom.iso", id="iso"),
     ],
 )
-def test_typed_canonical_media_has_precedence(
+def test_typed_media_deterministic_precedence(
     tmp_path: Path, iso: bool, canonical: str, alternative: str
 ) -> None:
     images = tmp_path / "images"
@@ -89,17 +89,20 @@ def test_typed_canonical_media_has_precedence(
 
 
 @pytest.mark.parametrize(
-    ("iso", "extension"),
+    ("iso", "first_name", "second_name"),
     [
-        pytest.param(False, ".qcow2", id="disk"),
-        pytest.param(True, ".iso", id="iso"),
+        pytest.param(False, "virtioa.qcow2", "sataa.qcow2", id="disk"),
+        pytest.param(True, "a-first.iso", "z-last.iso", id="iso"),
     ],
 )
-def test_typed_glob_fallback_is_sorted(tmp_path: Path, iso: bool, extension: str) -> None:
+def test_typed_media_order_and_nonstandard_ignored(
+    tmp_path: Path, iso: bool, first_name: str, second_name: str
+) -> None:
     images = tmp_path / "images"
     typed = images / "qemu" / "appliance"
-    _write_image(typed / f"z-last{extension}")
-    expected = typed / f"a-first{extension}"
+    _write_image(typed / "boot.qcow2")
+    _write_image(typed / second_name)
+    expected = typed / first_name
     _write_image(expected)
 
     assert _resolve(_service(images), iso=iso) == expected

@@ -61,8 +61,8 @@ def _seed_veos(settings):
     image_dir = settings.IMAGES_DIR / "qemu" / "veos"
     image_dir.mkdir(parents=True, exist_ok=True)
     content = b"fake-qcow2-bytes"
-    (image_dir / "veos-4.31.qcow2").write_bytes(content)
-    return image_dir / "veos-4.31.qcow2", hashlib.sha256(content).hexdigest()
+    (image_dir / "virtioa.qcow2").write_bytes(content)
+    return image_dir / "virtioa.qcow2", hashlib.sha256(content).hexdigest()
 
 
 def _seed_referencing_lab(settings):
@@ -99,7 +99,7 @@ def _audited(audit_events, event):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("kind", "filename"), [("qemu", "disk.qcow2"), ("iol", "disk.bin"), ("dynamips", "disk.image")])
+@pytest.mark.parametrize(("kind", "filename"), [("qemu", "hda.qcow2"), ("iol", "disk.bin"), ("dynamips", "disk.image")])
 async def test_upload_library_disk_without_template(client, lib_settings, audit_events, kind, filename):
     content = b"fixture disk contents"
     form = {"image_name": "appliance"} if kind == "qemu" else {}
@@ -406,7 +406,7 @@ async def test_verify_checksum_computes_and_caches(client, lib_settings):
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["sha256"] == expected
-    assert data["file"] == "veos-4.31.qcow2"
+    assert data["file"] == "virtioa.qcow2"
 
     # The cached value now flows through the inventory without recompute.
     images_response = await client.get("/api/library/images")
@@ -645,7 +645,7 @@ async def test_patch_image_wildcard_filters_picker_and_library_until_cleared(cli
     for name in ("EDGE-1", "other-edge-1"):
         image = lib_settings.IMAGES_DIR / "qemu" / name
         image.mkdir()
-        (image / "disk.qcow2").touch()
+        (image / "virtioa.qcow2").touch()
     endpoint = "/api/library/templates/qemu/veos"
 
     for aliases, expected in [(["edge-*"], {"EDGE-1", "veos"}), ([], {"veos"})]:
@@ -860,3 +860,39 @@ async def test_remove_override_reveals_builtin_and_blocks_deleting_shipped_templ
     assert veos["source"] == "builtin"
     assert veos["name"] == "vEOS"
     assert _audited(audit_events, "template.delete")[0].detail["reverted_override"] is True
+
+
+def test_nonstandard_and_symlink_qemu_image_directories_are_not_available(tmp_path, monkeypatch):
+    from app.services.image_library_service import ImageLibraryService
+    from app.services.template_service import TemplateService
+
+    images_dir = tmp_path / "images"
+    real_dir = tmp_path / "external"
+    real_dir.mkdir(parents=True)
+    real_disk = real_dir / "virtioa.qcow2"
+    real_disk.write_bytes(b"QFI\xfb" + b"\x00" * 64)
+
+    symlink_image_dir = images_dir / "qemu" / "vyos-symlink-only"
+    symlink_image_dir.mkdir(parents=True)
+    (symlink_image_dir / "cdrom.iso").symlink_to(real_disk)
+
+    svc = TemplateService()
+    monkeypatch.setattr(svc, "images_dir", images_dir)
+    assert svc._image_info(symlink_image_dir, template_type="qemu") is None
+
+    nonstandard_dir = images_dir / "qemu" / "nonstandard-only"
+    nonstandard_dir.mkdir(parents=True)
+    (nonstandard_dir / "a.qcow2").write_bytes(b"QFI\xfb" + b"\x00" * 64)
+    assert svc._image_info(nonstandard_dir, template_type="qemu") is None
+
+    iol_dir = images_dir / "iol" / "i86bi-demo"
+    iol_dir.mkdir(parents=True)
+    (iol_dir / "i86bi.bin").write_bytes(b"iol")
+    assert svc._image_info(iol_dir, template_type="iol") is not None
+
+    lib_svc = ImageLibraryService()
+    monkeypatch.setattr(lib_svc, "images_dir", images_dir)
+    scanned = {item["name"]: item for item in lib_svc._scan_filesystem_images()}
+    assert scanned["vyos-symlink-only"]["state"] == "missing"
+    assert scanned["nonstandard-only"]["state"] == "missing"
+    assert scanned["i86bi-demo"]["state"] == "available"
