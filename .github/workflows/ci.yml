@@ -83,3 +83,19 @@ jobs:
 
       - name: Build frontend
         run: npm run build
+
+  # #458: documentation drift checks. They read the repository rather than
+  # a build, and a moved script breaks a documented path exactly as an
+  # edited page does, so they run on every change. The check that every
+  # documented API path is served by a route lives with the backend tests.
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: ".python-version"
+
+      - name: Check documentation
+        run: python scripts/check_docs.py

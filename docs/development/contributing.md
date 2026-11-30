@@ -58,7 +58,13 @@ Fork → branch → push → PR against `main`. Direct pushes to `main` are rese
 
 - Explain *what* and *why*; reference the related issue.
 - Mention design tradeoffs.
-- Include verification evidence: backend test output, `npm run check`, `npm test`, `npm run build`, and manual test notes for un-automated behavior.
+- Include verification evidence: backend test output, `npm run check`, `npm test`, `npm run build`, `python3 scripts/check_docs.py` when documentation changed, and manual test notes for un-automated behavior.
+
+## Documentation
+
+Run `python3 scripts/check_docs.py` before a pull request that changes documentation, or code that documentation refers to. It checks that every page is in the navigation, that links and anchors resolve, that tables are well formed, and that quoted repository paths exist; a backend test does the same for quoted `/api/...` paths. CI runs both on every pull request.
+
+Keep public documentation generic and product-focused: no private host names or addresses, credential file paths, secret locations, or environment-specific validation details. To check a private term list without committing it, point `NOVA_VE_DOCS_DENYLIST` at a local file with one term per line.
 
 ## Commit style
 

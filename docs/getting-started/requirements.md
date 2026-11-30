@@ -18,10 +18,16 @@ These are guidelines for a lab host that runs ~10 QEMU/KVM-based VMs concurrentl
 
 | Resource | Recommended | Notes |
 |---|---|---|
-| CPU | 8 cores with VT-x/AMD-V enabled in BIOS | KVM acceleration is required for QEMU nodes; without it, nodes fall back to TCG and run very slowly. Verify with `egrep -c '(vmx|svm)' /proc/cpuinfo` (a non-zero count means KVM is available). |
+| CPU | 8 cores with VT-x/AMD-V enabled in BIOS | KVM acceleration is required for QEMU nodes; without it, nodes fall back to TCG and run very slowly. Check for it with the command below the table. |
 | RAM | 16 GB minimum | Per-node RAM is template-defined; vQFX, vMX, and CSR1000v often need 4 GB+ each. |
 | Storage | 100 GB SSD | Vendor images (`/var/lib/nova-ve/images/`) and lab disk overlays sit here. EVE-NG imports add another 20–40 GB depending on what you bring over. |
 | Network | One usable NIC | Outbound internet during install for package + Docker image pulls. Inbound 80/443 if you want to access the UI remotely. |
+
+Check that the CPU exposes virtualization extensions — a non-zero count means KVM is available:
+
+```bash
+egrep -c '(vmx|svm)' /proc/cpuinfo
+```
 
 If you are only running Docker-based nodes (Alpine, Linux containers, lightweight network functions), you can comfortably trim the recommended RAM to 4 GB and skip the BIOS virtualization toggle.
 
