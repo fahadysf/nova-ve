@@ -24,6 +24,7 @@ VM is identified by a name that embeds the lab + node IDs.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
@@ -39,6 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from app.services import runtime_pids
 from app.services.template_service import (
     DYNAMIPS_ETHERNET_ONLY,
     DYNAMIPS_MIDPLANE_OPTIONS,
@@ -308,6 +310,7 @@ class DynamipsLauncher:
         self._client: HypervisorClient | None = None
         self._next_vm_id = 1
         self._idle_pc_cache = IdlePcCache()
+        self._atexit_registered = False
 
     # ------------------------------------------------------------------
     # Hypervisor process management
@@ -320,6 +323,9 @@ class DynamipsLauncher:
     def _start_hypervisor(self) -> None:
         if self._hypervisor_running():
             return
+        if self._hypervisor_proc is not None:
+            runtime_pids.unregister(self._hypervisor_proc.pid)
+            self._hypervisor_proc = None
         if shutil.which(_DYNAMIPS_BINARY) is None:
             raise DynamipsError(
                 f"{_DYNAMIPS_BINARY!r} not found on PATH — "
@@ -363,14 +369,57 @@ class DynamipsLauncher:
                 f"within 10s"
             )
 
+        client = HypervisorClient(port)
+        try:
+            client.connect()
+            runtime_pids.register(proc.pid, "dynamips", "__dynamips_hypervisor__", 0)
+        except BaseException:
+            try:
+                client.close()
+            except OSError:
+                pass
+            self._terminate_process(proc)
+            runtime_pids.unregister(proc.pid)
+            raise
         self._hypervisor_proc = proc
         self._hypervisor_port = port
-        self._client = HypervisorClient(port)
-        self._client.connect()
+        self._client = client
+        if not self._atexit_registered:
+            atexit.register(self.shutdown_hypervisor)
+            self._atexit_registered = True
         _logger.info(
             "dynamips.hypervisor.started",
             extra={"pid": proc.pid, "port": port},
         )
+
+    @staticmethod
+    def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+        except OSError:
+            pass
+
+    def shutdown_hypervisor(self) -> None:
+        with self._lock:
+            proc = self._hypervisor_proc
+            client = self._client
+            self._hypervisor_proc = None
+            self._hypervisor_port = 0
+            self._client = None
+        if client is not None:
+            try:
+                client.close()
+            except OSError:
+                pass
+        if proc is not None:
+            self._terminate_process(proc)
+            runtime_pids.unregister(proc.pid)
 
     @staticmethod
     def _pick_free_tcp_port() -> int:
@@ -549,6 +598,7 @@ class DynamipsLauncher:
                 "console_port": console_port,
                 "console_internal_port": console_internal_port,
                 "hypervisor_port": self._hypervisor_port,
+                "hypervisor_pid": self._hypervisor_proc.pid if self._hypervisor_proc is not None else None,
                 "work_dir": str(work_dir),
                 "tap_names": tap_names,
                 "nio_names": nio_names,

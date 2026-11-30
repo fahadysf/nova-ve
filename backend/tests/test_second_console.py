@@ -759,7 +759,7 @@ async def test_qemu_start_allocates_second_console_port(
 
 
 @pytest.mark.asyncio
-async def test_qemu_start_rejects_rdp_secondary(monkeypatch, tmp_path):
+async def test_qemu_start_rejects_unreachable_rdp_secondary(monkeypatch, tmp_path):
     settings = SimpleNamespace(
         LABS_DIR=tmp_path / "labs",
         IMAGES_DIR=tmp_path / "images",
@@ -809,8 +809,7 @@ async def test_qemu_start_rejects_rdp_secondary(monkeypatch, tmp_path):
     service = NodeRuntimeService()
     with pytest.raises(NodeRuntimeError) as exc_info:
         service._start_qemu_node(lab_data, lab_data["nodes"]["1"])
-    assert "QEMU RDP consoles are not supported" in str(exc_info.value)
-
+    assert "port forwarding" in str(exc_info.value).lower()
 
 # ---------------------------------------------------------------------------
 # HTML5 endpoint console-mode selector
@@ -921,10 +920,14 @@ def test_docker_start_maps_and_proxies_second_console(
         for i, tok in enumerate(run_cmd)
         if tok == "-p"
     ]
-    assert publish == [
-        f"{runtime['console_port']}:{targets[0]}",
-        f"{runtime['second_console_port']}:{targets[1]}",
-    ]
+    if image == "example.com/browser:latest" and primary == "rdp":
+        # Non-platform-desktop generic Docker rdp uses port_forwards (Branch D1) without -p
+        assert publish == []
+    else:
+        assert publish == [
+            f"{runtime['console_port']}:{targets[0]}",
+            f"{runtime['second_console_port']}:{targets[1]}",
+        ]
     assert ("NOVA_VE_BROWSER_VNC=0" in run_cmd) == rdp_only_browser
     assert runtime["console"] == primary
     assert runtime["second_console"] == secondary
@@ -1055,9 +1058,13 @@ def test_docker_stop_stops_both_console_proxies(monkeypatch, tmp_path, _docker_i
     _mock_runtime_binaries(monkeypatch)
     _us203_helper_mock(monkeypatch)
     _patch_docker_psutil(monkeypatch)
+    next_proxy_pid = [8120]
+    def fake_proxy_start(**_kwargs):
+        next_proxy_pid[0] += 1
+        return next_proxy_pid[0]
     monkeypatch.setattr(
         "app.services.node_runtime_service.host_net.console_proxy_start",
-        lambda **_kwargs: 8123,
+        fake_proxy_start,
     )
     monkeypatch.setattr(
         "app.services.node_runtime_service.subprocess.run",

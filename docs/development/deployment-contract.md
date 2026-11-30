@@ -96,8 +96,8 @@ nova-ve generates collision-resistant Linux bridge and TAP interface names using
 
 `/etc/nova-ve/instance_id` holds a UUID (generated via `/proc/sys/kernel/random/uuid` at first provisioning).
 The backend derives a 16-bit `lab_hash = blake2b(instance_id + ":" + lab_id, digest_size=2)` used in:
-- Bridge names: `nove{lab_hash:04x}n{network_id}` (≤14 chars)
-- TAP names: `nve{lab_hash:04x}d{node_id}i{iface}` (≤14 chars)
+- Bridge names: `nove{lab_hash:04x}n{network_id}` (≤14 chars) and per-lab OOB management bridge `nove{lab_hash:04x}mg`
+- TAP / veth names: `nve{lab_hash:04x}d{node_id}i{iface}` (≤14 chars) and OOB management `nve{lab_hash:04x}d{node_id}mt` (`mth`/`mtp` for Docker veth pairs)
 
 ### Rules
 
@@ -149,6 +149,9 @@ installation are listed in [Multi-host clusters](cluster.md).
 | `NOVA_VE_CONSOLE_SNIPPETS_ENABLED` | `true` | `true` or `false` | Instance switch for console snippets (#429). The lab and console pickers show image matches first, followed by other definitions (#638). Every run needs the caller's own attached built-in console at an idle prompt. While enabled, built-in telnet consoles go through the console relay even with recordings disabled. `false` lists no snippet as eligible and refuses every start; the definition library stays manageable. |
 | `USER_SNIPPETS_DIR` | `/var/lib/nova-ve/snippets` | absolute path, outside both template directories | Custom console snippet definitions, one `<id>.yml` each, written owner-only by the library endpoints (#429). Must not sit inside `TEMPLATES_DIR` or `USER_TEMPLATES_DIR`, which the template walker reads recursively. |
 | `NOVA_VE_RECORDINGS_RETENTION_DAYS` | `0` | whole number | Also expires saved console snippet runs with their recordings (#429). |
+| `NOVA_VE_CONSOLE_PORT_RANGE_SSH` (`CONSOLE_PORT_RANGE_SSH`) | `20001-24999` | `min-max` (`1024`–`65535`) | Host TCP port pool for SSH consoles. |
+| `NOVA_VE_CONSOLE_PORT_RANGE_HTTP` (`CONSOLE_PORT_RANGE_HTTP`) | `30001-34999` | `min-max` (`1024`–`65535`) | Host TCP port pool for HTTP/HTTPS consoles. |
+| `NOVA_VE_PORT_FORWARD_RANGE` (`PORT_FORWARD_RANGE`) | `40001-45000` | `min-max` (`1024`–`65535`) | Host TCP/UDP port pool for user-defined node port forwards. |
 
 ## Kernel Samepage Merging (KSM)
 

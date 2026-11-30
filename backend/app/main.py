@@ -273,11 +273,13 @@ async def startup():
 
             _removed_bridges = _host_net.sweep_orphan_bridges(_known_lab_ids)
             _removed_ifaces = _host_net.sweep_orphan_ifaces(_known_lab_ids)
-            if _removed_bridges or _removed_ifaces:
+            _removed_oob_netns = _host_net.sweep_orphan_oob_netns(_known_lab_ids)
+            if _removed_bridges or _removed_ifaces or _removed_oob_netns:
                 _logger.warning(
-                    "startup orphan-sweep: removed %d bridges %s and %d ifaces %s",
+                    "startup orphan-sweep: removed %d bridges %s, %d ifaces %s, and %d oob netns %s",
                     len(_removed_bridges), _removed_bridges,
                     len(_removed_ifaces), _removed_ifaces,
+                    len(_removed_oob_netns), _removed_oob_netns,
                 )
             else:
                 _logger.info("startup orphan-sweep: no orphans found")

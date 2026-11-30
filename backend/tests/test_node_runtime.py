@@ -572,7 +572,7 @@ async def test_start_node_fails_when_qemu_image_missing(monkeypatch, patched_set
 
 
 @pytest.mark.asyncio
-async def test_start_node_rejects_legacy_qemu_rdp_console(monkeypatch, patched_settings, sample_lab):
+async def test_start_node_rejects_unreachable_qemu_rdp_console(monkeypatch, patched_settings, sample_lab):
     recorded_runs = []
     _mock_runtime_binaries(monkeypatch)
     _stub_host_net_for_qemu_start(monkeypatch)
@@ -593,8 +593,7 @@ async def test_start_node_rejects_legacy_qemu_rdp_console(monkeypatch, patched_s
     )
 
     assert response["code"] == 400
-    assert "QEMU RDP consoles are not supported" in response["message"]
-
+    assert "port forwarding" in response["message"].lower()
 
 @pytest.mark.asyncio
 async def test_rdp_file_generation_uses_console_runtime(monkeypatch, patched_settings, sample_lab):

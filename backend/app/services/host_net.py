@@ -33,6 +33,7 @@ import os
 import re
 import socket
 import subprocess
+import stat
 import sys
 import uuid
 from contextlib import contextmanager
@@ -286,6 +287,87 @@ def mgmt_veth_peer_name(lab_id: str, node_id: int) -> str:
     name = f"nve{h:04x}d{node_id}mtp"
     assert len(name) <= 14, f"mgmt_veth_peer_name overflow: {name!r} ({len(name)} chars)"
     return name
+
+def mgmt_tap_name(lab_id: str, node_id: int) -> str:
+    """Return the host TAP name for a QEMU node's OOB management NIC."""
+    instance_id = get_instance_id()
+    h = _lab_hash(lab_id, instance_id)
+    name = f"nve{h:04x}d{node_id}mt"
+    assert len(name) <= 14, f"mgmt_tap_name overflow: {name!r} ({len(name)} chars)"
+    return name
+
+
+def oob_glue_bridge_name(lab_id: str, node_id: int) -> str:
+    """Return the per-node isolated OOB glue bridge name."""
+    instance_id = get_instance_id()
+    h = _lab_hash(lab_id, instance_id)
+    name = f"nove{h:04x}m{node_id}"
+    assert len(name) <= 14, f"oob_glue_bridge_name overflow: {name!r} ({len(name)} chars)"
+    return name
+
+
+def oob_veth_host_name(lab_id: str, node_id: int) -> str:
+    """Return the host-side veth name for an isolated per-node OOB netns."""
+    instance_id = get_instance_id()
+    h = _lab_hash(lab_id, instance_id)
+    name = f"nve{h:04x}d{node_id}mh"
+    assert len(name) <= 14, f"oob_veth_host_name overflow: {name!r} ({len(name)} chars)"
+    return name
+
+
+def oob_veth_peer_name(lab_id: str, node_id: int) -> str:
+    """Return the netns-side veth name for an isolated per-node OOB netns."""
+    instance_id = get_instance_id()
+    h = _lab_hash(lab_id, instance_id)
+    name = f"nve{h:04x}d{node_id}mp"
+    assert len(name) <= 14, f"oob_veth_peer_name overflow: {name!r} ({len(name)} chars)"
+    return name
+
+
+def oob_netns_name(lab_id: str, node_id: int) -> str:
+    """Return the named network namespace for an isolated per-node OOB link."""
+    instance_id = get_instance_id()
+    h = _lab_hash(lab_id, instance_id)
+    return f"nve-{h:04x}-d{node_id}-oob"
+
+
+def _oob_lease_root() -> Path:
+    override = os.environ.get("NOVA_VE_OOB_LEASE_ROOT", "").strip()
+    return Path(override) if override else Path("/run/nova-ve/oob-leases")
+
+
+def oob_lease_path(lab_id: str, node_id: int) -> Path:
+    """Return the root-owned DHCP lease status path for ``(lab_id, node_id)``."""
+    return _oob_lease_root() / f"{oob_netns_name(lab_id, node_id)}.json"
+
+
+def read_oob_lease(lab_id: str, node_id: int) -> dict[str, Any] | None:
+    """Read and parse the node's OOB lease file without following symlinks."""
+    path = oob_lease_path(lab_id, node_id)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = fh.read(16385)
+    except OSError:
+        return None
+    if len(raw) > 16384:
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def mgmt_subnet_candidates(lab_id: str, count: int = 8) -> list[int]:
@@ -846,23 +928,86 @@ def console_proxy_log_id(lab_id: str, node_id: int, mode: str = "primary") -> st
     return hashlib.blake2s(identity.encode("utf-8"), digest_size=16).hexdigest()
 
 
-def console_proxy_start(node_pid: int, listen_port: int, target_port: int, *, log_id: str | None = None) -> int:
-    """Spawn the console TCP forwarder for a manual-veth Docker container.
-
-    Returns the daemonized proxy pid so the caller can persist it on the
-    runtime record and tear it down later via :func:`console_proxy_stop`.
-    Required because ``docker run --network=none -p`` does not bring up the
-    Docker userland proxy — there's no container IP to forward to — so the
-    advertised host port is unreachable until we splice in via setns.
-
-    Sandbox mode (#253): unreachable in practice (nodes never start), but
-    guarded anyway so a stray call gets a benign pid instead of an error.
-    """
+def oob_netns_setup(
+    ns: str,
+    bridge: str,
+    host_veth: str,
+    peer_veth: str,
+    watch_pid: int,
+    *,
+    host_cidr: str | None = None,
+    dhcp_client: bool = False,
+    dhcp_target: str | None = None,
+    mac: str | None = None,
+) -> int:
+    """Provision per-node OOB glue bridge, veth pair, netns, and IP/DHCP client."""
     if sandbox_mode():
         return 0
+    args = [ns, bridge, host_veth, peer_veth, str(int(watch_pid))]
+    if host_cidr is not None:
+        args.extend(["--host-cidr", str(host_cidr)])
+    if dhcp_client:
+        args.append("--dhcp-client")
+    if dhcp_target is not None:
+        args.extend(["--dhcp-target", str(dhcp_target)])
+    if mac is not None:
+        args.extend(["--mac", str(mac)])
+    proc = _invoke_helper("oob-netns-setup", *args)
+    text = (proc.stdout or "").strip()
+    if dhcp_client:
+        if not text.isdigit():
+            raise HostNetError(
+                f"oob-netns-setup did not return a dhcp pid: stdout={text!r} "
+                f"stderr={(proc.stderr or '').strip()!r}",
+                returncode=proc.returncode,
+                stderr=proc.stderr or "",
+            )
+        return int(text)
+    return int(text) if text.isdigit() else 0
+
+
+def oob_netns_cleanup(ns: str, bridge: str, host_veth: str) -> None:
+    """Stop OOB DHCP client and remove netns, veth, glue bridge, and lease state."""
+    if sandbox_mode():
+        return
+    _invoke_helper("oob-netns-cleanup", ns, bridge, host_veth)
+
+
+def console_proxy_start(
+    node_pid: int,
+    listen_port: int,
+    target_port: int,
+    *,
+    log_id: str | None = None,
+    protocol: str = "tcp",
+    target_ip: str | None = None,
+    bind_bridge: str | None = None,
+    watch_pid: int | None = None,
+    oob_netns: str | None = None,
+    lease_mode: bool = False,
+) -> int:
+    """Spawn the console TCP/UDP forwarder for a container, QEMU bridge/netns, or Dynamips."""
+    if sandbox_mode():
+        return 0
+    effective_target_ip = "127.0.0.1" if (target_ip is None and oob_netns is None) else target_ip
     args = [str(int(node_pid)), str(int(listen_port)), str(int(target_port))]
     if log_id is not None:
         args.extend(["--log-id", log_id])
+    if protocol != "tcp":
+        args.extend(["--proto", str(protocol)])
+    if oob_netns is not None:
+        if effective_target_ip is not None and effective_target_ip != "":
+            args.extend(["--target-ip", str(effective_target_ip)])
+    elif effective_target_ip is not None and effective_target_ip != "" and effective_target_ip != "127.0.0.1":
+        args.extend(["--target-ip", str(effective_target_ip)])
+    if bind_bridge is not None:
+        args.extend(["--bind-bridge", str(bind_bridge)])
+    if watch_pid is not None:
+        args.extend(["--watch-pid", str(int(watch_pid))])
+    if oob_netns is not None:
+        args.extend(["--netns", str(oob_netns)])
+    if lease_mode:
+        args.append("--lease-mode")
     proc = _invoke_helper("console-proxy-start", *args)
     text = (proc.stdout or "").strip()
     if not text.isdigit():
@@ -984,12 +1129,21 @@ def dnsmasq_start(bridge: str, gateway: str, dhcp_start: str, dhcp_end: str) -> 
     return int(text) if text.isdigit() else 0
 
 
-def dnsmasq_start_isolated(bridge: str, server: str, dhcp_start: str, dhcp_end: str) -> int:
+def dnsmasq_start_isolated(
+    bridge: str,
+    server: str,
+    dhcp_start: str,
+    dhcp_end: str,
+    *,
+    dhcp_hosts: list[tuple[str, str]] | None = None,
+) -> int:
     """Start DHCP for an isolated bridge: no router and no DNS option (#325)."""
-    proc = _invoke_helper("dnsmasq-start", bridge, server, dhcp_start, dhcp_end, "--no-router")
+    args = [bridge, server, dhcp_start, dhcp_end, "--no-router"]
+    for mac, ip_addr in dhcp_hosts or ():
+        args.extend(["--dhcp-host", f"{mac},{ip_addr}"])
+    proc = _invoke_helper("dnsmasq-start", *args)
     text = (proc.stdout or "").strip()
     return int(text) if text.isdigit() else 0
-
 
 def dnsmasq_stop(bridge: str) -> None:
     """Stop the per-NAT-Cloud dnsmasq instance for ``bridge``."""
@@ -1376,9 +1530,9 @@ import re as _re
 
 # Patterns that match nova-ve-owned kernel objects.
 # Bridges: nove<4-hex>n<network_id>
-_RE_BRIDGE = _re.compile(r"^nove[0-9a-f]{4}(n\d{1,5}|mg)$")
-# TAPs / veth host-ends: nve<4-hex>d<node_id>i<iface>[h|p]?
-_RE_NVE_IFACE = _re.compile(r"^nve[0-9a-f]{4}d\d{1,3}(i\d{1,2}[hp]?|mt[hp])$")
+_RE_BRIDGE = _re.compile(r"^nove([0-9a-f]{4})(n\d{1,5}|mg|m([1-9]\d{0,2}))$")
+_RE_NVE_IFACE = _re.compile(r"^nve([0-9a-f]{4})d([1-9]\d{0,2})(i\d{1,2}[hp]?|mt[hp]?|m[hp])$")
+_RE_OOB_NETNS = _re.compile(r"^nve-([0-9a-f]{4})-d([1-9]\d{0,2})-oob$")
 
 
 def _list_host_ifaces_prefixed(prefix: str) -> list[str]:
@@ -1395,7 +1549,6 @@ def _list_host_ifaces_prefixed(prefix: str) -> list[str]:
         return []
     names: list[str] = []
     for line in proc.stdout.splitlines():
-        # Format: "<index>: <name>[@<peer>]: <flags> ..."
         parts = line.split(":", 2)
         if len(parts) < 2:
             continue
@@ -1405,26 +1558,62 @@ def _list_host_ifaces_prefixed(prefix: str) -> list[str]:
     return names
 
 
+def _list_oob_netns() -> list[str]:
+    try:
+        proc = _run([_ip_bin(), "netns", "list"])
+    except FileNotFoundError:
+        return []
+    if proc.returncode != 0:
+        return []
+    names: list[str] = []
+    for line in proc.stdout.splitlines():
+        token = line.strip().split(None, 1)[0] if line.strip() else ""
+        if token and _RE_OOB_NETNS.fullmatch(token):
+            names.append(token)
+    return names
+
+
+def _oob_tuple_from_parts(h_hex: str, node_id: int) -> tuple[str, str, str]:
+    return (
+        f"nve-{h_hex}-d{node_id}-oob",
+        f"nove{h_hex}m{node_id}",
+        f"nve{h_hex}d{node_id}mh",
+    )
+
+
+def _cleanup_oob_tuple(h_hex: str, node_id: int) -> None:
+    ns, bridge, host_veth = _oob_tuple_from_parts(h_hex, node_id)
+    oob_netns_cleanup(ns, bridge, host_veth)
+
+
 def sweep_node_host_ifaces(lab_id: str, node_id: int) -> list[str]:
-    """Remove all host-side veth/TAP interfaces belonging to ``(lab_id, node_id)``.
-
-    Sweeps interfaces matching ``nve<hash>d<node_id>i*[h|p]?`` for the given
-    lab/node.  Best-effort: failures on individual interfaces are logged and
-    skipped so a single stuck interface does not block the rest.
-
-    Returns the list of interface names that were successfully deleted.
-    """
+    """Remove all host-side veth/TAP interfaces and isolated OOB netns for ``(lab_id, node_id)``."""
     try:
         instance_id = get_instance_id()
     except HostNetInstanceIdMissing:
         return []
-
     h = _lab_hash(lab_id, instance_id)
-    prefix = f"nve{h:04x}d{node_id}i"
+    h_hex = f"{h:04x}"
+    prefix = f"nve{h_hex}d{node_id}"
     candidates = _list_host_ifaces_prefixed(prefix)
+    node_re = _re.compile(rf"^nve{h_hex}d{node_id}(i\d{{1,2}}[hp]?|mt[hp]?|m[hp])$")
     removed: list[str] = []
+    oob_cleaned = False
     for name in candidates:
-        if not _RE_NVE_IFACE.match(name):
+        if not node_re.fullmatch(name):
+            continue
+        if name.endswith(("mh", "mp")):
+            if not oob_cleaned:
+                try:
+                    _cleanup_oob_tuple(h_hex, node_id)
+                    oob_cleaned = True
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "orphan-sweep: failed oob cleanup for lab=%s node=%s",
+                        lab_id, node_id, exc_info=True,
+                    )
+                    continue
+            removed.append(name)
             continue
         try:
             try_link_del(name)
@@ -1435,28 +1624,55 @@ def sweep_node_host_ifaces(lab_id: str, node_id: int) -> list[str]:
                 "orphan-sweep: failed to remove iface %s (lab=%s node=%s)",
                 name, lab_id, node_id, exc_info=True,
             )
+    if not oob_cleaned:
+        expected_ns, expected_br, _ = _oob_tuple_from_parts(h_hex, node_id)
+        has_ns = expected_ns in _list_oob_netns()
+        has_br = expected_br in _list_host_ifaces_prefixed(expected_br)
+        if has_ns or has_br:
+            try:
+                _cleanup_oob_tuple(h_hex, node_id)
+                if has_br:
+                    removed.append(expected_br)
+                if has_ns:
+                    removed.append(expected_ns)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "orphan-sweep: failed oob cleanup for lab=%s node=%s",
+                    lab_id, node_id, exc_info=True,
+                )
     return removed
 
 
 def sweep_lab_host_ifaces(lab_id: str) -> list[str]:
-    """Remove all host-side veth/TAP interfaces belonging to ``lab_id``.
-
-    Sweeps all ``nve<hash>*`` interfaces for the lab.  Called on lab stop.
-    Best-effort: individual failures are logged and skipped.
-
-    Returns the list of interface names that were successfully deleted.
-    """
+    """Remove all host-side veth/TAP interfaces and isolated OOB netns for ``lab_id``."""
     try:
         instance_id = get_instance_id()
     except HostNetInstanceIdMissing:
         return []
 
     h = _lab_hash(lab_id, instance_id)
-    prefix = f"nve{h:04x}"
+    h_hex = f"{h:04x}"
+    prefix = f"nve{h_hex}"
     candidates = _list_host_ifaces_prefixed(prefix)
     removed: list[str] = []
+    cleaned_oob_nodes: set[int] = set()
     for name in candidates:
-        if not _RE_NVE_IFACE.match(name):
+        m = _RE_NVE_IFACE.match(name)
+        if not m:
+            continue
+        if name.endswith(("mh", "mp")):
+            node_id = int(m.group(2))
+            if node_id not in cleaned_oob_nodes:
+                try:
+                    _cleanup_oob_tuple(h_hex, node_id)
+                    cleaned_oob_nodes.add(node_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "orphan-sweep: failed lab oob cleanup (lab=%s node=%s)",
+                        lab_id, node_id, exc_info=True,
+                    )
+                    continue
+            removed.append(name)
             continue
         try:
             try_link_del(name)
@@ -1467,26 +1683,44 @@ def sweep_lab_host_ifaces(lab_id: str) -> list[str]:
                 "orphan-sweep: failed to remove lab iface %s (lab=%s)",
                 name, lab_id, exc_info=True,
             )
+    for ns in _list_oob_netns():
+        m_ns = _RE_OOB_NETNS.fullmatch(ns)
+        if m_ns and m_ns.group(1) == h_hex:
+            node_id = int(m_ns.group(2))
+            if node_id not in cleaned_oob_nodes:
+                try:
+                    _cleanup_oob_tuple(h_hex, node_id)
+                    cleaned_oob_nodes.add(node_id)
+                    removed.append(ns)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "orphan-sweep: failed lab oob netns cleanup %s (lab=%s)",
+                        ns, lab_id, exc_info=True,
+                    )
+    for br in _list_host_ifaces_prefixed(f"nove{h_hex}m"):
+        m_br = _RE_BRIDGE.fullmatch(br)
+        if m_br and m_br.group(3):
+            node_id = int(m_br.group(3))
+            if node_id not in cleaned_oob_nodes:
+                try:
+                    _cleanup_oob_tuple(h_hex, node_id)
+                    cleaned_oob_nodes.add(node_id)
+                    removed.append(br)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "orphan-sweep: failed lab oob bridge cleanup %s (lab=%s)",
+                        br, lab_id, exc_info=True,
+                    )
     return removed
 
 
 def sweep_orphan_bridges(known_lab_ids: "set[str]") -> list[str]:
-    """Scan host bridges and delete any ``nove*`` bridge not owned by a known lab.
-
-    ``known_lab_ids`` is the set of lab IDs currently on disk.  Any ``nove*``
-    bridge whose hash prefix does not match any of those labs is an orphan
-    (left behind by a crashed backend or a deleted lab) and is removed.
-
-    Best-effort: individual failures are logged and skipped.
-
-    Returns the list of bridge names that were successfully deleted.
-    """
+    """Scan host bridges and delete any ``nove*`` bridge not owned by a known lab."""
     try:
         instance_id = get_instance_id()
     except HostNetInstanceIdMissing:
         return []
 
-    # Build a set of known 4-hex hash prefixes from known labs.
     known_hashes: set[str] = set()
     for lab_id in known_lab_ids:
         h = _lab_hash(lab_id, instance_id)
@@ -1495,20 +1729,20 @@ def sweep_orphan_bridges(known_lab_ids: "set[str]") -> list[str]:
     candidates = _list_host_ifaces_prefixed("nove")
     removed: list[str] = []
     for name in candidates:
-        if not _RE_BRIDGE.match(name):
+        m = _RE_BRIDGE.match(name)
+        if not m:
             continue
-        # Extract the 4-hex portion after "nove"
-        bridge_hash = name[4:8]
+        bridge_hash = m.group(1)
         if bridge_hash in known_hashes:
             continue
         if is_overlay_bridge(name) or cluster_claim(name) is not None:
-            # Named by the controller, so this host's lab hashes say nothing
-            # about it; only an explicit overlay removal deletes it (#436).
             continue
-        # Orphan — no live lab owns this bridge.
         logger.warning("orphan-sweep: found orphan bridge %s (no matching lab)", name)
         try:
-            try_bridge_del(name)
+            if m.group(3):
+                _cleanup_oob_tuple(bridge_hash, int(m.group(3)))
+            else:
+                try_bridge_del(name)
             removed.append(name)
             logger.info("orphan-sweep: deleted orphan bridge %s", name)
         except Exception:  # noqa: BLE001
@@ -1519,13 +1753,7 @@ def sweep_orphan_bridges(known_lab_ids: "set[str]") -> list[str]:
 
 
 def sweep_orphan_ifaces(known_lab_ids: "set[str]") -> list[str]:
-    """Scan host interfaces and delete any ``nve*`` iface not owned by a known lab.
-
-    Mirrors :func:`sweep_orphan_bridges` for TAP/veth host-ends.
-    Best-effort: individual failures are logged and skipped.
-
-    Returns the list of interface names that were successfully deleted.
-    """
+    """Scan host interfaces and delete any ``nve*`` iface not owned by a known lab."""
     try:
         instance_id = get_instance_id()
     except HostNetInstanceIdMissing:
@@ -1538,19 +1766,60 @@ def sweep_orphan_ifaces(known_lab_ids: "set[str]") -> list[str]:
 
     candidates = _list_host_ifaces_prefixed("nve")
     removed: list[str] = []
+    cleaned_oob: set[tuple[str, int]] = set()
     for name in candidates:
-        if not _RE_NVE_IFACE.match(name):
+        m = _RE_NVE_IFACE.match(name)
+        if not m:
             continue
-        iface_hash = name[3:7]
+        iface_hash = m.group(1)
         if iface_hash in known_hashes:
             continue
         logger.warning("orphan-sweep: found orphan iface %s (no matching lab)", name)
         try:
-            try_link_del(name)
+            if name.endswith(("mh", "mp")):
+                key = (iface_hash, int(m.group(2)))
+                if key not in cleaned_oob:
+                    _cleanup_oob_tuple(*key)
+                    cleaned_oob.add(key)
+            else:
+                try_link_del(name)
             removed.append(name)
             logger.info("orphan-sweep: deleted orphan iface %s", name)
         except Exception:  # noqa: BLE001
             logger.warning(
                 "orphan-sweep: failed to delete orphan iface %s", name, exc_info=True,
+            )
+    return removed
+
+
+def sweep_orphan_oob_netns(known_lab_ids: "set[str]") -> list[str]:
+    """Scan named ``nve-<h>-d<node>-oob`` netns and remove any not owned by a known lab."""
+    if sandbox_mode():
+        return []
+    try:
+        instance_id = get_instance_id()
+    except HostNetInstanceIdMissing:
+        return []
+    known_hashes: set[str] = set()
+    for lab_id in known_lab_ids:
+        h = _lab_hash(lab_id, instance_id)
+        known_hashes.add(f"{h:04x}")
+
+    removed: list[str] = []
+    for ns in _list_oob_netns():
+        m = _RE_OOB_NETNS.fullmatch(ns)
+        if not m:
+            continue
+        ns_hash = m.group(1)
+        if ns_hash in known_hashes:
+            continue
+        logger.warning("orphan-sweep: found orphan oob netns %s (no matching lab)", ns)
+        try:
+            _cleanup_oob_tuple(ns_hash, int(m.group(2)))
+            removed.append(ns)
+            logger.info("orphan-sweep: deleted orphan oob netns %s", ns)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "orphan-sweep: failed to delete orphan oob netns %s", ns, exc_info=True,
             )
     return removed
