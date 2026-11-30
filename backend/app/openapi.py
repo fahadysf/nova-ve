@@ -199,7 +199,8 @@ OPENAPI_TAGS: list[Dict[str, Any]] = [
             "administrators): list, view, create, replace, delete, import and "
             "export definitions, and download or remove definition files that "
             "failed validation. Per lab (`/api/labs/{lab_path}/...`): the "
-            "snippets a node's attached console may run, a command preview, "
+            "snippets a node's attached console may run (`show_all` widens that "
+            "to every snippet for the console), a command preview, "
             "starting and cancelling a run, run history and capture downloads."
         ),
     },

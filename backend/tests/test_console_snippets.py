@@ -135,10 +135,14 @@ class FakeLibrary:
     """Stands in for ``SnippetLibraryService().load()``."""
 
     def __init__(self, *definitions):
-        self.definitions = {item.id: item for item in definitions}
+        self.items = {item.id: item for item in definitions}
+
+    @property
+    def definitions(self):
+        return tuple(SimpleNamespace(definition=item) for item in self.items.values())
 
     def find(self, snippet_id):
-        item = self.definitions.get(snippet_id)
+        item = self.items.get(snippet_id)
         return SimpleNamespace(definition=item) if item is not None else None
 
 
@@ -816,7 +820,7 @@ async def test_cut_off_response_is_a_failure_and_never_published(lab_file, monke
 @pytest.mark.asyncio
 async def test_command_error_fails_the_step_with_the_device_message(harness, monkeypatch):
     await harness.press_return()
-    harness.service._library.definitions["broken"] = definition(BROKEN)
+    harness.service._library.items["broken"] = definition(BROKEN)
     allow(monkeypatch, "ios-running-config", "broken")
     record = await harness.run("broken")
     assert record["status"] == "failed" and record["reason"] == "command_error"
@@ -1200,6 +1204,123 @@ async def test_eligibility_is_resolved_from_template_image_and_console(harness, 
 
 
 # ---------------------------------------------------------------------------
+# Show all: the explicit override of template allowlist and image match (#463)
+# ---------------------------------------------------------------------------
+
+
+def clock(snippet_id, *, console="primary", extra=""):
+    return definition(f"""
+version: 1
+id: {snippet_id}
+name: Clock {snippet_id}
+console: {console}
+{extra}
+{PROFILE}
+steps:
+  - command: show clock
+    capture: clock
+""")
+
+
+@pytest.mark.asyncio
+async def test_show_all_lists_every_definition_for_the_console_and_says_why_it_is_out_of_scope(
+    harness, monkeypatch
+):
+    await harness.press_return()
+    service, data = harness.service, harness.lab_data
+    service._library = FakeLibrary(
+        definition(RUNNING), clock("any-clock"), clock("eos-clock", extra="images: ['veos*']"),
+        clock("aux-clock", console="second"),
+    )
+    common = dict(lab_file=harness.lab_file, lab_id=LAB_ID, lab_data=data, node_id=NODE_ID,
+                  console="primary", username="admin", recorder=harness.recorder)
+
+    def listed(**options):
+        return [(item["id"], item["out_of_scope"]) for item in service.eligible(**common, **options)["snippets"]]
+
+    allow(monkeypatch, "ios-running-config")
+    assert listed() == [("ios-running-config", [])]
+    # Everything written for this console, never the second console's.
+    assert listed(show_all=True) == [
+        ("ios-running-config", []), ("any-clock", ["template"]), ("eos-clock", ["template", "image"]),
+    ]
+
+    data["nodes"][str(NODE_ID)]["image"] = "i86bi_linux-l3"
+    assert listed() == [] and service.eligible(**common)["reason"] == "no_snippets"
+    everything = service.eligible(**common, show_all=True)
+    assert everything["reason"] is None and everything["console_attached"] is True
+    assert listed(show_all=True) == [
+        ("ios-running-config", ["image"]), ("any-clock", ["template"]), ("eos-clock", ["template", "image"]),
+    ]
+    # What is in scope comes first, whatever the allowlist order says.
+    allow(monkeypatch, "ios-running-config", "any-clock")
+    assert listed(show_all=True) == [
+        ("any-clock", []), ("ios-running-config", ["image"]), ("eos-clock", ["template", "image"]),
+    ]
+
+    def preview(snippet_id, **options):
+        found = service.definitions().find(snippet_id)
+        return service.preview(
+            lab_data=data, node_id=NODE_ID, console="primary", snippet_id=snippet_id,
+            revision=found.definition.revision if found else "missing", variables={}, **options,
+        )
+
+    with pytest.raises(cs.SnippetStartError) as refused:
+        preview("ios-running-config")
+    assert refused.value.reason == "snippet_ineligible"
+    plan = preview("ios-running-config", show_all=True)
+    assert plan["out_of_scope"] == ["image"] and plan["steps"][-1]["command"] == "show running-config"
+    assert preview("any-clock", show_all=True)["out_of_scope"] == []
+    # The override never reaches past the console role or the library.
+    for snippet_id, message in (("aux-clock", "second console"), ("gone", "not in the library")):
+        with pytest.raises(cs.SnippetStartError) as refused:
+            preview(snippet_id, show_all=True)
+        assert refused.value.reason == "snippet_ineligible" and message in refused.value.message
+    # Nor past the instance switch.
+    monkeypatch.setenv("CONSOLE_SNIPPETS_ENABLED", "false")
+    get_settings.cache_clear()
+    disabled = service.eligible(**common, show_all=True)
+    assert disabled == {**disabled, "reason": "feature_disabled", "snippets": []}
+    for refused_call in (lambda: preview("any-clock", show_all=True), lambda: harness.start(show_all=True)):
+        with pytest.raises(cs.SnippetStartError) as refused:
+            refused_call()
+        assert refused.value.reason == "feature_disabled"
+    get_settings.cache_clear()
+    assert harness.node.commands == [""]
+
+
+@pytest.mark.asyncio
+async def test_show_all_runs_an_image_mismatched_snippet_with_every_console_check_intact(harness):
+    await harness.press_return()
+    harness.lab_data["nodes"][str(NODE_ID)]["image"] = "i86bi_linux-l3"
+    for overrides, reason in (
+        ({}, "no_snippets"),
+        ({"show_all": True, "revision": "0" * 16}, "stale_revision"),
+        ({"show_all": True, "console_session": "f" * 8}, "console_replaced"),
+        ({"show_all": True, "runtime_generation": "f" * 16}, "runtime_changed"),
+    ):
+        with pytest.raises(cs.SnippetStartError) as refused:
+            harness.start(**overrides)
+        assert refused.value.reason == reason
+    assert harness.node.commands == [""]
+
+    record = await harness.run(show_all=True)
+    assert record["status"] == "succeeded", record
+    assert record["out_of_scope"] == ["image"]
+    assert harness.artifact(record) == EXPECTED_CONFIG
+
+    # A half-typed line is still never submitted.
+    await asyncio.sleep(0.16)
+    await harness.browser.type("reload")
+    await asyncio.sleep(0.16)
+    sent = list(harness.node.commands)
+    with pytest.raises(cs.SnippetStartError) as refused:
+        harness.start(show_all=True)
+    assert refused.value.reason == "console_not_idle"
+    assert harness.node.commands == sent
+
+
+# ---------------------------------------------------------------------------
 # Durable history
 # ---------------------------------------------------------------------------
 
@@ -1416,7 +1537,7 @@ async def test_the_library_is_read_again_for_every_operation(harness, monkeypatc
     before = live.find("ios-running-config").definition.revision
 
     # Edited: the revision moves, so a start that still holds the old one is stale.
-    live.definitions["ios-running-config"] = definition(RUNNING.replace("name: Running configuration", "name: Running config"))
+    live.items["ios-running-config"] = definition(RUNNING.replace("name: Running configuration", "name: Running config"))
     assert service.definitions().find("ios-running-config").definition.revision != before
     with pytest.raises(cs.SnippetStartError) as refused:
         harness.start(revision=before)
@@ -1425,7 +1546,7 @@ async def test_the_library_is_read_again_for_every_operation(harness, monkeypatc
     assert record["status"] == "succeeded" and record["snippet_name"] == "Running config"
 
     # Deleted: no longer offered, and starting it by id is refused.
-    del live.definitions["ios-running-config"]
+    del live.items["ios-running-config"]
     await asyncio.sleep(0.16)
     listed = service.eligible(
         lab_file=harness.lab_file, lab_id=LAB_ID, lab_data=harness.lab_data, node_id=NODE_ID,

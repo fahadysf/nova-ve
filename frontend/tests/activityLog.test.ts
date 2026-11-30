@@ -421,6 +421,10 @@ describe('activityPredicate (#297)', () => {
     expect(activityPredicate(entry({ event: 'snippet.cancel', category: 'snippet', action: 'cancel', detail: {} }))).toBe(
       'cancelled a snippet on R1 in lab Lab'
     );
+    // #463: a run that overrode normal applicability says so.
+    expect(activityPredicate(entry({ event: 'snippet.run', category: 'snippet', action: 'run', detail: { snippet_id: 'ios-running-config', out_of_scope: ['template', 'image'] } }))).toBe(
+      'ran snippet ios-running-config on R1 in lab Lab, outside its normal applicability (template, image)'
+    );
     // A name that is already the id is not said twice.
     expect(
       activityPredicate(op('snippet.create', { target_type: 'snippet', target_id: 'iosv-backup', target_name: 'iosv-backup' }))

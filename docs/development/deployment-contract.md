@@ -144,7 +144,7 @@ installation are listed in [Multi-host clusters](cluster.md).
 | `NOVA_VE_KSM_PAGES_TO_SCAN` | `1250` | positive int | KSM scanner pages per wake (see below). |
 | `NOVA_VE_KSM_SLEEP_MS` | `10` | positive int | KSM scanner sleep between wakes, in milliseconds (see below). |
 | `NOVA_VE_KSM_RUN` | `1` | `0` or `1` | Master KSM switch (see below). |
-| `NOVA_VE_CONSOLE_SNIPPETS_ENABLED` | `true` | `true` or `false` | Instance switch for console snippets (#429). Templates still opt in one by one with their `console_snippets` allowlist, and every run needs the caller's own attached built-in console at an idle prompt. `false` lists no snippet as eligible and refuses every start; the definition library stays manageable. |
+| `NOVA_VE_CONSOLE_SNIPPETS_ENABLED` | `true` | `true` or `false` | Instance switch for console snippets (#429). A template's `console_snippets` allowlist sets what its nodes offer by default; an operator can reach any other definition with the picker's **Show all** (#463). Every run needs the caller's own attached built-in console at an idle prompt. While enabled, built-in telnet consoles go through the console relay even with recordings disabled. `false` lists no snippet as eligible and refuses every start; the definition library stays manageable. |
 | `USER_SNIPPETS_DIR` | `/var/lib/nova-ve/snippets` | absolute path, outside both template directories | Custom console snippet definitions, one `<id>.yml` each, written owner-only by the library endpoints (#429). Must not sit inside `TEMPLATES_DIR` or `USER_TEMPLATES_DIR`, which the template walker reads recursively. |
 | `NOVA_VE_RECORDINGS_RETENTION_DAYS` | `0` | whole number | Also expires saved console snippet runs with their recordings (#429). |
 

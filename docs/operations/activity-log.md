@@ -41,7 +41,7 @@ A console handed to an external or native client (the `telnet://`, `vnc://` and 
 - **Layout.** Node positions, port positions and link styling do not affect what a lab does.
 - **Automatic housekeeping.** The bridge reconciliation the canvas runs when a lab opens, and re-computing an image's checksum, change nothing a user did.
 - **Reading.** Opening or downloading a recording is not recorded. Viewing or downloading a snippet run's captures is not recorded either.
-- **Console content.** A snippet run is recorded with its snippet, revision, node, status and counts only. The commands it sent, the values the user entered and the output it captured never reach the activity log — they stay with the run, where the same people who may see the run may see them.
+- **Console content.** A snippet run is recorded with its snippet, revision, node, status and counts only (and, for a run outside the node's normal applicability, why it was outside). The commands it sent, the values the user entered and the output it captured never reach the activity log — they stay with the run, where the same people who may see the run may see them.
 
 ### Limits worth knowing
 

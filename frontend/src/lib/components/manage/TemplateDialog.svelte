@@ -10,6 +10,7 @@
   import {
     orderSnippetAllowlist,
     sameSnippetSet,
+    savedSnippetsFirst,
     templateSnippetOptions
   } from '$lib/services/consoleSnippetUi';
   import type {
@@ -92,6 +93,8 @@
     ? null
     : validateNaming(draft.namingMode, draft.format, draft.explicit);
   $: snippetOptions = templateSnippetOptions(snippetLibrary, template.console_snippets ?? []);
+  // Display order only: a changed allowlist is still sent in library order.
+  $: listedSnippets = savedSnippetsFirst(snippetOptions, template.console_snippets ?? []);
   // The allowlist order is passed in, not read inside buildEdit, so Svelte
   // orders this statement after ``snippetOptions``.
   $: edit = buildEdit(template, draft, extraChanges, snippetOptions.map((option) => option.id));
@@ -415,14 +418,19 @@
             </div>
           </section>
 
-          <!-- #429: snippet allowlist. Applicability is resolved on the server
-               from exactly this list; a template with nothing checked keeps
-               console snippets disabled on its nodes. -->
+          <!-- #429: snippet allowlist. The server offers exactly this list on the
+               template's nodes; any other definition is reached only through the
+               console picker's explicit Show all (#463). -->
           <section class="space-y-2 border-t border-gray-800 pt-4" aria-labelledby="template-snippets-title">
-            <h3 id="template-snippets-title" class="text-sm font-semibold text-gray-100">Console snippets</h3>
+            <div class="flex items-baseline justify-between gap-2">
+              <h3 id="template-snippets-title" class="text-sm font-semibold text-gray-100">Console snippets</h3>
+              {#if snippetOptions.length}
+                <span class="text-[11px] text-gray-500" data-testid="template-snippets-count">{draft.console_snippets.length} selected</span>
+              {/if}
+            </div>
             <p id="template-snippets-help" class="text-xs leading-relaxed text-gray-400" data-testid="template-snippets-help">
-              A snippet can run on a node only when its template allows it. Check the snippets this template permits on its text consoles.
-              Leave everything unchecked to keep them disabled.
+              Check the snippets to offer on the text consoles of this template's nodes. Operators can run any other
+              snippet by turning on <strong>Show all</strong> in the console's snippet picker.
             </p>
             {#if snippetLibraryState === 'loading' && !snippetLibrary}
               <p role="status" class="text-xs text-gray-400" data-testid="template-snippets-loading">Loading snippets…</p>
@@ -435,24 +443,23 @@
                 <button type="button" class="ml-1 underline hover:text-white" on:click={loadSnippetLibrary} data-testid="template-snippets-retry">Try again</button>
               </p>
             {/if}
-            {#if snippetOptions.length}
+            {#if listedSnippets.length}
               <div role="group" aria-label="Allowed snippets" aria-describedby="template-snippets-help"
-                class="grid gap-1.5 sm:grid-cols-2" data-testid="template-snippets">
-                {#each snippetOptions as option (option.id)}
-                  <label class="flex cursor-pointer items-start gap-2 text-xs text-gray-300">
+                class="max-h-40 overflow-y-auto rounded-lg border border-gray-700 bg-gray-950 py-1" data-testid="template-snippets">
+                {#each listedSnippets as option (option.id)}
+                  <label class="flex cursor-pointer items-center gap-2 px-3 py-1 text-xs text-gray-200 hover:bg-gray-800"
+                    title={[option.id, option.detail].filter(Boolean).join(' · ')}>
                     <input
                       type="checkbox"
-                      class="mt-0.5 accent-blue-500"
+                      class="shrink-0 accent-blue-500"
                       checked={draft.console_snippets.includes(option.id)}
                       on:change={() => toggleSnippet(option.id)}
                       data-testid={`template-snippet-${option.id}`}
                     />
-                    <span class="min-w-0">
-                      <span class="block truncate text-gray-200">{option.label}</span>
-                      <span class="block truncate text-[11px] text-gray-500">
-                        {option.id}{#if option.detail}{' · '}{option.detail}{/if}{#if snippetLibrary && option.missing}{' · not in library'}{/if}
-                      </span>
-                    </span>
+                    <span class="min-w-0 flex-1 truncate">{option.label}</span>
+                    {#if option.note}
+                      <span class="shrink-0 text-[11px] text-gray-500">{option.note}</span>
+                    {/if}
                   </label>
                 {/each}
               </div>

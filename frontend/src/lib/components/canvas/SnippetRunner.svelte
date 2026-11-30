@@ -8,6 +8,10 @@
   commands while the values are edited, then starts the run on the caller's
   own attached console and follows it to the end.
 
+  Show all (#463) is the operator's explicit override: the list then includes
+  every definition written for this console, each one outside the node's
+  template or image marked, and only such a choice sends the override.
+
   The dialog stays open, and the console stays reserved for the snippet, until
   the run is over or cancelled, so the one control that can stop it is always
   in reach. Readiness of that exact console is always on screen: the Run
@@ -32,9 +36,13 @@
     deriveSnippetForm,
     describePreviewFailure,
     describeStartFailure,
+    isOutOfScope,
     runnerStepStates,
+    snippetChoiceLabel,
     snippetInputDefaults,
+    snippetListOffered,
     snippetReadiness,
+    snippetScopeProblems,
     type SnippetReadiness,
     type SnippetReadinessTone
   } from '$lib/services/consoleSnippetUi';
@@ -109,6 +117,9 @@
   let attachPolls = 0;
   let busyPolls = 0;
   let readinessTimer: ReturnType<typeof setTimeout> | null = null;
+  // The Show all checkbox, and the mode of the list that is on screen.
+  let showAll = false;
+  let listedAll = false;
 
   // The chosen definition and its values.
   let selectedId = '';
@@ -136,9 +147,11 @@
   $: form = deriveSnippetForm(snippet, inputs);
   let readiness: SnippetReadiness | null = null;
   $: readiness = eligibility
-    ? snippetReadiness(eligibility, { attach: attachPolls < ATTACH_POLL_LIMIT, busy: busyPolls < BUSY_POLL_LIMIT })
+    ? snippetReadiness(eligibility, { attach: attachPolls < ATTACH_POLL_LIMIT, busy: busyPolls < BUSY_POLL_LIMIT }, listedAll)
     : null;
-  $: canRun = readiness !== null && readiness.ready && snippet !== null && form.valid;
+  // Nothing starts while the list on screen is not the one the checkbox asks for.
+  $: switching = showAll !== listedAll;
+  $: canRun = !switching && readiness !== null && readiness.ready && snippet !== null && form.valid;
   $: stepStates = run ? runnerStepStates(run) : [];
 
   function messageOf(error: unknown, fallback: string): string {
@@ -159,10 +172,15 @@
     const request = new AbortController();
     eligibilityRequest = request;
     if (!quiet) eligibilityLoading = true;
+    const everything = showAll;
     try {
-      const data = await loadEligibleSnippets(labId, nodeId, consoleRole, { signal: request.signal, attachment });
+      const data = await loadEligibleSnippets(labId, nodeId, consoleRole, {
+        signal: request.signal,
+        attachment,
+        ...(everything ? { showAll: true } : {})
+      });
       if (request.signal.aborted || destroyed) return;
-      adoptEligibility(data);
+      adoptEligibility(data, everything);
     } catch (error) {
       if (request.signal.aborted || destroyed) return;
       eligibilityError = messageOf(error, 'Could not check what this console can run.');
@@ -171,8 +189,9 @@
     }
   }
 
-  function adoptEligibility(data: EligibleSnippets) {
+  function adoptEligibility(data: EligibleSnippets, everything: boolean) {
     eligibility = data;
+    listedAll = everything;
     eligibilityError = '';
     const snippets = data.snippets ?? [];
     if (snippets.some((entry) => entry.id === selectedId)) {
@@ -183,8 +202,8 @@
         schedulePreview(0);
       }
     } else {
-      // One eligible snippet needs no choice; several wait for a deliberate one.
-      selectSnippet(snippets.length === 1 ? snippets[0].id : '');
+      // One snippet in scope needs no choice; anything else waits for a deliberate one.
+      selectSnippet(snippets.length === 1 && !isOutOfScope(snippets[0]) ? snippets[0].id : '');
     }
     syncReadinessPolling();
     if (snippets.length) {
@@ -203,7 +222,7 @@
   function syncReadinessPolling() {
     stopReadinessPolling();
     if (destroyed || !eligibility || run || starting) return;
-    const state = snippetReadiness(eligibility, { attach: attachPolls < ATTACH_POLL_LIMIT, busy: busyPolls < BUSY_POLL_LIMIT });
+    const state = snippetReadiness(eligibility, { attach: attachPolls < ATTACH_POLL_LIMIT, busy: busyPolls < BUSY_POLL_LIMIT }, listedAll);
     if (!state.polling) return;
     const busy = state.tone === 'busy';
     if (busy) busyPolls += 1;
@@ -218,11 +237,25 @@
     void loadEligibility();
   }
 
+  function setShowAll(value: boolean) {
+    showAll = value;
+    // Narrowing takes an out-of-scope choice off the form at once.
+    if (!value && isOutOfScope(snippet)) selectSnippet('');
+    startError = '';
+    stopReadinessPolling();
+    attachPolls = 0;
+    busyPolls = 0;
+    void loadEligibility({ quiet: true });
+  }
+
   // -------------------------------------------------------------------------
   // Snippet choice, variables and preview
   // -------------------------------------------------------------------------
 
   function selectSnippet(id: string) {
+    // An answer still on its way belongs to the previous choice.
+    previewRequest?.abort();
+    previewLoading = false;
     selectedId = id;
     inputs = snippetInputDefaults(definitionById(id)?.variables ?? []);
     preview = null;
@@ -272,7 +305,12 @@
         labId,
         nodeId,
         definition.id,
-        { variables: state.values, revision: definition.revision, console: consoleRole },
+        {
+          variables: state.values,
+          revision: definition.revision,
+          console: consoleRole,
+          ...(isOutOfScope(definition) ? { show_all: true } : {})
+        },
         request.signal
       );
       if (request.signal.aborted || destroyed) return;
@@ -298,7 +336,7 @@
   async function startRun() {
     const definition = snippet;
     const state = deriveSnippetForm(definition, inputs);
-    if (starting || run || !definition || !state.valid || !readiness?.ready || !eligibility) return;
+    if (starting || run || switching || !definition || !state.valid || !readiness?.ready || !eligibility) return;
     starting = true;
     startError = '';
     serverField = '';
@@ -309,7 +347,8 @@
         revision: definition.revision,
         console: consoleRole,
         console_session: eligibility.console_session as string,
-        runtime_generation: eligibility.runtime_generation as string
+        runtime_generation: eligibility.runtime_generation as string,
+        ...(isOutOfScope(definition) ? { show_all: true } : {})
       });
       if (destroyed) return;
       runPollFailures = 0;
@@ -474,6 +513,10 @@
               {snippetStatusLabel(run.status)}
             </span>
           {/if}
+          {#if run.out_of_scope?.length}
+            <span class="rounded border border-amber-500/40 px-1.5 py-0.5 text-[11px] font-medium text-amber-300"
+              data-testid="snippet-runner-out-of-scope">Out of scope</span>
+          {/if}
         </div>
 
         {#if Object.keys(run.variables).length}
@@ -606,7 +649,8 @@
                 <span class={`mt-1 h-2 w-2 shrink-0 rounded-full ${dotClass[readiness.tone]}`} aria-hidden="true"></span>
                 <div class="min-w-0 flex-1">
                   <p class="text-gray-100">{readiness.text}</p>
-                  {#if readiness.hint}
+                  <!-- An empty list's hint is out of date while its replacement is pending. -->
+                  {#if readiness.hint && !(switching && readiness.tone === 'blocked')}
                     <p class="mt-0.5 text-gray-300">{readiness.hint}</p>
                   {/if}
                 </div>
@@ -616,16 +660,41 @@
               </div>
             {/if}
 
+            {#if snippetListOffered(eligibility)}
+              <label class="flex flex-wrap items-center gap-x-2 text-xs text-gray-200">
+                <input type="checkbox" class="accent-blue-500" checked={showAll} disabled={starting}
+                  on:change={(event) => setShowAll(event.currentTarget.checked)}
+                  aria-describedby="snippet-show-all-help" data-testid="snippet-show-all" />
+                <span class="font-medium">Show all</span>
+                <span id="snippet-show-all-help" class="text-[11px] text-gray-500" aria-live="polite">
+                  {switching && !eligibilityError ? 'Updating the list…' : 'Include snippets outside this node’s template or image'}
+                </span>
+              </label>
+            {/if}
+
             {#if readiness && readiness.tone !== 'blocked'}
               <div class="space-y-1">
                 <label for="snippet-select" class="text-xs font-medium text-gray-200">Snippet</label>
                 <select id="snippet-select" bind:this={snippetSelect} class={selectClass} value={selectedId}
+                  disabled={switching}
                   on:change={(event) => selectSnippet(event.currentTarget.value)} data-testid="snippet-select">
                   <option value="" disabled>Select a snippet</option>
                   {#each eligibility.snippets as entry (entry.id)}
-                    <option value={entry.id}>{entry.name}</option>
+                    <option value={entry.id}>{snippetChoiceLabel(entry, eligibility.snippets)}</option>
                   {/each}
                 </select>
+                {#if snippet && isOutOfScope(snippet)}
+                  <div role="status" class="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
+                    data-testid="snippet-scope-warning">
+                    <p class="font-medium text-amber-300">Outside this node’s normal applicability</p>
+                    <ul class="mt-0.5 list-disc pl-4 text-gray-200">
+                      {#each snippetScopeProblems(snippet) as problem (problem)}
+                        <li>{problem}</li>
+                      {/each}
+                    </ul>
+                    <p class="mt-0.5 text-gray-300">Check the preview first: this device may respond differently.</p>
+                  </div>
+                {/if}
                 {#if snippet}
                   {#if snippet.description}
                     <p class="text-xs leading-relaxed text-gray-400">{snippet.description}</p>

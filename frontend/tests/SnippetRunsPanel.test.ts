@@ -536,3 +536,19 @@ describe('SnippetRunsPanel (#429)', () => {
     expect(third.onClose).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('SnippetRunsPanel out-of-scope runs (#463)', () => {
+  it('marks a run that overrode normal applicability, and no other', async () => {
+    const overridden = run({ out_of_scope: ['image'] });
+    listSnippetRuns.mockResolvedValue([overridden, RUN_C]);
+    loadSnippetRun.mockImplementation(async (_lab: string, id: string) => (id === overridden.id ? overridden : RUN_C));
+    renderPanel();
+    await waitFor(() => expect(entryIds()).toHaveLength(2));
+
+    await fireEvent.click(entryOf(overridden.id));
+    expect(await screen.findByTestId('snippet-run-out-of-scope')).toHaveTextContent('Out of scope');
+
+    await fireEvent.click(entryOf(RUN_C.id));
+    await waitFor(() => expect(screen.queryByTestId('snippet-run-out-of-scope')).toBeNull());
+  });
+});

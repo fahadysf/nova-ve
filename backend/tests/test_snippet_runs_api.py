@@ -191,7 +191,7 @@ async def test_preview_resolves_variables_without_touching_the_console(harness, 
         bad_variables = await http.post(f"{NODE}/ios-running-config/preview", json={"revision": revision, "variables": {"nope": 1}})
         not_an_object = await http.post(f"{NODE}/ios-running-config/preview", json={"revision": revision, "variables": 5})
     assert preview.json()["data"] == {
-        "id": "ios-running-config", "revision": revision,
+        "id": "ios-running-config", "revision": revision, "out_of_scope": [],
         "steps": [
             {"index": 0, "kind": "command", "command": "end", "seconds": None, "capture": None, "when_mode": "config"},
             {"index": 1, "kind": "command", "command": "terminal length 0", "seconds": None, "capture": None, "when_mode": None},
@@ -234,7 +234,43 @@ async def test_start_returns_the_run_and_the_outcome_is_readable(harness, monkey
     assert started_event.actor == "admin" and started_event.detail["run_id"] == run["id"]
     assert started_event.detail["console_mode"] == "primary" and started_event.detail["step_count"] == 3
     assert started_event.target_name == "r1" and started_event.lab_name == "Test Lab"
+    assert run["out_of_scope"] == [] and "out_of_scope" not in started_event.detail
     assert "show running-config" not in json.dumps(vars(started_event), default=str)
+
+
+@pytest.mark.asyncio
+async def test_show_all_discovers_previews_and_runs_an_image_mismatched_snippet(harness, monkeypatch, audit_events):
+    override_user(monkeypatch)
+    install(monkeypatch, harness)
+    lab = json.loads(harness.lab_file.read_text())
+    lab["nodes"][str(NODE_ID)]["image"] = "i86bi_linux-l3"
+    harness.lab_file.write_text(json.dumps(lab))
+    body = start_body(harness)
+    preview_url, runs_url = f"{NODE}/ios-running-config/preview", f"{NODE}/ios-running-config/runs"
+    async with client() as http:
+        filtered = (await http.get(f"{NODE}?console=primary&attachment={NONCE}")).json()["data"]
+        everything = (await http.get(f"{NODE}?console=primary&attachment={NONCE}&show_all=true")).json()["data"]
+        hidden = await http.post(preview_url, json=body)
+        shown = await http.post(preview_url, json={**body, "show_all": True})
+        loose = await http.post(preview_url, json={**body, "show_all": "yes"})
+        refused = await http.post(runs_url, json=body)
+        started = await http.post(runs_url, json={**body, "show_all": True})
+        assert started.json()["code"] == 200, started.text
+        run_id = started.json()["data"]["id"]
+        assert await until(lambda: not harness.service.is_active(run_id))
+        final = (await http.get(f"{RUNS}/{run_id}")).json()["data"]
+
+    assert filtered["snippets"] == [] and filtered["reason"] == "no_snippets"
+    assert everything["reason"] is None and everything["console_session"] == harness.session.session_id
+    assert [(item["id"], item["out_of_scope"]) for item in everything["snippets"]] == [("ios-running-config", ["image"])]
+    assert hidden.json()["code"] == 404 and hidden.json()["data"] == {"reason": "snippet_ineligible"}
+    assert shown.json()["data"]["out_of_scope"] == ["image"]
+    assert loose.status_code == 422  # the override is an explicit boolean
+    assert refused.json()["data"] == {"reason": "no_snippets"}
+    assert final["status"] == "succeeded" and final["out_of_scope"] == ["image"]
+    assert harness.node.commands.count("show running-config") == 1
+    started_events = [event for event in audit_events if event.event == "snippet.run"]
+    assert [event.detail["out_of_scope"] for event in started_events] == [["image"]]
 
 
 @pytest.mark.asyncio
@@ -553,7 +589,7 @@ async def test_an_interrupted_run_reports_its_unconfirmed_dispatches_as_unknown(
 
 
 # ---------------------------------------------------------------------------
-# Wiring: HTML5 launch nonce, opt-in relay, retention, shutdown
+# Wiring: HTML5 launch nonce, console relay, retention, shutdown
 # ---------------------------------------------------------------------------
 
 
@@ -604,16 +640,9 @@ class FakeAsync:
         return None
 
 
-def allow_template(monkeypatch, *snippet_ids):
-    monkeypatch.setattr(labs, "TemplateService", lambda: SimpleNamespace(
-        get_template=lambda node_type, key: SimpleNamespace(console_snippets=list(snippet_ids)),
-    ))
-
-
 @pytest.mark.asyncio
 async def test_html5_launch_passes_the_attachment_nonce_to_the_relay(html5_lab, audit_events):
     settings, launched = html5_lab
-    # With recording on, the template's allowlist plays no part.
     response = await labs.node_html5(
         "sample.json", 1, attachment=NONCE, current_user=SimpleNamespace(username="admin", html5=True, pod=0),
     )
@@ -641,27 +670,15 @@ async def test_html5_launch_passes_the_attachment_nonce_to_the_relay(html5_lab, 
 
 
 @pytest.mark.asyncio
-async def test_snippets_only_relay_is_created_for_opted_in_templates_only(html5_lab, monkeypatch):
+async def test_with_recording_off_every_telnet_console_is_still_relayed_for_snippets(html5_lab):
     settings, launched = html5_lab
     settings.RECORDINGS_ENABLED = False  # recording off, snippets on
-    allow_template(monkeypatch)  # template without an allowlist
-    response = await labs.node_html5("sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0))
-    assert response.status_code == 307 and launched == []  # direct console, as before
-
-    allow_template(monkeypatch, "ios-running-config")
+    # No template allowlist is consulted: Show all can run on any text console (#463).
     response = await labs.node_html5("sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0))
     assert response.status_code == 307 and len(launched) == 1
 
     launched.clear()
     settings.CONSOLE_SNIPPETS_ENABLED = False  # both features off
-    response = await labs.node_html5("sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0))
-    assert response.status_code == 307 and launched == []
-
-    # A node whose template cannot be resolved is not opted in either.
-    settings.CONSOLE_SNIPPETS_ENABLED = True
-    monkeypatch.setattr(labs, "TemplateService", lambda: SimpleNamespace(
-        get_template=lambda node_type, key: (_ for _ in ()).throw(labs.TemplateError("missing")),
-    ))
     response = await labs.node_html5("sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0))
     assert response.status_code == 307 and launched == []
 

@@ -202,11 +202,11 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("RECORDINGS_RETENTION_DAYS", "NOVA_VE_RECORDINGS_RETENTION_DAYS"),
     )
 
-    # Console snippets (#429). Templates opt in per template with their
-    # ``console_snippets`` allowlist, so a deployed supported template works
-    # without a second enabling step. A run still needs a matching validated
-    # definition and the caller's exact attached console session, and a
-    # template without an allowlist offers no snippet action at all. Set
+    # Console snippets (#429). A template's ``console_snippets`` allowlist
+    # sets what its nodes offer by default, so a deployed supported template
+    # works without a second enabling step; an operator can reach any other
+    # definition with the picker's Show all (#463). A run needs a validated
+    # definition and the caller's exact attached console session. Set
     # NOVA_VE_CONSOLE_SNIPPETS_ENABLED=false to switch the feature off for
     # the whole instance; managing the definition library works either way.
     CONSOLE_SNIPPETS_ENABLED: bool = Field(

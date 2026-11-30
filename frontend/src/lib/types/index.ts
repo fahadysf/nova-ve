@@ -214,6 +214,12 @@ export interface SnippetLimits {
   settle_seconds: number;
 }
 
+/**
+ * What puts a definition outside a node's normal applicability (#463): its
+ * template does not allow it, or the definition names other images.
+ */
+export type SnippetScopeIssue = 'template' | 'image';
+
 /** A definition the node may run, with its revision and typed variable schema. */
 export interface SnippetSummary {
   id: string;
@@ -227,6 +233,8 @@ export interface SnippetSummary {
   captures: string[];
   variables: SnippetVariable[];
   limits: SnippetLimits;
+  /** Empty unless the list was asked for with `show_all` (#463). */
+  out_of_scope?: SnippetScopeIssue[];
 }
 
 export type SnippetUnavailableReason =
@@ -275,6 +283,7 @@ export interface SnippetPreview {
   steps: SnippetRunStep[];
   /** Restore commands run after the plan, in order. */
   restore: string[];
+  out_of_scope?: SnippetScopeIssue[];
 }
 
 export type SnippetRunStatus = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
@@ -326,6 +335,8 @@ export interface SnippetRun {
   snippet_id: string;
   snippet_name: string;
   snippet_revision: string;
+  /** Set when the run overrode normal applicability; absent on older runs. */
+  out_of_scope?: SnippetScopeIssue[];
   console: SnippetConsoleRole;
   status: SnippetRunStatus;
   /** Stable machine code, null on success. */
