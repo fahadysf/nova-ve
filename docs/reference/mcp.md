@@ -12,7 +12,7 @@ Administrators can check the effective roles, token policy, active MCP requests,
 
 ## Create a personal access token
 
-Open **Account → Profile**. Under **Personal access tokens**, choose a name, expiry and scopes. To limit the token to a folder or lab, supply a path such as `/training` or `/training/routing.json`. The account's current folder and role permissions still apply. Builds and edits made with personal tokens use catalog-supplied launch settings. Launcher overrides and host placement require a signed-in session. Copy the token when it is created. Later the profile shows its public prefix, expiry and last use.
+Open **Account → Profile → MCP tab**. Under **Personal access tokens**, choose a name, expiry and scopes. To limit the token to a folder or lab, supply a path such as `/training` or `/training/routing.json`. The account's current folder and role permissions still apply. Builds and edits made with personal tokens use catalog-supplied launch settings. Launcher overrides and host placement require a signed-in session. Copy the token when it is created. Later the profile shows its public prefix, expiry and last use.
 
 | Scope | MCP capabilities |
 | --- | --- |
@@ -64,7 +64,7 @@ A retry with identical arguments and the original key returns the same lab ID an
 
 Use `clone_lab` to copy an existing design to a new destination. Provide the source and destination paths and an idempotency key. A clone gets a new identity with the original topology and canvas layout, a fresh revision and stopped nodes. The result identifies stripped fields. Both paths must be covered by the token grant. Review copied configuration and configsets before sharing the clone, since these may contain secrets.
 
-To delete an entire lab, call `request_lab_deletion` with its path, then review the named lab, revision, nodes and effects in **Account → Profile → Lab deletion approvals**. Call `get_lab_deletion_approval` to check the decision. Apply an approved request once using `delete_lab` and its approval ID. The backend rechecks lab identity and effects before removal and reports an incomplete cleanup if one occurs.
+To delete an entire lab, call `request_lab_deletion` with its path, then review the named lab, revision, nodes and effects in **Account → Profile → MCP tab → Lab deletion approvals**. Call `get_lab_deletion_approval` to check the decision. Apply an approved request once using `delete_lab` and its approval ID. The backend rechecks lab identity and effects before removal and reports an incomplete cleanup if one occurs.
 
 | Tool | Use |
 | --- | --- |
@@ -101,7 +101,7 @@ For work that should continue when the client disconnects, use `submit_lifecycle
 
 For a supported locally hosted QEMU link, call `get_link_runtime` to inspect support, saved settings and observed state. Use `set_link_runtime` with `settings.mode=preflight`, the interface and expected revision to check changes. Apply with `settings.mode=apply` to set carrier, delay, jitter, loss or bandwidth. A stopped node retains settings for its next start. An unsupported endpoint returns a reason before any settings are applied.
 
-A wipe deletes the selected nodes' runtime disks. Request a wipe approval for the exact lab and node IDs, then review it in **Account → Profile**. Apply with the returned approval ID only after approval. A change to the lab or an expired or denied request requires a new approval.
+A wipe deletes the selected nodes' runtime disks. Request a wipe approval for the exact lab and node IDs, then review it in **Account → Profile → MCP tab**, under **Node wipe approvals**. Apply with the returned approval ID only after approval. A change to the lab or an expired or denied request requires a new approval.
 
 For REST, the equivalent bulk endpoints are `POST /api/labs/{lab}/nodes/start` and `POST /api/labs/{lab}/nodes/stop`. The single-node POST endpoints append `/{node_id}/start` or `/{node_id}/stop` after `/nodes`.
 For synchronous lifecycle, move, instructions and wiring, send the expected identity as `X-Nova-Lab-ID`. Durable lifecycle requests carry `expected_lab_id` in the JSON body.
@@ -117,9 +117,9 @@ For synchronous lifecycle, move, instructions and wiring, send the expected iden
 
 Use a `console:config` token. On a locally hosted Telnet node with an eligible template and console snippets enabled, call `get_headless_console` to check support and see the allowed snippets. `export_running_config` uses the packaged running-config snippet when the template permits it. `run_readonly_snippet` takes an allowed snippet ID, its revision and validated variables. Use the run ID with `get_console_run` to check progress or `cancel_console_run` to stop a pending run. Use the run ID and capture name to read an output artifact when available.
 
-A configuration change requires `request_console_config`, followed by signed-in approval in **Account → Profile → Console configuration approvals**. The reviewer sees the lab, node, exact snippet effects, and expiry. Use `apply_console_config` with the approval ID after the reviewer approves it. Changes to the lab, node, or snippet invalidate the approval. Operations send only allowed template snippets over a locally owned relay.
+A configuration change requires `request_console_config`, followed by signed-in approval in **Account → Profile → MCP tab → Console configuration approvals**. The reviewer sees the lab, node, exact snippet effects, and expiry. Use `apply_console_config` with the approval ID after the reviewer approves it. Changes to the lab, node, or snippet invalidate the approval. Operations send only allowed template snippets over a locally owned relay.
 
-For startup configuration, call `get_startup_config_capabilities` before a read. Eligible CSR nodes support `read_startup_config`, with separate running and saved configuration digests and bounded text. An unfinished read returns a run ID for `get_startup_config_read`. Use `request_startup_config_save` with the completed read ID, then review the changes in **Account → Profile → Startup configuration approvals**. After `get_startup_config_approval` reports approval, call `save_startup_config`. The guest's running configuration is checked against the reviewed content before saving to startup configuration and read back afterward. A save needs a complete capture of both configurations. Use the interactive console to create the first startup configuration on a node that has none.
+For startup configuration, call `get_startup_config_capabilities` before a read. Eligible CSR nodes support `read_startup_config`, with separate running and saved configuration digests and bounded text. An unfinished read returns a run ID for `get_startup_config_read`. Use `request_startup_config_save` with the completed read ID, then review the changes in **Account → Profile → MCP tab → Startup configuration approvals**. After `get_startup_config_approval` reports approval, call `save_startup_config`. The guest's running configuration is checked against the reviewed content before saving to startup configuration and read back afterward. A save needs a complete capture of both configurations. Use the interactive console to create the first startup configuration on a node that has none.
 
 ## Resources, prompts and events
 

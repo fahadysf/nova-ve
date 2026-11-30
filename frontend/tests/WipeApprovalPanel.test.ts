@@ -30,6 +30,11 @@ describe('LabApprovalPanel', () => {
     request.mockResolvedValueOnce({ data: { approvals: [] } });
     const { container } = render(LabApprovalPanel);
     await screen.findByText('/Training/lab.json · 1 node');
+    // #470: the row counts what waits, and its buttons are the profile's
+    // action and danger buttons.
+    expect(screen.getByTestId('lab-approvals-wipe-pending')).toHaveTextContent('1 request');
+    expect(screen.getByRole('button', { name: 'Deny request' })).toHaveClass('inline-flex', 'items-center', 'whitespace-nowrap');
+    expect(screen.getByRole('button', { name: 'Approve wipe' })).toHaveClass('border-red-500/50', 'whitespace-nowrap');
     container.querySelector('details')!.open = true;
     expect(screen.getByText('Deletes the node runtime disk.')).toBeInTheDocument();
     expect(screen.getByText('Router A · node 4 · stopped')).toBeInTheDocument();

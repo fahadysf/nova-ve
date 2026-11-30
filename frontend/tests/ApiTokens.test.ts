@@ -288,6 +288,48 @@ describe('ApiTokens (#438)', () => {
     );
   });
 
+  // #470
+  it('keeps the curl example closed until it is opened, and copies it whole either way', async () => {
+    fakeApi();
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    render(ApiTokens);
+    await screen.findByTestId('api-token-list');
+
+    const disclosure = screen.getByTestId('api-token-call-disclosure');
+    expect(disclosure.tagName).toBe('DETAILS');
+    expect(disclosure).not.toHaveAttribute('open');
+    // The complete example sits behind the disclosure, not a trimmed copy.
+    const example = screen.getByTestId('api-token-call-example').textContent ?? '';
+    expect(example).toContain('"method":"initialize"');
+    expect(example).toContain('"name":"whoami"');
+
+    await fireEvent.click(screen.getByTestId('api-token-call-copy'));
+    expect(writeText).toHaveBeenLastCalledWith(example);
+    // Copying is not opening.
+    expect(disclosure).not.toHaveAttribute('open');
+
+    await fireEvent.click(disclosure.querySelector('summary')!);
+    expect(disclosure).toHaveAttribute('open');
+    expect(screen.getByTestId('api-token-call-example')).toHaveTextContent('"method":"initialize"');
+  });
+
+  it('lays its buttons out as one row that never wraps the label beside its icon', async () => {
+    fakeApi();
+    render(ApiTokens);
+    await screen.findByTestId('api-token-list');
+    // Tailwind's preflight makes <svg> a block box; without the flex row the
+    // icon stacks over the label and the button grows tall (#470).
+    const iconButtons = ['api-token-new', 'mcp-endpoint-copy', 'api-token-config-copy', 'api-token-call-copy', 'api-token-check-connection'];
+    for (const id of iconButtons) {
+      expect(screen.getByTestId(id), id).toHaveClass('inline-flex', 'items-center', 'whitespace-nowrap');
+      expect(screen.getByTestId(id).querySelector('svg')).not.toBeNull();
+    }
+    await openCreateForm();
+    expect(screen.getByTestId('api-token-submit')).toHaveClass('inline-flex', 'items-center', 'whitespace-nowrap');
+    expect(screen.getByTestId('api-token-form-cancel')).toHaveClass('inline-flex', 'items-center', 'whitespace-nowrap');
+  });
+
   it('lists tokens with status, permissions, restriction, expiry and last use', async () => {
     fakeApi({
       tokens: [

@@ -8,8 +8,8 @@ For a quick flip between the **Dark** and **Light** palettes, use the theme slid
 
 For everything beyond the two presets:
 
-1. Open **Profile** (click your name in the top bar).
-2. Under **Appearance**, pick a theme with **Use** (or click the row). The switch is immediate and survives a reload.
+1. Open **Profile** (click your name in the top bar) and switch to its **Appearance** tab.
+2. Pick a theme with **Use** (or click the row). The switch is immediate and survives a reload.
 
 The slider mirrors that selection: with a custom theme active, flipping it jumps to the opposite built-in preset (Dark or Light), and your saved themes stay in the list for Profile.
 
