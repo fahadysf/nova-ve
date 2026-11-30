@@ -293,11 +293,12 @@ def _make_qemu_node_lab(populated_templates, extras: dict) -> dict:
 
 def _stub_qemu_subprocess(monkeypatch, recorded):
     def fake_run(cmd, capture_output=False, text=False, **_kwargs):
+        if len(cmd) >= 2 and cmd[1] == "--version":
+            return SimpleNamespace(returncode=0, stdout="QEMU emulator version 8.2.0\n", stderr="")
         recorded.append(cmd)
         if os.path.basename(cmd[0]) == "qemu-img":
             Path(cmd[-1]).write_text("overlay")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
-
     def fake_popen(cmd, cwd=None, stdin=None, stdout=None, stderr=None, start_new_session=None):
         recorded.append(cmd)
         if stdout is not None:

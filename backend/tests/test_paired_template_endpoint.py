@@ -815,9 +815,9 @@ async def test_209_batch_create_rejects_synthetic_child_before_mutation(patched_
 async def test_209_raw_create_allows_standalone_key_with_double_underscore(patched_split):
     _seed_generated_key_collision(patched_split)
     _seed_empty_lab(patched_split)
-    image_dir = patched_split.IMAGES_DIR / "qemu"
-    image_dir.mkdir()
-    (image_dir / "Standalone definition.qcow2").write_text("fixture")
+    image_dir = patched_split.IMAGES_DIR / "qemu" / "Standalone definition"
+    image_dir.mkdir(parents=True)
+    (image_dir / "hda.qcow2").write_text("fixture")
 
     response = await labs.create_node(
         "demo.json",
@@ -1917,7 +1917,6 @@ def test_206iter3_node_update_rejects_unknown_console():
 
     with pytest.raises(pydantic.ValidationError):
         NodeUpdate(console="ssh")
-
 
 @pytest.mark.asyncio
 async def test_208medium_node_phase_422_path_rolls_back_lab(patched_split):

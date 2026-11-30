@@ -153,7 +153,7 @@ def test_user_shadow_can_inherit_or_clear_builtin_aliases(tmp_path: Path) -> Non
     assert after.templates[0].status == "generated"
 
 
-def test_qemu_migration_creates_cdrom_symlink(tmp_path: Path) -> None:
+def test_qemu_migration_does_not_create_cdrom_symlink(tmp_path: Path) -> None:
     src = tmp_path / "src"
     dst = tmp_path / "dst"
     vendor = src / "addons" / "qemu" / "vyos-1.4"
@@ -166,9 +166,10 @@ def test_qemu_migration_creates_cdrom_symlink(tmp_path: Path) -> None:
 
     out_dir = dst / "qemu" / "vyos-1.4"
     assert (out_dir / "virtioa.qcow2").read_bytes() == b"virtio"
+    assert (out_dir / "hda.qcow2").read_bytes() == b"hda"
     cdrom = out_dir / "cdrom.iso"
-    assert cdrom.is_symlink()
-    assert cdrom.readlink().name == "virtioa.qcow2"
+    assert not cdrom.exists()
+    assert not cdrom.is_symlink()
 
 
 def test_qemu_migration_default_mode_preserves_sources(tmp_path: Path) -> None:
