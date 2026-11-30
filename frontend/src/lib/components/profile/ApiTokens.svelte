@@ -19,7 +19,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import { browser } from '$app/environment';
-  import { Check, Copy, Plug, Plus, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-svelte';
+  import { Check, ChevronRight, Copy, Plug, Plus, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-svelte';
   import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
   import { ApiError } from '$lib/api';
   import {
@@ -60,12 +60,14 @@
   import { authStore } from '$lib/stores/session';
   import { toastStore } from '$lib/stores/toasts';
 
+  // Buttons are flex rows so an icon sits beside its label: Tailwind's preflight
+  // makes <svg> a block box, which would stack the icon over the label.
   const primaryButton =
-    'rounded-lg bg-[var(--primary-action)] px-4 py-2 text-[12px] font-medium text-[var(--fg-on-accent)] transition hover:bg-[var(--primary-action-hover)] disabled:opacity-50';
+    'inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[var(--primary-action)] px-4 py-2 text-[12px] font-medium text-[var(--fg-on-accent)] transition hover:bg-[var(--primary-action-hover)] disabled:opacity-50';
   const actionButton =
-    'rounded-lg border border-[var(--border-default)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--fg-2)] transition-colors hover:border-[var(--border-focus)] hover:text-[var(--fg-1)] disabled:opacity-40';
+    'inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-default)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--fg-2)] transition-colors hover:border-[var(--border-focus)] hover:text-[var(--fg-1)] disabled:opacity-40';
   const dangerButton =
-    'rounded-lg border border-red-500/50 px-2.5 py-1.5 text-[11px] font-medium text-red-400 transition-colors hover:bg-red-500/10 hover:text-red-300 disabled:opacity-40';
+    'inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-500/50 px-2.5 py-1.5 text-[11px] font-medium text-red-400 transition-colors hover:bg-red-500/10 hover:text-red-300 disabled:opacity-40';
   const inputBaseClass =
     'mt-1 w-full rounded-lg border bg-gray-950 px-3 py-2 text-sm text-gray-100 placeholder-gray-600 focus:border-blue-500 focus:outline-none disabled:opacity-60';
   const codeClass = 'min-w-0 overflow-x-auto rounded-lg border border-gray-700 bg-gray-950 px-3 py-2 font-mono text-[11px] text-gray-200';
@@ -945,26 +947,31 @@
         <pre class="{codeClass} mt-1 whitespace-pre" data-testid="api-token-config-example"><code>{configExample}</code></pre>
       </div>
 
-      <div class="mt-3">
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-[10px] uppercase tracking-[0.05em] text-gray-500">First read-only calls (initialize, then whoami)</span>
-          <button
-            type="button"
-            class={actionButton}
-            on:click={() => void copy('call', callExample)}
-            aria-label="Copy the first read-only calls"
-            data-testid="api-token-call-copy"
-          >
-            {#if copied === 'call'}
-              <Check class="h-3 w-3" aria-hidden="true" />
-              Copied
-            {:else}
-              <Copy class="h-3 w-3" aria-hidden="true" />
-              Copy
-            {/if}
-          </button>
-        </div>
-        <pre class="{codeClass} mt-1 whitespace-pre" data-testid="api-token-call-example"><code>{callExample}</code></pre>
+      <!-- Collapsed until asked for (#470). The copy button sits outside the
+           summary so copying never toggles the disclosure. -->
+      <div class="mt-3 flex items-start gap-2" data-testid="api-token-call">
+        <details class="group min-w-0 flex-1" data-testid="api-token-call-disclosure">
+          <summary class="flex cursor-pointer list-none items-center gap-1.5 rounded-lg py-1 text-[10px] uppercase tracking-[0.05em] text-gray-500 transition-colors hover:text-gray-300">
+            <ChevronRight class="h-3 w-3 shrink-0 transition-transform group-open:rotate-90" aria-hidden="true" />
+            First read-only calls (initialize, then whoami)
+          </summary>
+          <pre class="{codeClass} mt-1 whitespace-pre" data-testid="api-token-call-example"><code>{callExample}</code></pre>
+        </details>
+        <button
+          type="button"
+          class={actionButton}
+          on:click={() => void copy('call', callExample)}
+          aria-label="Copy the first read-only calls"
+          data-testid="api-token-call-copy"
+        >
+          {#if copied === 'call'}
+            <Check class="h-3 w-3" aria-hidden="true" />
+            Copied
+          {:else}
+            <Copy class="h-3 w-3" aria-hidden="true" />
+            Copy
+          {/if}
+        </button>
       </div>
       {#if copyFailedFor}
         <p role="alert" class="mt-2 text-[11px] text-amber-300" data-testid="api-token-copy-failed">

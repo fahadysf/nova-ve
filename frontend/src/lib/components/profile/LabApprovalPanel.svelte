@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { ChevronRight } from 'lucide-svelte';
   import { apiRequest } from '$lib/api';
 
   const operationInfo = {
@@ -18,6 +19,12 @@
     }
   };
   export let operation: keyof typeof operationInfo = 'wipe';
+
+  const actionButton =
+    'inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-default)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--fg-2)] transition-colors hover:border-[var(--border-focus)] hover:text-[var(--fg-1)] disabled:opacity-40';
+  const dangerButton =
+    'inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-500/50 px-2.5 py-1.5 text-[11px] font-medium text-red-400 transition-colors hover:bg-red-500/10 hover:text-red-300 disabled:opacity-40';
+  const badgeClass = 'rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.05em]';
 
   interface Approval {
     id: string;
@@ -82,56 +89,67 @@
   });
 </script>
 
-<section aria-labelledby={operation + "-approvals-heading"} class="rounded-2xl border border-gray-800 bg-gray-900/95 p-5">
-  <div class="flex items-start justify-between gap-3">
-    <h2 id={operation + "-approvals-heading"} class="text-base font-medium text-gray-100">{info.title}</h2>
-    <button type="button" class="rounded-md border border-gray-700 px-3 py-1 text-sm text-gray-200"
-      on:click={refresh} disabled={loading || active !== null}>Refresh</button>
+<!-- One compact row inside the approvals group (LabApprovals): the operation,
+     how many requests wait, and the requests themselves under the row. -->
+<section aria-labelledby={operation + "-approvals-heading"} class="py-2.5" data-testid="lab-approvals-{operation}">
+  <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+    <h3 id={operation + "-approvals-heading"} class="text-[13px] font-medium text-gray-100">{info.title}</h3>
+    {#if pending.length > 0}
+      <span class="{badgeClass} border-amber-500/40 bg-amber-500/10 text-amber-300" data-testid="lab-approvals-{operation}-pending">
+        {pending.length} {pending.length === 1 ? 'request' : 'requests'}
+      </span>
+    {/if}
+    <span class="min-w-0 flex-1 text-[12px] text-gray-500">
+      {#if error}
+        <span role="alert" class="text-red-300">{error}</span>
+      {:else if !loading && pending.length === 0}
+        No pending requests.
+      {/if}
+    </span>
   </div>
+  {#if message}<p role="status" class="mt-1 text-[12px] text-gray-200">{message}</p>{/if}
 
-  {#if error}
-    <p class="mt-2 text-sm text-gray-200" role="alert">{error}</p>
-  {:else if !loading && pending.length === 0}
-    <p class="mt-2 text-sm text-gray-400">No pending requests.</p>
-  {/if}
-  {#if message}<p class="mt-2 text-sm text-gray-200" role="status">{message}</p>{/if}
-
-  <ul class="mt-3 space-y-3">
-    {#each pending as approval (approval.id)}
-      <li class="rounded-xl border border-gray-700 p-4">
-        <details>
-          <summary class="cursor-pointer text-sm font-medium text-gray-100">
-            {approval.lab}
-            {#if approval.nodes}
-              · {approval.nodes.length} {approval.nodes.length === 1 ? 'node' : 'nodes'}
-            {:else if approval.node}
-              · {approval.node.name} · node {approval.node.id}
-            {/if}
-          </summary>
-          <dl class="mt-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm text-gray-300">
-            <dt>Requested by</dt><dd>{approval.credential_name || approval.credential_id}</dd>
-            <dt>Revision</dt><dd>{approval.revision}</dd>
-            <dt>Expires</dt><dd>{new Date(approval.expires_at).toLocaleString()}</dd>
-            {#if approval.snippet}
-              <dt>Snippet</dt><dd>{approval.snippet.name}</dd>
-            {/if}
-          </dl>
-          <ul class="mt-3 list-inside list-disc text-sm text-gray-200">
-            {#each approval.nodes ?? [] as node (node.node_id)}
-              <li>{node.name} · node {node.node_id} · {node.observed}</li>
+  {#if pending.length > 0}
+    <ul class="mt-2 space-y-2">
+      {#each pending as approval (approval.id)}
+        <li class="rounded-lg border border-gray-800 bg-gray-950 px-3 py-2">
+          <details class="group">
+            <summary class="flex cursor-pointer list-none items-center gap-2 text-[12px] font-medium text-gray-100">
+              <ChevronRight class="h-3.5 w-3.5 shrink-0 text-gray-500 transition-transform group-open:rotate-90" aria-hidden="true" />
+              <span class="min-w-0 flex-1 truncate">
+                {approval.lab}
+                {#if approval.nodes}
+                  · {approval.nodes.length} {approval.nodes.length === 1 ? 'node' : 'nodes'}
+                {:else if approval.node}
+                  · {approval.node.name} · node {approval.node.id}
+                {/if}
+              </span>
+            </summary>
+            <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px] text-gray-300">
+              <dt>Requested by</dt><dd>{approval.credential_name || approval.credential_id}</dd>
+              <dt>Revision</dt><dd>{approval.revision}</dd>
+              <dt>Expires</dt><dd>{new Date(approval.expires_at).toLocaleString()}</dd>
+              {#if approval.snippet}
+                <dt>Snippet</dt><dd>{approval.snippet.name}</dd>
+              {/if}
+            </dl>
+            <ul class="mt-2 list-inside list-disc text-[12px] text-gray-200">
+              {#each approval.nodes ?? [] as node (node.node_id)}
+                <li>{node.name} · node {node.node_id} · {node.observed}</li>
+              {/each}
+            </ul>
+            {#each approval.effects as effect}
+              <p class="mt-2 whitespace-pre-wrap break-words text-[12px] text-gray-300">{effect}</p>
             {/each}
-          </ul>
-          {#each approval.effects as effect}
-            <p class="mt-2 whitespace-pre-wrap break-words text-sm text-gray-300">{effect}</p>
-          {/each}
-          <div class="mt-4 flex flex-wrap gap-2">
-            <button type="button" class="rounded-md border border-gray-700 px-3 py-1.5 text-sm text-gray-200"
-              on:click={() => decide(approval, false)} disabled={active !== null}>Deny request</button>
-            <button type="button" class="rounded-md border border-red-400 px-3 py-1.5 text-sm text-gray-100"
-              on:click={() => decide(approval, true)} disabled={active !== null}>{info.button}</button>
-          </div>
-        </details>
-      </li>
-    {/each}
-  </ul>
+            <div class="mt-3 flex flex-wrap gap-2">
+              <button type="button" class={actionButton}
+                on:click={() => decide(approval, false)} disabled={active !== null}>Deny request</button>
+              <button type="button" class={dangerButton}
+                on:click={() => decide(approval, true)} disabled={active !== null}>{info.button}</button>
+            </div>
+          </details>
+        </li>
+      {/each}
+    </ul>
+  {/if}
 </section>
