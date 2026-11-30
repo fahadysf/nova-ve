@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <script lang="ts">
-  import { createEventDispatcher, onDestroy } from 'svelte';
+  import { createEventDispatcher, onDestroy, tick } from 'svelte';
   import type { ComponentType } from 'svelte';
   import { Container, Cpu, HardDrive, Network } from 'lucide-svelte';
   import type {
@@ -257,6 +257,11 @@
 
   function firstAvailableType(): NodeTypeKey {
     for (const entry of NODE_TYPES) {
+      if (templatesForType(entry.key).some((template) => template.images.length > 0)) {
+        return entry.key;
+      }
+    }
+    for (const entry of NODE_TYPES) {
       if (templatesForType(entry.key).length > 0) {
         return entry.key;
       }
@@ -267,8 +272,7 @@
   function firstTemplateIdOfType(type: NodeTypeKey): string {
     const candidates = templatesForType(type);
     const withImage = candidates.find((template) => template.images.length > 0);
-    const chosen = withImage ?? candidates[0];
-    return chosen ? templateId(chosen) : '';
+    return withImage ? templateId(withImage) : '';
   }
 
   function extrasSchemaFor(
@@ -552,17 +556,23 @@
     envSet(key, next);
   }
 
-  function selectType(type: NodeTypeKey) {
+  async function selectType(type: NodeTypeKey) {
     if (mode === 'edit' || type === selectedType) {
       return;
     }
     if (templatesForType(type).length === 0) {
       return;
     }
+    const nextId = firstTemplateIdOfType(type);
+    const nextTemplate = templateForId(nextId);
     selectedType = type;
-    selectedTemplateId = firstTemplateIdOfType(type);
-    applyTemplateDefaults(templateForId(selectedTemplateId), { force: true });
+    selectedTemplateId = nextId;
+    applyTemplateDefaults(nextTemplate, { force: true });
     resetDirty();
+    await tick();
+    if (selectedType === type && selectedTemplateId === nextId && !dirty.image && nextTemplate?.defaults.image) {
+      image = nextTemplate.defaults.image;
+    }
   }
 
   function secondaryConsoleValue(): SecondaryConsoleValue | null {
@@ -668,7 +678,7 @@
     }
 
     const template = templateForId(selectedTemplateId);
-    if (!template) {
+    if (!template || template.images.length === 0 || !image) {
       return;
     }
 
@@ -695,14 +705,20 @@
     });
   }
 
-  function onTemplateChange(event: Event) {
-    const next = templateForId((event.currentTarget as HTMLSelectElement).value);
+  async function onTemplateChange(event: Event) {
+    const nextId = (event.currentTarget as HTMLSelectElement).value;
+    selectedTemplateId = nextId;
+    const next = templateForId(nextId);
     if (next?.type === 'dynamips' && next.key !== selectedTemplate?.key) {
       dirty = Object.fromEntries(Object.entries(dirty).filter(([key]) =>
         key !== 'image' && !/^extras\.(platform|slot\d+|npe|midplane)$/.test(key)
       ));
     }
     applyTemplateDefaults(next);
+    await tick();
+    if (selectedTemplateId === nextId && !dirty.image && next?.defaults.image) {
+      image = next.defaults.image;
+    }
   }
 
   // A catalog update changes the available choices, not the editing session.
@@ -1110,7 +1126,9 @@
                       <option value={selectedTemplateId} disabled>Select an available template</option>
                     {/if}
                     {#each visibleTemplates as template}
-                      <option value={templateId(template)}>{template.name}</option>
+                      <option value={templateId(template)} disabled={template.images.length === 0}>
+                        {template.images.length === 0 ? `${template.name} (no image)` : template.name}
+                      </option>
                     {/each}
                   </select>
                 </label>
@@ -1641,7 +1659,7 @@
               type="submit"
               disabled={submitting || placementCreateBlocked || (pairedActive
                 ? !selectedPairedTemplate || selectedPairedTemplate.valid === false
-                : !selectedTemplate || !image || !!interfaceNamingError)}
+                : !selectedTemplate || (mode === 'create' && selectedTemplate.images.length === 0) || !image || !!interfaceNamingError)}
               class="rounded-full border border-blue-500/40 bg-blue-500/15 px-4 py-2 text-sm text-blue-100 transition hover:bg-blue-500/25 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {#if submitting}

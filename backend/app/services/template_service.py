@@ -2332,8 +2332,14 @@ class TemplateService:
         return normalized
 
     def _image_info(self, path: Path) -> dict[str, Any] | None:
+        if path.is_symlink():
+            return None
         if path.is_dir():
-            files = sorted(child.name for child in path.iterdir() if child.is_file())
+            files = sorted(
+                child.name
+                for child in path.iterdir()
+                if not child.is_symlink() and child.is_file()
+            )
             if not files:
                 return None
             return {

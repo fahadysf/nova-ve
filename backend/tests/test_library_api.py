@@ -860,3 +860,33 @@ async def test_remove_override_reveals_builtin_and_blocks_deleting_shipped_templ
     assert veos["source"] == "builtin"
     assert veos["name"] == "vEOS"
     assert _audited(audit_events, "template.delete")[0].detail["reverted_override"] is True
+
+
+def test_symlink_only_image_directory_is_not_available(tmp_path, monkeypatch):
+    from app.services.image_library_service import ImageLibraryService
+    from app.services.template_service import TemplateService
+
+    images_dir = tmp_path / "images"
+    real_dir = tmp_path / "external"
+    real_dir.mkdir(parents=True)
+    real_disk = real_dir / "virtioa.qcow2"
+    real_disk.write_bytes(b"QFI\xfb" + b"\x00" * 64)
+
+    symlink_image_dir = images_dir / "qemu" / "vyos-symlink-only"
+    symlink_image_dir.mkdir(parents=True)
+    (symlink_image_dir / "cdrom.iso").symlink_to(real_disk)
+
+    svc = TemplateService()
+    monkeypatch.setattr(svc, "images_dir", images_dir)
+    assert svc._image_info(symlink_image_dir) is None
+
+    lib_svc = ImageLibraryService()
+    monkeypatch.setattr(lib_svc, "images_dir", images_dir)
+    scanned = {item["name"]: item for item in lib_svc._scan_filesystem_images()}
+    assert scanned["vyos-symlink-only"]["state"] == "missing"
+
+    top_symlink_dir = images_dir / "qemu" / "symlink-dir"
+    top_symlink_dir.symlink_to(real_dir, target_is_directory=True)
+    assert svc._image_info(top_symlink_dir) is None
+    scanned_with_top = {item["name"]: item for item in lib_svc._scan_filesystem_images()}
+    assert "symlink-dir" not in scanned_with_top or scanned_with_top["symlink-dir"]["state"] == "missing"

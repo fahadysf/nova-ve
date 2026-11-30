@@ -407,10 +407,12 @@ def _validate_qemu_machine_edit(before: TemplateDefinition, after: TemplateDefin
 def _primary_file(path: Path) -> Path | None:
     """The file whose checksum represents the image: the only file for a
     flat file entry, the largest child for an image directory (the disk)."""
+    if path.is_symlink():
+        return None
     if path.is_file():
         return path
     if path.is_dir():
-        files = [child for child in path.iterdir() if child.is_file()]
+        files = [child for child in path.iterdir() if not child.is_symlink() and child.is_file()]
         if not files:
             return None
         return max(files, key=lambda child: child.stat().st_size)
@@ -521,6 +523,8 @@ class ImageLibraryService:
         if not type_root.is_dir():
             return
         for child in sorted(type_root.iterdir()):
+            if child.is_symlink():
+                continue
             if child.is_dir():
                 yield child.name, child
             elif child.is_file():
@@ -548,9 +552,13 @@ class ImageLibraryService:
         for image_type in FILESYSTEM_IMAGE_TYPES:
             for name, child in self._filesystem_image_entries(image_type):
                 if child.is_dir():
-                    files = sorted(f.name for f in child.iterdir() if f.is_file())
-                    size = sum(f.stat().st_size for f in child.iterdir() if f.is_file())
-                    mtime = max((f.stat().st_mtime for f in child.iterdir() if f.is_file()), default=None)
+                    real_files = [
+                        f for f in child.iterdir()
+                        if not f.is_symlink() and f.is_file()
+                    ]
+                    files = sorted(f.name for f in real_files)
+                    size = sum(f.stat().st_size for f in real_files)
+                    mtime = max((f.stat().st_mtime for f in real_files), default=None)
                 elif child.is_file():
                     files = [child.name]
                     size = child.stat().st_size

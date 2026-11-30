@@ -810,3 +810,172 @@ it('keeps paired name overrides and blocks submission if the selected pair disap
   await rerender({ catalog: fullCatalog });
   expect(screen.getByLabelText('Name · first')).toHaveValue('Custom guest');
 });
+
+it('syncs all template fields immediately on sequential template switches without one-step lag', async () => {
+  const base = makeTemplate();
+  const csr: NodeCatalogTemplate = {
+    ...base,
+    key: 'csr1000v',
+    name: 'Cisco CSR 1000V',
+    defaults: {
+      ...base.defaults,
+      template: 'csr1000v',
+      image: 'csr-17.3',
+      cpu: 2,
+      ram: 4096,
+      ethernet: 4,
+      console_type: 'telnet',
+      delay: 5,
+    },
+    images: [{ image: 'csr-17.3' }],
+  };
+  const opnsense: NodeCatalogTemplate = {
+    ...base,
+    key: 'opnsense',
+    name: 'OPNsense',
+    defaults: {
+      ...base.defaults,
+      template: 'opnsense',
+      image: 'opnsense-24.1',
+      cpu: 4,
+      ram: 2048,
+      ethernet: 2,
+      console_type: 'vnc',
+      delay: 10,
+    },
+    images: [{ image: 'opnsense-24.1' }],
+  };
+  const paloalto: NodeCatalogTemplate = {
+    ...base,
+    key: 'paloalto',
+    name: 'PaloAlto',
+    defaults: {
+      ...base.defaults,
+      template: 'paloalto',
+      image: 'panos-11',
+      cpu: 4,
+      ram: 8192,
+      ethernet: 6,
+      console_type: 'telnet',
+      second_console: 'vnc',
+      delay: 15,
+    },
+    images: [{ image: 'panos-11' }],
+  };
+
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'create', catalog: makeCatalog(csr, opnsense, paloalto) },
+  });
+  await tick();
+
+  const templateSelect = screen.getByLabelText('Template') as HTMLSelectElement;
+  await fireEvent.change(templateSelect, { target: { value: 'qemu:opnsense' } });
+  await tick();
+  expect((screen.getByLabelText('Image') as HTMLSelectElement).value).toBe('opnsense-24.1');
+  expect((screen.getByLabelText('Name prefix') as HTMLInputElement).value).toBe('OPNsense');
+  expect((screen.getByLabelText('CPU') as HTMLInputElement).value).toBe('4');
+  expect((screen.getByLabelText('RAM (MB)') as HTMLInputElement).value).toBe('2048');
+
+  await fireEvent.change(templateSelect, { target: { value: 'qemu:paloalto' } });
+  await tick();
+  expect((screen.getByLabelText('Image') as HTMLSelectElement).value).toBe('panos-11');
+  expect((screen.getByLabelText('Name prefix') as HTMLInputElement).value).toBe('PaloAlto');
+  expect((screen.getByLabelText('RAM (MB)') as HTMLInputElement).value).toBe('8192');
+  expect(screen.getByTestId('node-second-console')).toHaveValue('vnc');
+});
+
+it('disables templates with zero images and blocks submit when type has no usable images', async () => {
+  const base = makeTemplate();
+  const emptyQemu: NodeCatalogTemplate = {
+    ...base,
+    key: 'empty-qemu',
+    name: 'Empty QEMU',
+    defaults: { ...base.defaults, template: 'empty-qemu', image: '' },
+    images: [],
+  };
+  const validQemu: NodeCatalogTemplate = {
+    ...base,
+    key: 'vyos',
+    name: 'VyOS',
+    defaults: { ...base.defaults, template: 'vyos', image: 'vyos-1.4' },
+    images: [{ image: 'vyos-1.4' }],
+  };
+  const emptyIol: NodeCatalogTemplate = {
+    ...base,
+    key: 'iol',
+    type: 'iol',
+    name: 'Cisco IOL',
+    defaults: { ...base.defaults, type: 'iol', template: 'iol', image: '', console_type: 'telnet' },
+    images: [],
+  };
+
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'create', catalog: makeCatalog(emptyQemu, validQemu, emptyIol) },
+  });
+  await tick();
+
+  const emptyOption = screen.getByRole('option', { name: 'Empty QEMU (no image)' }) as HTMLOptionElement;
+  expect(emptyOption.disabled).toBe(true);
+  const validOption = screen.getByRole('option', { name: 'VyOS' }) as HTMLOptionElement;
+  expect(validOption.disabled).toBe(false);
+  expect((screen.getByLabelText('Template') as HTMLSelectElement).value).toBe('qemu:vyos');
+
+  await fireEvent.click(screen.getByRole('button', { name: 'IOL' }));
+  await tick();
+  expect((screen.getByLabelText('Template') as HTMLSelectElement).value).toBe('');
+  expect(screen.getByRole('button', { name: 'Add node' })).toBeDisabled();
+});
+
+it('defaults Create mode to the first node type with usable images when earlier types only have 0-image templates', async () => {
+  const base = makeTemplate();
+  const emptyQemu: NodeCatalogTemplate = {
+    ...base,
+    key: 'empty-qemu',
+    name: 'Empty QEMU',
+    defaults: { ...base.defaults, template: 'empty-qemu', image: '' },
+    images: [],
+  };
+  const docker = makeDockerTemplate();
+
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'create', catalog: makeCatalog(emptyQemu, docker) },
+  });
+  await tick();
+
+  expect(screen.getByRole('button', { name: 'Docker' })).toHaveAttribute('aria-pressed', 'true');
+  expect((screen.getByLabelText('Template') as HTMLSelectElement).value).toBe('docker:docker');
+  expect((screen.getByLabelText('Image') as HTMLSelectElement).value).toBe(
+    'accetto/ubuntu-vnc-xfce-firefox-g3:latest',
+  );
+});
+
+it('synchronizes Image, Name prefix, CPU, RAM, and Console when switching device type via selectType', async () => {
+  const qemu = makeTemplate();
+  const docker: NodeCatalogTemplate = {
+    ...makeDockerTemplate(),
+    defaults: {
+      ...makeDockerTemplate().defaults,
+      cpu: 2,
+      ram: 2048,
+      console_type: 'vnc',
+    },
+  };
+
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'create', catalog: makeCatalog(qemu, docker) },
+  });
+  await tick();
+
+  await fireEvent.click(screen.getByRole('button', { name: 'Docker' }));
+  await tick();
+  await tick();
+
+  expect((screen.getByLabelText('Template') as HTMLSelectElement).value).toBe('docker:docker');
+  expect((screen.getByLabelText('Image') as HTMLSelectElement).value).toBe(
+    'accetto/ubuntu-vnc-xfce-firefox-g3:latest',
+  );
+  expect((screen.getByLabelText('Name prefix') as HTMLInputElement).value).toBe('Docker');
+  expect((screen.getByLabelText('CPU') as HTMLInputElement).value).toBe('2');
+  expect((screen.getByLabelText('RAM (MB)') as HTMLInputElement).value).toBe('2048');
+  expect(consoleSelect().value).toBe('vnc');
+});
