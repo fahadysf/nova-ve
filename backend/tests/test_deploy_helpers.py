@@ -335,6 +335,14 @@ def test_provisioner_installs_required_runtime_packages():
     assert "iproute2 \\" in body
 
 
+def test_runner_prereqs_install_ubuntu_compose_package():
+    # Issue #503: docker-compose-plugin comes from Docker's own apt repository,
+    # which the script never adds, so apt-get aborted on stock Ubuntu 26.04.
+    body = (DEPLOY_SCRIPTS / "install-github-runner-prereqs.sh").read_text()
+    assert "docker-compose-v2 \\\n" in body
+    assert "docker-compose-plugin" not in body
+
+
 def test_demo_image_build_excludes_heavy_images():
     # Install-time demo images are alpine-only; the Ubuntu XFCE desktop
     # image is documented as a manual build instead.

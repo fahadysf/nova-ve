@@ -29,7 +29,7 @@ apt-get install -y --no-install-recommends \
   libpq-dev \
   python3-dev \
   docker.io \
-  docker-compose-plugin \
+  docker-compose-v2 \
   python3 \
   python3-venv \
   nodejs \
