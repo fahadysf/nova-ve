@@ -238,6 +238,18 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("NODE_METRICS_POLL_SECONDS", "NOVA_VE_NODE_METRICS_POLL_SECONDS"),
     )
 
+    # users.online reconciliation cadence (#475). One background task flips
+    # the offline badge for users whose DB session expired or was dropped
+    # without a logout; the badge used to latch at login and only clear on
+    # an explicit logout, so timed-out accounts showed online forever. The
+    # floor bounds write churn; the ceiling keeps the badge honest enough.
+    SESSION_ONLINE_SWEEP_SECONDS: float = Field(
+        default=60.0,
+        ge=5,
+        le=3600,
+        validation_alias=AliasChoices("SESSION_ONLINE_SWEEP_SECONDS", "NOVA_VE_SESSION_ONLINE_SWEEP_SECONDS"),
+    )
+
     @field_validator("DATABASE_URL")
     @classmethod
     def _validate_database_url(cls, value: str) -> str:

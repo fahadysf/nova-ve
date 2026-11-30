@@ -4,7 +4,7 @@
 import uuid
 import time
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from app.models.user import User
 from app.config import get_settings
 from app.core.security import hash_password, verify_password
@@ -80,6 +80,11 @@ class AuthService:
         user = result.scalar_one_or_none()
         if user:
             user.session_expires = now + session_max_age_seconds()
+            # #475: keep the badge honest when the reconcile sweep raced an
+            # in-flight request — a session that still validates is online,
+            # whatever a sweep that read a stale expiry decided.
+            if not user.online:
+                user.online = True
             await self.db.commit()
         return user
 
@@ -88,3 +93,32 @@ class AuthService:
         user.session_expires = None
         user.online = False
         await self.db.commit()
+
+
+async def reconcile_stale_online_sessions(db: AsyncSession) -> int:
+    """Mark users offline whose session ended without a logout (#475).
+
+    ``online`` used to be cleared only by ``destroy_session``, which the
+    logout endpoint guards behind a session re-validation — so any session
+    that ended by timeout (or a lost browser) left ``online = True`` in the
+    Users view forever, surviving backend restarts since the flag lives in
+    Postgres. One UPDATE flips every user whose session is gone or expired;
+    a concurrent ``validate_session`` extension re-checks the predicate
+    against the committed row (READ COMMITTED), so a live session is never
+    racing-flipped offline. Returns the number of users flipped.
+    """
+    now = int(time.time())
+    result = await db.execute(
+        update(User)
+        .where(
+            User.online.is_(True),
+            or_(
+                User.session_token.is_(None),
+                User.session_expires.is_(None),
+                User.session_expires <= now,
+            ),
+        )
+        .values(online=False)
+    )
+    await db.commit()
+    return max(result.rowcount or 0, 0)
