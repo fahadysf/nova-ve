@@ -4,6 +4,7 @@
 import asyncio
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -1146,8 +1147,10 @@ async def list_nodes(
 
     nodes = NodeRuntimeService().enrich_nodes(data)
     for key, node in nodes.items():
-        node["url"] = _html5_launcher_url(scoped_path, int(key))
-
+        if str(node.get("console", "")).strip().lower() in {"http", "https"}:
+            node["url"] = ""
+        else:
+            node["url"] = _html5_launcher_url(scoped_path, int(key))
     return {
         "code": 200,
         "status": "success",
@@ -2760,9 +2763,10 @@ async def node_console(
             "status": "fail",
             "message": str(e),
         }
-
-    console["url"] = _html5_launcher_url(scoped_path, node_id)
-
+    if str(console.get("console", "")).strip().lower() in {"http", "https"}:
+        console["url"] = ""
+    else:
+        console["url"] = _html5_launcher_url(scoped_path, node_id)
     return {
         "code": 200,
         "status": "success",
@@ -2911,16 +2915,93 @@ async def node_rdp(
 
 
 # External console launch (#269): the OS protocol handlers behind
-# telnet://, vnc:// and rdp:// URLs. The endpoint advertises the
-# admin-configured externally reachable host plus the node's console port so
-# the operator's desktop client can dial the console directly. Credentials
-# are never embedded — the URL surface is host:port only, and access is
-# guarded exactly like the sibling console routes.
+# telnet://, vnc://, rdp://, ssh://, http:// and https:// URLs. The endpoint
+# advertises the configured externally reachable host (or validated raw Host
+# header fallback) plus the node's console port so the client can dial the
+# console directly. Credentials are never embedded — the URL surface is
+# host:port only, and access is guarded exactly like the sibling console routes.
 _EXTERNAL_CONSOLE_SCHEMES = {
     "telnet": "telnet",
     "vnc": "vnc",
     "rdp": "rdp",
+    "ssh": "ssh",
+    "http": "http",
+    "https": "https",
 }
+
+_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_FORBIDDEN_HOST_CHARS_RE = re.compile(r"[\x00-\x1f\x7f/\\@\s%]")
+
+
+def _is_valid_port_text(port_text: str) -> bool:
+    return bool(port_text) and port_text.isascii() and port_text.isdigit() and (1 <= int(port_text) <= 65535)
+
+
+def _normalize_external_host_candidate(raw: str | None) -> str:
+    if raw is None:
+        return ""
+    raw_text = str(raw)
+    if _FORBIDDEN_HOST_CHARS_RE.search(raw_text):
+        return ""
+    candidate = raw_text.strip()
+    if not candidate:
+        return ""
+    if candidate.startswith("["):
+        end = candidate.find("]")
+        if end == -1:
+            return ""
+        rest = candidate[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not _is_valid_port_text(rest[1:]):
+                return ""
+        try:
+            ip = ipaddress.ip_address(candidate[1:end])
+        except ValueError:
+            return ""
+        if ip.version != 6 or ip.scope_id is not None:
+            return ""
+        return f"[{ip.compressed}]"
+    try:
+        ip = ipaddress.ip_address(candidate)
+        if ip.version == 6:
+            return "" if ip.scope_id is not None else f"[{ip.compressed}]"
+        return ip.compressed
+    except ValueError:
+        pass
+    host_only = candidate
+    if candidate.count(":") == 1:
+        host_part, port_part = candidate.rsplit(":", 1)
+        if not _is_valid_port_text(port_part):
+            return ""
+        host_only = host_part
+    elif ":" in candidate:
+        return ""
+    try:
+        ip = ipaddress.ip_address(host_only)
+        return ip.compressed if ip.version == 4 else ""
+    except ValueError:
+        pass
+    if not host_only or len(host_only) > 253 or host_only.endswith("."):
+        return ""
+    if all(_HOSTNAME_LABEL_RE.fullmatch(label) for label in host_only.split(".")):
+        return host_only
+    return ""
+
+
+def _resolve_external_console_host(
+    request: Request | None,
+    *,
+    prefer_request_host: bool = False,
+) -> str:
+    configured = str(getattr(get_settings(), "EXTERNAL_CONSOLE_HOST", "") or "").strip()
+    if configured and not prefer_request_host:
+        return configured
+    if request is None:
+        return ""
+    headers = getattr(request, "headers", None) or {}
+    # Only inspect raw Host header; never trust X-Forwarded-Host or proxy-rewritten request.url.hostname.
+    raw_host = headers.get("host") or headers.get("Host")
+    return _normalize_external_host_candidate(raw_host)
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/external-console", dependencies=[LAB_ACCESS])
@@ -2928,22 +3009,21 @@ async def node_external_console(
     lab_path: str,
     node_id: int,
     mode: str = "primary",
+    prefer_request_host: bool = False,
+    request: Request = None,
     current_user: UserRead = Depends(get_current_user),
 ):
     """Advertise an externally reachable console endpoint for a running node.
 
     Returns ``{mode, scheme, host, port, console}`` where ``scheme`` is one of
-    ``telnet|vnc|rdp`` and ``host`` is the EXTERNAL_CONSOLE_HOST setting used
-    verbatim. The client builds the OS scheme URL (``telnet://host:port`` and
-    friends) itself. Docker-backed consoles are advertised through the console
-    proxy listener that already republishes the container console port on the
-    wildcard bind.
+    ``telnet|vnc|rdp|ssh|http|https`` and ``host`` resolves from
+    ``EXTERNAL_CONSOLE_HOST`` or a validated raw ``Host`` header fallback.
     """
     mode_normalized = (mode or "primary").strip().lower()
     if mode_normalized not in {"primary", "second"}:
         return {"code": 422, "status": "fail", "message": "mode must be 'primary' or 'second'."}
 
-    external_host = str(getattr(get_settings(), "EXTERNAL_CONSOLE_HOST", "") or "").strip()
+    external_host = _resolve_external_console_host(request, prefer_request_host=prefer_request_host)
     if not external_host:
         return {
             "code": 400,
@@ -2953,7 +3033,6 @@ async def node_external_console(
                 "console host is configured."
             ),
         }
-
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
         data = _read_lab_data(scoped_path)

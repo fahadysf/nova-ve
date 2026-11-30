@@ -31,7 +31,12 @@
   import { formatDiskBytes } from '$lib/services/formatBytes';
   import { createLabRefreshQueue } from '$lib/services/labRefreshQueue';
   import { toastStore } from '$lib/stores/toasts';
-  import { buildExternalConsoleUrl, externalConsoleStore } from '$lib/stores/externalConsole';
+  import {
+    buildExternalConsoleUrl,
+    externalConsoleStore,
+    openExternalBrowserUrl,
+    preopenExternalBrowserTab,
+  } from '$lib/stores/externalConsole';
   import { newAttachmentNonce } from '$lib/services/consoleSnippets';
   import { isSnippetConsole } from '$lib/services/consoleSnippetUi';
   import { SvelteFlowProvider } from '@xyflow/svelte';
@@ -1027,17 +1032,32 @@
     consoleWorkspace = { ...consoleWorkspace, tabs, zStack, activeTabId };
   }
 
-  // #269: with external mode on, console actions hand the node's console to
-  // the OS protocol handler (telnet://, vnc://, rdp://) instead of the
-  // embedded workspace. The backend advertises the reachable host:port for
-  // running nodes; any failure falls back to the in-browser console.
+  // #269 / #533: http/https request /external-console and open in a new browser
+  // tab; telnet/vnc/rdp/ssh use OS scheme handlers when external mode is on and
+  // fall back to the embedded HTML5 workspace on failure.
+  function externalConsolePath(
+    nodeId: number,
+    mode: 'primary' | 'second',
+    preferRequestHost: boolean
+  ): string {
+    const params = new URLSearchParams();
+    if (mode === 'second') {
+      params.set('mode', 'second');
+    }
+    if (preferRequestHost) {
+      params.set('prefer_request_host', 'true');
+    }
+    const query = params.toString();
+    return `/api/labs/${labId}/nodes/${nodeId}/external-console${query ? `?${query}` : ''}`;
+  }
+
   async function launchExternalConsole(
     node: NodeData,
     mode: 'primary' | 'second' = 'primary'
   ): Promise<boolean> {
     try {
       const response = await apiRequest<ExternalConsoleInfo>(
-        `/api/labs/${labId}/nodes/${node.id}/external-console${mode === 'second' ? '?mode=second' : ''}`,
+        externalConsolePath(node.id, mode, false),
         { suppressToast: true }
       );
       triggerExternalUrl(buildExternalConsoleUrl(response.data));
@@ -1046,6 +1066,30 @@
       const reason = error instanceof ApiError ? error.message : 'External console is unavailable.';
       toastStore.push(`${reason} Opening the in-browser console instead.`, 'info');
       return false;
+    }
+  }
+
+  async function launchBrowserConsole(
+    node: NodeData,
+    mode: 'primary' | 'second' = 'primary'
+  ): Promise<void> {
+    const pendingTab = preopenExternalBrowserTab();
+    if (!pendingTab) {
+      toastStore.push('Pop-up blocked. Allow pop-ups for this site to open web consoles.', 'error');
+      return;
+    }
+    try {
+      const response = await apiRequest<ExternalConsoleInfo>(
+        externalConsolePath(node.id, mode, $externalConsoleStore === 'off'),
+        { suppressToast: true }
+      );
+      openExternalBrowserUrl(buildExternalConsoleUrl(response.data), pendingTab);
+    } catch (error) {
+      if (!pendingTab.closed) {
+        pendingTab.close();
+      }
+      const reason = error instanceof ApiError ? error.message : 'External console is unavailable.';
+      toastStore.push(reason, 'error');
     }
   }
 
@@ -1068,6 +1112,12 @@
   ): Promise<ConsoleTab | null> {
     if (node.status !== 2 || node.transientStatus) {
       toastStore.push('Start the node before opening the HTML5 console.');
+      return null;
+    }
+
+    const targetConsole = String((mode === 'second' ? node.secondConsole : node.console) ?? '').trim().toLowerCase();
+    if ((targetConsole === 'http' || targetConsole === 'https') && !options.builtin) {
+      await launchBrowserConsole(node, mode);
       return null;
     }
 
@@ -1130,7 +1180,8 @@
   }
 
   async function handleConsoleNodeChange(event: Event) {
-    const selectedId = Number((event.currentTarget as HTMLSelectElement).value);
+    const selectEl = event.currentTarget as HTMLSelectElement;
+    const selectedId = Number(selectEl.value);
     const node = nodeList.find((candidate) => candidate.id === selectedId);
     if (node) {
       if ($externalConsoleStore !== 'on') {
@@ -1143,7 +1194,10 @@
         }
       }
 
-      await openConsole(node);
+      const opened = await openConsole(node);
+      if (!opened) {
+        selectEl.value = activeConsoleTabState ? String(activeConsoleTabState.nodeId) : '';
+      }
     }
   }
 
@@ -1543,7 +1597,7 @@
               type="button"
               data-testid="external-console-toggle"
               aria-pressed={$externalConsoleStore === 'on'}
-              title="Launch consoles in desktop apps via telnet://, vnc:// or rdp:// links. The OS needs a client registered for the scheme; the first click shows the browser's allow prompt."
+              title="Launch consoles in desktop apps via telnet://, vnc://, rdp:// or ssh:// links (http/https open in a new tab using the configured host when enabled). The OS needs a client registered for the scheme; the first click shows the browser's allow prompt."
               class={`inline-flex items-center justify-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] uppercase tracking-[0.18em] transition ${
                 $externalConsoleStore === 'on'
                   ? 'border-blue-500/60 bg-blue-500/20 text-[color:var(--fg-on-accent-soft)]'

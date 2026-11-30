@@ -1989,11 +1989,35 @@ class TestConsoleHandOff:
         # Nothing to time: this session will never be reported closed.
         assert audit_service._open_consoles._opened == {}
 
-    async def test_no_launch_when_no_external_host_is_configured(self, audit_events, console_env, client):
-        response = await client.get(f"/api/labs/{LAB_FILE}/nodes/1/external-console")
+    async def test_no_launch_when_no_external_host_and_no_valid_host_header(
+        self, audit_events, console_env, client
+    ):
+        response = await client.get(
+            f"/api/labs/{LAB_FILE}/nodes/1/external-console",
+            headers={"host": "bad host"},
+        )
 
         assert response.json()["code"] == 400
         assert audit_events == []
+
+    async def test_falls_back_to_raw_host_header_when_external_host_unset(
+        self, audit_events, console_env, client
+    ):
+        response = await client.get(
+            f"/api/labs/{LAB_FILE}/nodes/1/external-console",
+            headers={"host": "console.local:8443", "x-forwarded-host": "evil.invalid"},
+        )
+
+        assert response.json()["code"] == 200
+        assert response.json()["data"]["host"] == "console.local"
+        assert audit_events == [
+            AuditEvent(
+                event="console.open",
+                actor="admin",
+                **ALICE_OPEN,
+                detail={**ON_ALPINE, "console_mode": "primary", "protocol": "telnet", "via": "external"},
+            )
+        ]
 
     async def test_a_stopped_node_hands_off_nothing(self, audit_events, external_on, client, monkeypatch):
         monkeypatch.setattr(NodeRuntimeService, "is_node_running", lambda self, lab_id, node_id: False)
