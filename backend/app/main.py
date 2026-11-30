@@ -315,6 +315,20 @@ async def start_node_metrics_polling():
 
 
 @app.on_event("startup")
+async def start_session_online_reconcile():
+    """#475: keep the Users online badge honest on a fixed cadence.
+
+    The badge used to latch at login and only clear on an explicit logout,
+    so every session that ended by timeout stayed "online" forever — even
+    across restarts, since the flag lives in Postgres. The loop sweeps
+    first, so this startup hook reconciles stale flags immediately.
+    """
+    from app.services.session_online_poller import run_session_online_reconcile
+
+    app.state.session_online_task = asyncio.create_task(run_session_online_reconcile(settings))
+
+
+@app.on_event("startup")
 async def start_cluster():
     """#436: load cluster state and reconcile hosts in the background.
 
