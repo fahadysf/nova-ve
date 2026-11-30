@@ -77,15 +77,19 @@ def _normalise_mac(value: Optional[str]) -> str:
 
 
 def _find_source_ethernet_by_mac(
-    source_files: Iterable[pathlib.Path], mac: str
+    source_files: Iterable[pathlib.Path],
+    mac: str,
+    orig_name: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Search the source netplan files for an ethernet whose
-    ``match.macaddress`` matches ``mac``.  Returns the stanza dict or
-    None.
+    ``match.macaddress`` matches ``mac``, falling back to matching the
+    original interface name (stanza key or ``set-name``) when
+    ``match.macaddress`` is absent (e.g. Ubuntu Server subiquity static
+    netplans).  Returns the stanza dict or None.
     """
     mac_norm = _normalise_mac(mac)
-    if not mac_norm:
-        return None
+    orig_norm = orig_name.strip() if isinstance(orig_name, str) else ""
+    fallback_stanza: Optional[Dict[str, Any]] = None
     for path in source_files:
         data = _load_yaml(path)
         if not data:
@@ -93,25 +97,108 @@ def _find_source_ethernet_by_mac(
         ethernets = (data.get("network") or {}).get("ethernets") or {}
         if not isinstance(ethernets, dict):
             continue
-        for _name, stanza in ethernets.items():
+        for name, stanza in ethernets.items():
             if not isinstance(stanza, dict):
                 continue
-            match_block = stanza.get("match") or {}
-            stanza_mac = _normalise_mac(match_block.get("macaddress"))
-            if stanza_mac == mac_norm:
+            match_block = stanza.get("match")
+            stanza_mac = (
+                _normalise_mac(match_block.get("macaddress"))
+                if isinstance(match_block, dict)
+                else ""
+            )
+            if mac_norm and stanza_mac == mac_norm:
                 return stanza
-    return None
+            if orig_norm and not stanza_mac and fallback_stanza is None:
+                set_name = stanza.get("set-name")
+                if name == orig_norm or (isinstance(set_name, str) and set_name.strip() == orig_norm):
+                    fallback_stanza = stanza
+    return fallback_stanza
+
+
+def prune_selected_ethernets(
+    netplan_dir: pathlib.Path,
+    *,
+    macs: Iterable[str],
+    orig_names: Iterable[str],
+) -> List[pathlib.Path]:
+    """Remove only the selected ethernet stanzas from existing netplan YAML
+    files in ``netplan_dir`` (used by subset Bridge-Cloud selection so
+    unselected/management interfaces keep their existing netplan untouched).
+
+    Returns the list of modified or removed file paths.
+    """
+    mac_set = {_normalise_mac(m) for m in macs if _normalise_mac(m)}
+    orig_set = {o.strip() for o in orig_names if isinstance(o, str) and o.strip()}
+    touched: List[pathlib.Path] = []
+    if not netplan_dir.is_dir() or (not mac_set and not orig_set):
+        return touched
+
+    for path in sorted(netplan_dir.glob("*.yaml")):
+        if path.name in ("50-nova-ve-transitional.yaml", "60-nova-ve-bridge-cloud.yaml"):
+            continue
+        if path.is_symlink():
+            continue
+        data = _load_yaml(path)
+        if not data:
+            continue
+        network = data.get("network")
+        if not isinstance(network, dict):
+            continue
+        ethernets = network.get("ethernets")
+        if not isinstance(ethernets, dict):
+            continue
+
+        to_remove: List[str] = []
+        for name, stanza in ethernets.items():
+            if not isinstance(stanza, dict):
+                continue
+            match_block = stanza.get("match")
+            stanza_mac = (
+                _normalise_mac(match_block.get("macaddress"))
+                if isinstance(match_block, dict)
+                else ""
+            )
+            set_name = stanza.get("set-name")
+            set_name_norm = set_name.strip() if isinstance(set_name, str) else ""
+            if stanza_mac and stanza_mac in mac_set:
+                to_remove.append(name)
+            elif not stanza_mac and (name in orig_set or (set_name_norm and set_name_norm in orig_set)):
+                to_remove.append(name)
+
+        if not to_remove:
+            continue
+
+        for name in to_remove:
+            ethernets.pop(name, None)
+
+        other_sections = [
+            k for k, v in network.items()
+            if k not in ("version", "renderer", "ethernets") and v
+        ]
+        if not ethernets and not other_sections:
+            path.unlink()
+        else:
+            if not ethernets:
+                network.pop("ethernets", None)
+            path.write_text(render_yaml(data))
+            try:
+                path.chmod(0o600)
+            except OSError:
+                pass
+        touched.append(path)
+    return touched
 
 
 def build_transitional_config(
     ifaces: List[str],
     *,
     mac_map: Dict[str, str],
+    orig_map: Optional[Dict[str, str]] = None,
     migrate_from: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     """Phase B transitional netplan: NO bridges yet.
 
-    Each ``ethN`` gets the L3 config from the MAC-matched source
+    Each ``ethN`` gets the L3 config from the MAC- or name-matched source
     ethernet (so static IPs survive the rename), with a ``match`` block
     pinning by MAC.  Used between Phase B reboot and Phase C apply.
     """
@@ -125,10 +212,11 @@ def build_transitional_config(
     ethernets: Dict[str, Dict[str, Any]] = {}
     for iface in ifaces:
         mac = mac_map.get(iface, "")
+        orig = (orig_map or {}).get(iface)
         stanza: Dict[str, Any] = {"match": {"macaddress": mac}} if mac else {}
         copied_from_source = False
-        if source_files and mac:
-            src = _find_source_ethernet_by_mac(source_files, mac)
+        if source_files and (mac or orig):
+            src = _find_source_ethernet_by_mac(source_files, mac, orig_name=orig)
             if src:
                 for field in _L3_FIELDS:
                     if field in src:
@@ -160,14 +248,15 @@ def build_config(
     ifaces: List[str],
     *,
     mac_map: Optional[Dict[str, str]] = None,
+    orig_map: Optional[Dict[str, str]] = None,
     migrate_from: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     """Build the netplan v2 structure for ``ifaces``.
 
-    When ``mac_map`` and ``migrate_from`` are provided, each bridge
-    stanza inherits L3 fields from the source ethernet stanza identified
-    by MAC.  When source data is missing or doesn't match, the bridge
-    falls back to ``dhcp4: true``.
+    When ``mac_map`` (or ``orig_map``) and ``migrate_from`` are provided,
+    each bridge stanza inherits L3 fields from the source ethernet stanza
+    identified by MAC or original interface name.  When source data is
+    missing or doesn't match, the bridge falls back to ``dhcp4: true``.
     """
     source_files: List[pathlib.Path] = []
     if migrate_from is not None and migrate_from.exists():
@@ -192,8 +281,10 @@ def build_config(
         if mac_map and iface in mac_map:
             bridge_cfg["macaddress"] = mac_map[iface]
         applied_from_source = False
-        if source_files and mac_map and iface in mac_map:
-            stanza = _find_source_ethernet_by_mac(source_files, mac_map[iface])
+        mac = (mac_map or {}).get(iface, "")
+        orig = (orig_map or {}).get(iface)
+        if source_files and (mac or orig):
+            stanza = _find_source_ethernet_by_mac(source_files, mac, orig_name=orig)
             if stanza:
                 for field in _L3_FIELDS:
                     if field in stanza:
@@ -254,6 +345,22 @@ def _parse_iface_mac_pairs(values: List[str]) -> Dict[str, str]:
     return out
 
 
+def _parse_iface_orig_pairs(values: List[str]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for raw in values or []:
+        if ":" not in raw:
+            raise SystemExit(f"--iface-orig expects 'ethN:<orig_iface>': {raw!r}")
+        iface, orig = raw.split(":", 1)
+        iface = iface.strip()
+        orig = orig.strip()
+        if not _IFACE_RE.match(iface):
+            raise SystemExit(f"--iface-orig: invalid iface name {iface!r}")
+        if not orig or any(ch.isspace() for ch in orig):
+            raise SystemExit(f"--iface-orig: invalid original iface name {orig!r}")
+        out[iface] = orig
+    return out
+
+
 def main(argv: List[str]) -> int:
     parser = argparse.ArgumentParser(prog="nova-ve-netplan-gen.py")
     parser.add_argument("ifaces", nargs="+", help="physical iface names (eth0, eth1, ...)")
@@ -272,7 +379,7 @@ def main(argv: List[str]) -> int:
         type=pathlib.Path,
         default=None,
         help="copy L3 config (addresses/routes/nameservers/dhcp4/etc.) "
-        "from each MAC-matched ethernet in this netplan dir/file onto "
+        "from each MAC- or name-matched ethernet in this netplan dir/file onto "
         "the corresponding br-ethN bridge",
     )
     parser.add_argument(
@@ -282,10 +389,23 @@ def main(argv: List[str]) -> int:
         help="ethN:<MAC> pair for --migrate-from lookups (repeatable)",
     )
     parser.add_argument(
+        "--iface-orig",
+        action="append",
+        default=[],
+        help="ethN:<orig_iface> pair for name-based --migrate-from fallback (repeatable)",
+    )
+    parser.add_argument(
         "--transitional",
         action="store_true",
         help="emit ethernet-only netplan (no bridges) — used by Phase B "
         "to keep the host reachable across the rename reboot",
+    )
+    parser.add_argument(
+        "--prune-dir",
+        type=pathlib.Path,
+        default=None,
+        help="remove only the MAC/orig-matched ethernet stanzas from *.yaml "
+        "in this directory (used by subset Bridge-Cloud selection)",
     )
     args = parser.parse_args(argv)
 
@@ -295,16 +415,24 @@ def main(argv: List[str]) -> int:
         return 2
 
     mac_map = _parse_iface_mac_pairs(args.iface_mac)
+    orig_map = _parse_iface_orig_pairs(args.iface_orig)
+    if args.prune_dir is not None:
+        prune_selected_ethernets(
+            args.prune_dir,
+            macs=mac_map.values(),
+            orig_names=orig_map.values(),
+        )
+        return 0
     if args.transitional:
         if not mac_map:
             sys.stderr.write("--transitional requires at least one --iface-mac pair\n")
             return 2
         config = build_transitional_config(
-            args.ifaces, mac_map=mac_map, migrate_from=args.migrate_from
+            args.ifaces, mac_map=mac_map, orig_map=orig_map, migrate_from=args.migrate_from
         )
     else:
         config = build_config(
-            args.ifaces, mac_map=mac_map, migrate_from=args.migrate_from
+            args.ifaces, mac_map=mac_map, orig_map=orig_map, migrate_from=args.migrate_from
         )
     body = render_yaml(config)
 
