@@ -17,6 +17,20 @@ This project uses the standard open source workflow:
 
 Direct pushes to the upstream repository are reserved for project maintainers.
 
+## Maintainer Workflow
+
+Maintainers land every change the same way, however small:
+
+1. **Issue.** State the problem, scope and acceptance criteria. Reference `#NNN` in the branch, commits and PR.
+2. **Isolated worktree.** Branch from the current `main` into a throwaway worktree (`git worktree add -b feat/<topic>-<NNN> ../nova-ve-wt-<NNN> origin/main`). Development, tests and QA all happen there, never in the main checkout.
+3. **Test and QA.** Run the affected backend and frontend suites with new targeted tests. Check UI changes in the UI sandbox. Get an independent review for non-trivial diffs.
+4. **Pull request.** Rebase on `main`, push, and open a PR. CI must be green.
+5. **Admin merge** to `main` (`gh pr merge --admin --merge`).
+6. **Deploy to the test host.** Update its checkout to the merged `main`, then apply what the change needs: migrations, privileged helpers, a frontend build, a backend restart. Verify the result end to end on the running system.
+7. **Clean up.** Remove the worktree, the branches, test data and scratch files. Close the issue, and file follow-ups for anything deferred.
+
+A defect found on the test host gets its own issue and goes through the same lane.
+
 ## Before You Start
 
 - Read [README.md](README.md) for project context and conventions
