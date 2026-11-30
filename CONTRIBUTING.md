@@ -101,7 +101,20 @@ Please include, at minimum:
 - frontend `npm run check` results if frontend code changed
 - frontend `npm test` results if frontend code changed
 - frontend `npm run build` results if frontend code changed
+- `python3 scripts/check_docs.py` output if documentation changed, or if code it refers to moved
 - any manual test notes for behavior that is not yet automated
+
+## Documentation
+
+Documentation lives in `docs/` (the site built from `mkdocs.yml`), the `README.md` and this file. Run the documentation checks before opening a pull request that touches it — or that changes something it refers to, such as a moved script or a renamed endpoint:
+
+```bash
+python3 scripts/check_docs.py
+```
+
+They verify that every page is in the navigation, that relative links and anchors resolve, that tables are well formed, and that repository paths quoted in the documentation exist. CI runs the same script on every pull request, and a backend test verifies that every `/api/...` path quoted in the documentation is served by a route. Fix what they report in the same change.
+
+Keep public documentation generic and product-focused: no private host names or addresses, credential file paths, secret locations, or environment-specific validation details. To check a private term list without committing it, point `NOVA_VE_DOCS_DENYLIST` at a local file with one term per line.
 
 ## Commit Guidance
 
