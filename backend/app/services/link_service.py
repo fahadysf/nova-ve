@@ -231,7 +231,7 @@ def _build_implicit_network(network_id: int) -> dict:
 
 
 def _serialize_link(link: dict) -> dict:
-    return {
+    out = {
         "id": link.get("id"),
         "from": link.get("from"),
         "to": link.get("to"),
@@ -244,6 +244,26 @@ def _serialize_link(link: dict) -> dict:
         # US-204b: generation token stamped at hot-attach time.
         "runtime": link.get("runtime", {"attach_generation": 0}),
     }
+    control = _control_record(link)
+    if control is not None:
+        out["control"] = control
+    return out
+
+
+def _control_record(link: dict) -> dict | None:
+    """The link's runtime control record (#473), when it is one the link
+    runtime service wrote; ``None`` when there is none or it is unusable."""
+    # Imported here: the link runtime module imports this one.
+    from app.services.lab_link_runtime import CONTROL_KEY, ControlRecordError, read_control
+
+    try:
+        control = read_control(link)
+    except ControlRecordError:
+        return None
+    if control is None:
+        return None
+    updated_at = link[CONTROL_KEY].get("updated_at")
+    return {**control.as_dict(), "updated_at": updated_at if isinstance(updated_at, str) else None}
 
 
 def _link_with_state(link: dict) -> dict:

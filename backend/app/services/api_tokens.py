@@ -841,7 +841,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
     ), SCOPE_NODES_RUN),
     **_routes("GET", (f"{_LAB}/nodes/wipe/approvals/{{approval_id}}",), SCOPE_NODES_RUN),
     **_routes("GET", (f"{_LAB}/links/{{link_id}}/runtime",), SCOPE_LABS_READ),
-    **_routes("POST", (f"{_LAB}/links/{{link_id}}/runtime",), SCOPE_NODES_RUN),
+    **_routes("POST", (f"{_LAB}/links/{{link_id}}/runtime", f"{_LAB}/link-runtime"), SCOPE_NODES_RUN),
     **_routes("GET", (
         f"{_NODE}/console/headless", f"{_NODE}/console/headless/config/approvals/{{approval_id}}",
         f"{_NODE}/startup-config", f"{_NODE}/startup-config/reads/{{run_id}}",

@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <script lang="ts">
-  import { createEventDispatcher, onDestroy, setContext } from 'svelte';
+  import { createEventDispatcher, onDestroy, setContext, tick } from 'svelte';
   import { onMount } from 'svelte';
   import { writable, get } from 'svelte/store';
   import {
@@ -30,6 +30,7 @@
     Play,
     Plus,
     Share2,
+    SlidersHorizontal,
     Square,
     SquareTerminal,
     Trash2,
@@ -61,6 +62,8 @@
   import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
   import NetworkConfigModal from '$lib/components/canvas/NetworkConfigModal.svelte';
   import PortInfoPopover from '$lib/components/canvas/PortInfoPopover.svelte';
+  import LinkInspector from '$lib/components/canvas/LinkInspector.svelte';
+  import { LINK_EDGE_KEYBOARD_CONTEXT, type LinkEdgeKeyboard } from '$lib/services/linkRuntime';
   import { selectedPortInfoStore, type SelectedPortInfo } from '$lib/stores/portInfo';
   import { canvasPrefs } from '$lib/stores/canvasPrefs';
   import { infoPanels } from '$lib/stores/infoPanels';
@@ -1342,6 +1345,7 @@
 
   function closeMenu() {
     menu = null;
+    menuReturnFocus = null;
     portMenuTarget = null;
   }
 
@@ -2325,6 +2329,96 @@
     };
   });
 
+  // ── #473 link inspector ───────────────────────────────────────────────────
+  // Opens beside the canvas from the edge menu, the selected-link toolbar or
+  // the keyboard (Enter on a focused edge). It never changes zoom or
+  // selection; closing returns focus to the control that opened it.
+  type LinkInspectorSection = 'appearance' | 'behavior' | 'capture';
+  let linkInspector: {
+    edgeId: string;
+    section: LinkInspectorSection;
+    returnFocus: HTMLElement | SVGElement | null;
+    key: number;
+  } | null = null;
+  let linkInspectorSeq = 0;
+  let linkSettingsButton: HTMLButtonElement | null = null;
+  /** Edge to refocus when a keyboard-opened edge menu closes. */
+  let menuReturnFocus: HTMLElement | SVGElement | null = null;
+
+  $: inspectorEdge = linkInspector
+    ? $edgesStore.find((entry) => entry.id === linkInspector?.edgeId) ?? null
+    : null;
+  $: closeInspectorWithoutEdge(inspectorEdge);
+  /** The link was deleted (here or in another session): nothing to inspect. */
+  function closeInspectorWithoutEdge(edge: Edge | null) {
+    if (linkInspector && !edge) linkInspector = null;
+  }
+
+  function edgeFocusElement(edgeId: string): HTMLElement | SVGElement | null {
+    if (typeof document === 'undefined') return null;
+    for (const element of document.querySelectorAll<HTMLElement | SVGElement>('[data-link-edge-focus]')) {
+      if (element.getAttribute('data-link-edge-focus') === edgeId) return element;
+    }
+    return null;
+  }
+
+  function openLinkInspector(
+    edgeId: string,
+    section: LinkInspectorSection,
+    returnFocus: HTMLElement | SVGElement | null
+  ) {
+    if (zenMode) return;
+    selectedEdgeId = edgeId;
+    closeMenu();
+    closeAddMenu();
+    linkInspectorSeq += 1;
+    linkInspector = { edgeId, section, returnFocus, key: linkInspectorSeq };
+  }
+
+  async function closeLinkInspector() {
+    const closing = linkInspector;
+    linkInspector = null;
+    if (!closing) return;
+    await tick();
+    // The inspector returns focus to its invoker. An edge re-rendered while
+    // it was open (a saved label) replaced that element: use the edge's
+    // current focus target so keyboard users do not land on the page body.
+    const active = typeof document === 'undefined' ? null : document.activeElement;
+    if ((!active || active === document.body) && !closing.returnFocus?.isConnected) {
+      edgeFocusElement(closing.edgeId)?.focus();
+    }
+  }
+
+  setContext<LinkEdgeKeyboard>(LINK_EDGE_KEYBOARD_CONTEXT, {
+    activate: (edgeId, element) => {
+      openLinkInspector(edgeId, 'appearance', element as HTMLElement | SVGElement);
+    },
+    openMenu: (edgeId, element) => {
+      if (zenMode) return;
+      const rect = element.getBoundingClientRect();
+      selectedEdgeId = edgeId;
+      closeAddMenu();
+      menuReturnFocus = element as HTMLElement | SVGElement;
+      menu = {
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+        targetId: edgeId,
+        targetType: 'edge',
+      };
+      void tick().then(() => {
+        (document.querySelector('[data-testid="edge-menu-link-settings"]') as HTMLElement | null)?.focus();
+      });
+    },
+  });
+
+  function handleMenuKeyDown(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    const returnTo = menuReturnFocus;
+    closeMenu();
+    if (returnTo?.isConnected) returnTo.focus();
+  }
+
   // #258: findLinkEndpointForConnectionPoint removed with the manual
   // placement persistence it served.
 
@@ -2822,6 +2916,8 @@
       const point = eventPoint(event.detail.event);
       selectedEdgeId = event.detail.edge.id;
       closeAddMenu();
+      // Opened by pointer: an earlier keyboard-opened menu's focus target is stale.
+      menuReturnFocus = null;
       menu = {
         x: point.x,
         y: point.y,
@@ -3266,6 +3362,19 @@
       <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Selected Link</div>
       <button
         type="button"
+        bind:this={linkSettingsButton}
+        class="mt-3 mr-2 inline-flex items-center gap-1.5 rounded-md border border-gray-600 px-3 py-2 uppercase tracking-[0.05em] text-gray-100 hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--accent-ring)]"
+        data-testid="selected-link-settings"
+        aria-pressed={linkInspector?.edgeId === selectedEdgeId}
+        on:click={() => {
+          if (selectedEdgeId) openLinkInspector(selectedEdgeId, 'appearance', linkSettingsButton);
+        }}
+      >
+        <SlidersHorizontal class="h-3.5 w-3.5" aria-hidden="true" />
+        Link settings
+      </button>
+      <button
+        type="button"
         class="mt-3 rounded-md border border-red-400/40 px-3 py-2 uppercase tracking-[0.05em] text-red-100 hover:bg-red-500/10"
         on:click={() => {
           if (selectedEdgeId) {
@@ -3285,7 +3394,7 @@
       tabindex="-1"
       class="fixed z-30 min-w-44 rounded-lg border border-gray-700 bg-gray-900/95 p-1 shadow-xl shadow-black/30 backdrop-blur"
       use:anchoredMenu={{ x: menu.x, y: menu.y }}
-      on:keydown|stopPropagation={() => {}}
+      on:keydown|stopPropagation={handleMenuKeyDown}
       on:mousedown|stopPropagation
       on:mouseup|stopPropagation
       on:click|stopPropagation
@@ -3506,6 +3615,31 @@
           Auto-positioned
         </div>
       {:else}
+        <button
+          type="button"
+          class="menu-item"
+          role="menuitem"
+          data-testid="edge-menu-link-settings"
+          on:click|preventDefault|stopPropagation={() => {
+            const edgeId = menu?.targetId;
+            if (edgeId) openLinkInspector(edgeId, 'appearance', menuReturnFocus ?? edgeFocusElement(edgeId));
+          }}
+        >
+          <span>Link settings</span><SlidersHorizontal class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="menu-item"
+          role="menuitem"
+          data-testid="edge-menu-capture"
+          on:click|preventDefault|stopPropagation={() => {
+            const edgeId = menu?.targetId;
+            if (edgeId) openLinkInspector(edgeId, 'capture', menuReturnFocus ?? edgeFocusElement(edgeId));
+          }}
+        >
+          <span>Capture packets</span><Download class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+        </button>
+        <div class="mx-2 my-1 border-t border-gray-700"></div>
         <div class="px-2 pt-1 pb-0.5 text-[10px] uppercase tracking-widest text-gray-500">Line style</div>
         {#each ([['straight', 'Straight'], ['bezier', 'Curved'], ['orthogonal', 'Orthogonal']] as const) as [styleVal, styleLabel]}
           <button
@@ -3535,6 +3669,22 @@
         </button>
       {/if}
     </div>
+  {/if}
+
+  {#if !zenMode && linkInspector && inspectorEdge}
+    {#key linkInspector.key}
+      <LinkInspector
+        labPath={labId}
+        edge={inspectorEdge}
+        readOnly={canvasLocked}
+        readOnlyReason="The canvas is locked. Unlock it with the lock control to change link settings."
+        initialSection={linkInspector.section}
+        returnFocusTo={linkInspector.returnFocus}
+        onClose={closeLinkInspector}
+        onSnapshotNeeded={() => dispatch('snapshot-needed')}
+        onRevision={(revision) => adoptRevision({ revision })}
+      />
+    {/key}
   {/if}
 
   {#if !zenMode && topologyChangeBanner}

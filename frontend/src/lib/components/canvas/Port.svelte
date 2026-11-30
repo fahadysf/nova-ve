@@ -9,6 +9,9 @@
   import type { LiveMacState, NodeInterface, PortPosition } from '$lib/types';
   import { dragLinkStore, getDragLinkSnapshot } from '$lib/stores/dragLink';
   import { togglePortInfo } from '$lib/stores/portInfo';
+  import { labState } from '$lib/stores/labState';
+  import { captureSession } from '$lib/services/captureSession';
+  import { linkForInterface, portIndicators } from '$lib/services/linkRuntime';
   import PortTooltip from './PortTooltip.svelte';
 
   // US-079: a click is a mousedown+mouseup pair within this time/distance
@@ -120,6 +123,20 @@
   })();
 
   $: hasMismatch = liveMac?.state === 'mismatch';
+
+  // #473: the receiving port holds its link's runtime control, so carrier
+  // down / impaired / capturing show here as one small badge (the highest
+  // precedence glyph) with every state in its text equivalent.
+  $: portControl = newConnectionSlot
+    ? null
+    : linkForInterface($labState.links, nodeId, interfaceIndex)?.control ?? null;
+  $: portCapturing = !newConnectionSlot
+    && $captureSession?.status === 'capturing'
+    && $captureSession.target.labPath === ($labState.labId ?? '')
+    && $captureSession.target.nodeId === nodeId
+    && $captureSession.target.interfaceIndex === interfaceIndex;
+  $: portBadges = newConnectionSlot ? [] : portIndicators(portControl, portCapturing);
+  $: portBadgeText = portBadges.map((entry) => entry.text).join('. ');
 
   // Only render the XYFlow Handle when we are actually inside a SvelteFlow
   // component tree. Outside that context (e.g. unit tests) the Handle calls
@@ -391,7 +408,11 @@
   data-port-live-state={liveMac?.state ?? ''}
   role="button"
   tabindex="0"
-  aria-label={newConnectionSlot ? `New connection for ${nodeName ?? `node ${nodeId}`}` : `Port ${renderedInterfaceName}`}
+  aria-label={newConnectionSlot
+    ? `New connection for ${nodeName ?? `node ${nodeId}`}`
+    : portBadgeText
+      ? `Port ${renderedInterfaceName}. ${portBadgeText}`
+      : `Port ${renderedInterfaceName}`}
   on:mousedown={handleMouseDown}
   on:mouseup={handleMouseUp}
   on:keydown={handleKeyDown}
@@ -445,6 +466,21 @@
       data-testid="port-mismatch-dot"
       aria-hidden="true"
     ></span>
+  {/if}
+  {#if portBadges.length > 0}
+    <span
+      class={`port-affordance port-indicator pointer-events-none absolute -bottom-2 -left-2 flex h-3 w-3 items-center justify-center rounded-full border bg-gray-950 font-mono text-[8px] font-bold leading-none ${
+        portBadges[0].kind === 'down'
+          ? 'border-red-400 text-red-400'
+          : portBadges[0].kind === 'capturing'
+            ? 'border-sky-400 text-sky-400'
+            : 'border-amber-300 text-amber-300'
+      }`}
+      data-testid="port-indicator"
+      data-indicators={portBadges.map((entry) => entry.kind).join(' ')}
+      title={portBadgeText}
+      aria-hidden="true"
+    >{portBadges[0].glyph}</span>
   {/if}
   {#if connected && !newConnectionSlot}
     <!-- Vertical pills swap the padding utilities: writing-mode vertical-rl

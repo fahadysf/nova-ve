@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { getContext, onDestroy } from 'svelte';
   import {
     defaultScheduler,
     type Obstacle,
@@ -11,6 +11,17 @@
     type Style,
   } from '$lib/services/router';
   import type { LinkStyle } from '$lib/types';
+  import { labState } from '$lib/stores/labState';
+  import { captureSession } from '$lib/services/captureSession';
+  import {
+    edgeAccessibleName,
+    edgeEndpoints,
+    edgeIndicators,
+    LINK_EDGE_KEYBOARD_CONTEXT,
+    type EdgeEndpointRef,
+    type EdgeIndicatorState,
+    type LinkEdgeKeyboard,
+  } from '$lib/services/linkRuntime';
 
   // SvelteFlow edge props (subset we use).
   export let id: string;
@@ -32,7 +43,10 @@
     obstacles?: Obstacle[];
     divergent?: boolean;
     last_checked?: string | null;
-  } | undefined = undefined;
+    endpoints?: EdgeEndpointRef[];
+  } & EdgeIndicatorState | undefined = undefined;
+
+  const keyboard = getContext<LinkEdgeKeyboard | undefined>(LINK_EDGE_KEYBOARD_CONTEXT);
 
   let result: RouteResult | null = null;
   let lastKey = '';
@@ -100,12 +114,41 @@
   $: dAttr = result?.d ?? `M ${from.x},${from.y} L ${to.x},${to.y}`;
   $: midX = (from.x + to.x) / 2;
   $: midY = (from.y + to.y) / 2;
-  $: isDivergent = data?.divergent === true;
-  $: divergentTooltip = isDivergent
-    ? `Declared in lab.json but not present in kernel. Last checked ${data?.last_checked ?? 'unknown'}.`
-    : '';
+  // #473: a capture running on one of this edge's endpoints (same lab).
+  $: capturing = (() => {
+    const session = $captureSession;
+    if (!session || session.status !== 'capturing') return false;
+    if (session.target.labPath !== ($labState.labId ?? '')) return false;
+    return (data?.endpoints ?? []).some(
+      (entry) => entry.node_id === session.target.nodeId && entry.interface_index === session.target.interfaceIndex
+    );
+  })();
+  $: indicators = edgeIndicators(data, capturing);
+  $: accessibleName = (() => {
+    const base = edgeAccessibleName(edgeEndpoints({ id, data: data as Record<string, unknown> | undefined }, $labState));
+    const states = indicators.map((entry) => entry.text);
+    return states.length ? `${base}. ${states.join('. ')}` : base;
+  })();
+  /** Glyphs sit just above the midpoint so the link label stays readable. */
+  const GLYPH_SPACING = 14;
+  $: glyphY = label ? midY - 14 : midY;
 
   let hovered = false;
+  let focused = false;
+
+  function handleKeyDown(event: KeyboardEvent) {
+    if (!keyboard) return;
+    const target = event.currentTarget as Element;
+    if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+      event.preventDefault();
+      event.stopPropagation();
+      keyboard.activate(id, target);
+    } else if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
+      event.preventDefault();
+      event.stopPropagation();
+      keyboard.openMenu(id, target);
+    }
+  }
 
   // Append a wider stroke-width to the existing inline style on hover.
   // Inline-style declarations later in the string win, so appending
@@ -120,7 +163,7 @@
     return `${base}; stroke-width: ${boldWidth}px`;
   }
 
-  $: visibleStyle = hovered ? boldenStyle(style) : (style ?? '');
+  $: visibleStyle = hovered || focused ? boldenStyle(style) : (style ?? '');
 </script>
 
 <!-- Invisible 8-unit hit area: ``pointer-events: stroke`` confines
@@ -128,20 +171,58 @@
      requested), and ``vector-effect: non-scaling-stroke`` keeps that
      tolerance in screen pixels at any zoom level. Mouse enter/leave on
      this path drives the hover state used to bolden the visible line.
-     Click events bubble up to svelte-flow's edge wrapper for selection. -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<path
-  class="nv-link-edge-hitbox"
-  d={dAttr}
-  fill="none"
-  stroke="transparent"
-  stroke-width="8"
-  vector-effect="non-scaling-stroke"
-  pointer-events="stroke"
-  aria-hidden="true"
-  on:pointerenter={() => (hovered = true)}
-  on:pointerleave={() => (hovered = false)}
-/>
+     Click events bubble up to svelte-flow's edge wrapper for selection.
+     #473: it is also the edge's keyboard tab stop (see LinkEdgeKeyboard). -->
+{#if keyboard}
+  <path
+    class="nv-link-edge-hitbox"
+    d={dAttr}
+    fill="none"
+    stroke="transparent"
+    stroke-width="8"
+    vector-effect="non-scaling-stroke"
+    pointer-events="stroke"
+    role="button"
+    tabindex="0"
+    aria-label={accessibleName}
+    aria-keyshortcuts="Enter Shift+F10"
+    data-link-edge-focus={id}
+    on:pointerenter={() => (hovered = true)}
+    on:pointerleave={() => (hovered = false)}
+    on:focus={() => (focused = true)}
+    on:blur={() => (focused = false)}
+    on:keydown={handleKeyDown}
+  />
+{:else}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <path
+    class="nv-link-edge-hitbox"
+    d={dAttr}
+    fill="none"
+    stroke="transparent"
+    stroke-width="8"
+    vector-effect="non-scaling-stroke"
+    pointer-events="stroke"
+    aria-hidden="true"
+    on:pointerenter={() => (hovered = true)}
+    on:pointerleave={() => (hovered = false)}
+  />
+{/if}
+
+{#if focused}
+  <path
+    class="nv-link-edge-focus-ring"
+    d={dAttr}
+    fill="none"
+    stroke="var(--border-focus)"
+    stroke-width="6"
+    stroke-opacity="0.45"
+    vector-effect="non-scaling-stroke"
+    pointer-events="none"
+    aria-hidden="true"
+    data-testid="link-edge-focus-ring"
+  />
+{/if}
 
 <path
   {id}
@@ -168,24 +249,65 @@
   </text>
 {/if}
 
-{#if isDivergent}
-  <text
-    class="svelte-flow__edge-divergent-glyph"
-    data-testid="divergent-glyph"
-    x={midX}
-    y={midY}
-    text-anchor="middle"
-    dominant-baseline="middle"
-    style="fill: var(--edge-divergent); font-size: 14px; font-weight: bold; pointer-events: all;"
+<!-- #473: status glyphs in canvas precedence (missing attachment alone;
+     else carrier down, capturing, impaired). Each glyph has a distinct
+     shape and a text equivalent (<title> + aria-label), so the state
+     reads without color. -->
+{#each indicators as indicator, index (indicator.kind)}
+  <g
+    class="nv-link-edge-indicator nv-link-edge-indicator-{indicator.kind}"
+    data-testid={indicator.kind === 'divergent' ? 'divergent-glyph' : `edge-indicator-${indicator.kind}`}
+    data-indicator={indicator.kind}
+    role="img"
+    aria-label={indicator.text}
+    transform={`translate(${midX + (index - (indicators.length - 1) / 2) * GLYPH_SPACING}, ${indicator.kind === 'divergent' ? midY : glyphY})`}
   >
-    {'⚠'}
-    <title>{divergentTooltip}</title>
-  </text>
-{/if}
+    <title>{indicator.text}</title>
+    {#if indicator.kind !== 'divergent' && indicator.kind !== 'orphan'}
+      <circle r="6.5" class="nv-link-edge-indicator-bg" />
+    {/if}
+    <text
+      text-anchor="middle"
+      dominant-baseline="central"
+      class="nv-link-edge-indicator-glyph"
+    >{indicator.glyph}</text>
+  </g>
+{/each}
 
 <style>
   .nv-link-edge-hitbox {
     cursor: pointer;
+    outline: none;
+  }
+  .nv-link-edge-indicator {
+    pointer-events: all;
+  }
+  .nv-link-edge-indicator-bg {
+    fill: var(--surface-2);
+    stroke: var(--border-strong);
+    stroke-width: 1;
+  }
+  .nv-link-edge-indicator-glyph {
+    font-size: 10px;
+    font-weight: 700;
+    fill: var(--fg-1);
+  }
+  .nv-link-edge-indicator-divergent .nv-link-edge-indicator-glyph {
+    fill: var(--edge-divergent);
+    font-size: 14px;
+  }
+  .nv-link-edge-indicator-orphan .nv-link-edge-indicator-glyph {
+    fill: var(--edge-warning);
+    font-size: 14px;
+  }
+  .nv-link-edge-indicator-down .nv-link-edge-indicator-glyph {
+    fill: var(--red-400);
+  }
+  .nv-link-edge-indicator-capturing .nv-link-edge-indicator-glyph {
+    fill: var(--sky-500);
+  }
+  .nv-link-edge-indicator-impaired .nv-link-edge-indicator-glyph {
+    fill: var(--amber-300);
   }
   .svelte-flow__edge-path {
     transition: stroke-width 120ms ease-out;

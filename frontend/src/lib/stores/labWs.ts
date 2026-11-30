@@ -322,12 +322,18 @@ export function createLabWsStores(client: WsClient): LabWsStores {
     emitLinkChange({ kind: 'deleted', link_id: String(rawId) });
   });
 
-  client.on('link_patched', (msg: WsMessage) => {
-    if (!isObject(msg.payload)) return;
-    const link = (msg.payload as { link?: unknown }).link;
-    if (!isObject(link)) return;
-    emitLinkChange({ kind: 'patched', link: link as unknown as Link });
-  });
+  // ``link_updated`` is what the backend publishes for an appearance PATCH
+  // and for a link-runtime change (#473); its payload is the whole
+  // serialized link, ``control`` included, so the receiver can replace the
+  // record and the impaired/down indicators follow without a reload.
+  for (const type of ['link_patched', 'link_updated']) {
+    client.on(type, (msg: WsMessage) => {
+      if (!isObject(msg.payload)) return;
+      const link = (msg.payload as { link?: unknown }).link;
+      if (!isObject(link) || link.id === undefined || link.id === null) return;
+      emitLinkChange({ kind: 'patched', link: link as unknown as Link });
+    });
+  }
 
   client.on('node_state', (msg: WsMessage) => {
     if (!isObject(msg.payload)) return;

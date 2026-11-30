@@ -1953,3 +1953,93 @@ describe('TopologyCanvas theme artwork (#421)', () => {
     expect(Number(flow.getAttribute('data-node-publications'))).toBe(settled);
   });
 });
+
+describe('TopologyCanvas link inspector entry points (#473)', () => {
+  const hotplug = { hotplug: true, max_nics: 8, machine: 'q35' as const };
+  const p2p: NetworkData = {
+    id: 21, name: 'Net 21', type: 'bridge', left: 0, top: 0, icon: 'Cloud.png',
+    visibility: false, implicit: true, count: 2,
+  };
+  const pairLinks: Link[] = [
+    { id: 'lnk_201', from: { node_id: 1, interface_index: 0 }, to: { network_id: 21 }, style_override: null, label: '', color: '', width: '1' },
+    { id: 'lnk_202', from: { node_id: 2, interface_index: 1 }, to: { network_id: 21 }, style_override: null, label: '', color: '', width: '1' },
+  ];
+
+  function renderPair() {
+    return renderCanvas(
+      { '1': makeNode(1, 'edge-a', 2, hotplug, 2), '2': makeNode(2, 'edge-b', 2, hotplug, 2) },
+      { '21': p2p },
+      pairLinks
+    );
+  }
+
+  async function flowEvent(type: string, detail: unknown) {
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', { detail: { type, detail } }));
+  }
+
+  async function openEdgeMenu() {
+    await flowEvent('edgecontextmenu', { edge: { id: 'pair:net21' }, event: new MouseEvent('contextmenu') });
+  }
+
+  it('offers Link settings and Capture packets in the edge menu and opens the inspector', async () => {
+    renderPair();
+    await openEdgeMenu();
+    expect(screen.getByTestId('edge-menu-link-settings').textContent).toContain('Link settings');
+    expect(screen.getByTestId('edge-menu-capture').textContent).toContain('Capture packets');
+
+    await fireEvent.click(screen.getByTestId('edge-menu-link-settings'));
+    const inspector = await screen.findByTestId('link-inspector');
+    expect(inspector.dataset.edgeId).toBe('pair:net21');
+    expect(screen.getByTestId('link-inspector-heading').textContent?.trim()).toBe('edge-a eth0 ↔ edge-b eth1');
+    expect(screen.queryByTestId('edge-menu-link-settings')).toBeNull();
+    // The selection is kept: the selected-link toolbar is still there.
+    expect(screen.getByTestId('selected-link-settings')).toBeTruthy();
+  });
+
+  it('Capture packets opens the inspector focused on the Capture section', async () => {
+    renderPair();
+    await openEdgeMenu();
+    await fireEvent.click(screen.getByTestId('edge-menu-capture'));
+    await screen.findByTestId('link-inspector');
+    await waitFor(() => expect(document.activeElement?.textContent).toBe('Capture'));
+  });
+
+  it('opens from the selected-link toolbar and returns focus there on close', async () => {
+    renderPair();
+    await flowEvent('edgeclick', { edge: { id: 'pair:net21' }, event: new MouseEvent('click') });
+    const button = screen.getByTestId('selected-link-settings');
+    button.focus();
+    await fireEvent.click(button);
+    await screen.findByTestId('link-inspector');
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+
+    await fireEvent.click(screen.getByTestId('link-inspector-close'));
+    await waitFor(() => expect(screen.queryByTestId('link-inspector')).toBeNull());
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('a locked canvas opens the inspector read-only', async () => {
+    renderPair();
+    await fireEvent.click(screen.getByLabelText('lock canvas'));
+    await openEdgeMenu();
+    await fireEvent.click(screen.getByTestId('edge-menu-link-settings'));
+    expect((await screen.findByTestId('link-inspector-readonly')).textContent).toContain('The canvas is locked.');
+    expect((screen.getByTestId('link-apply') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('closes the inspector when its link disappears', async () => {
+    renderPair();
+    await openEdgeMenu();
+    await fireEvent.click(screen.getByTestId('edge-menu-link-settings'));
+    await screen.findByTestId('link-inspector');
+    labState.setLinks([]);
+    await waitFor(() => expect(screen.queryByTestId('link-inspector')).toBeNull());
+  });
+
+  it('Escape closes the edge menu', async () => {
+    renderPair();
+    await openEdgeMenu();
+    await fireEvent.keyDown(screen.getByTestId('edge-menu-link-settings'), { key: 'Escape' });
+    expect(screen.queryByTestId('edge-menu-link-settings')).toBeNull();
+  });
+});

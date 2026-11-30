@@ -101,6 +101,8 @@ For work that should continue when the client disconnects, use `submit_lifecycle
 
 For a supported locally hosted QEMU link, call `get_link_runtime` to inspect support, saved settings and observed state. Use `set_link_runtime` with `settings.mode=preflight`, the interface and expected revision to check changes. Apply with `settings.mode=apply` to set carrier, delay, jitter, loss or bandwidth. A stopped node retains settings for its next start. An unsupported endpoint returns a reason before any settings are applied.
 
+Over REST, `POST /api/labs/{lab}/link-runtime` sets one or two link endpoints in one request, typically both ends of a point-to-point link with one direction each. Each target names its link, the node interface at its end and the settings to change. The request takes one expected revision and saves every endpoint under one new revision, or none. An endpoint that cannot be controlled refuses the whole request with a report for each endpoint. When applying fails part-way, the saved settings are restored and endpoints that already changed get their previous settings again. A `reconciliation_required` failure lists the links whose state could not be restored. Apply or reset their settings again.
+
 A wipe deletes the selected nodes' runtime disks. Request a wipe approval for the exact lab and node IDs, then review it in **Account → Profile → MCP tab**, under **Node wipe approvals**. Apply with the returned approval ID only after approval. A change to the lab or an expired or denied request requires a new approval.
 
 For REST, the equivalent bulk endpoints are `POST /api/labs/{lab}/nodes/start` and `POST /api/labs/{lab}/nodes/stop`. The single-node POST endpoints append `/{node_id}/start` or `/{node_id}/stop` after `/nodes`.
@@ -157,7 +159,7 @@ Here `{node}` means `/api/labs/{lab}/nodes/{node_id}` and `{lab}` means the save
 | Clone | `POST /api/labs/clone` |
 | Request, inspect and apply deletion | `POST /api/labs/{lab}/delete-approvals`, `GET /api/labs/{lab}/delete-approvals/{id}`, `POST /api/labs/{lab}/delete` |
 | Durable lifecycle execution and history | `POST` or `GET /api/labs/{lab}/operations`, `GET /api/labs/{lab}/operations/{id}`, `POST /api/labs/{lab}/operations/{id}/cancel` |
-| Link controls | `GET` or `POST /api/labs/{lab}/links/{link_id}/runtime` |
+| Link controls | `GET` or `POST /api/labs/{lab}/links/{link_id}/runtime`; both ends of a link: `POST /api/labs/{lab}/link-runtime` |
 | Headless console | `{node}/console/headless` and its `export`, `snippets` and `config` routes |
 | Startup configuration | `{node}/startup-config` and its `read`, `reads`, `approvals` and `apply` routes |
 | Interface capture | `POST {node}/interfaces/{interface_index}/capture` |

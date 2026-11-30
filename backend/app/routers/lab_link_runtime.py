@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 
-"""Link runtime control: the carrier and impairment of one link endpoint (#438).
+"""Link runtime control: the carrier and impairment of link endpoints (#438).
 
 One resource, ``/api/labs/{lab}/links/{link_id}/runtime``, with the same
 report from all three of its uses:
@@ -14,13 +14,17 @@ report from all three of its uses:
 * ``POST`` with ``mode=apply`` saves the settings under the caller's expected
   revision and, when the node runs, enforces and reads them back.
 
+``POST /api/labs/{lab}/link-runtime`` (#473) does the same for one or two
+endpoints as one change, typically both ends of a point-to-point link: one
+revision for both, or nothing at all. It reports each endpoint as above.
+
 The application operation lives in :mod:`app.services.lab_link_runtime`;
 this module types the requests and maps errors and outcomes to HTTP.
 
 What can be observed: the kernel reports the shaping and sysfs the TAP. QEMU
-acknowledges carrier changes over QMP. The report presents that acknowledgement
-separately from kernel shaping readback.
-know the guest's view checks it inside the guest.
+acknowledges carrier changes over QMP but cannot report them, so the report
+presents that acknowledgement separately from kernel shaping readback. A
+caller that must know the guest's view checks it inside the guest.
 """
 
 from __future__ import annotations
@@ -37,7 +41,7 @@ from app.routers.labs import LAB_ACCESS, _scoped_lab_path
 from app.schemas.user import UserRead
 from app.services import lab_link_runtime
 from app.services import host_net
-from app.services.lab_link_runtime import IMPAIRMENT_FIELDS, LinkRuntimeError
+from app.services.lab_link_runtime import IMPAIRMENT_FIELDS, MAX_TARGETS, EndpointChange, LinkRuntimeError
 from app.services.lab_lock import LabLockTimeout
 from app.services.lab_paths import LabMembershipPathError
 from app.services.lab_service import LEGACY_SCHEMA_ERROR
@@ -49,9 +53,24 @@ MAX_LOSS_PCT = host_net.LINK_SHAPE_LIMITS["loss_pct"]
 MAX_BANDWIDTH_KBPS = host_net.LINK_SHAPE_LIMITS["bandwidth_kbps"]
 
 router = APIRouter(prefix="/api/labs", tags=["links"], responses=COMMON_RESPONSES)
+# The paired route is a resource of the lab, not of one link.
+paired_router = APIRouter(prefix="/api/labs", tags=["links"], responses=COMMON_RESPONSES)
 
 _LinkId = Annotated[str, Path(min_length=1, max_length=128)]
 _Number = Annotated[int, Field(ge=0, strict=True)]
+_Revision = Annotated[int, Field(ge=0, strict=True, description=(
+    "The lab revision the caller read the link at. A different current "
+    "revision is refused with 409 and nothing changes."
+))]
+_Mode = Literal["preflight", "apply"]
+_MODE_DESCRIPTION = (
+    "`preflight` only checks and reports; `apply` saves the settings "
+    "and enforces them on a running node."
+)
+_Delay = Annotated[int, Field(ge=0, le=MAX_DELAY_MS, strict=True)] | None
+_Jitter = Annotated[int, Field(ge=0, le=MAX_JITTER_MS, strict=True)] | None
+_Loss = Annotated[int, Field(ge=0, le=MAX_LOSS_PCT, strict=True)] | None
+_Bandwidth = Annotated[int, Field(ge=0, le=MAX_BANDWIDTH_KBPS, strict=True)] | None
 
 
 # -- request ------------------------------------------------------------------
@@ -78,23 +97,46 @@ class LinkRuntimeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     interface: InterfaceRef
-    expected_revision: Annotated[int, Field(ge=0, strict=True, description=(
-        "The lab revision the caller read the link at. A different current "
-        "revision is refused with 409 and nothing changes."
-    ))]
-    mode: Literal["preflight", "apply"] = Field(
-        "apply", description=(
-            "`preflight` only checks and reports; `apply` saves the settings "
-            "and enforces them on a running node."
-        )
-    )
+    expected_revision: _Revision
+    mode: _Mode = Field("apply", description=_MODE_DESCRIPTION)
     up: StrictBool | None = Field(None, description="Guest-visible carrier of the interface.")
-    delay_ms: Annotated[int, Field(ge=0, le=MAX_DELAY_MS, strict=True)] | None = None
-    jitter_ms: Annotated[int, Field(ge=0, le=MAX_JITTER_MS, strict=True)] | None = None
-    loss_pct: Annotated[int, Field(ge=0, le=MAX_LOSS_PCT, strict=True)] | None = None
-    bandwidth_kbps: Annotated[int, Field(ge=0, le=MAX_BANDWIDTH_KBPS, strict=True)] | None = Field(
-        None, description="0 leaves the bandwidth unlimited."
-    )
+    delay_ms: _Delay = None
+    jitter_ms: _Jitter = None
+    loss_pct: _Loss = None
+    bandwidth_kbps: _Bandwidth = Field(None, description="0 leaves the bandwidth unlimited.")
+
+
+class LinkRuntimeTarget(BaseModel):
+    """One endpoint of a paired request: a link, the interface at its node
+    end, and its settings, which mean what they mean on the single-link route.
+
+    Shaping on an interface acts on the traffic travelling toward its node,
+    so on a point-to-point link the direction from A to B is set on the
+    endpoint of B and the direction from B to A on the endpoint of A.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    link_id: Annotated[str, Field(min_length=1, max_length=128)]
+    interface: InterfaceRef
+    up: StrictBool | None = Field(None, description="Guest-visible carrier of the interface.")
+    delay_ms: _Delay = None
+    jitter_ms: _Jitter = None
+    loss_pct: _Loss = None
+    bandwidth_kbps: _Bandwidth = Field(None, description="0 leaves the bandwidth unlimited.")
+
+
+class LinkRuntimePairRequest(BaseModel):
+    """Settings for one or two link endpoints, checked, saved and enforced
+    as one change: every endpoint is checked before anything is written,
+    and all are saved under one revision or none is. Each interface may be
+    named once."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: _Revision
+    mode: _Mode = Field("apply", description=_MODE_DESCRIPTION)
+    targets: Annotated[list[LinkRuntimeTarget], Field(min_length=1, max_length=MAX_TARGETS)]
 
 
 # -- report -------------------------------------------------------------------
@@ -168,7 +210,9 @@ class LinkRuntimeResult(BaseModel):
     reasons: list[SupportReason]
     previous: LinkSettings | None = Field(None, description="The saved settings before the request; `null` when there were none.")
     desired: LinkSettings = Field(description="The saved settings now, or the ones the request would save.")
-    outcome: Literal["observed", "supported", "unsupported", "unchanged", "pending", "completed"]
+    outcome: Literal["observed", "supported", "unsupported", "unchanged", "pending", "completed", "failed"] = Field(
+        description="`failed` appears only in the `data` of a failed paired request or of `reconciliation_required`."
+    )
     verification: Literal["verified", "acknowledged", "mismatch", "unverified", "pending"] = Field(
         description=(
             "How far the observation goes. `verified`: every setting was read back and agrees. "
@@ -204,6 +248,49 @@ class LinkRuntimeErrorResponse(BaseModel):
     data: LinkRuntimeResult | dict | None = None
 
 
+class LinkRuntimePairResult(BaseModel):
+    lab: str
+    mode: Literal["preflight", "apply"]
+    revision: int = Field(description="The lab revision after the request; one write for every endpoint.")
+    changed: bool = Field(description="Whether the saved settings of any endpoint changed.")
+    results: list[LinkRuntimeResult] = Field(description="One report per endpoint, in request order.")
+
+
+class LinkRuntimePairResponse(BaseModel):
+    """HTTP 200. `partial`: the settings were accepted, but for at least one
+    endpoint they could not be confirmed, or differ."""
+
+    code: int = 200
+    status: Literal["success", "partial"]
+    message: str
+    data: LinkRuntimePairResult
+
+
+class LinkRuntimePairFailure(BaseModel):
+    """The endpoints of a refused or failed paired request, in request order."""
+
+    results: list[LinkRuntimeResult]
+    failed_targets: list[str] | None = Field(None, description=(
+        "`reconciliation_required` only: the links that may not match their saved settings."
+    ))
+
+
+class LinkRuntimePairErrorResponse(BaseModel):
+    """A refused or failed paired request.
+
+    `data` holds a report per endpoint for `unsupported`, `failed` and
+    `reconciliation_required`; `link_id` for `invalid_settings`; the
+    interface for `duplicate_target` and `interface_mismatch`; and
+    `current_revision` with `expected_revision` for a stale revision.
+    """
+
+    code: int
+    status: Literal["fail"] = "fail"
+    reason: str
+    message: str
+    data: LinkRuntimePairFailure | dict | None = None
+
+
 _READ_FAILURES = {
     code: {"model": LinkRuntimeErrorResponse, "description": text}
     for code, text in (
@@ -219,7 +306,26 @@ _WRITE_FAILURES = {
               "change is in flight on this interface; retry."),
         (422, "Invalid settings, an interface that is not the link's endpoint, or an endpoint "
               "this host cannot control (`unsupported`, with the report in `data`)."),
-        (500, "`failed`: the host or QEMU refused a command. Nothing stays changed."),
+        (500, "`failed`: the host or QEMU refused a command. Nothing stays changed. "
+              "`reconciliation_required`: putting the previous settings back failed too, so the "
+              "endpoint may not match its saved settings; the reports are in `data`."),
+        (503, "`busy`: the lab is locked or cluster state is not loaded yet; honor `Retry-After`."),
+    )
+}
+_PAIR_FAILURES = {
+    code: {"model": LinkRuntimePairErrorResponse, "description": text}
+    for code, text in (
+        (404, "The lab, a link or its node does not exist."),
+        (409, "`revision_mismatch` with the current revision, or `busy`: a start or another "
+              "change is in flight on one of the interfaces; retry. Nothing changes."),
+        (422, "`invalid_settings` (the link in `data`), `interface_mismatch`, `duplicate_target` "
+              "(an interface named twice), or `unsupported`: an endpoint this host cannot "
+              "control, with a report per endpoint in `data`. Nothing is saved."),
+        (500, "`failed`: the host or QEMU refused a command. The saved settings of every "
+              "endpoint were restored and every endpoint already changed on the host was given "
+              "its previous settings again. `reconciliation_required`: putting them back failed "
+              "too; `failed_targets` names the links that may not match their saved settings. "
+              "Both carry a report per endpoint in `data`."),
         (503, "`busy`: the lab is locked or cluster state is not loaded yet; honor `Retry-After`."),
     )
 }
@@ -294,12 +400,26 @@ def _how(verification: str) -> str:
     }[verification]
 
 
-def _response(report: dict) -> LinkRuntimeResponse:
-    result = LinkRuntimeResult.model_validate(report)
+def _confirmed(result: LinkRuntimeResult) -> bool:
     # A read succeeded whatever it found; a change is `partial` when its
     # effect could not be confirmed or differs from what was asked.
-    confirmed = result.verification in ("verified", "acknowledged", "pending") or result.mode == "read"
-    return LinkRuntimeResponse(status="success" if confirmed else "partial", message=_message(result), data=result)
+    return result.verification in ("verified", "acknowledged", "pending") or result.mode == "read"
+
+
+def _response(report: dict) -> LinkRuntimeResponse:
+    result = LinkRuntimeResult.model_validate(report)
+    return LinkRuntimeResponse(
+        status="success" if _confirmed(result) else "partial", message=_message(result), data=result,
+    )
+
+
+def _pair_response(outcome: dict) -> LinkRuntimePairResponse:
+    data = LinkRuntimePairResult.model_validate(outcome)
+    return LinkRuntimePairResponse(
+        status="success" if all(_confirmed(result) for result in data.results) else "partial",
+        message=" ".join(_message(result) for result in data.results),
+        data=data,
+    )
 
 
 def _failure(error: LinkRuntimeError, lab_path: str) -> JSONResponse:
@@ -326,7 +446,7 @@ def _denied(lab_path: str) -> JSONResponse:
     return _failure(LinkRuntimeError(403, "access_denied", "Access denied."), lab_path)
 
 
-async def _run(user: UserRead, lab_path: str, operation) -> LinkRuntimeResponse | JSONResponse:
+async def _run(user: UserRead, lab_path: str, operation, respond=_response):
     """Resolve the caller's lab path, run the operation and map its refusals."""
     try:
         scoped = _scoped_lab_path(user, lab_path, treat_as_absolute=True)
@@ -342,7 +462,7 @@ async def _run(user: UserRead, lab_path: str, operation) -> LinkRuntimeResponse 
         return _busy(503, f"{exc}; retry in 2s", retry_after=True)
     except RuntimeMutexContention as exc:
         return _busy(409, f"{exc}; retry")
-    return _response(report)
+    return respond(report)
 
 
 # -- routes -------------------------------------------------------------------
@@ -405,3 +525,45 @@ async def set_link_runtime(
         )
 
     return await _run(current_user, lab_path, operation)
+
+
+@paired_router.post(
+    "/{lab_path:path}/link-runtime",
+    dependencies=[LAB_ACCESS],
+    response_model=LinkRuntimePairResponse,
+    responses=_PAIR_FAILURES,
+    summary="Check, save and enforce the settings of one or two link endpoints as one change",
+)
+async def set_link_runtime_pair(
+    lab_path: str,
+    body: LinkRuntimePairRequest,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Set the carrier and impairment of one or two link endpoints together.
+
+    Typically the two ends of a point-to-point link, one per direction.
+    With `mode=preflight` nothing changes and each endpoint is reported as
+    on the single-link route. With `mode=apply` every endpoint is checked
+    first: one this host cannot control refuses the whole request. All are
+    then saved under one new revision and enforced where the node runs.
+    Should enforcing fail, nothing stays changed, or the failure says which
+    endpoints may not match their saved settings.
+    """
+    targets = [
+        EndpointChange(
+            target.link_id,
+            (target.interface.node_id, target.interface.interface_index),
+            target.model_dump(include={"up", *IMPAIRMENT_FIELDS}),
+        )
+        for target in body.targets
+    ]
+
+    def operation(scoped: str):
+        return lab_link_runtime.lab_link_runtime.apply_pair(
+            scoped, targets,
+            expected_revision=body.expected_revision,
+            mode=body.mode,
+            actor=current_user.username,
+        )
+
+    return await _run(current_user, lab_path, operation, _pair_response)
