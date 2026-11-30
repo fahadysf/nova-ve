@@ -13,6 +13,7 @@
 set -u
 
 MARKER=/etc/nova-ve/bridge-cloud.state
+BRIDGE_CLOUD_ENV_FILE="${NOVA_VE_BRIDGE_CLOUD_ENV_FILE:-/etc/nova-ve/bridge-cloud.env}"
 BACKUP_ROOT="/etc/nova-ve/netplan.backup.$(date +%s)"
 NETPLAN_GEN=/opt/nova-ve/bin/nova-ve-netplan-gen.py
 BACKUP_PY=/opt/nova-ve/bin/nova-ve-backup.py
@@ -20,6 +21,81 @@ BACKUP_PY=/opt/nova-ve/bin/nova-ve-backup.py
 LOG() {
     logger -t nova-ve-postboot -- "$@"
     echo "$@" >&2
+}
+
+# Load persisted Bridge-Cloud overrides (e.g. NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK)
+# without clobbering an explicit value passed in the caller's environment.
+_caller_skip_gw_check="${NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK-}"
+if [[ -f "${BRIDGE_CLOUD_ENV_FILE}" && ! -L "${BRIDGE_CLOUD_ENV_FILE}" && -r "${BRIDGE_CLOUD_ENV_FILE}" ]]; then
+    # shellcheck disable=SC1090
+    source "${BRIDGE_CLOUD_ENV_FILE}"
+fi
+if [[ -n "${_caller_skip_gw_check}" ]]; then
+    NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK="${_caller_skip_gw_check}"
+fi
+
+_gw_icmp_reachable() {
+    local gw="$1"
+    local iface="${2:-}"
+    local attempts="${3:-2}"
+    local timeout_s="${4:-2}"
+    local -a cmd=(ping -c 1 -W "$timeout_s")
+    if [[ -n "$iface" ]]; then
+        cmd+=(-I "$iface")
+    fi
+    cmd+=("$gw")
+    for _ in $(seq 1 "$attempts"); do
+        if "${cmd[@]}" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+_gw_neighbor_reachable() {
+    local gw="$1"
+    local iface="${2:-br-eth0}"
+    local attempts="${3:-5}"
+    for _ in $(seq 1 "$attempts"); do
+        # Trigger kernel ARP/NDP resolution on the bridge (and accept ICMP if it
+        # happens to reply).
+        if ping -c 1 -W 2 -I "$iface" "$gw" >/dev/null 2>&1; then
+            return 0
+        fi
+        if ip neigh show "$gw" dev "$iface" 2>/dev/null | grep -qE 'lladdr [^ ]+ .*(REACHABLE|STALE|DELAY)'; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+_verify_gateway_reachability() {
+    local gw="$1"
+    local pre_pingable="$2"
+    local iface="${3:-br-eth0}"
+
+    if [[ "${NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK:-0}" == "1" ]]; then
+        LOG "phase=gateway-check skipped=1 reason=env-override gw=$gw"
+        return 0
+    fi
+
+    if [[ "$pre_pingable" == "1" ]]; then
+        if _gw_icmp_reachable "$gw" "$iface" 5 3; then
+            LOG "phase=gateway-check rc=0 method=icmp gw=$gw"
+            return 0
+        fi
+        LOG "phase=rollback reason=gateway-unreachable method=icmp gw=$gw"
+        return 1
+    fi
+
+    LOG "phase=gateway-check note=pre-apply-icmp-blocked gw=$gw fallback=neighbor"
+    if _gw_neighbor_reachable "$gw" "$iface" 5; then
+        LOG "phase=gateway-check rc=0 method=neighbor gw=$gw"
+        return 0
+    fi
+    LOG "phase=rollback reason=gateway-unreachable method=neighbor gw=$gw"
+    return 1
 }
 
 # shellcheck disable=SC1091
@@ -84,7 +160,13 @@ if ! "$BACKUP_PY" snapshot /etc/netplan "$BACKUP_ROOT"; then
 fi
 ip route show default > "$BACKUP_ROOT/route-pre.txt" 2>/dev/null || true
 PRE_GW="$(awk '/^default/{print $3; exit}' "$BACKUP_ROOT/route-pre.txt" 2>/dev/null)"
-LOG "phase=snapshot dir=$BACKUP_ROOT pre_gw=${PRE_GW:-<none>}"
+PRE_GW_PINGABLE=0
+if [[ -n "$PRE_GW" && "${NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK:-0}" != "1" ]]; then
+    if _gw_icmp_reachable "$PRE_GW" "" 2 2; then
+        PRE_GW_PINGABLE=1
+    fi
+fi
+LOG "phase=snapshot dir=$BACKUP_ROOT pre_gw=${PRE_GW:-<none>} pre_gw_pingable=$PRE_GW_PINGABLE"
 
 # ----- 4. Generate the new netplan -----------------------------------------
 # Pass the Phase B source-netplan backup so the bridge inherits the
@@ -200,22 +282,13 @@ if [[ -n "$PRE_GW" ]]; then
         fi
     fi
 
-    rc=1
-    for _ in $(seq 1 5); do
-        if ping -c 1 -W 3 -I br-eth0 "$PRE_GW" >/dev/null 2>&1; then
-            rc=0
-            break
-        fi
-    done
-    if [[ $rc -ne 0 ]]; then
-        LOG "phase=rollback reason=gateway-unreachable gw=$PRE_GW"
+    if ! _verify_gateway_reachability "$PRE_GW" "$PRE_GW_PINGABLE" br-eth0; then
         restore_and_apply; rrc=$?
         if [[ $rrc -ne 2 ]]; then
             _write_marker_atomic rollback-applied
         fi
         exit 1
     fi
-    LOG "phase=gateway-check rc=0 gw=$PRE_GW"
 fi
 
 # ----- 7.5. Disable MAC learning on the uplink -----------------------------

@@ -12,6 +12,7 @@ RequiresMountsFor=/etc /var/log /run
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=300
+EnvironmentFile=-/etc/nova-ve/bridge-cloud.env
 ExecStartPre=/usr/bin/test -O /etc/nova-ve/bridge-cloud.state
 ExecStartPre=/usr/bin/systemctl is-active --quiet systemd-networkd.service
 ExecStartPre=/usr/bin/flock -n /run/nova-ve-postboot.lock true
