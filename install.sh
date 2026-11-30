@@ -58,9 +58,16 @@
 #   NOVA_VE_QEMU_VERSIONS default "2.12.1 4.1.0 5.2.0 11.1.3" (which versions
 #                         from the release to install)
 #   NOVA_VE_SKIP_BRIDGE_CLOUD          set 1 to skip Bridge-Cloud setup
-#   NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK set 1 to skip the post-reboot gateway
-#                                      reachability check on br-eth0 (persisted
-#                                      across reboot to /etc/nova-ve/bridge-cloud.env)
+#   NOVA_VE_BRIDGE_CLOUD_IFACES        comma-separated wired interfaces to
+#                                      bridge (e.g. "ens224" or "ens192,ens224")
+#   NOVA_VE_FORCE_BRIDGE_CLOUD         set 1 to override custom-netplan safety
+#                                      pause in unattended runs
+#   NOVA_VE_NONINTERACTIVE             set 1 (or pass --yes) for unattended
+#                                      easy-mode install with safe defaults
+#   NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK set 1 (or pass --skip-gw-check) to skip
+#                                      the post-reboot gateway reachability
+#                                      check on br-eth0 (persisted across
+#                                      reboot to /etc/nova-ve/bridge-cloud.env)
 
 set -euo pipefail
 
@@ -76,6 +83,71 @@ if [[ ! -r "${BASH_SOURCE[0]:-}" ]]; then
   chmod 0700 "${__nv_self}"
   exec bash "${__nv_self}" "$@" </dev/null
 fi
+
+install_usage() {
+  cat <<'EOF'
+Usage: sudo bash install.sh [options]
+
+Options:
+  -y, --yes                        Non-interactive easy mode (safe defaults)
+      --skip-bridge-cloud          Skip Bridge-Cloud setup (NAT-Cloud still works)
+      --bridge-cloud-ifaces=LIST   Comma-separated wired Ethernet interfaces to bridge
+      --force-bridge-cloud         Proceed with Bridge-Cloud even if custom netplan is detected
+      --skip-gw-check              Skip post-reboot gateway reachability check on br-eth0
+      --configure-bridge-cloud     Re-open Bridge-Cloud selection on an installed host
+  -h, --help                       Show this help message and exit
+EOF
+}
+
+parse_install_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        install_usage
+        exit 0
+        ;;
+      -y|--yes)
+        NOVA_VE_NONINTERACTIVE=1
+        shift
+        ;;
+      --skip-bridge-cloud)
+        NOVA_VE_SKIP_BRIDGE_CLOUD=1
+        shift
+        ;;
+      --bridge-cloud-ifaces=*)
+        NOVA_VE_BRIDGE_CLOUD_IFACES="${1#*=}"
+        shift
+        ;;
+      --bridge-cloud-ifaces)
+        if [[ $# -lt 2 ]]; then
+          echo "install.sh: --bridge-cloud-ifaces requires a value" >&2
+          exit 2
+        fi
+        NOVA_VE_BRIDGE_CLOUD_IFACES="$2"
+        shift 2
+        ;;
+      --force-bridge-cloud)
+        NOVA_VE_FORCE_BRIDGE_CLOUD=1
+        shift
+        ;;
+      --skip-gw-check)
+        NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK=1
+        shift
+        ;;
+      --configure-bridge-cloud)
+        NOVA_VE_CONFIGURE_BRIDGE_CLOUD=1
+        NOVA_VE_FORCE_RETRY_BRIDGE_CLOUD=1
+        shift
+        ;;
+      *)
+        echo "install.sh: unknown option '$1' (run with --help for usage)" >&2
+        exit 2
+        ;;
+    esac
+  done
+}
+
+parse_install_args "$@"
 
 REPO_URL="${NOVA_VE_REPO_URL:-https://github.com/fahadysf/nova-ve.git}"
 REPO_REF="${NOVA_VE_REPO_REF:-main}"
@@ -229,6 +301,273 @@ if [[ ! -x "${PROVISIONER}" ]]; then
   exit 1
 fi
 
+bridge_cloud_inspect_netplan() {
+  local netplan_dir="${1:-/etc/netplan}"
+  [[ -d "${netplan_dir}" ]] || return 0
+
+  local -a warnings=()
+  local -a yaml_files=()
+  local f base section
+  shopt -s nullglob
+  for f in "${netplan_dir}"/*.yaml; do
+    base="$(basename "${f}")"
+    case "${base}" in
+      50-nova-ve-transitional.yaml|60-nova-ve-bridge-cloud.yaml) continue ;;
+    esac
+    yaml_files+=("${f}")
+    if grep -qE '^[[:space:]]*renderer:[[:space:]]*NetworkManager([[:space:]]|#|$)' "${f}" 2>/dev/null; then
+      warnings+=("NetworkManager renderer detected in ${f} (Bridge-Cloud requires systemd-networkd)")
+    fi
+    for section in vlans bonds bridges wifis tunnels vrfs modems dummy-devices; do
+      if grep -qE "^[[:space:]]*${section}:([[:space:]]|#|$)" "${f}" 2>/dev/null; then
+        warnings+=("Custom netplan section '${section}:' in ${f} would be removed or ignored by full Bridge-Cloud migration")
+      fi
+    done
+  done
+  shopt -u nullglob
+
+  if (( ${#yaml_files[@]} > 1 )); then
+    warnings+=("Multiple netplan files detected (${#yaml_files[@]} files in ${netplan_dir}); full Bridge-Cloud migration backs up and replaces them")
+  fi
+
+  if (( ${#warnings[@]} > 0 )); then
+    printf '%s\n' "${warnings[@]}"
+    return 1
+  fi
+  return 0
+}
+
+BRIDGE_CLOUD_PLAN_SUMMARY="unchanged"
+
+configure_bridge_cloud_plan() {
+  local sys_net="${NOVA_VE_SYS_CLASS_NET:-/sys/class/net}"
+  local netplan_dir="${NOVA_VE_NETPLAN_DIR:-/etc/netplan}"
+  local marker_file="${NOVA_VE_BRIDGE_CLOUD_MARKER:-/etc/nova-ve/bridge-cloud.state}"
+  local state="absent"
+  [[ -r "${marker_file}" ]] && state="$(cat "${marker_file}" 2>/dev/null || echo absent)"
+
+  if [[ "${state}" == "complete" && -e "${sys_net}/br-eth0" ]]; then
+    if [[ "${NOVA_VE_CONFIGURE_BRIDGE_CLOUD:-0}" == "1" ]]; then
+      log "Bridge-Cloud is already active on this host (state=complete, br-eth0 present)."
+      log "To change bridged interfaces on an already-migrated host, revert Bridge-Cloud first (see deploy/RECOVERY.md) and re-run."
+      NOVA_VE_FORCE_RETRY_BRIDGE_CLOUD=0
+    else
+      log "Bridge-Cloud already complete on this host; skipping pre-flight prompt."
+    fi
+    BRIDGE_CLOUD_PLAN_SUMMARY="already complete (br-eth0 active)"
+    return 0
+  fi
+
+  local default_dev=""
+  default_dev="$(ip route show default 2>/dev/null | awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+
+  local -a wired_ifaces=()
+  local -a wired_macs=()
+  local -a excluded_notes=()
+  local d iface devpath mac
+  while IFS=$'\t' read -r devpath iface mac; do
+    [[ -z "${iface}" ]] && continue
+    wired_ifaces+=("${iface}")
+    wired_macs+=("${mac}")
+  done < <(
+    for d in "${sys_net}"/*; do
+      [[ -e "${d}" ]] || continue
+      iface="$(basename "${d}")"
+      [[ "${iface}" == "lo" ]] && continue
+      [[ ! -e "${d}/device" ]] && continue
+      [[ -d "${d}/wireless" || -d "${d}/phy80211" ]] && continue
+      if [[ -r "${d}/type" && "$(cat "${d}/type" 2>/dev/null)" != "1" ]]; then
+        continue
+      fi
+      devpath="$(readlink -f "${d}/device" 2>/dev/null || echo "")"
+      mac="$(cat "${d}/address" 2>/dev/null || echo "")"
+      [[ -z "${mac}" ]] && continue
+      printf '%s\t%s\t%s\n' "${devpath}" "${iface}" "${mac}"
+    done | sort -k1,1
+  )
+
+  for d in "${sys_net}"/*; do
+    [[ -e "${d}" ]] || continue
+    iface="$(basename "${d}")"
+    [[ "${iface}" == "lo" ]] && continue
+    [[ ! -e "${d}/device" ]] && continue
+    if [[ -d "${d}/wireless" || -d "${d}/phy80211" ]]; then
+      excluded_notes+=("${iface} (wireless -- cannot be enslaved to a Linux bridge)")
+    elif [[ -r "${d}/type" && "$(cat "${d}/type" 2>/dev/null)" != "1" ]]; then
+      excluded_notes+=("${iface} (non-Ethernet link type $(cat "${d}/type" 2>/dev/null))")
+    fi
+  done
+
+  if [[ "${NOVA_VE_SKIP_BRIDGE_CLOUD:-0}" == "1" ]]; then
+    BRIDGE_CLOUD_PLAN_SUMMARY="skipped (NOVA_VE_SKIP_BRIDGE_CLOUD=1 / --skip-bridge-cloud)"
+    log "Bridge-Cloud skipped by flag/env (NAT-Cloud still works without Bridge-Cloud)."
+    return 0
+  fi
+
+  if (( ${#wired_ifaces[@]} == 0 )); then
+    BRIDGE_CLOUD_PLAN_SUMMARY="skipped (no physical wired Ethernet interfaces detected)"
+    log "WARN: no physical wired Ethernet interfaces detected; skipping Bridge-Cloud."
+    NOVA_VE_SKIP_BRIDGE_CLOUD=1
+    return 0
+  fi
+
+  local -a netplan_warnings=()
+  local warn_line
+  while IFS= read -r warn_line; do
+    [[ -n "${warn_line}" ]] && netplan_warnings+=("${warn_line}")
+  done < <(bridge_cloud_inspect_netplan "${netplan_dir}" || true)
+
+  echo
+  echo "=========================================================================="
+  echo " Bridge-Cloud pre-flight plan"
+  echo "=========================================================================="
+  echo " Detected wired Ethernet interfaces:"
+  local idx oper oper_up ip4 role
+  for idx in "${!wired_ifaces[@]}"; do
+    iface="${wired_ifaces[${idx}]}"
+    mac="${wired_macs[${idx}]}"
+    oper="$(cat "${sys_net}/${iface}/operstate" 2>/dev/null || echo unknown)"
+    oper_up="$(printf '%s' "${oper}" | tr '[:lower:]' '[:upper:]')"
+    ip4="$(ip -o -4 addr show dev "${iface}" 2>/dev/null | awk '{print $4; exit}' || true)"
+    [[ -z "${ip4}" ]] && ip4="(no IPv4)"
+    if [[ "${iface}" == "${default_dev}" ]]; then
+      role="[mgmt / default route]"
+    else
+      role="[secondary]"
+    fi
+    printf '   [%d] * %-12s (%s)  %-7s %-18s %s\n' \
+      "$((idx + 1))" "${iface}" "${mac}" "${oper_up}" "${ip4}" "${role}"
+  done
+  if (( ${#excluded_notes[@]} > 0 )); then
+    echo " Excluded:"
+    for warn_line in "${excluded_notes[@]}"; do
+      echo "   - ${warn_line}"
+    done
+  fi
+  echo
+  echo " Pre-selected for Bridge-Cloud: ${wired_ifaces[*]}  (reboot required)"
+  echo " Note: NAT-Cloud works out of the box even if Bridge-Cloud is skipped."
+  if (( ${#netplan_warnings[@]} > 0 )); then
+    echo
+    echo " WARNING: Custom netplan configuration detected:"
+    for warn_line in "${netplan_warnings[@]}"; do
+      echo "   ! ${warn_line}"
+    done
+  fi
+  echo "=========================================================================="
+
+  if [[ -n "${NOVA_VE_BRIDGE_CLOUD_IFACES:-}" ]]; then
+    local req found
+    for req in ${NOVA_VE_BRIDGE_CLOUD_IFACES//,/ }; do
+      found=0
+      for iface in "${wired_ifaces[@]}"; do
+        if [[ "${req}" == "${iface}" ]]; then
+          found=1
+          break
+        fi
+      done
+      if (( found == 0 )); then
+        echo "install.sh: requested Bridge-Cloud interface '${req}' not found among wired Ethernet interfaces (${wired_ifaces[*]})" >&2
+        exit 2
+      fi
+    done
+    BRIDGE_CLOUD_PLAN_SUMMARY="selected interfaces: ${NOVA_VE_BRIDGE_CLOUD_IFACES}"
+    log "Bridge-Cloud interfaces explicitly set: ${NOVA_VE_BRIDGE_CLOUD_IFACES}"
+    return 0
+  fi
+
+  local has_tty=0
+  if [[ "${NOVA_VE_NONINTERACTIVE:-0}" != "1" ]] && { : </dev/tty >/dev/tty; } 2>/dev/null; then
+    has_tty=1
+  fi
+
+  if (( has_tty == 0 )); then
+    if (( ${#netplan_warnings[@]} > 0 )) && [[ "${NOVA_VE_FORCE_BRIDGE_CLOUD:-0}" != "1" ]]; then
+      NOVA_VE_SKIP_BRIDGE_CLOUD=1
+      BRIDGE_CLOUD_PLAN_SUMMARY="skipped automatically (custom netplan detected; re-run with --bridge-cloud-ifaces=... or --force-bridge-cloud)"
+      log "WARN: non-interactive mode detected custom netplan; skipping Bridge-Cloud to avoid overwriting host networking."
+      log "      Re-run with --bridge-cloud-ifaces=<ifaces> or --force-bridge-cloud to opt in."
+    else
+      BRIDGE_CLOUD_PLAN_SUMMARY="auto-selected: ${wired_ifaces[*]}"
+      log "Bridge-Cloud easy mode: proceeding with ${wired_ifaces[*]}."
+    fi
+    return 0
+  fi
+
+  local choice=""
+  if (( ${#netplan_warnings[@]} > 0 )); then
+    # Custom netplan detected: pause without an auto-countdown so customized
+    # networking is never silently overwritten.
+    printf 'Custom netplan detected. [s] Skip Bridge-Cloud (recommended, default), [c] Customize interfaces, [f] Force overwrite: ' >/dev/tty
+    IFS= read -r choice </dev/tty || choice="s"
+    choice="${choice:-s}"
+  else
+    printf 'Press [Enter] to continue with pre-selected interfaces (auto-starts in 10s), [c] to customize, or [s] to skip: ' >/dev/tty
+    if IFS= read -r -t 10 -n 1 choice </dev/tty; then
+      printf '\n' >/dev/tty
+    else
+      printf '\n' >/dev/tty
+      choice=""
+    fi
+  fi
+
+  case "${choice}" in
+    s|S)
+      NOVA_VE_SKIP_BRIDGE_CLOUD=1
+      BRIDGE_CLOUD_PLAN_SUMMARY="skipped by user (NAT-Cloud still available; run install.sh --configure-bridge-cloud later)"
+      log "Skipping Bridge-Cloud per user selection."
+      ;;
+    c|C)
+      local raw_sel="" tok num
+      local -a picked=()
+      printf 'Enter interface numbers to bridge (comma-separated, e.g. 2 or 1,2), "all", or "skip": ' >/dev/tty
+      IFS= read -r raw_sel </dev/tty || raw_sel="skip"
+      raw_sel="$(echo "${raw_sel}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+      if [[ -z "${raw_sel}" || "${raw_sel}" == "skip" || "${raw_sel}" == "none" ]]; then
+        NOVA_VE_SKIP_BRIDGE_CLOUD=1
+        BRIDGE_CLOUD_PLAN_SUMMARY="skipped by user"
+        log "Skipping Bridge-Cloud."
+      elif [[ "${raw_sel}" == "all" ]]; then
+        BRIDGE_CLOUD_PLAN_SUMMARY="selected all: ${wired_ifaces[*]}"
+        log "Bridge-Cloud selected: ${wired_ifaces[*]}."
+      else
+        for tok in ${raw_sel//,/ }; do
+          if [[ "${tok}" =~ ^[0-9]+$ ]] && (( 10#${tok} >= 1 && 10#${tok} <= ${#wired_ifaces[@]} )); then
+            picked+=("${wired_ifaces[$((10#${tok} - 1))]}")
+          else
+            echo "install.sh: invalid interface selection '${tok}'" >&2
+            exit 2
+          fi
+        done
+        if (( ${#picked[@]} == 0 )); then
+          NOVA_VE_SKIP_BRIDGE_CLOUD=1
+          BRIDGE_CLOUD_PLAN_SUMMARY="skipped by user"
+        else
+          NOVA_VE_BRIDGE_CLOUD_IFACES="$(IFS=,; echo "${picked[*]}")"
+          BRIDGE_CLOUD_PLAN_SUMMARY="custom selection: ${NOVA_VE_BRIDGE_CLOUD_IFACES}"
+          log "Bridge-Cloud custom selection: ${NOVA_VE_BRIDGE_CLOUD_IFACES}"
+        fi
+      fi
+      ;;
+    f|F)
+      NOVA_VE_FORCE_BRIDGE_CLOUD=1
+      BRIDGE_CLOUD_PLAN_SUMMARY="forced overwrite: ${wired_ifaces[*]}"
+      log "Proceeding with Bridge-Cloud (user confirmed overwrite with netplan backup)."
+      ;;
+    "")
+      BRIDGE_CLOUD_PLAN_SUMMARY="auto-selected: ${wired_ifaces[*]}"
+      log "Bridge-Cloud easy mode: proceeding with ${wired_ifaces[*]}."
+      ;;
+    *)
+      NOVA_VE_SKIP_BRIDGE_CLOUD=1
+      BRIDGE_CLOUD_PLAN_SUMMARY="skipped (unrecognized input '${choice}')"
+      log "Unrecognized input '${choice}'; skipping Bridge-Cloud safely."
+      ;;
+  esac
+}
+
+configure_bridge_cloud_plan
+
 log "Running ${PROVISIONER} (this can take 10-20 min on a fresh box)..."
 # Defer the bridge-cloud naming-flip reboot back to us: the provisioner stages
 # the flip and drops ${REBOOT_SENTINEL} instead of rebooting inline, so we can
@@ -244,6 +583,10 @@ run_staged_provisioner() (
   NOVA_VE_RELEASE_COMMIT="${RELEASE_COMMIT}" \
   NOVA_VE_BRIDGE_CLOUD_DEFER_REBOOT=1 \
   NOVA_VE_BRIDGE_CLOUD_REBOOT_SENTINEL="${REBOOT_SENTINEL}" \
+  NOVA_VE_SKIP_BRIDGE_CLOUD="${NOVA_VE_SKIP_BRIDGE_CLOUD:-0}" \
+  NOVA_VE_BRIDGE_CLOUD_IFACES="${NOVA_VE_BRIDGE_CLOUD_IFACES:-}" \
+  NOVA_VE_FORCE_BRIDGE_CLOUD="${NOVA_VE_FORCE_BRIDGE_CLOUD:-0}" \
+  NOVA_VE_FORCE_RETRY_BRIDGE_CLOUD="${NOVA_VE_FORCE_RETRY_BRIDGE_CLOUD:-0}" \
   NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK="${NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK:-}" \
   SUDO_USER="${APP_OWNER}" \
   bash "${PROVISIONER}"
@@ -385,6 +728,13 @@ sudo awk -F= '/^NOVA_VE_ADMIN_PASSWORD=/{print "admin password: " \$2}' ${ENV_FI
 sudo cat ${DB_PASSWORD_FILE}
 sudo awk -F= '/^GUACAMOLE_DB_PASSWORD=/{print "guacamole db password: " \$2}' ${ENV_FILE}
 \`\`\`
+
+## Bridge-Cloud (#498)
+
+Plan: \`${BRIDGE_CLOUD_PLAN_SUMMARY}\`
+
+- NAT-Cloud works out of the box even when Bridge-Cloud is skipped.
+- To configure or customize Bridge-Cloud later: \`sudo bash ${REPO_DIR}/install.sh --configure-bridge-cloud\`.
 
 ## Demo images (#191)
 

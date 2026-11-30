@@ -176,5 +176,10 @@ automatically; rotate them out of band if disk space matters.
 
 The provision script is **always-on**: a re-run on a host with marker
 `complete` logs `bridge-cloud: already migrated, skipping` and does
-nothing destructive.  Set `NOVA_VE_SKIP_BRIDGE_CLOUD=1` to opt out of
-the Bridge-Cloud phase entirely during a re-run.
+nothing destructive.  `install.sh` also supports explicit Bridge-Cloud
+flags:
+
+- `--skip-bridge-cloud` (or `NOVA_VE_SKIP_BRIDGE_CLOUD=1`) — opt out of Bridge-Cloud entirely (NAT-Cloud still works).
+- `--bridge-cloud-ifaces=ens224` (or `NOVA_VE_BRIDGE_CLOUD_IFACES=ens224`) — bridge only the selected wired Ethernet interface(s), leaving unselected/management interfaces untouched.
+- `--configure-bridge-cloud` — re-open the Bridge-Cloud pre-flight planner on an existing host.
+- `--yes` (or `NOVA_VE_NONINTERACTIVE=1`) — non-interactive easy mode (automatically skips Bridge-Cloud if custom netplan sections such as `vlans`, `bonds`, `bridges`, or `wifis` are detected, unless `--force-bridge-cloud` is also passed).

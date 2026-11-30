@@ -23,15 +23,24 @@ LOG() {
     echo "$@" >&2
 }
 
-# Load persisted Bridge-Cloud overrides (e.g. NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK)
-# without clobbering an explicit value passed in the caller's environment.
+# Load persisted Bridge-Cloud overrides (e.g. NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK,
+# NOVA_VE_BRIDGE_CLOUD_TARGET_IFACES, NOVA_VE_BRIDGE_CLOUD_ORIG_IFACES) without
+# clobbering an explicit value passed in the caller's environment.
 _caller_skip_gw_check="${NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK-}"
+_caller_target_ifaces="${NOVA_VE_BRIDGE_CLOUD_TARGET_IFACES-}"
+_caller_orig_ifaces="${NOVA_VE_BRIDGE_CLOUD_ORIG_IFACES-}"
 if [[ -f "${BRIDGE_CLOUD_ENV_FILE}" && ! -L "${BRIDGE_CLOUD_ENV_FILE}" && -r "${BRIDGE_CLOUD_ENV_FILE}" ]]; then
     # shellcheck disable=SC1090
     source "${BRIDGE_CLOUD_ENV_FILE}"
 fi
 if [[ -n "${_caller_skip_gw_check}" ]]; then
     NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK="${_caller_skip_gw_check}"
+fi
+if [[ -n "${_caller_target_ifaces}" ]]; then
+    NOVA_VE_BRIDGE_CLOUD_TARGET_IFACES="${_caller_target_ifaces}"
+fi
+if [[ -n "${_caller_orig_ifaces}" ]]; then
+    NOVA_VE_BRIDGE_CLOUD_ORIG_IFACES="${_caller_orig_ifaces}"
 fi
 
 _gw_icmp_reachable() {
@@ -122,13 +131,25 @@ for _ in $(seq 1 10); do
     sleep 1
 done
 
-# ----- 1. Enumerate physical ethN interfaces -------------------------------
+# ----- 1. Enumerate physical wired ethN interfaces -------------------------
+_target_filter=""
+if [[ -n "${NOVA_VE_BRIDGE_CLOUD_TARGET_IFACES:-}" ]]; then
+    _target_filter=" ${NOVA_VE_BRIDGE_CLOUD_TARGET_IFACES//,/ } "
+fi
 mapfile -t IFACES < <(
     for d in /sys/class/net/*; do
         i="$(basename "$d")"
         [[ "$i" == "lo" ]] && continue
         [[ ! -e "$d/device" ]] && continue
-        [[ "$i" =~ ^eth[0-9]+$ ]] && echo "$i"
+        [[ -d "$d/wireless" || -d "$d/phy80211" ]] && continue
+        if [[ -r "$d/type" && "$(cat "$d/type" 2>/dev/null)" != "1" ]]; then
+            continue
+        fi
+        [[ "$i" =~ ^eth[0-9]+$ ]] || continue
+        if [[ -n "${_target_filter}" && "${_target_filter}" != *" ${i} "* ]]; then
+            continue
+        fi
+        echo "$i"
     done | sort -V
 )
 if [[ ${#IFACES[@]} -eq 0 ]]; then
@@ -160,13 +181,14 @@ if ! "$BACKUP_PY" snapshot /etc/netplan "$BACKUP_ROOT"; then
 fi
 ip route show default > "$BACKUP_ROOT/route-pre.txt" 2>/dev/null || true
 PRE_GW="$(awk '/^default/{print $3; exit}' "$BACKUP_ROOT/route-pre.txt" 2>/dev/null)"
+PRE_GW_DEV="$(awk '/^default/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' "$BACKUP_ROOT/route-pre.txt" 2>/dev/null)"
 PRE_GW_PINGABLE=0
 if [[ -n "$PRE_GW" && "${NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK:-0}" != "1" ]]; then
     if _gw_icmp_reachable "$PRE_GW" "" 2 2; then
         PRE_GW_PINGABLE=1
     fi
 fi
-LOG "phase=snapshot dir=$BACKUP_ROOT pre_gw=${PRE_GW:-<none>} pre_gw_pingable=$PRE_GW_PINGABLE"
+LOG "phase=snapshot dir=$BACKUP_ROOT pre_gw=${PRE_GW:-<none>} pre_gw_dev=${PRE_GW_DEV:-<none>} pre_gw_pingable=$PRE_GW_PINGABLE"
 
 # ----- 4. Generate the new netplan -----------------------------------------
 # Pass the Phase B source-netplan backup so the bridge inherits the
@@ -184,6 +206,11 @@ if [[ -f /etc/nova-ve/.bridge-cloud-source-netplan ]]; then
                 GEN_ARGS+=("--iface-mac" "${i}:${mac}")
             fi
         done
+        if [[ -n "${NOVA_VE_BRIDGE_CLOUD_ORIG_IFACES:-}" ]]; then
+            for pair in ${NOVA_VE_BRIDGE_CLOUD_ORIG_IFACES//,/ }; do
+                [[ "${pair}" == *:* ]] && GEN_ARGS+=("--iface-orig" "${pair}")
+            done
+        fi
         LOG "phase=migrate source=${SOURCE_DIR}"
     fi
 fi
@@ -257,37 +284,52 @@ for b in "${IFACES[@]}"; do
     networkctl reconfigure "br-${b}" 2>/dev/null || true
 done
 
-# ----- 6. Wait for br-eth0 carrier (best-effort, <=30s) ---------------------
+# ----- 6. Wait for primary bridge carrier (best-effort, <=30s) --------------
+GW_BRIDGE=""
+if [[ -n "${PRE_GW_DEV:-}" ]]; then
+    for i in "${IFACES[@]}"; do
+        if [[ "$i" == "$PRE_GW_DEV" ]]; then
+            GW_BRIDGE="br-${i}"
+            break
+        fi
+    done
+fi
+CARRIER_BRIDGE="${GW_BRIDGE:-br-${IFACES[0]}}"
 for _ in $(seq 1 30); do
-    if [[ "$(cat /sys/class/net/br-eth0/carrier 2>/dev/null)" == "1" ]]; then
+    if [[ "$(cat "/sys/class/net/${CARRIER_BRIDGE}/carrier" 2>/dev/null)" == "1" ]]; then
         break
     fi
     sleep 1
 done
 
-# ----- 7. Gateway reachability check (5 × 3s) -------------------------------
+# ----- 7. Gateway reachability check ----------------------------------------
 if [[ -n "$PRE_GW" ]]; then
-    # If the default route didn't land on br-eth0 (rare apply race),
-    # install it manually before the ping check.  netplan generated the
-    # route in the YAML; this is a defensive belt-and-suspenders.
-    if ! ip route show default | grep -q "via $PRE_GW dev br-eth0"; then
-        if ip route show default | grep -q "via $PRE_GW"; then
-            # Default route exists but on a different device — replace it.
-            ip route replace default via "$PRE_GW" dev br-eth0 2>/dev/null || true
-            LOG "phase=route-fix action=replace-default gw=$PRE_GW dev=br-eth0"
-        else
-            # No default route at all — install one.
-            ip route add default via "$PRE_GW" dev br-eth0 2>/dev/null || true
-            LOG "phase=route-fix action=add-default gw=$PRE_GW dev=br-eth0"
+    if [[ -z "$GW_BRIDGE" && -n "${PRE_GW_DEV:-}" ]]; then
+        LOG "phase=gateway-check skipped=1 reason=mgmt-not-bridged gw=$PRE_GW dev=$PRE_GW_DEV"
+    else
+        CHECK_BRIDGE="${GW_BRIDGE:-br-eth0}"
+        # If the default route didn't land on the bridge (rare apply race),
+        # install it manually before the reachability check.  netplan generated
+        # the route in the YAML; this is a defensive belt-and-suspenders.
+        if ! ip route show default | grep -q "via $PRE_GW dev $CHECK_BRIDGE"; then
+            if ip route show default | grep -q "via $PRE_GW"; then
+                # Default route exists but on a different device — replace it.
+                ip route replace default via "$PRE_GW" dev "$CHECK_BRIDGE" 2>/dev/null || true
+                LOG "phase=route-fix action=replace-default gw=$PRE_GW dev=$CHECK_BRIDGE"
+            else
+                # No default route at all — install one.
+                ip route add default via "$PRE_GW" dev "$CHECK_BRIDGE" 2>/dev/null || true
+                LOG "phase=route-fix action=add-default gw=$PRE_GW dev=$CHECK_BRIDGE"
+            fi
         fi
-    fi
 
-    if ! _verify_gateway_reachability "$PRE_GW" "$PRE_GW_PINGABLE" br-eth0; then
-        restore_and_apply; rrc=$?
-        if [[ $rrc -ne 2 ]]; then
-            _write_marker_atomic rollback-applied
+        if ! _verify_gateway_reachability "$PRE_GW" "$PRE_GW_PINGABLE" "$CHECK_BRIDGE"; then
+            restore_and_apply; rrc=$?
+            if [[ $rrc -ne 2 ]]; then
+                _write_marker_atomic rollback-applied
+            fi
+            exit 1
         fi
-        exit 1
     fi
 fi
 

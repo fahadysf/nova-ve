@@ -975,3 +975,365 @@ def test_postboot_service_and_installer_wire_bridge_cloud_env():
     phase_c = BRIDGE_CLOUD_SH.read_text()
     assert 'BRIDGE_CLOUD_ENV_FILE="${NOVA_VE_BRIDGE_CLOUD_ENV_FILE:-/etc/nova-ve/bridge-cloud.env}"' in phase_c
     assert 'source "${BRIDGE_CLOUD_ENV_FILE}"' in phase_c
+
+
+# ---------------------------------------------------------------------------
+# #498 — Interactive / easy-mode Bridge-Cloud selection & netplan hardening
+# ---------------------------------------------------------------------------
+
+
+def test_netplan_gen_migrates_static_ip_without_mac_via_iface_orig(tmp_path):
+    """Ubuntu Server static netplans often omit match.macaddress; --iface-orig
+    must still migrate addresses/routes/nameservers instead of downgrading to DHCP."""
+    src_dir = tmp_path / "src-netplan"
+    src_dir.mkdir()
+    (src_dir / "00-installer-config.yaml").write_text(
+        textwrap.dedent(
+            """\
+            network:
+              version: 2
+              ethernets:
+                ens18:
+                  dhcp4: false
+                  addresses:
+                    - 10.10.20.5/24
+                  routes:
+                    - to: default
+                      via: 10.10.20.1
+                  nameservers:
+                    addresses: [1.1.1.1]
+            """
+        )
+    )
+    import yaml
+
+    trans_out = tmp_path / "transitional.yaml"
+    rc1 = subprocess.run(
+        [
+            sys.executable,
+            str(NETPLAN_GEN),
+            "--transitional",
+            "--migrate-from",
+            str(src_dir),
+            "--iface-mac",
+            "eth0:52:54:00:aa:bb:cc",
+            "--iface-orig",
+            "eth0:ens18",
+            "--out",
+            str(trans_out),
+            "eth0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rc1.returncode == 0, rc1.stderr
+    trans_cfg = yaml.safe_load(trans_out.read_text())
+    eth0 = trans_cfg["network"]["ethernets"]["eth0"]
+    assert eth0["dhcp4"] is False
+    assert eth0["addresses"] == ["10.10.20.5/24"]
+    assert eth0["routes"] == [{"to": "default", "via": "10.10.20.1"}]
+    assert eth0["nameservers"] == {"addresses": ["1.1.1.1"]}
+
+    bridge_out = tmp_path / "bridge.yaml"
+    rc2 = subprocess.run(
+        [
+            sys.executable,
+            str(NETPLAN_GEN),
+            "--migrate-from",
+            str(src_dir),
+            "--iface-mac",
+            "eth0:52:54:00:aa:bb:cc",
+            "--iface-orig",
+            "eth0:ens18",
+            "--out",
+            str(bridge_out),
+            "eth0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rc2.returncode == 0, rc2.stderr
+    bridge_cfg = yaml.safe_load(bridge_out.read_text())
+    br0 = bridge_cfg["network"]["bridges"]["br-eth0"]
+    assert br0["dhcp4"] is False
+    assert br0["addresses"] == ["10.10.20.5/24"]
+    assert br0["routes"] == [{"to": "default", "via": "10.10.20.1"}]
+    assert br0["macaddress"] == "52:54:00:aa:bb:cc"
+
+
+def test_predictable_ifaces_filters_wireless_and_supports_subset_selection(tmp_path):
+    fake_sys_net = tmp_path / "sys-class-net"
+    fake_pci = tmp_path / "pci"
+    fake_sys_net.mkdir()
+    fake_pci.mkdir()
+
+    def add_nic(name: str, pci: str, mac: str, *, link_type: str = "1", wireless: bool = False):
+        (fake_pci / pci).mkdir(exist_ok=True)
+        d = fake_sys_net / name
+        d.mkdir()
+        (d / "device").symlink_to(fake_pci / pci)
+        (d / "address").write_text(f"{mac}\n")
+        (d / "type").write_text(f"{link_type}\n")
+        if wireless:
+            (d / "wireless").mkdir()
+
+    add_nic("ens192", "0000:01:00.0", "52:54:00:11:11:11")
+    add_nic("ens224", "0000:02:00.0", "52:54:00:22:22:22")
+    add_nic("wlan0", "0000:03:00.0", "52:54:00:33:33:33", wireless=True)
+    add_nic("wwan0", "0000:04:00.0", "52:54:00:44:44:44", link_type="512")
+
+    body = PROVISION_SH.read_text()
+    start = body.index("bridge_cloud_predictable_ifaces_sorted() {")
+    end = body.index("\nbridge_cloud_install_mac_pin_files() {", start)
+    funcs = body[start:end].replace("/sys/class/net/*", f"{fake_sys_net}/*")
+
+    script = textwrap.dedent(
+        f"""\
+        #!/usr/bin/env bash
+        set -euo pipefail
+        {funcs}
+        echo "ALL:"
+        bridge_cloud_predictable_ifaces_sorted
+        export NOVA_VE_BRIDGE_CLOUD_IFACES="ens224"
+        echo "SUBSET:"
+        bridge_cloud_selected_ifaces_sorted
+        if bridge_cloud_is_subset_selection; then echo "IS_SUBSET=1"; else echo "IS_SUBSET=0"; fi
+        export NOVA_VE_BRIDGE_CLOUD_IFACES="ens192,ens224"
+        if bridge_cloud_is_subset_selection; then echo "FULL_SUBSET=1"; else echo "FULL_SUBSET=0"; fi
+        """
+    )
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "ens192" in proc.stdout
+    assert "ens224" in proc.stdout
+    assert "wlan0" not in proc.stdout
+    assert "wwan0" not in proc.stdout
+    assert "IS_SUBSET=1" in proc.stdout
+    assert "FULL_SUBSET=0" in proc.stdout
+
+
+def test_installer_help_flag_documents_bridge_cloud_options():
+    proc = subprocess.run(
+        ["bash", str(INSTALL_SH), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    for flag in (
+        "--yes",
+        "--skip-bridge-cloud",
+        "--bridge-cloud-ifaces",
+        "--force-bridge-cloud",
+        "--skip-gw-check",
+        "--configure-bridge-cloud",
+    ):
+        assert flag in proc.stdout
+
+
+def test_installer_inspect_netplan_detects_custom_sections(tmp_path):
+    body = INSTALL_SH.read_text()
+    start = body.index("bridge_cloud_inspect_netplan() {")
+    end = body.index("\nBRIDGE_CLOUD_PLAN_SUMMARY=", start)
+    fn = body[start:end]
+
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    (clean_dir / "50-cloud-init.yaml").write_text(
+        "network:\n  version: 2\n  ethernets:\n    ens192:\n      dhcp4: true\n"
+    )
+    # Nova-ve generated files are ignored.
+    (clean_dir / "60-nova-ve-bridge-cloud.yaml").write_text("network:\n  bridges:\n    br-eth0: {}\n")
+    r_clean = subprocess.run(
+        ["bash", "-c", f"{fn}\nbridge_cloud_inspect_netplan {str(clean_dir)!r}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_clean.returncode == 0, r_clean.stdout
+    assert r_clean.stdout.strip() == ""
+
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    (custom_dir / "01-netcfg.yaml").write_text(
+        "network:\n  version: 2\n  renderer: NetworkManager\n  vlans:\n    vlan10:\n      id: 10\n"
+    )
+    (custom_dir / "02-bonds.yaml").write_text(
+        "network:\n  version: 2\n  bonds:\n    bond0:\n      interfaces: [ens1, ens2]\n"
+    )
+    r_custom = subprocess.run(
+        ["bash", "-c", f"{fn}\nbridge_cloud_inspect_netplan {str(custom_dir)!r}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_custom.returncode == 1
+    assert "NetworkManager" in r_custom.stdout
+    assert "'vlans:'" in r_custom.stdout
+    assert "'bonds:'" in r_custom.stdout
+    assert "Multiple netplan files" in r_custom.stdout
+
+
+def test_installer_noninteractive_plan_fails_safe_on_custom_netplan(tmp_path):
+    fake_sys_net = tmp_path / "sys-class-net"
+    fake_pci = tmp_path / "pci"
+    fake_sys_net.mkdir()
+    fake_pci.mkdir()
+    (fake_pci / "0000:01:00.0").mkdir()
+    nic = fake_sys_net / "ens192"
+    nic.mkdir()
+    (nic / "device").symlink_to(fake_pci / "0000:01:00.0")
+    (nic / "address").write_text("52:54:00:11:22:33\n")
+    (nic / "type").write_text("1\n")
+    (nic / "operstate").write_text("up\n")
+
+    netplan_dir = tmp_path / "netplan"
+    netplan_dir.mkdir()
+    (netplan_dir / "01-vlan.yaml").write_text("network:\n  version: 2\n  vlans:\n    vlan100:\n      id: 100\n")
+
+    body = INSTALL_SH.read_text()
+    start = body.index("bridge_cloud_inspect_netplan() {")
+    end = body.index("\nconfigure_bridge_cloud_plan\n", start)
+    funcs = body[start:end]
+
+    def run_plan(extra_env: str) -> subprocess.CompletedProcess[str]:
+        script = textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            log() {{ echo "[log] $*"; }}
+            ip() {{
+                if [[ "$1" == "route" ]]; then echo "default via 10.0.0.1 dev ens192"; fi
+                if [[ "$1" == "-o" ]]; then echo "2: ens192 inet 10.0.0.5/24 scope global ens192"; fi
+            }}
+            export NOVA_VE_SYS_CLASS_NET={str(fake_sys_net)!r}
+            export NOVA_VE_NETPLAN_DIR={str(netplan_dir)!r}
+            export NOVA_VE_BRIDGE_CLOUD_MARKER={str(tmp_path / 'absent.state')!r}
+            export NOVA_VE_NONINTERACTIVE=1
+            {extra_env}
+            {funcs}
+            configure_bridge_cloud_plan
+            echo "SKIP=${{NOVA_VE_SKIP_BRIDGE_CLOUD:-0}}"
+            echo "SUMMARY=${{BRIDGE_CLOUD_PLAN_SUMMARY}}"
+            """
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+    # Custom netplan + non-interactive -> skips safely.
+    r_safe = run_plan("")
+    assert r_safe.returncode == 0, r_safe.stderr
+    assert "SKIP=1" in r_safe.stdout
+    assert "Custom netplan configuration detected" in r_safe.stdout
+
+    # Custom netplan + --force-bridge-cloud -> proceeds.
+    r_force = run_plan("export NOVA_VE_FORCE_BRIDGE_CLOUD=1")
+    assert r_force.returncode == 0, r_force.stderr
+    assert "SKIP=0" in r_force.stdout
+    assert "auto-selected: ens192" in r_force.stdout
+
+    # Clean netplan + non-interactive -> proceeds automatically.
+    (netplan_dir / "01-vlan.yaml").write_text(
+        "network:\n  version: 2\n  ethernets:\n    ens192:\n      dhcp4: true\n"
+    )
+    r_clean = run_plan("")
+    assert r_clean.returncode == 0, r_clean.stderr
+    assert "SKIP=0" in r_clean.stdout
+    assert "auto-selected: ens192" in r_clean.stdout
+
+    # Unknown explicit interface -> fails fast with exit 2.
+    r_bad = run_plan("export NOVA_VE_BRIDGE_CLOUD_IFACES=ens999")
+    assert r_bad.returncode == 2
+    assert "not found among wired Ethernet interfaces" in r_bad.stderr
+
+
+def test_netplan_gen_prune_dir_and_no_mismatched_mac_steal(tmp_path):
+    import yaml
+
+    netplan_dir = tmp_path / "netplan"
+    netplan_dir.mkdir()
+    shared_file = netplan_dir / "50-cloud-init.yaml"
+    shared_file.write_text(
+        textwrap.dedent(
+            """\
+            network:
+              version: 2
+              ethernets:
+                ens192:
+                  match:
+                    macaddress: 52:54:00:11:11:11
+                  set-name: ens192
+                  dhcp4: true
+                ens224:
+                  match:
+                    macaddress: 52:54:00:22:22:22
+                  set-name: ens224
+                  addresses: [10.20.0.5/24]
+            """
+        )
+    )
+    solo_file = netplan_dir / "60-secondary.yaml"
+    solo_file.write_text(
+        textwrap.dedent(
+            """\
+            network:
+              version: 2
+              ethernets:
+                ens256:
+                  dhcp4: true
+            """
+        )
+    )
+
+    # Prune ens224 (by MAC) and ens256 (by orig name without MAC); ens192 must stay.
+    rc = subprocess.run(
+        [
+            sys.executable,
+            str(NETPLAN_GEN),
+            "--prune-dir",
+            str(netplan_dir),
+            "--iface-mac",
+            "eth0:52:54:00:22:22:22",
+            "--iface-orig",
+            "eth0:ens224",
+            "--iface-mac",
+            "eth1:52:54:00:33:33:33",
+            "--iface-orig",
+            "eth1:ens256",
+            "eth0",
+            "eth1",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rc.returncode == 0, rc.stderr
+    assert not solo_file.exists()
+    remaining = yaml.safe_load(shared_file.read_text())
+    assert list(remaining["network"]["ethernets"].keys()) == ["ens192"]
+
+    # Name fallback must NOT steal a stanza that explicitly specifies a different MAC.
+    out = tmp_path / "out.yaml"
+    rc2 = subprocess.run(
+        [
+            sys.executable,
+            str(NETPLAN_GEN),
+            "--migrate-from",
+            str(netplan_dir),
+            "--iface-mac",
+            "eth0:52:54:00:99:99:99",
+            "--iface-orig",
+            "eth0:ens192",
+            "--out",
+            str(out),
+            "eth0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rc2.returncode == 0, rc2.stderr
+    cfg = yaml.safe_load(out.read_text())
+    assert cfg["network"]["bridges"]["br-eth0"]["macaddress"] == "52:54:00:99:99:99"
+    assert cfg["network"]["bridges"]["br-eth0"]["dhcp4"] is True
