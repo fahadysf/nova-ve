@@ -17,6 +17,8 @@ vi.mock('@xyflow/svelte', async () => {
   const LeafStub = (await import('./mocks/LeafStub.svelte')).default;
 
   return {
+    Handle: LeafStub,
+    Position: { Left: 'left', Right: 'right' },
     SvelteFlow,
     Background: LeafStub,
     MiniMap: LeafStub,
@@ -128,6 +130,8 @@ vi.mock('$lib/stores/labWs', () => ({
 }));
 
 import TopologyCanvas from '$lib/components/canvas/TopologyCanvas.svelte';
+import CustomNode from '$lib/components/canvas/CustomNode.svelte';
+import TopologyCanvasConsoleHarness from './TopologyCanvasConsoleHarness.svelte';
 import CanvasChangedHarness from './mocks/CanvasChangedHarness.svelte';
 import { apiRequest } from '$lib/api';
 import { infoPanels } from '$lib/stores/infoPanels';
@@ -1869,6 +1873,99 @@ describe('TopologyCanvas link creation adopts the create response (#306)', () =>
     // The optimistic line stays until the snapshot lands, so the link does
     // not blink out while the lab reloads.
     expect(edgeIds()).toEqual([expect.stringMatching(/^link:tmp_/)]);
+  });
+});
+
+describe('TopologyCanvas console shortcut projection and double-click isolation', () => {
+  const capabilities = { hotplug: false, max_nics: 8, machine: 'pc' } as TemplateCapabilities;
+
+  it('projects secondConsole, wider card width, and onOpenConsole callback into flow nodes', async () => {
+    const node1: NodeData = {
+      ...makeNode(1, 'R1', 2, capabilities),
+      console: 'telnet',
+      secondConsole: null,
+    };
+    const node2: NodeData = {
+      ...makeNode(2, 'R2', 2, capabilities),
+      console: 'telnet',
+      secondConsole: 'vnc',
+    };
+
+    labState.reset();
+    labState.applySnapshot({
+      nodes: { '1': node1, '2': node2 },
+      networks: {},
+      topology: [],
+      links: [],
+      defaults: { link_style: 'orthogonal' },
+    });
+
+    render(TopologyCanvasConsoleHarness, {
+      props: {
+        labId: 'lab-console-projection',
+      },
+    });
+
+    await tick();
+    await tick();
+
+    const flow = screen.getByTestId('svelte-flow-mock');
+    const nodes = JSON.parse(flow.getAttribute('data-flow-nodes') ?? '[]') as Array<{
+      id: string;
+      style?: string;
+      data?: {
+        secondConsole?: string | null;
+        hasOnOpenConsole?: boolean;
+      };
+    }>;
+
+    const flowNode1 = nodes.find((entry) => entry.id === 'node1');
+    const flowNode2 = nodes.find((entry) => entry.id === 'node2');
+    expect(flowNode1?.style).toBe('width: 176px;');
+    expect(flowNode2?.style).toBe('width: 200px;');
+    expect(flowNode1?.data?.secondConsole).toBeNull();
+    expect(flowNode2?.data?.secondConsole).toBe('vnc');
+    expect(flowNode1?.data?.hasOnOpenConsole).toBe(true);
+    expect(flowNode2?.data?.hasOnOpenConsole).toBe(true);
+
+    flow.dispatchEvent(
+      new CustomEvent('mock-flow-invoke-console', {
+        detail: { nodeId: 'node2', mode: 'second' },
+      })
+    );
+    await tick();
+    expect(screen.getByTestId('console-events').textContent).toBe('2:second');
+  });
+
+  it('prevents node card double-clicks from bubbling to the outer canvas container', async () => {
+    const onOpenConsole = vi.fn();
+    const outerDblClick = vi.fn();
+    const host = document.createElement('div');
+    host.addEventListener('dblclick', outerDblClick);
+    document.body.appendChild(host);
+
+    try {
+      render(CustomNode, {
+        target: host,
+        props: {
+          data: {
+            label: 'R1',
+            nodeId: 1,
+            status: 2,
+            console: 'telnet',
+            secondConsole: 'vnc',
+            interfaces: [],
+            onOpenConsole,
+          },
+        },
+      });
+
+      await fireEvent.dblClick(screen.getByTestId('custom-node-card'));
+      expect(onOpenConsole).toHaveBeenCalledWith(1, 'primary');
+      expect(outerDblClick).not.toHaveBeenCalled();
+    } finally {
+      host.remove();
+    }
   });
 });
 

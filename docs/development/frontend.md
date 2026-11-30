@@ -37,7 +37,7 @@ The canvas lives entirely under `src/lib/components/canvas/`. Key files:
 | File | What it does |
 |---|---|
 | `TopologyCanvas.svelte` | Top-level canvas orchestrator. Owns the Svelte Flow viewport, applies layout, drives edges from links. |
-| `CustomNode.svelte` | One node card (Docker / QEMU / IOL / Dynamips). Icon glyph or image, status dot, name, the `N NICs · console` subtitle, the hover-revealed Start/Stop control (top-right) and the info `(i)` button (bottom-right). On cluster installs the card also shows the opt-in compute-host badge (#436). |
+| `CustomNode.svelte` | One node card (Docker / QEMU / IOL / Dynamips). Icon glyph or image, status dot, name, the `N NICs · console` subtitle, the hover-revealed Start/Stop control (top-right), primary/secondary console shortcut buttons, blank-body double-click console launch, and the info `(i)` button (bottom-right). On cluster installs the card also shows the opt-in compute-host badge (#436). |
 | `NetworkNode.svelte` | One network pill. Name + connection count, N + 1 `NetworkPort` slots, the connections frame toggle (`+` / `−`, up to six rows), the shared-network badge and the info `(i)` button (bottom-right). |
 | `Port.svelte` | One port handle on a node card. Owns hover tooltip, click-vs-drag detection, and the pinned label for connected ports. |
 | `PortLayer.svelte` | Positions ports around a node card's perimeter and dispatches port events to the canvas. |
@@ -72,6 +72,7 @@ change their attachment points.
 | Select Focus from a context menu | Keep the focused element and its connected neighborhood visible and dim unrelated elements. Exit explicitly with the focus control or Escape. Ordinary clicks do not enter focus. |
 | Hover a node | Pulse its connected neighborhood without dimming the rest of the graph. This lightweight hover feedback is separate from explicit Focus mode. |
 | Use an in-card lifecycle control | Run the same start/stop path as the context menu; pending transitions prevent duplicate requests. |
+| Click a card console shortcut or double-click card body | Open the primary (or optional secondary) console through the editor's launch handler; clicking buttons stops drag propagation and double-clicking interactive controls (buttons, links, inputs, `.nodrag`, ports) is ignored. |
 | Expand a network’s connections | Display up to six linked interface rows and a count of further connections. The frame is a view of the existing graph: nodes are not reparented or moved, and toggling the frame does not save coordinates. |
 | Zoom or expand a network frame | At low zoom the frame returns to its compact representation; zooming back in restores a requested expansion. Expansions that would cover another canvas item are refused so the user can move items or open network info. |
 

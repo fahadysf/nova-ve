@@ -12,12 +12,13 @@ const frontend = process.env.FRONTEND_URL ?? 'http://127.0.0.1:5173';
 test.use({ viewport: { width: 1440, height: 900 }, hasTouch: false });
 
 async function openLab(page: Page, view?: { viewport_authored: boolean; viewport: { x: number; y: number; zoom: number } }) {
-  const node = (id: number, left: number, top: number) => ({
+  const node = (id: number, left: number, top: number, overrides: Record<string, unknown> = {}) => ({
     id, name: `Node ${id}`, type: 'qemu', template: 'linux', image: 'linux',
     status: 0, console: 'telnet', cpu: 1, ram: 256, ethernet: 2, delay: 0,
-    left, top, interfaces: [{ index: 0, name: 'eth0' }, { index: 1, name: 'eth1' }]
+    left, top, interfaces: [{ index: 0, name: 'eth0' }, { index: 1, name: 'eth1' }],
+    ...overrides,
   });
-  const nodes = { '1': node(1, 100, 120), '2': node(2, 470, 120), '3': node(3, 850, 120) };
+  const nodes = { '1': node(1, 100, 120), '2': node(2, 470, 120, { status: 2, second_console: 'vnc' }), '3': node(3, 850, 120) };
   const networks = { '9': { id: 9, name: 'Shared bridge', type: 'linux_bridge', left: 290, top: 320, icon: 'lan.png', visibility: true, implicit: false, config: {} } };
   const links = [1, 2].map((id) => ({ id: `link-${id}`, from: { node_id: id, interface_index: 0 }, to: { network_id: 9 }, style_override: null, label: '', color: '', width: '1' }));
   await page.route('**/api/**', async (route) => {
@@ -34,6 +35,10 @@ async function openLab(page: Page, view?: { viewport_authored: boolean; viewport
     if (pathname === `${labApi}/networks`) return ok(networks);
     if (pathname === `${labApi}/links`) return ok(links);
     if (pathname === `${labApi}/node-catalog`) return ok({ templates: [], paired_templates: [] });
+    if (pathname.startsWith(`${labApi}/nodes/`) && pathname.endsWith('/recording')) return ok({ recording: false });
+    if (pathname.startsWith(`${labApi}/nodes/`) && pathname.endsWith('/html5')) {
+      return route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Console</title>' });
+    }
     return ok([]);
   });
   await page.routeWebSocket('**/ws/labs/**', () => {});
@@ -192,5 +197,22 @@ test('network connection frame expands without moving nodes and collapses at low
     await page.waitForTimeout(220);
   }
   await expect(rows).toBeVisible();
+});
 
+
+test('node card console shortcut buttons and blank-body double-click open consoles (#532)', async ({ page }) => {
+  await openLab(page);
+  const running = page.locator('.svelte-flow__node[data-id="node2"]');
+  const primaryBtn = running.getByTestId('node-console-primary-button');
+  const secondBtn = running.getByTestId('node-console-second-button');
+  await expect(primaryBtn).toBeVisible();
+  await expect(secondBtn).toBeVisible();
+
+  await secondBtn.click();
+  await expect(page.locator('iframe[src*="/nodes/2/html5"][src*="console=second"]')).toBeVisible();
+
+  // Double-clicking the node card's blank body opens the primary console.
+  const cardBody = running.locator('.nb-card');
+  await cardBody.dblclick({ position: { x: 24, y: 24 } });
+  await expect(page.locator('iframe[src*="/nodes/2/html5"]').first()).toBeVisible();
 });

@@ -10,6 +10,15 @@
   import { createEventDispatcher } from 'svelte';
   const dispatch = createEventDispatcher();
 
+  let latestNodes: Array<{
+    id: string;
+    style?: string;
+    data?: {
+      secondConsole?: string | null;
+      onOpenConsole?: (nodeId: number, mode: 'primary' | 'second') => void;
+    };
+  }> = [];
+
   function bridgeFlowEvents(node: HTMLElement) {
     const handler = (event: Event) => {
       const { type, detail } = (event as CustomEvent<{ type: string; detail: unknown }>).detail;
@@ -29,24 +38,52 @@
       const result = fn ? await fn({ nodes, edges }) : true;
       onResult?.(result);
     };
+    const consoleHandler = (event: Event) => {
+      const { nodeId, mode } = (event as CustomEvent<{ nodeId: string; mode: 'primary' | 'second' }>).detail;
+      const target = latestNodes.find((item) => item.id === nodeId);
+      const numericId = Number(nodeId.replace(/^node/, ''));
+      target?.data?.onOpenConsole?.(numericId, mode);
+    };
     node.addEventListener('mock-flow-event', handler);
     node.addEventListener('mock-before-delete', beforeDeleteHandler);
+    node.addEventListener('mock-flow-invoke-console', consoleHandler);
     return {
       destroy: () => {
         node.removeEventListener('mock-flow-event', handler);
         node.removeEventListener('mock-before-delete', beforeDeleteHandler);
+        node.removeEventListener('mock-flow-invoke-console', consoleHandler);
       },
     };
   }
 
-  // Test summaries of the nodes/edges props: id + class only (node data
-  // carries DOM refs, so a full JSON dump would throw on circular refs).
+  // Test summaries of the nodes/edges props: id, class, style, and console
+  // projection flags only (node data carries DOM/function refs, so a full
+  // JSON dump would fail or lose functions).
   // The canvas passes STORES — a plain attribute expression would compute
   // once from the stable store object, so subscribe to keep the summary
   // live as the store republishes.
   function summarize(items: unknown) {
     const list = Array.isArray(items) ? items : [];
-    return JSON.stringify(list.map((item: { id: string; class?: string }) => ({ id: item.id, class: item.class ?? null })));
+    return JSON.stringify(
+      list.map(
+        (item: {
+          id: string;
+          class?: string;
+          style?: string;
+          data?: { secondConsole?: unknown; onOpenConsole?: unknown };
+        }) => ({
+          id: item.id,
+          class: item.class ?? null,
+          style: item.style ?? null,
+          data: item.data
+            ? {
+                secondConsole: item.data.secondConsole ?? null,
+                hasOnOpenConsole: typeof item.data.onOpenConsole === 'function',
+              }
+            : undefined,
+        })
+      )
+    );
   }
 
   // #421: artwork projection (fallback glyph + number of image sources) so
@@ -85,7 +122,6 @@
       }))
     );
   }
-
   // $state: the mock is runes mode — plain ``let`` assignments in
   // the subscribe callbacks below would not invalidate the template.
   let nodeSummary = $state('[]');
@@ -97,6 +133,7 @@
   let edgePublications = $state(0);
   if (typeof (rest.nodes as { subscribe?: unknown } | undefined)?.subscribe === 'function') {
     (rest.nodes as { subscribe: (run: (value: unknown) => void) => void }).subscribe((items) => {
+      latestNodes = Array.isArray(items) ? items : [];
       nodeSummary = summarize(items);
       iconSummary = summarizeIcons(items);
       iconStyleSummary = summarizeIconStyles(items);
@@ -104,6 +141,7 @@
       nodePublications += 1;
     });
   } else {
+    latestNodes = Array.isArray(rest.nodes) ? rest.nodes : [];
     nodeSummary = summarize(rest.nodes);
     iconSummary = summarizeIcons(rest.nodes);
     iconStyleSummary = summarizeIconStyles(rest.nodes);

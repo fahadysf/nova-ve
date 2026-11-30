@@ -3,6 +3,8 @@
 
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { consoleIconFor } from '$lib/services/consoleIcons';
+import { AppWindow, Globe, Monitor, SquareTerminal, Terminal } from 'lucide-svelte';
 import { tick } from 'svelte';
 
 vi.mock('@xyflow/svelte', async () => {
@@ -393,6 +395,83 @@ describe('CustomNode icon-container run-state outline (#274)', () => {
     const card = screen.getByTestId('custom-node-card');
     expect(card.className).not.toContain('shadow-');
     expect(card.className).toContain('border-[var(--card-canvas-border)]');
+  });
+});
+
+describe('CustomNode console shortcut buttons and dblclick launch', () => {
+  it('maps console protocols to the specified icon mapping', () => {
+    expect(consoleIconFor('telnet')).toBe(Terminal);
+    expect(consoleIconFor('serial')).toBe(Terminal);
+    expect(consoleIconFor('ssh')).toBe(SquareTerminal);
+    expect(consoleIconFor('vnc')).toBe(Monitor);
+    expect(consoleIconFor('rdp')).toBe(AppWindow);
+    expect(consoleIconFor('http')).toBe(Globe);
+    expect(consoleIconFor('https')).toBe(Globe);
+    expect(consoleIconFor('unknown')).toBe(Terminal);
+  });
+
+  it('renders primary and optional second console buttons and isolates dblclick', async () => {
+    const onOpenConsole = vi.fn();
+    const onLifecycleAction = vi.fn();
+    render(CustomNode, {
+      props: {
+        data: {
+          label: 'R1',
+          nodeId: 7,
+          status: 2,
+          console: 'ssh',
+          secondConsole: 'https',
+          interfaces: [{ index: 0, name: 'eth0', network_id: 0 }],
+          onOpenConsole,
+          onLifecycleAction,
+        },
+      },
+    });
+
+    const primaryBtn = screen.getByTestId('node-console-primary-button');
+    const secondBtn = screen.getByTestId('node-console-second-button');
+    expect(primaryBtn).toHaveAttribute('aria-label', 'Open primary ssh console for R1');
+    expect(secondBtn).toHaveAttribute('aria-label', 'Open second https console for R1');
+    expect(primaryBtn).toHaveClass('nodrag');
+    expect(secondBtn).toHaveClass('nodrag');
+
+    await fireEvent.click(primaryBtn);
+    expect(onOpenConsole).toHaveBeenLastCalledWith(7, 'primary');
+    await fireEvent.click(secondBtn);
+    expect(onOpenConsole).toHaveBeenLastCalledWith(7, 'second');
+
+    onOpenConsole.mockClear();
+    await fireEvent.dblClick(primaryBtn);
+    await fireEvent.dblClick(secondBtn);
+    await fireEvent.dblClick(screen.getByTestId('node-lifecycle-button'));
+    await fireEvent.dblClick(screen.getByTestId('node-info-button'));
+    await fireEvent.dblClick(screen.getByTestId('port-new-connection-handle'));
+    expect(onOpenConsole).not.toHaveBeenCalled();
+
+    await fireEvent.dblClick(screen.getByTestId('custom-node-card'));
+    expect(onOpenConsole).toHaveBeenCalledTimes(1);
+    expect(onOpenConsole).toHaveBeenCalledWith(7, 'primary');
+  });
+
+  it('renders only primary console button when secondConsole is null', () => {
+    render(CustomNode, {
+      props: {
+        data: {
+          label: 'R2',
+          nodeId: 8,
+          status: 0,
+          console: 'telnet',
+          secondConsole: null,
+          interfaces: [],
+        },
+      },
+    });
+
+    expect(screen.getByTestId('node-console-primary-button')).toHaveAttribute(
+      'aria-label',
+      'Open primary telnet console for R2'
+    );
+    expect(screen.queryByTestId('node-console-second-button')).toBeNull();
   });
 });
 
