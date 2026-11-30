@@ -15,6 +15,14 @@ A clean-room network virtualization environment built with modern tooling.
 ![Python](https://img.shields.io/badge/python-3.12%2B-informational)
 [![Telegram](https://img.shields.io/badge/Telegram-community-26A5E4?logo=telegram&logoColor=white)](https://t.me/+-xHf0vpsUHI1MmY0)
 
+![Frontend](https://img.shields.io/badge/frontend-Svelte_5-FF3E00?logo=svelte&logoColor=white)
+![Backend](https://img.shields.io/badge/backend-FastAPI-009688?logo=fastapi&logoColor=white)
+![Database](https://img.shields.io/badge/database-PostgreSQL-4169E1?logo=postgresql&logoColor=white)
+![Virtualization](https://img.shields.io/badge/virtualization-QEMU%2FKVM-FF6600?logo=qemu&logoColor=white)
+![Containers](https://img.shields.io/badge/containers-Docker-2496ED?logo=docker&logoColor=white)
+![Console](https://img.shields.io/badge/console-Apache_Guacamole-578B34?logo=apacheguacamole&logoColor=white)
+![Proxy](https://img.shields.io/badge/proxy-Caddy-1F88C0?logo=caddy&logoColor=white)
+
 ## Community
 
 Official Telegram channel for Nova-VE updates and discussion:
