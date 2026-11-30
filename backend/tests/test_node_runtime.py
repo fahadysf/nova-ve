@@ -501,7 +501,7 @@ async def test_start_stop_and_wipe_qemu_node(monkeypatch, patched_settings, samp
     )
     assert start_response["code"] == 200
     assert os.path.basename(recorded_popen[0]["cmd"][0]) == "qemu-system-x86_64"
-    overlay_path = patched_settings.TMP_DIR / "lab-123" / "1" / "virtioa.qcow2"
+    overlay_path = patched_settings.TMP_DIR / "lab-123" / "1" / "hda.qcow2"
     assert overlay_path.exists()
 
     # #468: the inventory serves the background poller's last-polled sample;

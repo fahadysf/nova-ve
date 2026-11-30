@@ -695,8 +695,13 @@ def _qemu_extras_schema() -> list[dict[str, Any]]:
                 {"value": "virtio", "label": "VirtIO (virtioa)"},
                 {"value": "sata", "label": "SATA / AHCI (sataa)"},
                 {"value": "ide", "label": "IDE (hda)"},
+                {"value": "scsi", "label": "VirtIO SCSI (scsia)"},
+                {"value": "lsi", "label": "LSI Logic SCSI (lsia)"},
+                {"value": "megasas", "label": "MegaRAID SAS (megasasa)"},
+                {"value": "virtide", "label": "VirtIO IDE alias (virtidea)"},
             ],
             "default": "virtio",
+            "description": "Install disk bus used when booting from an ISO without standard .qcow2 disks.",
             "stoppedOnly": True,
             "runtime": True,
         },
@@ -1528,7 +1533,7 @@ class TemplateService:
         image_root = self.images_dir / template.type
         if image_root.exists():
             for child in sorted(image_root.iterdir()):
-                image_info = self._image_info(child)
+                image_info = self._image_info(child, template_type=template.type)
                 if not image_info:
                     continue
                 folder_match = str(image_info["image"])
@@ -2338,9 +2343,20 @@ class TemplateService:
             raise TemplateError(f"Unsupported template type: {template_type}")
         return normalized
 
-    def _image_info(self, path: Path) -> dict[str, Any] | None:
+    def _image_info(self, path: Path, *, template_type: str | None = None) -> dict[str, Any] | None:
+        if path.is_symlink():
+            return None
         if path.is_dir():
-            files = sorted(child.name for child in path.iterdir() if child.is_file())
+            if template_type == "qemu":
+                from app.services.node_runtime_service import has_valid_qemu_media
+
+                if not has_valid_qemu_media(path):
+                    return None
+            files = sorted(
+                child.name
+                for child in path.iterdir()
+                if not child.is_symlink() and child.is_file()
+            )
             if not files:
                 return None
             return {
@@ -2350,6 +2366,8 @@ class TemplateService:
             }
 
         if path.is_file():
+            if template_type == "qemu":
+                return None
             return {
                 "image": path.stem,
                 "files": [path.name],

@@ -8,10 +8,9 @@ passed, every unit of work renders one human-readable numbered step line
 
 Per-kind specifics:
 
-- ``qemu``: migrates all files in the template dir; picks the boot disk per
-  precedence (``cdrom.iso`` > ``virtioa.qcow2`` > ``hda.qcow2`` > first
-  ``*.qcow2``); creates a stable ``cdrom.iso`` symlink in the destination dir
-  pointing at whatever was chosen.
+- ``qemu``: migrates all files in the template dir without creating
+  ``cdrom.iso`` symlinks; disk bus and boot order are determined directly from
+  standard 7-bus ``.qcow2`` filenames and regular ``.iso`` media at runtime.
 - ``dynamips``: migrates the ``*.image`` file into a per-image dir.
 - ``iol``: migrates the ``*.bin`` plus ``iourc`` license; if ``iourc`` is
   missing from the source, the migration record is flagged
@@ -146,28 +145,6 @@ def _file_step_label(item: MigrationItem, src: Path, mode: CopyMode) -> str:
         return f"{item.kind}/{item.image_key} — {verb} {src.name}"
 
 
-def _ensure_qemu_cdrom_symlink(item: MigrationItem) -> None:
-    """Create the stable ``cdrom.iso`` symlink in the destination dir.
-
-    No-op when the boot disk is already named ``cdrom.iso`` — the file itself
-    already serves the stable-handle role and a same-name symlink would be a
-    self-loop (caught by US-190's e2e idempotency test).
-    """
-    boot_disk = item.meta.get("boot_disk")
-    if not isinstance(boot_disk, str) or not boot_disk:
-        return
-    if boot_disk == "cdrom.iso":
-        return
-    link_path = item.dst_dir / "cdrom.iso"
-    if link_path.is_symlink():
-        if link_path.readlink().name == boot_disk:
-            return
-        link_path.unlink()
-    elif link_path.exists():
-        link_path.unlink()
-    link_path.symlink_to(boot_disk)
-
-
 def _migrate_files(
     item: MigrationItem,
     options: MigrateOptions,
@@ -207,7 +184,6 @@ def migrate_qemu(
     item.dst_dir.mkdir(parents=True, exist_ok=True)
     if not _migrate_files(item, options, manifest, reporter=reporter):
         return
-    _ensure_qemu_cdrom_symlink(item)
 
 
 def migrate_dynamips(
