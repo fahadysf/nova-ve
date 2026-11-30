@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import subprocess
+import time
 from unittest.mock import AsyncMock
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.routers import labs
+from app.services import node_runtime_service as node_runtime_module
 from app.services.guacamole_db_service import GuacamoleDatabaseService, _AUTH_TOKEN_CACHE
 from app.services.html5_service import Html5SessionService
 from app.services.lab_service import LabService
@@ -33,8 +35,10 @@ from tests.conftest import _stub_host_net_for_qemu_start, _unregistered_lab_db
 @pytest.fixture(autouse=True)
 def reset_runtime_registry():
     NodeRuntimeService.reset_registry()
+    NodeRuntimeService.reset_metrics_cache()
     yield
     NodeRuntimeService.reset_registry()
+    NodeRuntimeService.reset_metrics_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -492,6 +496,17 @@ async def test_start_stop_and_wipe_qemu_node(monkeypatch, patched_settings, samp
     assert os.path.basename(recorded_popen[0]["cmd"][0]) == "qemu-system-x86_64"
     overlay_path = patched_settings.TMP_DIR / "lab-123" / "1" / "virtioa.qcow2"
     assert overlay_path.exists()
+
+    # #468: the inventory serves the background poller's last-polled sample;
+    # request-time psutil sampling (a first-call cpu_percent, always 0 in
+    # production) no longer exists. Seed the cache the way a poll cycle
+    # would and expect exactly those values through the listing.
+    node_runtime_module._METRICS_CACHE[("lab-123", 1)] = {
+        "cpu_usage": 7,
+        "ram_usage": 2048,
+        "disk_usage": "0.0000",
+        "polled_at": time.time(),
+    }
 
     nodes_response = await labs.list_nodes("sample.json", current_user=SimpleNamespace(username="admin"))
     node = nodes_response["data"]["1"]

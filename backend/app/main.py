@@ -303,6 +303,18 @@ async def start_recording_retention():
 
 
 @app.on_event("startup")
+async def start_node_metrics_polling():
+    """#468: sample per-node cpu/ram/disk on a fixed cadence.
+
+    Sampling runs in a worker thread so the event loop never blocks on
+    psutil; the manage/nodes inventory serves the last-polled values.
+    """
+    from app.services.node_metrics_poller import run_node_metrics_polling
+
+    app.state.node_metrics_task = asyncio.create_task(run_node_metrics_polling(settings))
+
+
+@app.on_event("startup")
 async def start_cluster():
     """#436: load cluster state and reconcile hosts in the background.
 
@@ -348,6 +360,12 @@ async def shutdown():
         with suppress(asyncio.CancelledError):
             await retention_task
         del app.state.recording_retention_task
+    metrics_task = getattr(app.state, "node_metrics_task", None)
+    if metrics_task is not None:
+        metrics_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await metrics_task
+        del app.state.node_metrics_task
     # #429: end running snippets before their consoles go away.
     get_snippet_runner().cancel_all()
     await get_console_recorder().close_all()

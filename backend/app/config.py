@@ -225,6 +225,19 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("CONSOLE_SNIPPETS_ENABLED", "NOVA_VE_CONSOLE_SNIPPETS_ENABLED"),
     )
 
+    # Per-node usage sampling (#468). One background task walks every live
+    # runtime on this cadence and records cpu/rss/disk into the last-polled
+    # cache the node inventory serves; API requests never sample psutil on
+    # the hot path (a fresh ``Process.cpu_percent(interval=0.0)`` has no
+    # baseline to diff against and always reports 0). The 60s ceiling keeps
+    # every interval well inside the cache freshness window.
+    NODE_METRICS_POLL_SECONDS: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=60,
+        validation_alias=AliasChoices("NODE_METRICS_POLL_SECONDS", "NOVA_VE_NODE_METRICS_POLL_SECONDS"),
+    )
+
     @field_validator("DATABASE_URL")
     @classmethod
     def _validate_database_url(cls, value: str) -> str:
