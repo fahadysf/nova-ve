@@ -26,7 +26,7 @@ jobs:
       matrix:
         include:
           - kind: mgmt-server
-            context: deploy/platform-images/mgmt-server
+            context: deploy/platform-images
             dockerfile: deploy/platform-images/mgmt-server/Dockerfile
           - kind: browser
             context: deploy/platform-images
@@ -56,7 +56,7 @@ jobs:
           KIND: ${{ matrix.kind }}
           IMAGE: ghcr.io/${{ github.repository_owner }}/nova-ve-${{ matrix.kind }}:latest
         run: |
-          docker run -d --name platform-image "$IMAGE"
+          docker run -d --name platform-image --cap-add NET_ADMIN "$IMAGE"
           trap 'docker logs platform-image; docker rm -f platform-image' EXIT
           for _ in {1..15}; do
             if deploy/scripts/verify-platform-images.sh "$KIND" platform-image; then
@@ -65,6 +65,15 @@ jobs:
             sleep 2
           done
           exit 1
+
+      - name: Verify eth0 DHCP in ${{ matrix.kind }}
+        shell: bash
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/nova-ve-${{ matrix.kind }}:latest
+        run: |
+          docker run -d --name platform-dhcp --network none --cap-add NET_ADMIN "$IMAGE"
+          trap 'docker logs platform-dhcp; docker rm -f platform-dhcp' EXIT
+          deploy/scripts/verify-platform-images.sh dhcp platform-dhcp
 
       - name: Log in to GHCR
         if: github.ref == 'refs/heads/main'

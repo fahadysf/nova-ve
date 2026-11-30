@@ -1,0 +1,60 @@
+#!/bin/sh
+# Copyright (c) 2026 Fahad Yousuf <fahadysuf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# Keeps eth0 configured by DHCP. Nova VE starts a lab container without a
+# network, plugs eth0 in afterwards, and may unplug and re-plug it while the
+# node runs, so this watches for the link and runs one DHCP client per link.
+#
+# An eth0 that already has an IPv4 address when it comes up was configured by
+# someone else (Docker networking for a standalone container) and is left alone.
+# So is a hardware or bridged NIC, which a host-networked container would see.
+# Set NOVA_VE_ETH0_DHCP=0 to configure eth0 by hand.
+set -u
+
+[ "${NOVA_VE_ETH0_DHCP:-1}" != 0 ] || exit 0
+
+seen=
+managed=
+client=
+
+stop_client() {
+  [ -n "$client" ] || return 0
+  kill "$client" 2>/dev/null
+  wait "$client" 2>/dev/null
+  client=
+}
+trap 'stop_client; exit 0' INT TERM
+
+while :; do
+  # A re-plugged eth0 is a new link with a new index.
+  index=
+  { read -r index < /sys/class/net/eth0/ifindex; } 2>/dev/null
+  if [ "$index" != "$seen" ]; then
+    stop_client
+    seen=
+    managed=
+    # Decide once the link's owner has set it up; any address is on it by then.
+    if [ -n "$index" ] && [ -n "$(ip -o link show dev eth0 up 2>/dev/null)" ]; then
+      seen="$index"
+      if [ -e /sys/class/net/eth0/device ] || [ -e /sys/class/net/eth0/master ]; then
+        echo "nova-ve-eth0-dhcp: eth0 is a hardware or bridged NIC; leaving it alone"
+      elif [ -n "$(ip -4 -o addr show dev eth0 scope global 2>/dev/null)" ]; then
+        echo "nova-ve-eth0-dhcp: eth0 already has an IPv4 address; leaving it alone"
+      else
+        managed=1
+      fi
+    fi
+  fi
+  # udhcpc keeps asking until a server answers, then renews the lease. Its
+  # chatter on stderr would flood the log of a node with no server, so only the
+  # event handler's stdout is kept. Setting the link up needs NET_ADMIN, which
+  # lab nodes have.
+  if [ -n "$managed" ] && { [ -z "$client" ] || ! kill -0 "$client" 2>/dev/null; } \
+      && ip link set dev eth0 up 2>/dev/null; then
+    udhcpc -f -i eth0 -s /usr/local/bin/nova-ve-udhcpc-event \
+      -t 3 -T 3 -A 10 -O mtu -x "hostname:$(hostname)" </dev/null 2>/dev/null &
+    client=$!
+  fi
+  sleep 1
+done

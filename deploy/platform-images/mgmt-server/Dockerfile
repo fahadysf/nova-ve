@@ -23,11 +23,13 @@ RUN apk add --no-cache \
       util-linux
 
 WORKDIR /opt/nova-ve
-COPY requirements.txt ./
+COPY mgmt-server/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY console-shell /usr/local/bin/console-shell
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY mgmt-server/console-shell /usr/local/bin/console-shell
+COPY mgmt-server/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY common/eth0-dhcp /usr/local/bin/nova-ve-eth0-dhcp
+COPY common/udhcpc-event /usr/local/bin/nova-ve-udhcpc-event
 RUN chmod +x /usr/local/bin/console-shell /usr/local/bin/entrypoint.sh
 
 EXPOSE 23 22

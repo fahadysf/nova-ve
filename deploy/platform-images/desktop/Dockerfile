@@ -40,6 +40,8 @@ RUN apk add --no-cache asciidoctor dconf-editor libxml2-utils libxslt \
       pulseaudio pulseaudio-utils tshark
 COPY desktop/90-nova-ve.gschema.override /usr/share/glib-2.0/schemas/
 RUN glib-compile-schemas --strict /usr/share/glib-2.0/schemas
+COPY common/eth0-dhcp /usr/local/bin/nova-ve-eth0-dhcp
+COPY common/udhcpc-event /usr/local/bin/nova-ve-udhcpc-event
 
 ENV PATH="/opt/nova-ve/venv/bin:${PATH}"
 EXPOSE 3389 23

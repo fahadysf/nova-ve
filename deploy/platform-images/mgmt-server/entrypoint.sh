@@ -14,6 +14,9 @@
 #   NOVA_VE_MGMT_PASSWORD=<value>
 set -eu
 
+# Lab interfaces take their address from DHCP.
+/usr/local/bin/nova-ve-eth0-dhcp &
+
 # Fresh SSH host keys per container start.
 ssh-keygen -A >/dev/null 2>&1 || true
 

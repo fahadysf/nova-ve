@@ -1,0 +1,35 @@
+#!/bin/sh
+# Copyright (c) 2026 Fahad Yousuf <fahadysuf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# udhcpc event handler. Alpine's script sets the address and routes; this adds
+# DNS and the MTU for a Docker container.
+# udhcpc passes the interface and lease options in the environment.
+# shellcheck disable=SC2154
+set -u
+
+# Alpine's script renames a new file over resolv.conf, which fails on the file
+# Docker mounts there, so it skips DNS and the file is rewritten in place below.
+# Its renew step also prints the matching addresses and routes; drop that.
+IF_PEER_DNS=no /usr/share/udhcpc/default.script "$@" >/dev/null
+status=$?
+
+case "${1:-}" in
+  bound|renew)
+    # Overlay networks offer an MTU below the link default.
+    [ -z "${mtu:-}" ] || ip link set dev "$interface" mtu "$mtu"
+    # A network without DNS servers leaves resolv.conf unchanged.
+    if [ -n "${dns:-}" ]; then
+      {
+        domains="${search:-${domain:-}}"
+        [ -z "$domains" ] || echo "search $domains"
+        for server in $dns; do echo "nameserver $server"; done
+      } > /etc/resolv.conf
+    fi
+    ;;
+esac
+case "${1:-}" in
+  bound) echo "nova-ve-eth0-dhcp: $interface leased $ip/$mask from ${serverid:-?}" ;;
+  nak) echo "nova-ve-eth0-dhcp: $interface lease refused by the DHCP server" ;;
+esac
+exit "$status"

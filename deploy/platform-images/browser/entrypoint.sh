@@ -38,6 +38,9 @@ start_vnc() {
   pids+=("$!")
 }
 
+# Lab interfaces take their address from DHCP.
+/usr/local/bin/nova-ve-eth0-dhcp &
+
 telnetd -p 23 -l /usr/local/bin/console-shell
 if [[ "${NOVA_VE_BROWSER_VNC:-1}" != 0 ]]; then
   start_vnc

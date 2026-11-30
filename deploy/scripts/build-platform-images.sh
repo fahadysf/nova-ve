@@ -12,6 +12,7 @@
 #   deploy/scripts/verify-platform-images.sh mgmt-server <container>
 #   deploy/scripts/verify-platform-images.sh browser <container>
 #   deploy/scripts/verify-platform-images.sh desktop <container>
+#   deploy/scripts/verify-platform-images.sh dhcp <disposable container>
 #
 # Marker convention: matches deploy/scripts/build-demo-images.sh — every
 # image also gets a ``nova-ve-lab/<sanitized>:<tag>`` reverse tag; the
@@ -90,11 +91,7 @@ build_platform_image() {
   local tag="$1"
   local image_dir="$2"
   echo "build-platform-images: building ${tag}" >&2
-  if [[ "$image_dir" == "mgmt-server" ]]; then
-    docker build -t "$tag" "${PLATFORM_DIR}/${image_dir}"
-  else
-    docker build -t "$tag" -f "${PLATFORM_DIR}/${image_dir}/Dockerfile" "$PLATFORM_DIR"
-  fi
+  docker build -t "$tag" -f "${PLATFORM_DIR}/${image_dir}/Dockerfile" "$PLATFORM_DIR"
 }
 
 pull_platform_image() {

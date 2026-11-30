@@ -8,19 +8,23 @@
 #   deploy/scripts/verify-platform-images.sh mgmt-server <container-name>
 #   deploy/scripts/verify-platform-images.sh browser <container-name>
 #   deploy/scripts/verify-platform-images.sh desktop <container-name>
+#   deploy/scripts/verify-platform-images.sh dhcp <container-name>
 #
 # Runs against a STARTED container (docker exec) and asserts the version
 # floors declared for each image plus the console services the templates
 # rely on (telnetd on 23, VNC on 5900, RDP on 3389, sshd on 22). Exits non-zero on the
 # first failed assertion so build pipelines and operator checks stop loudly.
+#
+# ``dhcp`` plugs a test eth0 and DHCP server into any platform image. It needs
+# a disposable container started with --network none --cap-add NET_ADMIN.
 
 set -euo pipefail
 
 kind="${1:-}"
 container="${2:-}"
 
-if [[ -z "$container" || ( "$kind" != "mgmt-server" && "$kind" != "browser" && "$kind" != "desktop" ) ]]; then
-  echo "usage: $0 <mgmt-server|browser|desktop> <container-name>" >&2
+if [[ -z "$container" || ! "$kind" =~ ^(mgmt-server|browser|desktop|dhcp)$ ]]; then
+  echo "usage: $0 <mgmt-server|browser|desktop|dhcp> <container-name>" >&2
   exit 2
 fi
 
@@ -80,7 +84,78 @@ EOF
   say "telnet second console offers a shell"
 }
 
+verify_eth0_dhcp_client() {
+  if run '[ "${NOVA_VE_ETH0_DHCP:-1}" = 0 ]'; then
+    say "eth0 DHCP is turned off"
+    return 0
+  fi
+  # The bracket keeps pgrep from matching the shell that runs it.
+  run 'pgrep -f "[n]ova-ve-eth0-dhcp" >/dev/null' || fail "eth0 DHCP client is not running"
+  say "eth0 DHCP client running"
+
+  case "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$container")" in
+    default|bridge)
+      run 'ip -4 -o addr show dev eth0 scope global | grep -q inet' \
+        || fail "eth0 lost the address Docker assigned"
+      say "eth0 keeps its Docker address"
+      ;;
+  esac
+}
+
+# plug_in_eth0 <first-three-octets> — give the container a new eth0 whose far
+# end answers DHCP, as a lab network does after a node starts.
+plug_in_eth0() {
+  docker exec -i "$container" /bin/sh -s -- "$1" <<'EOF'
+set -eu
+net="$1"
+ip link add nv-dhcpd type veth peer name nv-peer
+ip addr add "$net.1/24" dev nv-dhcpd
+ip link set dev nv-dhcpd up
+cat > /tmp/nv-dhcpd.conf <<CONF
+start $net.10
+end $net.20
+interface nv-dhcpd
+lease_file /tmp/nv-dhcpd.leases
+pidfile /tmp/nv-dhcpd.pid
+option subnet 255.255.255.0
+option router $net.1
+option dns $net.1
+option mtu 1400
+CONF
+: > /tmp/nv-dhcpd.leases
+udhcpd /tmp/nv-dhcpd.conf
+ip link set dev nv-peer name eth0
+ip link set dev eth0 up
+EOF
+}
+
+await_lease() {
+  local net="$1"
+  for _ in {1..30}; do
+    if run "ip -4 -o addr show dev eth0 | grep -qF ' $net.' \
+        && ip route show default | grep -qF 'via $net.1 ' \
+        && grep -qx 'nameserver $net.1' /etc/resolv.conf \
+        && grep -qx 1400 /sys/class/net/eth0/mtu" 2>/dev/null; then
+      say "eth0 took its address, route, DNS and MTU from DHCP ($net.0/24)"
+      return 0
+    fi
+    sleep 1
+  done
+  run 'ip addr show; ip route show; cat /etc/resolv.conf' >&2 || true
+  fail "eth0 was not configured by DHCP on $net.0/24"
+}
+
 case "$kind" in
+  dhcp)
+    run '! test -e /sys/class/net/eth0' \
+      || fail "needs a disposable container started with --network none"
+    plug_in_eth0 10.231.0 || fail "could not plug in a test eth0 (is NET_ADMIN granted?)"
+    await_lease 10.231.0
+    run 'kill "$(cat /tmp/nv-dhcpd.pid)" && ip link del dev eth0' \
+      || fail "could not unplug the test eth0"
+    plug_in_eth0 10.232.0 || fail "could not re-plug the test eth0"
+    await_lease 10.232.0
+    ;;
   mgmt-server)
     python_version="$(run 'python3 -c "import sys; print(f\"{sys.version_info.major} {sys.version_info.minor}\")"')" \
       || fail "python3 not runnable"
@@ -115,6 +190,8 @@ case "$kind" in
       run "command -v $tool >/dev/null" || fail "$tool missing"
     done
     say "tools present: ssh iperf3 tcpdump git curl"
+
+    verify_eth0_dhcp_client
     ;;
   browser)
     firefox_version="$(run 'firefox --version')" || fail "firefox not runnable"
@@ -149,8 +226,10 @@ case "$kind" in
     fi
 
     verify_wallpaper
+    verify_eth0_dhcp_client
     ;;
   desktop)
+    verify_eth0_dhcp_client
     verify_rdp
     verify_telnet_shell
     verify_wallpaper

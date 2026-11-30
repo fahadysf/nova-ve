@@ -55,6 +55,8 @@ RUN apk add --no-cache \
 COPY --from=tint2-build /out/tint2 /usr/local/bin/tint2
 COPY --from=tint2-build /tint2-source/ /usr/local/share/nova-ve/tint2-source/
 COPY browser/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY common/eth0-dhcp /usr/local/bin/nova-ve-eth0-dhcp
+COPY common/udhcpc-event /usr/local/bin/nova-ve-udhcpc-event
 
 ENV DISPLAY=:0 \
     NOVA_VE_VNC_GEOMETRY=1280x800x24 \

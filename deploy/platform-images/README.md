@@ -17,13 +17,34 @@ images and add them to Nova VE's lab image catalog.
   runtime are included. Start Apache/PHP, dnsmasq, SSH, FTP, and TFTP services
   as needed. The default console is RDP.
 
-Both images have a secondary telnet shell for use on lab networks. In Nova VE,
-the built-in RDP launcher connects as the unprivileged `lab` user. For a
-standalone container, set `NOVA_VE_RDP_PASSWORD` at startup and connect with
-that password on port 3389. Leave the variable unset to generate a password
-at startup. A container administrator can retrieve it from
+## Networking
+
+All three platform images, including **Mgmt Server**
+(`nova-ve/mgmt-server:latest`), configure `eth0` with DHCP by default. The
+client waits for the link, so an interface connected or re-connected while the
+node runs gets a new lease. It applies the address, default route, DNS servers
+and MTU that the server offers, and sends the container hostname. Each new
+lease is written to the container log.
+
+An `eth0` that already has an IPv4 address, such as one set up by Docker
+networking for a standalone container, is left unchanged. So is a hardware or
+bridged NIC seen through host networking.
+
+A lease renewal replaces addresses set by hand. To configure `eth0` yourself,
+set `NOVA_VE_ETH0_DHCP=0` in the node's environment, or run
+`pkill -f nova-ve-eth0-dhcp` inside a running node.
+
+## Consoles and verification
+
+Browser Station and Lab Desktop have a secondary telnet shell for use on lab
+networks. In Nova VE, the built-in RDP launcher connects as the unprivileged
+`lab` user. For a standalone container, set `NOVA_VE_RDP_PASSWORD` at startup
+and connect with that password on port 3389. Leave the variable unset to
+generate a password at startup. A container administrator can retrieve it from
 `/run/nova-ve/rdp-password`. Each container generates its own TLS certificate.
 
 Verify a running image with
-`deploy/scripts/verify-platform-images.sh browser <container>` or
-`deploy/scripts/verify-platform-images.sh desktop <container>`.
+`deploy/scripts/verify-platform-images.sh <kind> <container>`, where `<kind>` is
+`mgmt-server`, `browser` or `desktop`. To test DHCP, start a disposable
+container with `--network none --cap-add NET_ADMIN` and run
+`deploy/scripts/verify-platform-images.sh dhcp <container>`.
