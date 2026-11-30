@@ -57,6 +57,10 @@
 #   NOVA_VE_QEMU_RELEASE  default v1.0.0 (nova-ve-qemu GitHub Release tag)
 #   NOVA_VE_QEMU_VERSIONS default "2.12.1 4.1.0 5.2.0 11.1.3" (which versions
 #                         from the release to install)
+#   NOVA_VE_SKIP_BRIDGE_CLOUD          set 1 to skip Bridge-Cloud setup
+#   NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK set 1 to skip the post-reboot gateway
+#                                      reachability check on br-eth0 (persisted
+#                                      across reboot to /etc/nova-ve/bridge-cloud.env)
 
 set -euo pipefail
 
@@ -240,6 +244,7 @@ run_staged_provisioner() (
   NOVA_VE_RELEASE_COMMIT="${RELEASE_COMMIT}" \
   NOVA_VE_BRIDGE_CLOUD_DEFER_REBOOT=1 \
   NOVA_VE_BRIDGE_CLOUD_REBOOT_SENTINEL="${REBOOT_SENTINEL}" \
+  NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK="${NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK:-}" \
   SUDO_USER="${APP_OWNER}" \
   bash "${PROVISIONER}"
 )

@@ -837,3 +837,141 @@ def test_predictable_ifaces_sorted_handles_ens_enp_names(tmp_path):
     assert parsed[0][2] == "52:54:00:11:22:33"
     assert parsed[1][1] == "ens3", parsed
     assert parsed[1][2] == "52:54:00:aa:bb:cc"
+
+
+# ---------------------------------------------------------------------------
+# #497 — Bridge-Cloud gateway reachability fallback + persisted skip override
+# ---------------------------------------------------------------------------
+
+BRIDGE_CLOUD_SH = DEPLOY_SCRIPTS / "nova-ve-bridge-cloud.sh"
+POSTBOOT_TPL = DEPLOY_SCRIPTS / "nova-ve-postboot.service.tpl"
+
+
+def _extract_bridge_cloud_gw_helpers() -> str:
+    body = BRIDGE_CLOUD_SH.read_text()
+    start = body.index("_gw_icmp_reachable() {")
+    end = body.index("\n# shellcheck disable=SC1091", start)
+    return body[start:end]
+
+
+def _run_gw_verify(
+    tmp_path: pathlib.Path,
+    *,
+    pre_pingable: int,
+    ping_rc: int,
+    neigh_out: str = "",
+    skip_env: str = "",
+) -> subprocess.CompletedProcess[str]:
+    helpers = _extract_bridge_cloud_gw_helpers()
+    calls_log = tmp_path / "calls.log"
+    script = textwrap.dedent(
+        f"""\
+        #!/usr/bin/env bash
+        set -u
+        LOG() {{ echo "$@" >&2; }}
+        sleep() {{ :; }}
+        ping() {{ echo "ping $*" >> "{calls_log}"; return {ping_rc}; }}
+        ip() {{ echo "ip $*" >> "{calls_log}"; printf '%s\\n' {neigh_out!r}; return 0; }}
+        {f'export NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK={skip_env!r}' if skip_env != '' else 'unset NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK'}
+        {helpers}
+        _verify_gateway_reachability 192.0.2.1 {pre_pingable} br-eth0
+        """
+    )
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+
+def test_bridge_cloud_gw_check_icmp_passes_when_pre_pingable(tmp_path):
+    res = _run_gw_verify(tmp_path, pre_pingable=1, ping_rc=0)
+    assert res.returncode == 0, res.stderr
+    assert "phase=gateway-check rc=0 method=icmp gw=192.0.2.1" in res.stderr
+
+
+def test_bridge_cloud_gw_check_icmp_rolls_back_when_pre_pingable_and_lost(tmp_path):
+    res = _run_gw_verify(tmp_path, pre_pingable=1, ping_rc=1)
+    assert res.returncode == 1, res.stderr
+    assert "phase=rollback reason=gateway-unreachable method=icmp gw=192.0.2.1" in res.stderr
+
+
+def test_bridge_cloud_gw_check_falls_back_to_neighbor_when_icmp_blocked(tmp_path):
+    res = _run_gw_verify(
+        tmp_path,
+        pre_pingable=0,
+        ping_rc=1,
+        neigh_out="192.0.2.1 lladdr aa:bb:cc:dd:ee:ff REACHABLE",
+    )
+    assert res.returncode == 0, res.stderr
+    assert "note=pre-apply-icmp-blocked" in res.stderr
+    assert "phase=gateway-check rc=0 method=neighbor gw=192.0.2.1" in res.stderr
+
+
+def test_bridge_cloud_gw_check_neighbor_fails_when_arp_incomplete(tmp_path):
+    res = _run_gw_verify(
+        tmp_path,
+        pre_pingable=0,
+        ping_rc=1,
+        neigh_out="192.0.2.1 INCOMPLETE",
+    )
+    assert res.returncode == 1, res.stderr
+    assert "phase=rollback reason=gateway-unreachable method=neighbor gw=192.0.2.1" in res.stderr
+
+
+def test_bridge_cloud_gw_check_skipped_with_env_override(tmp_path):
+    res = _run_gw_verify(tmp_path, pre_pingable=1, ping_rc=1, skip_env="1")
+    assert res.returncode == 0, res.stderr
+    assert "phase=gateway-check skipped=1 reason=env-override gw=192.0.2.1" in res.stderr
+    assert not (tmp_path / "calls.log").exists()
+
+
+def test_provisioner_persists_bridge_cloud_skip_gw_check_env_file(tmp_path):
+    body = PROVISION_SH.read_text()
+    start = body.index("bridge_cloud_write_env_file() {")
+    function = body[start : body.index("\n}\n", start) + 3]
+    env_file = tmp_path / "etc-nova-ve" / "bridge-cloud.env"
+
+    def run_fn(val: str | None) -> subprocess.CompletedProcess[str]:
+        assign = (
+            f"NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK={val!r}"
+            if val is not None
+            else "unset NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK"
+        )
+        script = "\n".join(
+            [
+                "set -euo pipefail",
+                "install() { mkdir -p \"${@: -1}\"; }",
+                "chown() { :; }",
+                f"NOVA_VE_BRIDGE_CLOUD_ENV_FILE={str(env_file)!r}",
+                assign,
+                function,
+                "bridge_cloud_write_env_file",
+            ]
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+    # 1. Setting =1 persists the file with 0600 perms.
+    r1 = run_fn("1")
+    assert r1.returncode == 0, r1.stderr
+    assert env_file.exists()
+    assert "NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK=1" in env_file.read_text()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+    # 2. Unset preserves an existing env file.
+    r2 = run_fn(None)
+    assert r2.returncode == 0, r2.stderr
+    assert env_file.exists()
+
+    # 3. Explicit =0 clears the env file.
+    r3 = run_fn("0")
+    assert r3.returncode == 0, r3.stderr
+    assert not env_file.exists()
+
+
+def test_postboot_service_and_installer_wire_bridge_cloud_env():
+    unit = POSTBOOT_TPL.read_text()
+    assert "EnvironmentFile=-/etc/nova-ve/bridge-cloud.env" in unit
+
+    installer = INSTALL_SH.read_text()
+    assert 'NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK="${NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK:-}"' in installer
+
+    phase_c = BRIDGE_CLOUD_SH.read_text()
+    assert 'BRIDGE_CLOUD_ENV_FILE="${NOVA_VE_BRIDGE_CLOUD_ENV_FILE:-/etc/nova-ve/bridge-cloud.env}"' in phase_c
+    assert 'source "${BRIDGE_CLOUD_ENV_FILE}"' in phase_c

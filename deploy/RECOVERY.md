@@ -6,6 +6,11 @@ reboot.  This document walks through every non-`complete` marker state
 written to `/etc/nova-ve/bridge-cloud.state` and the exact commands to
 recover from each one.
 
+> **Bridge-Cloud vs. NAT-Cloud:** `br-eth0` is a **Bridge-Cloud** (direct
+> L2 bridging onto the host's physical NIC).  **NAT-Cloud** is separate —
+> it creates per-lab isolated bridges with nftables masquerade and
+> `dnsmasq`, and works even when Bridge-Cloud is skipped or rolled back.
+
 ## Marker states
 
 | State | Meaning |
@@ -48,6 +53,24 @@ sudo journalctl -u nova-ve-postboot --since '30 minutes ago' \
 #    upstream LAN gated DHCP, etc.).  Then re-arm Phase C by clearing the
 #    marker and re-running the post-boot service.
 sudo rm /etc/nova-ve/bridge-cloud.state
+sudo systemctl restart nova-ve-postboot.service
+```
+
+**Gateways that block ICMP (ping):** Phase C checks whether the default
+gateway answers ICMP *before* applying the bridge netplan.  If ICMP is
+already blocked before apply, Phase C automatically falls back to
+verifying L2 ARP/neighbor resolution for the gateway on `br-eth0`
+instead of rolling back on ping failure.  For air-gapped or non-standard
+networks where even L2 gateway verification should be skipped, set
+`NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK=1` during install (persisted across
+reboot to `/etc/nova-ve/bridge-cloud.env`), or write it directly before
+retrying Phase C:
+
+```bash
+echo 'NOVA_VE_BRIDGE_CLOUD_SKIP_GW_CHECK=1' | sudo tee /etc/nova-ve/bridge-cloud.env
+sudo chmod 0600 /etc/nova-ve/bridge-cloud.env
+echo 'naming-flipped' | sudo tee /etc/nova-ve/bridge-cloud.state
+sudo chmod 0600 /etc/nova-ve/bridge-cloud.state
 sudo systemctl restart nova-ve-postboot.service
 ```
 
