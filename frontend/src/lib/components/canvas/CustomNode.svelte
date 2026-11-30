@@ -42,6 +42,7 @@
     nodeId?: number;
     interfaces?: NodeInterface[];
     connectedInterfaceIndexes?: number[];
+    reservedMgmtInterfaceIndex?: number | null;
     portPositionsByInterfaceIndex?: Record<string, PortPosition>;
     portRefsByInterfaceIndex?: Record<string, NodeConnectionPointRef>;
     /** Canvas-computed position for the dotted new-connection slot (#258). */
@@ -224,6 +225,7 @@
     nodeName={data.label}
     {interfaces}
     connectedInterfaceIndexes={data.connectedInterfaceIndexes ?? []}
+    reservedMgmtInterfaceIndex={data.reservedMgmtInterfaceIndex ?? null}
     portPositionsByInterfaceIndex={data.portPositionsByInterfaceIndex ?? {}}
     portRefsByInterfaceIndex={data.portRefsByInterfaceIndex ?? {}}
     newConnectionPortPosition={data.newConnectionPortPosition ?? null}

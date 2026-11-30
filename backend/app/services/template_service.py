@@ -750,6 +750,83 @@ def _qemu_extras_schema() -> list[dict[str, Any]]:
             "stoppedOnly": True,
         },
         {
+            "key": "mgmt_access",
+            "label": "Management access (mgmt)",
+            "type": "select",
+            "options": [
+                {"value": "false", "label": "Disabled"},
+                {"value": "true", "label": "Enabled"},
+            ],
+            "default": "false",
+            "description": (
+                "Attach an out-of-band management interface onto the lab's "
+                "dedicated management bridge (172.16.X.0/24). Applied at node start."
+            ),
+            "stoppedOnly": True,
+        },
+        {
+            "key": "mgmt_nic_position",
+            "label": "Management NIC position",
+            "type": "select",
+            "options": [
+                {"value": "last", "label": "Last (after business NICs)"},
+                {"value": "first", "label": "First (NIC 0)"},
+                {"value": "manual", "label": "Manual NIC index"},
+            ],
+            "default": "last",
+            "stoppedOnly": True,
+        },
+        {
+            "key": "mgmt_nic_index",
+            "label": "Management NIC index",
+            "type": "number",
+            "default": 0,
+            "stoppedOnly": True,
+        },
+        {
+            "key": "mgmt_mode",
+            "label": "Management mode",
+            "type": "select",
+            "options": [
+                {"value": "dhcp_client", "label": "Device waits for DHCP (shared OOB bridge)"},
+                {"value": "dhcp_server", "label": "Device provides DHCP (isolated per-node)"},
+                {"value": "static", "label": "Device uses static address (isolated per-node)"},
+            ],
+            "default": "dhcp_client",
+            "stoppedOnly": True,
+        },
+        {
+            "key": "mgmt_static_cidr",
+            "label": "Device static IP / CIDR",
+            "type": "text",
+            "default": "",
+            "placeholder": "192.168.1.99/24",
+            "stoppedOnly": True,
+        },
+        {
+            "key": "mgmt_host_ip",
+            "label": "Host peer IP (optional)",
+            "type": "text",
+            "default": "",
+            "placeholder": "Auto (e.g. .1 / .254)",
+            "stoppedOnly": True,
+        },
+        {
+            "key": "mgmt_dhcp_target",
+            "label": "Device target IP",
+            "type": "text",
+            "default": "gateway",
+            "placeholder": "gateway (auto from DHCP router/server)",
+            "stoppedOnly": True,
+        },
+        {
+            "key": "port_forwards",
+            "label": "Port forwards",
+            "type": "port_forwards",
+            "default": [],
+            "stoppedOnly": True,
+        },
+        {
             "key": "cpulimit",
             "label": "CPU limit",
             "type": "number",
@@ -804,6 +881,32 @@ def _docker_extras_schema() -> list[dict[str, Any]]:
                 "internet. Lab interfaces keep their eth0..N numbering. "
                 "Applied at node start."
             ),
+            "stoppedOnly": True,
+        },
+        {
+            "key": "mgmt_nic_position",
+            "label": "Management NIC position",
+            "type": "select",
+            "options": [
+                {"value": "last", "label": "Last (after business NICs)"},
+                {"value": "first", "label": "First (NIC 0)"},
+                {"value": "manual", "label": "Manual NIC index"},
+            ],
+            "default": "last",
+            "stoppedOnly": True,
+        },
+        {
+            "key": "mgmt_nic_index",
+            "label": "Management NIC index",
+            "type": "number",
+            "default": 0,
+            "stoppedOnly": True,
+        },
+        {
+            "key": "port_forwards",
+            "label": "Port forwards",
+            "type": "port_forwards",
+            "default": [],
             "stoppedOnly": True,
         },
         {

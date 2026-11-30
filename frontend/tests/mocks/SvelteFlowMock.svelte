@@ -70,7 +70,12 @@
           id: string;
           class?: string;
           style?: string;
-          data?: { secondConsole?: unknown; onOpenConsole?: unknown };
+          data?: {
+            secondConsole?: unknown;
+            onOpenConsole?: unknown;
+            reservedMgmtInterfaceIndex?: unknown;
+            newConnectionPortPosition?: unknown;
+          };
         }) => ({
           id: item.id,
           class: item.class ?? null,
@@ -79,6 +84,8 @@
             ? {
                 secondConsole: item.data.secondConsole ?? null,
                 hasOnOpenConsole: typeof item.data.onOpenConsole === 'function',
+                reservedMgmtInterfaceIndex: item.data.reservedMgmtInterfaceIndex ?? null,
+                newConnectionPortPosition: item.data.newConnectionPortPosition ?? null,
               }
             : undefined,
         })
