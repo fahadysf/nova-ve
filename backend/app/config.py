@@ -237,6 +237,16 @@ class Settings(BaseSettings):
         le=60,
         validation_alias=AliasChoices("NODE_METRICS_POLL_SECONDS", "NOVA_VE_NODE_METRICS_POLL_SECONDS"),
     )
+    # How old a node's disk total may get before the poller rewalks its
+    # files (#477: work dir + recordings + snippet runs, in bytes). Disk is
+    # filesystem work, so it deliberately rides a slower cadence than the
+    # 5s cpu/rss sampling; between rescans the last total stands.
+    NODE_DISK_SCAN_SECONDS: float = Field(
+        default=60.0,
+        ge=10,
+        le=3600,
+        validation_alias=AliasChoices("NODE_DISK_SCAN_SECONDS", "NOVA_VE_NODE_DISK_SCAN_SECONDS"),
+    )
 
     @field_validator("DATABASE_URL")
     @classmethod

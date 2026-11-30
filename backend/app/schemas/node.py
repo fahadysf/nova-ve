@@ -136,7 +136,9 @@ class NodeRead(NodeBase):
     url: Optional[str] = Field(default="")
     cpu_usage: Optional[int] = None
     ram_usage: Optional[int] = None
-    disk_usage: Optional[str] = None
+    # #477: whole-node footprint (work dir + recordings + snippet runs)
+    # in bytes, served from the background poller's last disk scan.
+    disk_usage: Optional[int] = None
 
     class Config:
         from_attributes = True

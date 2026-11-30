@@ -47,6 +47,7 @@ from typing import Any, BinaryIO, Callable, Coroutine, Iterator, Optional
 import psutil
 
 from app.services.lab_paths import (
+    FOLDER_DELETIONS,
     find_runtime_lab_path,
     iter_lab_json_files,
     lab_identity,
@@ -56,6 +57,7 @@ from app.services.lab_paths import (
 )
 from app.config import get_settings
 from app.services import host_net, qemu_versions, runtime_pids
+from app.services.console_recording import RECORDINGS_FOLDER
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.cloud_inventory_service import bridge_dhcp_enabled
 from app.services.shared_network_service import bridge_identity, is_member
@@ -87,6 +89,23 @@ _METRICS_PROCESSES: dict[int, psutil.Process] = {}
 # The poll interval is capped at 60s in settings, so two missed cycles
 # still land inside the window.
 _METRICS_CACHE_TTL_S: float = 120.0
+
+
+def _dir_tree_bytes(path: Path) -> int:
+    """Total size of every regular file under *path*, in bytes (#477).
+
+    Symlinks are never followed (a recording tree must not pull in the
+    labs tree it may point at); files that vanish mid-walk are skipped.
+    """
+    total = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+        for name in files:
+            try:
+                total += os.stat(os.path.join(root, name), follow_symlinks=False).st_size
+            except OSError:
+                continue
+    return total
 
 _logger = logging.getLogger("nova-ve.heartbeat")
 _discovery_logger = logging.getLogger("nova-ve.discovery")
@@ -1577,7 +1596,8 @@ class NodeRuntimeService:
         else:
             enriched.setdefault("cpu_usage", 0)
             enriched.setdefault("ram_usage", 0)
-            enriched["disk_usage"] = self._disk_usage(self._overlay_path(lab_id, node_id))
+            # #477: whole-node footprint in bytes, from the work-dir tree.
+            enriched["disk_usage"] = _dir_tree_bytes(self._work_dir(lab_id, node_id))
         return enriched
 
     def runtime_counts(self) -> dict[str, int]:
@@ -7359,19 +7379,27 @@ class NodeRuntimeService:
     def _resolve_qemu_iso(self, node: dict[str, Any]) -> Path | None:
         return _resolve_qemu_media(self.settings.IMAGES_DIR, str(node.get("image", "")).strip(), iso=True)
 
-    def poll_node_metrics_once(self) -> int:
-        """Sample cpu/ram/disk for every live runtime record (#468).
+    def poll_node_metrics_once(self, disk_max_age_s: float = 60.0) -> int:
+        """Sample cpu/ram/disk for every live runtime record (#468, #477).
 
         Runs inside the background poller's ``asyncio.to_thread`` call —
         never on the event loop. ``cpu_percent`` diffs against the previous
         call on the *same* ``Process`` object, so per-pid instances persist
         in ``_METRICS_PROCESSES``; the first cycle for a (re)started node
         only baselines, and real numbers appear from the next cycle on.
+
+        Disk is resampled only when the last scan is older than
+        ``disk_max_age_s`` (the walks are filesystem work and stay on the
+        slower #477 cadence); between scans the previous total carries
+        forward. Usage is the whole node footprint in **bytes**: the work
+        directory (overlay disks, QEMU logs, runtime state), the lab's
+        recording sidecar for this node, and the node's snippet runs.
         Returns the number of running nodes sampled.
         """
         sampled_keys: set[tuple[str, int]] = set()
         live_pids: set[int] = set()
         now = time.time()
+        lab_files: dict[str, Path] | None = None
 
         for runtime in list(self._registry.values()):
             lab_id = runtime.get("lab_id")
@@ -7387,12 +7415,19 @@ class NodeRuntimeService:
                 continue
 
             cache_key = (str(lab_id), node_id)
+            previous = _METRICS_CACHE.get(cache_key)
+            disk_stale = not previous or (now - previous.get("polled_disk_at", 0)) >= disk_max_age_s
             sample: dict[str, Any] = {
                 "cpu_usage": 0,
                 "ram_usage": 0,
-                "disk_usage": self._disk_usage(Path(live.get("overlay_path", ""))),
+                "disk_usage": 0,
                 "polled_at": now,
+                "polled_disk_at": 0,
             }
+            if not disk_stale and previous is not None:
+                # Between disk scans the last total stands.
+                sample["disk_usage"] = previous.get("disk_usage", 0)
+                sample["polled_disk_at"] = previous.get("polled_disk_at", now)
             pid = live.get("pid")
             if pid:
                 try:
@@ -7410,6 +7445,12 @@ class NodeRuntimeService:
                     # baseline so a successor pid starts fresh next cycle.
                     _METRICS_PROCESSES.pop(pid, None)
 
+            if disk_stale:
+                if lab_files is None:
+                    lab_files = self._lab_files_by_id()
+                sample["disk_usage"] = self._node_storage_bytes(str(lab_id), node_id, lab_files)
+                sample["polled_disk_at"] = now
+
             sampled_keys.add(cache_key)
             _METRICS_CACHE[cache_key] = sample
 
@@ -7424,13 +7465,78 @@ class NodeRuntimeService:
 
         return len(sampled_keys)
 
+    def resources_by_lab(self) -> dict[str, dict[str, int]]:
+        """Sum last-polled cpu/ram/disk per lab over its running nodes (#477).
+
+        Straight from the metrics cache — the labs folder listing calls this
+        instead of touching the filesystem or psutil.
+        """
+        totals: dict[str, dict[str, int]] = {}
+        for (lab_id, _node_id), sample in _METRICS_CACHE.items():
+            bucket = totals.setdefault(lab_id, {"cpu_usage": 0, "ram_usage": 0, "disk_usage": 0})
+            bucket["cpu_usage"] += int(sample.get("cpu_usage", 0) or 0)
+            bucket["ram_usage"] += int(sample.get("ram_usage", 0) or 0)
+            bucket["disk_usage"] += int(sample.get("disk_usage", 0) or 0)
+        return totals
+
+    def _lab_files_by_id(self) -> dict[str, Path]:
+        """Map lab id → lab file across the labs tree (for #477 disk scans).
+
+        Only the poller's worker thread calls this, on the slow disk
+        cadence — the same read-every-lab-json pattern as the startup
+        sweeps. Unreadable files are skipped; duplicate ids keep first hit.
+        """
+        labs_dir = self.settings.LABS_DIR
+        found: dict[str, Path] = {}
+        if not labs_dir.exists():
+            return found
+        for path in labs_dir.rglob("*.json"):
+            if path.name.endswith(".v1.bak.json"):
+                continue
+            relative = path.relative_to(labs_dir)
+            if any(part in {RECORDINGS_FOLDER, FOLDER_DELETIONS} for part in relative.parts[:-1]):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            lab_id = str(data.get("id", "")).strip() if isinstance(data, dict) else ""
+            if lab_id and lab_id not in found:
+                found[lab_id] = path
+        return found
+
+    def _node_storage_bytes(self, lab_id: str, node_id: int, lab_files: dict[str, Path]) -> int:
+        """Whole-node footprint in bytes (#477): work dir + recordings + snippets."""
+        total = _dir_tree_bytes(self._work_dir(lab_id, node_id))
+        lab_file = lab_files.get(lab_id)
+        if lab_file is None:
+            return total
+        # Lazy imports: the recording modules sit above this service in the
+        # layering and pull it in themselves.
+        from app.services.console_recording import lab_recordings_dir
+        from app.services.console_snippets import read_run_record, run_directories, runs_root
+
+        try:
+            recordings_dir = lab_recordings_dir(lab_file, lab_id)
+        except ValueError:
+            return total
+        total += _dir_tree_bytes(recordings_dir / str(node_id))
+        try:
+            for run_dir in run_directories(runs_root(lab_file, lab_id)):
+                record = read_run_record(run_dir)
+                if record and record.get("node_id") == node_id:
+                    total += _dir_tree_bytes(run_dir)
+        except (OSError, ValueError):
+            pass
+        return total
+
     def _runtime_metrics(self, runtime: dict[str, Any]) -> dict[str, Any]:
         # #468: serve the background poller's last sample. Request-time
         # sampling was a fresh-Process cpu_percent every call — always the
         # meaningless first-call 0.0 — and put /proc reads on the API hot
         # path. Without a fresh cached sample, fall back to a live
         # point-in-time read (rss/disk; cpu stays 0 until the poller's
-        # next cycle).
+        # next cycle). Disk is the whole-node footprint in bytes (#477).
         try:
             cache_key = (str(runtime.get("lab_id")), int(runtime.get("node_id")))  # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -7444,10 +7550,15 @@ class NodeRuntimeService:
                     "disk_usage": cached.get("disk_usage", 0),
                 }
 
+        try:
+            work_dir = Path(runtime["work_dir"])
+        except (KeyError, TypeError, ValueError):
+            work_dir = self._work_dir(str(runtime.get("lab_id") or ""), 0)
+
         metrics: dict[str, Any] = {
             "cpu_usage": 0,
             "ram_usage": 0,
-            "disk_usage": self._disk_usage(Path(runtime.get("overlay_path", ""))),
+            "disk_usage": _dir_tree_bytes(work_dir),
         }
 
         pid = runtime.get("pid")
@@ -7762,12 +7873,6 @@ class NodeRuntimeService:
 
     def _overlay_path(self, lab_id: str, node_id: int) -> Path:
         return self._work_dir(lab_id, node_id) / "virtioa.qcow2"
-
-    @staticmethod
-    def _disk_usage(path: Path) -> str:
-        if not path.exists():
-            return "0.0000"
-        return f"{path.stat().st_size / (1024 ** 2):.4f}"
 
     @staticmethod
     def _tail_text(path: Path, tail: int) -> str:
