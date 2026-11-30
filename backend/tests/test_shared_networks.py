@@ -760,11 +760,23 @@ async def test_info_names_docker_nodes_from_learned_macs(settings, labs_dir, mon
     (root / "leases").write_text("0 aa:00:00:00:00:01 10.255.0.101 * *\n0 aa:00:00:00:00:03 10.255.0.102 * *\n")
 
     info = build_network_info(lab, 1, lambda path: True)
+    # Several learned MACs sit behind host-2's port, so its own address is shown.
     assert [(e["node_name"], e["mac"]) for e in info["endpoints"]] == [
-        ("host-1", "aa:00:00:00:00:01"), ("host-2", None),
+        ("host-1", "aa:00:00:00:00:01"),
+        ("host-2", NodeRuntimeService.docker_interface_mac("lab-nat", 2, 0)),
     ]
     assert [l["node_name"] for l in info["ip"]["dhcp"]["leases"]] == ["host-1", "host-2"]
-    assert all("_ports" not in e for e in info["endpoints"])
+    assert all("_ports" not in e and "_default_mac" not in e for e in info["endpoints"])
+
+    # A lease outlasts the bridge's learned entry: it is still named.
+    monkeypatch.setattr(
+        network_info_service.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout=""),
+    )
+    mac = NodeRuntimeService.docker_interface_mac("lab-nat", 1, 0)
+    (root / "leases").write_text(f"0 {mac} 10.255.0.103 * *\n")
+    info = build_network_info(lab, 1, lambda path: True)
+    assert [l["node_name"] for l in info["ip"]["dhcp"]["leases"]] == ["host-1"]
 
 
 @pytest.mark.asyncio
@@ -829,6 +841,20 @@ async def test_info_lists_segment_and_mac_conflicts(settings, labs_dir):
         "endpoints": [f"{MEMBER_ID} / r1 Gi0", f"{OWNER_ID} / r1 Gi0"],
     }]
     assert build_network_info(owner, 1, lambda path: True)["sharing"]["role"] == "owner"
+
+
+@pytest.mark.asyncio
+async def test_info_lists_docker_mac_conflicts(settings, labs_dir):
+    _svc, owner, member, _owned, _joined = await _pair(labs_dir)
+    node = _node(None, kind="docker")
+    node["interfaces"][0]["planned_mac"] = "aa:bb:cc:00:00:01"
+    for lab in (owner, member):
+        _edit(labs_dir, lab, lambda d: d.update(nodes={"1": node}, links=LINK))
+
+    info = build_network_info(member, 1, lambda path: path == member)
+
+    assert [conflict["mac"] for conflict in info["mac_conflicts"]] == ["aa:bb:cc:00:00:01"]
+    assert [e["mac"] for e in info["endpoints"]] == ["aa:bb:cc:00:00:01"] * 2
 
 
 @pytest.mark.parametrize("bridge", ["../../etc", "..", "a/b"])

@@ -1163,6 +1163,11 @@ def link_set_mtu_in_netns(pid: int, iface: str, mtu: int) -> None:
     _invoke_helper("link-mtu-in-netns", str(int(pid)), iface, str(int(mtu)))
 
 
+def link_set_mac_in_netns(pid: int, iface: str, mac: str) -> None:
+    """Set a container interface's MAC address inside ``pid``'s network namespace."""
+    _invoke_helper("link-mac-in-netns", str(int(pid)), iface, mac)
+
+
 def link_set_name_in_netns(pid: int, oldname: str, newname: str) -> None:
     """Rename ``oldname`` to ``newname`` inside ``pid``'s netns.
 

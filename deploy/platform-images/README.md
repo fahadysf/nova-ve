@@ -24,7 +24,8 @@ All three platform images, including **Mgmt Server**
 client waits for the link, so an interface connected or re-connected while the
 node runs gets a new lease. It applies the address, default route, DNS servers
 and MTU that the server offers, and sends the container hostname. Each new
-lease is written to the container log.
+lease is written to the container log. In a Nova VE lab, an interface keeps its
+MAC address across restarts, so the server normally offers the same address.
 
 An `eth0` that already has an IPv4 address, such as one set up by Docker
 networking for a standalone container, is left unchanged. So is a hardware or

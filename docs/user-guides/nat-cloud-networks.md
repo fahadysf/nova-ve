@@ -25,6 +25,13 @@ gateway as `.1`, and serves DHCP from `.100` through the last usable address.
 For example, a default NAT-Cloud subnet can lease addresses such as
 `10.255.0.144` to attached clients.
 
+A Docker node keeps the same MAC address across restarts, so the DHCP server
+recognises it and normally offers the same IP address again. nova-ve derives
+the MAC address from the lab, node and interface, and uses the interface's
+planned MAC instead when one is set to a unicast address. After an upgrade from
+a release that used random addresses, a node changes MAC address once, at its
+next start.
+
 A subnet that overlaps a host interface or another NAT-Cloud is rejected;
 the dialog shows the reason next to the field and keeps what you typed.
 An isolated bridge may share the subnet only while it does not run DHCP

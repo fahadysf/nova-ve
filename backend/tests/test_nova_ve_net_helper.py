@@ -323,6 +323,38 @@ def test_addr_up_in_netns_with_authorized_pid(helper):
     assert spawned[5:] == ["link", "set", "eth1", "up"]
 
 
+def test_link_mac_in_netns_with_authorized_pid(helper):
+    _seed_pid(helper, 4242)
+    rc = helper.main(["link-mac-in-netns", "4242", "eth1", "02:1c:36:49:6a:7e"])
+    assert rc == 0
+    spawned = helper._test_calls[-1]
+    assert spawned[0].endswith("nsenter")
+    assert spawned[5:] == ["link", "set", "dev", "eth1", "address", "02:1c:36:49:6a:7e"]
+
+
+@pytest.mark.parametrize(
+    ("iface", "mac"),
+    [
+        ("eth1", "01:00:5e:00:00:01"),  # multicast
+        ("eth1", "ff:ff:ff:ff:ff:ff"),  # broadcast
+        ("eth1", "00:00:00:00:00:00"),
+        ("eth1", "02:00:00:00:00"),
+        ("eth1", "02:00:00:00:00:01\n"),
+        ("lo", "02:00:00:00:00:01"),
+    ],
+)
+def test_link_mac_in_netns_rejects_bad_arguments(helper, iface, mac):
+    _seed_pid(helper, 4242)
+    assert helper.main(["link-mac-in-netns", "4242", iface, mac]) == 2
+    assert not helper._test_calls
+
+
+def test_link_mac_in_netns_refuses_a_pid_in_the_host_namespace(helper):
+    _seed_pid(helper, 5555, kind="qemu")
+    assert helper.main(["link-mac-in-netns", "5555", "eth0", "02:00:00:00:00:01"]) == 2
+    assert not helper._test_calls
+
+
 def test_read_iface_mac_with_authorized_pid(helper):
     _seed_pid(helper, 4242)
     rc = helper.main(["read-iface-mac", "4242", "eth0"])

@@ -367,23 +367,27 @@ async def test_create_link_brings_bridge_up_after_running_attach(
     _instance_id_fixture(monkeypatch, tmp_path)
     helper = _patch_host_net_for_attach(monkeypatch)
 
+    node = _node(1)
+    node["interfaces"][0]["planned_mac"] = "aa:bb:cc:00:00:01"
     lab_name = _seed_lab(
         link_settings.LABS_DIR,
         "lab.json",
-        nodes={"1": _node(1)},
+        nodes={"1": node},
         networks={"5": _explicit_network(5, "lan")},
     )
 
     expected_bridge = host_net.bridge_name("lab", 5)
     attach_calls: list[tuple] = []
+    planned_macs: list[str | None] = []
 
     def fake_runtime_record(_self, _lab_id, _node_id, *, include_stopped=False):
         return {"kind": "docker", "lab_id": "lab", "node_id": 1}
 
     def fake_attach_docker(
-        self, _lab_id, node_id, network_id, interface_index, *, bridge_name=None
+        self, _lab_id, node_id, network_id, interface_index, *, bridge_name=None, planned_mac=None
     ):
         attach_calls.append((node_id, network_id, interface_index, bridge_name))
+        planned_macs.append(planned_mac)
         return {"interface_index": interface_index, "attach_generation": 1}
 
     monkeypatch.setattr(
@@ -411,6 +415,7 @@ async def test_create_link_brings_bridge_up_after_running_attach(
 
     assert link_payload["id"]
     assert attach_calls == [(1, 5, 0, expected_bridge)]
+    assert planned_macs == ["aa:bb:cc:00:00:01"]
     # The bridge gets brought up after the attach succeeds — only once
     # even if there are multiple endpoints on the same bridge.
     assert helper["link_up"] == [expected_bridge]
@@ -814,7 +819,7 @@ async def test_create_link_with_attach_stamp_bumps_revision_once(
     monkeypatch.setattr(
         node_runtime_service.NodeRuntimeService,
         "_attach_docker_interface_locked",
-        lambda self, _lab_id, _node_id, _net, interface_index, *, bridge_name=None: {
+        lambda self, _lab_id, _node_id, _net, interface_index, **_kwargs: {
             "interface_index": interface_index, "attach_generation": 1
         },
     )

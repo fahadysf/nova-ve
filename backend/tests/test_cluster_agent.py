@@ -10,6 +10,7 @@ import ssl
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -339,3 +340,21 @@ def test_enrollment_reads_its_token_from_standard_input(monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.StringIO("id.secret\n"))
     cluster_agent.main(["enroll", "--controller", "http://c", "--ca-fingerprint", "ab", "--token-stdin"])
     assert seen == ["id.secret"]
+
+
+def test_agent_replugs_a_docker_interface_with_its_mac():
+    """A re-plug on a worker host keeps the MAC the node started with."""
+    attached = []
+    wanted = {"interface_index": 1, "network_id": 2, "bridge_name": "br", "mac": "aa:bb:cc:00:00:01"}
+    node_runtime = SimpleNamespace(
+        _runtime_record=lambda _lab_id, _node_id: {"kind": "docker", "interface_attachments": []},
+        _node_data=lambda _lab, _node_id: {},
+        _docker_attachments=lambda _lab, _node: [wanted],
+        _ensure_attachment_bridges=lambda _lab, _attachments: None,
+        attach_docker_interface=lambda *args, **kwargs: attached.append((args, kwargs)),
+    )
+
+    result = AgentCore._reconcile_links(None, node_runtime, {}, "lab", 1)
+
+    assert result == {"attached": [1], "detached": []}
+    assert attached == [(("lab", 1, 2, 1), {"bridge_name": "br", "planned_mac": "aa:bb:cc:00:00:01"})]

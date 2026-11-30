@@ -306,6 +306,7 @@ def _endpoints(item: LabNetwork) -> list[dict[str, Any]]:
         interface = next(
             (i for i in interfaces if isinstance(i, dict) and i.get("index") == index), {}
         )
+        container_mac = _container_mac(item.lab_id, node, node_end.get("node_id"), interface, index)
         out.append(
             {
                 "lab_name": item.lab_name,
@@ -313,11 +314,25 @@ def _endpoints(item: LabNetwork) -> list[dict[str, Any]]:
                 "node_id": node_end.get("node_id"),
                 "node_name": str(node.get("name") or f"node {node_end.get('node_id')}"),
                 "interface": str(interface.get("name") or f"eth{index}"),
-                "mac": _endpoint_mac(node, interface, index),
+                # What a running container uses is learned from the bridge first.
+                "mac": None if container_mac else _endpoint_mac(node, interface, index),
+                "_default_mac": container_mac,
                 "_ports": _host_ports(item.lab_id, node_end.get("node_id"), index),
             }
         )
     return out
+
+
+def _container_mac(lab_id: str, node: dict, node_id: Any, interface: dict, index: int) -> str | None:
+    """MAC a Docker node's interface gets at start; ``None`` for other nodes."""
+    if str(node.get("type") or "").lower() != "docker":
+        return None
+    try:
+        return NodeRuntimeService.docker_interface_mac(
+            lab_id, int(node_id), index, interface.get("planned_mac")
+        )
+    except (TypeError, ValueError):
+        return None
 
 
 def _host_ports(lab_id: str, node_id: Any, index: int) -> set[str]:
@@ -336,20 +351,27 @@ def _apply_learned_macs(endpoints: list[dict[str, Any]], learned: dict[str, str]
     names = {end["mac"]: end["node_name"] for end in endpoints if end["mac"]}
     for end in endpoints:
         ports = end.pop("_ports")
+        default = end.pop("_default_mac", None)
         macs = [mac for mac, port in learned.items() if port in ports]
         # Several MACs mean a switch or a router behind the port.
         if end["mac"] is None and len(macs) == 1:
             end["mac"] = macs[0]
         for mac in macs:
             names.setdefault(mac, end["node_name"])
+        # A lease can outlast the bridge's learned entry, so name this address too.
+        if default:
+            end["mac"] = end["mac"] or default
+            names.setdefault(default, end["node_name"])
     return names
 
 
 def _mac_conflicts(endpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
     by_mac: dict[str, list[str]] = {}
     for end in endpoints:
-        if end["mac"]:
-            by_mac.setdefault(end["mac"], []).append(
+        # Run before learned MACs are filled in: a container's address is still apart.
+        mac = end["mac"] or end.get("_default_mac")
+        if mac:
+            by_mac.setdefault(mac, []).append(
                 f"{end['lab_name']} / {end['node_name']} {end['interface']}"
             )
     return [

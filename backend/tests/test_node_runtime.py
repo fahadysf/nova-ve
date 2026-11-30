@@ -1,6 +1,7 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+import copy
 import hashlib
 import hmac
 import json
@@ -392,6 +393,7 @@ def _us203_helper_mock(
         "link_up": [],
         "link_netns": [],
         "link_set_name_in_netns": [],
+        "link_set_mac_in_netns": [],
         "addr_add_in_netns": [],
         "addr_up_in_netns": [],
         "link_del": [],
@@ -432,6 +434,10 @@ def _us203_helper_mock(
     def fake_addr_up_in_netns(pid: int, iface: str) -> None:
         calls["addr_up_in_netns"].append((pid, iface))
 
+    def fake_link_set_mac_in_netns(pid: int, iface: str, mac: str) -> None:
+        # Recorded with how many links were already up: the MAC must come first.
+        calls["link_set_mac_in_netns"].append((pid, iface, mac, len(calls["addr_up_in_netns"])))
+
     def fake_link_del(name: str) -> None:
         calls["link_del"].append({"fn": "link_del", "name": name})
 
@@ -449,6 +455,7 @@ def _us203_helper_mock(
     monkeypatch.setattr(host_net, "link_set_name_in_netns", fake_link_set_name_in_netns)
     monkeypatch.setattr(host_net, "addr_add_in_netns", fake_addr_add_in_netns)
     monkeypatch.setattr(host_net, "addr_up_in_netns", fake_addr_up_in_netns)
+    monkeypatch.setattr(host_net, "link_set_mac_in_netns", fake_link_set_mac_in_netns)
     monkeypatch.setattr(host_net, "link_del", fake_link_del)
     monkeypatch.setattr(host_net, "try_link_del", fake_try_link_del)
     return calls
@@ -3503,6 +3510,131 @@ def test_us204_hot_attach_symmetric_with_initial_attach(monkeypatch, patched_set
     # before / after each conceptual step. The simpler check below asserts
     # the rename uses the renamed-into-netns peer name.
     assert helper_calls["link_set_name_in_netns"][0][2] == "eth1"
+
+
+def test_docker_interface_mac_is_stable_and_distinct():
+    mac = NodeRuntimeService.docker_interface_mac("lab-a", 1, 0)
+
+    # Pinned: a changed derivation would give every existing node a new lease.
+    assert mac == "02:58:bd:bb:66:da"
+    assert mac == NodeRuntimeService.docker_interface_mac("lab-a", 1, 0)
+    others = {
+        NodeRuntimeService.docker_interface_mac("lab-b", 1, 0),
+        NodeRuntimeService.docker_interface_mac("lab-a", 2, 0),
+        NodeRuntimeService.docker_interface_mac("lab-a", 1, 1),
+    }
+    assert len(others | {mac}) == 4
+    # Locally administered unicast.
+    assert all(value.startswith("02:") for value in others)
+
+
+@pytest.mark.parametrize(
+    "planned", ["", None, "not-a-mac", "01:00:5e:00:00:01", "00:00:00:00:00:00"]
+)
+def test_docker_interface_mac_ignores_unusable_planned_mac(planned):
+    assert NodeRuntimeService.docker_interface_mac(
+        "lab-a", 1, 0, planned
+    ) == NodeRuntimeService.docker_interface_mac("lab-a", 1, 0)
+
+
+def test_docker_interface_mac_prefers_planned_mac():
+    assert (
+        NodeRuntimeService.docker_interface_mac("lab-a", 1, 0, " AA:BB:CC:00:00:01 ")
+        == "aa:bb:cc:00:00:01"
+    )
+
+
+def test_docker_attach_sets_the_same_mac_every_time(monkeypatch, patched_settings, _us203_instance_id):
+    """A re-plugged interface gets the MAC it had, before the link comes up."""
+    service, _lab_data, helper_calls, _containers, _recorded = _us204_start_alpine_a(
+        monkeypatch, patched_settings
+    )
+    expected = NodeRuntimeService.docker_interface_mac("lab-204", 1, 1)
+
+    service.attach_docker_interface("lab-204", 1, network_id=2, interface_index=1)
+    service.detach_docker_interface("lab-204", 1, 1)
+    service.attach_docker_interface("lab-204", 1, network_id=2, interface_index=1)
+
+    calls = helper_calls["link_set_mac_in_netns"]
+    assert [(iface, mac, ups) for _pid, iface, mac, ups in calls] == [
+        ("eth1", expected, 0),
+        ("eth1", expected, 1),
+    ]
+
+
+def test_docker_hot_attach_uses_planned_mac(monkeypatch, patched_settings, _us203_instance_id):
+    service, _lab_data, helper_calls, _containers, _recorded = _us204_start_alpine_a(
+        monkeypatch, patched_settings
+    )
+
+    service.attach_docker_interface(
+        "lab-204", 1, network_id=2, interface_index=1, planned_mac="aa:bb:cc:00:00:01"
+    )
+
+    assert [call[2] for call in helper_calls["link_set_mac_in_netns"]] == ["aa:bb:cc:00:00:01"]
+
+
+def test_docker_attach_survives_a_helper_without_mac_support(
+    monkeypatch, patched_settings, _us203_instance_id, caplog
+):
+    """An older installed helper rejects the verb; the interface still attaches."""
+    service, _lab_data, helper_calls, _containers, _recorded = _us204_start_alpine_a(
+        monkeypatch, patched_settings
+    )
+    from app.services import host_net as host_net_module
+
+    def rejected(_pid, _iface, _mac):
+        raise host_net_module.HostNetValidationError(
+            "invalid choice: 'link-mac-in-netns'", returncode=2, stderr="invalid choice"
+        )
+
+    monkeypatch.setattr(host_net_module, "link_set_mac_in_netns", rejected)
+
+    attachment = service.attach_docker_interface("lab-204", 1, network_id=2, interface_index=1)
+
+    assert attachment["interface_index"] == 1
+    assert len(helper_calls["addr_up_in_netns"]) == 1
+    assert "keeping a random one" in caplog.text
+
+
+def test_docker_start_sets_each_interface_mac(monkeypatch, patched_settings, _us203_instance_id):
+    from app.services import host_net as host_net_module
+
+    lab_data = _us204_lab_data()
+    helper_calls = _us203_helper_mock(
+        monkeypatch, present_bridges={host_net_module.bridge_name("lab-204", 1)}
+    )
+    _mock_runtime_binaries(monkeypatch)
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.subprocess.run", _us204_docker_run_factory({})
+    )
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.psutil.Process",
+        lambda pid: SimpleNamespace(create_time=lambda: float(pid)),
+    )
+
+    NodeRuntimeService().start_node(lab_data, 1)
+
+    assert [(iface, mac, ups) for _pid, iface, mac, ups in helper_calls["link_set_mac_in_netns"]] == [
+        ("eth0", NodeRuntimeService.docker_interface_mac("lab-204", 1, 0), 0)
+    ]
+
+
+def test_docker_live_mac_confirms_the_derived_mac(monkeypatch, patched_settings):
+    _mock_runtime_binaries(monkeypatch)
+    service = NodeRuntimeService()
+    _seed_docker_runtime(service)
+    monkeypatch.setattr(service, "_docker_container_pid", lambda _b, _n: 8888)
+    expected = NodeRuntimeService.docker_interface_mac("lab-live-docker", 5, 0)
+    service._read_iface_mac = lambda _pid, _iface: expected
+    lab_data = copy.deepcopy(_DOCKER_LAB_DATA)
+    for interface in lab_data["nodes"]["5"]["interfaces"]:
+        interface.pop("planned_mac", None)
+
+    result = service.read_live_mac("lab-live-docker", 5, 0, lab_data=lab_data)
+
+    assert result["state"] == "confirmed"
+    assert result["planned_mac"] == expected
 
 
 @pytest.mark.asyncio

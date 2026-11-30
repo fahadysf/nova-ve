@@ -367,7 +367,30 @@ async def test_granular_edit_sees_mac_ownership_from_full_lab_creation(client, d
     assert edit.json()["code"] == 409, edit.text
 
 
-@pytest.mark.parametrize("field", ['"viewport":{"x":1e999}', '"configsets":{"reading":1e999}'])
+async def test_granular_edit_rejects_a_mac_no_interface_can_use(client, design):
+    created = await client.post(BUILD, params={"mode": "apply"}, json=design)
+    assert created.status_code == 201, created.text
+    node_id = created.json()["data"]["refs"]["nodes"]["r2"]
+    path = f"{LAB}/nodes/{node_id}/interfaces/1"
+
+    accepted = await client.patch(path, json={"planned_mac": " 02:00:00:00:11:AA "})
+    assert accepted.json()["interface"]["planned_mac"] == "02:00:00:00:11:aa", accepted.text
+
+    for invalid in (
+        "", "02-00-00-00-11-aa", "02:00:00:00:11", "not-a-mac",
+        "01:00:5e:00:00:01", "ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00", 5,
+    ):
+        refused = await client.patch(path, json={"planned_mac": invalid, "port_position": "left"})
+        assert refused.status_code == 422, (invalid, refused.text)
+    # A refused edit changes nothing, and null still clears the address.
+    interfaces = (await client.get(f"{LAB}/nodes")).json()["data"][str(node_id)]["interfaces"]
+    kept = next(item for item in interfaces if item["index"] == 1)
+    assert (kept["planned_mac"], kept.get("port_position")) == ("02:00:00:00:11:aa", None)
+    cleared = await client.patch(path, json={"planned_mac": None})
+    assert cleared.json()["interface"]["planned_mac"] is None, cleared.text
+
+
+@pytest.mark.parametrize("field",['"viewport":{"x":1e999}', '"configsets":{"reading":1e999}'])
 @pytest.mark.parametrize("mode", ["validate", "apply"])
 async def test_nonfinite_values_rejected_without_writes(client, labs, field, mode):
     result = await client.post(

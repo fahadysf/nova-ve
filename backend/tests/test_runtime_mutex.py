@@ -202,6 +202,7 @@ def _mock_host_net(monkeypatch, *, present_bridges: set[str], hold_event=None):
             (pid, iface, time.monotonic())
         ),
     )
+    monkeypatch.setattr(host_net, "link_set_mac_in_netns", lambda _pid, _iface, _mac: None)
     monkeypatch.setattr(
         host_net,
         "link_del",

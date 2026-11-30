@@ -1035,12 +1035,16 @@ class LinkService:
                 # caller (``create_link``). Call the PRIVATE locked helper
                 # directly to avoid double-acquiring the same mutex.
                 if kind == "docker":
+                    interface = NodeRuntimeService._lookup_interface(
+                        nodes.get(str(node_id)) or {}, interface_index
+                    )
                     attachment = runtime_service._attach_docker_interface_locked(
                         lab_id,
                         node_id,
                         network_id,
                         interface_index,
                         bridge_name=bridge,
+                        planned_mac=(interface or {}).get("planned_mac"),
                     )
                 else:
                     # US-303: QEMU hot-add via QMP. #331: the lab lock is held

@@ -59,6 +59,7 @@ from app.config import get_settings
 from app.services import host_net, qemu_versions, runtime_pids
 from app.services.console_recording import RECORDINGS_FOLDER
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
+from app.services.mac_address import is_unicast_mac
 from app.services.cloud_inventory_service import bridge_dhcp_enabled
 from app.services.shared_network_service import bridge_identity, is_member
 
@@ -1161,6 +1162,10 @@ class NodeRuntimeService:
             return self._read_qemu_live_mac(runtime, planned_mac, interface_index)
 
         if runtime_type == "docker":
+            if interface is not None:
+                planned_mac = self.docker_interface_mac(
+                    lab_id, node_id, interface_index, planned_mac
+                )
             return self._read_docker_live_mac(
                 runtime,
                 planned_mac,
@@ -4052,6 +4057,19 @@ class NodeRuntimeService:
         host_net.link_up(host_end)
         host_net.link_netns(peer_end, pid)
         host_net.link_set_name_in_netns(pid, peer_end, netns_iface)
+        # Set before the link comes up: the container's DHCP client starts then.
+        try:
+            host_net.link_set_mac_in_netns(pid, netns_iface, attachment["mac"])
+        except host_net.HostNetError as exc:
+            # The interface still works; only its address changes on re-plug.
+            _logger.warning(
+                "could not set MAC %s on %s of lab=%s node=%s, keeping a random one: %s",
+                attachment["mac"],
+                netns_iface,
+                lab_id,
+                node_id,
+                exc,
+            )
         host_net.addr_up_in_netns(pid, netns_iface)
 
     # ------------------------------------------------------------------
@@ -4196,6 +4214,7 @@ class NodeRuntimeService:
         interface_index: int,
         *,
         bridge_name: str | None = None,
+        planned_mac: str | None = None,
     ) -> dict[str, Any]:
         """US-204 / US-204b: PUBLIC hot-attach.
 
@@ -4219,6 +4238,7 @@ class NodeRuntimeService:
                 network_id,
                 interface_index,
                 bridge_name=bridge_name,
+                planned_mac=planned_mac,
             )
 
     def _attach_docker_interface_locked(
@@ -4229,6 +4249,7 @@ class NodeRuntimeService:
         interface_index: int,
         *,
         bridge_name: str | None = None,
+        planned_mac: str | None = None,
     ) -> dict[str, Any]:
         """US-204 / US-204b: PRIVATE hot-attach. Mutex MUST be held.
 
@@ -4252,7 +4273,8 @@ class NodeRuntimeService:
           4. Drive the same per-iface attach sequence as initial attach via
              ``_attach_docker_interface_initial``: ``veth_pair_add`` →
              ``link_master`` → ``link_up`` → ``link_netns`` →
-             ``link_set_name_in_netns`` → ``addr_up_in_netns``.
+             ``link_set_name_in_netns`` → ``link_set_mac_in_netns`` →
+             ``addr_up_in_netns``.
           5. On any failure mid-sequence, sweep the partial host-end veth
              (``host_net.try_link_del``) and re-raise.
           6. On success, bump ``current_attach_generation`` on the runtime
@@ -4275,12 +4297,13 @@ class NodeRuntimeService:
 
         with runtime_mutex.acquire_node_sync(lab_id, node_id, timeout=0):
             return self._attach_docker_interface_inner(
-                lab_id, node_id, network_id, interface_index, bridge_name=bridge_name,
+                lab_id, node_id, network_id, interface_index,
+                bridge_name=bridge_name, planned_mac=planned_mac,
             )
 
     def _attach_docker_interface_inner(
         self, lab_id: str, node_id: int, network_id: int, interface_index: int,
-        *, bridge_name: str | None,
+        *, bridge_name: str | None, planned_mac: str | None,
     ) -> dict[str, Any]:
         runtime = self._runtime_record(lab_id, node_id)
         if runtime is None:
@@ -4329,6 +4352,9 @@ class NodeRuntimeService:
             "network_id": int(network_id),
             "bridge_name": bridge,
             "driver": self._resolve_runtime_driver(lab_id, int(network_id)),
+            "mac": self.docker_interface_mac(
+                lab_id, int(node_id), int(interface_index), planned_mac
+            ),
         }
 
         provisioned_host_ends: list[str] = []
@@ -6713,6 +6739,9 @@ class NodeRuntimeService:
                     "network_id": network_id,
                     "bridge_name": bridge,
                     "driver": runtime_record.get("driver"),
+                    "mac": self.docker_interface_mac(
+                        lab_id, node_id, interface_index, interface.get("planned_mac")
+                    ),
                 }
             )
         attachments.sort(key=lambda item: item["interface_index"])
@@ -7837,6 +7866,23 @@ class NodeRuntimeService:
         cleaned = "".join(character.lower() if character.isalnum() else "-" for character in name)
         alias = "-".join(filter(None, cleaned.split("-")))
         return alias or f"node-{node.get('id', 'x')}"
+
+    @staticmethod
+    def docker_interface_mac(
+        lab_id: str, node_id: int, interface_index: int, planned_mac: Any = None
+    ) -> str:
+        """MAC of a container's ``eth{index}``, the same on every start and re-plug.
+
+        A unicast ``planned_mac`` wins. Otherwise the address is locally
+        administered and derived from the lab, node and interface, so a DHCP
+        server recognises the node after a restart.
+        """
+        planned = str(planned_mac or "").strip().lower()
+        if is_unicast_mac(planned):
+            return planned
+        identity = json.dumps([str(lab_id), int(node_id), int(interface_index)])
+        digest = hashlib.blake2b(identity.encode("utf-8"), digest_size=5).digest()
+        return ":".join(["02", *(f"{byte:02x}" for byte in digest)])
 
     @staticmethod
     def _mac_for_index(first_mac: str | None, index: int) -> str:

@@ -333,7 +333,12 @@ class AgentCore:
             if old and index not in detached:
                 continue
             attach = runtime.attach_docker_interface if kind == "docker" else runtime.attach_qemu_interface
-            attach(lab_id, node_id, int(wanted["network_id"]), index, bridge_name=wanted["bridge_name"])
+            # A re-plugged container interface must get the MAC it started with.
+            extra = {"planned_mac": wanted.get("mac")} if kind == "docker" else {}
+            attach(
+                lab_id, node_id, int(wanted["network_id"]), index,
+                bridge_name=wanted["bridge_name"], **extra,
+            )
             attached.append(index)
         return {"attached": attached, "detached": detached}
 

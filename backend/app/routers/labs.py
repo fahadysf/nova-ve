@@ -59,6 +59,7 @@ from app.services import audit_service
 from app.services.html5_service import Html5SessionError, Html5SessionService, terminal_color_scheme
 from app.services.lab_annotations import read_annotations
 from app.services.lab_paths import find_runtime_lab_path, publish_runtime_event
+from app.services.mac_address import is_unicast_mac
 from app.services.lab_service import (
     HIGH_WATER_FIELDS,
     LEGACY_SCHEMA_ERROR,
@@ -3591,6 +3592,13 @@ async def patch_node_interface(
         before_mac = iface.get("planned_mac")
 
         new_mac = body.get("planned_mac")
+        # null clears the address; anything else has to be one a NIC can use.
+        if new_mac is not None and not is_unicast_mac(str(new_mac).strip().lower()):
+            return _json_error(422, {
+                "code": 422,
+                "status": "fail",
+                "message": "planned_mac must be a nonzero unicast address such as 02:00:00:00:00:01.",
+            })
         if "planned_mac" in body and new_mac:
             mac_lower = str(new_mac).strip().lower()
             network_id = _interface_network_id(data, node_id, interface_index) or 0

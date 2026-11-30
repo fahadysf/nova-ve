@@ -211,6 +211,13 @@ def validate_netns_iface(value: str) -> str:
     return _check_regex(value, RE_NETNS_IFACE, "netns_iface")
 
 
+def validate_unicast_mac(value: str) -> str:
+    _check_regex(value, RE_MAC, "mac")
+    if int(value[:2], 16) & 1 or value == "00:00:00:00:00:00":
+        raise _ValidationError("mac")
+    return value
+
+
 def validate_pid_shape(value: str) -> int:
     """Validate pid *shape* only (regex + reserved-range)."""
     if not RE_PID.match(value or ""):
@@ -2620,6 +2627,17 @@ def cmd_link_mtu_in_netns(args: argparse.Namespace) -> int:
     return _nsenter_ip_netns(pid, "link", "set", "dev", iface, "mtu", str(mtu))
 
 
+def cmd_link_mac_in_netns(args: argparse.Namespace) -> int:
+    """Give a container interface the MAC address it keeps across restarts."""
+    pid, entry = authorize_pid_entry(args.pid)
+    # A QEMU pid shares the host's network namespace, and its interfaces.
+    if entry.get("kind") != "docker":
+        raise _ValidationError("pid_kind")
+    iface = validate_netns_iface(args.iface)
+    mac = validate_unicast_mac(args.mac)
+    return _nsenter_ip_netns(pid, "link", "set", "dev", iface, "address", mac)
+
+
 def cmd_list_ipv4_addrs(args: argparse.Namespace) -> int:
     """Print every host IPv4 address as ``<iface> <cidr>`` lines (#287).
 
@@ -3078,6 +3096,7 @@ VERB_TABLE: Mapping[str, Callable[[argparse.Namespace], int]] = {
     "overlay-version": cmd_overlay_version,
     "overlay-fence": cmd_overlay_fence,
     "link-mtu-in-netns": cmd_link_mtu_in_netns,
+    "link-mac-in-netns": cmd_link_mac_in_netns,
     "overlay-ensure": cmd_overlay_ensure,
     "overlay-status": cmd_overlay_status,
     "overlay-remove": cmd_overlay_remove,
@@ -3294,6 +3313,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("link-mtu-in-netns", help="set a container interface MTU")
     for name in ("pid", "iface", "mtu"):
+        p.add_argument(name)
+
+    p = sub.add_parser("link-mac-in-netns", help="set a container interface MAC address")
+    for name in ("pid", "iface", "mac"):
         p.add_argument(name)
 
     sub.add_parser("link-shape-version", help="report the supported link shaping layout")
