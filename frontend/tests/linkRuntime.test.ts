@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api';
 import {
   CARRIER_ACKNOWLEDGED,
+  CARRIER_UNREAD,
   INDICATOR_GLYPHS,
   LINK_SHAPE_LIMITS,
   SHAPING_VERIFIED,
@@ -287,6 +288,56 @@ describe('statusFor', () => {
       kind: 'attention', label: 'Needs attention', detail: 'delay reads 50 ms',
     });
     expect(statusFor(result({ verification: 'unverified' })).label).toBe('Needs attention');
+  });
+
+  describe('a read whose only unknown is the carrier (#483)', () => {
+    const SHAPED = { up: true, delay_ms: 20, jitter_ms: 5, loss_pct: 1, bandwidth_kbps: 10000 };
+    // What the host returns for a healthy running QEMU endpoint.
+    const healthy = (overrides: Partial<LinkRuntimeResult> = {}) => result({
+      verification: 'unverified',
+      desired: SHAPED,
+      observed: {
+        node_state: 'running', carrier: null,
+        tap: { present: true, attached: true, up: true },
+        impairment: { qdisc: 'netem', delay_ms: 20, jitter_ms: 5, loss_pct: 1, bandwidth_kbps: 10000 },
+      },
+      notes: ['QEMU has no query for link state, so the guest-visible carrier is not read back.'],
+      ...overrides,
+    });
+
+    it('is Applied, and says the carrier is not read back', () => {
+      expect(statusFor(healthy())).toEqual({ kind: 'applied', label: 'Applied', detail: CARRIER_UNREAD });
+      // No impairment saved and the kernel's default queue: also Applied.
+      expect(statusFor(healthy({
+        desired: { up: true, delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 },
+        observed: {
+          node_state: 'running', carrier: null, tap: { present: true, attached: true, up: true },
+          impairment: { qdisc: 'fq_codel', delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 },
+        },
+      })).label).toBe('Applied');
+    });
+
+    it('still Needs attention when anything readable is missing or differs', () => {
+      const base = healthy().observed;
+      const cases: Array<LinkRuntimeResult['observed']> = [
+        { ...base, tap: null },
+        { ...base, tap: { present: true, attached: false, up: true } },
+        { ...base, tap: { present: true, attached: true, up: false } },
+        { ...base, impairment: null },
+        { ...base, impairment: { ...base.impairment!, qdisc: null } },
+        { ...base, impairment: { ...base.impairment!, loss_pct: null } },
+        { ...base, impairment: { ...base.impairment!, delay_ms: 50 } },
+        { ...base, impairment: { qdisc: 'fq_codel', delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 } },
+      ];
+      for (const observed of cases) {
+        expect(statusFor(healthy({ observed })).label).toBe('Needs attention');
+      }
+      // A foreign root qdisc where nothing is saved is not the kernel default.
+      expect(statusFor(healthy({
+        desired: { up: true, delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 },
+        observed: { ...base, impairment: { qdisc: 'tbf', delay_ms: 0, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 } },
+      })).label).toBe('Needs attention');
+    });
   });
 
   it('keeps shaping readback and the QEMU carrier acknowledgement distinct', () => {

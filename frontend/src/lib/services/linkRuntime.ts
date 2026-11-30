@@ -491,6 +491,36 @@ export const SHAPING_VERIFIED = 'Shaping verified from kernel readback.';
 export const CARRIER_ACKNOWLEDGED =
   'Shaping verified from kernel readback; the carrier change was acknowledged by QEMU, which cannot read it back.';
 
+export const CARRIER_UNREAD =
+  'Shaping verified from kernel readback; QEMU cannot report the carrier, so it is not read back.';
+
+/**
+ * Root queue kinds the kernel attaches by itself. With no impairment saved,
+ * one of these means nothing shapes the interface; any other kind (a
+ * foreign tbf, htb, netem...) is something to look at.
+ */
+const DEFAULT_QDISC_KINDS = new Set(['fq_codel', 'pfifo_fast', 'noqueue', 'mq', 'fq', 'pfifo', 'sfq', 'cake']);
+
+/**
+ * Whether everything the host could read agrees with the saved settings:
+ * the TAP is present, attached and up, and the root qdisc carries exactly
+ * the saved shaping (or, with none saved, is a kernel default). The carrier
+ * is not part of it: QEMU has no query for it.
+ */
+export function kernelReadbackAgrees(result: LinkRuntimeResult): boolean {
+  const observed = result.observed;
+  if (!observed || observed.node_state !== 'running') return false;
+  const tap = observed.tap;
+  if (!tap || !(tap.present && tap.attached && tap.up)) return false;
+  const impairment = observed.impairment;
+  if (!impairment || impairment.qdisc == null) return false;
+  const desired = profileOf(result.desired);
+  const impaired = IMPAIRMENT_FIELDS.some((field) => desired[field] !== 0);
+  if (!impaired) return DEFAULT_QDISC_KINDS.has(impairment.qdisc);
+  return impairment.qdisc === 'netem'
+    && IMPAIRMENT_FIELDS.every((field) => impairment[field] === desired[field]);
+}
+
 /** Status chip for one endpoint report (read, preflight or apply). */
 export function statusFor(result: LinkRuntimeResult): EndpointStatus {
   if (!result.supported || result.outcome === 'unsupported') {
@@ -520,6 +550,11 @@ export function statusFor(result: LinkRuntimeResult): EndpointStatus {
       };
     case 'unverified':
     default:
+      // A read of a healthy running QEMU endpoint is `unverified` only
+      // because the carrier cannot be read back: that is not a problem.
+      if (result.verification === 'unverified' && kernelReadbackAgrees(result)) {
+        return { kind: 'applied', label: 'Applied', detail: CARRIER_UNREAD };
+      }
       return {
         kind: 'attention',
         label: 'Needs attention',
