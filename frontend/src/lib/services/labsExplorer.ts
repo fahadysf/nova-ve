@@ -15,6 +15,9 @@ export interface ExplorerNode {
   path: string; // '' for the root
   owner: string;
   mtime?: string;
+  /** Unix seconds — carries the listing's `umtime` so the Modified column
+   *  can render the compact local-time stamp for folders too (#479). */
+  umtime?: number;
   /** Live nodes in this folder's subtree, direct labs included (#365). */
   running: number;
   folders: ExplorerNode[];
@@ -87,6 +90,7 @@ export function buildTree(listing: FolderListing): ExplorerNode {
       if (entry) {
         existing.owner = entry.owner ?? existing.owner;
         existing.mtime = entry.mtime ?? existing.mtime;
+        existing.umtime = entry.umtime ?? existing.umtime;
       }
       return existing;
     }
@@ -96,6 +100,7 @@ export function buildTree(listing: FolderListing): ExplorerNode {
       path,
       owner: entry?.owner ?? parent.owner,
       mtime: entry?.mtime,
+      umtime: entry?.umtime,
       running: 0,
       folders: [],
       labs: []

@@ -50,6 +50,15 @@ describe('labs explorer tree (#322)', () => {
     expect(parentPath('/a')).toBe('');
     expect(crumbs('/a/b').map((c) => c.path)).toEqual(['', '/a', '/a/b']);
   });
+
+  it('keeps umtime on folder nodes so stamps can be formatted locally (#479)', () => {
+    const stamped = buildTree({
+      folders: [{ name: 'lanes', path: '/lanes', umtime: 1764502740 }],
+      labs: []
+    });
+    expect(findNode(stamped, '/lanes')?.umtime).toBe(1764502740);
+    expect(findNode(stamped, '/lanes')?.mtime).toBeUndefined();
+  });
 });
 
 describe('running labs in the explorer tree (#365)', () => {
