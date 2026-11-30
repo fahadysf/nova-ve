@@ -94,12 +94,21 @@ def test_console_port_range_defaults(monkeypatch):
         "NOVA_VE_CONSOLE_PORT_RANGE_VNC",
         "CONSOLE_PORT_RANGE_RDP",
         "NOVA_VE_CONSOLE_PORT_RANGE_RDP",
+        "CONSOLE_PORT_RANGE_SSH",
+        "NOVA_VE_CONSOLE_PORT_RANGE_SSH",
+        "CONSOLE_PORT_RANGE_HTTP",
+        "NOVA_VE_CONSOLE_PORT_RANGE_HTTP",
+        "PORT_FORWARD_RANGE",
+        "NOVA_VE_PORT_FORWARD_RANGE",
     ):
         monkeypatch.delenv(key, raising=False)
     settings = Settings()
     assert settings.CONSOLE_PORT_RANGE_TELNET == "15000-20000"
     assert settings.CONSOLE_PORT_RANGE_VNC == "25000-30000"
     assert settings.CONSOLE_PORT_RANGE_RDP == "35000-40000"
+    assert settings.CONSOLE_PORT_RANGE_SSH == "20001-24999"
+    assert settings.CONSOLE_PORT_RANGE_HTTP == "30001-34999"
+    assert settings.PORT_FORWARD_RANGE == "40001-45000"
 
 
 def test_console_port_range_env_override(monkeypatch):
@@ -108,6 +117,13 @@ def test_console_port_range_env_override(monkeypatch):
     settings = Settings()
     assert settings.CONSOLE_PORT_RANGE_TELNET == "16000-17000"
     assert settings.CONSOLE_PORT_RANGE_VNC == "26000-27000"
+    monkeypatch.setenv("NOVA_VE_CONSOLE_PORT_RANGE_SSH", "21000-22000")
+    monkeypatch.setenv("CONSOLE_PORT_RANGE_HTTP", "31000-32000")
+    monkeypatch.setenv("NOVA_VE_PORT_FORWARD_RANGE", "41000-42000")
+    settings = Settings()
+    assert settings.CONSOLE_PORT_RANGE_SSH == "21000-22000"
+    assert settings.CONSOLE_PORT_RANGE_HTTP == "31000-32000"
+    assert settings.PORT_FORWARD_RANGE == "41000-42000"
 
 
 def test_console_port_range_malformed_raises(monkeypatch):

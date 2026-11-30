@@ -1,21 +1,164 @@
-from typing import Any, Dict, Optional, Literal, List
+import ipaddress
+from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.port import PortPosition
 
 
-ConsoleMode = Literal["telnet", "vnc", "rdp"]
+ConsoleMode = Literal["telnet", "vnc", "rdp", "ssh", "http", "https"]
 
 SUPPORTED_CONSOLE_MODES_BY_TYPE: dict[str, set[str]] = {
-    "qemu": {"telnet", "vnc"},
-    "docker": {"telnet", "vnc", "rdp"},
+    "qemu": {"telnet", "vnc", "rdp", "ssh", "http", "https"},
+    "docker": {"telnet", "vnc", "rdp", "ssh", "http", "https"},
     "iol": {"telnet"},
     "dynamips": {"telnet"},
 }
 
+RDP_SECURITY_MODES = frozenset({"any", "nla", "nla-ext", "tls", "rdp"})
+MGMT_NIC_POSITIONS = frozenset({"last", "first", "manual"})
+MAX_PORT_FORWARDS_PER_NODE = 32
 
+
+class PortForwardRule(BaseModel):
+    id: str = ""
+    protocol: Literal["tcp", "udp"] = "tcp"
+    host_port: int = 0
+    target_port: int
+    interface_index: Optional[int] = None
+    target_ip: str = ""
+    console_role: Optional[Literal["primary", "second"]] = None
+
+    @field_validator("host_port", "target_port", "interface_index", mode="before")
+    @classmethod
+    def _reject_bool_and_float_ints(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, (bool, float)):
+            raise ValueError("Port and interface_index values must be integers, not bool or float.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_rule(self) -> "PortForwardRule":
+        if self.console_role in ("primary", "second") and self.protocol != "tcp":
+            raise ValueError("port_forwards rules bound to console_role must use protocol 'tcp'.")
+        if not 1 <= int(self.target_port) <= 65535:
+            raise ValueError(f"port_forwards target_port must be between 1 and 65535 (got {self.target_port}).")
+        if self.host_port != 0 and not 1024 <= int(self.host_port) <= 65535:
+            raise ValueError(f"port_forwards host_port must be 0 or between 1024 and 65535 (got {self.host_port}).")
+        if self.interface_index is not None and self.interface_index < 0:
+            raise ValueError("port_forwards interface_index must be a non-negative integer.")
+        if self.target_ip:
+            try:
+                ip_obj = ipaddress.ip_address(self.target_ip.strip())
+            except ValueError as exc:
+                raise ValueError(f"port_forwards target_ip must be a valid IPv4 address: {exc}") from exc
+            if ip_obj.version != 4:
+                raise ValueError("port_forwards target_ip must be an IPv4 address.")
+            self.target_ip = ip_obj.compressed
+        return self
+
+def _parse_rdp_ignore_cert(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "false"}:
+            return lowered
+    raise ValueError("extras.rdp_ignore_cert must be a boolean or 'true'/'false'.")
+
+
+def _is_truthy_mgmt(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _parse_strict_non_neg_int(raw_idx: Any, field_name: str) -> int:
+    if isinstance(raw_idx, (bool, float)):
+        raise ValueError(f"{field_name} must be a non-negative integer.")
+    if isinstance(raw_idx, str):
+        stripped = raw_idx.strip()
+        if not stripped or not stripped.isascii() or not stripped.isdigit():
+            raise ValueError(f"{field_name} must be a non-negative integer.")
+        return int(stripped)
+    if isinstance(raw_idx, int):
+        if raw_idx < 0:
+            raise ValueError(f"{field_name} must be a non-negative integer.")
+        return raw_idx
+    raise ValueError(f"{field_name} must be a non-negative integer.")
+
+
+def validate_node_extras(
+    extras: Dict[str, Any] | None,
+    *,
+    node_type: str,
+    ethernet: int | None = None,
+    second_console: Any = ...,
+) -> None:
+    if not extras:
+        return
+    if "rdp_security" in extras and extras["rdp_security"] is not None:
+        if not isinstance(extras["rdp_security"], str):
+            allowed = ", ".join(sorted(RDP_SECURITY_MODES))
+            raise ValueError(f"extras.rdp_security must be one of: {allowed}.")
+        sec = extras["rdp_security"].strip()
+        if sec not in RDP_SECURITY_MODES:
+            allowed = ", ".join(sorted(RDP_SECURITY_MODES))
+            raise ValueError(f"extras.rdp_security must be one of: {allowed}.")
+        extras["rdp_security"] = sec
+    if "rdp_ignore_cert" in extras and extras["rdp_ignore_cert"] is not None:
+        extras["rdp_ignore_cert"] = _parse_rdp_ignore_cert(extras["rdp_ignore_cert"])
+    if "mgmt_nic_position" in extras and extras["mgmt_nic_position"] is not None:
+        pos = str(extras["mgmt_nic_position"]).strip()
+        if pos not in MGMT_NIC_POSITIONS:
+            allowed = ", ".join(sorted(MGMT_NIC_POSITIONS))
+            raise ValueError(f"extras.mgmt_nic_position must be one of: {allowed}.")
+        if pos == "first" and _is_truthy_mgmt(extras.get("mgmt_access")) and ethernet == 0:
+            raise ValueError("extras.mgmt_nic_position='first' cannot be used when ethernet is 0.")
+        if pos == "manual":
+            raw_idx = extras.get("mgmt_nic_index")
+            if raw_idx is None or raw_idx == "":
+                raise ValueError("extras.mgmt_nic_index is required when mgmt_nic_position='manual'.")
+            idx = _parse_strict_non_neg_int(raw_idx, "extras.mgmt_nic_index")
+            if ethernet is not None and idx > ethernet:
+                raise ValueError(f"extras.mgmt_nic_index must be between 0 and {ethernet}.")
+    elif "mgmt_nic_index" in extras and extras["mgmt_nic_index"] is not None and extras["mgmt_nic_index"] != "":
+        idx = _parse_strict_non_neg_int(extras["mgmt_nic_index"], "extras.mgmt_nic_index")
+        if ethernet is not None and idx > ethernet:
+            raise ValueError(f"extras.mgmt_nic_index must be between 0 and {ethernet}.")
+
+    if "port_forwards" in extras and extras["port_forwards"] is not None:
+        raw_rules = extras["port_forwards"]
+        if not isinstance(raw_rules, list):
+            raise ValueError("extras.port_forwards must be a list.")
+        if len(raw_rules) > MAX_PORT_FORWARDS_PER_NODE:
+            raise ValueError(f"extras.port_forwards supports at most {MAX_PORT_FORWARDS_PER_NODE} rules per node.")
+        seen_roles: set[str] = set()
+        seen_host_ports: set[tuple[str, int]] = set()
+        normalized_rules: list[dict[str, Any]] = []
+        for entry in raw_rules:
+            rule = entry if isinstance(entry, PortForwardRule) else PortForwardRule.model_validate(entry)
+            if rule.console_role is not None:
+                if rule.console_role == "second" and second_console is not ... and not str(second_console or "").strip():
+                    raise ValueError("Port forward rule with console_role='second' requires a configured second_console.")
+                if rule.console_role in seen_roles:
+                    raise ValueError(f"Duplicate port_forwards console_role: {rule.console_role!r}.")
+                seen_roles.add(rule.console_role)
+            if rule.host_port > 0:
+                key = (rule.protocol, int(rule.host_port))
+                if key in seen_host_ports:
+                    raise ValueError(f"Duplicate port_forwards host binding: {rule.protocol}/{rule.host_port}.")
+                seen_host_ports.add(key)
+            if rule.target_ip and node_type != "docker":
+                ip_obj = ipaddress.ip_address(rule.target_ip)
+                if ip_obj.is_loopback:
+                    raise ValueError("port_forwards target_ip cannot be a loopback address (127.0.0.0/8) for non-Docker nodes.")
+            normalized_rules.append(rule.model_dump())
+        extras["port_forwards"] = normalized_rules
 def validate_console_mode_for_type(node_type: str, console: str) -> None:
     allowed = SUPPORTED_CONSOLE_MODES_BY_TYPE.get(node_type, {"telnet"})
     if console not in allowed:
@@ -95,7 +238,7 @@ class NodeBase(BaseModel):
     # ``serial`` is a paired-template-only console type (Juniper VCP/VFP).
     # Single-node create flows still default to ``telnet``; the value only
     # appears on lab.json entries that came from /from-paired-template.
-    console: Literal["telnet", "vnc", "rdp", "serial"] = "telnet"
+    console: Literal["telnet", "vnc", "rdp", "ssh", "http", "https", "serial"] = "telnet"
     # Optional second way in (#268) — e.g. a graphical display alongside the
     # serial/telnet CLI. ``None`` keeps the single-console behavior; old
     # lab.json files load unchanged.
@@ -139,10 +282,10 @@ class NodeRead(NodeBase):
     # #477: whole-node footprint (work dir + recordings + snippet runs)
     # in bytes, served from the background poller's last disk scan.
     disk_usage: Optional[int] = None
+    runtime: Optional[Dict[str, Any]] = None
 
     class Config:
         from_attributes = True
-
 
 class NodeCreate(BaseModel):
     name: str
@@ -170,8 +313,14 @@ class NodeCreate(BaseModel):
             raise ValueError("Docker nodes use eth{n} naming; field is system-fixed")
         validate_console_mode_for_type(self.type, self.console)
         validate_second_console_mode_for_type(self.type, self.console, self.second_console)
+        effective_ethernet = self.ethernet if "ethernet" in self.model_fields_set else None
+        validate_node_extras(
+            self.extras,
+            node_type=self.type,
+            ethernet=effective_ethernet,
+            second_console=self.second_console if "second_console" in self.model_fields_set else ...,
+        )
         return self
-
 
 class NodeFromTemplate(BaseModel):
     """Request body for ``POST /api/labs/{lab_path:path}/nodes/from-template`` (#185).
@@ -206,8 +355,13 @@ class NodeFromTemplate(BaseModel):
         # against the template definition after the lookup.
         primary = self.console or "telnet"
         validate_second_console_mode_for_type(self.template_type, primary, self.second_console)
+        validate_node_extras(
+            self.extras,
+            node_type=self.template_type,
+            ethernet=self.ethernet,
+            second_console=self.second_console if "second_console" in self.model_fields_set else ...,
+        )
         return self
-
 
 class NodeFromPairedTemplate(BaseModel):
     """Request body for ``POST /api/labs/{lab_path:path}/nodes/from-paired-template`` (#202).
@@ -260,8 +414,14 @@ class NodeBatchCreate(BaseModel):
             raise ValueError("Docker nodes use eth{n} naming; field is system-fixed")
         validate_console_mode_for_type(self.type, self.console)
         validate_second_console_mode_for_type(self.type, self.console, self.second_console)
+        effective_ethernet = self.ethernet if "ethernet" in self.model_fields_set else None
+        validate_node_extras(
+            self.extras,
+            node_type=self.type,
+            ethernet=effective_ethernet,
+            second_console=self.second_console if "second_console" in self.model_fields_set else ...,
+        )
         return self
-
 
 class NodeUpdate(BaseModel):
     name: Optional[str] = None
@@ -274,7 +434,7 @@ class NodeUpdate(BaseModel):
     # ``console`` and the existing value is whatever the paired template
     # declared. Without ``serial`` here, saving an unchanged paired child
     # would 422 on schema validation (#206 codex-iter3).
-    console: Optional[Literal["telnet", "vnc", "rdp", "serial"]] = None
+    console: Optional[Literal["telnet", "vnc", "rdp", "ssh", "http", "https", "serial"]] = None
     # ``None`` is meaningful here — it clears the secondary console. The
     # update route writes explicit Nones for this field only.
     second_console: Optional[ConsoleMode] = None
@@ -286,3 +446,14 @@ class NodeUpdate(BaseModel):
     extras: Optional[Dict[str, Any]] = None
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
     interface_naming_scheme: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _check_extras(self):
+        if self.extras is not None:
+            validate_node_extras(
+                self.extras,
+                node_type="docker",
+                ethernet=self.ethernet,
+                second_console=self.second_console if "second_console" in self.model_fields_set else ...,
+            )
+        return self

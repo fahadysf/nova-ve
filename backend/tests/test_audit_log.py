@@ -211,6 +211,23 @@ class TestWriter:
 
         assert json.loads(row.detail) == detail
 
+    def test_env_list_credential_entries_are_redacted(self):
+        detail = {
+            "extras": {
+                "environment": [
+                    {"key": "NOVA_VE_MGMT_PASSWORD", "value": "top-secret"},
+                    {"key": "APP_ENV", "value": "lab"},
+                ]
+            }
+        }
+        row = _row(AuditEvent("node.update", detail=detail))
+        parsed = json.loads(row.detail)
+        assert parsed["extras"]["environment"] == [
+            {"key": "NOVA_VE_MGMT_PASSWORD", "value": "[redacted]"},
+            {"key": "APP_ENV", "value": "lab"},
+        ]
+        assert "top-secret" not in row.detail
+
     def test_oversized_detail_is_summarized(self):
         row = _row(AuditEvent("lab.wipe", detail={"big": "x" * 20000}))
 

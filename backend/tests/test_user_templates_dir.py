@@ -221,7 +221,7 @@ async def test_from_template_endpoint_creates_node(patched_split):
 
 
 @pytest.mark.asyncio
-async def test_from_template_rejects_qemu_rdp_template_default(patched_split):
+async def test_from_template_accepts_qemu_rdp_template_default(patched_split):
     settings = patched_split
     (settings.TEMPLATES_DIR / "qemu").mkdir()
     (settings.TEMPLATES_DIR / "qemu" / "win.yml").write_text(
@@ -252,12 +252,12 @@ async def test_from_template_rejects_qemu_rdp_template_default(patched_split):
         current_user=_admin(),
     )
 
-    assert response["code"] == 400
-    assert "Console mode 'rdp' is not supported for qemu nodes" in response["message"]
+    assert response["code"] == 200
+    assert response["data"]["console"] == "rdp"
 
 
 @pytest.mark.asyncio
-async def test_create_node_rejects_qemu_rdp_template_default(patched_split):
+async def test_create_node_accepts_qemu_rdp_template_default(patched_split):
     settings = patched_split
     (settings.TEMPLATES_DIR / "qemu").mkdir()
     (settings.TEMPLATES_DIR / "qemu" / "win.yml").write_text(
@@ -284,12 +284,13 @@ async def test_create_node_rejects_qemu_rdp_template_default(patched_split):
             type="qemu",
             template="win",
             image="win",
+            console="rdp",
         ),
         current_user=_admin(),
     )
 
-    assert response["code"] == 400
-    assert "Console mode 'rdp' is not supported for qemu nodes" in response["message"]
+    assert response["code"] == 200
+    assert response["data"]["console"] == "rdp"
 
 
 @pytest.mark.asyncio

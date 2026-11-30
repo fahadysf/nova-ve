@@ -129,6 +129,16 @@ def _is_credential_key(key: str) -> bool:
 
 def _redact(value: Any) -> Any:
     if isinstance(value, dict):
+        if (
+            "key" in value
+            and "value" in value
+            and isinstance(value.get("key"), str)
+            and _is_credential_key(value["key"])
+        ):
+            return {
+                k: (_REDACTED if k == "value" else (_REDACTED if _is_credential_key(str(k)) else _redact(v)))
+                for k, v in value.items()
+            }
         return {
             key: (_REDACTED if _is_credential_key(str(key)) else _redact(item))
             for key, item in value.items()

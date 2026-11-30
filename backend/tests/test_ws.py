@@ -184,6 +184,59 @@ def test_force_resnapshot_when_seq_too_old(monkeypatch, lab_files):
         assert "payload" in topo
 
 
+def test_force_resnapshot_masks_node_credentials(monkeypatch, lab_files):
+    hub = _fresh_hub()
+    _patch_auth_ok(monkeypatch)
+    lab_path = lab_files("secret_ws")
+    lab_data = json.loads(lab_path.read_text())
+    lab_data["nodes"] = {
+        "1": {
+            "id": 1,
+            "name": "mgmt",
+            "type": "docker",
+            "template": "mgmt-server",
+            "image": "nova-ve/mgmt-server:latest",
+            "console": "ssh",
+            "extras": {
+                "ssh_password": "ws-ssh-secret",
+                "rdp_password": "ws-rdp-secret",
+                "environment": [
+                    {"key": "NOVA_VE_MGMT_PASSWORD", "value": "ws-env-secret"},
+                    {"key": "APP_ENV", "value": "lab"},
+                ],
+            },
+        }
+    }
+    lab_path.write_text(json.dumps(lab_data))
+
+    loop = asyncio.new_event_loop()
+    try:
+        for i in range(250):
+            loop.run_until_complete(hub.publish("secret_ws", "node_updated", {"i": i}))
+    finally:
+        loop.close()
+
+    client = TestClient(app, raise_server_exceptions=True)
+    with client.websocket_connect(
+        "/ws/labs/secret_ws?last_seq=10", cookies=_cookies_with_session()
+    ) as ws:
+        assert ws.receive_json()["type"] == "hello"
+        assert ws.receive_json()["type"] == "force_resnapshot"
+        topo = ws.receive_json()
+        assert topo["type"] == "lab_topology"
+        raw_text = json.dumps(topo)
+        assert "ws-ssh-secret" not in raw_text
+        assert "ws-rdp-secret" not in raw_text
+        assert "ws-env-secret" not in raw_text
+        node_extras = topo["payload"]["nodes"]["1"]["extras"]
+        assert node_extras["has_ssh_password"] is True
+        assert node_extras["has_rdp_password"] is True
+        assert node_extras["environment"] == [
+            {"key": "NOVA_VE_MGMT_PASSWORD", "value": "", "has_value": True},
+            {"key": "APP_ENV", "value": "lab"},
+        ]
+
+
 def test_seq_monotonic_per_lab():
     """Events for labs A and B each start at seq=1 and count up independently."""
     hub = _fresh_hub()

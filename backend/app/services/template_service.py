@@ -1031,7 +1031,7 @@ class ImageUploadConflict(TemplateError):
     pass
 
 
-SECOND_CONSOLE_MODES = ("telnet", "vnc", "rdp")
+SECOND_CONSOLE_MODES = ("telnet", "vnc", "rdp", "ssh", "http", "https")
 
 
 def _validate_second_console(payload: Any, template_type: str, console_type: str, source: str) -> str | None:
