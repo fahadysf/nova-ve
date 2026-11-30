@@ -518,6 +518,26 @@ def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
         ("csr1000vng", ["csr1000vng-universalk9.16.12"], ["csr1000v-universalk9-15.4"]),
         ("fmc7", ["fmc7-7.7.0"], ["ftd7-FTD-7.7.0", "firepower6-FMC-7.0.0"]),
         ("aruba", ["aruba-VMC_8.4.0"], ["arubacx-10.14", "arubamm-8.12.0"]),
+        (
+            "fortiadc",
+            ["fortinet-FAD-v700-build0347", "fortiadc-7.0"],
+            ["fortinet-FGT-v7.6.2", "fortinet-FAZ-v7.6.2", "fortinet-FMG-v7.6.2", "fortinet-FWB-v700"],
+        ),
+        (
+            "fortianalyzer",
+            ["fortinet-FAZ-v7.6.2.F-build3415", "fortianalyzer-7.6"],
+            ["fortinet-FGT-v7.6.2", "fortinet-FMG-v7.6.2", "fortinet-FAD-v700", "fortinet-FWB-v700"],
+        ),
+        (
+            "fortimanager",
+            ["fortinet-FMG-v7.6.2.F-build3415", "fortimanager-7.6"],
+            ["fortinet-FGT-v7.6.2", "fortinet-FAZ-v7.6.2", "fortinet-FAD-v700", "fortinet-FWB-v700"],
+        ),
+        (
+            "fortiweb",
+            ["fortinet-FWB-v700-build0638", "fortiweb-7.0"],
+            ["fortinet-FGT-v7.6.2", "fortinet-FAZ-v7.6.2", "fortinet-FMG-v7.6.2", "fortinet-FAD-v700"],
+        ),
     ],
 )
 def test_builtin_qemu_image_patterns_match_the_appliance_family(

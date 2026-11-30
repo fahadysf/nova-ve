@@ -1,0 +1,20 @@
+type: qemu
+name: Fortinet FortiManager
+description: Fortinet FortiManager
+icon_type: server
+image_aliases:
+  - "fortinet-fmg-*"
+  - "fortimanager-*"
+  - "-fmg-"
+cpu: 2
+ram: 4096
+ethernet: 4
+console_type: telnet
+qemu_nic: virtio-net-pci
+qemu_options: -machine type=pc,accel=kvm -no-user-config -nodefaults -display none -vga std -rtc base=utc
+capabilities:
+  machine: pc
+  hotplug: false
+  max_nics: 8
+interface_naming:
+  format: port{port}
