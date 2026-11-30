@@ -512,18 +512,30 @@ def _nsenter_ip_netns(pid: int, *args: str) -> int:
     return _run([NSENTER_BIN, "-t", str(pid), "-n", IP_BIN, *args])
 
 
-def _nsenter_cat_address(pid: int, iface: str) -> int:
-    """Read MAC of ``iface`` inside ``pid``'s netns by reading sysfs."""
-    return _run(
-        [
-            NSENTER_BIN,
-            "-t",
-            str(pid),
-            "-n",
-            "cat",
-            f"/sys/class/net/{iface}/address",
-        ]
-    )
+def _nsenter_print_mac(pid: int, iface: str) -> int:
+    """Print the MAC of ``iface`` inside ``pid``'s netns.
+
+    Asks ``ip``: entering only the network namespace leaves ``/sys`` showing
+    the host's interfaces, so reading sysfs would answer for the host.
+    """
+    try:
+        proc = _run_capture(
+            [NSENTER_BIN, "-t", str(pid), "-n", IP_BIN, "-j", "link", "show", "dev", iface]
+        )
+    except (OSError, UnicodeError) as exc:
+        # ``ip`` also prints the alias, which a privileged container can set.
+        print(f"could not read interface {iface}: {exc}", file=sys.stderr)
+        return 1
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or f"could not read interface {iface}\n")
+        return 1
+    try:
+        mac = json.loads(proc.stdout)[0]["address"]
+    except (ValueError, LookupError, TypeError):
+        print(f"no MAC address reported for {iface}", file=sys.stderr)
+        return 1
+    print(mac)
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -2660,7 +2672,7 @@ def cmd_list_ipv4_addrs(args: argparse.Namespace) -> int:
 def cmd_read_iface_mac(args: argparse.Namespace) -> int:
     pid = authorize_pid(args.pid)
     iface = validate_netns_iface(args.iface)
-    return _nsenter_cat_address(pid, iface)
+    return _nsenter_print_mac(pid, iface)
 
 
 # ---------------------------------------------------------------------------
@@ -3243,7 +3255,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "read-iface-mac",
-        help="nsenter -t <pid> -n cat /sys/class/net/<iface>/address",
+        help="print the MAC from nsenter -t <pid> -n ip -j link show dev <iface>",
     )
     p.add_argument("pid")
     p.add_argument("iface")

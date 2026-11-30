@@ -2007,7 +2007,7 @@ def test_docker_live_mac_privileged_against_real_network_none_container(
     in-netns iface is ``lo``), so the legitimate post-US-207 outcome is that
     the function returns ``unavailable`` rather than a stale string.  We
     cross-check by entering the container netns directly with ``nsenter``
-    and confirming there is no ``/sys/class/net/eth0/address`` to read.
+    and confirming ``ip`` finds no ``eth0`` there.
     """
     container_name = f"nova-ve-test-us205b-{secrets.token_hex(4)}"
     run = subprocess.run(
@@ -2030,10 +2030,10 @@ def test_docker_live_mac_privileged_against_real_network_none_container(
         real_pid = int(pid_inspect.stdout.strip())
         assert real_pid > 0
 
-        # Cross-check via nsenter: --network=none means no eth0.
+        # Cross-check via nsenter: --network=none means no eth0.  Ask ``ip``:
+        # with only the netns entered, /sys is still the host's.
         nsenter = subprocess.run(
-            ["nsenter", "-t", str(real_pid), "-n",
-             "cat", "/sys/class/net/eth0/address"],
+            ["nsenter", "-t", str(real_pid), "-n", "ip", "link", "show", "dev", "eth0"],
             capture_output=True, text=True,
         )
         assert nsenter.returncode != 0, (

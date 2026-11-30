@@ -355,22 +355,69 @@ def test_link_mac_in_netns_refuses_a_pid_in_the_host_namespace(helper):
     assert not helper._test_calls
 
 
-def test_read_iface_mac_with_authorized_pid(helper):
+def _stub_link_show(helper, monkeypatch, *, returncode=0, stdout="", stderr=""):
+    spawned = []
+
+    def capture(argv):
+        spawned.append(list(argv))
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+    monkeypatch.setattr(helper, "_run_capture", capture)
+    return spawned
+
+
+def test_read_iface_mac_asks_ip_inside_the_namespace(helper, monkeypatch, capsys):
     _seed_pid(helper, 4242)
-    rc = helper.main(["read-iface-mac", "4242", "eth0"])
-    assert rc == 0
-    spawned = helper._test_calls[-1]
-    # nsenter -t <pid> -n cat /sys/class/net/<iface>/address
-    assert spawned[0].endswith("nsenter")
-    assert spawned[1:4] == ["-t", "4242", "-n"]
-    assert spawned[4] == "cat"
-    assert spawned[5] == "/sys/class/net/eth0/address"
+    spawned = _stub_link_show(
+        helper, monkeypatch, stdout='[{"ifname":"eth0","address":"02:25:2b:26:4a:65"}]'
+    )
+
+    assert helper.main(["read-iface-mac", "4242", "eth0"]) == 0
+
+    assert capsys.readouterr().out == "02:25:2b:26:4a:65\n"
+    # Not sysfs: with only the network namespace entered, /sys is the host's.
+    assert spawned[0][0].endswith("nsenter")
+    assert spawned[0][1:] == [
+        "-t", "4242", "-n", helper.IP_BIN, "-j", "link", "show", "dev", "eth0",
+    ]
+    assert not helper._test_calls
 
 
-def test_read_iface_mac_for_qemu_pid(helper):
+def test_read_iface_mac_for_qemu_pid(helper, monkeypatch):
     _seed_pid(helper, 5555, kind="qemu")
-    rc = helper.main(["read-iface-mac", "5555", "eth0"])
-    assert rc == 0
+    _stub_link_show(helper, monkeypatch, stdout='[{"address":"02:00:00:00:00:01"}]')
+    assert helper.main(["read-iface-mac", "5555", "eth0"]) == 0
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout"),
+    [(1, ""), (0, ""), (0, "[]"), (0, "[{}]"), (0, "{}"), (0, "null")],
+)
+def test_read_iface_mac_fails_without_an_address(helper, monkeypatch, capsys, returncode, stdout):
+    _seed_pid(helper, 4242)
+    _stub_link_show(helper, monkeypatch, returncode=returncode, stdout=stdout, stderr="no device\n")
+
+    assert helper.main(["read-iface-mac", "4242", "eth0"]) == 1
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err
+
+
+@pytest.mark.parametrize(
+    "error",
+    [FileNotFoundError("nsenter"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")],
+)
+def test_read_iface_mac_reports_output_it_cannot_get(helper, monkeypatch, capsys, error):
+    _seed_pid(helper, 4242)
+
+    def capture(_argv):
+        raise error
+
+    monkeypatch.setattr(helper, "_run_capture", capture)
+
+    assert helper.main(["read-iface-mac", "4242", "eth0"]) == 1
+    assert "could not read interface eth0" in capsys.readouterr().err
 
 
 def test_default_egress_prints_default_route_iface(helper, monkeypatch, capsys):

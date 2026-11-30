@@ -1260,11 +1260,11 @@ class NodeRuntimeService:
 
         US-205b: after US-207 containers start with ``--network=none`` so
         ``docker inspect .NetworkSettings.Networks`` is permanently empty.
-        The MAC for ``eth{interface_index}`` (created by US-204's veth + nsenter
-        rename path) lives only in sysfs inside the container's netns.  We
-        invoke the privileged helper's ``read-iface-mac`` verb which performs
-        ``nsenter -t <pid> -n cat /sys/class/net/<iface>/address`` after
-        validating that ``pid`` is a runtime nova-ve registered.
+        ``eth{interface_index}`` (created by US-204's veth + nsenter rename
+        path) exists only inside the container's netns.  We invoke the
+        privileged helper's ``read-iface-mac`` verb which asks ``ip`` inside
+        that namespace after validating that ``pid`` is a runtime nova-ve
+        registered.
 
         The PID is resolved fresh on every call via ``docker inspect
         {{.State.Pid}}`` (``_docker_container_pid``) — never from the cached
