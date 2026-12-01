@@ -937,6 +937,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             "/api/library/templates",
             "/api/library/templates/upload",
             "/api/list/images/{template_type}/{template_key}",
+            "/api/system/settings/lab-automation/test",
             "/api/users/",
         ),
         SCOPE_ADMIN,
@@ -946,6 +947,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         (
             "/api/library/snippets/{snippet_id}",
             "/api/system/settings",
+            "/api/system/settings/lab-automation",
         ),
         SCOPE_ADMIN,
     ),
