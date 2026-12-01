@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+from contextlib import suppress
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
@@ -23,6 +24,7 @@ import json
 import logging
 import os
 import platform
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -35,6 +37,7 @@ from app.config import (
     CONSOLE_TERMINAL_FONT_OPTIONS,
     EDITABLE_SETTING_KEYS,
     RESTART_REQUIRED_SETTING_KEYS,
+    assistant_provider_origin,
     get_settings,
 )
 
@@ -627,6 +630,30 @@ async def put_lab_automation_settings(
     settings = get_settings()
     base_dir = settings.BASE_DATA_DIR
 
+    base_url = validated.get("LAB_ASSISTANT_BASE_URL", settings.LAB_ASSISTANT_BASE_URL)
+    protocol = validated.get("LAB_ASSISTANT_PROTOCOL", settings.LAB_ASSISTANT_PROTOCOL)
+    if "LAB_ASSISTANT_BASE_URL" in validated or "LAB_ASSISTANT_PROTOCOL" in validated:
+        preset = lab_assistant_providers.preset_for_endpoint(base_url)
+        if preset and protocol not in preset.supported_protocols:
+            return JSONResponse(
+                status_code=422,
+                content={"code": 422, "status": "fail",
+                         "message": f"Choose the {preset.protocol} protocol for the {preset.label} endpoint."},
+            )
+
+    # Validate the origin before changing the key. The environment key is
+    # already restricted to its own origin by get_settings().
+    saved_origin = assistant_provider_origin(settings.LAB_ASSISTANT_BASE_URL)
+    next_origin = assistant_provider_origin(base_url)
+    replaces_key = bool(api_key_supplied and api_key_supplied.strip() and not clear_api_key)
+    previous_key = secret_vault.get_secret(_LAB_ASSISTANT_API_KEY_SECRET, base_dir)
+    if next_origin and next_origin != saved_origin and previous_key and not (replaces_key or clear_api_key):
+        return JSONResponse(
+            status_code=422,
+            content={"code": 422, "status": "fail",
+                     "message": "Enter an API key for the new endpoint or clear the stored key first."},
+        )
+
     # Encrypt/store or clear the API key in the account-bound secret vault first
     # so a vault write error never leaves partial settings persisted on disk.
     api_key_action: str | None = None
@@ -649,14 +676,30 @@ async def put_lab_automation_settings(
     overrides.update(validated)
     if validated:
         path = _settings_overrides_path()
+        staged: Path | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(overrides, indent=1, sort_keys=True))
+            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+                staged = Path(file.name)
+                json.dump(overrides, file, indent=1, sort_keys=True)
+            staged.replace(path)
         except OSError as exc:
+            if api_key_action:
+                try:
+                    if previous_key:
+                        secret_vault.set_secret(_LAB_ASSISTANT_API_KEY_SECRET, previous_key, base_dir)
+                    else:
+                        secret_vault.delete_secret(_LAB_ASSISTANT_API_KEY_SECRET, base_dir)
+                except (secret_vault.SecretVaultError, OSError, ValueError):
+                    _logger.exception("Could not restore the Lab Assistant API key after a settings write failed")
             return JSONResponse(
                 status_code=500,
                 content={"code": 500, "status": "fail", "message": f"Failed to persist settings: {exc}"},
             )
+        finally:
+            if staged:
+                with suppress(OSError):
+                    staged.unlink(missing_ok=True)
 
     # Apply live immediately — MCP and LabAssistantService read get_settings() per request.
     if hasattr(get_settings, "cache_clear"):
@@ -738,15 +781,9 @@ async def test_lab_automation_connection(
     else:
         # Prevent exfiltrating a stored vault/env API key to an arbitrary URL:
         # only attach the stored secret when probing the already-configured origin.
-        saved_origin = urlsplit((settings.LAB_ASSISTANT_BASE_URL or "").strip())
-        probe_origin = urlsplit((base_url or "").strip())
-        same_origin = (
-            payload.assistant_base_url is None
-            or (
-                bool(saved_origin.scheme and saved_origin.netloc)
-                and (probe_origin.scheme.lower(), probe_origin.netloc.lower())
-                == (saved_origin.scheme.lower(), saved_origin.netloc.lower())
-            )
+        saved_origin = assistant_provider_origin(settings.LAB_ASSISTANT_BASE_URL)
+        same_origin = payload.assistant_base_url is None or (
+            saved_origin is not None and assistant_provider_origin(base_url) == saved_origin
         )
         if same_origin:
             api_key = (

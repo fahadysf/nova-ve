@@ -14,6 +14,10 @@
     base_url: string;
     default_model: string;
     suggested_models: string[];
+    models_with_managed_temperature?: string[];
+    manages_temperature?: boolean;
+    supported_protocols?: Array<'openai_compat' | 'anthropic'>;
+    default_temperature?: number | null;
     protocol: 'openai_compat' | 'anthropic';
     requires_api_key: boolean;
     api_key_placeholder: string;
@@ -94,6 +98,15 @@
 
   $: presets = data.assistant_providers ?? [];
   $: activePreset = presets.find((p) => p.id === providerId) ?? null;
+  $: endpointBase = baseUrl.trim().toLowerCase().replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|messages)$/, '');
+  $: endpointPreset = presets.find((preset) =>
+    preset.base_url && endpointBase === preset.base_url.toLowerCase()
+  );
+  $: supportedProtocols = endpointPreset?.supported_protocols ?? ['openai_compat', 'anthropic'];
+  $: temperatureManaged = endpointPreset?.manages_temperature ||
+    endpointPreset?.models_with_managed_temperature?.includes(model.trim());
+  $: maxTemperature = protocol === 'anthropic' ? 1 : 2;
 
   $: if (data && data !== initializedFor) {
     initializedFor = data;
@@ -113,12 +126,25 @@
     dailyLimit = data.assistant_daily_limit ?? 100000;
   }
 
+  function endpointOrigin(url: string) {
+    try {
+      return new URL(url.trim()).origin;
+    } catch {
+      return '';
+    }
+  }
+
   function selectPreset(preset: AssistantProviderPreset) {
     providerId = preset.id;
     protocol = preset.protocol;
     if (preset.id !== 'custom') {
+      if (endpointOrigin(baseUrl) !== endpointOrigin(preset.base_url)) {
+        apiKeyInput = '';
+        showApiKey = false;
+      }
       baseUrl = preset.base_url;
       model = preset.default_model;
+      temperature = preset.default_temperature ?? 0.2;
     }
     testResult = null;
   }
@@ -151,7 +177,9 @@
         assistant_protocol: protocol,
         assistant_base_url: baseUrl.trim(),
         assistant_model: model.trim(),
-        assistant_temperature: Number(temperature),
+        ...(!temperatureManaged && {
+          assistant_temperature: Math.min(Number(temperature), maxTemperature)
+        }),
         assistant_max_tokens: Number(maxTokens),
         assistant_daily_limit: Number(dailyLimit)
       };
@@ -494,20 +522,24 @@
             <select
               class="mt-1 w-full rounded-lg border border-gray-700 bg-gray-950 px-3 py-2 text-xs text-gray-100 focus:border-blue-500 focus:outline-none"
               bind:value={protocol}
+              on:change={(event) => {
+                if (event.currentTarget.value === 'anthropic' && temperature > 1) temperature = 1;
+              }}
               data-testid="assistant-protocol"
             >
-              <option value="openai_compat">OpenAI-compatible (/chat/completions)</option>
-              <option value="anthropic">Anthropic Messages (/messages)</option>
+              <option value="openai_compat" disabled={!supportedProtocols.includes('openai_compat')}>OpenAI-compatible (/chat/completions)</option>
+              <option value="anthropic" disabled={!supportedProtocols.includes('anthropic')}>Anthropic Messages (/messages)</option>
             </select>
           </label>
 
           <label class="block text-[11px] uppercase tracking-[0.05em] text-gray-500">
-            Temperature (0.0–2.0)
+            Temperature {temperatureManaged ? '(provider-managed)' : `(0.0–${maxTemperature}.0)`}
             <input
               type="number"
               min="0"
-              max="2"
+              max={maxTemperature}
               step="0.1"
+              disabled={temperatureManaged}
               class="mt-1 w-full rounded-lg border border-gray-700 bg-gray-950 px-3 py-2 text-sm text-gray-100 focus:border-blue-500 focus:outline-none"
               bind:value={temperature}
               data-testid="assistant-temperature"

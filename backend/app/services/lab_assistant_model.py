@@ -27,6 +27,8 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from app.services.lab_assistant_providers import ProviderPreset, ProviderProtocol, preset_for_endpoint
+
 MAX_REQUEST_CHARS = 4000
 MAX_REPLY_CHARS = 2000
 MAX_LAB_CONTEXT_CHARS = 8000
@@ -157,11 +159,14 @@ LAB_NETWORK_FIELDS = ("id", "name", "type", "left", "top")
 class ProviderError(Exception):
     """The model endpoint could not be used. ``reason`` is a stable code."""
 
-    def __init__(self, reason: str, message: str, status: int | None = None) -> None:
+    def __init__(
+        self, reason: str, message: str, status: int | None = None, *, completion: Completion | None = None,
+    ) -> None:
         super().__init__(message)
         self.reason = reason
         self.message = message
         self.status = status
+        self.completion = completion
 
 
 @dataclass(frozen=True)
@@ -177,10 +182,11 @@ class ProviderSettings:
     url: str
     model: str
     api_key: str
-    protocol: Literal["openai_compat", "anthropic"] = "openai_compat"
+    protocol: ProviderProtocol = "openai_compat"
     temperature: float = 0.2
     max_tokens: int = MAX_OUTPUT_TOKENS
     extra_headers: tuple[tuple[str, str], ...] = ()
+    preset: ProviderPreset | None = None
 
 
 def configured_provider(
@@ -218,6 +224,12 @@ def configured_provider(
     ):
         raise ValueError("LAB_ASSISTANT_BASE_URL must be an http(s) URL without credentials, query or fragment.")
     url = trimmed.rstrip("/")
+    preset = preset_for_endpoint(url)
+    if preset and proto not in preset.supported_protocols:
+        raise ValueError(f"Choose the {preset.protocol} protocol for the {preset.label} endpoint.")
+    # Accept either a base URL or a full generation URL saved for this endpoint.
+    if preset:
+        url = preset.base_url
     if proto == "anthropic":
         if not url.endswith("/messages"):
             url += "/messages"
@@ -235,6 +247,7 @@ def configured_provider(
         temperature=clamped_temp,
         max_tokens=clamped_tokens,
         extra_headers=tuple(extra_headers),
+        preset=preset,
     )
 
 
@@ -583,6 +596,52 @@ def _usage_counts(payload: dict) -> tuple[int | None, int | None]:
     )
 
 
+def _generation_parameters(
+    provider: ProviderSettings, max_tokens: int, *, probe: bool = False,
+) -> dict[str, Any]:
+    """Use the documented sampling and reasoning settings for the current presets."""
+    preset = provider.preset
+    effort: dict[str, Any] = {}
+    token_field = "max_tokens"
+    use_temperature = not probe
+
+    if preset:
+        use_temperature = (
+            use_temperature
+            and not preset.manages_temperature
+            and provider.model not in preset.models_with_managed_temperature
+        )
+        if provider.model in preset.suggested_models and preset.id != "ollama":
+            if provider.protocol == "anthropic":
+                effort = {"output_config": {"effort": "low"}}
+            elif preset.id == "openrouter":
+                effort = {"reasoning": {"effort": "low"}}
+            else:
+                effort = {"reasoning_effort": "low"}
+                if preset.id in ("openai", "meta"):
+                    token_field = "max_completion_tokens"
+
+    # The probe needs space for reasoning before the two-character answer.
+    params: dict[str, Any] = {token_field: 512 if probe and effort else max_tokens, **effort}
+    if use_temperature:
+        params["temperature"] = provider.temperature
+    return params
+
+
+def _provider_headers(provider: ProviderSettings, *, stream: bool) -> dict[str, str]:
+    headers = {"Accept": "text/event-stream" if stream else "application/json"}
+    provider_id = provider.preset.id if provider.preset else ""
+    if provider.protocol == "anthropic":
+        headers["anthropic-version"] = "2026-10-21" if provider_id == "anthropic" else "2023-06-01"
+    if provider.api_key:
+        if provider.protocol == "anthropic" and provider_id not in ("openrouter", "meta"):
+            headers["x-api-key"] = provider.api_key
+        else:
+            headers["Authorization"] = f"Bearer {provider.api_key}"
+    headers.update(provider.extra_headers)
+    return headers
+
+
 async def _stream_anthropic(
     provider: ProviderSettings,
     messages: list[dict],
@@ -603,20 +662,11 @@ async def _stream_anthropic(
         elif role in ("user", "assistant"):
             chat_messages.append({"role": role, "content": content})
 
-    headers: dict[str, str] = {
-        "Accept": "text/event-stream",
-        "anthropic-version": "2023-06-01",
-    }
-    if provider.api_key:
-        headers["x-api-key"] = provider.api_key
-    for header_name, header_value in provider.extra_headers:
-        headers[header_name] = header_value
-
+    headers = _provider_headers(provider, stream=True)
     body: dict[str, Any] = {
         "model": provider.model,
         "messages": chat_messages,
-        "temperature": provider.temperature,
-        "max_tokens": max_tokens,
+        **_generation_parameters(provider, max_tokens),
         "stream": True,
     }
     if system_parts:
@@ -693,7 +743,10 @@ async def _stream_anthropic(
     if status >= 400:
         raise ProviderError("provider_error", f"The model endpoint answered with status {status}.", status)
     if finish_reason == "length":
-        raise ProviderError("output_limit", "The model's answer was cut off by the output limit.")
+        raise ProviderError(
+            "output_limit", "The model's answer was cut off by the output limit.",
+            completion=Completion("", prompt_tokens, completion_tokens, finish_reason),
+        )
     return Completion("".join(parts), prompt_tokens, completion_tokens, finish_reason)
 
 
@@ -729,16 +782,11 @@ async def stream_completion(
     if provider.protocol == "anthropic":
         return await _stream_anthropic(provider, messages, provider.max_tokens, on_text, transport)
 
-    headers = {"Accept": "text/event-stream"}
-    if provider.api_key:
-        headers["Authorization"] = f"Bearer {provider.api_key}"
-    for header_name, header_value in provider.extra_headers:
-        headers[header_name] = header_value
+    headers = _provider_headers(provider, stream=True)
     body: dict[str, Any] = {
         "model": provider.model,
         "messages": messages,
-        "temperature": provider.temperature,
-        "max_tokens": provider.max_tokens,
+        **_generation_parameters(provider, provider.max_tokens),
         "stream": True,
     }
     optional = {"stream_options": {"include_usage": True}, "response_format": {"type": "json_object"}}
@@ -808,7 +856,10 @@ async def stream_completion(
     if status >= 400:
         raise ProviderError("provider_error", f"The model endpoint answered with status {status}.", status)
     if completion.finish_reason == "length":
-        raise ProviderError("output_limit", "The model's answer was cut off by the output limit.")
+        raise ProviderError(
+            "output_limit", "The model's answer was cut off by the output limit.",
+            completion=Completion("", completion.prompt_tokens, completion.completion_tokens, "length"),
+        )
     return completion
 
 
@@ -836,31 +887,13 @@ async def test_provider_connection(
     timeout = httpx.Timeout(12.0, connect=CONNECT_TIMEOUT_SECONDS, write=5.0, pool=5.0)
     started = time.monotonic()
 
-    if provider.protocol == "anthropic":
-        headers: dict[str, str] = {
-            "Accept": "application/json",
-            "anthropic-version": "2023-06-01",
-        }
-        if provider.api_key:
-            headers["x-api-key"] = provider.api_key
-        body: dict[str, Any] = {
-            "model": provider.model,
-            "messages": [{"role": "user", "content": "Reply with OK."}],
-            "max_tokens": 8,
-        }
-    else:
-        headers = {"Accept": "application/json"}
-        if provider.api_key:
-            headers["Authorization"] = f"Bearer {provider.api_key}"
-        body = {
-            "model": provider.model,
-            "messages": [{"role": "user", "content": "Reply with OK."}],
-            "max_tokens": 8,
-            "stream": False,
-        }
-
-    for header_name, header_value in provider.extra_headers:
-        headers[header_name] = header_value
+    headers = _provider_headers(provider, stream=False)
+    body: dict[str, Any] = {
+        "model": provider.model,
+        "messages": [{"role": "user", "content": "Reply with OK."}],
+        **_generation_parameters(provider, 8, probe=True),
+        "stream": False,
+    }
 
     try:
         async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:

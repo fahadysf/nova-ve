@@ -1184,11 +1184,14 @@ class LabAssistantService:
                 self._complete(**complete_kwargs),
                 model.TURN_TIMEOUT_SECONDS,
             )
+        except model.ProviderError as exc:
+            completion = exc.completion
+            raise
         except (asyncio.TimeoutError, TimeoutError):
             raise model.ProviderError("timeout", "The model did not answer in time.") from None
         finally:
             # Settle on completion, failure and cancellation alike.
-            turn.usage = self._settled_usage(completion, prompt_estimate, turn.received_chars)
+            turn.usage = self._settled_usage(completion, prompt_estimate, turn.received_chars, max_output)
             self._usage.settle(turn.user, reserved, turn.usage["total"])
         self._emit(turn, "usage", {"turn": turn.usage, "today": self._usage_view(turn.user)})
 
@@ -1226,12 +1229,16 @@ class LabAssistantService:
         self._succeed(turn)
 
     @staticmethod
-    def _settled_usage(completion: model.Completion | None, prompt_estimate: int, received_chars: int) -> dict:
+    def _settled_usage(
+        completion: model.Completion | None, prompt_estimate: int, received_chars: int, max_output: int,
+    ) -> dict:
         """Actual tokens when the provider reported them, otherwise estimates."""
         prompt = completion.prompt_tokens if completion is not None else None
         output = completion.completion_tokens if completion is not None else None
         if prompt is None:
             prompt = prompt_estimate
+        if output is None and completion is not None and completion.finish_reason == "length":
+            output = max_output
         if output is None:
             output = model.estimate_tokens(completion.text if completion is not None else "x" * received_chars)
         return {

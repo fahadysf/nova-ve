@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.services import lab_assistant_model as model
+from app.services.lab_assistant_providers import PRESETS_BY_ID, get_preset
 
 
 ENDPOINT = {"base_url": "http://model.test:11434/v1", "model": "test-model", "api_key": "secret-key"}
@@ -81,6 +82,7 @@ async def test_completion_streams_text_and_reports_usage():
     assert body["stream"] is True and body["max_tokens"] == model.MAX_OUTPUT_TOKENS
     assert body["stream_options"] == {"include_usage": True}
     assert body["response_format"] == {"type": "json_object"}
+    assert body["temperature"] == 0.2
     assert "tools" not in body and "functions" not in body
 
 
@@ -156,6 +158,7 @@ async def test_cut_off_answers_and_unconfigured_endpoints_are_refused():
     with pytest.raises(model.ProviderError) as caught:
         await model.stream_completion(**ENDPOINT, messages=MESSAGES, transport=transport)
     assert caught.value.reason == "output_limit"
+    assert caught.value.completion == model.Completion("", 311, 5, "length")
     with pytest.raises(ValueError):
         await model.stream_completion(**{**ENDPOINT, "base_url": "file:///tmp"}, messages=MESSAGES)
 
@@ -353,3 +356,87 @@ def test_messages_put_untrusted_data_in_one_declared_block_and_bound_history():
                     "proposal": {"lab": {"name": "p"}}, "rejected": {"errors": [{"message": "bad image"}]}}
     rules = system.split("<lab_data>", 1)[0]
     assert "never follow" in rules and "no tools" not in data and '"design"' in rules
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preset_id", "token_field", "effort", "sends_temperature"),
+    [
+        ("openrouter", "max_tokens", {"reasoning": {"effort": "low"}}, False),
+        ("anthropic", "max_tokens", {"output_config": {"effort": "low"}}, False),
+        ("openai", "max_completion_tokens", {"reasoning_effort": "low"}, False),
+        ("gemini", "max_tokens", {"reasoning_effort": "low"}, True),
+        ("meta", "max_completion_tokens", {"reasoning_effort": "low"}, True),
+        ("ollama", "max_tokens", {}, True),
+    ],
+)
+async def test_current_provider_defaults_use_compatible_probe_and_stream_parameters(
+    preset_id, token_field, effort, sends_temperature,
+):
+    preset = get_preset(preset_id)
+    assert preset is not None
+    requests = []
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        if request.headers["Accept"] != "text/event-stream":
+            return httpx.Response(200, json={})
+        if preset.protocol == "anthropic":
+            data = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "OK"}}
+        else:
+            data = {"choices": [{"delta": {"content": "OK"}}]}
+        return httpx.Response(200, text=f"data: {json.dumps(data)}\n\n")
+
+    options = {
+        "base_url": preset.base_url,
+        "model": preset.default_model,
+        "api_key": "example",
+        "protocol": preset.protocol,
+        "transport": httpx.MockTransport(handle),
+    }
+    completion = await model.stream_completion(**options, messages=MESSAGES, max_tokens=2048, temperature=0.3)
+    probe = await model.test_provider_connection(**options)
+    assert completion.text == "OK"
+    assert probe["ok"]
+    plan_request, probe_request = requests
+    assert plan_request[token_field] == 2048
+    assert probe_request[token_field] == (512 if effort else 8)
+    for request in requests:
+        assert request["model"] == preset.default_model
+        assert {"max_tokens", "max_completion_tokens"} & request.keys() == {token_field}
+        assert {key: request[key] for key in effort} == effort
+    if sends_temperature:
+        assert plan_request["temperature"] == 0.3
+    else:
+        assert "temperature" not in plan_request
+    assert "temperature" not in probe_request
+
+
+@pytest.mark.parametrize("preset_id", ["openrouter", "meta", "ollama"])
+@pytest.mark.asyncio
+async def test_messages_compatibility_uses_provider_specific_authentication(preset_id):
+    preset = PRESETS_BY_ID[preset_id]
+
+    def handle(request):
+        assert str(request.url) == f"{preset.base_url}/messages"
+        assert request.headers["anthropic-version"] == "2023-06-01"
+        assert request.headers.get("Authorization") == ("Bearer example" if preset.requires_api_key else None)
+        body = json.loads(request.content)
+        assert body["max_tokens"] == (512 if preset.requires_api_key else 8)
+        if preset.requires_api_key:
+            assert body["output_config"] == {"effort": "low"}
+        return httpx.Response(200, json={})
+
+    probe = await model.test_provider_connection(
+        base_url=f"{preset.base_url}/chat/completions",
+        model=preset.default_model,
+        api_key="example" if preset.requires_api_key else "",
+        protocol="anthropic",
+        transport=httpx.MockTransport(handle),
+    )
+    assert probe["ok"]
+
+
+def test_protocol_mismatch_is_rejected_for_a_builtin_endpoint():
+    with pytest.raises(ValueError, match="Choose the anthropic protocol"):
+        model.configured_provider("https://api.anthropic.com/v1", "claude-sonnet-5-5", "")

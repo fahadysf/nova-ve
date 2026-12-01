@@ -44,8 +44,8 @@ const baseData: LabAutomationData = {
       label: 'OpenRouter',
       description: 'Unified gateway',
       base_url: 'https://openrouter.ai/api/v1',
-      default_model: 'anthropic/claude-sonnet-4',
-      suggested_models: ['anthropic/claude-sonnet-4', 'openai/gpt-4.1-mini'],
+      default_model: 'anthropic/claude-sonnet-5.5',
+      suggested_models: ['anthropic/claude-sonnet-5.5', 'openai/gpt-6.2-sol'],
       protocol: 'openai_compat',
       requires_api_key: true,
       api_key_placeholder: 'sk-or-v1-...'
@@ -55,8 +55,10 @@ const baseData: LabAutomationData = {
       label: 'Anthropic (Claude)',
       description: 'Direct Anthropic API',
       base_url: 'https://api.anthropic.com/v1',
-      default_model: 'claude-sonnet-4-20250514',
-      suggested_models: ['claude-sonnet-4-20250514'],
+      default_model: 'claude-sonnet-5-5',
+      suggested_models: ['claude-sonnet-5-5'],
+      manages_temperature: true,
+      supported_protocols: ['anthropic'],
       protocol: 'anthropic',
       requires_api_key: true,
       api_key_placeholder: 'sk-ant-...'
@@ -83,15 +85,18 @@ describe('LabAutomationSettings', () => {
     render(LabAutomationSettings, { props: { data: baseData } });
 
     expect(screen.getByTestId('vault-security-note').textContent).toContain('nova-ve');
+    expect((screen.getByTestId('assistant-model') as HTMLInputElement).value).toBe('anthropic/claude-sonnet-4');
 
     await fireEvent.click(screen.getByTestId('provider-preset-anthropic'));
     expect((screen.getByTestId('assistant-base-url') as HTMLInputElement).value).toBe(
       'https://api.anthropic.com/v1'
     );
     expect((screen.getByTestId('assistant-model') as HTMLInputElement).value).toBe(
-      'claude-sonnet-4-20250514'
+      'claude-sonnet-5-5'
     );
     expect((screen.getByTestId('assistant-protocol') as HTMLSelectElement).value).toBe('anthropic');
+    expect((screen.getByTestId('assistant-temperature') as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByTestId('assistant-protocol') as HTMLSelectElement).options[0].disabled).toBe(true);
 
     await fireEvent.click(screen.getByTestId('assistant-enabled-toggle'));
     await fireEvent.input(screen.getByTestId('assistant-api-key-input'), {
@@ -109,12 +114,13 @@ describe('LabAutomationSettings', () => {
             assistant_provider: 'anthropic',
             assistant_protocol: 'anthropic',
             assistant_base_url: 'https://api.anthropic.com/v1',
-            assistant_model: 'claude-sonnet-4-20250514',
+            assistant_model: 'claude-sonnet-5-5',
             assistant_api_key: 'sk-ant-secret-key-1234'
           })
         })
       );
     });
+    expect(apiRequestMock.mock.calls[0][1].body).not.toHaveProperty('assistant_temperature');
     expect((screen.getByTestId('assistant-api-key-input') as HTMLInputElement).value).toBe('');
   });
 
