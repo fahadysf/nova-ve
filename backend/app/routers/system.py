@@ -16,6 +16,7 @@ from app.services.cloud_inventory_service import list_nat_clouds
 from app.services.bridge_cloud_service import list_bridge_clouds
 from app.services.shared_network_service import list_shared_networks
 from app.services import audit_service, iourc_service, qemu_versions, secret_vault
+from app.services import lab_assistant as lab_assistant_service
 from app.services import lab_assistant_model, lab_assistant_providers
 from app.services.api_tokens import token_policy
 from app.services.node_runtime_service import NodeRuntimeService
@@ -134,7 +135,7 @@ def _validate_assistant_url(value) -> str:
 
 
 def _validate_override(key: str, value) -> object:
-    if key in {"MCP_ENABLED", "LAB_ASSISTANT_ENABLED"}:
+    if key in {"MCP_ENABLED", "LAB_ASSISTANT_ENABLED", "LAB_ASSISTANT_TOOLS_ENABLED"}:
         return bool(value)
     if key == "MCP_ALLOWED_ROLES":
         return _validate_mcp_roles(value)
@@ -171,6 +172,11 @@ def _validate_override(key: str, value) -> object:
         ivalue = int(value)
         if ivalue != -1 and not 1000 <= ivalue <= 10_000_000:
             raise ValueError("LAB_ASSISTANT_DAILY_LIMIT must be between 1000 and 10000000 (or -1 for unlimited).")
+        return ivalue
+    if key == "LAB_ASSISTANT_MAX_TOOL_CALLS":
+        ivalue = int(value)
+        if not 1 <= ivalue <= 100:
+            raise ValueError("LAB_ASSISTANT_MAX_TOOL_CALLS must be between 1 and 100.")
         return ivalue
     if key == "DISCOVERY_CADENCE_SECONDS":
         ivalue = int(value)
@@ -409,6 +415,8 @@ async def get_settings_route(
             "assistant_temperature": float(getattr(settings, "LAB_ASSISTANT_TEMPERATURE", 0.2)),
             "assistant_max_tokens": int(getattr(settings, "LAB_ASSISTANT_MAX_TOKENS", 6144)),
             "assistant_daily_limit": int(getattr(settings, "LAB_ASSISTANT_DAILY_LIMIT", 100_000)),
+            "assistant_tools_enabled": bool(getattr(settings, "LAB_ASSISTANT_TOOLS_ENABLED", True)),
+            "assistant_max_tool_calls": int(getattr(settings, "LAB_ASSISTANT_MAX_TOOL_CALLS", 24)),
             "assistant_api_key_configured": api_key_source != "none",
             "assistant_api_key_source": api_key_source,
             "assistant_api_key_hint": api_key_hint,
@@ -570,6 +578,8 @@ class LabAutomationUpdateBody(BaseModel):
     assistant_temperature: float | None = None
     assistant_max_tokens: int | None = None
     assistant_daily_limit: int | None = None
+    assistant_tools_enabled: bool | None = None
+    assistant_max_tool_calls: int | None = None
     assistant_api_key: str | None = None
     clear_api_key: bool = False
 
@@ -594,6 +604,8 @@ _LAB_AUTOMATION_FIELD_MAP = {
     "assistant_temperature": "LAB_ASSISTANT_TEMPERATURE",
     "assistant_max_tokens": "LAB_ASSISTANT_MAX_TOKENS",
     "assistant_daily_limit": "LAB_ASSISTANT_DAILY_LIMIT",
+    "assistant_tools_enabled": "LAB_ASSISTANT_TOOLS_ENABLED",
+    "assistant_max_tool_calls": "LAB_ASSISTANT_MAX_TOOL_CALLS",
 }
 
 
@@ -704,6 +716,7 @@ async def put_lab_automation_settings(
     # Apply live immediately — MCP and LabAssistantService read get_settings() per request.
     if hasattr(get_settings, "cache_clear"):
         get_settings.cache_clear()
+    lab_assistant_service.lab_assistant.forget_tools_unsupported()
 
     changes: dict[str, object] = {
         key: {"from": previous.get(key), "to": value}
@@ -751,6 +764,7 @@ async def test_lab_automation_connection(
 ):
     """Probe the configured (or draft) AI provider endpoint and credentials (#507)."""
     settings = get_settings()
+    lab_assistant_service.lab_assistant.forget_tools_unsupported()
     payload = body or LabAutomationTestBody()
 
     provider_id = (

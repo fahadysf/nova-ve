@@ -70,7 +70,9 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | --- | --- |
 | `whoami`, `host_capacity` | See authorization and quotas, or administrator-only controller capacity. |
 | `list_labs`, `get_lab` | Discover visible lab paths and read their topology. |
+| `get_node` | Read one node's settings, observed state, resource use and what each interface connects to. Needs `labs:read`. |
 | `list_templates`, `list_network_types`, `get_node_interfaces` | Discover usable appliances and network types and inspect specific interface indexes. |
+| `api_get` | Read an allowed nova-ve `GET` endpoint as the caller, as JSON with secret-looking fields blanked. Needs `labs:read`. See [Read other endpoints](#read-other-endpoints-with-api_get). |
 | `get_lab_events` | Read bounded event cursors. On an event gap, retrieve a fresh snapshot. |
 | `validate_lab_build`, `build_lab` | Validate and create a complete lab through the same operation as `POST /api/labs/build`. |
 | `set_lab_layout`, `rename_node`, `add_node`, `connect`, `disconnect` | Edit positions, rename a node, place a template node or change wiring. |
@@ -79,9 +81,51 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | `start_nodes`, `stop_nodes`, `wait_for_node` | Operate and observe the selected lab. |
 | `request_node_wipe`, `get_wipe_approval`, `wipe_nodes` | Request, check and apply a human-approved wipe. |
 | `get_node_logs`, `read_console_capture` | Read bounded logs or an existing console snippet capture. |
+| `list_recordings`, `read_recording` | List a lab's console session recordings (optionally for one node) and read a page of a recording's text with ANSI and control characters removed. Needs `console:config`. |
+| `list_console_runs` | List a lab's console snippet runs, newest first, with status, reason and capture names. Needs `console:config`. |
 | `get_headless_console`, `export_running_config`, `run_readonly_snippet` | Check console support, export running config or run an allowed read-only snippet. |
 | `request_console_config`, `get_console_approval`, `apply_console_config` | Review and apply a versioned template configuration snippet. |
 | `capture_interface` | Collect a bounded PCAP on a supported running interface. |
+
+## Inspect a node, its consoles and run history
+
+These read-only tools return bounded pages of structured data. Lists are newest first and take `offset` and `limit` (default 30, at most 100). A result with a `next_offset` has more.
+
+| Tool | Scope | Input | Result |
+| --- | --- | --- | --- |
+| `get_node` | `labs:read` | `lab`, `node_id` | `id`, `name`, `type`, `template`, `image`, `cpu`, `ram`, `ethernet`, `console`, `second_console`, `delay`, `icon`, `startup_config` (whether one is saved, not its text), `status`, `runtime_state`, optional `resources` (CPU, RAM and disk use), and `interfaces`. Each interface has `index`, `name`, `link_id` and `peer`: the node (`node_id`, `node`, `interface_index`) or network (`network_id`, `network`) at the other end, or `null` if unwired. |
+| `list_recordings` | `console:config` | `lab`, optional `node_id`, `offset`, `limit` | `recordings`, each with `id`, `node_id`, `node_name`, `console`, `started_at`, `stopped_at`, `duration`, `log_size` and `in_progress`; and `next_offset`. |
+| `read_recording` | `console:config` | `lab`, `recording_id` from `list_recordings`, `offset` (default 0), `limit` (default 8000, at most 20000) | `text` with ANSI sequences and control characters removed, `offset`, `next_offset`, `total_chars` and `truncated`. It reads the most recent 512 KiB of the recording's log. |
+| `list_console_runs` | `console:config` | `lab`, optional `node_id`, `offset`, `limit` | `runs`, each with `id`, `node_id`, `node_name`, `snippet_id`, `status`, `reason`, `started_at`, `finished_at` and `captures` (capture names for `read_console_capture`); and `next_offset`. |
+
+A read of a lab or node outside the token's grant fails the same way as the REST route it uses.
+
+## Read other endpoints with `api_get`
+
+When no dedicated tool returns a fact, `api_get` reads an existing `GET` route as the caller. It needs `labs:read`, and the route's own scope and folder checks still apply. It takes:
+
+- `path`: an API path that starts with `/api/`, at most 512 characters, with no query string, fragment, escapes, control characters, empty segments or `.` and `..` segments;
+- `query` (optional): up to 20 string parameters. Keys are up to 64 characters of letters, digits and `_ . - [ ]`. Values are up to 512 visible characters.
+
+The result is `{ "path": ..., "data": ... }`.
+
+| Allowed | Refused |
+| --- | --- |
+| A route a personal access token may call with `GET`, resolved from the path before the call. | Any other route, with `route_not_permitted` (403). |
+| JSON responses. | A response that is not a JSON object, with `unsupported_content` (415). |
+
+Even for token-readable routes, `api_get` refuses:
+
+- account, sign-in, user, system settings, IOU license and system log routes (`/api/account`, `/api/auth`, `/api/users`, `/api/system/settings`, `/api/system/iourc`, `/api/system/logs`);
+- downloads and bulk artifacts: recording `cast` files, snippet capture files, IOL snapshots and any `export` or `capture` route;
+- console and session launchers such as `console`, `telnet`, `rdp`, `html5`, `external-console` and `qemu-preview`;
+- the approval queues, for example `/api/labs/_/wipe-approvals`, because an approval is reviewed by a person;
+- older `GET` routes that change something, such as starting, stopping or wiping a node, so a read can never act on the lab;
+- responses that are not JSON or never end: icon files, raw recording logs (use `read_recording`) and log requests with `follow`.
+
+The set of readable routes is fixed in the test suite, so a new readable route needs a deliberate review before `api_get` can reach it.
+
+Before a result is returned, the value under every key whose words name a credential (for example `password`, `pwd`, `secret`, `token`, `api key`, `private key`, `pre-shared key`, `psk`, `community`, `authorization`, `cookie` or `credential`) is replaced with `[redacted]`, and so is the `value` of a `key`/`value` pair whose key names one. Keys are split into words, so `passive` or `bypass_cache` stay readable. Redaction goes by key name only. Secrets inside free text, such as a saved configuration or a log, are not removed.
 
 ## Review edits to an existing lab
 
@@ -139,11 +183,11 @@ A `labs:read` token can receive lab change cursors over `/ws/labs/{lab_path}?las
 
 ## Canvas assistant
 
-The assistant is an independent opt-in in **System → Settings** under **MCP & AI Lab Assistant**. Choose a built-in provider preset (OpenRouter, Anthropic/Claude, OpenAI, Google Gemini, Meta Muse, Ollama) or a custom endpoint, supply an API key, and optionally customize the base URL, model, protocol, temperature, max output tokens, and per-user daily token budget (default 100,000). API keys saved from the UI are encrypted at rest in an account-bound secret vault (`0700`/`0600`, owned by the `nova-ve` service user) and never written to settings files or logs. Environment variables (`LAB_ASSISTANT_BASE_URL`, `LAB_ASSISTANT_MODEL`, `LAB_ASSISTANT_API_KEY`, `LAB_ASSISTANT_DAILY_LIMIT`) remain supported as fallbacks. Changes saved in the MCP & AI Lab Assistant section take effect immediately without restarting the backend.
+The assistant is an independent opt-in in **System → Settings** under **MCP & AI Lab Assistant**. Choose a built-in provider preset (OpenRouter, Anthropic/Claude, OpenAI, Google Gemini, Meta Muse, Ollama) or a custom endpoint, supply an API key, and optionally customize the base URL, model, protocol, temperature, max output tokens, and per-user daily token budget (default 100,000). API keys saved from the UI are encrypted at rest in an account-bound secret vault (`0700`/`0600`, owned by the `nova-ve` service user) and never written to settings files or logs. Environment variables (`LAB_ASSISTANT_BASE_URL`, `LAB_ASSISTANT_MODEL`, `LAB_ASSISTANT_API_KEY`, `LAB_ASSISTANT_DAILY_LIMIT`) remain supported as fallbacks. Changes saved in the MCP & AI Lab Assistant section take effect immediately without restarting the backend. The same section holds **Let the assistant use tools** and **Maximum tool calls per answer** (1 to 100, default 24).
 
-To update an existing model, select its provider preset again or choose a model from the suggestions, then use **Test connection** and save. Selecting a preset fills in its current endpoint and default model. When the provider origin changes, enter its API key or clear the stored key before saving. Set an environment API key together with its base URL so the key can be used only for that origin. The Meta Muse preset uses the Meta Model API and requires a key for that API. For Ollama, install the selected model on the Ollama server first (for example, `ollama pull qwen3.5:9b`). The temperature field is disabled for models that use provider-managed sampling.
+To update an existing model, select its provider preset again or choose a model from the suggestions, then use **Test connection** and save. The test also reports whether the model accepts tool calls. Selecting a preset fills in its current endpoint and default model. When the provider origin changes, enter its API key or clear the stored key before saving. Set an environment API key together with its base URL so the key can be used only for that origin. The Meta Muse preset uses the Meta Model API and requires a key for that API. For Ollama, install the selected model on the Ollama server first (for example, `ollama pull qwen3.5:9b`). The temperature field is disabled for models that use provider-managed sampling.
 
-Open **Assistant** beside the canvas. A request can include your message, recent conversation context, installed template information and a bounded summary of the selected lab. Inspect a validated new-lab proposal or a position change for the current lab as text and on the canvas. Revise the proposal through the conversation, discard it, or apply it. Apply uses the stored plan without another model request.
+Open **Assistant** beside the canvas. The assistant reads the lab through the read-only tools in this reference, using short-lived credentials that act as the signed-in user and end with the answer, and shows one activity step for each tool call. It can read nodes, logs, console recordings and snippet run history, and draft proposals. It cannot change a lab, run console commands, or start and stop nodes. See [The lab assistant](../user-guides/lab-assistant.md) for what it can do, what is sent to the model provider, limits and the Stop button. A request can include your message, recent conversation context, installed template information, a bounded summary of the selected lab and the results of its tool calls. Inspect a validated new-lab proposal or a position change for the current lab as text and on the canvas. Revise the proposal through the conversation, discard it, or apply it. Apply uses the stored plan without another model request.
 
 Plans carry the existing lab's identity and revision. For structural proposals, the canvas overlay and text review show affected additions, removals and connections. If the lab changes during review, revise the proposal against the latest revision and inspect its diff before applying. The review reports when a running device or an existing host resource requires a separate step.
 

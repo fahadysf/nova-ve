@@ -18,7 +18,10 @@
 -->
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import { CircleStop, LoaderCircle, LocateFixed, RefreshCw, Trash2, X } from 'lucide-svelte';
+  import {
+    CircleStop, Eye, LoaderCircle, LocateFixed, RefreshCw, Trash2, TriangleAlert, X
+  } from 'lucide-svelte';
+  import AssistantActivity from './AssistantActivity.svelte';
   import {
     applyAssistantPlan,
     cancelAssistantTurn,
@@ -37,19 +40,25 @@
     loadAssistantPlan,
     loadAssistantTurn,
     loadLabAssistantStatus,
+    noticeFromEvent,
     planIsApplicable,
     planSecondsLeft,
     readStoredConversation,
     refreshAssistantPlan,
     startAssistantTurn,
+    stepFromEvent,
     storeConversation,
     subscribeAssistantTurn,
+    upsertStep,
+    READ_ONLY_HINT,
     type AssistantApplyResult,
     type AssistantConversation,
     type AssistantMessage,
+    type AssistantNotice,
     type AssistantPlan,
     type AssistantProgress,
     type AssistantStatus,
+    type AssistantStep,
     type AssistantTurn,
     type AssistantTurnEvent,
     type AssistantUsage
@@ -107,6 +116,9 @@
   let applied: AssistantApplyResult | null = null;
   let refreshing = false;
   let now = Date.now();
+  // What the tool-using assistant did this turn, and what it wants the user to know.
+  let steps: AssistantStep[] = [];
+  let notices: AssistantNotice[] = [];
 
   let expiryTimer: ReturnType<typeof setInterval> | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -121,6 +133,8 @@
   // Someone edited the open lab after a plan for it was reviewed.
   $: revisionStale = planOutlivedRevision(plan, labRevision);
   $: planUsable = planIsApplicable(plan, now) && !revisionStale && !applying && !applied;
+  // The activity sits under the request it answers, not under the reply.
+  $: lastUserIndex = messages.map((message) => message.role).lastIndexOf('user');
   $: blockedText = status && !status.can_send ? describeBlockedReason(status.blocked_reason) : '';
 
   function messageOf(failure: unknown, fallback: string): string {
@@ -183,6 +197,8 @@
 
   function adoptTurn(snapshot: AssistantTurn) {
     turn = snapshot;
+    // Only a snapshot that carries the steps may rebuild the timeline.
+    if (Array.isArray(snapshot.steps)) steps = snapshot.steps;
     if (snapshot.status !== 'running') {
       progress = null;
       stopFollowing();
@@ -216,6 +232,8 @@
     turn = { id: turnId, conversation_id: conversation?.id ?? '', status: 'running', reason: null, message: null,
       reply: null, plan_id: null, design_error: null, usage: null, created_at: null, finished_at: null };
     progress = null;
+    steps = [];
+    notices = [];
     restorePolls = 0;
     unsubscribe = subscribeAssistantTurn(turnId, { onEvent: handleEvent, onClosed: handleClosed });
   }
@@ -253,12 +271,27 @@
         void scrollLog();
         break;
       }
+      case 'step': {
+        const step = stepFromEvent(data);
+        if (step) {
+          steps = upsertStep(steps, step);
+          void scrollLog();
+        }
+        break;
+      }
+      case 'notice': {
+        const notice = noticeFromEvent(data);
+        if (notice && !notices.some((entry) => entry.reason === notice.reason && entry.message === notice.message)) {
+          notices = [...notices, notice];
+        }
+        break;
+      }
       case 'usage':
         if (data && typeof data === 'object' && 'today' in data) usage = (data as { today: AssistantUsage }).today;
         break;
       case 'done':
         if (turn) {
-          adoptTurn({ ...turn, status: (data as { status: AssistantTurn['status'] }).status,
+          adoptTurn({ ...turn, steps, status: (data as { status: AssistantTurn['status'] }).status,
             reason: (data as { reason?: string }).reason ?? null, message: (data as { message?: string }).message ?? null });
         }
         break;
@@ -325,7 +358,8 @@
       const started = await startAssistantTurn({
         message: text,
         conversation_id: conversation?.id ?? readStoredConversation(window.sessionStorage, labId),
-        lab: labId
+        lab: labId,
+        mode: 'observe'
       });
       if (destroyed) return;
       draft = '';
@@ -485,6 +519,8 @@
   function startOver() {
     conversation = null;
     messages = [];
+    steps = [];
+    notices = [];
     adoptPlan(null);
     applied = null;
     error = '';
@@ -534,6 +570,20 @@
       <p class="truncate text-[11px] text-gray-400" data-testid="assistant-context">
         {#if labId}{labName || labId}{:else}Labs index{/if}
       </p>
+      {#if status?.tools?.enabled}
+        <!-- Focusable so the explanation is reachable without a pointer. -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <span
+          tabindex="0"
+          role="note"
+          title={READ_ONLY_HINT}
+          aria-label={`Read-only mode. ${READ_ONLY_HINT}`}
+          class="mt-1 inline-flex items-center gap-1 rounded-full border border-gray-700 bg-gray-950 px-2 py-0.5 text-[10px] font-medium text-gray-300 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+          data-testid="assistant-mode-chip"
+        >
+          <Eye class="h-3 w-3" aria-hidden="true" />Read-only
+        </span>
+      {/if}
     </div>
     <button type="button" class={buttonClass} aria-label="Close the lab assistant" title="Close" on:click={requestClose} data-testid="assistant-close">
       <X class="h-4 w-4" aria-hidden="true" />
@@ -575,13 +625,27 @@
           Describe the lab you need. The assistant proposes a design; you review every node, network and link before anything is created.
         </p>
       {/if}
-      {#each messages as message (message.id)}
+      {#each messages as message, index (message.id)}
         <div class={`flex flex-col ${message.role === 'user' ? 'items-end' : 'items-start'}`} data-testid="assistant-message" data-role={message.role}>
+          {#if message.role === 'assistant'}
+            <!-- Above the reply, like the live turn: the activity answers the request. The live
+                 turn's steps (with details) win; earlier replies carry compact ones. -->
+            {@const current = lastUserIndex >= 0 && index === lastUserIndex + 1}
+            {@const shown = current && steps.length ? steps : (message.steps ?? [])}
+            {#if shown.length}
+              <div class="mb-1 flex w-full">
+                <AssistantActivity steps={shown} turnRunning={current && running} />
+              </div>
+            {/if}
+          {/if}
           <div class={`max-w-[92%] whitespace-pre-wrap break-words rounded-lg px-3 py-2 text-xs leading-relaxed ${
             message.role === 'user' ? 'bg-blue-500/15 text-gray-100' : 'bg-gray-800 text-gray-100'
           }`}>{message.text}</div>
           {#if message.role === 'user' && message.at}
             <span class="mt-0.5 text-[10px] text-gray-500">{formatTime(message.at)}</span>
+          {/if}
+          {#if message.role === 'user' && index === lastUserIndex && steps.length && !messages[index + 1]}
+            <AssistantActivity {steps} turnRunning={running} />
           {/if}
           {#if message.design_error}
             <div role="note" class="mt-1 max-w-[92%] rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-100" data-testid="assistant-design-error">
@@ -592,14 +656,25 @@
         </div>
       {/each}
 
+      {#if lastUserIndex === -1 && steps.length}
+        <AssistantActivity {steps} turnRunning={running} />
+      {/if}
+
+      {#each notices as notice (notice.reason + notice.message)}
+        <div role="status" class="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-100" data-testid="assistant-notice" data-reason={notice.reason}>
+          <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span class="min-w-0 break-words">{notice.message}</span>
+        </div>
+      {/each}
+
       {#if running}
         <div role="status" class="flex items-center gap-2 text-xs text-blue-300" data-testid="assistant-progress">
           <LoaderCircle class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
           <span>
             {#if progress}
-              {cancelling ? 'Cancelling…' : `Thinking… ${progress.received_chars.toLocaleString('en-US')} characters received`}
+              {cancelling ? 'Stopping…' : `Thinking… ${progress.received_chars.toLocaleString('en-US')} characters received`}
             {:else}
-              {cancelling ? 'Cancelling…' : 'Waiting for the model…'}
+              {cancelling ? 'Stopping…' : 'Waiting for the model…'}
             {/if}
           </span>
         </div>
@@ -734,9 +809,10 @@
             <button type="button" class={buttonClass} on:click={startOver} data-testid="assistant-new">New conversation</button>
           {/if}
           {#if running}
-            <button type="button" class="inline-flex items-center gap-1.5 rounded-md border border-red-500/40 px-2 py-1 text-xs text-red-200 hover:bg-red-500/15 disabled:opacity-40"
+            <button type="button" class="inline-flex items-center gap-1.5 rounded-md border border-red-500/60 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-100 hover:bg-red-500/25 disabled:opacity-40"
+              aria-label="Stop the assistant" title="Stop this answer"
               on:click={cancel} disabled={cancelling} data-testid="assistant-cancel">
-              <CircleStop class="h-3.5 w-3.5" aria-hidden="true" />{cancelling ? 'Cancelling…' : 'Cancel'}
+              <CircleStop class="h-3.5 w-3.5" aria-hidden="true" />{cancelling ? 'Stopping…' : 'Stop'}
             </button>
           {:else}
             <button type="submit" class={primaryButtonClass} disabled={!canSend} data-testid="assistant-send">Send</button>

@@ -94,6 +94,7 @@ nav:
       - Lab lifecycle: user-guides/lab-lifecycle.md
       - Dynamips nodes: user-guides/dynamips-nodes.md
       - Appearance themes: user-guides/appearance.md
+      - The lab assistant: user-guides/lab-assistant.md
   - Importing from EVE-NG:
       - importing-eveng/index.md
       - Overview: importing-eveng/overview.md

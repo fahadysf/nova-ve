@@ -17,6 +17,7 @@ import type {
   AssistantLayoutPlan,
   AssistantPlan,
   AssistantStatus,
+  AssistantStep,
   AssistantTurn,
   AssistantUsage
 } from '$lib/services/labAssistant';
@@ -41,6 +42,18 @@ export function status(overrides: Partial<AssistantStatus> = {}): AssistantStatu
     can_send: true,
     blocked_reason: null,
     target: { kind: 'lab', path: '/' + LAB, name: 'Existing', revision: 3 },
+    ...overrides
+  };
+}
+
+export function step(overrides: Partial<AssistantStep> = {}): AssistantStep {
+  return {
+    id: 'step-1',
+    tool: 'get_node',
+    label: 'Read node R1',
+    status: 'running',
+    summary: null,
+    detail: { args: { lab: LAB, node_id: 1 }, result_preview: null },
     ...overrides
   };
 }

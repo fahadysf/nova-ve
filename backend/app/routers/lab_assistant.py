@@ -11,7 +11,7 @@ Request bodies never carry a model endpoint, a design or positions to apply.
 The endpoint comes from server settings only, and an apply names a plan by id.
 """
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -39,6 +39,7 @@ class TurnRequest(BaseModel):
     message: str = Field(min_length=1, max_length=model.MAX_REQUEST_CHARS * 10)
     conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
     lab: str | None = Field(default=None, max_length=1024)
+    mode: Literal["observe"] = "observe"
 
 
 def _credential(request: Request) -> Any:
@@ -80,10 +81,11 @@ async def start_turn(
     request: Request,
     current_user: UserRead = Depends(get_current_user),
 ):
-    """Ask the configured model once. Progress and the result arrive on the turn's event stream; planning never changes a lab."""
+    """Ask the configured model. It may read the lab through read-only tools first (observe mode). Progress, tool steps and the result arrive on the turn's event stream; planning never changes a lab."""
     try:
         data = await lab_assistant.start_turn(
-            current_user, body.message, conversation_id=body.conversation_id or None, lab=body.lab, credential=_credential(request)
+            current_user, body.message, conversation_id=body.conversation_id or None, lab=body.lab, credential=_credential(request),
+            mode=body.mode, app=request.app,
         )
     except AssistantRefusal as exc:
         return _refusal(exc)

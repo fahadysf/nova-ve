@@ -166,4 +166,103 @@ describe('LabAutomationSettings', () => {
       });
     });
   });
+
+  describe('tool use', () => {
+    const okResult = {
+      ok: true,
+      status: 200,
+      latency_ms: 40,
+      message: 'Connected.',
+      provider_url: 'https://openrouter.ai/api/v1/chat/completions',
+      model: 'anthropic/claude-sonnet-4'
+    };
+
+    it('saves the tools switch and the call limit with the other assistant settings', async () => {
+      apiRequestMock.mockResolvedValue({ code: 200, status: 'success', data: {} });
+      render(LabAutomationSettings, {
+        props: { data: { ...baseData, assistant_tools_enabled: true, assistant_max_tool_calls: 24 } }
+      });
+
+      const toggle = screen.getByLabelText('Let the assistant use tools') as HTMLInputElement;
+      expect(toggle.checked).toBe(true);
+      expect((screen.getByTestId('assistant-max-tool-calls') as HTMLInputElement).value).toBe('24');
+
+      await fireEvent.click(toggle);
+      expect((screen.getByTestId('assistant-max-tool-calls') as HTMLInputElement).disabled).toBe(true);
+      await fireEvent.click(toggle);
+      await fireEvent.input(screen.getByTestId('assistant-max-tool-calls'), { target: { value: '40' } });
+      await fireEvent.click(screen.getByTestId('lab-automation-save'));
+
+      await waitFor(() => {
+        expect(apiRequestMock).toHaveBeenCalledWith(
+          '/system/settings/lab-automation',
+          expect.objectContaining({
+            method: 'PUT',
+            body: expect.objectContaining({ assistant_tools_enabled: true, assistant_max_tool_calls: 40 })
+          })
+        );
+      });
+    });
+
+    it('saves the tools switch off', async () => {
+      apiRequestMock.mockResolvedValue({ code: 200, status: 'success', data: {} });
+      render(LabAutomationSettings, { props: { data: baseData } });
+      // A server that does not report the settings yet means the defaults: on, 24.
+      expect((screen.getByTestId('assistant-tools-enabled') as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId('assistant-max-tool-calls') as HTMLInputElement).value).toBe('24');
+      await fireEvent.click(screen.getByTestId('assistant-tools-enabled'));
+      await fireEvent.click(screen.getByTestId('lab-automation-save'));
+      await waitFor(() => {
+        expect(apiRequestMock.mock.calls[0][1].body).toMatchObject({
+          assistant_tools_enabled: false,
+          assistant_max_tool_calls: 24
+        });
+      });
+    });
+
+    it.each(['0', '101', '2.5', ''])('refuses to save %j tool calls', async (value) => {
+      render(LabAutomationSettings, { props: { data: baseData } });
+      const input = screen.getByTestId('assistant-max-tool-calls');
+      await fireEvent.input(input, { target: { value } });
+
+      expect(screen.getByTestId('assistant-max-tool-calls-error').textContent).toContain('1 to 100');
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+      const save = screen.getByTestId('lab-automation-save') as HTMLButtonElement;
+      expect(save.disabled).toBe(true);
+      await fireEvent.submit(save.closest('form') as HTMLFormElement);
+      expect(apiRequestMock).not.toHaveBeenCalled();
+    });
+
+    it.each(['1', '100'])('accepts %s tool calls', async (value) => {
+      render(LabAutomationSettings, { props: { data: baseData } });
+      await fireEvent.input(screen.getByTestId('assistant-max-tool-calls'), { target: { value } });
+      expect(screen.queryByTestId('assistant-max-tool-calls-error')).toBeNull();
+      expect((screen.getByTestId('lab-automation-save') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    it.each([
+      [true, 'supported'],
+      [false, 'not supported'],
+      [null, 'unknown'],
+      [undefined, 'unknown']
+    ])('shows tool calling as %s after a connection test', async (supports, word) => {
+      apiRequestMock.mockResolvedValue({
+        code: 200,
+        status: 'success',
+        data: supports === undefined ? okResult : { ...okResult, supports_tools: supports }
+      });
+      render(LabAutomationSettings, { props: { data: baseData } });
+      await fireEvent.click(screen.getByTestId('assistant-test-btn'));
+
+      const line = await screen.findByTestId('assistant-tool-support');
+      expect(line.textContent?.trim()).toBe(`Tool calling: ${word}`);
+      if (supports === false) {
+        expect(screen.getByTestId('assistant-tool-support-help').textContent).toContain(
+          'This model will answer from lab data only.'
+        );
+      } else {
+        expect(screen.queryByTestId('assistant-tool-support-help')).toBeNull();
+      }
+    });
+  });
 });

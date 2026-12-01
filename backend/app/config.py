@@ -118,6 +118,9 @@ class Settings(BaseSettings):
     LAB_ASSISTANT_TEMPERATURE: float = 0.2
     LAB_ASSISTANT_MAX_TOKENS: int = 6144
     LAB_ASSISTANT_DAILY_LIMIT: int = 100_000
+    # Tool-using assistant (#560): read the lab through the MCP operations.
+    LAB_ASSISTANT_TOOLS_ENABLED: bool = True
+    LAB_ASSISTANT_MAX_TOOL_CALLS: int = 24
 
     # QEMU / System
     QEMU_BINARY: str = "/usr/bin/qemu-system-x86_64"
@@ -488,6 +491,8 @@ EDITABLE_SETTING_KEYS = (
     "LAB_ASSISTANT_TEMPERATURE",
     "LAB_ASSISTANT_MAX_TOKENS",
     "LAB_ASSISTANT_DAILY_LIMIT",
+    "LAB_ASSISTANT_TOOLS_ENABLED",
+    "LAB_ASSISTANT_MAX_TOOL_CALLS",
 )
 
 # Operational settings that require a backend restart to take effect (#265).
