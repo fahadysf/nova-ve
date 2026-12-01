@@ -1,2 +1,9 @@
 #!/bin/sh
-exec script -qfc "/bin/bash -li" /dev/null
+# busybox telnetd runs this script directly, with no login(1) step, so start
+# in the home directory here. Closing a console tab drops the connection and
+# the shell never reaches a normal exit, so write each command to the history
+# file as the prompt returns instead of at exit. histappend keeps a session
+# that does exit from overwriting what other open sessions wrote (#550).
+cd "${HOME:-/root}" 2>/dev/null || cd /
+export PROMPT_COMMAND="history -a${PROMPT_COMMAND:+; ${PROMPT_COMMAND}}"
+exec script -qfc "/bin/bash -O histappend -li" /dev/null
