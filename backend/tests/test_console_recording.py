@@ -154,6 +154,82 @@ async def test_proxy_records_only_between_start_and_stop(lab_file):
 
 
 @pytest.mark.asyncio
+async def test_relay_forwards_utf8_without_charset_negotiation(lab_file):
+    """#544: neither guacd (downstream) nor a QEMU serial guest (upstream)
+    negotiates CHARSET/BINARY. The relay must still forward UTF-8 guest
+    output intact instead of dying on the first non-ASCII byte."""
+    import socket as _socket
+    import threading as _threading
+    import time as _time
+
+    motd = (
+        b"Welcome to VyOS!\r\n\r\n   "
+        + "\u250c\u2500\u2500 \u2510\r\n".encode("utf-8")
+        + b"   . VyOS\r\n   "
+        + "\u2514 \u2500\u2500\u2518\r\n".encode("utf-8")
+    )
+
+    def serve_raw():
+        srv = _socket.socket()
+        srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        serve_raw.port = srv.getsockname()[1]
+        conn, _ = srv.accept()
+        conn.settimeout(10)
+        _time.sleep(0.3)
+        conn.sendall(motd)
+        _time.sleep(2.0)
+        conn.close()
+        srv.close()
+
+    thread = _threading.Thread(target=serve_raw, daemon=True)
+    thread.start()
+    for _ in range(50):
+        if getattr(serve_raw, "port", None):
+            break
+        await asyncio.sleep(0.05)
+
+    service = ConsoleRecordingService()
+    session = await service.start_session(
+        lab_id="lab-uuid-1",
+        lab_file=lab_file,
+        lab_name="Test Lab",
+        node_id=3,
+        node_name="r1",
+        target_host="127.0.0.1",
+        target_port=serve_raw.port,
+        username="admin",
+        listen_host="127.0.0.1",
+    )
+    assert session is not None
+
+    # Raw client negotiating like guacd: ECHO/TTYPE/NAWS/NEW_ENVIRON, no CHARSET.
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection("127.0.0.1", session.listen_port), timeout=5)
+    IAC, WONT, DO, WILL = 0xFF, 0xFE, 0xFD, 0xFB
+    writer.write(bytes([IAC, WONT, 1, IAC, DO, 1, IAC, WILL, 24, IAC, WILL, 31, IAC, WILL, 39]))
+    await writer.drain()
+
+    received = b""
+    want = ["\u250c".encode("utf-8"), "\u2518".encode("utf-8")]
+    try:
+        async with asyncio.timeout(8):
+            while not all(mark in received for mark in want):
+                chunk = await reader.read(4096)
+                if not chunk:
+                    break
+                received += chunk
+    except TimeoutError:
+        pass
+    assert "\u250c".encode("utf-8") in received, received
+    assert "\u2518".encode("utf-8") in received, received
+    assert not session._closed
+    writer.close()
+    await _wait_closed(session)
+
+
+@pytest.mark.asyncio
 async def test_start_session_disabled_returns_none(tmp_path, monkeypatch):
     monkeypatch.setenv("RECORDINGS_ENABLED", "false")
     monkeypatch.setenv("CONSOLE_SNIPPETS_ENABLED", "false")
