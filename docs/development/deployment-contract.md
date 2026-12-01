@@ -127,7 +127,7 @@ This is **not suitable for production** — provisioning writes the canonical fi
 - Python runtime for the backend is the host-native Ubuntu `26.04` `python3` toolchain
 - Node and npm are required only to build the static frontend assets during provisioning
 - Docker Engine and Compose are required for Docker node runtime plus Guacamole support services
-- `dnsmasq` and `nftables` are required for NAT-Cloud networks and for bridge subnets with DHCP
+- `dnsmasq-base` and `nftables` are required for NAT-Cloud networks and for bridge subnets with DHCP
 - The provisioning lane must not assume a separately packaged legacy Python version on Ubuntu `26.04`
 
 ## Runtime Tunables

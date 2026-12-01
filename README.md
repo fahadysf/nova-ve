@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/fahadysf/nova-ve/main/install.sh | 
 
 That single command:
 
-1. Installs git, Docker, PostgreSQL, Caddy, Node.js, Python 3 + venv, `dnsmasq`, `nftables`, build tooling, and other OS deps.
+1. Installs git, Docker, PostgreSQL, Caddy, Node.js, Python 3 + venv, `dnsmasq-base`, `nftables`, build tooling, and other OS deps.
 2. Creates/reuses the dedicated `nova-ve` service user and clones this repo to `/var/lib/nova-ve/nova-ve-git` by default.
 3. Bootstraps the host PostgreSQL role/db (`nova` / `novadb`) and the dockerized Guacamole stack (`guacdb` / `guacd` / `guacamole`).
 4. Builds the FastAPI backend (Python venv + Alembic migrations + initial seed).

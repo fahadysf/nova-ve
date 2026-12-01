@@ -335,6 +335,82 @@ def test_provisioner_installs_required_runtime_packages():
     assert "iproute2 \\" in body
 
 
+def test_provisioner_installs_dnsmasq_base_without_system_service():
+    # Issue #511: the full ``dnsmasq`` package ships an enabled system-wide
+    # service that fails on port 53 (systemd-resolved holds it) and leaves the
+    # system degraded. The provisioner must install ``dnsmasq-base`` (binary
+    # without the service), matching deploy/scripts/install-agent.sh.
+    body = PROVISION_SH.read_text()
+    assert "  dnsmasq-base \\\n" in body
+    assert "  dnsmasq \\\n" not in body
+    assert "ensure_system_dnsmasq_quiet" in body
+    assert "dnsmasq-base" in (DEPLOY_SCRIPTS / "install-agent.sh").read_text()
+
+
+def _dnsmasq_quiet_script(tmp_path, state, dry_run=False):
+    body = PROVISION_SH.read_text()
+    start = body.index("ensure_system_dnsmasq_quiet() {")
+    function = body[start : body.index("\n}\n", start) + 3]
+    calls = tmp_path / "calls"
+    state_file = tmp_path / "state"
+    state_file.write_text(state)
+    return (
+        f'DRY_RUN={1 if dry_run else 0}\n'
+        f'CALLS="{calls}"\nSTATE="{state_file}"\n'
+        'systemctl() {\n'
+        '  echo "$@" >> "$CALLS"\n'
+        '  if [[ "$1" == "is-active" && "$(cat "$STATE")" == "active" ]]; then return 0; fi\n'
+        '  if [[ "$1" == "is-failed" && "$(cat "$STATE")" == "failed" ]]; then return 0; fi\n'
+        '  if [[ "$1" == "is-active" || "$1" == "is-failed" ]]; then return 3; fi\n'
+        '  return 0\n'
+        '}\n'
+        f'{function}\nensure_system_dnsmasq_quiet\n'
+    )
+
+
+@pytest.mark.parametrize("state", ["inactive", "absent"])
+def test_system_dnsmasq_quiet_leaves_nonfailed_unit_alone(tmp_path, state):
+    # #511: fresh installs (unit absent with dnsmasq-base, or inactive) need
+    # no action; the function must exit 0 without disabling anything.
+    script = _dnsmasq_quiet_script(tmp_path, state)
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls").read_text() if (tmp_path / "calls").exists() else ""
+    assert "disable" not in calls
+    assert "reset-failed" not in calls
+
+
+def test_system_dnsmasq_quiet_disables_failed_unit(tmp_path):
+    # #511: existing hosts with the full package have a failed unit; an
+    # upgrade must disable it and clear the failure state.
+    script = _dnsmasq_quiet_script(tmp_path, "failed")
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls").read_text()
+    assert "disable dnsmasq.service" in calls
+    assert "reset-failed dnsmasq.service" in calls
+    assert "failed" in result.stderr
+
+
+def test_system_dnsmasq_quiet_preserves_running_unit(tmp_path):
+    # #511: an operator-configured system dnsmasq that is running
+    # successfully must not be disabled.
+    script = _dnsmasq_quiet_script(tmp_path, "active")
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / "calls").read_text() if (tmp_path / "calls").exists() else ""
+    assert "disable" not in calls
+    assert "reset-failed" not in calls
+
+
+def test_system_dnsmasq_quiet_dry_run_does_nothing(tmp_path):
+    script = _dnsmasq_quiet_script(tmp_path, "failed", dry_run=True)
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "if dnsmasq.service is failed" in result.stdout
+    assert not (tmp_path / "calls").exists()
+
+
 def test_runner_prereqs_install_ubuntu_compose_package():
     # Issue #503: docker-compose-plugin comes from Docker's own apt repository,
     # which the script never adds, so apt-get aborted on stock Ubuntu 26.04.
