@@ -332,6 +332,7 @@ async def test_contended_lab_delete_preserves_state_and_can_retry(settings, monk
 
     monkeypatch.setattr(NodeRuntimeService, "stop_node", stop_fixture)
     monkeypatch.setattr(NodeRuntimeService, "wipe_node", stop_fixture)
+    monkeypatch.setattr(NodeRuntimeService, "remove_docker_volumes", lambda *_, **__: None)
     monkeypatch.setattr("app.services.lab_service._cleanup_lab_network_runtime", lambda *_: networks.append(True))
 
     held = threading.Event()
@@ -410,7 +411,15 @@ async def test_lab_delete_retries_a_failed_docker_removal(settings, monkeypatch,
     stale_runtime = service._runtime_record(LAB_ID, 1, include_stopped=True)
     remove_fails = True
 
+    volume_calls = []
+    volume_remove_fails = True
+
     def docker_fixture(args, **kwargs):
+        if args[3] == "volume":
+            volume_calls.append(args[4:])
+            if args[4] == "ls":
+                return subprocess.CompletedProcess(args, 0, "vol-a\nvol-b\n", "")
+            return subprocess.CompletedProcess(args, 1 if volume_remove_fails else 0, "", "volume is in use")
         assert args[0] == "docker-fixture" and args[-1] == container_id
         if args[3] == "rm" and remove_fails:
             return subprocess.CompletedProcess(args, 1, "", "daemon unavailable")
@@ -435,11 +444,24 @@ async def test_lab_delete_retries_a_failed_docker_removal(settings, monkeypatch,
     assert NodeRuntimeService()._runtime_record(LAB_ID, 1) is None
     assert record.is_file() and json.loads(record.read_text())["lab_cleanup_pending"]
 
+    assert volume_calls == []
+
+    # The container goes, but a volume that cannot be removed keeps the lab (#551).
     remove_fails = False
+    with pytest.raises(NodeRuntimeError, match="Docker volumes"):
+        await LabService(db).delete_lab(_row())
+
+    listing = ["ls", "-q", "--filter", f"label=nova-ve.lab={LAB_ID}"]
+    assert volume_calls == [listing, ["rm", "vol-a", "vol-b"]]
+    assert disk.is_file() and _lab_file(settings).is_file() and not db.deleted
+
+    volume_remove_fails = False
+    monkeypatch.setattr(NodeRuntimeService, "_docker_container_absent", lambda *_: True)
     await LabService(db).delete_lab(_row())
 
     assert not disk.exists() and not record.exists() and not _lab_file(settings).exists()
     assert len(db.deleted) == 1
+    assert volume_calls[2:] == [listing, ["rm", "vol-a", "vol-b"]]
 
 
 @pytest.mark.asyncio
@@ -549,6 +571,11 @@ async def test_delete_lab_stops_and_wipes_its_nodes(settings, monkeypatch, empty
     monkeypatch.setattr(NodeRuntimeService, "stop_node", _REAL_STOP_NODE)
     monkeypatch.setattr(NodeRuntimeService, "_resolve_binary", lambda *_: "docker-fixture")
     monkeypatch.setattr(NodeRuntimeService, "_docker_container_absent", lambda *_: True)
+    volume_removals = []
+    monkeypatch.setattr(
+        NodeRuntimeService, "remove_docker_volumes",
+        lambda _self, lab_id, node_id=None, *, required: volume_removals.append((lab_id, node_id, required)),
+    )
     stopped: list[str] = []
     monkeypatch.setattr(
         NodeRuntimeService,
@@ -575,6 +602,7 @@ async def test_delete_lab_stops_and_wipes_its_nodes(settings, monkeypatch, empty
 
     assert stopped == ["c-2", "c-9"]
     assert not work_root.exists()
+    assert volume_removals == [(LAB_ID, None, True)]
     assert list(records.glob("*.json")) == []
 
 

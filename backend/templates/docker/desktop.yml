@@ -14,3 +14,4 @@ second_console: telnet
 image: nova-ve/desktop:latest
 extras:
   mgmt_access: "true"
+  persist_paths: "/root\n/home/lab"

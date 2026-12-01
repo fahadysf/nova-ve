@@ -31,6 +31,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -183,6 +184,61 @@ def _extra_bool(extras: dict[str, Any], key: str, default: bool = False) -> bool
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+_DOCKER_VOLUME_LAB_LABEL = "nova-ve.lab"
+_DOCKER_VOLUME_NODE_LABEL = "nova-ve.node"
+_DOCKER_VOLUME_PATH_LABEL = "nova-ve.path"
+# The path goes into a comma-separated ``--mount`` value, so keep it plain.
+_DOCKER_PERSIST_PATH = re.compile(r"/[A-Za-z0-9._+/-]*")
+
+
+def _docker_persist_paths(extras: dict[str, Any]) -> list[str]:
+    """Container paths a docker node keeps across stop and start (#551).
+
+    ``persist_paths`` is one absolute path per line, or a list of them.
+    """
+    raw = extras.get("persist_paths")
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        entries = raw.splitlines()
+    elif isinstance(raw, list) and all(isinstance(entry, str) for entry in raw):
+        entries = raw
+    else:
+        raise NodeRuntimeError("extras.persist_paths must be a string or list of strings")
+    paths: list[str] = []
+    for entry in entries:
+        text = entry.strip()
+        if not text:
+            continue
+        path = posixpath.normpath(text)
+        if (
+            _DOCKER_PERSIST_PATH.fullmatch(text) is None
+            or ".." in text.split("/")
+            or path == "/"
+            or path.startswith("//")
+        ):
+            raise NodeRuntimeError(
+                f"Invalid persist_paths entry {text!r}: use an absolute container path below /."
+            )
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _docker_volume_name(lab_id: str, node_id: int, path: str) -> str:
+    """A volume name that is stable for one path of one node.
+
+    Unlike the container name it carries the whole lab id, so two labs can
+    never share a volume. An id with characters Docker does not take in a
+    name is told apart by a hash of the id as written.
+    """
+    safe_lab_id = re.sub(r"[^A-Za-z0-9_.-]", "_", lab_id)
+    if safe_lab_id != lab_id:
+        safe_lab_id += "-" + hashlib.sha256(lab_id.encode()).hexdigest()[:8]
+    digest = hashlib.sha256(path.encode()).hexdigest()[:12]
+    return f"nova-ve-{safe_lab_id}-{node_id}-{digest}"
 
 
 def _mgmt_access_enabled(node: dict[str, Any]) -> bool:
@@ -1565,6 +1621,13 @@ class NodeRuntimeService:
             return
         with self._node_lifecycle_lock(lab_id, node_id):
             self.stop_node(lab_data, node_id)
+
+            # Volumes go before the work directory: if they cannot be removed
+            # the node must still count as holding data.
+            node = (lab_data.get("nodes") or {}).get(str(node_id))
+            is_docker = isinstance(node, dict) and node.get("type") == "docker"
+            if is_docker or not isinstance(node, dict):
+                self.remove_docker_volumes(lab_id, node_id, required=is_docker)
 
             work_dir = self._work_dir(lab_id, node_id)
             if work_dir.exists():
@@ -3785,6 +3848,7 @@ class NodeRuntimeService:
         container_name = self._container_name(lab_id, node["id"])
         network_specs = self._docker_network_specs(lab_data, node)
         extras = _node_extras(node)
+        persist_paths = _docker_persist_paths(extras)
         mgmt_enabled = _mgmt_access_enabled(node)
         container_console_port = self._docker_container_console_port(console_mode, extras)
         # Optional second console (#268): publish and proxy a second host port
@@ -3865,6 +3929,13 @@ class NodeRuntimeService:
             value = str(entry.get("value", ""))
             cmd += ["-e", f"{key}={value}"]
 
+        # A named volume per kept path (#551). Docker fills a new volume from
+        # the image's content at that path, and the volume outlives the
+        # container that ``stop`` removes.
+        for path in persist_paths:
+            volume = _docker_volume_name(lab_id, node_id, path)
+            cmd += ["--mount", f"type=volume,source={volume},target={path}"]
+
         extra_args = _extra_str(extras, "extra_args")
         if extra_args:
             try:
@@ -3890,6 +3961,12 @@ class NodeRuntimeService:
 
         # ----- Step 2: docker run -d --network=none ------------------------
         self._remove_stale_docker_container_before_start(docker_binary, container_name)
+        if persist_paths:
+            # The work directory marks the node as holding data, which keeps a
+            # clustered node on this host and makes its removal go through a
+            # wipe. Create it before the first volume can exist.
+            self._work_dir(lab_id, node_id).mkdir(parents=True, exist_ok=True)
+            self._create_docker_volumes(docker_binary, lab_id, node_id, persist_paths)
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             raise NodeRuntimeError(
@@ -6391,6 +6468,71 @@ class NodeRuntimeService:
                     return
             except FileNotFoundError:
                 continue
+
+    def _create_docker_volumes(
+        self, docker_binary: str, lab_id: str, node_id: int, paths: list[str],
+    ) -> None:
+        """Create the node's volumes with the labels that removal looks for."""
+        for path in paths:
+            try:
+                result = subprocess.run(
+                    [
+                        docker_binary, "--host", self.settings.DOCKER_HOST, "volume", "create",
+                        "--label", f"{_DOCKER_VOLUME_LAB_LABEL}={lab_id}",
+                        "--label", f"{_DOCKER_VOLUME_NODE_LABEL}={node_id}",
+                        "--label", f"{_DOCKER_VOLUME_PATH_LABEL}={path}",
+                        _docker_volume_name(lab_id, node_id, path),
+                    ],
+                    capture_output=True, text=True, timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise NodeRuntimeError(f"Could not create the Docker volume for {path}.") from exc
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip()
+                raise NodeRuntimeError(f"Could not create the Docker volume for {path}: {detail}")
+
+    def remove_docker_volumes(
+        self, lab_id: str, node_id: int | None = None, *, required: bool,
+    ) -> None:
+        """Remove the volumes of one node, or of the whole lab (#551).
+
+        Volumes are found by label, so paths that were later taken out of
+        ``persist_paths`` go too. With ``required`` a failed listing is an
+        error; without it the caller does not know that a docker node ever
+        ran here, and a failed listing is ignored. A host without the docker
+        CLI has no volumes.
+        """
+        if host_net.sandbox_mode():
+            return
+        docker_binary = self._resolve_binary("docker")
+        if not docker_binary:
+            return
+        docker = [docker_binary, "--host", self.settings.DOCKER_HOST, "volume"]
+        filters = ["--filter", f"label={_DOCKER_VOLUME_LAB_LABEL}={lab_id}"]
+        if node_id is not None:
+            filters += ["--filter", f"label={_DOCKER_VOLUME_NODE_LABEL}={node_id}"]
+        try:
+            listed = subprocess.run(
+                [*docker, "ls", "-q", *filters], capture_output=True, text=True, timeout=15,
+            )
+            names = listed.stdout.split() if listed.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired):
+            names = None
+        if names is None:
+            if required:
+                raise NodeRuntimeError("Could not list the Docker volumes to remove.")
+            return
+        if not names:
+            return
+        try:
+            removed = subprocess.run(
+                [*docker, "rm", *names], capture_output=True, text=True, timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise NodeRuntimeError("Could not remove the node's Docker volumes.") from exc
+        if removed.returncode != 0:
+            detail = (removed.stderr or removed.stdout or "").strip()
+            raise NodeRuntimeError(f"Could not remove the node's Docker volumes: {detail}")
 
     def _docker_force_remove(self, docker_binary: str, container_name: str) -> None:
         """Force-remove a container, swallowing any error (best-effort cleanup)."""

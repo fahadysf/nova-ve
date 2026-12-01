@@ -15,3 +15,4 @@ second_console: telnet
 image: nova-ve/browser:latest
 extras:
   mgmt_access: "true"
+  persist_paths: "/root\n/home/lab"
