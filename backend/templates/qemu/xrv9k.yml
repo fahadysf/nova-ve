@@ -10,7 +10,7 @@ ram: 16384
 ethernet: 7
 console_type: telnet
 qemu_nic: virtio-net-pci
-qemu_options: -enable-kvm -smbios 'type=1,manufacturer=cisco,product=Cisco IOS XRv 9000' -machine type=pc,accel=kvm,usb=off -no-user-config -nodefaults -rtc base=utc,driftfix=slew -global kvm-pit.lost_tick_policy=discard -no-hpet -realtime mlock=off -no-shutdown -boot order=c -cpu host
+qemu_options: -smbios 'type=1,manufacturer=cisco,product=Cisco IOS XRv 9000' -machine type=pc,accel=kvm,usb=off -no-user-config -nodefaults -rtc base=utc,driftfix=slew -global kvm-pit.lost_tick_policy=discard -no-shutdown -boot order=c -cpu host
 capabilities:
   machine: pc
   hotplug: false
