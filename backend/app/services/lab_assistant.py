@@ -63,7 +63,9 @@ from app.config import get_settings
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services import lab_assistant_model as model
+from app.services import lab_assistant_providers as providers
 from app.services import lab_edits
+from app.services import secret_vault
 from app.services.cluster.protocol import ClusterError
 from app.services.cluster.service import cluster_service
 from app.services.host_net import HostNetError, HostNetInstanceIdMissing
@@ -704,10 +706,31 @@ class LabAssistantService:
             raise AssistantRefusal(404, "assistant_disabled", "The lab assistant is turned off on this instance.")
         return settings
 
+    @staticmethod
+    def _resolve_api_key(settings: Any) -> str:
+        base_dir = getattr(settings, "BASE_DATA_DIR", None)
+        if base_dir is not None:
+            vault_key = secret_vault.get_secret("lab_assistant_api_key", base_dir)
+            if vault_key:
+                return vault_key
+        return str(getattr(settings, "LAB_ASSISTANT_API_KEY", "") or "").strip()
+
     def _provider(self, settings: Any) -> model.ProviderSettings | None:
+        preset = providers.get_preset(getattr(settings, "LAB_ASSISTANT_PROVIDER", ""))
+        protocol = getattr(settings, "LAB_ASSISTANT_PROTOCOL", "") or (preset.protocol if preset else "openai_compat")
+        temperature = getattr(settings, "LAB_ASSISTANT_TEMPERATURE", 0.2)
+        max_tokens = getattr(settings, "LAB_ASSISTANT_MAX_TOKENS", model.MAX_OUTPUT_TOKENS)
+        extra_headers = preset.extra_headers if preset else ()
+        api_key = self._resolve_api_key(settings)
         try:
             return model.configured_provider(
-                settings.LAB_ASSISTANT_BASE_URL, settings.LAB_ASSISTANT_MODEL, settings.LAB_ASSISTANT_API_KEY
+                settings.LAB_ASSISTANT_BASE_URL,
+                settings.LAB_ASSISTANT_MODEL,
+                api_key,
+                protocol=protocol,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                extra_headers=extra_headers,
             )
         except ValueError:
             return None
@@ -1136,23 +1159,29 @@ class LabAssistantService:
         )
 
         prompt_estimate = model.estimate_tokens(json.dumps(messages, ensure_ascii=False))
-        reserved = prompt_estimate + model.MAX_OUTPUT_TOKENS
+        max_output = provider.max_tokens
+        reserved = prompt_estimate + max_output
         usage = self._usage_view(turn.user)
         if not usage["unlimited"] and (usage["remaining"] or 0) < reserved:
             self._fail(turn, "usage_limit", "This request needs more tokens than remain of today's assistant usage.")
             return
         self._usage.reserve(turn.user, reserved)
         completion = None
+        complete_kwargs: dict[str, Any] = {
+            "base_url": provider.url,
+            "model": provider.model,
+            "api_key": provider.api_key,
+            "messages": messages,
+            "max_tokens": max_output,
+            "on_text": lambda delta: self._received(turn, len(delta)),
+        }
+        if self._complete is model.stream_completion:
+            complete_kwargs["protocol"] = provider.protocol
+            complete_kwargs["temperature"] = provider.temperature
+            complete_kwargs["extra_headers"] = provider.extra_headers
         try:
             completion = await asyncio.wait_for(
-                self._complete(
-                    base_url=provider.url,
-                    model=provider.model,
-                    api_key=provider.api_key,
-                    messages=messages,
-                    max_tokens=model.MAX_OUTPUT_TOKENS,
-                    on_text=lambda delta: self._received(turn, len(delta)),
-                ),
+                self._complete(**complete_kwargs),
                 model.TURN_TIMEOUT_SECONDS,
             )
         except (asyncio.TimeoutError, TimeoutError):

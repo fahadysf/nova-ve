@@ -14,7 +14,8 @@ from app.schemas.user import UserRead
 from app.services.cloud_inventory_service import list_nat_clouds
 from app.services.bridge_cloud_service import list_bridge_clouds
 from app.services.shared_network_service import list_shared_networks
-from app.services import audit_service, iourc_service, qemu_versions
+from app.services import audit_service, iourc_service, qemu_versions, secret_vault
+from app.services import lab_assistant_model, lab_assistant_providers
 from app.services.api_tokens import token_policy
 from app.services.node_runtime_service import NodeRuntimeService
 import ipaddress
@@ -24,12 +25,18 @@ import os
 import platform
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import psutil
 
 from pydantic import BaseModel
 
-from app.config import CONSOLE_TERMINAL_FONT_OPTIONS, EDITABLE_SETTING_KEYS, get_settings
+from app.config import (
+    CONSOLE_TERMINAL_FONT_OPTIONS,
+    EDITABLE_SETTING_KEYS,
+    RESTART_REQUIRED_SETTING_KEYS,
+    get_settings,
+)
 
 router = APIRouter(prefix="/api", tags=["system"], responses=COMMON_RESPONSES)
 
@@ -60,9 +67,108 @@ def _load_settings_overrides() -> dict:
     return {k: raw[k] for k in EDITABLE_SETTING_KEYS if k in raw} if isinstance(raw, dict) else {}
 
 
+_VALID_MCP_ROLES = ("admin", "editor", "user")
+_LAB_ASSISTANT_API_KEY_SECRET = "lab_assistant_api_key"
+
+
+def _validate_mcp_roles(value) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError("MCP_ALLOWED_ROLES must be a list of roles.")
+    cleaned: list[str] = []
+    for item in value:
+        role = str(item).strip().lower()
+        if role not in _VALID_MCP_ROLES:
+            raise ValueError(f"Unsupported MCP role: {role!r}. Allowed: {', '.join(_VALID_MCP_ROLES)}.")
+        if role not in cleaned:
+            cleaned.append(role)
+    return cleaned
+
+
+def _validate_mcp_origins(value) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError("MCP_ALLOWED_ORIGINS must be a list of origins.")
+    cleaned: list[str] = []
+    for item in value:
+        origin = str(item).strip().rstrip("/")
+        if not origin:
+            continue
+        parsed = urlsplit(origin)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError(
+                f"Invalid MCP origin {origin!r}: must be an http(s) origin (scheme + host[:port]) with no path."
+            )
+        normalized = f"{parsed.scheme}://{parsed.netloc}"
+        if normalized not in cleaned:
+            cleaned.append(normalized)
+    return cleaned
+
+
+def _validate_assistant_url(value) -> str:
+    trimmed = str(value or "").strip()
+    if not trimmed:
+        return ""
+    parsed = urlsplit(trimmed)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "LAB_ASSISTANT_BASE_URL must be an http(s) URL without credentials, query or fragment."
+        )
+    return trimmed.rstrip("/")
+
+
 def _validate_override(key: str, value) -> object:
     if key in {"MCP_ENABLED", "LAB_ASSISTANT_ENABLED"}:
-        return value
+        return bool(value)
+    if key == "MCP_ALLOWED_ROLES":
+        return _validate_mcp_roles(value)
+    if key == "MCP_ALLOWED_ORIGINS":
+        return _validate_mcp_origins(value)
+    if key == "LAB_ASSISTANT_PROVIDER":
+        provider_id = str(value or "").strip().lower()
+        if provider_id and provider_id not in lab_assistant_providers.PRESETS_BY_ID:
+            raise ValueError(f"Unsupported AI provider preset: {provider_id!r}.")
+        return provider_id
+    if key == "LAB_ASSISTANT_PROTOCOL":
+        proto = str(value or "openai_compat").strip().lower()
+        if proto not in lab_assistant_providers.VALID_PROTOCOLS:
+            raise ValueError("LAB_ASSISTANT_PROTOCOL must be 'openai_compat' or 'anthropic'.")
+        return proto
+    if key == "LAB_ASSISTANT_BASE_URL":
+        return _validate_assistant_url(value)
+    if key == "LAB_ASSISTANT_MODEL":
+        model_name = str(value or "").strip()
+        if len(model_name) > 160 or any(ord(c) < 32 for c in model_name):
+            raise ValueError("LAB_ASSISTANT_MODEL must be at most 160 printable characters.")
+        return model_name
+    if key == "LAB_ASSISTANT_TEMPERATURE":
+        fvalue = float(value)
+        if not 0.0 <= fvalue <= 2.0:
+            raise ValueError("LAB_ASSISTANT_TEMPERATURE must be between 0.0 and 2.0.")
+        return round(fvalue, 2)
+    if key == "LAB_ASSISTANT_MAX_TOKENS":
+        ivalue = int(value)
+        if not 256 <= ivalue <= 32768:
+            raise ValueError("LAB_ASSISTANT_MAX_TOKENS must be between 256 and 32768.")
+        return ivalue
+    if key == "LAB_ASSISTANT_DAILY_LIMIT":
+        ivalue = int(value)
+        if ivalue != -1 and not 1000 <= ivalue <= 10_000_000:
+            raise ValueError("LAB_ASSISTANT_DAILY_LIMIT must be between 1000 and 10000000 (or -1 for unlimited).")
+        return ivalue
     if key == "DISCOVERY_CADENCE_SECONDS":
         ivalue = int(value)
         if not 5 <= ivalue <= 300:
@@ -264,6 +370,51 @@ async def get_settings_route(
     persisted overrides (which apply on backend restart)."""
     settings = get_settings()
     overrides = _load_settings_overrides()
+    admin_lab_automation: dict[str, object] = {}
+    if current_user.role == "admin":
+        base_dir = getattr(settings, "BASE_DATA_DIR", None)
+        vault_api_key = (
+            secret_vault.get_secret(_LAB_ASSISTANT_API_KEY_SECRET, base_dir)
+            if base_dir is not None
+            else None
+        )
+        env_api_key = str(getattr(settings, "LAB_ASSISTANT_API_KEY", "") or "").strip()
+        if vault_api_key:
+            api_key_source = "vault"
+            api_key_hint = secret_vault.secret_hint(vault_api_key)
+        elif env_api_key:
+            api_key_source = "env"
+            api_key_hint = secret_vault.secret_hint(env_api_key)
+        else:
+            api_key_source = "none"
+            api_key_hint = ""
+
+        assistant_base_url = str(getattr(settings, "LAB_ASSISTANT_BASE_URL", "") or "")
+        effective_provider = (
+            str(getattr(settings, "LAB_ASSISTANT_PROVIDER", "") or "")
+            or lab_assistant_providers.infer_provider_id(assistant_base_url)
+        )
+        admin_lab_automation = {
+            "mcp_allowed_roles": list(getattr(settings, "MCP_ALLOWED_ROLES", ["admin", "editor", "user"])),
+            "mcp_allowed_origins": list(getattr(settings, "MCP_ALLOWED_ORIGINS", [])),
+            "mcp_status": mcp_endpoint.connection_status(),
+            "token_policy": token_policy(),
+            "assistant_provider": effective_provider,
+            "assistant_protocol": str(getattr(settings, "LAB_ASSISTANT_PROTOCOL", "openai_compat") or "openai_compat"),
+            "assistant_base_url": assistant_base_url,
+            "assistant_model": str(getattr(settings, "LAB_ASSISTANT_MODEL", "") or ""),
+            "assistant_temperature": float(getattr(settings, "LAB_ASSISTANT_TEMPERATURE", 0.2)),
+            "assistant_max_tokens": int(getattr(settings, "LAB_ASSISTANT_MAX_TOKENS", 6144)),
+            "assistant_daily_limit": int(getattr(settings, "LAB_ASSISTANT_DAILY_LIMIT", 100_000)),
+            "assistant_api_key_configured": api_key_source != "none",
+            "assistant_api_key_source": api_key_source,
+            "assistant_api_key_hint": api_key_hint,
+            "assistant_providers": lab_assistant_providers.list_presets_public(),
+            "vault": secret_vault.vault_status(base_dir) if base_dir is not None else None,
+        }
+
+    restart_required = any(k in overrides for k in RESTART_REQUIRED_SETTING_KEYS)
+
     return {
         "code": 200,
         "status": "success",
@@ -313,12 +464,11 @@ async def get_settings_route(
                 "mcp_effective": settings.MCP_ENABLED,
                 "assistant_enabled": overrides.get("LAB_ASSISTANT_ENABLED", settings.LAB_ASSISTANT_ENABLED),
                 "assistant_effective": settings.LAB_ASSISTANT_ENABLED,
-                "assistant_configured": bool(settings.LAB_ASSISTANT_BASE_URL and settings.LAB_ASSISTANT_MODEL),
-                **({
-                    "mcp_allowed_roles": settings.MCP_ALLOWED_ROLES,
-                    "mcp_status": mcp_endpoint.connection_status(),
-                    "token_policy": token_policy(),
-                } if current_user.role == "admin" else {}),
+                "assistant_configured": bool(
+                    getattr(settings, "LAB_ASSISTANT_BASE_URL", "")
+                    and getattr(settings, "LAB_ASSISTANT_MODEL", "")
+                ),
+                **admin_lab_automation,
             },
             "paths": {
                 "labs_dir": str(settings.LABS_DIR),
@@ -329,7 +479,7 @@ async def get_settings_route(
                 "user_snippets_dir": str(getattr(settings, "USER_SNIPPETS_DIR", "") or ""),
             },
             "overrides": sorted(overrides.keys()),
-            "restart_required": bool(overrides),
+            "restart_required": restart_required,
         },
     }
 
@@ -402,6 +552,229 @@ async def put_settings_route(
         "status": "success",
         "message": "Settings persisted. Restart the backend to apply.",
         "data": {"overrides": sorted(overrides.keys()), "restart_required": True},
+    }
+
+
+class LabAutomationUpdateBody(BaseModel):
+    mcp_enabled: bool | None = None
+    mcp_allowed_roles: list[str] | None = None
+    mcp_allowed_origins: list[str] | None = None
+    assistant_enabled: bool | None = None
+    assistant_provider: str | None = None
+    assistant_protocol: str | None = None
+    assistant_base_url: str | None = None
+    assistant_model: str | None = None
+    assistant_temperature: float | None = None
+    assistant_max_tokens: int | None = None
+    assistant_daily_limit: int | None = None
+    assistant_api_key: str | None = None
+    clear_api_key: bool = False
+
+
+class LabAutomationTestBody(BaseModel):
+    assistant_provider: str | None = None
+    assistant_protocol: str | None = None
+    assistant_base_url: str | None = None
+    assistant_model: str | None = None
+    assistant_api_key: str | None = None
+
+
+_LAB_AUTOMATION_FIELD_MAP = {
+    "mcp_enabled": "MCP_ENABLED",
+    "mcp_allowed_roles": "MCP_ALLOWED_ROLES",
+    "mcp_allowed_origins": "MCP_ALLOWED_ORIGINS",
+    "assistant_enabled": "LAB_ASSISTANT_ENABLED",
+    "assistant_provider": "LAB_ASSISTANT_PROVIDER",
+    "assistant_protocol": "LAB_ASSISTANT_PROTOCOL",
+    "assistant_base_url": "LAB_ASSISTANT_BASE_URL",
+    "assistant_model": "LAB_ASSISTANT_MODEL",
+    "assistant_temperature": "LAB_ASSISTANT_TEMPERATURE",
+    "assistant_max_tokens": "LAB_ASSISTANT_MAX_TOKENS",
+    "assistant_daily_limit": "LAB_ASSISTANT_DAILY_LIMIT",
+}
+
+
+@router.put("/system/settings/lab-automation", summary="Update MCP and AI Lab Assistant settings")
+async def put_lab_automation_settings(
+    body: LabAutomationUpdateBody,
+    current_user: UserRead = Depends(get_current_admin),
+):
+    """Persist MCP & AI Lab Assistant settings and encrypt any API key in the
+    account-bound secret vault (#507). Applied live without restart."""
+    raw_updates = body.model_dump(exclude_unset=True)
+    api_key_supplied = raw_updates.pop("assistant_api_key", None)
+    clear_api_key = bool(raw_updates.pop("clear_api_key", False))
+
+    if not raw_updates and api_key_supplied is None and not clear_api_key:
+        return JSONResponse(
+            status_code=422,
+            content={"code": 422, "status": "fail", "message": "No MCP or AI Lab Assistant settings supplied."},
+        )
+
+    validated: dict = {}
+    try:
+        for field_name, value in raw_updates.items():
+            if value is None:
+                continue
+            setting_key = _LAB_AUTOMATION_FIELD_MAP[field_name]
+            validated[setting_key] = _validate_override(setting_key, value)
+    except (ValueError, TypeError) as exc:
+        return JSONResponse(
+            status_code=422,
+            content={"code": 422, "status": "fail", "message": str(exc)},
+        )
+
+    settings = get_settings()
+    base_dir = settings.BASE_DATA_DIR
+
+    # Encrypt/store or clear the API key in the account-bound secret vault first
+    # so a vault write error never leaves partial settings persisted on disk.
+    api_key_action: str | None = None
+    try:
+        if clear_api_key:
+            if secret_vault.delete_secret(_LAB_ASSISTANT_API_KEY_SECRET, base_dir):
+                api_key_action = "cleared"
+        elif isinstance(api_key_supplied, str) and api_key_supplied.strip():
+            secret_vault.set_secret(_LAB_ASSISTANT_API_KEY_SECRET, api_key_supplied.strip(), base_dir)
+            api_key_action = "updated"
+    except (secret_vault.SecretVaultError, OSError, ValueError) as exc:
+        return JSONResponse(
+            status_code=500,
+            content={"code": 500, "status": "fail", "message": f"Failed to update encrypted API key vault: {exc}"},
+        )
+
+    # Persist non-secret settings to system-settings.json (never the API key).
+    previous = _load_settings_overrides()
+    overrides = dict(previous)
+    overrides.update(validated)
+    if validated:
+        path = _settings_overrides_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(overrides, indent=1, sort_keys=True))
+        except OSError as exc:
+            return JSONResponse(
+                status_code=500,
+                content={"code": 500, "status": "fail", "message": f"Failed to persist settings: {exc}"},
+            )
+
+    # Apply live immediately — MCP and LabAssistantService read get_settings() per request.
+    if hasattr(get_settings, "cache_clear"):
+        get_settings.cache_clear()
+
+    changes: dict[str, object] = {
+        key: {"from": previous.get(key), "to": value}
+        for key, value in validated.items()
+        if previous.get(key) != value
+    }
+    if api_key_action is not None:
+        changes["LAB_ASSISTANT_API_KEY"] = api_key_action
+
+    if changes:
+        await audit_service.record(
+            "system.lab_automation",
+            actor=current_user.username,
+            target_type="system",
+            target_id="lab_automation",
+            target_name="MCP & AI Lab Assistant settings",
+            detail={"changes": changes, "applied_live": True},
+        )
+
+    refreshed = get_settings()
+    vault_key = secret_vault.get_secret(_LAB_ASSISTANT_API_KEY_SECRET, refreshed.BASE_DATA_DIR)
+    env_key = (refreshed.LAB_ASSISTANT_API_KEY or "").strip()
+    source = "vault" if vault_key else ("env" if env_key else "none")
+    hint = secret_vault.secret_hint(vault_key or env_key)
+
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "MCP & AI Lab Assistant settings saved and applied.",
+        "data": {
+            "applied_live": True,
+            "assistant_configured": bool(refreshed.LAB_ASSISTANT_BASE_URL and refreshed.LAB_ASSISTANT_MODEL),
+            "assistant_api_key_configured": source != "none",
+            "assistant_api_key_source": source,
+            "assistant_api_key_hint": hint,
+            "vault": secret_vault.vault_status(refreshed.BASE_DATA_DIR),
+        },
+    }
+
+
+@router.post("/system/settings/lab-automation/test", summary="Test AI Lab Assistant provider connection")
+async def test_lab_automation_connection(
+    body: LabAutomationTestBody | None = None,
+    current_user: UserRead = Depends(get_current_admin),
+):
+    """Probe the configured (or draft) AI provider endpoint and credentials (#507)."""
+    settings = get_settings()
+    payload = body or LabAutomationTestBody()
+
+    provider_id = (
+        payload.assistant_provider
+        if payload.assistant_provider is not None
+        else settings.LAB_ASSISTANT_PROVIDER
+    )
+    preset = lab_assistant_providers.get_preset(provider_id)
+    base_url = (
+        payload.assistant_base_url
+        if payload.assistant_base_url is not None
+        else settings.LAB_ASSISTANT_BASE_URL
+    )
+    model_name = (
+        payload.assistant_model
+        if payload.assistant_model is not None
+        else settings.LAB_ASSISTANT_MODEL
+    )
+    protocol = (
+        payload.assistant_protocol
+        if payload.assistant_protocol is not None
+        else (settings.LAB_ASSISTANT_PROTOCOL or (preset.protocol if preset else "openai_compat"))
+    )
+
+    transient_key = (payload.assistant_api_key or "").strip() if payload.assistant_api_key else ""
+    if transient_key:
+        api_key = transient_key
+    else:
+        # Prevent exfiltrating a stored vault/env API key to an arbitrary URL:
+        # only attach the stored secret when probing the already-configured origin.
+        saved_origin = urlsplit((settings.LAB_ASSISTANT_BASE_URL or "").strip())
+        probe_origin = urlsplit((base_url or "").strip())
+        same_origin = (
+            payload.assistant_base_url is None
+            or (
+                bool(saved_origin.scheme and saved_origin.netloc)
+                and (probe_origin.scheme.lower(), probe_origin.netloc.lower())
+                == (saved_origin.scheme.lower(), saved_origin.netloc.lower())
+            )
+        )
+        if same_origin:
+            api_key = (
+                secret_vault.get_secret(_LAB_ASSISTANT_API_KEY_SECRET, settings.BASE_DATA_DIR)
+                or (settings.LAB_ASSISTANT_API_KEY or "").strip()
+            )
+        else:
+            api_key = ""
+
+    try:
+        result = await lab_assistant_model.test_provider_connection(
+            base_url=base_url,
+            model=model_name,
+            api_key=api_key,
+            protocol=protocol,
+            extra_headers=preset.extra_headers if preset else (),
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=422,
+            content={"code": 422, "status": "fail", "message": str(exc)},
+        )
+
+    return {
+        "code": 200,
+        "status": "success",
+        "message": result["message"],
+        "data": result,
     }
 
 

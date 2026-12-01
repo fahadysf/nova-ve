@@ -177,9 +177,22 @@ class ProviderSettings:
     url: str
     model: str
     api_key: str
+    protocol: Literal["openai_compat", "anthropic"] = "openai_compat"
+    temperature: float = 0.2
+    max_tokens: int = MAX_OUTPUT_TOKENS
+    extra_headers: tuple[tuple[str, str], ...] = ()
 
 
-def configured_provider(base_url: str, model: str, api_key: str) -> ProviderSettings:
+def configured_provider(
+    base_url: str,
+    model: str,
+    api_key: str,
+    *,
+    protocol: str = "openai_compat",
+    temperature: float = 0.2,
+    max_tokens: int = MAX_OUTPUT_TOKENS,
+    extra_headers: tuple[tuple[str, str], ...] = (),
+) -> ProviderSettings:
     """Validate the server-configured endpoint. Raises ``ValueError`` when unusable.
 
     The endpoint is never built from request data: only these settings decide
@@ -191,6 +204,9 @@ def configured_provider(base_url: str, model: str, api_key: str) -> ProviderSett
     name = (model or "").strip()
     if not trimmed or not name:
         raise ValueError("The lab assistant has no model endpoint configured.")
+    proto = (protocol or "openai_compat").strip().lower()
+    if proto not in ("openai_compat", "anthropic"):
+        raise ValueError("LAB_ASSISTANT_PROTOCOL must be 'openai_compat' or 'anthropic'.")
     parsed = urlsplit(trimmed)
     if (
         parsed.scheme not in ("http", "https")
@@ -202,9 +218,24 @@ def configured_provider(base_url: str, model: str, api_key: str) -> ProviderSett
     ):
         raise ValueError("LAB_ASSISTANT_BASE_URL must be an http(s) URL without credentials, query or fragment.")
     url = trimmed.rstrip("/")
-    if not url.endswith("/chat/completions"):
-        url += "/chat/completions"
-    return ProviderSettings(url=url, model=name, api_key=(api_key or "").strip())
+    if proto == "anthropic":
+        if not url.endswith("/messages"):
+            url += "/messages"
+    else:
+        if not url.endswith("/chat/completions"):
+            url += "/chat/completions"
+    max_temp = 1.0 if proto == "anthropic" else 2.0
+    clamped_temp = max(0.0, min(max_temp, float(temperature)))
+    clamped_tokens = max(256, min(32768, int(max_tokens)))
+    return ProviderSettings(
+        url=url,
+        model=name,
+        api_key=(api_key or "").strip(),
+        protocol=proto,  # type: ignore[arg-type]
+        temperature=clamped_temp,
+        max_tokens=clamped_tokens,
+        extra_headers=tuple(extra_headers),
+    )
 
 
 def provider_display_url(base_url: str) -> str:
@@ -552,6 +583,120 @@ def _usage_counts(payload: dict) -> tuple[int | None, int | None]:
     )
 
 
+async def _stream_anthropic(
+    provider: ProviderSettings,
+    messages: list[dict],
+    max_tokens: int,
+    on_text: Callable[[str], None] | None,
+    transport: httpx.AsyncBaseTransport | None,
+) -> Completion:
+    """Streaming call against the Anthropic Messages API (``/v1/messages``)."""
+    system_parts: list[str] = []
+    chat_messages: list[dict[str, str]] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if not isinstance(content, str):
+            continue
+        if role == "system":
+            system_parts.append(content)
+        elif role in ("user", "assistant"):
+            chat_messages.append({"role": role, "content": content})
+
+    headers: dict[str, str] = {
+        "Accept": "text/event-stream",
+        "anthropic-version": "2023-06-01",
+    }
+    if provider.api_key:
+        headers["x-api-key"] = provider.api_key
+    for header_name, header_value in provider.extra_headers:
+        headers[header_name] = header_value
+
+    body: dict[str, Any] = {
+        "model": provider.model,
+        "messages": chat_messages,
+        "temperature": provider.temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    if system_parts:
+        body["system"] = "\n\n".join(system_parts)
+
+    timeout = httpx.Timeout(READ_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS, write=10.0, pool=5.0)
+    parts: list[str] = []
+    length = 0
+    prompt_tokens = completion_tokens = None
+    finish_reason = None
+    status = 200
+    try:
+        async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+            async with client.stream("POST", provider.url, headers=headers, json=body) as response:
+                status = response.status_code
+                if status >= 400:
+                    await response.aread()
+                else:
+                    async for line in response.aiter_lines():
+                        data = _sse_data(line)
+                        if not data:
+                            continue
+                        try:
+                            event = json.loads(data)
+                        except ValueError:
+                            continue
+                        if not isinstance(event, dict):
+                            continue
+                        event_type = event.get("type")
+                        if event_type == "message_start":
+                            usage = (event.get("message") or {}).get("usage")
+                            if isinstance(usage, dict) and isinstance(usage.get("input_tokens"), int):
+                                prompt_tokens = usage["input_tokens"]
+                        elif event_type == "content_block_delta":
+                            delta = event.get("delta") or {}
+                            if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                                text = delta.get("text")
+                                if isinstance(text, str) and text:
+                                    length += len(text)
+                                    if length > MAX_OUTPUT_CHARS:
+                                        raise ProviderError("output_limit", "The model's answer exceeded the output limit.")
+                                    parts.append(text)
+                                    if on_text is not None:
+                                        on_text(text)
+                        elif event_type == "message_delta":
+                            delta = event.get("delta") or {}
+                            if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
+                                stop = delta["stop_reason"]
+                                finish_reason = "length" if stop == "max_tokens" else stop
+                            usage = event.get("usage")
+                            if isinstance(usage, dict) and isinstance(usage.get("output_tokens"), int):
+                                completion_tokens = usage["output_tokens"]
+                        elif event_type == "error":
+                            err = event.get("error") if isinstance(event.get("error"), dict) else {}
+                            err_type = str(err.get("type") or "")
+                            if err_type in ("overloaded_error", "rate_limit_error"):
+                                raise ProviderError("provider_busy", "The model endpoint is busy. Try again shortly.")
+                            raise ProviderError("provider_error", "The model endpoint reported a stream error.")
+                        elif event_type == "message_stop":
+                            break
+    except ProviderError:
+        raise
+    except httpx.TimeoutException:
+        raise ProviderError("timeout", "The model endpoint did not answer in time.") from None
+    except httpx.HTTPError:
+        raise ProviderError("provider_unreachable", "The model endpoint could not be reached.") from None
+
+    if status in (401, 403):
+        raise ProviderError("provider_rejected", "The model endpoint rejected the configured credentials.", status)
+    if status == 404:
+        raise ProviderError("provider_rejected", "The model endpoint has no messages route or model.", status)
+    if status == 429:
+        raise ProviderError("provider_busy", "The model endpoint is busy. Try again shortly.", status)
+    if status >= 400:
+        raise ProviderError("provider_error", f"The model endpoint answered with status {status}.", status)
+    if finish_reason == "length":
+        raise ProviderError("output_limit", "The model's answer was cut off by the output limit.")
+    return Completion("".join(parts), prompt_tokens, completion_tokens, finish_reason)
+
+
 async def stream_completion(
     *,
     base_url: str,
@@ -559,6 +704,9 @@ async def stream_completion(
     api_key: str,
     messages: list[dict],
     max_tokens: int = MAX_OUTPUT_TOKENS,
+    protocol: str = "openai_compat",
+    temperature: float = 0.2,
+    extra_headers: tuple[tuple[str, str], ...] = (),
     on_text: Callable[[str], None] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> Completion:
@@ -569,15 +717,28 @@ async def stream_completion(
     parameters is retried once without them, for endpoints that lack them.
     """
 
-    provider = configured_provider(base_url, model, api_key)
+    provider = configured_provider(
+        base_url,
+        model,
+        api_key,
+        protocol=protocol,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        extra_headers=extra_headers,
+    )
+    if provider.protocol == "anthropic":
+        return await _stream_anthropic(provider, messages, provider.max_tokens, on_text, transport)
+
     headers = {"Accept": "text/event-stream"}
     if provider.api_key:
         headers["Authorization"] = f"Bearer {provider.api_key}"
+    for header_name, header_value in provider.extra_headers:
+        headers[header_name] = header_value
     body: dict[str, Any] = {
         "model": provider.model,
         "messages": messages,
-        "temperature": 0.2,
-        "max_tokens": max_tokens,
+        "temperature": provider.temperature,
+        "max_tokens": provider.max_tokens,
         "stream": True,
     }
     optional = {"stream_options": {"include_usage": True}, "response_format": {"type": "json_object"}}
@@ -649,3 +810,104 @@ async def stream_completion(
     if completion.finish_reason == "length":
         raise ProviderError("output_limit", "The model's answer was cut off by the output limit.")
     return completion
+
+
+async def test_provider_connection(
+    *,
+    base_url: str,
+    model: str,
+    api_key: str,
+    protocol: str = "openai_compat",
+    extra_headers: tuple[tuple[str, str], ...] = (),
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Minimal non-streaming probe to verify endpoint reachability, credentials and model."""
+    import time
+
+    provider = configured_provider(
+        base_url,
+        model,
+        api_key,
+        protocol=protocol,
+        temperature=0.0,
+        max_tokens=256,
+        extra_headers=extra_headers,
+    )
+    timeout = httpx.Timeout(12.0, connect=CONNECT_TIMEOUT_SECONDS, write=5.0, pool=5.0)
+    started = time.monotonic()
+
+    if provider.protocol == "anthropic":
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "anthropic-version": "2023-06-01",
+        }
+        if provider.api_key:
+            headers["x-api-key"] = provider.api_key
+        body: dict[str, Any] = {
+            "model": provider.model,
+            "messages": [{"role": "user", "content": "Reply with OK."}],
+            "max_tokens": 8,
+        }
+    else:
+        headers = {"Accept": "application/json"}
+        if provider.api_key:
+            headers["Authorization"] = f"Bearer {provider.api_key}"
+        body = {
+            "model": provider.model,
+            "messages": [{"role": "user", "content": "Reply with OK."}],
+            "max_tokens": 8,
+            "stream": False,
+        }
+
+    for header_name, header_value in provider.extra_headers:
+        headers[header_name] = header_value
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+            response = await client.post(provider.url, headers=headers, json=body)
+    except httpx.TimeoutException:
+        return {
+            "ok": False,
+            "status": None,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "message": "Connection timed out waiting for the model endpoint.",
+            "provider_url": provider_display_url(provider.url),
+            "model": provider.model,
+        }
+    except httpx.HTTPError:
+        return {
+            "ok": False,
+            "status": None,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "message": "Could not reach the model endpoint.",
+            "provider_url": provider_display_url(provider.url),
+            "model": provider.model,
+        }
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    status = response.status_code
+    if 200 <= status < 300:
+        return {
+            "ok": True,
+            "status": status,
+            "latency_ms": latency_ms,
+            "message": f"Connected to {provider.model} ({latency_ms} ms).",
+            "provider_url": provider_display_url(provider.url),
+            "model": provider.model,
+        }
+    if status in (401, 403):
+        msg = "Authentication failed: the provider rejected the API key."
+    elif status == 404:
+        msg = "Endpoint or model not found (HTTP 404). Check the base URL and model name."
+    elif status == 429:
+        msg = "Rate limited by provider (HTTP 429), but credentials were accepted."
+    else:
+        msg = f"Provider returned HTTP {status}."
+    return {
+        "ok": False,
+        "status": status,
+        "latency_ms": latency_ms,
+        "message": msg,
+        "provider_url": provider_display_url(provider.url),
+        "model": provider.model,
+    }
