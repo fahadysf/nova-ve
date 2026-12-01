@@ -112,6 +112,7 @@ nav:
   - Reference:
       - reference/index.md
       - Full-lab build API: reference/lab-build-api.md
+      - Console profiles: reference/console-profiles.md
       - MCP and the lab assistant: reference/mcp.md
       - CLI — import-eveng-templates: reference/cli-import-eveng.md
       - Filesystem layout: reference/filesystem.md

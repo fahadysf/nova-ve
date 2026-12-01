@@ -22,3 +22,5 @@ interface_naming:
 console_snippets:
   - ios-running-config
   - ios-interface-config
+# Console profile (#561): how the server drives the console.
+console_profile: ios

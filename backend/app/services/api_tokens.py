@@ -1057,8 +1057,12 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         f"{_NODE}/console/headless", f"{_NODE}/console/headless/config/approvals/{{approval_id}}",
         f"{_NODE}/startup-config", f"{_NODE}/startup-config/reads/{{run_id}}",
         f"{_NODE}/startup-config/approvals/{{approval_id}}",
+        # The assistant's console commands (#561). The screen and the profile
+        # are reads; PUT and DELETE of ``console-login`` are session only.
+        f"{_NODE}/console/screen", f"{_NODE}/console/profile", f"{_NODE}/console-login",
     ), SCOPE_CONSOLE_CONFIG),
     **_routes("POST", (
+        f"{_NODE}/console/commands",
         f"{_NODE}/console/headless/export", f"{_NODE}/console/headless/snippets/{{snippet_id}}/runs",
         f"{_NODE}/console/headless/config/approvals", f"{_NODE}/console/headless/config",
         f"{_NODE}/startup-config/read", f"{_NODE}/startup-config/approvals", f"{_NODE}/startup-config/apply",
@@ -1219,6 +1223,9 @@ REST_SESSION_ONLY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/labs/_/startup-config-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/console-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/wipe-approvals/{approval_id}/decision"),
+        # A node's console sign-in is written by a person, never by a token.
+        ("PUT", f"{_NODE}/console-login"),
+        ("DELETE", f"{_NODE}/console-login"),
     }
 )
 

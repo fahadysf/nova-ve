@@ -245,6 +245,8 @@ class Conversation:
     turns: int = 0
     active_turn_id: str | None = None
     mode: str = agent.MODE_OBSERVE
+    # The console-output disclosure notice was shown (#561): once per conversation.
+    console_disclosed: bool = False
 
 
 @dataclass
@@ -782,6 +784,7 @@ class LabAssistantService:
             "enabled": bool(getattr(settings, "LAB_ASSISTANT_TOOLS_ENABLED", True)),
             "modes": list(agent.MODE_TOOLS),
             "max_tool_calls": agent.clamp_max_tool_calls(getattr(settings, "LAB_ASSISTANT_MAX_TOOL_CALLS", 24)),
+            "console": bool(getattr(settings, "LAB_ASSISTANT_CONSOLE_ENABLED", False)),
         }
 
     @staticmethod
@@ -1213,6 +1216,7 @@ class LabAssistantService:
                         rejected=conversation.rejected,
                         history=history,
                         request=text,
+                        console=agent.console_available(self._settings(), conversation.lab, turn.principal),
                     ),
                     node_names=node_names,
                 )

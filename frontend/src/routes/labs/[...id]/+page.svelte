@@ -56,7 +56,8 @@
     NodeData,
     TopologyLink
   } from '$lib/types';
-  import type { LinkChangeEvent } from '$lib/stores/labWs';
+  import { consoleLeaseKey, consoleLeases, type LinkChangeEvent } from '$lib/stores/labWs';
+  import ConsoleLeaseBanner from '$lib/components/labs/ConsoleLeaseBanner.svelte';
   // #245: labState is the single owner of lab editor state. The page holds
   // no independent nodes/networks/topology/links/defaults copies — it reads
   // $labState and writes through the store mutators.
@@ -1886,6 +1887,13 @@
                           title="Recording in progress — press the record button in the console window to stop"
                         ></span>
                       {/if}
+                      {#if $consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
+                        <span
+                          class="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-amber-400 align-middle"
+                          title="Typing is paused while the assistant or a snippet uses this console"
+                          data-testid="console-lease-tab-dot"
+                        ></span>
+                      {/if}
                       {tab.nodeName}
                     </button>
                     <button
@@ -1913,6 +1921,10 @@
                       }
                     }}
                   >
+                    <ConsoleLeaseBanner
+                      owner={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
+                      label={`Console lease for ${tab.nodeName}`}
+                    />
                     <iframe
                       title={`Guacamole console for ${tab.nodeName}`}
                       src={tab.src}
@@ -2050,6 +2062,10 @@
                 class="relative min-h-0 flex-1 border-t border-gray-950 bg-black"
                 on:mouseenter={() => focusGuacamoleWindow(tab.id)}
               >
+                <ConsoleLeaseBanner
+                  owner={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
+                  label={`Console lease for ${tab.nodeName}`}
+                />
                 <iframe
                   title={`Guacamole console for ${tab.nodeName}`}
                   src={tab.src}

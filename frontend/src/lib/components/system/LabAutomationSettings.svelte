@@ -50,6 +50,7 @@
     assistant_max_tokens?: number;
     assistant_daily_limit?: number;
     assistant_tools_enabled?: boolean;
+    assistant_console_enabled?: boolean;
     assistant_max_tool_calls?: number;
     assistant_api_key_configured?: boolean;
     assistant_api_key_source?: 'vault' | 'env' | 'none';
@@ -97,6 +98,7 @@
   let maxTokens = 6144;
   let dailyLimit = 100000;
   let toolsEnabled = true;
+  let consoleEnabled = false;
   let maxToolCalls: number | string = 24;
   let apiKeyInput = '';
   let showApiKey = false;
@@ -145,6 +147,7 @@
     maxTokens = data.assistant_max_tokens ?? 6144;
     dailyLimit = data.assistant_daily_limit ?? 100000;
     toolsEnabled = data.assistant_tools_enabled ?? true;
+    consoleEnabled = data.assistant_console_enabled ?? false;
     maxToolCalls = data.assistant_max_tool_calls ?? 24;
   }
 
@@ -206,6 +209,7 @@
         assistant_max_tokens: Number(maxTokens),
         assistant_daily_limit: Number(dailyLimit),
         assistant_tools_enabled: toolsEnabled,
+        assistant_console_enabled: consoleEnabled,
         assistant_max_tool_calls: Number(maxToolCalls)
       };
       if (apiKeyInput.trim()) {
@@ -551,6 +555,22 @@
         <p id="assistant-tools-help" class="text-[11px] leading-relaxed text-gray-500">
           The assistant reads the lab, its nodes and logs before it answers. It cannot change anything
           without a plan the user reviews. Turned off, it answers from a summary of the lab only.
+        </p>
+        <label class="flex items-center gap-2 text-sm text-gray-200">
+          <input
+            type="checkbox"
+            role="switch"
+            bind:checked={consoleEnabled}
+            disabled={!toolsEnabled}
+            aria-describedby="assistant-console-help"
+            data-testid="assistant-console-enabled"
+          />
+          Let the assistant read node consoles
+        </label>
+        <p id="assistant-console-help" class="text-[11px] leading-relaxed text-gray-500">
+          The assistant can run read-only and diagnostic commands (for example show and ping) on
+          running nodes and read consoles you have open. Device output is sent to the model provider.
+          Configuration commands are never sent.
         </p>
         <div>
           <label class="block text-[11px] uppercase tracking-[0.05em] text-gray-500" for="assistant-max-tool-calls">

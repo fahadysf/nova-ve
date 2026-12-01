@@ -1,0 +1,1192 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+"""Console commands for the lab assistant (#561).
+
+An IOL and a VyOS console stand-in (``tests/console_fakes.py``) sit behind the
+real recording relay, the real headless attachment and the real snippet
+engine. Console profiles are test-local YAML loaded by the real profile
+loader, so the tests pin this module's behaviour, not the shipped profiles.
+"""
+
+import asyncio
+import json
+import logging
+import secrets
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+import telnetlib3
+
+from app.config import get_settings
+from app.schemas.user import UserRead
+from app.services import console_logins, console_profiles
+from app.services import console_snippets as cs
+from app.services import lab_console_automation as lca
+from app.services import lab_console_commands as lcc
+from app.services import mcp_tools
+from app.services import snippet_definitions as sd
+from app.services.console_recording import CONSOLE_TAIL_CHARS, ConsoleRecordingService, lab_recordings_dir
+from app.services.node_runtime_service import NodeRuntimeService
+from app.services.template_service import TemplateService
+from app.services.ws_hub import ws_hub
+from tests.console_fakes import FakeIol, FakeVyos
+from tests.test_console_snippets import LAB_ID, NODE_ID, FakeLibrary, seed_runtime, until
+
+OBSERVE = frozenset({console_profiles.READ_ONLY, console_profiles.DIAGNOSTIC})
+ADMIN = UserRead(username="admin", email="admin@example.test", name="Admin", role="admin")
+OTHER = UserRead(username="other", email="other@example.test", name="Other", role="user")
+NODE_UUID = "node-uuid-1"
+EVENT_KEY = "test-lab.json"
+
+IOS_PROFILE = r"""
+version: 1
+id: ios
+name: Cisco IOS family
+console: primary
+prompt: '(?m)^[A-Za-z0-9_.-]+#[ \t]*$'
+modes:
+  exec: '(?m)^[A-Za-z0-9_.-]+>[ \t]*$'
+  config: '(?m)^[A-Za-z0-9_.-]+\(config[^)]*\)#[ \t]*$'
+  login: '(?im)^[ \t]*(username|login)[ \t]*:[ \t]*$'
+  password: '(?im)^[ \t]*password[ \t]*:[ \t]*$'
+  setup: '(?i)^.*initial configuration dialog\? \[yes/no\]:[ \t]*$'
+pager: '(?i)^[ \t]*--[ \t]*more[ \t]*--[ \t]*$'
+errors:
+  - '^[ \t]*% .*$'
+flows:
+  ready:
+    - {when: setup, send: "no"}
+    - {when: exec, send: enable}
+    - {when: password, send: "{{enable_secret}}", secret: true, optional: true}
+  login:
+    - {when: login, send: "{{username}}"}
+    - {when: password, send: "{{password}}", secret: true}
+  paging_off: [terminal length 0]
+  paging_restore: [terminal length 24]
+  config_exit: [end]
+verbs:
+  read_only: ['^show( [A-Za-z0-9._:/-]+){0,15}$']
+  diagnostic: ['^ping \S+( repeat ([1-9]|1[0-9]|20))?$', '^traceroute \S+$']
+  blocked_words: [reload, erase, delete, configure, write, copy, debug, clear, terminal]
+redact:
+  - '(?i)^([ \t]*(enable (secret|password)|username \S+ (privilege [0-9]+ )?(secret|password))[ \t]+)\S.*$'
+limits: {step_timeout: 2, run_timeout: 30, max_output_bytes: 65536, per_command_chars: 400}
+"""
+
+VYOS_PROFILE = r"""
+version: 1
+id: <ID>
+name: VyOS
+console: primary
+prompt: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\n$#]*\$[ \t]*$'
+modes:
+  config: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+#[ \t]*$'
+  login: '(?im)^\S+ login:[ \t]*$'
+  password: '(?im)^password:[ \t]*$'
+pager: '(?i)^[ \t]*--[ \t]*more[ \t]*--[ \t]*$'
+errors:
+  - '^[ \t]*Invalid command:.*$'
+flows:
+  login:
+    - {when: login, send: "{{username}}"}
+    - {when: password, send: "{{password}}", secret: true}
+  paging_off: [set terminal length 0]
+  paging_restore: [set terminal length 24]
+verbs:
+  read_only: ['^show( [A-Za-z0-9._:/-]+){0,15}$']
+  diagnostic: ['^ping \S+ count ([1-9]|1[0-9]|20)$', '^traceroute \S+$']
+  blocked_words: [reboot, poweroff, delete, configure, set, commit, save, sudo, bash]
+limits: {step_timeout: 2, run_timeout: 30, max_output_bytes: 65536, per_command_chars: 20000}
+<DEFAULTS>
+"""
+
+TEMPLATE_PROFILES = {"iol": "ios", "vyos": "vyos", "vyos-bare": "vyos-bare"}
+SHIPPED_PROFILES = Path(console_profiles.__file__).resolve().parents[2] / "console_profiles"
+
+
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
+
+
+class Viewer:
+    """A browser on the relay (guacd's position) that keeps reading."""
+
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+        self.seen = ""
+        self.task = asyncio.create_task(self._pump())
+
+    async def _pump(self):
+        while True:
+            data = await self.reader.read(4096)
+            if not data:
+                return
+            self.seen += data
+
+    async def type(self, text):
+        self.writer.write(text)
+        await self.writer.drain()
+
+    async def wait_for(self, needle, timeout=5.0):
+        assert await until(lambda: needle in self.seen, timeout), f"never saw {needle!r}; saw {self.seen!r}"
+
+    def close(self):
+        self.task.cancel()
+        self.writer.close()
+
+
+class Env:
+    def __init__(self, lab_file, lab_data, fake, recorder, runner, automation):
+        self.lab_file = lab_file
+        self.lab_data = lab_data
+        self.fake = fake
+        self.recorder = recorder
+        self.runner = runner
+        self.automation = automation
+        self.service = lcc.ConsoleCommandService(automation=automation)
+        self.viewers: list[Viewer] = []
+        self.reports: list[tuple[str, dict]] = []
+
+    async def audit(self, event, detail):
+        self.reports.append((event, detail))
+
+    async def run(self, commands, *, allowed=OBSERVE, user=ADMIN):
+        return await self.service.run_commands(
+            user=user, credential_id=None, lab_file=self.lab_file, lab_id=LAB_ID, lab_data=self.lab_data,
+            node_id=NODE_ID, commands=commands, allowed=allowed, audit=self.audit,
+        )
+
+    async def browser(self, username="admin"):
+        session = await self.recorder.start_session(
+            lab_id=LAB_ID, lab_file=self.lab_file, lab_name="Test Lab", node_id=NODE_ID, node_name="r1",
+            target_host="127.0.0.1", target_port=self.fake.port, username=username, mode="primary",
+            listen_host="127.0.0.1", attachment=secrets.token_hex(16),
+        )
+        reader, writer = await telnetlib3.open_connection(host="127.0.0.1", port=session.listen_port, term="xterm")
+        viewer = Viewer(reader, writer)
+        self.viewers.append(viewer)
+        assert await until(lambda: session.ready)
+        return session, viewer
+
+    async def settled(self):
+        """Every run ended and every headless relay closed."""
+        assert await until(
+            lambda: not self.automation._active and not self.runner._runs
+            and not any(session.headless for session in self.recorder._sessions.values()),
+            timeout=10,
+        )
+
+
+@pytest.fixture()
+def cmd_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("LABS_DIR", str(tmp_path / "labs"))
+    monkeypatch.setenv("RECORDINGS_DIR", str(tmp_path / "recordings"))
+    monkeypatch.setenv("RECORDINGS_ENABLED", "true")
+    monkeypatch.setenv("CONSOLE_SNIPPETS_ENABLED", "true")
+    monkeypatch.setenv("BASE_DATA_DIR", str(tmp_path / "data"))
+    get_settings.cache_clear()
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "ios.yml").write_text(IOS_PROFILE.lstrip("\n"))
+    (profiles / "vyos.yml").write_text(
+        VYOS_PROFILE.replace("<ID>", "vyos").replace("<DEFAULTS>", "defaults: {username: vyos, password: vyos}").lstrip("\n")
+    )
+    (profiles / "vyos-bare.yml").write_text(
+        VYOS_PROFILE.replace("<ID>", "vyos-bare").replace("<DEFAULTS>", "").lstrip("\n")
+    )
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", profiles)
+    monkeypatch.setattr(
+        TemplateService, "get_template",
+        lambda self, node_type, key: SimpleNamespace(
+            console_snippets=[], console_profile=TEMPLATE_PROFILES.get(key), key=key,
+        ),
+    )
+    # Keep the suite quick.
+    monkeypatch.setattr(sd, "DEFAULT_SETTLE_SECONDS", 0.1)
+    monkeypatch.setattr(lcc, "PREPARE_SETTLE", 0.15)
+    NodeRuntimeService.reset_registry()
+    yield tmp_path
+    NodeRuntimeService.reset_registry()
+    get_settings.cache_clear()
+
+
+def write_lab(template, node_type):
+    data = {
+        "schema": 2, "id": LAB_ID, "meta": {"name": "Test Lab", "revision": 1},
+        "nodes": {str(NODE_ID): {
+            "id": NODE_ID, "name": "r1", "type": node_type, "template": template, "uuid": NODE_UUID,
+            "image": "test-image", "console": "telnet",
+        }},
+    }
+    path = get_settings().LABS_DIR / EVENT_KEY
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+    return path, data
+
+
+@pytest_asyncio.fixture()
+async def make_env(cmd_env, monkeypatch):
+    made: list[Env] = []
+
+    async def make(fake, template="iol", node_type="iol"):
+        lab_file, lab_data = write_lab(template, node_type)
+        seed_runtime(monkeypatch, await fake.start())
+        recorder = ConsoleRecordingService()
+        runner = cs.SnippetRunService(library=FakeLibrary())
+        automation = lca.LabConsoleAutomationService(runner=runner, recorder=recorder)
+        env = Env(lab_file, lab_data, fake, recorder, runner, automation)
+        made.append(env)
+        return env
+
+    yield make
+    for env in made:
+        env.fake.release.set()
+        for viewer in env.viewers:
+            viewer.close()
+        env.automation.cancel_all()
+        await env.recorder.close_all()
+        await env.fake.close()
+
+
+def lease_events(after=0):
+    events, _ = ws_hub.replay_since(EVENT_KEY, after)
+    return [event.payload for event in events if event.type == cs.CONSOLE_LEASE_EVENT]
+
+
+# ---------------------------------------------------------------------------
+# Headless: prepare flows, then the commands
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_iol_headless_answers_setup_wakes_enables_then_captures_show_vrrp(make_env):
+    env = await make_env(FakeIol(setup=True))
+
+    result = await env.run(["show   vrrp"])
+
+    assert result.via == lcc.VIA_HEADLESS
+    assert (result.status, result.reason) == ("succeeded", None)
+    assert [output.command for output in result.outputs] == ["show vrrp"]
+    output = result.outputs[0]
+    assert "Ethernet0/0 - Group 1" in output.output and "State is Master" in output.output
+    assert "Router#" not in output.output and output.truncated is False
+    assert result.prompt == "Router#"
+    # Setup answered, RETURN past the banner, enable, then the run itself.
+    assert env.fake.submitted == ["no", "", "enable", "terminal length 0", "show vrrp", "terminal length 24"]
+    assert env.fake.secrets == []
+    await env.settled()
+    assert env.reports and env.reports[0][0] == "console.commands"
+    assert env.reports[0][1]["via"] == "headless" and env.reports[0][1]["commands"] == 1
+
+
+@pytest.mark.asyncio
+async def test_iol_enable_secret_comes_from_the_saved_sign_in(make_env):
+    env = await make_env(FakeIol(setup=False, enable_secret="En-Secr3t"))
+    console_logins.set_login(LAB_ID, NODE_UUID, enable_secret="En-Secr3t")
+
+    result = await env.run(["show vrrp"])
+
+    assert result.status == "succeeded"
+    assert env.fake.secrets == ["En-Secr3t"]
+    # One ^C wakes the silent console at user EXEC; then enable and the secret.
+    assert env.fake.received[0] == "\x03"
+    assert env.fake.submitted[:2] == ["enable", "terminal length 0"]
+
+
+@pytest.mark.asyncio
+async def test_iol_enable_password_without_a_saved_secret_is_refused(make_env):
+    env = await make_env(FakeIol(setup=False, enable_secret="En-Secr3t"))
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "privilege_required"
+    assert env.fake.secrets == [] and "show vrrp" not in env.fake.submitted
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_vyos_headless_signs_in_with_profile_defaults_then_runs_show_and_ping(make_env):
+    env = await make_env(FakeVyos(banner=True), template="vyos", node_type="qemu")
+
+    result = await env.run(["show vrrp", "ping 10.0.0.2 count 3"])
+
+    assert (result.via, result.status) == ("headless", "succeeded")
+    vrrp, ping = result.outputs
+    assert "LAN     eth1              1  MASTER" in vrrp.output
+    assert "3 packets transmitted, 3 received" in ping.output and ping.command == "ping 10.0.0.2 count 3"
+    assert result.prompt == "vyos@R1:~$"
+    assert env.fake.submitted == [
+        "vyos", "set terminal length 0", "show vrrp", "ping 10.0.0.2 count 3", "set terminal length 24",
+    ]
+    assert env.fake.secrets == ["vyos"]
+    await env.settled()
+
+
+@pytest.mark.parametrize("banner,typed", [(True, []), (False, ["\x03"])])
+@pytest.mark.asyncio
+async def test_login_required_without_saved_or_default_sign_in_types_nothing(make_env, banner, typed):
+    env = await make_env(FakeVyos(banner=banner), template="vyos-bare", node_type="qemu")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "login_required"
+    assert refused.value.message == (
+        "The console is at a sign-in prompt and no console sign-in is saved for this node."
+    )
+    # At most the wake keystroke reached the device: no username, no password.
+    assert env.fake.received == typed
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_rejected_sign_in_stops_after_one_attempt(make_env):
+    env = await make_env(FakeVyos(banner=True, password="right"), template="vyos", node_type="qemu")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "login_failed"
+    assert env.fake.submitted == ["vyos"] and env.fake.secrets == ["vyos"]
+    await env.settled()
+
+
+# ---------------------------------------------------------------------------
+# Secrets
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_password_keystrokes_never_reach_recordings_logs_records_or_audit(
+    make_env, audit_events, caplog,
+):
+    caplog.set_level(logging.DEBUG)
+    password = "Pw-Sekr1t-77"
+    env = await make_env(FakeVyos(banner=True, username="ops", password=password), template="vyos", node_type="qemu")
+    console_logins.set_login(LAB_ID, NODE_UUID, username="ops", password=password)
+    assert console_logins.has_login(LAB_ID, NODE_UUID) == {"username": True, "password": True, "enable_secret": False}
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.via, result.status) == ("headless", "succeeded")
+    assert env.fake.secrets == [password]
+    run_files = [path for path in cs.runs_root(env.lab_file, LAB_ID).rglob("*") if path.is_file()]
+    assert run_files and all(password not in path.read_text() for path in run_files)
+    assert audit_events and all(password not in repr(event) for event in audit_events)
+    assert password not in repr(env.reports) and password not in repr(result)
+    assert password not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_secret_keystroke_reaches_the_device_but_not_the_recording(make_env):
+    env = await make_env(FakeVyos(banner=True))
+    session, viewer = await env.browser()
+    await viewer.wait_for("vyos login:")
+    session.start_recording()
+    owner = object()
+    assert session.acquire_console(owner)
+    await session.send_console(owner, "vyos\r")
+    assert await until(lambda: env.fake.mode == "password")
+    await session.send_console(owner, "Pw-Sekr1t-77\r", record=False)
+    assert await until(lambda: env.fake.secrets == ["Pw-Sekr1t-77"])
+    session.release_console(owner)
+    session.stop_recording()
+
+    recordings = list((lab_recordings_dir(env.lab_file, LAB_ID) / str(NODE_ID)).iterdir())
+    cast = next(path for path in recordings if path.suffix == ".cast").read_text()
+    log = next(path for path in recordings if path.suffix == ".log").read_text()
+    inputs = [json.loads(line)[2] for line in cast.splitlines()[1:] if json.loads(line)[1] == "i"]
+    assert "vyos\r" in inputs                                # keystrokes are recorded...
+    assert "Pw-Sekr1t-77" not in cast and "Pw-Sekr1t-77" not in log  # ...except the secret
+    assert "Pw-Sekr1t-77" not in viewer.seen
+
+
+@pytest.mark.asyncio
+async def test_a_shared_run_while_recording_reads_back_redacted_through_read_recording(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.3)
+    session.start_recording()
+
+    result = await env.run(["show running-config"])
+
+    session.stop_recording()
+    assert (result.via, result.status) == ("shared", "succeeded")
+    log = next(path for path in (lab_recordings_dir(env.lab_file, LAB_ID) / str(NODE_ID)).iterdir()
+               if path.suffix == ".log")
+    assert "$9$" in log.read_text()  # the stored recording keeps what the console showed
+
+    async def rest(request, credential, method, path, **kwargs):
+        return {"data": {"text": log.read_text(), "truncated": False}}
+
+    monkeypatch.setattr(mcp_tools, "_rest", rest)
+    monkeypatch.setattr(mcp_tools, "_filename", lambda principal, lab: EVENT_KEY)
+    read = await mcp_tools._read_recording(None, None, None, SimpleNamespace(
+        lab=EVENT_KEY, recording_id=f"{NODE_ID}--{log.with_suffix('.cast').name}", offset=0, limit=20000,
+    ))
+
+    assert "enable secret [redacted]" in read["text"] and "$9$" not in read["text"]
+
+
+def test_console_logins_store_fields_and_report_only_which_are_set(cmd_env):
+    assert console_logins.get_login(LAB_ID, NODE_UUID) is None
+    console_logins.set_login(LAB_ID, NODE_UUID, username="ops", password="pw-1")
+    console_logins.set_login(LAB_ID, NODE_UUID, enable_secret="en-1")
+    assert console_logins.get_login(LAB_ID, NODE_UUID) == {"username": "ops", "password": "pw-1", "enable_secret": "en-1"}
+    console_logins.set_login(LAB_ID, NODE_UUID, password="")
+    assert console_logins.has_login(LAB_ID, NODE_UUID) == {"username": True, "password": False, "enable_secret": True}
+    assert "en-1" not in repr(console_logins.has_login(LAB_ID, NODE_UUID))
+    with pytest.raises(ValueError):
+        console_logins.set_login(LAB_ID, NODE_UUID, password="two\rlines")
+    with pytest.raises(ValueError):
+        console_logins.set_login("lab:1", NODE_UUID, username="ops")
+    console_logins.clear_login(LAB_ID, NODE_UUID)
+    assert console_logins.get_login(LAB_ID, NODE_UUID) is None
+    assert console_logins.has_login(LAB_ID, NODE_UUID) == {"username": False, "password": False, "enable_secret": False}
+    console_logins.clear_login(LAB_ID, NODE_UUID)  # idempotent
+
+
+# ---------------------------------------------------------------------------
+# Shared console
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_shared_relay_runs_on_the_users_console_drops_their_keys_and_releases(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["show vrrp"] = 0.8
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.3)
+    head = ws_hub.head_seq(EVENT_KEY)
+
+    task = asyncio.create_task(env.run(["show vrrp"]))
+    assert await until(lambda: "show vrrp" in env.fake.submitted)
+    assert session.console_busy
+    await viewer.type("reload\r")       # dropped while the run holds the input
+    result = await task
+
+    assert (result.via, result.status) == ("shared", "succeeded")
+    assert "State is Master" in result.outputs[0].output
+    assert "reload" not in "".join(env.fake.received)
+    assert not session.console_busy and not session.endpoint_busy
+    assert "State is Master" in viewer.seen  # the user watched the run
+    assert await until(lambda: len(lease_events(head)) == 2)
+    assert lease_events(head) == [
+        {"node_id": NODE_ID, "console": "primary", "owner": "assistant", "active": True},
+        {"node_id": NODE_ID, "console": "primary", "owner": "assistant", "active": False},
+    ]
+    await viewer.type("show vrrp\r")    # input is the user's again
+    assert await until(lambda: env.fake.submitted.count("show vrrp") == 2)
+    assert not env.recorder._sessions[session.session_id].headless
+
+
+@pytest.mark.asyncio
+async def test_half_typed_line_on_the_users_console_is_refused_untouched(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await viewer.type("sh")
+    await viewer.wait_for("Router#sh")
+    await asyncio.sleep(0.3)
+    received = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "user_typing"
+    assert env.fake.received == received
+    assert not session.console_busy
+
+
+@pytest.mark.asyncio
+async def test_unsent_input_on_the_users_console_is_refused(make_env):
+    env = await make_env(FakeIol(setup=False, mode="exec", enable_secret="x"))
+    session, viewer = await env.browser()
+    await viewer.type("enable\r")
+    await viewer.wait_for("Password:")
+    await viewer.type("abc")            # no echo at a password prompt
+    assert await until(lambda: session.console_input_pending)
+    head = ws_hub.head_seq(EVENT_KEY)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "user_typing"
+    assert env.fake.typed == "abc" and env.fake.secrets == []
+    assert not session.console_busy and lease_events(head) == []
+
+
+@pytest.mark.asyncio
+async def test_a_shared_console_in_configuration_mode_is_refused_untouched(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    session, viewer = await env.browser()
+    await viewer.type("configure terminal\r")
+    await viewer.wait_for("Router(config)#")
+    await asyncio.sleep(0.3)
+    received = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "user_busy"
+    assert env.fake.received == received and env.fake.mode == "config"
+    assert not session.console_busy
+
+
+@pytest.mark.asyncio
+async def test_a_log_line_after_the_users_partial_input_does_not_hide_it(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await viewer.type("sh")
+    await viewer.wait_for("Router#sh")
+    await env.fake.log("*Mar  1 00:00:01.000: %LINK-3-UPDOWN: Interface Ethernet0/1, changed state to up")
+    await viewer.wait_for("UPDOWN")
+    await asyncio.sleep(0.3)
+    assert not session.console_input_pending  # the log line cleared the old marker
+    received = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "user_typing"
+    assert env.fake.received == received and env.fake.typed == "sh"  # no ^C discarded it
+    assert not session.console_busy
+
+
+@pytest.mark.asyncio
+async def test_an_enable_password_prompt_this_run_did_not_cause_gets_no_secret(make_env):
+    env = await make_env(FakeIol(setup=False, mode="exec", enable_secret="En-1"))
+    console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1", enable_secret="En-1")
+    _session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router>")
+    await viewer.type("enable\r")
+    await viewer.wait_for("Password:")
+    await asyncio.sleep(0.3)
+    received = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "privilege_required"
+    assert env.fake.received == received and env.fake.secrets == []
+
+
+@pytest.mark.asyncio
+async def test_an_enable_prompt_of_a_device_reached_from_the_console_never_gets_the_enable_secret(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1", enable_secret="En-1")
+    _session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await viewer.type("telnet 10.0.0.2\r")
+    await viewer.wait_for("Password:")
+    await viewer.type("r2\r")
+    await viewer.wait_for("R2>")
+    await viewer.type("enable\r")
+    assert await until(lambda: env.fake.mode == "remote_enable")
+    await asyncio.sleep(0.3)
+    received = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "privilege_required"
+    assert env.fake.received == received and env.fake.secrets == ["r2"]  # only what the user typed
+
+
+@pytest.mark.asyncio
+async def test_a_shared_console_at_user_exec_is_refused_without_typing_enable(make_env):
+    env = await make_env(FakeIol(setup=False, mode="exec"))
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router>")
+    await asyncio.sleep(0.3)
+    received = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "privilege_required"
+    assert refused.value.message == (
+        "Your console is not in privileged mode; enter enable yourself or close the console so the assistant can "
+        "sign in headlessly."
+    )
+    assert env.fake.received == received and env.fake.mode == "exec" and not session.console_busy
+
+
+@pytest.mark.parametrize("remote_login", [False, True])
+@pytest.mark.asyncio
+async def test_a_session_opened_to_another_device_never_gets_the_saved_sign_in(make_env, remote_login):
+    env = await make_env(FakeIol(setup=False, mode="privileged", remote_login=remote_login))
+    console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1", enable_secret="En-1")
+    _session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await viewer.type("telnet 10.0.0.2\r")
+    await viewer.wait_for("Username:" if remote_login else "Password:")
+    await asyncio.sleep(0.3)
+    received = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "privilege_required"
+    assert env.fake.received == received and env.fake.secrets == []
+
+
+@pytest.mark.parametrize(
+    "make_fake,template,node_type,shown",
+    [
+        (lambda: FakeVyos(banner=True), "vyos", "qemu", "vyos login:"),
+        (lambda: FakeIol(setup=True), "iol", "iol", "[yes/no]:"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_shared_console_not_at_its_idle_prompt_gets_no_keystroke(make_env, make_fake, template, node_type, shown):
+    env = await make_env(make_fake(), template=template, node_type=node_type)
+    session, viewer = await env.browser()
+    await viewer.wait_for(shown)
+    await asyncio.sleep(0.3)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "privilege_required"
+    assert env.fake.received == [] and not session.console_busy
+
+
+def test_a_password_prompt_is_answered_only_from_its_own_flow_and_never_for_another_device():
+    profile = console_profiles.load_profile_text(IOS_PROFILE.lstrip("\n"), source="test")
+    definition = console_profiles.build_command_definition(profile, ["show vrrp"], definition_id="probe")
+    prepare = lcc._Prepare(profile, definition, {"username": "admin", "password": "Pw-1", "enable_secret": "En-1"})
+
+    def console(text):
+        return SimpleNamespace(console_tail=text)
+
+    # The sign-in flow, from the saved user name at the node's sign-in prompt.
+    flow, index, step = prepare.answered_flow(console("\r\nUsername: admin\r\nPassword: "), "password")
+    assert (flow, index) == ("login", 1) and step.send == "{{password}}"
+    # An enable prompt this run did not cause, on the node or another device: never.
+    assert prepare.answered_flow(console("Router>enable\r\nPassword: "), "password") is None
+    assert prepare.answered_flow(console("R2>enable\r\nPassword: "), "password") is None
+    # Another user name, or no context at all: ambiguous.
+    assert prepare.answered_flow(console("Username: bob\r\nPassword: "), "password") is None
+    assert prepare.answered_flow(console("Password: "), "password") is None
+    # A sign-in prompt after a command that may open a session elsewhere.
+    assert prepare.maybe_nested(console("Router#telnet 10.0.0.2\r\nTrying ... Open\r\n\r\nUsername: "))
+    assert prepare.maybe_nested(console("Router#10.0.0.2\r\nUsername: "))
+    assert not prepare.maybe_nested(console("Router#exit\r\n\r\nUsername: "))
+    assert not prepare.maybe_nested(console("Router#ssh 10.0.0.2\r\nPress RETURN to get started!\r\nUsername: "))
+    assert not prepare.maybe_nested(console("\r\nUsername: "))
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_line_after_one_interrupt_is_refused_without_return(make_env):
+    class Stuck(FakeIol):
+        async def interrupt(self, send):
+            await send("\r\n% something the profile does not know\r\n")
+
+    env = await make_env(Stuck(setup=False, mode="exec"))
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "console_not_idle"
+    assert env.fake.received == ["\x03"] and "\r" not in env.fake.received
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_another_users_console_on_the_node_is_refused(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    session, _viewer = await env.browser(username="other")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "console_in_use"
+    assert env.fake.received == []
+    assert list(env.recorder._sessions) == [session.session_id]
+
+
+# ---------------------------------------------------------------------------
+# Classification, redaction, truncation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "commands,allowed,refused",
+    [
+        (["show vrrp", "reload"], OBSERVE, [{"index": 1, "class": "blocked"}]),
+        (["interface Ethernet0/0"], OBSERVE, [{"index": 0, "class": "config"}]),
+        (["wr"], OBSERVE, [{"index": 0, "class": "blocked"}]),
+        (["show run | redirect flash:x"], OBSERVE, [{"index": 0, "class": "blocked"}]),
+        (["ping 10.0.0.1"], frozenset({console_profiles.READ_ONLY}), [{"index": 0, "class": "diagnostic"}]),
+        (["show vrrp", "two\nlines"], OBSERVE, [{"index": 1, "class": "invalid"}]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_commands_outside_the_allowed_classes_are_refused_before_any_console(
+    make_env, commands, allowed, refused,
+):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+
+    with pytest.raises(lcc.ConsoleCommandError) as error:
+        await env.run(commands, allowed=allowed)
+
+    assert error.value.reason == "command_not_allowed"
+    assert error.value.data == {"refused": refused}
+    assert "Nothing was sent" in error.value.message
+    assert env.fake.received == [] and not env.recorder._sessions
+
+
+@pytest.mark.parametrize("commands", [[], ["show vrrp"] * 11, "show vrrp"])
+@pytest.mark.asyncio
+async def test_command_count_is_bounded(make_env, commands):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+
+    with pytest.raises(lcc.ConsoleCommandError) as error:
+        await env.run(commands)
+
+    assert error.value.reason == "invalid_commands" and env.fake.received == []
+
+
+@pytest.mark.asyncio
+async def test_node_without_a_profile_is_refused(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"), template="unknown")
+
+    with pytest.raises(lcc.ConsoleCommandError) as error:
+        await env.run(["show vrrp"])
+
+    assert error.value.reason == "console_unsupported" and env.fake.received == []
+
+
+@pytest.mark.asyncio
+async def test_output_is_redacted_and_clipped_per_command(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+
+    result = await env.run(["show running-config", "show vrrp"])
+
+    assert result.status == "succeeded"
+    config, vrrp = result.outputs
+    assert "enable secret [redacted]" in config.output
+    assert "username admin privilege 15 secret [redacted]" in config.output
+    assert "$9$" not in config.output
+    assert config.truncated is True and len(config.output) == 400
+    assert vrrp.truncated is False and "State is Master" in vrrp.output
+    # Redacted before it was written: the capture on disk, the run record and
+    # every file of the run never hold the secret.
+    raw = env.runner.artifact_path(lab_file=env.lab_file, lab_id=LAB_ID, run_id=result.run_id, name="c1").read_text()
+    assert "enable secret [redacted]" in raw and "$9$" not in raw
+    run_files = [path for path in cs.runs_root(env.lab_file, LAB_ID).rglob("*") if path.is_file()]
+    assert run_files and all("$9$" not in path.read_text() for path in run_files)
+    record = env.runner.get_run(lab_file=env.lab_file, lab_id=LAB_ID, run_id=result.run_id)
+    assert "$9$" not in json.dumps(record)
+    await env.settled()
+
+
+# ---------------------------------------------------------------------------
+# Lease events, cancellation, reading
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_headless_run_publishes_the_lease_and_no_command_text(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    head = ws_hub.head_seq(EVENT_KEY)
+
+    await env.run(["show vrrp"])
+
+    assert await until(lambda: len(lease_events(head)) == 2)
+    assert [event["active"] for event in lease_events(head)] == [True, False]
+    assert all(set(event) == {"node_id", "console", "owner", "active"} for event in lease_events(head))
+    assert {event["owner"] for event in lease_events(head)} == {"assistant"}
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_caller_mid_run_releases_the_console_and_the_lease(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["show tech-support"] = 30
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.3)
+    head = ws_hub.head_seq(EVENT_KEY)
+
+    task = asyncio.create_task(env.run(["show tech-support"]))
+    assert await until(lambda: "show tech-support" in env.fake.submitted)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not session.console_busy and not env.runner._runs
+    assert await until(lambda: len(lease_events(head)) == 2)
+    assert [event["active"] for event in lease_events(head)] == [True, False]
+    runs = env.runner.list_runs(lab_file=env.lab_file, lab_id=LAB_ID)
+    assert [(run["status"], run["reason"]) for run in runs] == [("cancelled", "cancelled")]
+    # The cancelled command was interrupted and paging restored before the release.
+    assert env.fake.aborts == 1 and env.fake.terminal_length == 24
+
+
+@pytest.mark.asyncio
+async def test_the_lease_is_released_only_after_the_engine_lets_go_of_the_input(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["show tech-support"] = 30
+    monkeypatch.setattr(lcc, "CLOSE_TIMEOUT", 0.01)  # the caller stops waiting before the run ends
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.3)
+    head = ws_hub.head_seq(EVENT_KEY)
+
+    task = asyncio.create_task(env.run(["show tech-support"]))
+    assert await until(lambda: "show tech-support" in env.fake.submitted)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert session.console_busy  # still recovering the console
+    assert [event["active"] for event in lease_events(head)] == [True]
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+    assert refused.value.reason == "run_in_progress"
+    assert await until(lambda: not session.console_busy and len(lease_events(head)) == 2)
+    assert [event["active"] for event in lease_events(head)] == [True, False]
+    assert await until(lambda: "admin" not in env.service._busy)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_headless_run_closes_its_relay(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["show tech-support"] = 30
+
+    task = asyncio.create_task(env.run(["show tech-support"]))
+    assert await until(lambda: "show tech-support" in env.fake.submitted)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    await env.settled()
+    assert not env.recorder._sessions
+
+
+@pytest.mark.asyncio
+async def test_read_console_reads_only_the_users_own_open_console(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    read = dict(user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID)
+
+    assert env.service.read_console(**read, lab_data=env.lab_data) == {
+        "open": False, "text": "", "output_age_s": None, "input_pending": False, "leased": False,
+    }
+    _session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await viewer.type("show running-config\r")
+    await viewer.wait_for("--More--")
+    await asyncio.sleep(0.2)
+
+    state = env.service.read_console(**read, lab_data=env.lab_data)
+    assert state["open"] is True and state["leased"] is False and state["input_pending"] is False
+    assert isinstance(state["output_age_s"], float)
+    assert "\x1b" not in state["text"] and "\r" not in state["text"]
+    assert "enable secret [redacted]" in state["text"] and "$9$" not in state["text"]
+    assert len(state["text"]) <= lcc.READ_CONSOLE_CHARS
+    # Another user's view of the node: nothing is open for them, nothing is attached.
+    assert env.service.read_console(
+        user=OTHER, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )["open"] is False
+    assert len(env.recorder._sessions) == 1
+
+
+@pytest.mark.asyncio
+async def test_read_console_drops_a_first_line_cut_by_the_full_tail(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.2)
+    # A full tail whose first line starts inside ``enable secret``.
+    head = "cret 9 TOPSECRET-VALUE\r\n"
+    filler = "Router#\r\n" * (CONSOLE_TAIL_CHARS // 9 + 1)
+    session._tail = (head + filler)[:CONSOLE_TAIL_CHARS - len("Router#")] + "Router#"
+    assert len(session.console_tail) == CONSOLE_TAIL_CHARS and session.console_tail.startswith("cret 9")
+
+    state = env.service.read_console(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )
+
+    assert "TOPSECRET" not in state["text"] and "cret 9" not in state["text"]
+    assert state["text"].endswith("Router#")
+
+
+@pytest.mark.asyncio
+async def test_output_is_redacted_by_every_shipped_profile_after_the_nodes_own(make_env, monkeypatch):
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    # A VyOS-format line no IOS pattern covers.
+    env.fake.extra["show version"] = ["Cisco IOS Software", "    community Pub-C0mm {", "    }"]
+
+    result = await env.run(["show version"])
+
+    assert result.status == "succeeded"
+    assert "Cisco IOS Software" in result.outputs[0].output and "Pub-C0mm" not in result.outputs[0].output
+    raw = env.runner.artifact_path(lab_file=env.lab_file, lab_id=LAB_ID, run_id=result.run_id, name="c1").read_text()
+    assert "community [redacted]" in raw and "Pub-C0mm" not in raw
+    await env.settled()
+
+    _session, viewer = await env.browser()
+    await viewer.type("show version\r")
+    await viewer.wait_for("Pub-C0mm")
+    await asyncio.sleep(0.2)
+    state = env.service.read_console(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )
+    assert "community [redacted]" in state["text"] and "Pub-C0mm" not in state["text"]
+
+
+@pytest.mark.parametrize("template", ["unknown", None])
+@pytest.mark.asyncio
+async def test_read_console_refuses_a_node_without_a_profile(make_env, template):
+    env = await make_env(FakeIol(setup=False, mode="privileged"), template=template or "iol")
+    _session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    read = dict(user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID)
+    if template is not None:
+        read["lab_data"] = env.lab_data  # a node no profile covers; ``None``: no lab data to tell
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        env.service.read_console(**read)
+
+    assert refused.value.reason == "no_profile" and refused.value.code == 422
+
+
+# ---------------------------------------------------------------------------
+# Ordinary snippet runs announce their lease too
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_snippet_runs_publish_a_snippet_lease(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.3)
+    profile = console_profiles.get_profile("ios")
+    definition = console_profiles.build_command_definition(profile, ["show vrrp"], definition_id="probe")
+    env.runner._library = FakeLibrary(definition)
+    head = ws_hub.head_seq(EVENT_KEY)
+    monkeypatch.setattr(
+        TemplateService, "get_template",
+        lambda self, node_type, key: SimpleNamespace(console_snippets=["probe"], key=key),
+    )
+    record = env.runner.start(
+        lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID, console="primary",
+        username="admin", snippet_id="probe", revision=definition.revision, variables={},
+        console_session=session.session_id,
+        runtime_generation=NodeRuntimeService().runtime_generation(LAB_ID, NODE_ID),
+        recorder=env.recorder, audit={"detail": {}},
+    )
+    await asyncio.wait_for(asyncio.shield(env.runner._runs[record["id"]].task), 10)
+
+    assert await until(lambda: len(lease_events(head)) == 2)
+    assert [(event["owner"], event["active"]) for event in lease_events(head)] == [("snippet", True), ("snippet", False)]
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics that do not end, and the shipped profiles
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "make_fake,template,node_type,key,restore",
+    [
+        (lambda: FakeIol(setup=False, mode="privileged"), "iol", "iol", "\x1e", "terminal length 24"),
+        (lambda: FakeVyos(banner=True), "vyos", "qemu", "\x03", "set terminal length 24"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_diagnostic_outliving_its_step_timeout_is_interrupted_and_the_run_goes_on(
+    make_env, make_fake, template, node_type, key, restore,
+):
+    env = await make_env(make_fake(), template=template, node_type=node_type)
+
+    result = await env.run(["traceroute 10.9.9.9", "show vrrp"])
+
+    assert result.status == "succeeded"
+    trace, vrrp = result.outputs
+    assert "1 10.0.0.1 1 msec" in trace.output and "*  *  *" in trace.output
+    assert (trace.truncated, trace.reason) == (True, lcc.COMMAND_TIMEOUT)
+    assert (vrrp.truncated, vrrp.reason) == (False, None) and vrrp.output.strip()
+    assert env.fake.aborts == 1 and env.fake.received.count(key) == 1
+    assert env.fake.submitted[-2:] == ["show vrrp", restore]  # paging restored after the interrupt
+    await env.settled()
+    assert not env.runner._runs
+
+
+@pytest.mark.parametrize(
+    "make_fake,template,node_type,commands,expected",
+    [
+        (lambda: FakeIol(setup=True), "iol", "iol", ["show vrrp"], "State is Master"),
+        (lambda: FakeVyos(banner=False), "vyos", "qemu", ["show vrrp", "ping 10.0.0.2 count 3"], "MASTER"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_shipped_profiles_prepare_and_run_on_the_fakes(
+    make_env, monkeypatch, make_fake, template, node_type, commands, expected,
+):
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    env = await make_env(make_fake(), template=template, node_type=node_type)
+
+    result = await env.run(commands)
+
+    assert (result.status, result.reason) == ("succeeded", None)
+    assert len(result.outputs) == len(commands) and expected in result.outputs[0].output
+    await env.settled()
+
+
+# ---------------------------------------------------------------------------
+# Commands that print nothing, and commands that did not run
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "make_fake,template,node_type",
+    [
+        (lambda: FakeIol(setup=False, mode="privileged"), "iol", "iol"),
+        (lambda: FakeVyos(banner=True), "vyos", "qemu"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_command_that_prints_nothing_is_an_empty_output_not_a_failure(
+    make_env, make_fake, template, node_type,
+):
+    env = await make_env(make_fake(), template=template, node_type=node_type)
+
+    alone = await env.run(["show ip bgp summary"])
+    await env.settled()
+    both = await env.run(["show ip bgp summary", "show vrrp"])
+
+    assert (alone.status, alone.reason, alone.not_run) == ("succeeded", None, ())
+    assert alone.outputs == (lcc.CommandOutput(command="show ip bgp summary", output="", truncated=False),)
+    assert (both.status, both.not_run) == ("succeeded", ())
+    assert [(output.command, output.truncated) for output in both.outputs] == [
+        ("show ip bgp summary", False), ("show vrrp", False),
+    ]
+    assert both.outputs[0].output == "" and both.outputs[1].output.strip()
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_commands_after_a_failure_are_reported_as_not_run(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+
+    result = await env.run(["show vrrp", "show bogus", "show ip bgp summary"])
+
+    assert (result.status, result.reason) == ("failed", "command_error")
+    assert [output.command for output in result.outputs] == ["show vrrp"]
+    assert result.not_run == ("show bogus", "show ip bgp summary")
+    assert "show ip bgp summary" not in env.fake.submitted
+    # The error left the console at its prompt: no interrupt, paging restored.
+    assert env.fake.submitted[-1] == "terminal length 24" and env.fake.terminal_length == 24
+    assert "\x1e" not in env.fake.received and result.unresolved_settings == ()
+    await env.settled()
+
+
+@pytest.mark.parametrize(
+    "make_fake,template,node_type,key,restore",
+    [
+        (lambda: FakeIol(setup=False, mode="privileged"), "iol", "iol", "\x1e", "terminal length 24"),
+        (lambda: FakeVyos(banner=True), "vyos", "qemu", "\x03", "set terminal length 24"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_read_only_command_that_never_ends_is_interrupted_and_paging_restored(
+    make_env, make_fake, template, node_type, key, restore,
+):
+    env = await make_env(make_fake(), template=template, node_type=node_type)
+    env.fake.pause["show vrrp"] = 60  # a read-only command that never answers
+
+    result = await env.run(["show vrrp", "show ip bgp summary"])
+
+    assert (result.status, result.reason) == ("failed", "prompt_timeout")
+    assert result.outputs == () and result.not_run == ("show vrrp", "show ip bgp summary")
+    assert env.fake.aborts == 1 and env.fake.received.count(key) == 1
+    assert env.fake.submitted[-1] == restore and env.fake.terminal_length == 24
+    assert result.unresolved_settings == ()
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_unresolved_settings_are_reported_when_the_console_never_comes_back(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["show vrrp"] = 60
+    env.fake.ABORT_KEY = "\x00"  # the interrupt keystroke does nothing here
+    monkeypatch.setattr(lcc, "INTERRUPT_WAIT", 0.5)
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.status, result.reason) == ("failed", "prompt_timeout")
+    assert env.fake.received.count("\x1e") == lcc.INTERRUPT_ATTEMPTS
+    assert result.unresolved_settings == ("paging",)
+    assert "terminal length 24" not in env.fake.submitted
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_second_run_of_the_same_user_is_refused_before_anything_is_typed(make_env):
+    env = await make_env(FakeIol(setup=False, mode="exec"))
+    env.fake.pause["show vrrp"] = 0.8
+
+    first = asyncio.create_task(env.run(["show vrrp"]))
+    await asyncio.sleep(0)  # the first run claimed its slot and is attaching
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert (refused.value.reason, refused.value.code) == ("run_in_progress", 409)
+    assert refused.value.message == "Another console command run of yours is still in progress."
+    result = await first
+    assert result.status == "succeeded"
+    assert env.fake.submitted.count("enable") == 1 and env.fake.submitted.count("show vrrp") == 1
+    await env.settled()
+    # Once the first run ended, the next one runs.
+    assert (await env.run(["show vrrp"])).status == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_another_users_run_is_not_blocked_by_the_per_user_limit(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.service._busy.add("other")
+
+    assert (await env.run(["show vrrp"])).status == "succeeded"
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"], user=OTHER)
+    assert refused.value.reason == "run_in_progress"
+
+
+def test_a_missing_echo_still_fails_the_capture():
+    profile_text = IOS_PROFILE.lstrip("\n")
+    profile = console_profiles.load_profile_text(profile_text, source="test")
+    definition = console_profiles.build_command_definition(profile, ["show vrrp"], definition_id="probe")
+    runner = lcc._CommandRunner(cs.SnippetRunService(library=FakeLibrary()), definition, profile=profile)
+    step = SimpleNamespace(command="show vrrp", capture="c1", ends_with=None, index=0)
+
+    assert runner._capture(None, step, "show vrrp\n") == ""
+    with pytest.raises(cs.RunFailure) as failure:
+        runner._capture(None, step, "something else\n")
+    assert failure.value.reason == "echo_missing"

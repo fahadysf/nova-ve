@@ -19,7 +19,7 @@ Open **Account → Profile → MCP tab**. Under **Personal access tokens**, choo
 | `labs:read` | Identity, accessible labs, topology, observed node state, interfaces, catalog and lab event cursors. |
 | `labs:write` | Read access plus validated full-lab creation and individual name or layout changes. |
 | `nodes:run` | Read access plus start, stop and bounded state waits. |
-| `console:config` | Read access plus authorized console-related REST routes. |
+| `console:config` | Read access plus authorized console-related REST routes, including [console commands](#run-commands-on-a-console). |
 | `admin` | Controller capacity for an administrator. Lab capabilities require an explicit lab scope. |
 
 Token expiry is between one and 365 days. A personal token cannot manage other tokens. For scripted bootstrap, a signed-in session or the short-lived login bearer can call `POST /api/account/api-tokens` with `name`, `scopes`, `expires_in_days` and optional `lab_prefix`. Read the one-time secret from `data.token`. In Profile, **Test connection** checks a newly issued or pasted token's identity and grants through `GET /api/account/api-tokens/connection`. Initialize the client's Streamable HTTP connection to check the complete proxy and protocol path.
@@ -80,6 +80,7 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | `request_lab_deletion`, `get_lab_deletion_approval`, `delete_lab` | Request, check and apply a human-approved lab deletion. |
 | `start_nodes`, `stop_nodes`, `wait_for_node` | Operate and observe the selected lab. |
 | `request_node_wipe`, `get_wipe_approval`, `wipe_nodes` | Request, check and apply a human-approved wipe. |
+| `run_console_command`, `run_console_commands`, `read_console`, `get_console_profile` | Run read-only and diagnostic CLI commands on running nodes, read an open console, or see what a node allows. Need `console:config`. See [Run commands on a console](#run-commands-on-a-console). |
 | `get_node_logs`, `read_console_capture` | Read bounded logs or an existing console snippet capture. |
 | `list_recordings`, `read_recording` | List a lab's console session recordings (optionally for one node) and read a page of a recording's text with ANSI and control characters removed. Needs `console:config`. |
 | `list_console_runs` | List a lab's console snippet runs, newest first, with status, reason and capture names. Needs `console:config`. |
@@ -99,6 +100,45 @@ These read-only tools return bounded pages of structured data. Lists are newest 
 | `list_console_runs` | `console:config` | `lab`, optional `node_id`, `offset`, `limit` | `runs`, each with `id`, `node_id`, `node_name`, `snippet_id`, `status`, `reason`, `started_at`, `finished_at` and `captures` (capture names for `read_console_capture`); and `next_offset`. |
 
 A read of a lab or node outside the token's grant fails the same way as the REST route it uses.
+
+## Run commands on a console
+
+These tools need `console:config`, the HTML5 console right on the account behind the token, and an administrator who turned on **Let the assistant read node consoles**. Console snippets must be enabled on the instance. Nodes must be running on this host with a telnet console and a template that names a [console profile](console-profiles.md). A command is classified by the node's profile before anything is typed, and only `read_only` and `diagnostic` commands run. Configuration commands are refused, and one refused command refuses the whole request.
+
+| Tool | Input | Result |
+| --- | --- | --- |
+| `get_console_profile` | `lab`, `node_id` | `supported`, the profile `id` and `name`, `read_only_examples`, `diagnostic_examples`, `never_allowed_first_words` and `login` (`username`, `password`, `enable_secret`: whether each is saved, never the values). |
+| `run_console_command` | `lab`, `node_id`, `command` (1 to 256 characters) | One run: `node_id`, `via` (`shared` when your open console was used, `headless` otherwise), `status`, optional `reason` and `run_id`, `outputs` (each with `command`, `output` with secret-looking values replaced by `[redacted]`, `truncated` and, for a command interrupted at its time limit, `reason`), `prompt`, `not_run` (the commands that did not run because the run stopped first, empty after a successful run) and `unresolved_settings` (console settings the run could not restore, such as paging). |
+| `run_console_commands` | `lab`, `node_ids` (1 to 8, distinct), `commands` (1 to 10, run in order on every node) | `results`: one run as above per node, or `{ node_id, error }` with `code`, `message` and `reason` when that node was refused. The nodes run one after another. |
+| `read_console` | `lab`, `node_id` | The tail of the caller's own open console without typing: `node_id`, `open` (false when none is open), `text`, `output_age_s`, `input_pending` and `leased`. |
+
+A run that did not finish reports a `status` other than `success` with a `reason`, and lists the commands that did not run in `not_run`. A failed run interrupts the running command and restores console paging; a setting it could not restore is listed in `unresolved_settings`. While the assistant runs a command on a console the user has open, the user's tab shows a banner and the keys they type are ignored (dropped, not held) until the run ends.
+
+A run can also be refused before anything is typed. Refusal reasons:
+
+| Reason | Status | Meaning |
+| --- | --- | --- |
+| `command_not_allowed` | 403 | A command is not read-only or diagnostic on the node's profile. Nothing was sent. |
+| `no_profile` | 422 | The node's template has no supported console profile. |
+| `user_typing` | 409 | The user has unsent input on the shared console. |
+| `user_busy` | 409 | The user is typing or in configuration mode on the console; the assistant does not interrupt. |
+| `run_in_progress` | 409 | Another console run of the same user is still in progress. Runs go one at a time. |
+| `console_in_use` | 409 | Another user's console session holds the console. |
+| `login_required` | 409 | The console asks for a sign-in and none is saved for the node. |
+
+Secret-looking values are redacted in everything the assistant or an MCP client reads through nova-ve's console tools: command output, saved captures (`read_console_capture`), recordings (`read_recording`), run messages (`get_console_run`, `cancel_console_run`), node logs (`get_node_logs`) and console screens (`read_console`). Redaction uses the node's console profile and, for every node, the patterns of all shipped profiles. `get_console_run` and `cancel_console_run` return only `id`, `node_id`, `node_name`, `snippet_id`, `status`, `reason`, `message`, `started_at`, `finished_at`, `captures`, `unresolved_settings` and `headless`: never a run's commands or variables. Stored recordings and captures on the server keep the original text. The inline capture text that `export_running_config`, `run_readonly_snippet` and the startup-configuration tools return is not redacted. `read_console` and `GET {node}/console/screen` need console snippets enabled, like the commands route, and each read is recorded in the activity log by lab and node only, never the text.
+
+`api_get` refuses the console screen, console profile and console sign-in routes. Use the tools above for those.
+
+### Console sign-in routes
+
+An account saves a node's console sign-in with a signed-in session. A personal access token cannot change it. Values are write-only: reads report which fields are saved.
+
+| Route | Use |
+| --- | --- |
+| `GET {node}/console-login` | `data` has `username`, `password` and `enable_secret`, each a boolean for whether it is saved. |
+| `PUT {node}/console-login` | Body with any of `username`, `password` and `enable_secret` (printable ASCII strings). A field left out keeps its saved value, and an empty string clears it. Send at least one field. |
+| `DELETE {node}/console-login` | Clear all saved fields for the node. |
 
 ## Read other endpoints with `api_get`
 
@@ -183,11 +223,11 @@ A `labs:read` token can receive lab change cursors over `/ws/labs/{lab_path}?las
 
 ## Canvas assistant
 
-The assistant is an independent opt-in in **System → Settings** under **MCP & AI Lab Assistant**. Choose a built-in provider preset (OpenRouter, Anthropic/Claude, OpenAI, Google Gemini, Meta Muse, Ollama) or a custom endpoint, supply an API key, and optionally customize the base URL, model, protocol, temperature, max output tokens, and per-user daily token budget (default 100,000). API keys saved from the UI are encrypted at rest in an account-bound secret vault (`0700`/`0600`, owned by the `nova-ve` service user) and never written to settings files or logs. Environment variables (`LAB_ASSISTANT_BASE_URL`, `LAB_ASSISTANT_MODEL`, `LAB_ASSISTANT_API_KEY`, `LAB_ASSISTANT_DAILY_LIMIT`) remain supported as fallbacks. Changes saved in the MCP & AI Lab Assistant section take effect immediately without restarting the backend. The same section holds **Let the assistant use tools** and **Maximum tool calls per answer** (1 to 100, default 24).
+The assistant is an independent opt-in in **System → Settings** under **MCP & AI Lab Assistant**. Choose a built-in provider preset (OpenRouter, Anthropic/Claude, OpenAI, Google Gemini, Meta Muse, Ollama) or a custom endpoint, supply an API key, and optionally customize the base URL, model, protocol, temperature, max output tokens, and per-user daily token budget (default 100,000). API keys saved from the UI are encrypted at rest in an account-bound secret vault (`0700`/`0600`, owned by the `nova-ve` service user) and never written to settings files or logs. Environment variables (`LAB_ASSISTANT_BASE_URL`, `LAB_ASSISTANT_MODEL`, `LAB_ASSISTANT_API_KEY`, `LAB_ASSISTANT_DAILY_LIMIT`) remain supported as fallbacks. Changes saved in the MCP & AI Lab Assistant section take effect immediately without restarting the backend. The same section holds **Let the assistant use tools**, **Let the assistant read node consoles** (off by default, and needs tools) and **Maximum tool calls per answer** (1 to 100, default 24).
 
 To update an existing model, select its provider preset again or choose a model from the suggestions, then use **Test connection** and save. The test also reports whether the model accepts tool calls. Selecting a preset fills in its current endpoint and default model. When the provider origin changes, enter its API key or clear the stored key before saving. Set an environment API key together with its base URL so the key can be used only for that origin. The Meta Muse preset uses the Meta Model API and requires a key for that API. For Ollama, install the selected model on the Ollama server first (for example, `ollama pull qwen3.5:9b`). The temperature field is disabled for models that use provider-managed sampling.
 
-Open **Assistant** beside the canvas. The assistant reads the lab through the read-only tools in this reference, using short-lived credentials that act as the signed-in user and end with the answer, and shows one activity step for each tool call. It can read nodes, logs, console recordings and snippet run history, and draft proposals. It cannot change a lab, run console commands, or start and stop nodes. See [The lab assistant](../user-guides/lab-assistant.md) for what it can do, what is sent to the model provider, limits and the Stop button. A request can include your message, recent conversation context, installed template information, a bounded summary of the selected lab and the results of its tool calls. Inspect a validated new-lab proposal or a position change for the current lab as text and on the canvas. Revise the proposal through the conversation, discard it, or apply it. Apply uses the stored plan without another model request.
+Open **Assistant** beside the canvas. The assistant reads the lab through the read-only tools in this reference, using short-lived credentials that act as the signed-in user and end with the answer, and shows one activity step for each tool call. It can read nodes, logs, console recordings and snippet run history, and draft proposals. It cannot change a lab, run configuration commands on a console, or start and stop nodes. With **Let the assistant read node consoles** on, it can run read-only and diagnostic console commands and read an open console; see [Run commands on a console](#run-commands-on-a-console). See [The lab assistant](../user-guides/lab-assistant.md) for what it can do, what is sent to the model provider, limits and the Stop button. A request can include your message, recent conversation context, installed template information, a bounded summary of the selected lab and the results of its tool calls. Inspect a validated new-lab proposal or a position change for the current lab as text and on the canvas. Revise the proposal through the conversation, discard it, or apply it. Apply uses the stored plan without another model request.
 
 Plans carry the existing lab's identity and revision. For structural proposals, the canvas overlay and text review show affected additions, removals and connections. If the lab changes during review, revise the proposal against the latest revision and inspect its diff before applying. The review reports when a running device or an existing host resource requires a separate step.
 
@@ -209,6 +249,8 @@ Here `{node}` means `/api/labs/{lab}/nodes/{node_id}` and `{lab}` means the save
 | Durable lifecycle execution and history | `POST` or `GET /api/labs/{lab}/operations`, `GET /api/labs/{lab}/operations/{id}`, `POST /api/labs/{lab}/operations/{id}/cancel` |
 | Link controls | `GET` or `POST /api/labs/{lab}/links/{link_id}/runtime`; both ends of a link: `POST /api/labs/{lab}/link-runtime` |
 | Headless console | `{node}/console/headless` and its `export`, `snippets` and `config` routes |
+| Console commands | `POST {node}/console/commands` with `commands` and optional `allow` (`read_only`, `diagnostic`), `GET {node}/console/screen`, `GET {node}/console/profile` |
+| Console sign-in | `GET`, `PUT` or `DELETE {node}/console-login` |
 | Startup configuration | `{node}/startup-config` and its `read`, `reads`, `approvals` and `apply` routes |
 | Interface capture | `POST {node}/interfaces/{interface_index}/capture` |
 

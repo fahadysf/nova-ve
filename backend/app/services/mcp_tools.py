@@ -13,7 +13,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 import psutil
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator
 
 from app.config import get_settings
 from app.request_context import client_ip
@@ -33,6 +33,7 @@ from app.routers.lab_startup_config import (
 )
 from app.schemas.lab_operations import LAB_ID_HEADER, OperationDetail, OperationPage, OperationRequest
 from app.schemas.network import NetworkType
+from app.services import console_profiles
 from app.services.console_snippets import clean_console_text
 from app.services.lab_auto_layout import LayoutOptions
 from app.services.lab_authoring import CloneRequest
@@ -42,6 +43,13 @@ from app.services.lab_service import _labs_dir, _normalize_relative_lab_path
 from app.services.mcp_api_get import ApiGet, run_api_get
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.ws_hub import ws_hub
+
+
+# Console commands (#561): how many nodes and commands one call takes.
+CONSOLE_MAX_NODES = 8
+CONSOLE_MAX_COMMANDS = 10
+# Only these classes run through the tools; configuration is never one of them.
+CONSOLE_COMMAND_CLASSES = ["read_only", "diagnostic"]
 
 
 class ToolError(ValueError):
@@ -256,6 +264,32 @@ class NodeDetail(BaseModel):
     runtime_state: str
     interfaces: list[NodeInterfaceDetail]
     resources: dict[str, int | float | None] | None = None
+
+
+class RunConsoleCommand(NodeTarget):
+    command: str = Field(min_length=1, max_length=256, description="One read-only or diagnostic CLI command.")
+
+
+class RunConsoleCommands(LabTarget):
+    node_ids: list[int] = Field(min_length=1, max_length=CONSOLE_MAX_NODES, description="Nodes to run the commands on.")
+    commands: list[str] = Field(
+        min_length=1, max_length=CONSOLE_MAX_COMMANDS,
+        description="Read-only or diagnostic CLI commands, run in order on every node.",
+    )
+
+    @field_validator("node_ids")
+    @classmethod
+    def _distinct_nodes(cls, value: list[int]) -> list[int]:
+        if any(node_id < 1 for node_id in value) or len(set(value)) != len(value):
+            raise ValueError("node_ids must be distinct node ids")
+        return value
+
+    @field_validator("commands")
+    @classmethod
+    def _plain_commands(cls, value: list[str]) -> list[str]:
+        if any(not command.strip() or len(command) > 256 for command in value):
+            raise ValueError("each command must be 1 to 256 characters")
+        return value
 
 
 class ListRecordings(Page, LabTarget):
@@ -811,12 +845,64 @@ async def _list_recordings(request, principal, credential, args):
     return {"recordings": [_subset(item, fields) for item in items], "next_offset": offset}
 
 
+def _redact_console_text(filename: str, node_id: object, text: str) -> str:
+    """``text`` read from a node's console, redacted before a tool returns it.
+
+    The node's console profile, then the patterns of every shipped profile
+    (which also cover a node without a profile). Stored files keep their
+    original text; only what the tools return is redacted. Blocking: call it
+    through :func:`_redact_console`.
+    """
+    if not text:
+        return text
+    node = ((_snapshot(filename).get("nodes") or {}).get(str(node_id))) if node_id is not None else None
+    profile = console_profiles.profile_for_node(node) if isinstance(node, dict) else None
+    try:
+        if profile is not None:
+            text = console_profiles.redact_output(profile, text)
+        return console_profiles.redact_generic(text)
+    except console_profiles.ConsoleProfileError:
+        raise ToolError(503, "Console text cannot be redacted right now, so it is not returned.") from None
+
+
+async def _redact_console(filename: str, node_id: object, text: str) -> str:
+    """:func:`_redact_console_text` off the event loop: texts can be large."""
+    return await asyncio.to_thread(_redact_console_text, filename, node_id, text)
+
+
+_RUN_FIELDS = "id node_id node_name snippet_id status reason started_at finished_at unresolved_settings headless"
+
+
+async def _run_view(filename: str, run: dict) -> dict:
+    """What the tools show of a run record: no plan, sent commands or
+    variables (a snippet variable may hold a secret), and the message
+    redacted (a failure message may quote a line of the device's output)."""
+    view = {
+        **_subset(run, _RUN_FIELDS),
+        "captures": [artifact["name"] for artifact in run.get("artifacts") or [] if "name" in artifact],
+    }
+    if "message" in run:
+        message = run["message"]
+        view["message"] = (
+            await _redact_console(filename, run.get("node_id"), message) if isinstance(message, str) else None
+        )
+    return view
+
+
 async def _read_recording(request, principal, credential, args):
-    lab = quote(_filename(principal, args.lab))
+    filename = _filename(principal, args.lab)
+    lab = quote(filename)
     result = await _rest(
         request, credential, "GET", f"/api/labs/{lab}/recordings/{args.recording_id}/content",
     )
+    # The id is "<node id>--<file>": the route above has already validated it.
+    node_dir = args.recording_id.partition("--")[0]
     text = clean_console_text(result["data"]["text"])
+    if result["data"].get("truncated"):
+        # Only the end of a long log is read: its first line may start inside
+        # a keyword (``cret 0 X``) that no redaction recognizes. Drop it.
+        text = text.partition("\n")[2]
+    text = await _redact_console(filename, int(node_dir) if node_dir.isdigit() else None, text)
     end = args.offset + args.limit
     return {
         "recording_id": args.recording_id, "text": text[args.offset:end], "offset": args.offset,
@@ -832,10 +918,8 @@ async def _list_console_runs(request, principal, credential, args):
         params={"node_id": args.node_id} if args.node_id is not None else None,
     )
     items, offset = _page(result["data"], args.offset, args.limit)
-    runs = [{
-        **_subset(run, "id node_id node_name snippet_id status reason started_at finished_at"),
-        "captures": [artifact["name"] for artifact in run.get("artifacts") or [] if "name" in artifact],
-    } for run in items]
+    filename = _filename(principal, args.lab)
+    runs = [await _run_view(filename, {key: value for key, value in run.items() if key != "message"}) for run in items]
     return {"runs": runs, "next_offset": offset}
 
 
@@ -934,29 +1018,43 @@ async def _node_logs(request, principal, credential, args):
         params={"tail": args.lines, "follow": "false"},
     )
     raw = result["data"]["logs"].encode()
-    return {"logs": raw[-32768:].decode(errors="replace"), "truncated": len(raw) > 32768}
+    text = raw[-32768:].decode(errors="replace")
+    if len(raw) > 32768 and "\n" in text:
+        # A cut log can start in the middle of a line, and so of a keyword redaction looks for.
+        text = text.split("\n", 1)[1]
+    # Runtime logs can carry console output, so they are redacted like it.
+    return {"logs": await _redact_console(_filename(principal, args.lab), args.node_id, text),
+            "truncated": len(raw) > 32768}
 
 
 async def _console_run(request, principal, credential, args):
-    lab = quote(_filename(principal, args.lab))
+    filename = _filename(principal, args.lab)
+    lab = quote(filename)
     result = await _rest(request, credential, "GET", f"/api/labs/{lab}/snippets/runs/{args.run_id}")
-    return result["data"]
+    return await _run_view(filename, result["data"])
 
 
 async def _cancel_console_run(request, principal, credential, args):
-    lab = quote(_filename(principal, args.lab))
-    result = await _rest(request, credential, "POST", f"/api/labs/{lab}/snippets/runs/{args.run_id}/cancel")
-    return result["data"]
+    filename = _filename(principal, args.lab)
+    result = await _rest(request, credential, "POST", f"/api/labs/{quote(filename)}/snippets/runs/{args.run_id}/cancel")
+    return await _run_view(filename, result["data"])
 
 
 async def _console_capture(request, principal, credential, args):
-    lab = quote(_filename(principal, args.lab))
+    filename = _filename(principal, args.lab)
+    lab = quote(filename)
     result = await _rest(
         request, credential, "GET",
         f"/api/labs/{lab}/snippets/runs/{args.run_id}/files/{quote(args.capture, safe='')}/content",
     )
+    # Any run's capture (a user's running-config export too) is redacted with
+    # the profile of the node it was read from.
+    run = await _rest(request, credential, "GET", f"/api/labs/{lab}/snippets/runs/{args.run_id}")
+    data = _subset(result["data"], "name text truncated")
+    if isinstance(data.get("text"), str):
+        data["text"] = await _redact_console(filename, run["data"].get("node_id"), data["text"])
     resource = "/".join((quote(args.lab, safe=""), args.run_id, quote(args.capture, safe="")))
-    return {**_subset(result["data"], "name text truncated"), "uri": "nova-ve://console/" + resource}
+    return {**data, "uri": "nova-ve://console/" + resource}
 
 
 async def _capture_interface(request, principal, credential, args):
@@ -1106,6 +1204,69 @@ async def _wait(request, principal, credential, args):
         await asyncio.sleep(min(1, remaining))
 
 
+def _console_node_path(principal, lab: str, node_id: int) -> str:
+    return f"/api/labs/{quote(_filename(principal, lab))}/nodes/{node_id}/console"
+
+
+async def _run_console_on(request, principal, credential, lab: str, node_id: int, commands: list[str]) -> dict:
+    result = await _rest(
+        request, credential, "POST", _console_node_path(principal, lab, node_id) + "/commands",
+        body={"commands": commands, "allow": CONSOLE_COMMAND_CLASSES},
+    )
+    return result["data"]
+
+
+async def _run_console_command(request, principal, credential, args):
+    return await _run_console_on(request, principal, credential, args.lab, args.node_id, [args.command])
+
+
+#: Wall-clock budget for one multi-node console call. The nodes run one after
+#: another, so the call stops starting nodes when the budget is spent and
+#: reports the rest as not run: what already ran is never lost to a timeout.
+CONSOLE_BATCH_BUDGET_SECONDS = 300.0
+
+
+async def _run_console_commands(request, principal, credential, args):
+    # One node after another: the console engine allows one run per account at a time.
+    results = []
+    deadline = time.monotonic() + CONSOLE_BATCH_BUDGET_SECONDS
+    for position, node_id in enumerate(args.node_ids):
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            for skipped in args.node_ids[position:]:
+                results.append({"node_id": skipped, "error": {
+                    "code": 408, "reason": "time_budget",
+                    "message": "Not run: the time for this call was spent on the nodes before it.",
+                }})
+            break
+        try:
+            results.append(await asyncio.wait_for(
+                _run_console_on(request, principal, credential, args.lab, node_id, args.commands), remaining,
+            ))
+        except TimeoutError:
+            results.append({"node_id": node_id, "error": {
+                "code": 408, "reason": "time_budget",
+                "message": "Stopped: the time for this call ran out while this node was running.",
+            }})
+        except ToolError as exc:
+            # One node's refusal is that node's result, not the call's.
+            error = {"code": exc.code, "message": str(exc)}
+            if exc.reason is not None:
+                error["reason"] = exc.reason
+            results.append({"node_id": node_id, "error": error})
+    return {"results": results}
+
+
+async def _read_console(request, principal, credential, args):
+    result = await _rest(request, credential, "GET", _console_node_path(principal, args.lab, args.node_id) + "/screen")
+    return {"node_id": args.node_id, **result["data"]}
+
+
+async def _console_profile(request, principal, credential, args):
+    result = await _rest(request, credential, "GET", _console_node_path(principal, args.lab, args.node_id) + "/profile")
+    return {"node_id": args.node_id, **result["data"]}
+
+
 @dataclass(frozen=True)
 class Tool:
     description: str
@@ -1136,6 +1297,22 @@ TOOLS = {
     "api_get": Tool("Read any allowlisted nova-ve GET endpoint as the caller; JSON only, secrets redacted.",
                     "labs:read", ApiGet, run_api_get),
     "get_headless_console": Tool("List approved template console operations and local eligibility.", "console:config", NodeTarget, _headless_capabilities),
+    "get_console_profile": Tool(
+        "Read which console commands may run on a node (examples of read-only and diagnostic commands) and whether a "
+        "console sign-in is saved for it. Never returns secrets.", "console:config", NodeTarget, _console_profile),
+    "run_console_command": Tool(
+        "Run one read-only or diagnostic CLI command (for example show or ping) on a running node's console and "
+        "return its output. Configuration commands are refused. not_run lists commands that did not run; "
+        "unresolved_settings lists console settings the run could not restore.", "console:config", RunConsoleCommand,
+        _run_console_command, False, False),
+    "run_console_commands": Tool(
+        "Run up to 10 read-only or diagnostic CLI commands on each of up to 8 running nodes, one node after another; "
+        "each node reports its own output (with not_run and unresolved_settings when a run stopped early) or error.",
+        "console:config", RunConsoleCommands, _run_console_commands,
+        False, False),
+    "read_console": Tool(
+        "Read the last lines of the user's own open console on a node, without typing anything. open is false "
+        "when no console is open.", "console:config", NodeTarget, _read_console),
     "export_running_config": Tool("Export running configuration using the packaged read-only snippet.", "console:config", HeadlessExport, _export_running_config, idempotent=False),
     "run_readonly_snippet": Tool("Run a supported, read-only template snippet.", "console:config", HeadlessRun, _run_readonly_snippet, idempotent=False),
     "request_console_config": Tool("Request signed-in review of a versioned configuration snippet.", "console:config", HeadlessSnippet, _request_console_config, False, False),

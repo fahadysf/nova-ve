@@ -25,3 +25,5 @@ interface_naming:
   - Gi1/2
   - Gi1/3
   - Gi{port}
+# Console profile (#561): how the server drives the console.
+console_profile: ios

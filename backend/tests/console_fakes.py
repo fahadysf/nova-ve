@@ -1,0 +1,375 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+"""Telnet console stand-ins for an IOL router and a VyOS router (#561).
+
+Both echo each typed character like a serial console (nothing while a
+password is typed), answer a line on Enter, and record what reached them:
+``received`` every character, ``submitted`` every completed line outside a
+password prompt and ``secrets`` the lines typed at one. Nothing here reaches
+a host or a device.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import telnetlib3
+
+IOL_SETUP = (
+    "\r\n\r\n         --- System Configuration Dialog ---\r\n\r\n"
+    "Would you like to enter the initial configuration dialog? [yes/no]: "
+)
+IOL_BANNER = "\r\n\r\nPress RETURN to get started!\r\n\r\n\r\n"
+IOL_VRRP = [
+    "Ethernet0/0 - Group 1",
+    "  State is Master",
+    "  Virtual IP address is 10.0.0.254",
+    "  Virtual MAC address is 0000.5e00.0101",
+    "  Advertisement interval is 1.000 sec",
+    "  Preemption enabled",
+    "  Priority is 110",
+    "  Master Router is 10.0.0.1 (local), priority is 110",
+    "  Master Advertisement interval is 1.000 sec",
+    "  Master Down interval is 3.570 sec",
+]
+IOL_RUNNING = [
+    "Building configuration...",
+    "",
+    "Current configuration : 1043 bytes",
+    "!",
+    "hostname Router",
+    "!",
+    "enable secret 9 $9$abcdefghijklmn$opqrstuvwxyz0123456789ABCDEFGH",
+    "!",
+    "username admin privilege 15 secret 9 $9$ZYXWVUTSRQPONM$lkjihgfedcba9876543210zyxwvu",
+    "!",
+] + [f"interface Ethernet0/{index}\r\n no ip address\r\n shutdown\r\n!" for index in range(8)] + ["end"]
+
+VYOS_VRRP = [
+    "Name    Interface      VRID  State      Priority  Last Transition",
+    "------  -----------  ------  -------  ----------  -----------------",
+    "LAN     eth1              1  MASTER          200  1h2m3s",
+]
+VYOS_PING = [
+    "PING 10.0.0.2 (10.0.0.2) 56(84) bytes of data.",
+    "64 bytes from 10.0.0.2: icmp_seq=1 ttl=64 time=0.512 ms",
+    "64 bytes from 10.0.0.2: icmp_seq=2 ttl=64 time=0.498 ms",
+    "64 bytes from 10.0.0.2: icmp_seq=3 ttl=64 time=0.503 ms",
+    "",
+    "--- 10.0.0.2 ping statistics ---",
+    "3 packets transmitted, 3 received, 0% packet loss, time 2003ms",
+    "rtt min/avg/max/mdev = 0.498/0.504/0.512/0.006 ms",
+]
+
+
+class _Console:
+    """A serial console behind a telnet server: per-character echo, line answers."""
+
+    #: Modes in which typed characters are not echoed (password prompts).
+    SILENT_MODES: frozenset[str] = frozenset()
+    #: The keystroke that stops a running command (a traceroute).
+    ABORT_KEY = "\x03"
+
+    def __init__(self) -> None:
+        self.server = None
+        self.mode = ""
+        self.typed = ""
+        self.received: list[str] = []
+        self.submitted: list[str] = []
+        self.secrets: list[str] = []
+        self.terminal_length: int | None = None
+        self.pause: dict[str, float] = {}       # command -> seconds before it answers (abortable)
+        self.release = asyncio.Event()          # lets a test end a paused answer early
+        self.running: asyncio.Task | None = None  # a command that runs until aborted
+        self.empty = {"show ip bgp summary"}      # commands that print nothing at all
+        self.extra: dict[str, list[str]] = {}    # command -> the lines it prints
+        self.aborts = 0
+        self._send = None                       # the connected client's writer, for unprompted output
+
+    @property
+    def port(self) -> int:
+        return self.server.sockets[0].getsockname()[1]
+
+    async def start(self) -> int:
+        self.server = await telnetlib3.create_server(host="127.0.0.1", port=0, shell=self.shell, term="xterm")
+        return self.port
+
+    async def close(self) -> None:
+        self.release.set()
+        if self.running is not None:
+            self.running.cancel()
+        self.server.close()
+
+    async def shell(self, reader, writer) -> None:
+        async def send(text: str) -> None:
+            writer.write(text)
+            await writer.drain()
+
+        self._send = send
+        try:
+            await self.on_connect(send)
+            while True:
+                data = await reader.read(256)
+                if not data:
+                    return
+                for char in data:
+                    self.received.append(char)
+                    if self.running is not None and not self.running.done():
+                        # A running command reads nothing but its abort key.
+                        if char == self.ABORT_KEY:
+                            self.running.cancel()
+                            self.aborts += 1
+                            await send("\r\n" + self.prompt())
+                        continue
+                    if char in "\r\n":
+                        if char == "\n" and not self.typed and self.received[-2:-1] == ["\r"]:
+                            continue  # the LF of a CRLF
+                        line, self.typed = self.typed, ""
+                        silent = self.mode in self.SILENT_MODES
+                        (self.secrets if silent else self.submitted).append(line)
+                        await send("\r\n")
+                        if not silent and line in self.pause:
+                            # A slow command runs on its own, so its abort key is read meanwhile.
+                            self.running = asyncio.create_task(self.answer(line, send))
+                            continue
+                        await self.answer(line, send)
+                    elif char == "\x03":
+                        self.typed = ""
+                        await self.interrupt(send)
+                    elif char >= " ":
+                        self.typed += char
+                        if self.mode not in self.SILENT_MODES:
+                            await send(char)
+        except (ConnectionError, BrokenPipeError):
+            pass
+        finally:
+            writer.close()
+
+    async def log(self, text: str) -> None:
+        """Print an asynchronous line (a syslog message) as the device would."""
+        await self._send("\r\n" + text + "\r\n")
+
+    async def emit(self, send, lines: list[str]) -> bool:
+        """Print ``lines``, paging at the terminal length; ``False`` when it stopped at --More--."""
+        length = self.terminal_length
+        for index, line in enumerate(lines):
+            if length and index >= length:
+                await send(" --More-- ")
+                return False
+            await send(line + "\r\n")
+        return True
+
+    def trace(self, send) -> None:
+        """Start a traceroute that prints a hop every 0.1 s until aborted."""
+
+        async def hops() -> None:
+            await send("Tracing the route to 10.9.9.9\r\n\r\n  1 10.0.0.1 1 msec 1 msec 1 msec\r\n")
+            hop = 2
+            while True:
+                await asyncio.sleep(0.1)
+                await send(f" {hop:2d}  *  *  *\r\n")
+                hop += 1
+
+        self.running = asyncio.create_task(hops())
+
+    async def paused(self, command: str) -> None:
+        seconds = self.pause.get(command)
+        if seconds:
+            try:
+                await asyncio.wait_for(self.release.wait(), seconds)
+            except TimeoutError:
+                pass
+
+    async def on_connect(self, send) -> None:  # pragma: no cover - overridden
+        raise NotImplementedError
+
+    async def interrupt(self, send) -> None:  # pragma: no cover - overridden
+        raise NotImplementedError
+
+    async def answer(self, line: str, send) -> None:  # pragma: no cover - overridden
+        raise NotImplementedError
+
+
+class FakeIol(_Console):
+    """An IOL router that has just booted with no startup configuration.
+
+    It shows the setup dialog on attach (``setup``), then the post-boot banner,
+    user EXEC (``Router>``), ``enable`` (with an enable-secret prompt when
+    ``enable_secret`` is set) and privileged EXEC (``Router#``). ``show vrrp``
+    and ``show running-config`` answer; output pages at the terminal length
+    (24 by default) until ``terminal length 0``. ``configure terminal`` enters
+    configuration mode (``Router(config)#``) until ``end``; ``telnet <host>``
+    opens a session to another device that asks for a password (or, with
+    ``remote_login``, a user name first). The password ``r2`` signs in there
+    (``R2>``), where ``enable`` asks for a password that is never right.
+    """
+
+    SILENT_MODES = frozenset({"enable_password", "remote_password", "remote_enable"})
+    ABORT_KEY = "\x1e"  # Ctrl-Shift-6
+
+    def __init__(self, *, setup: bool = True, enable_secret: str | None = None, mode: str = "exec",
+                 remote_login: bool = False) -> None:
+        super().__init__()
+        self.setup = setup
+        self.enable_secret = enable_secret
+        self.mode = "setup" if setup else mode
+        self.remote_login = remote_login
+        self.terminal_length = 24
+
+    def prompt(self) -> str:
+        return {
+            "exec": "Router>", "privileged": "Router#", "enable_password": "Password: ", "config": "Router(config)#",
+            "remote_user": "Username: ", "remote_password": "Password: ", "remote_exec": "R2>",
+            "remote_enable": "Password: ",
+        }.get(self.mode, "")
+
+    async def on_connect(self, send) -> None:
+        if self.mode == "setup":
+            await send(IOL_SETUP)
+
+    async def interrupt(self, send) -> None:
+        if self.mode == "setup":
+            await send("\r\n" + IOL_SETUP.lstrip("\r\n"))
+        elif self.mode == "banner":
+            return
+        elif self.mode == "enable_password":
+            self.mode = "exec"
+            await send("\r\n" + self.prompt())
+        else:
+            await send("^C\r\n" + self.prompt())
+
+    async def answer(self, line: str, send) -> None:
+        mode = self.mode
+        if mode == "setup":
+            if line == "no":
+                self.mode = "banner"
+                await send(IOL_BANNER)
+            else:
+                await send("% Please answer 'yes' or 'no'.\r\n" + IOL_SETUP.lstrip("\r\n"))
+            return
+        if mode == "banner":
+            self.mode = "exec"
+            await send(self.prompt())
+            return
+        if mode == "enable_password":
+            self.mode = "privileged" if line == self.enable_secret else "exec"
+            if self.mode == "exec":
+                await send("% Access denied\r\n\r\n")
+            await send(self.prompt())
+            return
+        if mode in ("remote_user", "remote_password"):
+            self.mode = "remote_exec" if mode == "remote_password" and line == "r2" else "remote_password"
+            if mode == "remote_password" and self.mode != "remote_exec":
+                await send("% Login invalid\r\n\r\n")
+            await send(self.prompt())
+            return
+        if mode in ("remote_exec", "remote_enable"):
+            if mode == "remote_exec" and line == "enable":
+                self.mode = "remote_enable"
+            elif mode == "remote_enable":
+                self.mode = "remote_exec"
+                await send("% Access denied\r\n\r\n")
+            await send(self.prompt())
+            return
+        if mode == "config":
+            if line == "end":
+                self.mode = "privileged"
+            elif line:
+                await send("                  ^\r\n% Invalid input detected at '^' marker.\r\n\r\n")
+            await send(self.prompt())
+            return
+        await self.paused(line)
+        if line == "" or line in self.empty:
+            pass
+        elif line == "enable":
+            if self.enable_secret:
+                self.mode = "enable_password"
+            else:
+                self.mode = "privileged"
+        elif line.startswith("terminal length "):
+            self.terminal_length = int(line.rsplit(" ", 1)[1])
+        elif line in self.extra:
+            await self.emit(send, self.extra[line])
+        elif line == "configure terminal" and mode == "privileged":
+            self.mode = "config"
+            await send("Enter configuration commands, one per line.  End with CNTL/Z.\r\n")
+        elif line.startswith("telnet "):
+            await send(f"Trying {line.split()[1]} ... Open\r\n\r\nUser Access Verification\r\n\r\n")
+            self.mode = "remote_user" if self.remote_login else "remote_password"
+        elif line == "show vrrp":
+            await self.emit(send, IOL_VRRP)
+        elif line == "show running-config" and mode == "privileged":
+            await self.emit(send, "\r\n".join(IOL_RUNNING).split("\r\n"))
+        elif line == "show tech-support":
+            await self.emit(send, ["------------------ show version ------------------", "Cisco IOS Software"])
+        elif line.startswith("traceroute "):
+            self.trace(send)
+            return
+        else:
+            await send("                  ^\r\n% Invalid input detected at '^' marker.\r\n\r\n")
+        await send(self.prompt())
+
+
+class FakeVyos(_Console):
+    """A VyOS router's serial console.
+
+    ``vyos login:`` (printed on attach when ``banner``; otherwise RETURN or
+    ``^C`` brings it up), ``Password:`` without echo, then the operational
+    prompt ``vyos@R1:~$``. ``set terminal length``, ``show vrrp`` and
+    ``ping <host> count <n>`` answer.
+    """
+
+    SILENT_MODES = frozenset({"password"})
+
+    def __init__(self, *, banner: bool = True, username: str = "vyos", password: str = "vyos") -> None:
+        super().__init__()
+        self.banner = banner
+        self.username = username
+        self.password = password
+        self.mode = "login"
+        self.login_name = ""
+        self.terminal_length = 24
+
+    def prompt(self) -> str:
+        return {"login": "vyos login: ", "password": "Password: ", "op": "vyos@R1:~$ "}[self.mode]
+
+    async def on_connect(self, send) -> None:
+        if self.banner:
+            await send("\r\nWelcome to VyOS - R1 ttyS0\r\n\r\n" + self.prompt())
+
+    async def interrupt(self, send) -> None:
+        if self.mode == "password":
+            self.mode = "login"
+        await send("\r\n" + self.prompt())
+
+    async def answer(self, line: str, send) -> None:
+        if self.mode == "login":
+            if line:
+                self.login_name = line
+                self.mode = "password"
+            await send(self.prompt())
+            return
+        if self.mode == "password":
+            if (self.login_name, line) == (self.username, self.password):
+                self.mode = "op"
+                await send("Welcome to VyOS!\r\n\r\n" + self.prompt())
+            else:
+                self.mode = "login"
+                await send("\r\nLogin incorrect\r\n" + self.prompt())
+            return
+        await self.paused(line)
+        if line == "" or line in self.empty:
+            pass
+        elif line.startswith("set terminal length "):
+            self.terminal_length = int(line.rsplit(" ", 1)[1])
+        elif line == "show vrrp":
+            await self.emit(send, VYOS_VRRP)
+        elif line.startswith("ping ") and " count " in line:
+            await self.emit(send, VYOS_PING)
+        elif line.startswith("traceroute "):
+            self.trace(send)
+            return
+        else:
+            await send(f"\r\n  Invalid command: [{line.split(' ', 1)[0]}]\r\n\r\n")
+        await send(self.prompt())

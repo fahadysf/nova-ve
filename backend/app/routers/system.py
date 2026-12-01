@@ -135,7 +135,7 @@ def _validate_assistant_url(value) -> str:
 
 
 def _validate_override(key: str, value) -> object:
-    if key in {"MCP_ENABLED", "LAB_ASSISTANT_ENABLED", "LAB_ASSISTANT_TOOLS_ENABLED"}:
+    if key in {"MCP_ENABLED", "LAB_ASSISTANT_ENABLED", "LAB_ASSISTANT_TOOLS_ENABLED", "LAB_ASSISTANT_CONSOLE_ENABLED"}:
         return bool(value)
     if key == "MCP_ALLOWED_ROLES":
         return _validate_mcp_roles(value)
@@ -417,6 +417,7 @@ async def get_settings_route(
             "assistant_daily_limit": int(getattr(settings, "LAB_ASSISTANT_DAILY_LIMIT", 100_000)),
             "assistant_tools_enabled": bool(getattr(settings, "LAB_ASSISTANT_TOOLS_ENABLED", True)),
             "assistant_max_tool_calls": int(getattr(settings, "LAB_ASSISTANT_MAX_TOOL_CALLS", 24)),
+            "assistant_console_enabled": bool(getattr(settings, "LAB_ASSISTANT_CONSOLE_ENABLED", False)),
             "assistant_api_key_configured": api_key_source != "none",
             "assistant_api_key_source": api_key_source,
             "assistant_api_key_hint": api_key_hint,
@@ -580,6 +581,7 @@ class LabAutomationUpdateBody(BaseModel):
     assistant_daily_limit: int | None = None
     assistant_tools_enabled: bool | None = None
     assistant_max_tool_calls: int | None = None
+    assistant_console_enabled: bool | None = None
     assistant_api_key: str | None = None
     clear_api_key: bool = False
 
@@ -606,6 +608,7 @@ _LAB_AUTOMATION_FIELD_MAP = {
     "assistant_daily_limit": "LAB_ASSISTANT_DAILY_LIMIT",
     "assistant_tools_enabled": "LAB_ASSISTANT_TOOLS_ENABLED",
     "assistant_max_tool_calls": "LAB_ASSISTANT_MAX_TOOL_CALLS",
+    "assistant_console_enabled": "LAB_ASSISTANT_CONSOLE_ENABLED",
 }
 
 

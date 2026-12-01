@@ -20,6 +20,7 @@ from app.routers import (
     lab_assistant,
     lab_build,
     lab_console_automation,
+    lab_console_commands,
     lab_edits,
     lab_link_runtime,
     lab_operations,
@@ -139,6 +140,7 @@ app.include_router(snippets.router)
 app.include_router(lab_assistant.router)
 app.include_router(lab_build.router)
 app.include_router(lab_console_automation.router)
+app.include_router(lab_console_commands.router)
 app.include_router(lab_edits.router)
 app.include_router(lab_operations.history_router)
 app.include_router(lab_startup_config.router)

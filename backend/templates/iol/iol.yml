@@ -11,3 +11,5 @@ cpu: 1
 ram: 1024
 ethernet: 4
 console_type: telnet
+# Console profile (#561): how the server drives the console.
+console_profile: ios

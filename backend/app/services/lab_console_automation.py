@@ -69,6 +69,7 @@ from app.services.console_recording import (
     get_console_recorder,
 )
 from app.services.console_snippets import (
+    LEASE_SNIPPET,
     RESTORE_TIMEOUT,
     STATUS_RUNNING,
     STATUS_SUCCEEDED,
@@ -898,7 +899,9 @@ class LabConsoleAutomationService:
 
     # -- running -------------------------------------------------------------
 
-    def start(self, attached: AttachedConsole, *, audit: Mapping[str, Any]) -> dict[str, Any]:
+    def start(
+        self, attached: AttachedConsole, *, audit: Mapping[str, Any], lease_owner: str | None = LEASE_SNIPPET,
+    ) -> dict[str, Any]:
         """Start the snippet run on the attachment through the engine.
 
         Synchronous like the engine's own start: the attachment sits at a
@@ -918,6 +921,7 @@ class LabConsoleAutomationService:
             revision=attached.revision, variables=dict(attached.plan.values),
             console_session=attached.session.session_id, runtime_generation=attached.generation,
             recorder=self._recorder(), audit=dict(audit), headless=True, config_write=attached.kind == CONFIG_WRITE,
+            lease_owner=lease_owner,
         )
         active = self._active.get(attached.session.session_id)
         if active is not None:

@@ -42,6 +42,9 @@ ALLOWED = [
 ]
 
 DENIED = [
+    f"{NODE}/console/screen",  # console text: the dedicated tool only
+    f"{NODE}/console/profile",
+    f"{NODE}/console-login",
     "/api/account/api-tokens/connection",  # account
     "/api/account/api-tokens",  # account, session-only
     "/api/auth/me",  # identity
