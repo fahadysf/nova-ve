@@ -24,6 +24,7 @@ import os
 import stat
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -347,6 +348,16 @@ async def wipe_lab(
 # ----------------------------------------------------------------------
 # Node management (#263): every node across labs with live usage.
 # ----------------------------------------------------------------------
+def _launcher_url(lab_path: str, node_id: int) -> str:
+    """Console launcher for a running node (#514).
+
+    The endpoint mints a fresh Guacamole session per request and 307s to
+    the client URL, so a browser tab opened on it lands in a live console.
+    """
+    quoted = quote(lab_path.strip("/"), safe="/")
+    return f"/api/labs/{quoted}/nodes/{node_id}/html5"
+
+
 @nodes_router.get("", summary="Cross-lab node inventory")
 async def list_managed_nodes(
     state: str = "running",
@@ -433,7 +444,11 @@ async def list_managed_nodes(
                         "runtime_state": enriched.get("runtime_state"),
                         "runtime_error": enriched.get("runtime_error"),
                         "console": str(node.get("console") or ""),
-                        "url": enriched.get("url"),
+                        # #514 — the launcher endpoint mints a fresh Guacamole
+                        # session per click. enrich_node's URL is a fabricated
+                        # client path whose token was never real to Guacamole,
+                        # so opening it landed on the Guacamole login.
+                        "url": _launcher_url(lab_path, node_id) if is_running else None,
                         "cpu_allocated": node.get("cpu"),
                         "ram_allocated_mb": node.get("ram"),
                         "cpu_usage": enriched.get("cpu_usage", 0),

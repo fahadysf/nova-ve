@@ -184,4 +184,41 @@ describe('console window chrome (#513)', () => {
     expect(dialog.style.height).toBe('752px');
     expect(await screen.findByTestId('console-usage-stats')).toBeInTheDocument();
   });
+  it('pops the console out into a separate browser tab (#514)', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      await renderPage();
+      await openConsole('1');
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Open console in a new tab' }));
+
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      const [url, target, features] = openSpy.mock.calls[0];
+      // The launcher endpoint mints a fresh session for the new tab.
+      expect(String(url)).toMatch(/^\/api\/labs\/sample\.json\/nodes\/1\/html5\?ts=\d+&/);
+      expect(target).toBe('_blank');
+      expect(features).toContain('noopener');
+      // The embedded console is untouched.
+      expect(screen.getByTitle('Guacamole console for router-1')).toBeInTheDocument();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('the floating window carries the same pop-out control (#514)', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    try {
+      window.document.cookie = 'novaVeConsoleMode=floating; path=/';
+      await renderPage();
+      await openConsole('1');
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Open router-1 console in a new tab' }));
+
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(String(openSpy.mock.calls[0][0])).toMatch(/^\/api\/labs\/sample\.json\/nodes\/1\/html5\?/);
+      expect(screen.getByTitle('Guacamole console for router-1')).toBeInTheDocument();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
 });

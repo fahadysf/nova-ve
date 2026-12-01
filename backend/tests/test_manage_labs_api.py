@@ -359,8 +359,16 @@ async def test_node_inventory_lists_running_nodes_with_usage(client, manage_sett
     assert data["totals"]["nodes"] == 2
     assert data["nodes"][0]["lab_name"] == "arc-lab"
     assert data["nodes"][0]["cpu_usage"] == 12.5
-    assert data["nodes"][0]["url"] == "telnet://host:port"
+    # #514 — running rows carry the fresh-session launcher, not the
+    # fabricated client URL from enrich_node.
+    assert data["nodes"][0]["url"] == "/api/labs/arc-lab.json/nodes/1/html5"
+    assert data["nodes"][1]["url"] == "/api/labs/other-lab.json/nodes/5/html5"
     assert calls  # every node was probed through the runtime service
+
+    all_response = await client.get("/api/manage/nodes", params={"state": "all"})
+    by_id = {row["node_id"]: row for row in all_response.json()["data"]["nodes"]}
+    assert by_id[2]["url"] is None  # stopped nodes have no console to open
+    assert by_id[1]["url"] == "/api/labs/arc-lab.json/nodes/1/html5"
 
 
 @pytest.mark.asyncio
