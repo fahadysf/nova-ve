@@ -465,6 +465,34 @@ ensure_qemu_kvm_ksm() {
   systemctl restart nova-ve-ksm.service 2>/dev/null || true
 }
 
+ensure_system_dnsmasq_quiet() {
+  # #511: the full ``dnsmasq`` package ships an enabled system-wide service
+  # that fails on port 53 (systemd-resolved holds the loopback addresses) and
+  # leaves ``is-system-running`` degraded. nova-ve runs its own per-bridge
+  # dnsmasq instances, so provisioning installs ``dnsmasq-base`` (the binary
+  # without the service). On hosts already carrying the full package, disable
+  # the distro unit — but only when it is failed, never when it is running
+  # successfully, so an operator-configured system service is not stopped.
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "+ if dnsmasq.service is failed (but not active), disable it and reset-failed"
+    return 0
+  fi
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if systemctl is-active --quiet dnsmasq.service; then
+    return 0
+  fi
+  if systemctl is-failed --quiet dnsmasq.service; then
+    echo "dnsmasq: distro service is failed (port 53 in use); disabling it." >&2
+    systemctl disable dnsmasq.service 2>/dev/null || echo "WARN: failed to disable dnsmasq.service." >&2
+    systemctl reset-failed dnsmasq.service 2>/dev/null || echo "WARN: failed to clear dnsmasq.service failure state." >&2
+  fi
+  return 0
+}
+
 # #436: a bridge of a cross-host network belongs to the cluster lifecycle; a
 # deploy must not start or stop its services. The helper keeps the record until
 # the network is released; anything but a released record is skipped.
@@ -769,7 +797,7 @@ run apt-get install -y --no-install-recommends \
   caddy \
   docker.io \
   docker-compose-v2 \
-  dnsmasq \
+  dnsmasq-base \
   nftables \
   iproute2 \
   python3 \
@@ -1404,6 +1432,7 @@ run install -d -o "${APP_OWNER}" -g "${APP_GROUP}" -m 0700 /var/lib/nova-ve/iour
 run chown -R "${APP_OWNER}:${APP_GROUP}" /var/lib/nova-ve
 install_nova_ve_net_helper
 ensure_qemu_kvm_ksm
+ensure_system_dnsmasq_quiet
 run systemctl enable docker
 run systemctl restart docker
 run usermod -aG docker "${APP_OWNER}"

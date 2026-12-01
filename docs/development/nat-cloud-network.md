@@ -88,7 +88,7 @@ DHCP server state and leases.
 `install.sh` must make both fresh hosts and older running hosts converge on
 the current NAT-Cloud contract. The provisioner therefore:
 
-1. installs `dnsmasq` and `nftables`;
+1. installs `dnsmasq-base` and `nftables`;
 2. reinstalls `/opt/nova-ve/bin/nova-ve-net.py` and the matching sudoers
    fragment on every run;
 3. restarts Docker and the backend before reconciliation; and

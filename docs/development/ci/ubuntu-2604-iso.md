@@ -54,7 +54,7 @@ Package versions at validation time. The installer takes packages from the Ubunt
 Notes:
 
 - The validation found no problem with KVM, `nftables` or per-network `dnsmasq` behaviour.
-- After installation, the distribution's own `dnsmasq.service` fails because port 53 is already in use, so `systemctl is-system-running` reports `degraded`. NAT-Cloud DHCP runs its own `dnsmasq` process and worked.
+- After installation, the distribution's own `dnsmasq.service` fails because port 53 is already in use, so `systemctl is-system-running` reports `degraded`. NAT-Cloud DHCP runs its own `dnsmasq` process and worked. (#511: provisioning now installs `dnsmasq-base` and disables the distro unit when it is failed, so fresh installs have no failed unit; a system `dnsmasq` running successfully is left alone.)
 
 ## Refresh Rule
 
