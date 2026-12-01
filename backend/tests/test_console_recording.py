@@ -230,6 +230,118 @@ async def test_relay_forwards_utf8_without_charset_negotiation(lab_file):
 
 
 @pytest.mark.asyncio
+async def test_relay_survives_fragmented_utf8_output_and_input(lab_file):
+    """#544: QEMU serial output (and pasted input) can split a multi-byte UTF-8
+    sequence across TCP segments so a read sees only a lone leading byte (e.g.
+    0xe2). TelnetReaderUnicode.read() returns "" while buffering that byte in
+    its incremental decoder; the pumps must check at_eof() instead of tearing
+    down the relay."""
+    upstream_received = bytearray()
+    upstream_done = asyncio.Event()
+    send_fragmented_output = asyncio.Event()
+    allow_upstream_close = asyncio.Event()
+
+    async def handle_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            # QEMU-like initial telnet negotiation (no CHARSET).
+            writer.write(b"\xff\xfb\x01\xff\xfb\x03\xff\xfb\x00\xff\xfd\x00")
+            await writer.drain()
+            await send_fragmented_output.wait()
+            if allow_upstream_close.is_set():
+                return
+            # Deliver "┌── ┐\r\n" fragmented on every multi-byte boundary, starting
+            # with a lone 0xe2 byte so the reader wakes with zero complete chars.
+            for fragment in (
+                b"\xe2",
+                b"\x94\x8c\xe2",
+                b"\x94\x80\xe2\x94",
+                b"\x80 \xe2\x94\x90\r\n",
+            ):
+                writer.write(fragment)
+                await writer.drain()
+                await asyncio.sleep(0.05)
+
+            # Now read fragmented UTF-8 input from downstream until '\r'.
+            async with asyncio.timeout(5):
+                while b"\r" not in upstream_received:
+                    chunk = await reader.read(1024)
+                    if not chunk:
+                        break
+                    upstream_received.extend(chunk)
+        finally:
+            upstream_done.set()
+            await allow_upstream_close.wait()
+            writer.close()
+
+    up_server = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+    up_port = up_server.sockets[0].getsockname()[1]
+
+    service = ConsoleRecordingService()
+    session = await service.start_session(
+        lab_id="lab-uuid-1",
+        lab_file=lab_file,
+        lab_name="Test Lab",
+        node_id=4,
+        node_name="r1",
+        target_host="127.0.0.1",
+        target_port=up_port,
+        username="admin",
+        listen_host="127.0.0.1",
+    )
+    assert session is not None
+
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection("127.0.0.1", session.listen_port), timeout=5
+        )
+        # Raw guacd-style negotiation: no CHARSET, no BINARY.
+        IAC, WONT, DO, WILL = 0xFF, 0xFE, 0xFD, 0xFB
+        writer.write(bytes([IAC, WONT, 1, IAC, DO, 1, IAC, WILL, 24, IAC, WILL, 31, IAC, WILL, 39]))
+        await writer.drain()
+
+        async with asyncio.timeout(8):
+            while not session.ready:
+                await asyncio.sleep(0.05)
+
+        # Trigger fragmented UTF-8 output from upstream.
+        send_fragmented_output.set()
+        want_out = "\u250c\u2500\u2500 \u2510\r\n".encode("utf-8")
+        received = bytearray()
+        async with asyncio.timeout(5):
+            while want_out not in received:
+                chunk = await reader.read(4096)
+                if not chunk:
+                    break
+                received.extend(chunk)
+
+        assert want_out in received, bytes(received)
+        assert "\ufffd".encode("utf-8") not in received, bytes(received)
+        assert not session._closed
+
+        # Now send fragmented UTF-8 input from downstream ("┌\r" split after 0xe2).
+        for fragment in (b"\xe2", b"\x94\x8c\r"):
+            writer.write(fragment)
+            await writer.drain()
+            await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(upstream_done.wait(), timeout=5)
+        assert "\u250c".encode("utf-8") in upstream_received, bytes(upstream_received)
+        assert not session._closed
+
+        writer.close()
+        await _wait_closed(session)
+    finally:
+        allow_upstream_close.set()
+        send_fragmented_output.set()
+        if writer is not None:
+            writer.close()
+        await session.close()
+        up_server.close()
+        await up_server.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_start_session_disabled_returns_none(tmp_path, monkeypatch):
     monkeypatch.setenv("RECORDINGS_ENABLED", "false")
     monkeypatch.setenv("CONSOLE_SNIPPETS_ENABLED", "false")
