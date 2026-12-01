@@ -328,11 +328,17 @@ class RecordingSession:
             self._close_watchers.append(callback)
 
     async def start(self, listen_host: str = "0.0.0.0") -> None:
+        # #544: without force_binary, Telnetlib3 leaves the encoding at
+        # US-ASCII unless the client negotiates BINARY. guacd negotiates no
+        # CHARSET/BINARY, so the first non-ASCII byte from the guest (e.g. a
+        # UTF-8 MOTD box-drawing line) raised UnicodeEncodeError in the relay
+        # and dropped the console. The relay is a byte pipe; force UTF-8.
         self._server = await telnetlib3.create_server(
             host=listen_host,
             port=0,
             shell=self._shell,
             term="xterm",
+            force_binary=True,
         )
         self.listen_port = self._server.sockets[0].getsockname()[1]
         self._pending_task = asyncio.create_task(self._expire_if_unattached())
@@ -522,6 +528,10 @@ class RecordingSession:
                 port=self.target_port,
                 term="xterm",
                 connect_timeout=UPSTREAM_CONNECT_TIMEOUT,
+                # #544: same reason as the server below — a guest (e.g. QEMU
+                # serial) that speaks no CHARSET/BINARY would otherwise have
+                # its UTF-8 mangled to replacement characters on decode.
+                force_binary=True,
             )
         except Exception as exc:
             _logger.warning("proxy %s: upstream connect failed: %s", self.session_id, exc)
