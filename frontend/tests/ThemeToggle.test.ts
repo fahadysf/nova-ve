@@ -75,4 +75,33 @@ describe('ThemeToggle (#430)', () => {
     expect(state.activeThemeId).toBe('dark');
     expect(state.themes.some((theme) => theme.name === 'Paper')).toBe(true);
   });
+
+  it('stacks icons in a single column when orientation is vertical (#515)', () => {
+    render(ThemeToggle, { props: { orientation: 'vertical' } });
+    const toggle = screen.getByTestId('theme-toggle');
+    expect(toggle).toHaveAttribute('data-orientation', 'vertical');
+    expect(toggle.className).toContain('grid-cols-1');
+    // Both track icons stay in column 1 so CSS Grid never widens into a 2-column oval.
+    const svgs = toggle.querySelectorAll(':scope > svg');
+    expect(svgs).toHaveLength(2);
+    for (const svg of svgs) {
+      expect(svg.getAttribute('class')).toContain('col-start-1');
+    }
+  });
+
+  it('renders the canvas variant and flips between Dark and Light (#515)', async () => {
+    render(ThemeToggle, { props: { orientation: 'vertical', variant: 'canvas' } });
+    const toggle = screen.getByTestId('theme-toggle');
+    expect(toggle).toHaveAttribute('data-variant', 'canvas');
+    expect(toggle).toHaveAttribute('data-orientation', 'vertical');
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+
+    await fireEvent.click(toggle);
+    expect(get(appearance).activeThemeId).toBe('light');
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+
+    await fireEvent.click(toggle);
+    expect(get(appearance).activeThemeId).toBe('dark');
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+  });
 });

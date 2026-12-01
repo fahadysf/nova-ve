@@ -1,71 +1,89 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-// Lab canvas theme pill (#515): a vertically stacked light/dark toggle
-// docked to the canvas edge, flipping the theme exactly like the shell's
-// horizontal slider.
+// Lab canvas theme toggle (#515): a vertically stacked light/dark control
+// mounted in the bottom-left canvas rail directly above the zoom/autocenter/
+// lock controls, flipping the theme exactly like the shell's horizontal slider.
 
 import { render, screen, fireEvent } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { get } from 'svelte/store';
+import { get, writable } from 'svelte/store';
+import type { NodeCatalog } from '$lib/types';
 
-import LabEditorPage from '../src/routes/labs/[...id]/+page.svelte';
-import { ApiError } from '$lib/api';
-import { authStore } from '$lib/stores/session';
-import { appearance } from '$lib/stores/appearance';
-import { setPagePathname, setPageParams } from './mocks/appStores';
+vi.mock('@xyflow/svelte', async () => {
+  const SvelteFlow = (await import('./mocks/SvelteFlowMock.svelte')).default;
+  const SlotStub = (await import('./mocks/SlotStub.svelte')).default;
+  const LeafStub = (await import('./mocks/LeafStub.svelte')).default;
 
-const apiRequest = vi.fn();
-
-vi.mock('$lib/api', () => {
-  class ApiError extends Error {
-    statusCode: number;
-    constructor(message: string, options?: { statusCode?: number }) {
-      super(message);
-      this.name = 'ApiError';
-      this.statusCode = options?.statusCode ?? 0;
-    }
-  }
   return {
-    ApiError,
-    apiRequest: (...args: unknown[]) => apiRequest(...args),
-    apiGetData: async (...args: unknown[]) => {
-      const response = await (apiRequest as (...a: unknown[]) => unknown)(...args);
-      return (response as { data: unknown }).data;
-    },
+    SvelteFlow,
+    Background: LeafStub,
+    MiniMap: LeafStub,
+    Panel: SlotStub,
+    useSvelteFlow: () => ({
+      fitView: vi.fn(async () => {}),
+      screenToFlowPosition: vi.fn(() => ({ x: 200, y: 200 })),
+      zoomIn: vi.fn(async () => {}),
+      zoomOut: vi.fn(async () => {}),
+    }),
   };
 });
 
-vi.mock('@xyflow/svelte', async () => {
-  const SlotStub = (await import('./mocks/SlotStub.svelte')).default;
-  return { SvelteFlowProvider: SlotStub };
+vi.mock('$lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('$lib/api')>();
+  const emptyCatalog: NodeCatalog = {
+    templates: [],
+    icon_options: [],
+    create_fields: [],
+    edit_fields: [],
+    runtime_editability: { always: [], stopped_only: [], immutable: [] },
+  };
+  return {
+    ...original,
+    ApiError: class ApiError extends Error {},
+    apiRequest: vi.fn(async (path: string) => {
+      if (path.endsWith('/node-catalog')) return { data: emptyCatalog };
+      return { data: {} };
+    }),
+  };
 });
 
-vi.mock('../src/lib/components/canvas/TopologyCanvas.svelte', async () => {
-  const Stub = (await import('./mocks/TopologyCanvasStub.svelte')).default;
-  return { default: Stub };
-});
+vi.mock('$lib/services/wsClient', () => ({
+  createWsClient: () => ({
+    on: vi.fn(() => vi.fn()),
+    connect: vi.fn(),
+    close: vi.fn(),
+  }),
+}));
 
-const META = { id: 'sample.json', name: 'Sample Lab', path: 'sample.json' };
+vi.mock('$lib/stores/labWs', () => ({
+  createLabWsStores: () => ({
+    liveMacs: writable({}),
+    linkStates: writable({}),
+    nodeStates: writable({}),
+    linkReconciliation: writable({}),
+    connected: writable(false),
+    onLinkChange: vi.fn(() => vi.fn()),
+    nodeRuntime: writable({}),
+    onNodeRuntime: vi.fn(() => vi.fn()),
+  }),
+}));
+
+import TopologyCanvas from '$lib/components/canvas/TopologyCanvas.svelte';
+import { labState } from '$lib/stores/labState';
+import { appearance } from '$lib/stores/appearance';
 
 beforeEach(() => {
   window.localStorage.clear();
   appearance.activate('dark');
-  authStore.setUser({ username: 'admin', role: 'admin', email: '', name: '' } as never);
-  setPagePathname('/labs/sample.json');
-  setPageParams({ id: 'sample.json' });
-  apiRequest.mockReset();
-  apiRequest.mockImplementation(async (path: string) => {
-    const payloads: Record<string, unknown> = {
-      '/labs/sample.json': { code: 200, status: 'success', data: META },
-      '/labs/sample.json/nodes': { code: 200, status: 'success', data: {} },
-      '/labs/sample.json/networks?include_hidden=true': { code: 200, status: 'success', data: {} },
-      '/labs/sample.json/topology': { code: 200, status: 'success', data: [] },
-      '/labs/sample.json/links': { code: 200, status: 'success', data: [] }
-    };
-    return (
-      (payloads as Record<string, unknown>)[String(path)] ?? { code: 200, status: 'success', data: {} }
-    );
+  labState.reset();
+  labState.applySnapshot({
+    labId: 'sample.json',
+    meta: { id: 'sample.json', name: 'Sample Lab', path: 'sample.json' } as never,
+    nodes: {},
+    networks: {},
+    topology: [],
+    links: [],
   });
 });
 
@@ -75,14 +93,23 @@ afterEach(() => {
 });
 
 describe('canvas theme pill (#515)', () => {
-  it('docks a vertical toggle to the canvas that flips the theme', async () => {
-    render(LabEditorPage);
+  it('mounts the vertical canvas toggle right above the zoom controls and flips the theme', async () => {
+    render(TopologyCanvas, { props: { labId: 'sample.json' } });
 
     const pill = await screen.findByTestId('canvas-theme-toggle');
     const toggle = screen.getByTestId('theme-toggle');
+    const zoomIn = screen.getByRole('button', { name: 'zoom in' });
+
     expect(pill).toContainElement(toggle);
     expect(toggle).toHaveAttribute('data-orientation', 'vertical');
+    expect(toggle).toHaveAttribute('data-variant', 'canvas');
     expect(toggle).toHaveAttribute('aria-checked', 'false'); // dark active
+
+    // Sits in the same vertical control stack immediately above the zoom pill.
+    const zoomGroup = zoomIn.parentElement;
+    expect(zoomGroup).not.toBeNull();
+    expect(pill.parentElement).toBe(zoomGroup!.parentElement);
+    expect(pill.nextElementSibling).toBe(zoomGroup);
 
     await fireEvent.click(toggle);
 
