@@ -38,7 +38,21 @@ state = Path(os.environ["GUAC_FIXTURE_STATE"])
 war = state / "fixture.war"
 fonts = state / "fonts"
 font_target = "/usr/local/share/fonts/nova-ve"
-if args[0] == "cp" and args[2] == f"guacd:{font_target}/":
+pull_attempts_file = state / "pull-attempts"
+pull_log = state / "pull-log"
+if args[0] == "image" and args[1] == "inspect":
+    raise SystemExit(1 if os.environ.get("GUAC_FIXTURE_IMAGE_MISSING") else 0)
+elif args[0] == "pull":
+    n = int(pull_attempts_file.read_text()) if pull_attempts_file.exists() else 0
+    n += 1
+    pull_attempts_file.write_text(str(n))
+    with pull_log.open("a") as handle:
+        handle.write(args[1] + "\\n")
+    fail = os.environ.get("GUAC_FIXTURE_PULL_FAIL", "")
+    if fail == "always" or (fail == "once" and n == 1):
+        print("failed to copy: read tcp: read: connection timed out", file=sys.stderr)
+        raise SystemExit(1)
+elif args[0] == "cp" and args[2] == f"guacd:{font_target}/":
     # docker cp keeps source modes: model a checkout made under umask 077.
     shutil.copytree(args[1], fonts, dirs_exist_ok=True)
     for path in fonts.iterdir():
@@ -71,7 +85,7 @@ elif args[0] == "cp" and args[1].endswith("guacamole-patched.war"):
     environment_file = tmp_path / "backend.env"
     environment_file.write_text("GUACAMOLE_DB_PASSWORD=local-fixture\n")
 
-    def run(*, patched=False, ready=True, published="127.0.0.1:8081"):
+    def run(*, patched=False, ready=True, published="127.0.0.1:8081", images_present=True, pull_fail=None):
         war = state / "fixture.war"
         with zipfile.ZipFile(war, "w") as archive:
             tunnel = "guacamole-common-js/all.min.js"
@@ -89,7 +103,9 @@ elif args[0] == "cp" and args[1].endswith("guacamole-patched.war"):
                  "NOVA_VE_ENV_FILE": str(environment_file),
                  "GUACAMOLE_STATE_DIR": str(state / "runtime"),
                  "GUAC_FIXTURE_STATE": str(state), "GUAC_FIXTURE_CURL_EXIT": "0" if ready else "22",
-                 "GUAC_FIXTURE_PUBLISHED": published},
+                 "GUAC_FIXTURE_PUBLISHED": published,
+                 "GUAC_FIXTURE_IMAGE_MISSING": "" if images_present else "1",
+                 "GUAC_FIXTURE_PULL_FAIL": pull_fail or ""},
             text=True, capture_output=True, timeout=20,
         )
         return result, state, war
@@ -131,3 +147,20 @@ def test_guacamole_readiness_failure_is_reported(guacamole_deploy):
     result, _, _ = guacamole_deploy(ready=False)
     assert result.returncode == 1
     assert "Guacamole did not become ready" in result.stderr
+
+
+def test_image_pull_retries_after_transient_failure(guacamole_deploy):
+    """#512: a pull that fails once must be retried and then succeed."""
+    result, state, _ = guacamole_deploy(images_present=False, pull_fail="once")
+    assert result.returncode == 0, result.stderr
+    pulls = (state / "pull-log").read_text().splitlines()
+    assert pulls.count("postgres:16-alpine") == 2
+    assert "attempt 1/3 failed" in result.stderr
+
+
+def test_image_pull_failure_names_image_and_says_rerun_is_safe(guacamole_deploy):
+    """#512: after the last attempt the installer names the image."""
+    result, _, _ = guacamole_deploy(images_present=False, pull_fail="always")
+    assert result.returncode != 0
+    assert "postgres:16-alpine" in result.stderr
+    assert "re-running is safe" in result.stderr

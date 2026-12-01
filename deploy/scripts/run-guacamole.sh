@@ -27,6 +27,16 @@ fi
 state_dir="${GUACAMOLE_STATE_DIR:-/var/lib/nova-ve/guacamole}"
 mkdir -p "${state_dir}"
 
+# #512: one network timeout while pulling an image used to abort the whole
+# install. Pull each install-time image with a bounded retry before using it,
+# so transient registry/timeout failures recover instead of exiting.
+# These mirror deploy/compose/guacamole-compose.yml (and the initdb image).
+GUACDB_IMAGE="postgres:16-alpine"
+GUACD_IMAGE="guacamole/guacd:1.6.0"
+GUACAMOLE_IMAGE="guacamole/guacamole:1.6.0"
+IMAGE_PULL_ATTEMPTS=3
+IMAGE_PULL_DELAY=10
+
 wait_for_container() {
   local service="$1"
   local timeout="${2:-30}"
@@ -62,6 +72,26 @@ wait_for_postgres() {
     fi
     sleep 1
   done
+}
+
+pull_image_with_retry() {
+  # Pull $1 unless already present, retrying transient failures (#512).
+  local image="$1"
+  local attempt
+  if docker image inspect "${image}" >/dev/null 2>&1; then
+    return 0
+  fi
+  for attempt in $(seq 1 "${IMAGE_PULL_ATTEMPTS}"); do
+    if docker pull "${image}"; then
+      return 0
+    fi
+    if (( attempt < IMAGE_PULL_ATTEMPTS )); then
+      echo "pull ${image}: attempt ${attempt}/${IMAGE_PULL_ATTEMPTS} failed; retrying in ${IMAGE_PULL_DELAY}s" >&2
+      sleep "${IMAGE_PULL_DELAY}"
+    fi
+  done
+  echo "run-guacamole: failed to pull ${image} after ${IMAGE_PULL_ATTEMPTS} attempts; re-running is safe and will resume." >&2
+  return 1
 }
 
 patch_guacamole_war() {
@@ -157,6 +187,7 @@ install_guacd_fonts() {
   docker exec -u 0 "${container_id}" sh -lc "fc-cache -f '${target_dir}' >/dev/null 2>&1 || fc-cache -f >/dev/null 2>&1"
 }
 
+pull_image_with_retry "${GUACDB_IMAGE}"
 docker compose -f "${COMPOSE_FILE}" up -d --pull missing guacdb
 guacdb_container="$(wait_for_container guacdb 30)"
 schema_file="$(mktemp)"
@@ -167,12 +198,14 @@ if ! wait_for_postgres "${guacdb_container}" 120; then
 fi
 
 if [[ "$(docker exec "${guacdb_container}" psql -U guacuser -d guacdb -Atqc "select to_regclass('public.guacamole_entity')")" != "guacamole_entity" ]]; then
-  docker run --rm guacamole/guacamole:1.6.0 /opt/guacamole/bin/initdb.sh --postgresql > "${schema_file}"
+  pull_image_with_retry "${GUACAMOLE_IMAGE}"
+  docker run --rm "${GUACAMOLE_IMAGE}" /opt/guacamole/bin/initdb.sh --postgresql > "${schema_file}"
   docker cp "${schema_file}" "${guacdb_container}":/tmp/guacdb.sql
   docker exec -i "${guacdb_container}" \
     psql -U guacuser -d guacdb -v ON_ERROR_STOP=1 -f /tmp/guacdb.sql >/dev/null
 fi
 
+pull_image_with_retry "${GUACD_IMAGE}"
 docker compose -f "${COMPOSE_FILE}" up -d --pull missing
 guacd_container="$(wait_for_container guacd 30)"
 install_guacd_fonts "${guacd_container}"
