@@ -221,4 +221,50 @@ describe('console window chrome (#513)', () => {
       openSpy.mockRestore();
     }
   });
+
+  it('reloads or closes a console tab when its iframe posts nova-ve reconnect/close messages (#525)', async () => {
+    await renderPage();
+    await openConsole('1');
+
+    const iframe = screen.getByTitle('Guacamole console for router-1') as HTMLIFrameElement;
+    const initialSrc = iframe.getAttribute('src');
+    expect(initialSrc).toMatch(/^\/api\/labs\/sample\.json\/nodes\/1\/html5\?/);
+
+    // Cross-origin messages are ignored.
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: 'https://evil.example',
+        source: iframe.contentWindow,
+        data: { type: 'nova-ve:console-close' }
+      })
+    );
+    expect(screen.getByTitle('Guacamole console for router-1')).toBeInTheDocument();
+
+    // Same-origin reconnect message reloads the iframe with a fresh launcher URL.
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: window.location.origin,
+        source: iframe.contentWindow,
+        data: { type: 'nova-ve:console-reconnect' }
+      })
+    );
+    await waitFor(() => {
+      const nextSrc = screen.getByTitle('Guacamole console for router-1').getAttribute('src');
+      expect(nextSrc).toMatch(/^\/api\/labs\/sample\.json\/nodes\/1\/html5\?/);
+      expect(nextSrc).not.toBe(initialSrc);
+    });
+
+    // Same-origin close message closes the console tab.
+    const reloadedIframe = screen.getByTitle('Guacamole console for router-1') as HTMLIFrameElement;
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        origin: window.location.origin,
+        source: reloadedIframe.contentWindow,
+        data: { type: 'nova-ve:console-close' }
+      })
+    );
+    await waitFor(() => {
+      expect(screen.queryByTitle('Guacamole console for router-1')).not.toBeInTheDocument();
+    });
+  });
 });

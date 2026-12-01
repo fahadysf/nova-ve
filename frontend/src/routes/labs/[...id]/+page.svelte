@@ -307,10 +307,30 @@
     consoleSessions.reportAll();
   }
 
+  function handleConsoleFrameMessage(event: MessageEvent) {
+    if (event.origin !== window.location.origin) return;
+    const payload = event.data;
+    if (!payload || typeof payload !== 'object' || typeof payload.type !== 'string') return;
+    if (!consoleWorkspace) return;
+    const targetTab = consoleWorkspace.tabs.find(
+      (tab) => consoleIframe(tab.id)?.contentWindow === event.source
+    );
+    if (!targetTab) return;
+    if (payload.type === 'nova-ve:console-reconnect') {
+      void reloadConsoleTab(targetTab.id);
+    } else if (payload.type === 'nova-ve:console-close') {
+      void closeWorkspaceTab(targetTab.id);
+    }
+  }
+
   onMount(() => {
     // Closing the tab or window, reloading, or leaving the site.
     window.addEventListener('pagehide', reportOpenConsolesClosed);
-    return () => window.removeEventListener('pagehide', reportOpenConsolesClosed);
+    window.addEventListener('message', handleConsoleFrameMessage);
+    return () => {
+      window.removeEventListener('pagehide', reportOpenConsolesClosed);
+      window.removeEventListener('message', handleConsoleFrameMessage);
+    };
   });
   // Moving to another page inside the app destroys this component instead
   // of unloading the page.
@@ -1157,17 +1177,24 @@
     }
   }
 
-  async function reloadConsole() {
-    const activeTab = activeConsoleTab();
-    if (!activeTab || !consoleWorkspace) return;
+  async function reloadConsoleTab(tabId: number) {
+    if (!consoleWorkspace) return;
+    const targetTab = consoleWorkspace.tabs.find((tab) => tab.id === tabId);
+    if (!targetTab) return;
     // A reload opens a fresh console session, which starts unrecorded.
-    recordingStates = { ...recordingStates, [activeTab.id]: false };
+    recordingStates = { ...recordingStates, [targetTab.id]: false };
     consoleWorkspace = {
       ...consoleWorkspace,
       minimized: false,
-      tabs: consoleWorkspace.tabs.map((tab) => (tab.id === activeTab.id ? reloadedTab(tab) : tab))
+      tabs: consoleWorkspace.tabs.map((tab) => (tab.id === targetTab.id ? reloadedTab(tab) : tab))
     };
-    setTimeout(() => focusGuacamoleWindow(activeTab.id), 0);
+    setTimeout(() => focusGuacamoleWindow(targetTab.id), 0);
+  }
+
+  async function reloadConsole() {
+    const activeTab = activeConsoleTab();
+    if (!activeTab) return;
+    await reloadConsoleTab(activeTab.id);
   }
 
   function toggleConsoleMaximize() {

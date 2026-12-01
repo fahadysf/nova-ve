@@ -3063,6 +3063,7 @@ async def node_html5(
     console: str = "primary",
     attachment: str | None = None,
     current_user: UserRead = Depends(get_current_user),
+    request: Request = None,
     *,
     foreground: Annotated[str | None, Query(pattern=r"^#[0-9a-fA-F]{6}$")] = None,
     background: Annotated[str | None, Query(pattern=r"^#[0-9a-fA-F]{6}$")] = None,
@@ -3191,6 +3192,12 @@ async def node_html5(
         via="html5",
         protocol=console_info["console"],
     )
+    if request is not None:
+        launch_target = request.url.path
+        if request.url.query:
+            launch_target = f"{launch_target}?{request.url.query}"
+        separator = "&" if "?" in html5_url else "?"
+        html5_url = f"{html5_url}{separator}novaVeLaunch={quote(launch_target, safe='')}"
     return RedirectResponse(url=html5_url, status_code=307)
 
 
