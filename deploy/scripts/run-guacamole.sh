@@ -109,6 +109,8 @@ patch_guacamole_war() {
 
   local patch_rc=0
   python3 - "$workdir" "${GUAC_PATCH_JS}" <<'PYEOF' || patch_rc=$?
+import hashlib
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -119,17 +121,30 @@ tunnel_asset = "guacamole-common-js/all.min.js"
 original_socket = b'new WebSocket(b+"?"+f,"guacamole")'
 patched_socket = b'new WebSocket(b+"?"+f)'
 
+# #525: the patch script is served with no Cache-Control, so browsers cache
+# it heuristically. Stamp its content hash into the script tag so every
+# change to the patch gets a fresh URL and no browser keeps the old copy.
+patch_source = Path(patch_js).read_bytes()
+patch_version = hashlib.sha256(patch_source).hexdigest()[:12]
+patch_tag = f'<script src="{patch_name}?v={patch_version}"></script>'.encode()
+
+def is_our_patch_tag(match):
+    return match.group(1).startswith(patch_name.encode())
+
 with zipfile.ZipFile(f"{workdir}/guacamole.war") as source:
     index = source.read("index.html")
-    patched_index = index.replace(b",target-densitydpi=medium-dpi", b"")
+    patched_index = re.sub(
+        rb'<script src="([^"]*)"[^>]*></script>',
+        lambda m: patch_tag if is_our_patch_tag(m) else m.group(0),
+        index,
+    )
+    patched_index = patched_index.replace(b",target-densitydpi=medium-dpi", b"")
     patched_index = patched_index.replace(
         f'src="{tunnel_asset}"'.encode(),
         f'src="{tunnel_asset}?v=nova-ve-websocket"'.encode(),
     )
-    if patch_name.encode() not in patched_index:
-        patched_index = patched_index.replace(
-            b"</body>", f'<script src="{patch_name}"></script></body>'.encode()
-        )
+    if patch_tag not in patched_index:
+        patched_index = patched_index.replace(b"</body>", patch_tag + b"</body>")
 
     # Guacamole accepts the tunnel without subprotocol negotiation. Some
     # network paths stall when the browser offers the named subprotocol.
@@ -141,18 +156,24 @@ with zipfile.ZipFile(f"{workdir}/guacamole.war") as source:
     else:
         sys.exit("Unexpected Guacamole WebSocket client in WAR")
 
-    has_patch_script = patch_name in source.namelist()
-    if patched_index == index and patched_tunnel == tunnel_js and has_patch_script:
+    # Idempotence is by content: a WAR carrying an older copy of the patch
+    # must be repacked, not skipped just because the entry exists.
+    embedded_patch = source.read(patch_name) if patch_name in source.namelist() else None
+    if patched_index == index and patched_tunnel == tunnel_js and embedded_patch == patch_source:
         sys.exit(10)
 
-    replacements = {"index.html": patched_index, tunnel_asset: patched_tunnel}
+    replacements = {
+        "index.html": patched_index,
+        tunnel_asset: patched_tunnel,
+        patch_name: patch_source,
+    }
     with zipfile.ZipFile(f"{workdir}/guacamole-patched.war", "w", zipfile.ZIP_DEFLATED) as output:
         for entry in source.infolist():
             name = entry.filename
             data = replacements[name] if name in replacements else source.read(name)
             output.writestr(entry, data)
-        if not has_patch_script:
-            output.writestr(patch_name, Path(patch_js).read_bytes())
+        if patch_name not in source.namelist():
+            output.writestr(patch_name, patch_source)
 PYEOF
   if [[ "${patch_rc}" -eq 10 ]]; then
     if docker exec "${container_id}" test -r "${war_path}"; then

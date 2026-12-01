@@ -1,8 +1,10 @@
 # Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import zipfile
@@ -85,18 +87,23 @@ elif args[0] == "cp" and args[1].endswith("guacamole-patched.war"):
     environment_file = tmp_path / "backend.env"
     environment_file.write_text("GUACAMOLE_DB_PASSWORD=local-fixture\n")
 
-    def run(*, patched=False, ready=True, published="127.0.0.1:8081", images_present=True, pull_fail=None):
+    def run(*, fresh=True, patched=False, ready=True, published="127.0.0.1:8081", patch_body=None,
+            images_present=True, pull_fail=None):
         war = state / "fixture.war"
-        with zipfile.ZipFile(war, "w") as archive:
-            tunnel = "guacamole-common-js/all.min.js"
-            source = tunnel + ("?v=nova-ve-websocket" if patched else "")
-            patch = '<script src="nova-ve-guac-patch.js"></script>' if patched else ""
-            archive.writestr("index.html", f'<body><script src="{source}"></script>{patch}</body>')
-            socket = 'new WebSocket(b+"?"+f)' if patched else 'new WebSocket(b+"?"+f,"guacamole")'
-            archive.writestr(tunnel, socket)
-            if patched:
-                archive.writestr("nova-ve-guac-patch.js", "// fixture")
-        war.chmod(0o600)
+        if fresh:
+            with zipfile.ZipFile(war, "w") as archive:
+                tunnel = "guacamole-common-js/all.min.js"
+                source = tunnel + ("?v=nova-ve-websocket" if patched else "")
+                if patch_body is None:
+                    patch = '<script src="nova-ve-guac-patch.js"></script>' if patched else ""
+                else:
+                    patch = patch_body
+                archive.writestr("index.html", f'<body><script src="{source}"></script>{patch}</body>')
+                socket = 'new WebSocket(b+"?"+f)' if patched else 'new WebSocket(b+"?"+f,"guacamole")'
+                archive.writestr(tunnel, socket)
+                if patched:
+                    archive.writestr("nova-ve-guac-patch.js", "// fixture")
+            war.chmod(0o600)
         result = subprocess.run(
             ["bash", "-c", 'umask 077; exec bash "$1"', "fixture", str(SCRIPT)],
             env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -164,3 +171,71 @@ def test_image_pull_failure_names_image_and_says_rerun_is_safe(guacamole_deploy)
     assert result.returncode != 0
     assert "postgres:16-alpine" in result.stderr
     assert "re-running is safe" in result.stderr
+
+
+def _war_entries(war):
+    with zipfile.ZipFile(war) as archive:
+        index = archive.read("index.html").decode()
+        script = archive.read("nova-ve-guac-patch.js")
+    tag = re.search(r'<script src="nova-ve-guac-patch\.js[^"]*"></script>', index).group(0)
+    return tag, script
+
+
+def test_patch_script_tag_is_stamped_with_its_content_hash(guacamole_deploy):
+    result, _, war = guacamole_deploy()
+    assert result.returncode == 0, result.stderr
+    tag, script = _war_entries(war)
+    digest = hashlib.sha256(script).hexdigest()[:12]
+    # The served script has no Cache-Control of its own; the hash in the URL
+    # is what makes browsers drop a stale copy when the patch changes.
+    assert tag == f'<script src="nova-ve-guac-patch.js?v={digest}"></script>'
+    assert script == (SCRIPT.parents[2] / "deploy/guacamole/nova-ve-guac-patch.js").read_bytes()
+
+
+def test_changed_patch_is_repacked_even_when_an_older_copy_is_embedded(guacamole_deploy):
+    result, state, war = guacamole_deploy()
+    assert result.returncode == 0, result.stderr
+    first_tag, _ = _war_entries(war)
+    (state / "restart").unlink()
+
+    # Same WAR again: nothing changed, so no repack and no restart.
+    result, state, war = guacamole_deploy(fresh=False)
+    assert result.returncode == 0, result.stderr
+    assert not (state / "restart").exists()
+    assert _war_entries(war)[0] == first_tag
+
+    # The checkout's patch moves on: the embedded copy is stale, so the WAR
+    # is repacked and the tag picks up the new hash. The patcher runs as a
+    # subprocess, so the newer copy has to be on disk for real.
+    patch_file = SCRIPT.parents[2] / "deploy/guacamole/nova-ve-guac-patch.js"
+    original = patch_file.read_bytes()
+    patch_file.write_bytes(b"// newer patch\n")
+    try:
+        result, state, war = guacamole_deploy(fresh=False)
+    finally:
+        patch_file.write_bytes(original)
+    assert result.returncode == 0, result.stderr
+    assert (state / "restart").exists()
+    new_tag, embedded = _war_entries(war)
+    assert new_tag != first_tag
+    assert embedded == b"// newer patch\n"
+
+
+def test_legacy_unversioned_patch_tag_is_rewritten_to_the_hashed_one(guacamole_deploy):
+    result, _, war = guacamole_deploy(
+        patched=True, patch_body='<script src="nova-ve-guac-patch.js"></script>')
+    assert result.returncode == 0, result.stderr
+    tag, _ = _war_entries(war)
+    assert re.fullmatch(r'<script src="nova-ve-guac-patch\.js\?v=[0-9a-f]{12}"></script>', tag)
+
+
+def test_unrelated_script_tags_are_untouched(guacamole_deploy):
+    # A vendor script ahead of ours must not be rewritten by the tag regex.
+    vendor = '<script src="vendor/other.js"></script>'
+    result, _, war = guacamole_deploy(patch_body=vendor)
+    assert result.returncode == 0, result.stderr
+    with zipfile.ZipFile(war) as archive:
+        index = archive.read("index.html").decode()
+    assert index.count(vendor) == 1
+    assert index.count("nova-ve-guac-patch.js?v=") == 1
+    assert index.index(vendor) < index.index("nova-ve-guac-patch.js?v=")
