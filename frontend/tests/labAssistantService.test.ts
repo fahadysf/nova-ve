@@ -54,8 +54,12 @@ import {
   readStoredConversation,
   refreshAssistantPlan,
   startAssistantTurn,
+  noticeFromEvent,
+  stepFromEvent,
+  STEP_STATUS_TEXT,
   storeConversation,
   subscribeAssistantTurn,
+  upsertStep,
   type AssistantEventHandlers,
   type EventSourceLike
 } from '$lib/services/labAssistant';
@@ -192,7 +196,7 @@ describe('labAssistant event stream', () => {
     const { source } = setup();
     expect(source.url).toBe('/api/lab-assistant/turns/abc/events');
     expect(source.url).not.toContain('token');
-    for (const name of ['accepted', 'reset', 'progress', 'message', 'plan', 'design_error', 'usage', 'done']) {
+    for (const name of ['accepted', 'reset', 'progress', 'message', 'plan', 'design_error', 'usage', 'step', 'notice', 'done']) {
       expect(source.listenerCount(name)).toBe(1);
     }
   });
@@ -414,5 +418,65 @@ describe('edit plans', () => {
     const { bounds } = planOverlayGeometry(current, { x: 0, y: 0 });
     expect(bounds.x).toBe(10);
     expect(Number.isFinite(bounds.width) && bounds.width > 0).toBe(true);
+  });
+});
+
+describe('assistant tool activity', () => {
+  const base = {
+    id: 's1', tool: 'get_node', label: 'Read node R1', status: 'running' as const, summary: null,
+    detail: { args: { node_id: 1 }, result_preview: null }
+  };
+
+  it('starts a turn in observe mode when asked', async () => {
+    apiRequest.mockResolvedValue(reply(turn()));
+    await startAssistantTurn({ message: 'Hi', conversation_id: null, lab: null, mode: 'observe' });
+    expect(apiRequest).toHaveBeenCalledWith('/api/lab-assistant/turns', {
+      method: 'POST',
+      body: { message: 'Hi', conversation_id: null, lab: null, mode: 'observe' },
+      suppressToast: true
+    });
+  });
+
+  it('hands step and notice events to the panel', () => {
+    const sources: FakeEventSource[] = [];
+    const onEvent = vi.fn();
+    subscribeAssistantTurn('abc', { onEvent, onClosed: vi.fn() }, (url) => {
+      sources.push(new FakeEventSource(url));
+      return sources[0];
+    });
+    sources[0].emit('step', { step: base }, '6');
+    sources[0].emit('notice', { reason: 'tools_unsupported', message: 'No tools.' }, '7');
+    expect(onEvent.mock.calls.map((call) => call[0].event)).toEqual(['step', 'notice']);
+  });
+
+  it('replaces a step by id where it stands and appends a new one', () => {
+    const second = { ...base, id: 's2', label: 'Read node R2' };
+    const done = { ...base, status: 'ok' as const, summary: 'stopped' };
+    const steps = upsertStep(upsertStep([], base), second);
+    const updated = upsertStep(steps, done);
+    expect(updated.map((entry) => entry.id)).toEqual(['s1', 's2']);
+    expect(updated[0]).toEqual(done);
+    expect(steps[0].status).toBe('running');
+    expect(upsertStep(updated, { ...base, id: 's3' }).map((entry) => entry.id)).toEqual(['s1', 's2', 's3']);
+  });
+
+  it('reads a step event defensively', () => {
+    expect(stepFromEvent({ step: base })).toEqual(base);
+    expect(stepFromEvent({ step: { id: 's1', label: 'Read', status: 'ok' } })).toEqual({
+      id: 's1', tool: '', label: 'Read', status: 'ok', summary: null, detail: null
+    });
+    expect(stepFromEvent({ step: { ...base, status: 'cancelled' } })?.status).toBe('cancelled');
+    expect(STEP_STATUS_TEXT.cancelled).toBe('Stopped');
+    expect(stepFromEvent({ step: { ...base, status: 'weird' } })).toBeNull();
+    expect(stepFromEvent({})).toBeNull();
+    expect(stepFromEvent(null)).toBeNull();
+  });
+
+  it('reads a notice event defensively', () => {
+    expect(noticeFromEvent({ reason: 'tools_unsupported', message: 'No tools.' })).toEqual({
+      reason: 'tools_unsupported', message: 'No tools.'
+    });
+    expect(noticeFromEvent({ reason: 'x' })).toBeNull();
+    expect(noticeFromEvent(null)).toBeNull();
   });
 });

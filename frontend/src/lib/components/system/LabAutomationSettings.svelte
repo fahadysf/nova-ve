@@ -49,6 +49,8 @@
     assistant_temperature?: number;
     assistant_max_tokens?: number;
     assistant_daily_limit?: number;
+    assistant_tools_enabled?: boolean;
+    assistant_max_tool_calls?: number;
     assistant_api_key_configured?: boolean;
     assistant_api_key_source?: 'vault' | 'env' | 'none';
     assistant_api_key_hint?: string;
@@ -69,7 +71,12 @@
     message: string;
     provider_url: string;
     model: string;
+    /** Whether the model accepts tool calls; null when the probe could not tell. */
+    supports_tools?: boolean | null;
   }
+
+  const MIN_TOOL_CALLS = 1;
+  const MAX_TOOL_CALLS = 100;
 
   export let data: LabAutomationData;
 
@@ -89,6 +96,8 @@
   let temperature = 0.2;
   let maxTokens = 6144;
   let dailyLimit = 100000;
+  let toolsEnabled = true;
+  let maxToolCalls: number | string = 24;
   let apiKeyInput = '';
   let showApiKey = false;
   let saving = false;
@@ -106,6 +115,17 @@
   $: supportedProtocols = endpointPreset?.supported_protocols ?? ['openai_compat', 'anthropic'];
   $: temperatureManaged = endpointPreset?.manages_temperature ||
     endpointPreset?.models_with_managed_temperature?.includes(model.trim());
+  $: maxToolCallsValid =
+    Number.isInteger(Number(maxToolCalls)) &&
+    String(maxToolCalls).trim() !== '' &&
+    Number(maxToolCalls) >= MIN_TOOL_CALLS &&
+    Number(maxToolCalls) <= MAX_TOOL_CALLS;
+  $: toolSupport =
+    testResult?.supports_tools === true
+      ? 'supported'
+      : testResult?.supports_tools === false
+        ? 'not supported'
+        : 'unknown';
   $: maxTemperature = protocol === 'anthropic' ? 1 : 2;
 
   $: if (data && data !== initializedFor) {
@@ -124,6 +144,8 @@
     temperature = data.assistant_temperature ?? 0.2;
     maxTokens = data.assistant_max_tokens ?? 6144;
     dailyLimit = data.assistant_daily_limit ?? 100000;
+    toolsEnabled = data.assistant_tools_enabled ?? true;
+    maxToolCalls = data.assistant_max_tool_calls ?? 24;
   }
 
   function endpointOrigin(url: string) {
@@ -165,6 +187,7 @@
   }
 
   async function save() {
+    if (!maxToolCallsValid) return;
     saving = true;
     testResult = null;
     try {
@@ -181,7 +204,9 @@
           assistant_temperature: Math.min(Number(temperature), maxTemperature)
         }),
         assistant_max_tokens: Number(maxTokens),
-        assistant_daily_limit: Number(dailyLimit)
+        assistant_daily_limit: Number(dailyLimit),
+        assistant_tools_enabled: toolsEnabled,
+        assistant_max_tool_calls: Number(maxToolCalls)
       };
       if (apiKeyInput.trim()) {
         body.assistant_api_key = apiKeyInput.trim();
@@ -511,6 +536,49 @@
         </div>
       </div>
 
+      <!-- Tool use -->
+      <div class="space-y-2 rounded-xl border border-gray-800 bg-gray-950/40 px-4 py-3">
+        <label class="flex items-center gap-2 text-sm text-gray-200">
+          <input
+            type="checkbox"
+            role="switch"
+            bind:checked={toolsEnabled}
+            aria-describedby="assistant-tools-help"
+            data-testid="assistant-tools-enabled"
+          />
+          Let the assistant use tools
+        </label>
+        <p id="assistant-tools-help" class="text-[11px] leading-relaxed text-gray-500">
+          The assistant reads the lab, its nodes and logs before it answers. It cannot change anything
+          without a plan the user reviews. Turned off, it answers from a summary of the lab only.
+        </p>
+        <div>
+          <label class="block text-[11px] uppercase tracking-[0.05em] text-gray-500" for="assistant-max-tool-calls">
+            Maximum tool calls per answer ({MIN_TOOL_CALLS}–{MAX_TOOL_CALLS})
+          </label>
+          <input
+            id="assistant-max-tool-calls"
+            type="number"
+            min={MIN_TOOL_CALLS}
+            max={MAX_TOOL_CALLS}
+            step="1"
+            disabled={!toolsEnabled}
+            aria-invalid={!maxToolCallsValid}
+            aria-describedby={maxToolCallsValid ? undefined : 'assistant-max-tool-calls-error'}
+            class="mt-1 w-full max-w-[10rem] rounded-lg border bg-gray-950 px-3 py-2 text-sm text-gray-100 focus:border-blue-500 focus:outline-none disabled:opacity-50 {maxToolCallsValid
+              ? 'border-gray-700'
+              : 'border-red-500/60'}"
+            bind:value={maxToolCalls}
+            data-testid="assistant-max-tool-calls"
+          />
+          {#if !maxToolCallsValid}
+            <p id="assistant-max-tool-calls-error" role="alert" class="mt-1 text-[11px] text-red-300" data-testid="assistant-max-tool-calls-error">
+              Enter a whole number from {MIN_TOOL_CALLS} to {MAX_TOOL_CALLS}.
+            </p>
+          {/if}
+        </div>
+      </div>
+
       <!-- Advanced Parameters -->
       <details class="rounded-xl border border-gray-800 bg-gray-950/40 px-4 py-3">
         <summary class="cursor-pointer select-none text-xs font-medium text-gray-300">
@@ -583,6 +651,16 @@
           data-testid="assistant-test-result"
         >
           {testResult.message}
+          {#if testResult.ok}
+            <p class="mt-1" data-testid="assistant-tool-support" data-support={toolSupport}>
+              Tool calling: {toolSupport}
+            </p>
+            {#if testResult.supports_tools === false}
+              <p class="mt-0.5 text-[11px] opacity-90" data-testid="assistant-tool-support-help">
+                This model will answer from lab data only.
+              </p>
+            {/if}
+          {/if}
         </div>
       {/if}
 
@@ -598,7 +676,7 @@
         </button>
         <button
           type="submit"
-          disabled={saving}
+          disabled={saving || !maxToolCallsValid}
           class="rounded-lg bg-[var(--primary-action)] px-4 py-2 text-[12px] font-medium text-white transition hover:bg-[var(--primary-action-hover)] disabled:opacity-50"
           data-testid="lab-automation-save"
         >

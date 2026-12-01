@@ -33,11 +33,13 @@ from app.routers.lab_startup_config import (
 )
 from app.schemas.lab_operations import LAB_ID_HEADER, OperationDetail, OperationPage, OperationRequest
 from app.schemas.network import NetworkType
+from app.services.console_snippets import clean_console_text
 from app.services.lab_auto_layout import LayoutOptions
 from app.services.lab_authoring import CloneRequest
 from app.services.lab_edits import LabEditBatch
 from app.services.lab_paths import iter_lab_json_files, read_canonical_lab
 from app.services.lab_service import _labs_dir, _normalize_relative_lab_path
+from app.services.mcp_api_get import ApiGet, run_api_get
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.ws_hub import ws_hub
 
@@ -216,6 +218,58 @@ class RenameNetwork(SingleEdit):
 
 class NodeTarget(LabTarget):
     node_id: int = Field(ge=1)
+
+
+class NodePeer(BaseModel):
+    node_id: int
+    node: str | None
+    interface_index: int
+
+
+class NetworkPeer(BaseModel):
+    network_id: int
+    network: str | None
+
+
+class NodeInterfaceDetail(BaseModel):
+    index: int
+    name: str
+    link_id: str | None
+    peer: NodePeer | NetworkPeer | None
+
+
+class NodeDetail(BaseModel):
+    id: int
+    name: str
+    type: str
+    template: str | None = None
+    image: str | None = None
+    cpu: int | None = None
+    ram: int | None = None
+    ethernet: int | None = None
+    console: str | None = None
+    second_console: str | None = None
+    delay: int | None = None
+    icon: str | None = None
+    startup_config: bool
+    status: int
+    runtime_state: str
+    interfaces: list[NodeInterfaceDetail]
+    resources: dict[str, int | float | None] | None = None
+
+
+class ListRecordings(Page, LabTarget):
+    node_id: int | None = Field(None, ge=1)
+
+
+class ReadRecording(LabTarget):
+    recording_id: str = Field(max_length=255, pattern=r"^[0-9]{1,9}--[A-Za-z0-9._-]+\.(cast|log)$")
+    offset: int = Field(0, ge=0)
+    limit: int = Field(8000, ge=1, le=20000)
+
+
+class ListConsoleRuns(Page, LabTarget):
+    node_id: int | None = Field(None, ge=1)
 
 
 class CaptureInterface(NodeTarget):
@@ -689,6 +743,102 @@ async def _interfaces(request, principal, credential, args):
     return {"interfaces": data}
 
 
+def _node_peer(data: dict, link: dict, far: dict) -> dict | None:
+    """What the far end of a link is: a node, or a network (an implicit one resolves to its other node)."""
+    nodes, networks = data.get("nodes") or {}, data.get("networks") or {}
+
+    def node_end(end):
+        if type(end.get("node_id")) is not int or type(end.get("interface_index")) is not int:
+            return None
+        return {"node_id": end["node_id"], "node": (nodes.get(str(end["node_id"])) or {}).get("name"),
+                "interface_index": end["interface_index"]}
+
+    if "network_id" not in far:
+        return node_end(far)
+    network = networks.get(str(far["network_id"])) or {}
+    if network.get("implicit") is True:
+        for other in data.get("links") or []:
+            ends = [end for end in (other.get("from"), other.get("to")) if isinstance(end, dict)]
+            if other is not link and any(end.get("network_id") == far["network_id"] for end in ends):
+                peer = next((node_end(end) for end in ends if "node_id" in end), None)
+                if peer:
+                    return peer
+    return {"network_id": far["network_id"], "network": network.get("name") or None}
+
+
+async def _get_node(request, principal, credential, args):
+    filename = _filename(principal, args.lab)
+    data = await asyncio.to_thread(_snapshot, filename)
+    if str(args.node_id) not in (data.get("nodes") or {}):
+        raise ToolError(404, "Node not found.")
+    node = (await asyncio.to_thread(NodeRuntimeService().enrich_nodes, data))[str(args.node_id)]
+    wired = {}
+    for link in data.get("links") or []:
+        sides = [link.get("from"), link.get("to")]
+        for own, far in (sides, sides[::-1]):
+            if isinstance(own, dict) and isinstance(far, dict) and own.get("node_id") == args.node_id \
+                    and type(own.get("interface_index")) is int:
+                wired[own["interface_index"]] = (link, far)
+    interfaces = {}
+    for position, interface in enumerate(node.get("interfaces") or []):
+        if isinstance(interface, dict):
+            interfaces[interface.get("index", position)] = interface.get("name") or ""
+    result = {"interfaces": []}
+    for index in sorted(interfaces.keys() | wired.keys()):
+        link, far = wired.get(index, (None, None))
+        result["interfaces"].append({
+            "index": index, "name": interfaces.get(index, ""),
+            "link_id": link.get("id") if link else None,
+            "peer": _node_peer(data, link, far) if link else None,
+        })
+    result.update(_subset(node, "id name type template image cpu ram ethernet console second_console delay icon status"))
+    result["startup_config"] = bool(node.get("config"))
+    result["runtime_state"] = node.get("runtime_state") or ("running" if node.get("status") == 2 else "stopped")
+    resources = _subset(node, "cpu_usage ram_usage disk_usage")
+    if resources:
+        result["resources"] = resources
+    return result
+
+
+async def _list_recordings(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "GET", f"/api/labs/{lab}/recordings",
+        params={"node_id": args.node_id} if args.node_id is not None else None,
+    )
+    items, offset = _page(result["data"], args.offset, args.limit)
+    fields = "id node_id node_name console started_at stopped_at duration log_size in_progress"
+    return {"recordings": [_subset(item, fields) for item in items], "next_offset": offset}
+
+
+async def _read_recording(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "GET", f"/api/labs/{lab}/recordings/{args.recording_id}/content",
+    )
+    text = clean_console_text(result["data"]["text"])
+    end = args.offset + args.limit
+    return {
+        "recording_id": args.recording_id, "text": text[args.offset:end], "offset": args.offset,
+        "next_offset": end if end < len(text) else None, "total_chars": len(text),
+        "truncated": bool(result["data"].get("truncated")),
+    }
+
+
+async def _list_console_runs(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(
+        request, credential, "GET", f"/api/labs/{lab}/snippets/runs",
+        params={"node_id": args.node_id} if args.node_id is not None else None,
+    )
+    items, offset = _page(result["data"], args.offset, args.limit)
+    runs = [{
+        **_subset(run, "id node_id node_name snippet_id status reason started_at finished_at"),
+        "captures": [artifact["name"] for artifact in run.get("artifacts") or [] if "name" in artifact],
+    } for run in items]
+    return {"runs": runs, "next_offset": offset}
+
+
 def _console_path(principal, args):
     lab = quote(_filename(principal, args.lab))
     return f"/api/labs/{lab}/nodes/{args.node_id}/console/headless"
@@ -980,7 +1130,11 @@ TOOLS = {
                                   AnnotationView, _annotations, output=AnnotationPage),
     "list_templates": Tool("List template/image combinations for authoring.", "labs:read", Catalog, _catalog),
     "list_network_types": Tool("List supported topology network type identifiers.", "labs:read", Args, _network_types),
+    "get_node": Tool("Read one node's settings, observed state and what each interface connects to.",
+                     "labs:read", NodeTarget, _get_node, output=NodeDetail),
     "get_node_interfaces": Tool("Read interface indexes and names for one node.", "labs:read", NodeTarget, _interfaces),
+    "api_get": Tool("Read any allowlisted nova-ve GET endpoint as the caller; JSON only, secrets redacted.",
+                    "labs:read", ApiGet, run_api_get),
     "get_headless_console": Tool("List approved template console operations and local eligibility.", "console:config", NodeTarget, _headless_capabilities),
     "export_running_config": Tool("Export running configuration using the packaged read-only snippet.", "console:config", HeadlessExport, _export_running_config, idempotent=False),
     "run_readonly_snippet": Tool("Run a supported, read-only template snippet.", "console:config", HeadlessRun, _run_readonly_snippet, idempotent=False),
@@ -1004,6 +1158,12 @@ TOOLS = {
     "save_startup_config": Tool("Persist the exact reviewed configuration after approval and verify the result.",
                                 "console:config", ApplyStartupSave, _apply_startup, False, destructive=True,
                                 output=AppliedStartupSave),
+    "list_recordings": Tool("List a lab's console session recordings, newest first.", "console:config",
+                            ListRecordings, _list_recordings),
+    "read_recording": Tool("Read a page of a recording's ANSI-stripped text (the most recent 512 KiB of the log).",
+                           "console:config", ReadRecording, _read_recording),
+    "list_console_runs": Tool("List a lab's console snippet runs, newest first.", "console:config",
+                              ListConsoleRuns, _list_console_runs),
     "get_node_logs": Tool("Read bounded runtime log output for one node.", "console:config", NodeLogs, _node_logs),
     "get_console_run": Tool("Read the status, outcomes and capture names of an authorized snippet run.", "console:config", ConsoleRunTarget, _console_run),
     "cancel_console_run": Tool("Cancel a running console snippet and read its recorded state.", "console:config", ConsoleRunTarget, _cancel_console_run, False),

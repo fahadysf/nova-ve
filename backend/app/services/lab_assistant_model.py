@@ -41,6 +41,8 @@ MAX_OUTPUT_CHARS = 65536
 TURN_TIMEOUT_SECONDS = 120.0
 CONNECT_TIMEOUT_SECONDS = 5.0
 READ_TIMEOUT_SECONDS = 60.0
+# Tool-calling streams: local models can take over a minute before the first byte on long prompts.
+TOOL_READ_TIMEOUT_SECONDS = 180.0
 # Canvas coordinates the model may name, and how many objects one proposal may
 # move. The build operation accepts at most 200 definitions; moves match it.
 MAX_COORDINATE = 1_000_000
@@ -152,7 +154,7 @@ class ProposedEdits(_Proposed):
 
 # Everything the model may learn about one lab: names, types, wiring. Never a
 # configuration, a console line or a credential.
-LAB_NODE_FIELDS = ("id", "name", "type", "template", "image", "ethernet", "left", "top", "status")
+LAB_NODE_FIELDS = ("id", "name", "type", "template", "image", "cpu", "ram", "ethernet", "left", "top", "status")
 LAB_NETWORK_FIELDS = ("id", "name", "type", "left", "top")
 
 
@@ -863,6 +865,575 @@ async def stream_completion(
     return completion
 
 
+# ---------------------------------------------------------------------------
+# Tool calling (#560)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: str  # raw JSON text as streamed
+
+
+@dataclass(frozen=True)
+class ToolCompletion:
+    text: str
+    tool_calls: tuple[ToolCall, ...]
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    finish_reason: str | None
+    # The exact Anthropic content blocks of the response (thinking and its
+    # signature, redacted_thinking, text, tool_use). Replayed verbatim on the
+    # next request of a tool loop. Empty for openai_compat.
+    assistant_blocks: tuple[dict, ...] = ()
+
+
+def output_chars(completion: ToolCompletion) -> int:
+    """Characters the model produced, to estimate tokens when the provider reports no usage."""
+    return len(completion.text) + sum(len(call.arguments) for call in completion.tool_calls)
+
+
+_SCHEMA_KEYS = frozenset({
+    "type", "properties", "required", "items", "enum", "const", "anyOf", "oneOf", "allOf", "description",
+    "default", "format", "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "minLength", "maxLength", "minItems", "maxItems", "additionalProperties",
+})
+_SCHEMA_MAX_DEPTH = 32
+
+
+def tool_parameters(schema: dict) -> dict:
+    """A provider-safe copy of a JSON Schema: ``$ref`` inlined, titles and unknown keywords dropped."""
+
+    root = schema if isinstance(schema, dict) else {}
+
+    def lookup(ref: str) -> Any:
+        node: Any = root
+        for part in ref.removeprefix("#/").split("/"):
+            node = node.get(part) if isinstance(node, dict) else None
+        return node
+
+    def convert(node: Any, depth: int, active: tuple[str, ...]) -> Any:
+        if not isinstance(node, dict) or depth > _SCHEMA_MAX_DEPTH:
+            return {"type": "object"} if depth > _SCHEMA_MAX_DEPTH else {}
+        merged = dict(node)
+        ref = merged.pop("$ref", None)
+        if isinstance(ref, str):
+            target = lookup(ref) if ref.startswith("#/") else None
+            if ref in active or not isinstance(target, dict):
+                return {"type": "object"}
+            merged = {**target, **merged}
+            active = (*active, ref)
+        result: dict[str, Any] = {}
+        for key, value in merged.items():
+            if key not in _SCHEMA_KEYS:
+                continue
+            if key == "properties" and isinstance(value, dict):
+                result[key] = {name: convert(sub, depth + 1, active) for name, sub in value.items()}
+            elif key in ("items", "additionalProperties") and isinstance(value, dict):
+                result[key] = convert(value, depth + 1, active)
+            elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+                result[key] = [convert(sub, depth + 1, active) for sub in value]
+            else:
+                result[key] = value
+        return result
+
+    return convert(root, 0, ())
+
+
+def _tool_definitions(
+    provider: ProviderSettings, tools: list[ToolSpec], tool_choice: Literal["auto", "none"] = "auto",
+) -> dict[str, Any]:
+    if not tools:
+        return {}
+    if provider.protocol == "anthropic":
+        definitions: dict[str, Any] = {"tools": [
+            {"name": tool.name, "description": tool.description, "input_schema": tool.parameters} for tool in tools
+        ]}
+        if tool_choice == "none":
+            definitions["tool_choice"] = {"type": "none"}
+        return definitions
+    return {
+        "tools": [
+            {"type": "function", "function": {
+                "name": tool.name, "description": tool.description, "parameters": tool.parameters,
+            }}
+            for tool in tools
+        ],
+        "tool_choice": tool_choice,
+    }
+
+
+def _openai_messages(messages: list[dict]) -> list[dict]:
+    converted: list[dict] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        content = content if isinstance(content, str) else ""
+        if role in ("system", "user"):
+            converted.append({"role": role, "content": content})
+        elif role == "assistant":
+            entry: dict[str, Any] = {"role": "assistant", "content": content}
+            calls = [call for call in msg.get("tool_calls") or [] if isinstance(call, dict)]
+            if calls:
+                entry["content"] = content or None
+                entry["tool_calls"] = [
+                    {"id": call.get("id"), "type": "function",
+                     "function": {"name": call.get("name"), "arguments": call.get("arguments") or "{}"}}
+                    for call in calls
+                ]
+            converted.append(entry)
+        elif role == "tool":
+            converted.append({"role": "tool", "tool_call_id": msg.get("tool_call_id"), "content": content})
+    return converted
+
+
+def _tool_input(arguments: Any) -> dict:
+    try:
+        parsed = json.loads(arguments) if isinstance(arguments, str) and arguments.strip() else {}
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _anthropic_messages(messages: list[dict]) -> tuple[str, list[dict]]:
+    """``(system, messages)`` in Messages API shape. Consecutive tool results become one user turn."""
+    system_parts: list[str] = []
+    converted: list[dict] = []
+    results: list[dict] = []
+
+    def flush() -> None:
+        if results:
+            converted.append({"role": "user", "content": list(results)})
+            results.clear()
+
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        content = content if isinstance(content, str) else ""
+        if role == "tool":
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": msg.get("tool_call_id"),
+                "content": content,
+                "is_error": bool(msg.get("is_error")),
+            })
+            continue
+        flush()
+        if role == "system":
+            if content:
+                system_parts.append(content)
+        elif role == "user":
+            converted.append({"role": "user", "content": content})
+        elif role == "assistant":
+            provider_blocks = msg.get("provider_blocks")
+            if isinstance(provider_blocks, (list, tuple)) and provider_blocks:
+                # The provider's own blocks, byte for byte: thinking signatures must not change.
+                converted.append({"role": "assistant", "content": list(provider_blocks)})
+                continue
+            calls = [call for call in msg.get("tool_calls") or [] if isinstance(call, dict)]
+            if not calls:
+                if content:
+                    converted.append({"role": "assistant", "content": content})
+                continue
+            blocks: list[dict[str, Any]] = [{"type": "text", "text": content}] if content else []
+            blocks.extend(
+                {"type": "tool_use", "id": call.get("id"), "name": call.get("name"),
+                 "input": _tool_input(call.get("arguments"))}
+                for call in calls
+            )
+            converted.append({"role": "assistant", "content": blocks})
+    flush()
+    return "\n\n".join(system_parts), converted
+
+
+class _ToolStream:
+    """One streamed answer being assembled: text, tool-call fragments, content blocks and usage."""
+
+    def __init__(
+        self, on_text: Callable[[str], None] | None, on_progress: Callable[[int], None] | None = None,
+    ) -> None:
+        self.on_text = on_text
+        self.on_progress = on_progress
+        self.parts: list[str] = []
+        self.length = 0
+        self.calls: list[dict[str, Any]] = []
+        self._by_index: dict[int, dict[str, Any]] = {}
+        self._by_id: dict[str, dict[str, Any]] = {}
+        # Anthropic content blocks by stream index; tool_use bodies live in ``calls``.
+        self.blocks: dict[int, dict[str, Any]] = {}
+        self._block_json: dict[int, list[str]] = {}
+        self.prompt_tokens: int | None = None
+        self.completion_tokens: int | None = None
+        self.finish_reason: str | None = None
+
+    def _progress(self, size: int) -> None:
+        if self.on_progress is not None:
+            self.on_progress(size)
+
+    def _grow(self, size: int) -> None:
+        self.length += size
+        if self.length > MAX_OUTPUT_CHARS:
+            raise ProviderError("output_limit", "The model's answer exceeded the output limit.")
+        self._progress(size)
+
+    def add_text(self, text: Any, block: int | None = None) -> None:
+        if isinstance(text, str) and text:
+            self._grow(len(text))
+            self.parts.append(text)
+            if block is not None:
+                entry = self.blocks.setdefault(block, {"type": "text", "text": ""})
+                entry["text"] = str(entry.get("text") or "") + text
+            if self.on_text is not None:
+                self.on_text(text)
+
+    def _new_call(self, index: int | None, call_id: str | None) -> dict[str, Any]:
+        entry: dict[str, Any] = {"id": call_id or "", "name": "", "args": [], "fallback": f"call_{len(self.calls)}"}
+        self.calls.append(entry)
+        if index is not None:
+            self._by_index[index] = entry
+        if call_id:
+            self._by_id[call_id] = entry
+        return entry
+
+    def call(self, index: int) -> dict[str, Any]:
+        """The call at a block index (Anthropic), created on first use."""
+        return self._by_index.get(index) or self._new_call(index, None)
+
+    def openai_call(self, index: int | None, call_id: str | None) -> dict[str, Any]:
+        """The call a streamed tool-call fragment belongs to.
+
+        An index reused with a different id starts a new call; with no index the
+        id finds (or starts) the call; with neither the fragment continues the last one.
+        """
+        if index is not None:
+            entry = self._by_index.get(index)
+            if entry is None or (call_id and entry["id"] and call_id != entry["id"]):
+                return self._new_call(index, call_id)
+        elif call_id:
+            entry = self._by_id.get(call_id) or self._new_call(None, call_id)
+        else:
+            return self.calls[-1] if self.calls else self._new_call(None, None)
+        if call_id and not entry["id"]:
+            entry["id"] = call_id
+            self._by_id[call_id] = entry
+        return entry
+
+    def add_arguments(self, entry: dict[str, Any], piece: Any) -> None:
+        if isinstance(piece, str) and piece:
+            self._grow(len(piece))
+            entry["args"].append(piece)
+
+    def open_block(self, index: int, block: dict) -> None:
+        kind = block.get("type")
+        if kind == "tool_use":
+            entry = self.call(index)
+            if isinstance(block.get("id"), str):
+                entry["id"] = block["id"]
+                self._by_id[block["id"]] = entry
+            if isinstance(block.get("name"), str):
+                entry["name"] = block["name"]
+            self.blocks[index] = {"type": "tool_use"}
+            return
+        opened = dict(block)
+        if kind == "text":
+            opened["text"] = opened["text"] if isinstance(opened.get("text"), str) else ""
+        elif kind == "thinking":
+            opened["thinking"] = opened["thinking"] if isinstance(opened.get("thinking"), str) else ""
+            opened["signature"] = opened["signature"] if isinstance(opened.get("signature"), str) else ""
+        self.blocks[index] = opened
+
+    def add_thinking(self, index: int, text: Any) -> None:
+        if isinstance(text, str) and text:
+            self._grow(len(text))
+            entry = self.blocks.setdefault(index, {"type": "thinking", "thinking": "", "signature": ""})
+            entry["thinking"] = str(entry.get("thinking") or "") + text
+
+    def add_signature(self, index: int, signature: Any) -> None:
+        if isinstance(signature, str) and signature:
+            self._progress(len(signature))
+            entry = self.blocks.setdefault(index, {"type": "thinking", "thinking": "", "signature": ""})
+            entry["signature"] = str(entry.get("signature") or "") + signature
+
+    def add_block_json(self, index: int, piece: Any) -> None:
+        """Input fragments of a block that is not a plain tool_use (e.g. a server tool)."""
+        if isinstance(piece, str) and piece:
+            self._grow(len(piece))
+            self._block_json.setdefault(index, []).append(piece)
+
+    def _assistant_blocks(self) -> tuple[dict, ...]:
+        blocks: list[dict] = []
+        for index, block in sorted(self.blocks.items()):
+            kind = block.get("type")
+            if kind == "tool_use":
+                entry = self._by_index.get(index)
+                if entry and entry["name"]:
+                    blocks.append({
+                        "type": "tool_use", "id": entry["id"] or entry["fallback"], "name": entry["name"],
+                        "input": _tool_input("".join(entry["args"])),
+                    })
+            elif kind == "text":
+                if block.get("text"):  # the API refuses empty text blocks
+                    blocks.append(dict(block))
+            else:
+                copy = dict(block)
+                if index in self._block_json:
+                    parsed = _tool_input("".join(self._block_json[index]))
+                    if parsed:
+                        copy["input"] = parsed
+                blocks.append(copy)
+        return tuple(blocks)
+
+    def result(self) -> ToolCompletion:
+        calls = tuple(
+            ToolCall(entry["id"] or entry["fallback"], entry["name"], "".join(entry["args"]).strip() or "{}")
+            for entry in self.calls
+            if entry["name"]
+        )
+        return ToolCompletion(
+            "".join(self.parts), calls, self.prompt_tokens, self.completion_tokens, self.finish_reason,
+            self._assistant_blocks(),
+        )
+
+
+def _handle_openai_event(state: _ToolStream, chunk: dict) -> bool:
+    prompt, completion = _usage_counts(chunk)
+    if prompt is not None:
+        state.prompt_tokens = prompt
+    if completion is not None:
+        state.completion_tokens = completion
+    for choice in chunk.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        if isinstance(choice.get("finish_reason"), str):
+            state.finish_reason = choice["finish_reason"]
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        state.add_text(delta.get("content"))
+        for piece in delta.get("tool_calls") or []:
+            if not isinstance(piece, dict):
+                continue
+            index = piece.get("index") if isinstance(piece.get("index"), int) else None
+            call_id = piece.get("id") if isinstance(piece.get("id"), str) and piece.get("id") else None
+            entry = state.openai_call(index, call_id)
+            function = piece.get("function")
+            if isinstance(function, dict):
+                if isinstance(function.get("name"), str) and not entry["name"]:
+                    entry["name"] = function["name"]
+                state.add_arguments(entry, function.get("arguments"))
+    return False
+
+
+def _handle_anthropic_event(state: _ToolStream, event: dict) -> bool:
+    event_type = event.get("type")
+    index = event.get("index") if isinstance(event.get("index"), int) else 0
+    if event_type == "message_start":
+        usage = (event.get("message") or {}).get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("input_tokens"), int):
+            state.prompt_tokens = usage["input_tokens"]
+    elif event_type == "content_block_start":
+        block = event.get("content_block")
+        if isinstance(block, dict):
+            state.open_block(index, block)
+    elif event_type == "content_block_delta":
+        delta = event.get("delta")
+        if isinstance(delta, dict):
+            kind = delta.get("type")
+            if kind == "text_delta":
+                state.add_text(delta.get("text"), index)
+            elif kind == "thinking_delta":
+                state.add_thinking(index, delta.get("thinking"))
+            elif kind == "signature_delta":
+                state.add_signature(index, delta.get("signature"))
+            elif kind == "input_json_delta":
+                if state.blocks.get(index, {"type": "tool_use"}).get("type") == "tool_use":
+                    state.add_arguments(state.call(index), delta.get("partial_json"))
+                else:
+                    state.add_block_json(index, delta.get("partial_json"))
+    elif event_type == "message_delta":
+        delta = event.get("delta")
+        if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
+            stop = delta["stop_reason"]
+            state.finish_reason = {"max_tokens": "length", "tool_use": "tool_calls"}.get(stop, stop)
+        usage = event.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("output_tokens"), int):
+            state.completion_tokens = usage["output_tokens"]
+    elif event_type == "error":
+        err = event.get("error") if isinstance(event.get("error"), dict) else {}
+        if str(err.get("type") or "") in ("overloaded_error", "rate_limit_error"):
+            raise ProviderError("provider_busy", "The model endpoint is busy. Try again shortly.")
+        raise ProviderError("provider_error", "The model endpoint reported a stream error.")
+    elif event_type == "message_stop":
+        return True
+    return False
+
+
+async def _run_stream(
+    provider: ProviderSettings,
+    body: dict[str, Any],
+    handle: Callable[[dict], bool],
+    transport: httpx.AsyncBaseTransport | None,
+) -> int:
+    """POST ``body`` and feed each SSE event to ``handle`` (True stops). Returns the HTTP status."""
+    timeout = httpx.Timeout(TOOL_READ_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS, write=10.0, pool=5.0)
+    headers = _provider_headers(provider, stream=True)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+            async with client.stream("POST", provider.url, headers=headers, json=body) as response:
+                if response.status_code >= 400:
+                    # The body may echo request details; it is never surfaced.
+                    await response.aread()
+                    return response.status_code
+                async for line in response.aiter_lines():
+                    data = _sse_data(line)
+                    if not data:
+                        continue
+                    if data == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(data)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and handle(event):
+                        break
+                return response.status_code
+    except ProviderError:
+        raise
+    except httpx.TimeoutException:
+        raise ProviderError("timeout", "The model endpoint did not answer in time.") from None
+    except httpx.HTTPError:
+        raise ProviderError("provider_unreachable", "The model endpoint could not be reached.") from None
+
+
+def _raise_for_tool_status(status: int, provider: ProviderSettings, tools_sent: bool) -> None:
+    if status in (401, 403):
+        raise ProviderError("provider_rejected", "The model endpoint rejected the configured credentials.", status)
+    if status == 404:
+        route = "messages" if provider.protocol == "anthropic" else "chat completion"
+        raise ProviderError("provider_rejected", f"The model endpoint has no {route} route or model.", status)
+    if status == 429:
+        raise ProviderError("provider_busy", "The model endpoint is busy. Try again shortly.", status)
+    if tools_sent and status in (400, 422):
+        raise ProviderError("tools_unsupported", "The model endpoint does not accept tool definitions.", status)
+    if status >= 400:
+        raise ProviderError("provider_error", f"The model endpoint answered with status {status}.", status)
+
+
+async def complete_with_tools(
+    *,
+    provider: ProviderSettings,
+    messages: list[dict],
+    tools: list[ToolSpec],
+    max_tokens: int,
+    on_text: Callable[[str], None] | None = None,
+    tool_choice: Literal["auto", "none"] = "auto",
+    on_progress: Callable[[int], None] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> ToolCompletion:
+    """One streaming model call that may answer with text, tool calls, or both.
+
+    ``messages`` is the neutral transcript (``system``/``user``/``assistant``
+    with optional ``tool_calls``/``tool`` with ``tool_call_id``). Raises
+    ``ProviderError``; a cut-off answer (``output_limit``) never returns tool
+    calls, because their arguments may be incomplete.
+
+    ``messages`` entries for the assistant may carry ``provider_blocks``: the
+    ``ToolCompletion.assistant_blocks`` of that answer, replayed verbatim on the
+    Anthropic protocol (thinking blocks must come back unchanged).
+    ``tool_choice="none"`` still sends ``tools`` so the transcript stays valid.
+    ``on_text`` receives text deltas only; ``on_progress`` receives the size of
+    every delta (text, tool arguments, thinking).
+    """
+
+    body: dict[str, Any] = {"model": provider.model}
+    if provider.protocol == "anthropic":
+        system, chat_messages = _anthropic_messages(messages)
+        body["messages"] = chat_messages
+        if system:
+            body["system"] = system
+    else:
+        body["messages"] = _openai_messages(messages)
+    body.update(_tool_definitions(provider, tools, tool_choice))
+    body.update(_generation_parameters(provider, max_tokens))
+    if provider.protocol == "anthropic" and provider.preset is not None and provider.preset.id == "anthropic":
+        body["cache_control"] = {"type": "ephemeral"}
+    body["stream"] = True
+
+    async def attempt(request_body: dict[str, Any]) -> tuple[_ToolStream, int]:
+        state = _ToolStream(on_text, on_progress)
+        handler = _handle_anthropic_event if provider.protocol == "anthropic" else _handle_openai_event
+        status = await _run_stream(provider, request_body, lambda event: handler(state, event), transport)
+        return state, status
+
+    if provider.protocol == "anthropic":
+        state, status = await attempt(body)
+    else:
+        # Endpoints that lack stream usage reports answer 400: retry once without it.
+        state, status = await attempt({**body, "stream_options": {"include_usage": True}})
+        if status == 400:
+            state, status = await attempt(body)
+    _raise_for_tool_status(status, provider, bool(tools))
+    completion = state.result()
+    if completion.finish_reason == "length":
+        raise ProviderError(
+            "output_limit", "The model's answer was cut off by the output limit.",
+            completion=ToolCompletion("", (), completion.prompt_tokens, completion.completion_tokens, "length"),
+        )
+    return completion
+
+
+_TOOL_PROBE = ToolSpec("ping", "Check that tool calls work.", {"type": "object", "properties": {}})
+
+
+async def _probe_tool_support(
+    provider: ProviderSettings,
+    headers: dict[str, str],
+    probe_body: dict[str, Any],
+    timeout: httpx.Timeout,
+    transport: httpx.AsyncBaseTransport | None,
+) -> bool | None:
+    """Whether the endpoint accepts a request that carries a tool: True, False, or None when unknown."""
+    body = {**probe_body, **_tool_definitions(provider, [_TOOL_PROBE])}
+    try:
+        async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+            response = await client.post(provider.url, headers=headers, json=body)
+    except httpx.HTTPError:
+        return None
+    if 200 <= response.status_code < 300:
+        return True
+    if response.status_code in (400, 422):
+        return False
+    return None
+
+
+async def probe_tool_support(provider: ProviderSettings, *, transport: httpx.AsyncBaseTransport | None = None) -> bool | None:
+    """Ask the endpoint whether it takes a minimal request that carries one tool: True, False, or None when unknown."""
+    return await _probe_tool_support(
+        provider, _provider_headers(provider, stream=False), _connection_probe_body(provider), _PROBE_TIMEOUT, transport,
+    )
+
+
+def _connection_probe_body(provider: ProviderSettings) -> dict[str, Any]:
+    return {
+        "model": provider.model,
+        "messages": [{"role": "user", "content": "Reply with OK."}],
+        **_generation_parameters(provider, 8, probe=True),
+        "stream": False,
+    }
+
+
+_PROBE_TIMEOUT = httpx.Timeout(12.0, connect=CONNECT_TIMEOUT_SECONDS, write=5.0, pool=5.0)
+
+
 async def test_provider_connection(
     *,
     base_url: str,
@@ -884,16 +1455,11 @@ async def test_provider_connection(
         max_tokens=256,
         extra_headers=extra_headers,
     )
-    timeout = httpx.Timeout(12.0, connect=CONNECT_TIMEOUT_SECONDS, write=5.0, pool=5.0)
+    timeout = _PROBE_TIMEOUT
     started = time.monotonic()
 
     headers = _provider_headers(provider, stream=False)
-    body: dict[str, Any] = {
-        "model": provider.model,
-        "messages": [{"role": "user", "content": "Reply with OK."}],
-        **_generation_parameters(provider, 8, probe=True),
-        "stream": False,
-    }
+    body = _connection_probe_body(provider)
 
     try:
         async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
@@ -906,6 +1472,7 @@ async def test_provider_connection(
             "message": "Connection timed out waiting for the model endpoint.",
             "provider_url": provider_display_url(provider.url),
             "model": provider.model,
+            "supports_tools": None,
         }
     except httpx.HTTPError:
         return {
@@ -915,11 +1482,13 @@ async def test_provider_connection(
             "message": "Could not reach the model endpoint.",
             "provider_url": provider_display_url(provider.url),
             "model": provider.model,
+            "supports_tools": None,
         }
 
     latency_ms = int((time.monotonic() - started) * 1000)
     status = response.status_code
     if 200 <= status < 300:
+        supports_tools = await _probe_tool_support(provider, headers, body, timeout, transport)
         return {
             "ok": True,
             "status": status,
@@ -927,6 +1496,7 @@ async def test_provider_connection(
             "message": f"Connected to {provider.model} ({latency_ms} ms).",
             "provider_url": provider_display_url(provider.url),
             "model": provider.model,
+            "supports_tools": supports_tools,
         }
     if status in (401, 403):
         msg = "Authentication failed: the provider rejected the API key."
@@ -943,4 +1513,5 @@ async def test_provider_connection(
         "message": msg,
         "provider_url": provider_display_url(provider.url),
         "model": provider.model,
+        "supports_tools": None,
     }

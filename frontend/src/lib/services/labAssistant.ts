@@ -37,6 +37,12 @@ export type AssistantTarget =
   | { kind: 'none' }
   | { kind: 'lab'; path: string; name?: string; revision?: number };
 
+export type AssistantToolsStatus = {
+  enabled: boolean;
+  modes: string[];
+  max_tool_calls: number;
+};
+
 export type AssistantStatus = {
   enabled: boolean;
   configured: boolean;
@@ -47,6 +53,8 @@ export type AssistantStatus = {
   can_send: boolean;
   blocked_reason: string | null;
   target: AssistantTarget | null;
+  /** Absent on a server without tool calling. */
+  tools?: AssistantToolsStatus;
 };
 
 export type AssistantDesignError = { loc?: string[]; message: string };
@@ -60,6 +68,22 @@ export type AssistantTurnUsage = {
   estimated: boolean;
 };
 
+export type AssistantStepStatus = 'running' | 'ok' | 'error' | 'refused' | 'cancelled';
+
+/** One tool call of a turn, in plain words with the raw details behind it. */
+export type AssistantStep = {
+  id: string;
+  tool: string;
+  label: string;
+  status: AssistantStepStatus;
+  summary: string | null;
+  /** Absent on the compact steps stored with a reply; only live steps carry it. */
+  detail?: { args: Record<string, unknown> | null; result_preview: string | null } | null;
+};
+
+/** Something the user should know about how this answer is produced. */
+export type AssistantNotice = { reason: string; message: string };
+
 export type AssistantTurn = {
   id: string;
   conversation_id: string;
@@ -72,6 +96,8 @@ export type AssistantTurn = {
   usage: AssistantTurnUsage | null;
   created_at: string | null;
   finished_at: string | null;
+  /** The tool calls so far; absent on a server without tool calling. */
+  steps?: AssistantStep[];
 };
 
 export type AssistantMessage = {
@@ -80,6 +106,8 @@ export type AssistantMessage = {
   text: string;
   at: string | null;
   design_error?: AssistantDesignError[];
+  /** What the assistant did for this reply, compact (no raw details). */
+  steps?: AssistantStep[];
 };
 
 export type AssistantEndpoint = { node_id?: number; interface_index?: number; network_id?: number };
@@ -366,6 +394,8 @@ export type AssistantTurnEventName =
   | 'plan'
   | 'design_error'
   | 'usage'
+  | 'step'
+  | 'notice'
   | 'done';
 
 export type AssistantTurnEvent = {
@@ -403,6 +433,8 @@ export async function startAssistantTurn(body: {
   message: string;
   conversation_id?: string | null;
   lab?: string | null;
+  /** What the assistant may do this turn; ``observe`` is the only mode so far. */
+  mode?: 'observe';
 }): Promise<AssistantTurn> {
   const response = await apiRequest<AssistantTurn>(`${BASE}/turns`, {
     method: 'POST',
@@ -497,6 +529,8 @@ const EVENT_NAMES: AssistantTurnEventName[] = [
   'plan',
   'design_error',
   'usage',
+  'step',
+  'notice',
   'done'
 ];
 
@@ -581,6 +615,61 @@ export function describeBlockedReason(reason: string | null): string {
 export function describeTurnFailure(turn: { reason: string | null; message: string | null }): string {
   return turn.message || TURN_FAILURE_TEXT[turn.reason ?? ''] || 'The request failed.';
 }
+
+/**
+ * The steps with ``step`` applied: a step the stream already named is updated
+ * where it stands (it moves from running to its outcome); a new one goes last.
+ */
+export function upsertStep(steps: AssistantStep[], step: AssistantStep): AssistantStep[] {
+  const index = steps.findIndex((entry) => entry.id === step.id);
+  if (index === -1) return [...steps, step];
+  return steps.map((entry, position) => (position === index ? step : entry));
+}
+
+/** A ``step`` event's payload, or null when it is not shaped like one. */
+export function stepFromEvent(data: unknown): AssistantStep | null {
+  const step = (data as { step?: Partial<AssistantStep> } | null)?.step;
+  if (!step || typeof step.id !== 'string' || typeof step.label !== 'string') return null;
+  const status = step.status;
+  if (
+    status !== 'running' &&
+    status !== 'ok' &&
+    status !== 'error' &&
+    status !== 'refused' &&
+    status !== 'cancelled'
+  )
+    return null;
+  return {
+    id: step.id,
+    tool: typeof step.tool === 'string' ? step.tool : '',
+    label: step.label,
+    status,
+    summary: typeof step.summary === 'string' ? step.summary : null,
+    detail: step.detail
+      ? { args: step.detail.args ?? null, result_preview: step.detail.result_preview ?? null }
+      : null
+  };
+}
+
+/** A ``notice`` event's payload, or null when it is not shaped like one. */
+export function noticeFromEvent(data: unknown): AssistantNotice | null {
+  const notice = data as Partial<AssistantNotice> | null;
+  if (!notice || typeof notice.message !== 'string' || !notice.message) return null;
+  return { reason: typeof notice.reason === 'string' ? notice.reason : '', message: notice.message };
+}
+
+/** The words that carry a step's outcome, so colour is never the only signal. */
+export const STEP_STATUS_TEXT: Record<AssistantStepStatus | 'interrupted', string> = {
+  running: 'Running',
+  ok: 'Done',
+  error: 'Failed',
+  refused: 'Not allowed',
+  cancelled: 'Stopped',
+  interrupted: 'Stopped'
+};
+
+export const READ_ONLY_HINT =
+  'The assistant can read this lab, its nodes and logs. It cannot change anything without your review.';
 
 export function formatTokens(count: number): string {
   return count.toLocaleString('en-US');

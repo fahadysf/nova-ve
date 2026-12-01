@@ -13,14 +13,14 @@
  *    by id only — never by content and never through the model.
  */
 
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api';
 import type { AssistantEventHandlers, AssistantTurnEventName } from '$lib/services/labAssistant';
 import LabAssistant from '$lib/components/labs/LabAssistant.svelte';
 import {
   CONVERSATION_ID, EDIT_PLAN_ID, LAB, LAYOUT_PLAN_ID, PLAN_ID, TURN_ID, buildResult, editPlan, editResult, layoutPlan,
-  layoutResult, plan, status, turn, usage
+  layoutResult, plan, status, step, turn, usage
 } from './labAssistantFixtures';
 
 const loadLabAssistantStatus = vi.fn();
@@ -150,7 +150,7 @@ describe('LabAssistant turn', () => {
     renderPanel();
     await send();
     expect(startAssistantTurn).toHaveBeenCalledTimes(1);
-    expect(startAssistantTurn).toHaveBeenCalledWith({ message: 'Build a two-router lab', conversation_id: null, lab: LAB });
+    expect(startAssistantTurn).toHaveBeenCalledWith({ message: 'Build a two-router lab', conversation_id: null, lab: LAB, mode: 'observe' });
     expect(subscribeAssistantTurn).toHaveBeenCalledWith(TURN_ID, expect.objectContaining({ onEvent: expect.any(Function) }));
 
     await screen.findByTestId('assistant-progress');
@@ -376,7 +376,7 @@ describe('LabAssistant plan review', () => {
     expect(window.sessionStorage.getItem(`lab-assistant:conversation:${LAB}`)).toBeNull();
     typeRequest('Another lab');
     await fireEvent.click(screen.getByTestId('assistant-send'));
-    expect(startAssistantTurn).toHaveBeenLastCalledWith({ message: 'Another lab', conversation_id: null, lab: LAB });
+    expect(startAssistantTurn).toHaveBeenLastCalledWith({ message: 'Another lab', conversation_id: null, lab: LAB, mode: 'observe' });
   });
 
   it('refuses to send an empty request or one the form cannot submit', async () => {
@@ -545,5 +545,276 @@ describe('LabAssistant edit plan', () => {
     await confirmApply();
     expect(await screen.findByTestId('assistant-apply-error')).toHaveTextContent('Unable to reach the API.');
     expect(screen.getByTestId('assistant-apply')).toBeEnabled();
+  });
+});
+
+describe('LabAssistant tool activity', () => {
+  const READ_ONLY = 'The assistant can read this lab, its nodes and logs. It cannot change anything without your review.';
+
+  it('shows a Read-only chip with its explanation only while tools are enabled', async () => {
+    loadLabAssistantStatus.mockResolvedValue(status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24 } }));
+    const first = renderPanel();
+    const chip = await screen.findByTestId('assistant-mode-chip');
+    expect(chip).toHaveTextContent('Read-only');
+    expect(chip).toHaveAttribute('title', READ_ONLY);
+    expect(chip).toHaveAttribute('aria-label', expect.stringContaining(READ_ONLY));
+    first.unmount();
+
+    loadLabAssistantStatus.mockResolvedValue(status({ tools: { enabled: false, modes: ['observe'], max_tool_calls: 24 } }));
+    renderPanel();
+    await screen.findByTestId('assistant-provider');
+    expect(screen.queryByTestId('assistant-mode-chip')).toBeNull();
+  });
+
+  it('shows no chip for a server that does not report tools', async () => {
+    renderPanel();
+    await screen.findByTestId('assistant-provider');
+    expect(screen.queryByTestId('assistant-mode-chip')).toBeNull();
+  });
+
+  it('updates a step in place by id and keeps the order of first appearance', async () => {
+    renderPanel();
+    await send();
+    await emit('step', { step: step({ id: 's1', label: 'Read node R1' }) });
+    await emit('step', { step: step({ id: 's2', label: 'Read the lab topology', tool: 'get_lab' }) });
+    let rows = screen.getAllByTestId('assistant-step');
+    expect(rows.map((row) => row.getAttribute('data-step-id'))).toEqual(['s1', 's2']);
+    expect(rows[0]).toHaveAttribute('data-status', 'running');
+
+    await emit('step', { step: step({ id: 's1', label: 'Read node R1', status: 'ok', summary: 'R1 is stopped' }) });
+    rows = screen.getAllByTestId('assistant-step');
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.getAttribute('data-step-id'))).toEqual(['s1', 's2']);
+    expect(rows[0]).toHaveAttribute('data-status', 'ok');
+    expect(rows[0]).toHaveTextContent('R1 is stopped');
+    expect(rows[1]).toHaveAttribute('data-status', 'running');
+    expect(screen.getByTestId('assistant-activity')).toHaveTextContent('2 steps');
+  });
+
+  it('says each outcome in words, not by colour alone', async () => {
+    renderPanel();
+    await send();
+    await emit('step', { step: step({ id: 'a', status: 'ok' }) });
+    await emit('step', { step: step({ id: 'b', status: 'error', label: 'Read node R9' }) });
+    await emit('step', { step: step({ id: 'c', status: 'refused', label: 'Change node R1' }) });
+    const [ok, failed, refused] = screen.getAllByTestId('assistant-step');
+    expect(ok).toHaveTextContent('Done');
+    expect(failed).toHaveTextContent('Failed');
+    expect(refused).toHaveTextContent('Not allowed');
+  });
+
+  it('opens a row from the keyboard to the arguments and the result preview', async () => {
+    renderPanel();
+    await send();
+    await emit('step', {
+      step: step({ id: 's1', status: 'ok', detail: { args: { node_id: 1 }, result_preview: 'status: stopped' } })
+    });
+    const button = within(screen.getByTestId('assistant-step')).getByRole('button', { name: /Read node R1/ });
+    expect(button).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('assistant-step-detail')).toBeNull();
+
+    await fireEvent.click(button);
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('assistant-step-args').textContent).toBe(JSON.stringify({ node_id: 1 }, null, 2));
+    expect(screen.getByTestId('assistant-step-result')).toHaveTextContent('status: stopped');
+
+    await fireEvent.click(button);
+    expect(screen.queryByTestId('assistant-step-detail')).toBeNull();
+  });
+
+  it('opens every row with Show raw details', async () => {
+    renderPanel();
+    await send();
+    await emit('step', { step: step({ id: 's1', status: 'ok' }) });
+    await emit('step', { step: step({ id: 's2', status: 'ok', label: 'Read node R2' }) });
+    const toggle = screen.getByTestId('assistant-raw-toggle');
+    expect(toggle).toHaveTextContent('Show raw details');
+    await fireEvent.click(toggle);
+    expect(screen.getAllByTestId('assistant-step-detail')).toHaveLength(2);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(toggle).toHaveTextContent('Hide raw details');
+    await fireEvent.click(toggle);
+    expect(screen.queryByTestId('assistant-step-detail')).toBeNull();
+  });
+
+  it('rebuilds the timeline from a turn snapshot', async () => {
+    renderPanel();
+    await send();
+    await emit('step', { step: step({ id: 'stale', label: 'Old step' }) });
+    await emit('reset', turn({
+      steps: [step({ id: 's1', status: 'ok', summary: 'done' }), step({ id: 's2', label: 'Read node R2', status: 'error' })]
+    }));
+    const rows = screen.getAllByTestId('assistant-step');
+    expect(rows.map((row) => row.getAttribute('data-step-id'))).toEqual(['s1', 's2']);
+    expect(screen.queryByText('Old step')).toBeNull();
+  });
+
+  it('rebuilds the timeline from the finished turn when the stream is lost', async () => {
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'lab', path: '/' + LAB }, messages: [
+        { id: 'm1', role: 'user', text: 'Build a two-router lab', at: null },
+        { id: 'm2', role: 'assistant', text: 'R1 is stopped.', at: null }
+      ],
+      plan: null, active_turn_id: null, turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits
+    });
+    loadAssistantTurn.mockResolvedValue(turn({ status: 'succeeded', steps: [step({ id: 's1', status: 'ok' })] }));
+    renderPanel();
+    await send();
+    await act(async () => stream?.onClosed());
+    expect(await screen.findByTestId('assistant-step')).toHaveAttribute('data-status', 'ok');
+  });
+
+  it('shows the activity under the request it answers, before the reply', async () => {
+    renderPanel();
+    await send();
+    await emit('step', { step: step({ id: 's1', status: 'ok' }) });
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'R1 is stopped.', at: null } });
+    const log = screen.getByTestId('assistant-log');
+    const activity = screen.getByTestId('assistant-activity');
+    const reply = screen.getByText('R1 is stopped.');
+    expect(activity.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(log).toContainElement(activity);
+  });
+
+  it('marks a step still running after the turn ended as stopped', async () => {
+    renderPanel();
+    await send();
+    await emit('step', { step: step({ id: 's1' }) });
+    await emit('done', { status: 'cancelled', reason: 'cancelled', message: null });
+    const row = screen.getByTestId('assistant-step');
+    expect(row).toHaveAttribute('data-status', 'interrupted');
+    expect(row).toHaveTextContent('Stopped');
+  });
+
+  it('shows a notice from the server', async () => {
+    renderPanel();
+    await send();
+    await emit('notice', { reason: 'tools_unsupported', message: 'This model cannot use tools; answering from lab data only.' });
+    await emit('notice', { reason: 'tools_unsupported', message: 'This model cannot use tools; answering from lab data only.' });
+    const notices = screen.getAllByTestId('assistant-notice');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toHaveTextContent('answering from lab data only');
+    expect(notices[0]).toHaveAttribute('data-reason', 'tools_unsupported');
+  });
+
+  it('keeps a visible Stop button while the turn runs and cancels through it', async () => {
+    cancelAssistantTurn.mockResolvedValue(turn({ status: 'cancelled', reason: 'cancelled', message: 'The request was cancelled.' }));
+    renderPanel();
+    await send();
+    const stop = await screen.findByRole('button', { name: 'Stop the assistant' });
+    expect(stop).toHaveTextContent('Stop');
+    expect(stop).toBeVisible();
+    await emit('step', { step: step({ id: 's1' }) });
+    expect(screen.getByRole('button', { name: 'Stop the assistant' })).toBeEnabled();
+
+    await fireEvent.click(stop);
+    expect(cancelAssistantTurn).toHaveBeenCalledWith(TURN_ID);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop the assistant' })).toBeNull());
+    expect(screen.getByTestId('assistant-send')).toBeTruthy();
+  });
+
+  it('starts the next turn with a clean timeline', async () => {
+    renderPanel();
+    await send();
+    await emit('step', { step: step({ id: 's1', status: 'ok' }) });
+    await emit('done', { status: 'succeeded' });
+    expect(screen.getAllByTestId('assistant-step')).toHaveLength(1);
+    startAssistantTurn.mockResolvedValue(turn({ id: 'ab'.repeat(16) }));
+    typeRequest('And R2?');
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(screen.queryByTestId('assistant-step')).toBeNull());
+  });
+
+  it('keeps live step updates that arrive after a reset through to the end of the turn', async () => {
+    renderPanel();
+    await send();
+    await emit('reset', turn({ steps: [step({ id: 's1', status: 'running' })] }));
+    await emit('step', { step: step({ id: 's1', status: 'ok', summary: 'R1 is stopped' }) });
+    await emit('step', { step: step({ id: 's2', label: 'Read node R2', status: 'ok' }) });
+    await emit('done', { status: 'succeeded' });
+    const rows = screen.getAllByTestId('assistant-step');
+    expect(rows.map((row) => row.getAttribute('data-step-id'))).toEqual(['s1', 's2']);
+    expect(rows[0]).toHaveAttribute('data-status', 'ok');
+    expect(rows[1]).toHaveAttribute('data-status', 'ok');
+  });
+
+  it('shows the Stopped step after Stop is clicked while a tool step runs', async () => {
+    cancelAssistantTurn.mockResolvedValue(turn({ status: 'cancelled', reason: 'cancelled', message: 'The request was cancelled.' }));
+    renderPanel();
+    await send();
+    await emit('step', { step: step({ id: 's1' }) });
+    expect(screen.getByTestId('assistant-step')).toHaveAttribute('data-status', 'running');
+    await fireEvent.click(screen.getByRole('button', { name: 'Stop the assistant' }));
+    expect(cancelAssistantTurn).toHaveBeenCalledWith(TURN_ID);
+    await emit('done', { status: 'cancelled', reason: 'cancelled', message: null });
+    const row = screen.getByTestId('assistant-step');
+    expect(row).toHaveAttribute('data-status', 'interrupted');
+    expect(row).toHaveTextContent('Stopped');
+  });
+});
+
+describe('LabAssistant activity of earlier replies', () => {
+  const compact = (overrides: Record<string, unknown> = {}) => {
+    const { detail: _detail, ...rest } = step({ id: 's1', status: 'ok', summary: 'R1 is stopped', ...overrides });
+    return rest;
+  };
+
+  function conversationWithSteps(activeTurn: string | null = null) {
+    return {
+      id: CONVERSATION_ID, target: { kind: 'lab', path: '/' + LAB }, plan: null, active_turn_id: activeTurn,
+      turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits,
+      messages: [
+        { id: 'm1', role: 'user', text: 'Is R1 up?', at: null },
+        { id: 'm2', role: 'assistant', text: 'R1 is stopped.', at: null, steps: [compact()] }
+      ]
+    };
+  }
+
+  it('shows the stored steps of a reloaded reply, without details to open', async () => {
+    window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
+    loadAssistantConversation.mockResolvedValue(conversationWithSteps());
+    renderPanel();
+    const row = await screen.findByTestId('assistant-step');
+    expect(row).toHaveTextContent('Read node R1');
+    expect(row).toHaveTextContent('R1 is stopped');
+    expect(row).toHaveAttribute('data-status', 'ok');
+    expect(within(row).queryByRole('button')).toBeNull();
+    expect(row.querySelector('[aria-expanded]')).toBeNull();
+    expect(screen.queryByTestId('assistant-raw-toggle')).toBeNull();
+    expect(screen.queryByTestId('assistant-step-detail')).toBeNull();
+  });
+
+  it('shows a compact step still marked running as Stopped, not running', async () => {
+    window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
+    const data = conversationWithSteps();
+    data.messages[1].steps = [compact({ status: 'running', summary: null })];
+    loadAssistantConversation.mockResolvedValue(data);
+    renderPanel();
+    expect(await screen.findByTestId('assistant-step')).toHaveAttribute('data-status', 'interrupted');
+  });
+
+  it('keeps the previous reply’s steps visible when a new turn starts', async () => {
+    window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
+    loadAssistantConversation.mockResolvedValue(conversationWithSteps());
+    renderPanel();
+    await screen.findByTestId('assistant-step');
+    startAssistantTurn.mockResolvedValue(turn({ id: 'ab'.repeat(16) }));
+    typeRequest('And R2?');
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(subscribeAssistantTurn).toHaveBeenCalled());
+    expect(screen.getAllByTestId('assistant-step')).toHaveLength(1);
+
+    await emit('step', { step: step({ id: 'live', label: 'Read node R2' }) });
+    const rows = screen.getAllByTestId('assistant-step');
+    expect(rows.map((row) => row.getAttribute('data-step-id'))).toEqual(['s1', 'live']);
+    expect(within(rows[0]).queryByRole('button')).toBeNull();
+    expect(within(rows[1]).getByRole('button')).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('adopts the steps carried by the reply message of the live turn', async () => {
+    renderPanel();
+    await send();
+    await emit('message', { message: { id: 'm9', role: 'assistant', text: 'R1 is stopped.', at: null, steps: [compact()] } });
+    expect(screen.getByTestId('assistant-step')).toHaveAttribute('data-status', 'ok');
   });
 });

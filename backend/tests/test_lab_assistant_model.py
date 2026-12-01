@@ -398,7 +398,7 @@ async def test_current_provider_defaults_use_compatible_probe_and_stream_paramet
     probe = await model.test_provider_connection(**options)
     assert completion.text == "OK"
     assert probe["ok"]
-    plan_request, probe_request = requests
+    plan_request, probe_request, *_tool_probe = requests
     assert plan_request[token_field] == 2048
     assert probe_request[token_field] == (512 if effort else 8)
     for request in requests:

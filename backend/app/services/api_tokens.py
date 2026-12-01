@@ -32,7 +32,7 @@ import secrets
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
 from sqlalchemy import and_, func, or_, select
@@ -369,7 +369,7 @@ def _failure_hint(raw_token: str) -> str:
     )
 
 
-async def _record_failure(raw_token: Any, reason: str, row: ApiToken | None) -> None:
+async def _record_failure(raw_token: Any, reason: str, row: ApiToken | _Grant | None) -> None:
     """A token that was presented and refused: the brute-force, and the
     used-after-revoke, signal.
 
@@ -394,13 +394,17 @@ async def _record_failure(raw_token: Any, reason: str, row: ApiToken | None) -> 
 
 async def _lookup(
     db: AsyncSession, *, token_id: uuid.UUID | None = None, digest: str | None = None
-) -> tuple[PatPrincipal | None, str, ApiToken | None]:
+) -> tuple[PatPrincipal | None, str, ApiToken | _Grant | None]:
     """Resolve a token by id or digest to ``(principal, refusal reason, row)``.
 
     The row comes back even on refusal when it exists, so the audit entry
-    can name it.
+    can name it. An assistant grant is consulted first and comes back as
+    its registry record instead of a row.
     """
     now = int(time.time())
+    grant = _find_grant(token_id=token_id, digest=digest)
+    if grant is not None:
+        return await _grant_principal(db, grant, now)
     if token_id is not None:
         condition = ApiToken.id == token_id
     elif digest is not None:
@@ -431,7 +435,9 @@ async def authenticate_pat(db: AsyncSession, raw_token: Any) -> PatPrincipal | N
     if principal is None:
         await _record_failure(raw_token, reason, row)
         return None
-    await _record_last_use(db, row, int(time.time()))
+    # An assistant grant has no row: nothing is stamped.
+    if isinstance(row, ApiToken):
+        await _record_last_use(db, row, int(time.time()))
     return principal
 
 
@@ -445,6 +451,211 @@ async def lookup_pat(db: AsyncSession, token_id: uuid.UUID) -> PatPrincipal | No
     """
     principal, _reason, _row = await _lookup(db, token_id=token_id)
     return principal
+
+
+# ---------------------------------------------------------------------------
+# Assistant grants: short-lived, in-memory credentials for the lab assistant
+# ---------------------------------------------------------------------------
+#
+# The lab assistant acts as the signed-in user through the MCP operations,
+# which reach the REST API with a bearer token. A grant is that token: shaped
+# like a personal access token so every token check applies to it unchanged,
+# but held only in this process, never stored, never listed with the
+# account's tokens and never counted against their limits. It ends when it
+# is revoked, when it expires, or when the process restarts.
+
+#: Grants one process remembers at most, live and recently ended together.
+MAX_ASSISTANT_GRANTS = 256
+MIN_ASSISTANT_GRANT_TTL = 10
+MAX_ASSISTANT_GRANT_TTL = 1800
+#: How audit rows and listings of approvals name a grant: this, then
+#: :data:`_GRANT_PREFIX_HEX` hex digits (64 bits, so prefixes do not collide).
+ASSISTANT_GRANT_PREFIX = "assistant-"
+_GRANT_PREFIX_HEX = 16
+# An ended grant is remembered this long, so a late presentation is refused
+# as revoked or expired under its prefix, not as an unknown token.
+_ENDED_GRANT_RETENTION = MAX_ASSISTANT_GRANT_TTL
+
+
+@dataclass
+class _Grant:
+    """One issued grant. ``prefix`` and ``user_username`` mirror the
+    :class:`ApiToken` columns the failure audit reads."""
+
+    id: uuid.UUID
+    digest: str
+    prefix: str
+    user_username: str
+    name: str
+    granted_scopes: frozenset[str]
+    lab_prefix: str | None
+    expires_at: int
+    revoked_at: int | None = None
+
+    def ended_at(self, now: int) -> int | None:
+        if self.revoked_at is not None:
+            return self.revoked_at
+        return self.expires_at if self.expires_at <= now else None
+
+
+_grants: dict[uuid.UUID, _Grant] = {}
+_grant_ids_by_digest: dict[str, uuid.UUID] = {}
+
+
+@dataclass(frozen=True)
+class AssistantGrant:
+    """An issued grant: the bearer secret and the principal it establishes."""
+
+    #: Shaped like a personal access token (passes :func:`is_pat`). Never
+    #: logged or returned to a client.
+    raw: str = field(repr=False)
+    #: ``prefix`` is ``assistant-<16 hex>``; ``name`` is the label.
+    principal: PatPrincipal
+
+
+def _forget_grant(grant: _Grant) -> None:
+    _grants.pop(grant.id, None)
+    _grant_ids_by_digest.pop(grant.digest, None)
+
+
+def _purge_grants(now: int, *, make_room: bool = False) -> None:
+    """Forget grants that ended past the retention window, or every ended
+    grant when ``make_room``."""
+    for grant in list(_grants.values()):
+        ended = grant.ended_at(now)
+        if ended is not None and (make_room or now - ended >= _ENDED_GRANT_RETENTION):
+            _forget_grant(grant)
+
+
+def _find_grant(*, token_id: Any = None, digest: str | None = None) -> _Grant | None:
+    _purge_grants(int(time.time()))
+    if token_id is not None:
+        return _grants.get(token_id)
+    if digest is not None:
+        grant_id = _grant_ids_by_digest.get(digest)
+        return _grants.get(grant_id) if grant_id is not None else None
+    return None
+
+
+async def _grant_principal(
+    db: AsyncSession, grant: _Grant, now: int
+) -> tuple[PatPrincipal | None, str, _Grant]:
+    """A grant resolved like a token row: the account is re-read, so its
+    lifecycle and current role decide, and nothing is written."""
+    if grant.revoked_at is not None:
+        return None, "revoked", grant
+    if grant.expires_at <= now:
+        return None, "expired", grant
+    user = (await db.execute(select(User).where(User.username == grant.user_username))).scalars().first()
+    if user is None or not _account_allows_tokens(user, now):
+        return None, "account", grant
+    # Revocation can land while the account is read.
+    if grant.revoked_at is not None:
+        return None, "revoked", grant
+    return (
+        PatPrincipal(
+            user=UserRead.model_validate(user),
+            id=grant.id,
+            scopes=effective_scopes(grant.granted_scopes, user.role),
+            lab_prefix=grant.lab_prefix,
+            name=grant.name,
+            prefix=grant.prefix,
+            expires_at=grant.expires_at,
+            granted_scopes=grant.granted_scopes,
+        ),
+        "",
+        grant,
+    )
+
+
+def issue_assistant_grant(
+    user: UserRead,
+    *,
+    scopes: Iterable[str],
+    lab_prefix: str | None,
+    ttl_seconds: int,
+    label: str = "Lab assistant",
+) -> AssistantGrant:
+    """A short-lived credential that acts as ``user`` within ``scopes`` and
+    ``lab_prefix``.
+
+    ``admin`` is dropped unless ``user`` is an administrator; the rest must
+    be known scopes. Raises :class:`ApiTokenError` for an invalid label,
+    scope set, TTL (:data:`MIN_ASSISTANT_GRANT_TTL` to
+    :data:`MAX_ASSISTANT_GRANT_TTL` seconds) or restriction, and with reason
+    ``assistant_grants_exhausted`` when the process already holds
+    :data:`MAX_ASSISTANT_GRANTS` live grants.
+    """
+    clean_label = str(label or "").strip()
+    if not clean_label or len(clean_label) > 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_label):
+        raise ApiTokenError(422, "A grant needs a label of 1 to 64 visible characters.", reason="invalid_name")
+    try:
+        requested = canonical_scopes(list(scopes), SCOPES)
+    except ValueError as exc:
+        raise ApiTokenError(422, f"Unknown scope: {exc}.", reason="unknown_scope") from exc
+    granted = frozenset(scope for scope in requested if scope != SCOPE_ADMIN or user.role == "admin")
+    if not granted:
+        raise ApiTokenError(422, "A grant needs at least one scope the account holds.", reason="no_scope")
+    if (
+        isinstance(ttl_seconds, bool)
+        or not isinstance(ttl_seconds, int)
+        or not MIN_ASSISTANT_GRANT_TTL <= ttl_seconds <= MAX_ASSISTANT_GRANT_TTL
+    ):
+        raise ApiTokenError(
+            422,
+            f"A grant lasts {MIN_ASSISTANT_GRANT_TTL} to {MAX_ASSISTANT_GRANT_TTL} seconds.",
+            reason="invalid_ttl",
+        )
+    restriction = normalize_lab_prefix(user, lab_prefix)
+
+    now = int(time.time())
+    _purge_grants(now)
+    if len(_grants) >= MAX_ASSISTANT_GRANTS:
+        _purge_grants(now, make_room=True)
+    if len(_grants) >= MAX_ASSISTANT_GRANTS:
+        raise ApiTokenError(
+            503,
+            "Too many lab assistant credentials are in use; try again shortly.",
+            reason="assistant_grants_exhausted",
+        )
+    raw, _public, token_digest = generate_token()
+    in_use = {grant.prefix for grant in _grants.values()}
+    grant_id = uuid.uuid4()
+    # The prefix names the grant in approvals and audit rows: keep it unique.
+    while grant_id in _grants or ASSISTANT_GRANT_PREFIX + grant_id.hex[:_GRANT_PREFIX_HEX] in in_use:
+        grant_id = uuid.uuid4()
+    grant = _Grant(
+        id=grant_id,
+        digest=token_digest,
+        prefix=ASSISTANT_GRANT_PREFIX + grant_id.hex[:_GRANT_PREFIX_HEX],
+        user_username=user.username,
+        name=clean_label,
+        granted_scopes=granted,
+        lab_prefix=restriction,
+        expires_at=now + ttl_seconds,
+    )
+    _grants[grant.id] = grant
+    _grant_ids_by_digest[grant.digest] = grant.id
+    return AssistantGrant(
+        raw=raw,
+        principal=PatPrincipal(
+            user=user,
+            id=grant.id,
+            scopes=effective_scopes(granted, user.role),
+            lab_prefix=restriction,
+            name=clean_label,
+            prefix=grant.prefix,
+            expires_at=grant.expires_at,
+            granted_scopes=granted,
+        ),
+    )
+
+
+def revoke_assistant_grant(grant_id: uuid.UUID) -> None:
+    """End a grant now. Idempotent; an unknown id is ignored."""
+    grant = _grants.get(grant_id)
+    if grant is not None and grant.revoked_at is None:
+        grant.revoked_at = int(time.time())
 
 
 # ---------------------------------------------------------------------------
@@ -966,6 +1177,20 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         SCOPE_ADMIN,
     ),
 }
+
+#: Token-callable ``GET`` routes with side effects, kept as ``GET`` for API
+#: compatibility. A caller that promises to only read (the assistant's
+#: ``api_get``) must refuse every one of them:
+#:
+#: * ``start``, ``stop`` and ``wipe`` change a node's runtime (their POST
+#:   aliases of #438 are the replacements);
+#: * ``html5`` opens a console session, and may start a recording;
+#: * ``telnet``, ``rdp`` and ``external-console`` open a console and record
+#:   the opening in the activity trail.
+STATE_CHANGING_GET_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    ("GET", f"{_NODE}/{action}")
+    for action in ("start", "stop", "wipe", "html5", "telnet", "rdp", "external-console")
+)
 
 #: Authenticated routes no token may call, whatever its scopes. Each is a
 #: place a token would become something more than itself: signing in and

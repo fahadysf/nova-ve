@@ -88,6 +88,8 @@ async def test_put_and_get_lab_automation_settings_encrypts_key_and_applies_live
             "assistant_temperature": 0.3,
             "assistant_max_tokens": 4096,
             "assistant_daily_limit": 250000,
+            "assistant_tools_enabled": False,
+            "assistant_max_tool_calls": 40,
             "assistant_api_key": secret_api_key,
         },
     )
@@ -137,6 +139,8 @@ async def test_put_and_get_lab_automation_settings_encrypts_key_and_applies_live
     assert live.LAB_ASSISTANT_TEMPERATURE == 0.3
     assert live.LAB_ASSISTANT_MAX_TOKENS == 4096
     assert live.LAB_ASSISTANT_DAILY_LIMIT == 250000
+    assert live.LAB_ASSISTANT_TOOLS_ENABLED is False
+    assert live.LAB_ASSISTANT_MAX_TOOL_CALLS == 40
 
     # LabAssistantService resolves the API key from the encrypted vault.
     service = LabAssistantService()
@@ -158,6 +162,8 @@ async def test_put_and_get_lab_automation_settings_encrypts_key_and_applies_live
     assert la["assistant_api_key_configured"] is True
     assert la["assistant_api_key_source"] == "vault"
     assert la["assistant_api_key_hint"] == "sk-o…7766"
+    assert la["assistant_tools_enabled"] is False
+    assert la["assistant_max_tool_calls"] == 40
     assert secret_api_key not in get_resp.text
     assert la["vault"]["encrypted"] is True
     preset_ids = {p["id"] for p in la["assistant_providers"]}
@@ -221,6 +227,13 @@ async def test_lab_automation_settings_rejects_invalid_inputs(admin_client):
         json={"mcp_allowed_roles": ["superuser"]},
     )
     assert bad_role.status_code == 422
+
+    # The tool-call budget stays between 1 and 100.
+    for bad_calls in (0, 101):
+        refused = await admin_client.put(
+            "/api/system/settings/lab-automation", json={"assistant_max_tool_calls": bad_calls},
+        )
+        assert refused.status_code == 422
 
 
 @pytest.mark.asyncio

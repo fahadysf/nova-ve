@@ -1,8 +1,8 @@
 """Lab assistant (#438): reviewed lab proposals from an optional model endpoint.
 
 The assistant never changes a lab by itself. One *turn* asks the configured
-model once and stores what it proposed as a short-lived *plan*, after the
-server checked it:
+model (once, or repeatedly while it reads through tools) and stores what it
+proposed as a short-lived *plan*, after the server checked it:
 
 * a ``build`` plan carries a complete design for a **new** lab that the #439
   build operation accepted (the same code ``POST /api/labs/build`` runs);
@@ -25,9 +25,11 @@ content at that point.
 
 Boundaries the service keeps:
 
-* The model has no tools. Its only output is one JSON object; a design, a set
-  of moves or a batch of edits in it becomes a plan only after the server
-  accepted it.
+* In observe mode the model may call read-only tools and proposal tools (see
+  :mod:`app.services.lab_assistant_agent`); without them (tools turned off or
+  not supported by the endpoint) its only output is one JSON object. Either
+  way a design, a set of moves or a batch of edits becomes a plan only after
+  the server accepted it.
 * The user confirms a plan by id. A plan is bound to its author and target,
   expires, and is consumed by its first successful apply; later calls return
   the stored outcome.
@@ -62,6 +64,7 @@ from pydantic import ValidationError
 from app.config import get_settings
 from app.schemas.user import UserRead
 from app.services import audit_service
+from app.services import lab_assistant_agent as agent
 from app.services import lab_assistant_model as model
 from app.services import lab_assistant_providers as providers
 from app.services import lab_edits
@@ -82,6 +85,8 @@ MAX_ACTIVE_PER_USER = 1
 MAX_CONVERSATIONS = 200
 MAX_JOURNAL_EVENTS = 256
 MAX_PROGRESS_EVENTS = 60
+# How long an endpoint that refused tool definitions goes straight to the single-shot path.
+TOOLS_UNSUPPORTED_TTL_SECONDS = 3600.0
 PROGRESS_INTERVAL_SECONDS = 0.5
 HEARTBEAT_SECONDS = 15.0
 # The smallest prompt plus the output cap; a user with less headroom is refused
@@ -221,6 +226,10 @@ class Message:
     text: str
     at: float
     design_error: list[dict] | None = None
+    # Tool-using turns: the steps behind this answer (shown again when the
+    # conversation is reloaded) and a one-line note per step for later turns.
+    steps: list[dict] | None = None
+    step_notes: list[str] | None = None
 
 
 @dataclass
@@ -235,6 +244,7 @@ class Conversation:
     rejected: dict | None = None
     turns: int = 0
     active_turn_id: str | None = None
+    mode: str = agent.MODE_OBSERVE
 
 
 @dataclass
@@ -290,6 +300,10 @@ class Turn:
     received_chars: int = 0
     progress_events: int = 0
     last_progress_at: float = 0.0
+    # Tool-using turns: the application the in-process tool calls run against,
+    # and the steps taken so far (bounded).
+    app: Any = None
+    steps: list = field(default_factory=list)
 
     @property
     def user(self) -> str:
@@ -684,11 +698,15 @@ class LabAssistantService:
         self,
         *,
         complete=model.stream_completion,
+        complete_tools=model.complete_with_tools,
+        probe_tools=model.probe_tool_support,
         catalog=_placeable_catalog,
         open_db=_session,
         settings=get_settings,
     ) -> None:
         self._complete = complete
+        self._complete_tools = complete_tools
+        self._probe_tools = probe_tools
         self._catalog = catalog
         self._open_db = open_db
         self._settings = settings
@@ -697,6 +715,8 @@ class LabAssistantService:
         self._turns: dict[str, Turn] = {}
         self._usage = UsageLedger()
         self._audit_tasks: set[asyncio.Task] = set()
+        # (endpoint, model) pairs known to refuse tool definitions, and until when (monotonic).
+        self._tools_unsupported: dict[tuple[str, str], float] = {}
 
     # -- settings ----------------------------------------------------------
 
@@ -754,6 +774,14 @@ class LabAssistantService:
             "reserved": reserved,
             "remaining": None if unlimited else max(0, limit - used - reserved),
             "unlimited": unlimited,
+        }
+
+    @staticmethod
+    def _tools_view(settings: Any) -> dict:
+        return {
+            "enabled": bool(getattr(settings, "LAB_ASSISTANT_TOOLS_ENABLED", True)),
+            "modes": list(agent.MODE_TOOLS),
+            "max_tool_calls": agent.clamp_max_tool_calls(getattr(settings, "LAB_ASSISTANT_MAX_TOOL_CALLS", 24)),
         }
 
     @staticmethod
@@ -877,6 +905,7 @@ class LabAssistantService:
             "target": self._target_view(conversation.lab, data),
             "messages": [self._message_view(message) for message in conversation.messages],
             "plan": self._plan_view(plan) if plan is not None else None,
+            "mode": conversation.mode,
             "active_turn_id": conversation.active_turn_id if conversation.active_turn_id in self._turns else None,
             "turns_used": conversation.turns,
             "max_turns": MAX_TURNS_PER_CONVERSATION,
@@ -889,6 +918,8 @@ class LabAssistantService:
         view: dict[str, Any] = {"id": message.id, "role": message.role, "text": message.text, "at": _iso(message.at)}
         if message.design_error is not None:
             view["design_error"] = message.design_error
+        if message.steps:
+            view["steps"] = message.steps
         return view
 
     # -- status --------------------------------------------------------------
@@ -899,7 +930,7 @@ class LabAssistantService:
         if not getattr(settings, "LAB_ASSISTANT_ENABLED", False):
             return {"enabled": False, "configured": False, "provider": None, "usage": None, "active_requests": 0,
                     "limits": self._limits_view(), "can_send": False, "blocked_reason": "assistant_disabled",
-                    "target": None}
+                    "target": None, "tools": self._tools_view(settings)}
         provider = self._provider(settings)
         usage = self._usage_view(user.username)
         blocked = None
@@ -925,6 +956,7 @@ class LabAssistantService:
             "can_send": blocked is None,
             "blocked_reason": blocked,
             "target": target,
+            "tools": self._tools_view(settings),
         }
 
     # -- turns ---------------------------------------------------------------
@@ -937,8 +969,12 @@ class LabAssistantService:
         conversation_id: str | None = None,
         lab: str | None = None,
         credential: Any = None,
+        mode: str = agent.MODE_OBSERVE,
+        app: Any = None,
     ) -> dict:
         self._require_configured()
+        if mode not in agent.MODE_TOOLS:
+            raise AssistantRefusal(422, "invalid_request", "That assistant mode does not exist.")
         text = (message or "").strip()
         if not text:
             raise AssistantRefusal(422, "invalid_request", "Type a request first.")
@@ -952,7 +988,7 @@ class LabAssistantService:
             target = existing.lab
         conversation = (
             self._conversation(conversation_id, user.username, target) if conversation_id
-            else self._new_conversation(user.username, target)
+            else self._new_conversation(user.username, target, mode)
         )
         if conversation.active_turn_id in self._turns:
             raise AssistantRefusal(429, "busy", "Wait for the current answer to finish.")
@@ -972,7 +1008,7 @@ class LabAssistantService:
         conversation.turns += 1
         turn = Turn(
             id=secrets.token_hex(16), principal=user, conversation_id=conversation.id, lab=conversation.lab,
-            credential=credential, created_at=now, request_chars=len(text), last_progress_at=now,
+            credential=credential, created_at=now, request_chars=len(text), last_progress_at=now, app=app,
         )
         self._turns[turn.id] = turn
         conversation.active_turn_id = turn.id
@@ -980,9 +1016,11 @@ class LabAssistantService:
         turn.task = asyncio.create_task(self._run_turn(turn, conversation, text), name=f"lab-assistant-{turn.id}")
         return self._turn_view(turn)
 
-    def _new_conversation(self, user: str, lab: str | None) -> Conversation:
+    def _new_conversation(self, user: str, lab: str | None, mode: str = agent.MODE_OBSERVE) -> Conversation:
         now = _now()
-        conversation = Conversation(id=secrets.token_hex(16), user=user, lab=lab, created_at=now, updated_at=now)
+        conversation = Conversation(
+            id=secrets.token_hex(16), user=user, lab=lab, created_at=now, updated_at=now, mode=mode,
+        )
         self._conversations[conversation.id] = conversation
         return conversation
 
@@ -1016,6 +1054,7 @@ class LabAssistantService:
             "plan_id": turn.plan_id,
             "design_error": turn.design_error,
             "usage": turn.usage,
+            "steps": [dict(step) for step in turn.steps],
             "created_at": _iso(turn.created_at),
             "finished_at": _iso(turn.finished_at),
         }
@@ -1132,8 +1171,10 @@ class LabAssistantService:
     async def _execute_turn(self, turn: Turn, conversation: Conversation, text: str) -> None:
         provider = self._require_configured()
         lab_context = None
+        lab_data: dict = {}
         if conversation.lab is not None:
-            lab_context = model.bounded_lab_context(await asyncio.to_thread(self._read_lab, conversation.lab))
+            lab_data = await asyncio.to_thread(self._read_lab, conversation.lab)
+            lab_context = model.bounded_lab_context(lab_data)
         try:
             snapshot = await self._catalog()
         except Exception:
@@ -1149,6 +1190,43 @@ class LabAssistantService:
                 proposal = {"edits": model.bounded_proposal(_unpinned(plan.design))}
             else:
                 proposal = model.bounded_proposal(plan.design)
+        if self._tools_active():
+            if self._tools_known_unsupported(provider):
+                self._emit(turn, "notice", self._TOOLS_UNSUPPORTED_NOTICE)
+            else:
+                node_names = {
+                    int(key): str(node.get("name") or "")
+                    for key, node in (lab_data.get("nodes") or {}).items()
+                    if isinstance(node, dict) and str(key).isdigit()
+                }
+                history = [
+                    {"role": message.role, "content": message.text, "notes": message.step_notes}
+                    for message in conversation.messages[:-1]
+                ]
+                loop = agent.AgentLoop(
+                    self, turn, conversation, provider,
+                    agent.build_agent_messages(
+                        lab=lab_context,
+                        open_lab_path="/" + conversation.lab if conversation.lab else None,
+                        catalog=model.bounded_catalog_context(snapshot),
+                        proposal=proposal,
+                        rejected=conversation.rejected,
+                        history=history,
+                        request=text,
+                    ),
+                    node_names=node_names,
+                )
+                try:
+                    await loop.run()
+                    return
+                except agent.ToolsUnsupported as unsupported:
+                    # The endpoint cannot take tools and nothing ran: answer as a single-shot request. Remember only
+                    # when a minimal tool request was refused too; an unanswered probe falls back for this turn alone.
+                    if unsupported.confirmed:
+                        self._tools_unsupported[(provider.url, provider.model)] = (
+                            time.monotonic() + TOOLS_UNSUPPORTED_TTL_SECONDS
+                        )
+                    self._emit(turn, "notice", self._TOOLS_UNSUPPORTED_NOTICE)
         messages = model.build_messages(
             lab=lab_context,
             catalog=model.bounded_catalog_context(snapshot),
@@ -1167,6 +1245,7 @@ class LabAssistantService:
             return
         self._usage.reserve(turn.user, reserved)
         completion = None
+        received_before = turn.received_chars
         complete_kwargs: dict[str, Any] = {
             "base_url": provider.url,
             "model": provider.model,
@@ -1191,8 +1270,9 @@ class LabAssistantService:
             raise model.ProviderError("timeout", "The model did not answer in time.") from None
         finally:
             # Settle on completion, failure and cancellation alike.
-            turn.usage = self._settled_usage(completion, prompt_estimate, turn.received_chars, max_output)
-            self._usage.settle(turn.user, reserved, turn.usage["total"])
+            used = self._settled_usage(completion, prompt_estimate, turn.received_chars - received_before, max_output)
+            self._add_usage(turn, used)
+            self._usage.settle(turn.user, reserved, used["total"])
         self._emit(turn, "usage", {"turn": turn.usage, "today": self._usage_view(turn.user)})
 
         reply, design, moves, edits = model.parse_reply(completion.text)
@@ -1227,6 +1307,41 @@ class LabAssistantService:
         if turn.plan_id and turn.plan_id in self._plans:
             self._emit(turn, "plan", {"plan": self._plan_view(self._plans[turn.plan_id])})
         self._succeed(turn)
+
+    _TOOLS_UNSUPPORTED_NOTICE = {
+        "reason": "tools_unsupported",
+        "message": "The model endpoint does not accept tool calls, so this answer is not based on reading the lab with tools.",
+    }
+
+    def _tools_known_unsupported(self, provider: model.ProviderSettings) -> bool:
+        key = (provider.url, provider.model)
+        until = self._tools_unsupported.get(key)
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            del self._tools_unsupported[key]
+            return False
+        return True
+
+    def forget_tools_unsupported(self) -> None:
+        """Try tools again on the next turn (the endpoint or model settings may have changed)."""
+        self._tools_unsupported.clear()
+
+    def _add_usage(self, turn: Turn, used: dict) -> None:
+        """Add one model call's usage to the turn's total."""
+        previous = turn.usage or {"prompt_tokens": 0, "completion_tokens": 0, "total": 0, "estimated": False}
+        turn.usage = {
+            "prompt_tokens": previous["prompt_tokens"] + used["prompt_tokens"],
+            "completion_tokens": previous["completion_tokens"] + used["completion_tokens"],
+            "total": previous["total"] + used["total"],
+            "estimated": bool(previous["estimated"] or used["estimated"]),
+        }
+
+    def _tools_active(self) -> bool:
+        """Whether this turn runs the tool loop: enabled in settings, and a completer that can take tools."""
+        if not getattr(self._settings(), "LAB_ASSISTANT_TOOLS_ENABLED", True):
+            return False
+        return self._complete is model.stream_completion or self._complete_tools is not model.complete_with_tools
 
     @staticmethod
     def _settled_usage(
