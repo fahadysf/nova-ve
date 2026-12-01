@@ -951,6 +951,17 @@
     return `/api/labs/${labId}/nodes/${nodeId}/html5?${query}`;
   }
 
+  // #514 — hand this console to a separate browser tab. The launcher
+  // endpoint mints a fresh relay session per request, so the new tab lands
+  // in a live console; the embedded window keeps its own session. No
+  // attachment nonce: a snippet runner can only ride an embedded console.
+  function popOutConsoleTab(nodeId: number, mode: 'primary' | 'second' = 'primary') {
+    const { foreground, background } = resolveConsoleColors($appearance.activeTheme);
+    const query = new URLSearchParams({ ts: String(Date.now()), foreground, background });
+    if (mode === 'second') query.set('console', mode);
+    window.open(`/api/labs/${labId}/nodes/${nodeId}/html5?${query}`, '_blank', 'noopener');
+  }
+
   /** A console reload: a new relay session, so a new attachment nonce. */
   function reloadedTab(tab: ConsoleTab): ConsoleTab {
     const attachment = newAttachmentNonce();
@@ -1738,6 +1749,18 @@
                     on:pointerdown|stopPropagation
                     on:click={toggleConsoleMaximize}
                   ></button>
+                  <button
+                    type="button"
+                    aria-label="Open console in a new tab"
+                    title="Open console in a new tab"
+                    data-testid="console-popout"
+                    class="ml-0.5 inline-flex items-center justify-center rounded-md border border-gray-700 bg-gray-950 px-1 py-[2px] text-gray-300 hover:border-blue-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                    on:pointerdown|stopPropagation
+                    on:click={() =>
+                      activeConsoleTabState &&
+                      popOutConsoleTab(activeConsoleTabState.nodeId, activeConsoleTabState.mode)}
+                    disabled={!activeConsoleTabState}
+                  ><ExternalLink class="h-3 w-3" aria-hidden="true" /></button>
                 </div>
                 <div class="flex items-baseline gap-2">
                   <span class="text-[9px] uppercase tracking-[0.05em] text-gray-500">Console</span>
@@ -1927,6 +1950,15 @@
                       on:pointerdown|stopPropagation
                       on:click={() => toggleFloatingMaximize(tab.id)}
                     ></button>
+                    <button
+                      type="button"
+                      aria-label={`Open ${tab.nodeName} console in a new tab`}
+                      title="Open console in a new tab"
+                      data-testid={`console-popout-${tab.nodeName}`}
+                      class="ml-0.5 inline-flex items-center justify-center rounded-md border border-gray-700 bg-gray-950 px-1 py-[2px] text-gray-300 hover:border-blue-500 hover:text-white"
+                      on:pointerdown|stopPropagation
+                      on:click={() => popOutConsoleTab(tab.nodeId, tab.mode)}
+                    ><ExternalLink class="h-3 w-3" aria-hidden="true" /></button>
                   </div>
                   <div class="flex min-w-0 items-baseline gap-2">
                     <span class="shrink-0 text-[9px] uppercase tracking-[0.05em] text-gray-500">Console</span>
