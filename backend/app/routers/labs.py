@@ -3060,6 +3060,7 @@ async def node_external_console(
 async def node_html5(
     lab_path: str,
     node_id: int,
+    request: Request,
     console: str = "primary",
     attachment: str | None = None,
     current_user: UserRead = Depends(get_current_user),
@@ -3191,6 +3192,11 @@ async def node_html5(
         via="html5",
         protocol=console_info["console"],
     )
+    launch_target = request.url.path
+    if request.url.query:
+        launch_target = f"{launch_target}?{request.url.query}"
+    separator = "&" if "?" in html5_url else "?"
+    html5_url = f"{html5_url}{separator}novaVeLaunch={quote(launch_target, safe='')}"
     return RedirectResponse(url=html5_url, status_code=307)
 
 
