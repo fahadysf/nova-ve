@@ -35,7 +35,7 @@ The lab JSON is unchanged — node configuration survives stops. Re-starting the
 Stopping a Docker node removes its container, so files written inside it are gone at the next start. To keep some of them, list the container paths in the node's **Persistent paths** field, one absolute path per line, for example `/root` or `/etc/frr`. The field can be edited while the node is stopped.
 
 - Each path is stored in its own Docker volume on the host that runs the node. An empty volume is filled with what the image has at that path, so a kept path does not pick up later changes to the image; wipe the node to start from the image again.
-- The management server, browser station and lab desktop templates list their home directories by default, so shell history, SSH keys and browser profiles survive a stop. Nodes created before this default existed keep an empty field until you fill it in.
+- Every bundled Docker template lists `/root` by default, and the browser station and lab desktop also list `/home/lab`, so shell history, SSH keys and browser profiles survive a stop. Clear the field to keep nothing. Nodes created before this default existed keep an empty field until you fill it in.
 - Removing a path from the field stops mounting it. Its stored data is deleted at the next wipe.
 - A cloned lab starts with empty volumes.
 

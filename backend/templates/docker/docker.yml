@@ -6,3 +6,5 @@ cpu: 1
 ram: 1024
 ethernet: 1
 console_type: telnet
+extras:
+  persist_paths: "/root"

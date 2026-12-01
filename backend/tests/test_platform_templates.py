@@ -89,7 +89,8 @@ class TestPlatformTemplateContract:
         }
         for key, paths in expected.items():
             assert real_templates_service.template_extras("docker", key)["persist_paths"] == paths, key
-        assert real_templates_service.template_extras("docker", "docker")["persist_paths"] == ""
+        # The generic template keeps /root too (#565); clearing the field turns it off.
+        assert real_templates_service.template_extras("docker", "docker")["persist_paths"] == "/root"
 
     def test_browser_template_vnc_port_default(self, real_templates_service):
         extras = real_templates_service.template_extras("docker", "browser")
