@@ -9,6 +9,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
+  import LabAutomationSettings, {
+    type LabAutomationData
+  } from '$lib/components/system/LabAutomationSettings.svelte';
   import { apiRequest } from '$lib/api';
   import { toastStore } from '$lib/stores/toasts';
   import { isClusterUnavailable, loadCluster } from '$lib/services/cluster';
@@ -37,16 +40,7 @@
       terminal_font_options: string[];
       terminal_font_size: number;
     };
-    lab_automation?: {
-      mcp_enabled: boolean;
-      mcp_effective: boolean;
-      assistant_enabled: boolean;
-      assistant_effective: boolean;
-      assistant_configured: boolean;
-      mcp_allowed_roles?: string[];
-      mcp_status?: { active_requests: number; active_subscriptions: number; failed_requests: number };
-      token_policy?: { max_active_tokens: number; max_expiry_days: number };
-    };
+    lab_automation?: LabAutomationData;
     paths: Record<string, string>;
     overrides: string[];
     restart_required: boolean;
@@ -60,8 +54,6 @@
   let sessionMaxAge = 14400;
   let externalConsoleHost = '';
   let terminalFont = '';
-  let mcpEnabled = false;
-  let assistantEnabled = false;
   let saving = false;
 
   function readOnlyGroups(data: SettingsData): { title: string; rows: [string, string][] }[] {
@@ -97,8 +89,6 @@
     sessionMaxAge = data.data.auth.session_max_age;
     externalConsoleHost = data.data.networking.external_console_host;
     terminalFont = data.data.console.terminal_font_name;
-    mcpEnabled = data.data.lab_automation?.mcp_enabled ?? false;
-    assistantEnabled = data.data.lab_automation?.assistant_enabled ?? false;
     await loadClusterInfo();
   }
 
@@ -122,10 +112,7 @@
           NAT_CLOUD_POOL: natPool,
           SESSION_MAX_AGE: sessionMaxAge,
           EXTERNAL_CONSOLE_HOST: externalConsoleHost,
-          GUACAMOLE_TERMINAL_FONT_NAME: terminalFont,
-          ...(settings?.lab_automation
-            ? { MCP_ENABLED: mcpEnabled, LAB_ASSISTANT_ENABLED: assistantEnabled }
-            : {})
+          GUACAMOLE_TERMINAL_FONT_NAME: terminalFont
         }
       });
       toastStore.push('Settings persisted. Restart the backend to apply.', 'success');
@@ -227,42 +214,6 @@
                 data-testid="settings-session-max-age"
               />
             </label>
-            {#if settings.lab_automation}
-              <fieldset class="space-y-2 border-t border-gray-800 pt-3">
-                <legend class="sr-only">Lab automation</legend>
-                <label class="flex items-center gap-2 text-sm text-gray-200">
-                  <input type="checkbox" bind:checked={mcpEnabled} />
-                  Enable remote MCP access
-                </label>
-                <p class="text-xs text-gray-400">
-                  Endpoint <code>/mcp</code>. Currently {settings.lab_automation.mcp_effective ? 'enabled' : 'disabled'}.
-                </p>
-                {#if settings.lab_automation.mcp_allowed_roles}
-                  <p class="text-xs text-gray-400">
-                    Allowed roles {settings.lab_automation.mcp_allowed_roles.join(', ') || 'none'}.
-                    {#if settings.lab_automation.token_policy}
-                      Up to {settings.lab_automation.token_policy.max_active_tokens} active tokens per account,
-                      expiring within {settings.lab_automation.token_policy.max_expiry_days} days.
-                    {/if}
-                  </p>
-                {/if}
-                {#if settings.lab_automation.mcp_status}
-                  <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-gray-400">
-                    <dt>Active MCP requests</dt><dd>{settings.lab_automation.mcp_status.active_requests}</dd>
-                    <dt>Active subscriptions</dt><dd>{settings.lab_automation.mcp_status.active_subscriptions}</dd>
-                    <dt>Failed requests since restart</dt><dd>{settings.lab_automation.mcp_status.failed_requests}</dd>
-                  </dl>
-                {/if}
-                <label class="flex items-center gap-2 text-sm text-gray-200">
-                  <input type="checkbox" bind:checked={assistantEnabled} />
-                  Enable the canvas assistant
-                </label>
-                <p class="text-xs text-gray-400">
-                  Currently {settings.lab_automation.assistant_effective ? 'enabled' : 'disabled'}.
-                  {#if !settings.lab_automation.assistant_configured}A model provider must be configured on the backend.{/if}
-                </p>
-              </fieldset>
-            {/if}
           </div>
           <div class="mt-4 flex justify-end">
             <button
@@ -315,6 +266,10 @@
           {/if}
         </div>
       </div>
+
+      {#if settings.lab_automation}
+        <LabAutomationSettings data={settings.lab_automation} on:saved={load} />
+      {/if}
     {:else}
       <div class="rounded-2xl border border-gray-800 bg-gray-900/95 px-5 py-10 text-center text-sm text-gray-500">
         Loading settings…

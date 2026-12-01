@@ -103,15 +103,19 @@ class Settings(BaseSettings):
     COOKIE_SECURE: bool = False  # Set True in production with HTTPS
     COOKIE_SAMESITE: str = "lax"
 
-    # Lab automation (#438). Browser origins are explicit and both services
+    # Lab automation (#438, #507). Browser origins are explicit and both services
     # require independent opt-in.
     MCP_ENABLED: bool = False
     MCP_ALLOWED_ORIGINS: list[str] = []
     MCP_ALLOWED_ROLES: list[str] = ["admin", "editor", "user"]
     LAB_ASSISTANT_ENABLED: bool = False
+    LAB_ASSISTANT_PROVIDER: str = ""
+    LAB_ASSISTANT_PROTOCOL: str = "openai_compat"
     LAB_ASSISTANT_BASE_URL: str = ""
     LAB_ASSISTANT_MODEL: str = ""
     LAB_ASSISTANT_API_KEY: str = ""
+    LAB_ASSISTANT_TEMPERATURE: float = 0.2
+    LAB_ASSISTANT_MAX_TOKENS: int = 6144
     LAB_ASSISTANT_DAILY_LIMIT: int = 100_000
 
     # QEMU / System
@@ -459,7 +463,27 @@ EDITABLE_SETTING_KEYS = (
     "EXTERNAL_CONSOLE_HOST",
     "GUACAMOLE_TERMINAL_FONT_NAME",
     "MCP_ENABLED",
+    "MCP_ALLOWED_ROLES",
+    "MCP_ALLOWED_ORIGINS",
     "LAB_ASSISTANT_ENABLED",
+    "LAB_ASSISTANT_PROVIDER",
+    "LAB_ASSISTANT_PROTOCOL",
+    "LAB_ASSISTANT_BASE_URL",
+    "LAB_ASSISTANT_MODEL",
+    "LAB_ASSISTANT_TEMPERATURE",
+    "LAB_ASSISTANT_MAX_TOKENS",
+    "LAB_ASSISTANT_DAILY_LIMIT",
+)
+
+# Operational settings that require a backend restart to take effect (#265).
+# Lab automation (MCP & AI Lab Assistant) settings are applied live via
+# get_settings.cache_clear() (#507).
+RESTART_REQUIRED_SETTING_KEYS = (
+    "DISCOVERY_CADENCE_SECONDS",
+    "NAT_CLOUD_POOL",
+    "SESSION_MAX_AGE",
+    "EXTERNAL_CONSOLE_HOST",
+    "GUACAMOLE_TERMINAL_FONT_NAME",
 )
 
 # Terminal font families shipped with nova-ve (deploy/guacamole/fonts,
@@ -500,6 +524,12 @@ def _apply_persisted_settings_overrides(settings: Settings) -> None:
                 applied: object = str(value).strip().lower() in {"1", "true", "yes", "on"}
             elif isinstance(current, int):
                 applied = int(value)
+            elif isinstance(current, float):
+                applied = float(value)
+            elif isinstance(current, list):
+                if not isinstance(value, list):
+                    raise TypeError("Expected list")
+                applied = [str(item).strip() for item in value if str(item).strip()]
             else:
                 applied = str(value).strip()
         except (TypeError, ValueError):

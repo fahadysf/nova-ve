@@ -139,7 +139,7 @@ A `labs:read` token can receive lab change cursors over `/ws/labs/{lab_path}?las
 
 ## Canvas assistant
 
-The assistant is an independent opt-in in **System → Settings**. On the backend configure `LAB_ASSISTANT_BASE_URL` and `LAB_ASSISTANT_MODEL` for an OpenAI-compatible endpoint. Use `LAB_ASSISTANT_API_KEY` for provider credentials. The endpoint and model are shown before a turn is sent. `LAB_ASSISTANT_DAILY_LIMIT` is the local daily token budget per user, with a default of 100,000. Restart the backend after changing settings.
+The assistant is an independent opt-in in **System → Settings** under **MCP & AI Lab Assistant**. Choose a built-in provider preset (OpenRouter, Anthropic/Claude, OpenAI, Google Gemini, Meta, Ollama) or a custom endpoint, supply an API key, and optionally customize the base URL, model, protocol, temperature, max output tokens, and per-user daily token budget (default 100,000). API keys saved from the UI are encrypted at rest in an account-bound secret vault (`0700`/`0600`, owned by the `nova-ve` service user) and never written to settings files or logs. Environment variables (`LAB_ASSISTANT_BASE_URL`, `LAB_ASSISTANT_MODEL`, `LAB_ASSISTANT_API_KEY`, `LAB_ASSISTANT_DAILY_LIMIT`) remain supported as fallbacks. Changes saved in the MCP & AI Lab Assistant section take effect immediately without restarting the backend.
 
 Open **Assistant** beside the canvas. A request can include your message, recent conversation context, installed template information and a bounded summary of the selected lab. Inspect a validated new-lab proposal or a position change for the current lab as text and on the canvas. Revise the proposal through the conversation, discard it, or apply it. Apply uses the stored plan without another model request.
 
