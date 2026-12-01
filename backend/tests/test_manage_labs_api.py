@@ -223,6 +223,47 @@ def test_disk_usage_reports_unreadable_storage_as_unknown(manage_settings, monke
 
 
 @pytest.mark.asyncio
+async def test_manage_labs_disk_usage_includes_dynamips_recordings_and_docker(
+    client, manage_settings, tmp_path, monkeypatch
+):
+    """#521: /api/manage/labs sums work_dir, Dynamips, recordings, and Docker SizeRw."""
+    _write_lab(manage_settings, "mixed.json")
+    work_dir = manage_settings.TMP_DIR / "mixed" / "1"
+    work_dir.mkdir(parents=True)
+    qemu_disk = work_dir / "virtioa.qcow2"
+    qemu_disk.write_bytes(b"q" * (64 * 1024))
+
+    dyn_root = tmp_path / "dynamips"
+    dyn_root.mkdir()
+    monkeypatch.setattr("app.services.runtime.dynamips._DYNAMIPS_VM_ROOT", dyn_root)
+    dyn_nvram = dyn_root / "c3725_nv_mixed_n2_nvram"
+    dyn_nvram.write_bytes(b"d" * (32 * 1024))
+
+    rec_dir = manage_settings.LABS_DIR / ".recordings" / "mixed.json" / "mixed" / "1"
+    rec_dir.mkdir(parents=True)
+    cast = rec_dir / "session.cast"
+    cast.write_bytes(b"r" * (16 * 1024))
+
+    class _DockerAwareRuntime(_FakeListRuntime):
+        def docker_disk_bytes_by_lab(self, lab_id: str) -> int:
+            return 4 * 1024 * 1024 if lab_id == "mixed" else 0
+
+    monkeypatch.setattr("app.routers.manage.NodeRuntimeService", lambda: _DockerAwareRuntime())
+    _as("admin")
+    data = (await client.get("/api/manage/labs")).json()["data"]
+    labs = {lab["file"]: lab for lab in data["labs"]}
+
+    expected = (
+        qemu_disk.lstat().st_blocks * 512
+        + dyn_nvram.lstat().st_blocks * 512
+        + cast.lstat().st_blocks * 512
+        + 4 * 1024 * 1024
+    )
+    assert labs["mixed.json"]["disk_bytes"] == expected
+    assert data["totals"]["disk_bytes"] == expected
+
+
+@pytest.mark.asyncio
 async def test_stop_lab_stops_running_nodes_only(client, manage_settings, monkeypatch):
     _write_lab(manage_settings, "arc-lab.json", running=2, total=3)
     _as("admin")

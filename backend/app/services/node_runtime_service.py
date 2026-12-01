@@ -36,6 +36,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -92,20 +93,37 @@ _METRICS_PROCESSES: dict[int, psutil.Process] = {}
 _METRICS_CACHE_TTL_S: float = 120.0
 
 
-def _dir_tree_bytes(path: Path) -> int:
-    """Total size of every regular file under *path*, in bytes (#477).
+def _allocated_file_bytes(info: os.stat_result) -> int:
+    """Actual on-disk allocated bytes for a regular file (matches ``du``)."""
+    blocks = getattr(info, "st_blocks", None)
+    return int(blocks) * 512 if blocks is not None else int(info.st_size)
 
-    Symlinks are never followed (a recording tree must not pull in the
-    labs tree it may point at); files that vanish mid-walk are skipped.
+
+def _dir_tree_bytes(path: Path) -> int:
+    """Total allocated disk bytes of regular files under *path* (#477, #521).
+
+    Uses ``st_blocks * 512`` so sparse files (overlays, flash/NVRAM) report
+    actual allocated storage rather than apparent virtual size. Symlinks are
+    never followed and hardlinks are deduplicated by ``(st_dev, st_ino)``.
+    Files that vanish mid-walk are skipped.
     """
     total = 0
+    try:
+        if path.is_symlink():
+            return 0
+    except OSError:
+        return 0
+    seen: set[tuple[int, int]] = set()
     for root, dirs, files in os.walk(path, followlinks=False):
         dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
         for name in files:
             try:
-                total += os.stat(os.path.join(root, name), follow_symlinks=False).st_size
+                info = os.lstat(os.path.join(root, name))
             except OSError:
                 continue
+            if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) not in seen:
+                seen.add((info.st_dev, info.st_ino))
+                total += _allocated_file_bytes(info)
     return total
 
 _logger = logging.getLogger("nova-ve.heartbeat")
@@ -1561,7 +1579,14 @@ class NodeRuntimeService:
             enriched[key] = self.enrich_node(lab_id, node_id, node)
         return enriched
 
-    def enrich_node(self, lab_id: str, node_id: int, node: dict[str, Any]) -> dict[str, Any]:
+    def enrich_node(
+        self,
+        lab_id: str,
+        node_id: int,
+        node: dict[str, Any],
+        *,
+        lab_file: Path | None = None,
+    ) -> dict[str, Any]:
         cluster = self._cluster()
         entry = cluster.get(lab_id, node_id) if cluster else None
         placement: dict[str, Any] = {}
@@ -1601,8 +1626,9 @@ class NodeRuntimeService:
         else:
             enriched.setdefault("cpu_usage", 0)
             enriched.setdefault("ram_usage", 0)
-            # #477: whole-node footprint in bytes, from the work-dir tree.
-            enriched["disk_usage"] = _dir_tree_bytes(self._work_dir(lab_id, node_id))
+            # #477, #521: whole-node footprint in allocated bytes across all node types.
+            lab_files = {lab_id: lab_file} if lab_file is not None else None
+            enriched["disk_usage"] = self._node_storage_bytes(lab_id, node_id, lab_files)
         return enriched
 
     def runtime_counts(self) -> dict[str, int]:
@@ -7408,8 +7434,89 @@ class NodeRuntimeService:
     def _resolve_qemu_iso(self, node: dict[str, Any]) -> Path | None:
         return _resolve_qemu_media(self.settings.IMAGES_DIR, str(node.get("image", "")).strip(), iso=True)
 
+    def _docker_container_disk_bytes(self, container_name: str) -> int:
+        """Writable-layer disk usage (``SizeRw``) in bytes for a Docker container (#521)."""
+        docker_binary = self._resolve_binary("docker")
+        if not docker_binary or not container_name:
+            return 0
+        try:
+            result = subprocess.run(
+                [
+                    docker_binary,
+                    "--host",
+                    self.settings.DOCKER_HOST,
+                    "inspect",
+                    "--size",
+                    "--format",
+                    "{{.SizeRw}}",
+                    container_name,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return 0
+        if result.returncode != 0:
+            return 0
+        raw = result.stdout.strip()
+        try:
+            value = int(raw)
+        except ValueError:
+            return 0
+        return max(0, value)
+
+    def _sample_process_metrics(
+        self,
+        pid: int,
+        *,
+        include_children: bool,
+        live_pids: set[int],
+    ) -> tuple[int, int]:
+        """Sample CPU% and RSS for *pid* (and recursive children for Docker)."""
+        try:
+            root = _METRICS_PROCESSES.get(pid)
+            if root is None:
+                root = psutil.Process(pid)
+                root.cpu_percent(interval=None)  # baseline, no delta yet
+                _METRICS_PROCESSES[pid] = root
+                cpu_total = 0.0
+            else:
+                cpu_total = float(root.cpu_percent(interval=None))
+            ram_total = int(root.memory_info().rss)
+            live_pids.add(pid)
+        except psutil.Error:
+            # Node exited mid-cycle or the pid was recycled: drop the
+            # baseline so a successor pid starts fresh next cycle.
+            _METRICS_PROCESSES.pop(pid, None)
+            return 0, 0
+
+        if include_children:
+            try:
+                children = root.children(recursive=True)
+            except (psutil.Error, AttributeError):
+                children = []
+            for child in children:
+                child_pid = getattr(child, "pid", None)
+                if not child_pid or child_pid == pid:
+                    continue
+                try:
+                    tracked = _METRICS_PROCESSES.get(child_pid)
+                    if tracked is None:
+                        tracked = psutil.Process(child_pid)
+                        tracked.cpu_percent(interval=None)
+                        _METRICS_PROCESSES[child_pid] = tracked
+                    else:
+                        cpu_total += float(tracked.cpu_percent(interval=None))
+                    ram_total += int(tracked.memory_info().rss)
+                    live_pids.add(child_pid)
+                except psutil.Error:
+                    _METRICS_PROCESSES.pop(child_pid, None)
+
+        return int(cpu_total), ram_total
+
     def poll_node_metrics_once(self, disk_max_age_s: float = 60.0) -> int:
-        """Sample cpu/ram/disk for every live runtime record (#468, #477).
+        """Sample cpu/ram/disk for every live runtime record (#468, #477, #521).
 
         Runs inside the background poller's ``asyncio.to_thread`` call —
         never on the event loop. ``cpu_percent`` diffs against the previous
@@ -7420,8 +7527,9 @@ class NodeRuntimeService:
         Disk is resampled only when the last scan is older than
         ``disk_max_age_s`` (the walks are filesystem work and stay on the
         slower #477 cadence); between scans the previous total carries
-        forward. Usage is the whole node footprint in **bytes**: the work
-        directory (overlay disks, QEMU logs, runtime state), the lab's
+        forward. Usage is the whole node footprint in **allocated bytes**:
+        the work directory (overlay disks, QEMU/IOL logs, IOL snapshots),
+        Dynamips VM files, Docker container writable layer, the lab's
         recording sidecar for this node, and the node's snippet runs.
         Returns the number of running nodes sampled.
         """
@@ -7450,34 +7558,37 @@ class NodeRuntimeService:
                 "cpu_usage": 0,
                 "ram_usage": 0,
                 "disk_usage": 0,
+                "docker_disk_bytes": 0,
                 "polled_at": now,
                 "polled_disk_at": 0,
             }
             if not disk_stale and previous is not None:
                 # Between disk scans the last total stands.
                 sample["disk_usage"] = previous.get("disk_usage", 0)
+                sample["docker_disk_bytes"] = previous.get("docker_disk_bytes", 0)
                 sample["polled_disk_at"] = previous.get("polled_disk_at", now)
             pid = live.get("pid")
             if pid:
-                try:
-                    process = _METRICS_PROCESSES.get(pid)
-                    if process is None:
-                        process = psutil.Process(pid)
-                        process.cpu_percent(interval=None)  # baseline, no delta yet
-                        _METRICS_PROCESSES[pid] = process
-                    else:
-                        sample["cpu_usage"] = int(process.cpu_percent(interval=None))
-                    sample["ram_usage"] = int(process.memory_info().rss)
-                    live_pids.add(pid)
-                except psutil.Error:
-                    # Node exited mid-cycle or the pid was recycled: drop the
-                    # baseline so a successor pid starts fresh next cycle.
-                    _METRICS_PROCESSES.pop(pid, None)
+                cpu_usage, ram_usage = self._sample_process_metrics(
+                    int(pid),
+                    include_children=(live.get("kind") == "docker"),
+                    live_pids=live_pids,
+                )
+                sample["cpu_usage"] = cpu_usage
+                sample["ram_usage"] = ram_usage
 
             if disk_stale:
                 if lab_files is None:
                     lab_files = self._lab_files_by_id()
-                sample["disk_usage"] = self._node_storage_bytes(str(lab_id), node_id, lab_files)
+                docker_bytes = (
+                    self._docker_container_disk_bytes(str(live.get("container_name") or ""))
+                    if live.get("kind") == "docker"
+                    else 0
+                )
+                sample["docker_disk_bytes"] = docker_bytes
+                sample["disk_usage"] = (
+                    self._node_storage_bytes(str(lab_id), node_id, lab_files) + docker_bytes
+                )
                 sample["polled_disk_at"] = now
 
             sampled_keys.add(cache_key)
@@ -7494,11 +7605,56 @@ class NodeRuntimeService:
 
         return len(sampled_keys)
 
-    def resources_by_lab(self) -> dict[str, dict[str, int]]:
-        """Sum last-polled cpu/ram/disk per lab over its running nodes (#477).
+    def docker_disk_bytes_by_lab(self, lab_id: str) -> int:
+        """Sum writable-layer bytes for running Docker nodes in *lab_id* (#521)."""
+        if not lab_id:
+            return 0
+        now = time.time()
+        total = 0
+        with self._lock:
+            records = [
+                record
+                for key, record in self._registry.items()
+                if record.get("lab_id") == lab_id
+                and record.get("kind") == "docker"
+                and key not in self._observed_inactive
+                and not record.get("lab_cleanup_pending")
+            ]
+        for record in records:
+            try:
+                node_id = int(record.get("node_id"))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            cached = _METRICS_CACHE.get((lab_id, node_id))
+            if cached and (now - cached.get("polled_at", 0)) <= _METRICS_CACHE_TTL_S:
+                total += int(cached.get("docker_disk_bytes", 0) or 0)
+            else:
+                container_name = str(record.get("container_name") or "")
+                if container_name:
+                    total += self._docker_container_disk_bytes(container_name)
+        return total
 
-        Straight from the metrics cache — the labs folder listing calls this
-        instead of touching the filesystem or psutil.
+    def remote_disk_bytes_by_lab(self, lab_id: str) -> int:
+        """Sum reported disk usage for active remote cluster nodes in *lab_id* (#521)."""
+        if not lab_id:
+            return 0
+        cluster = self._cluster()
+        if not cluster:
+            return 0
+        total = 0
+        for entry in cluster.remote_active():
+            if entry.get("state") == "reserved" or entry.get("lab_id") != lab_id:
+                continue
+            metrics = entry.get("metrics") or {}
+            total += int(metrics.get("disk_usage", 0) or 0)
+        return total
+
+    def resources_by_lab(self) -> dict[str, dict[str, int]]:
+        """Sum last-polled cpu/ram/disk per lab over its running nodes (#477, #521).
+
+        Straight from the metrics cache (plus remote cluster active entries) —
+        the labs folder listing calls this instead of touching the filesystem
+        or psutil.
         """
         totals: dict[str, dict[str, int]] = {}
         for (lab_id, _node_id), sample in _METRICS_CACHE.items():
@@ -7506,6 +7662,18 @@ class NodeRuntimeService:
             bucket["cpu_usage"] += int(sample.get("cpu_usage", 0) or 0)
             bucket["ram_usage"] += int(sample.get("ram_usage", 0) or 0)
             bucket["disk_usage"] += int(sample.get("disk_usage", 0) or 0)
+        cluster = self._cluster()
+        for entry in cluster.remote_active() if cluster else []:
+            if entry.get("state") == "reserved":
+                continue
+            lab_id = entry.get("lab_id")
+            if not lab_id:
+                continue
+            metrics = entry.get("metrics") or {}
+            bucket = totals.setdefault(str(lab_id), {"cpu_usage": 0, "ram_usage": 0, "disk_usage": 0})
+            bucket["cpu_usage"] += int(metrics.get("cpu_usage", 0) or 0)
+            bucket["ram_usage"] += int(metrics.get("ram_usage", 0) or 0)
+            bucket["disk_usage"] += int(metrics.get("disk_usage", 0) or 0)
         return totals
 
     def _lab_files_by_id(self) -> dict[str, Path]:
@@ -7534,10 +7702,29 @@ class NodeRuntimeService:
                 found[lab_id] = path
         return found
 
-    def _node_storage_bytes(self, lab_id: str, node_id: int, lab_files: dict[str, Path]) -> int:
-        """Whole-node footprint in bytes (#477): work dir + recordings + snippets."""
+    def _node_storage_bytes(
+        self,
+        lab_id: str,
+        node_id: int,
+        lab_files: dict[str, Path] | None = None,
+        *,
+        runtime: dict[str, Any] | None = None,
+    ) -> int:
+        """Whole-node on-disk footprint in allocated bytes (#477, #521).
+
+        Covers the node work directory (QEMU overlays/logs, IOL NVRAM/snapshots),
+        Dynamips VM artifacts, optional Docker container writable layer (when
+        *runtime* is supplied), recordings, and snippet runs.
+        """
+        from app.services.runtime.dynamips import DynamipsLauncher
+
         total = _dir_tree_bytes(self._work_dir(lab_id, node_id))
-        lab_file = lab_files.get(lab_id)
+        total += DynamipsLauncher.node_storage_bytes(lab_id, node_id)
+        if runtime is not None and runtime.get("kind") == "docker":
+            container_name = str(runtime.get("container_name") or "")
+            if container_name:
+                total += self._docker_container_disk_bytes(container_name)
+        lab_file = lab_files.get(lab_id) if lab_files else None
         if lab_file is None:
             return total
         # Lazy imports: the recording modules sit above this service in the
@@ -7565,10 +7752,14 @@ class NodeRuntimeService:
         # meaningless first-call 0.0 — and put /proc reads on the API hot
         # path. Without a fresh cached sample, fall back to a live
         # point-in-time read (rss/disk; cpu stays 0 until the poller's
-        # next cycle). Disk is the whole-node footprint in bytes (#477).
+        # next cycle). Disk is the whole-node footprint in allocated bytes (#477, #521).
         try:
-            cache_key = (str(runtime.get("lab_id")), int(runtime.get("node_id")))  # type: ignore[arg-type]
+            lab_id = str(runtime.get("lab_id") or "")
+            node_id = int(runtime.get("node_id"))  # type: ignore[arg-type]
+            cache_key: tuple[str, int] | None = (lab_id, node_id)
         except (TypeError, ValueError):
+            lab_id = str(runtime.get("lab_id") or "")
+            node_id = 0
             cache_key = None
         if cache_key is not None:
             cached = _METRICS_CACHE.get(cache_key)
@@ -7579,15 +7770,21 @@ class NodeRuntimeService:
                     "disk_usage": cached.get("disk_usage", 0),
                 }
 
-        try:
-            work_dir = Path(runtime["work_dir"])
-        except (KeyError, TypeError, ValueError):
-            work_dir = self._work_dir(str(runtime.get("lab_id") or ""), 0)
+        if cache_key is not None and lab_id:
+            # Skip subprocess docker inspect on the synchronous API fallback path;
+            # the background poller populates Docker writable-layer bytes.
+            disk_usage = self._node_storage_bytes(lab_id, node_id)
+        else:
+            try:
+                work_dir = Path(runtime["work_dir"])
+            except (KeyError, TypeError, ValueError):
+                work_dir = self._work_dir(lab_id, node_id)
+            disk_usage = _dir_tree_bytes(work_dir)
 
         metrics: dict[str, Any] = {
             "cpu_usage": 0,
             "ram_usage": 0,
-            "disk_usage": _dir_tree_bytes(work_dir),
+            "disk_usage": disk_usage,
         }
 
         pid = runtime.get("pid")
@@ -7596,7 +7793,17 @@ class NodeRuntimeService:
 
         try:
             process = psutil.Process(pid)
-            metrics["ram_usage"] = process.memory_info().rss
+            ram_total = int(process.memory_info().rss)
+            if runtime.get("kind") == "docker":
+                try:
+                    for child in process.children(recursive=True):
+                        try:
+                            ram_total += int(child.memory_info().rss)
+                        except psutil.Error:
+                            continue
+                except (psutil.Error, AttributeError):
+                    pass
+            metrics["ram_usage"] = ram_total
         except psutil.Error:
             return metrics
         return metrics

@@ -18,6 +18,7 @@ route there.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -124,6 +125,46 @@ def _lab_disk_bytes(lab_id: str) -> int | None:
     return total
 
 
+def _lab_total_disk_bytes(
+    lab_id: str,
+    lab_file: Path,
+    runtime: NodeRuntimeService | None = None,
+) -> int | None:
+    """Whole-lab allocated disk usage across all node types and artifacts (#521).
+
+    Starts from :func:`_lab_disk_bytes` (so invalid ids or unreadable work
+    dirs still surface as ``None`` / Unavailable), then adds Dynamips VM
+    files, lab recordings + snippet runs, and running Docker container
+    writable layers.
+    """
+    base = _lab_disk_bytes(lab_id)
+    if base is None:
+        return None
+    total = base
+
+    from app.services.console_recording import lab_recordings_dir
+    from app.services.node_runtime_service import _dir_tree_bytes
+    from app.services.runtime.dynamips import DynamipsLauncher
+
+    total += DynamipsLauncher.lab_storage_bytes(lab_id)
+    try:
+        recordings_dir = lab_recordings_dir(lab_file, lab_id)
+    except ValueError:
+        recordings_dir = None
+    if recordings_dir is not None:
+        total += _dir_tree_bytes(recordings_dir)
+
+    docker_bytes_fn = getattr(runtime, "docker_disk_bytes_by_lab", None)
+    if callable(docker_bytes_fn):
+        total += int(docker_bytes_fn(lab_id) or 0)
+
+    remote_bytes_fn = getattr(runtime, "remote_disk_bytes_by_lab", None)
+    if callable(remote_bytes_fn):
+        total += int(remote_bytes_fn(lab_id) or 0)
+
+    return total
+
+
 def _summarize_lab(lab_file: Path, labs_dir: Path, runtime: NodeRuntimeService | None = None) -> dict[str, Any] | None:
     try:
         data = json.loads(lab_file.read_text())
@@ -173,7 +214,7 @@ def _summarize_lab(lab_file: Path, labs_dir: Path, runtime: NodeRuntimeService |
         "nodes_running": running,
         "cpu_allocated": cpu_alloc,
         "ram_allocated_mb": ram_alloc,
-        "disk_bytes": _lab_disk_bytes(lab_id),
+        "disk_bytes": _lab_total_disk_bytes(lab_id, lab_file, runtime),
         "lock": bool(meta.get("lock")),
     }
 
@@ -417,7 +458,10 @@ async def list_managed_nodes(
                     node_id = int(node_id_raw)
                 except (TypeError, ValueError):
                     continue
-                enriched = runtime.enrich_node(lab_id, node_id, node)
+                if "lab_file" in inspect.signature(runtime.enrich_node).parameters:
+                    enriched = runtime.enrich_node(lab_id, node_id, node, lab_file=lab_file)
+                else:
+                    enriched = runtime.enrich_node(lab_id, node_id, node)
                 status = int(enriched.get("status", 0) or 0)
                 is_running = status == 2
                 if state_norm == "running" and not is_running:

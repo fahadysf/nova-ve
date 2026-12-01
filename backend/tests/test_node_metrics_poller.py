@@ -138,12 +138,19 @@ def test_second_poll_reports_real_delta(runtime_settings, fake_process):
     assert len([p for p in FakeProcess.instances if p is persisted]) == 1
 
 
+def _allocated(path: Path) -> int:
+    info = path.lstat()
+    return info.st_blocks * 512
+
+
 def test_runtime_metrics_serves_cached_sample(runtime_settings, fake_process):
     service = NodeRuntimeService()
     work_dir = runtime_settings.TMP_DIR / "lab-metrics" / "1"
     work_dir.mkdir(parents=True)
-    (work_dir / "virtioa.qcow2").write_bytes(b"x" * (2 * 1024 * 1024))
-    (work_dir / "stdout.log").write_text("boot ok")
+    overlay = work_dir / "virtioa.qcow2"
+    overlay.write_bytes(b"x" * (2 * 1024 * 1024))
+    log = work_dir / "stdout.log"
+    log.write_text("boot ok")
     _seed_runtime(service)
     fake_process.cpu_percent_value = 41.0
     service.poll_node_metrics_once()
@@ -153,8 +160,8 @@ def test_runtime_metrics_serves_cached_sample(runtime_settings, fake_process):
 
     assert metrics["cpu_usage"] == 41
     assert metrics["ram_usage"] == 256 * 1024 * 1024
-    # #477: disk is the whole-node footprint in bytes.
-    assert metrics["disk_usage"] == 2 * 1024 * 1024 + len("boot ok")
+    # #477, #521: disk is the whole-node footprint in allocated bytes.
+    assert metrics["disk_usage"] == _allocated(overlay) + _allocated(log)
 
 
 def test_runtime_metrics_falls_back_without_cache(runtime_settings, fake_process):
@@ -254,7 +261,7 @@ def _write_lab(runtime_settings, name="alpha.json", lab_id="lab-metrics"):
 
 
 def test_disk_scan_covers_work_dir_recordings_and_snippets(runtime_settings, fake_process):
-    """#477: a node's disk total is its whole footprint in bytes."""
+    """#477, #521: a node's disk total is its whole footprint in allocated bytes."""
     service = NodeRuntimeService()
     _seed_runtime(service)
     lab_file = _write_lab(runtime_settings)
@@ -262,20 +269,25 @@ def test_disk_scan_covers_work_dir_recordings_and_snippets(runtime_settings, fak
     # Work dir: overlay + qemu logs.
     work_dir = runtime_settings.TMP_DIR / "lab-metrics" / "1"
     work_dir.mkdir(parents=True)
-    (work_dir / "virtioa.qcow2").write_bytes(b"d" * (3 * 1024 * 1024))
-    (work_dir / "stdout.log").write_text("boot")
+    overlay = work_dir / "virtioa.qcow2"
+    overlay.write_bytes(b"d" * (3 * 1024 * 1024))
+    log = work_dir / "stdout.log"
+    log.write_text("boot")
 
     # Recording sidecar for THIS node (.recordings/<lab file>/<lab id>/<node id>).
     recordings = runtime_settings.LABS_DIR / ".recordings" / lab_file.name / "lab-metrics" / "1"
     recordings.mkdir(parents=True)
-    (recordings / "session.cast").write_bytes(b"c" * 4096)
+    cast = recordings / "session.cast"
+    cast.write_bytes(b"c" * 4096)
 
     # Snippet runs: one for node 1 (counted), one for node 2 (not counted).
     snippets = runtime_settings.LABS_DIR / ".recordings" / lab_file.name / "lab-metrics" / "snippets"
     run_one = snippets / ("a" * 32)
     run_one.mkdir(parents=True)
-    (run_one / "run.meta").write_text(json.dumps({"schema": 1, "node_id": 1}))
-    (run_one / "output.log").write_bytes(b"r" * 512)
+    run_meta = run_one / "run.meta"
+    run_meta.write_text(json.dumps({"schema": 1, "node_id": 1}))
+    run_out = run_one / "output.log"
+    run_out.write_bytes(b"r" * 512)
     run_two = snippets / ("b" * 32)
     run_two.mkdir(parents=True)
     (run_two / "run.meta").write_text(json.dumps({"schema": 1, "node_id": 2}))
@@ -285,11 +297,11 @@ def test_disk_scan_covers_work_dir_recordings_and_snippets(runtime_settings, fak
 
     sample = nrs._METRICS_CACHE[("lab-metrics", 1)]
     expected = (
-        (3 * 1024 * 1024)  # overlay
-        + len("boot")  # qemu log
-        + 4096  # node recording
-        + (run_one / "run.meta").stat().st_size  # snippet run for node 1
-        + 512
+        _allocated(overlay)
+        + _allocated(log)
+        + _allocated(cast)
+        + _allocated(run_meta)
+        + _allocated(run_out)
     )
     assert sample["disk_usage"] == expected
     assert sample["polled_disk_at"] > 0
@@ -300,20 +312,156 @@ def test_disk_rescan_respects_the_slow_cadence(runtime_settings, fake_process):
     _seed_runtime(service)
     work_dir = runtime_settings.TMP_DIR / "lab-metrics" / "1"
     work_dir.mkdir(parents=True)
-    (work_dir / "virtioa.qcow2").write_bytes(b"d" * 1024)
+    overlay = work_dir / "virtioa.qcow2"
+    overlay.write_bytes(b"d" * 1024)
+    first_expected = _allocated(overlay)
 
     service.poll_node_metrics_once(disk_max_age_s=3600.0)
     first = nrs._METRICS_CACHE[("lab-metrics", 1)]
-    assert first["disk_usage"] == 1024
+    assert first["disk_usage"] == first_expected
 
     # Inside the rescan window the last total stands even though the file
     # grew; past the window the new size appears.
-    (work_dir / "virtioa.qcow2").write_bytes(b"d" * 4096)
+    overlay.write_bytes(b"d" * (64 * 1024))
+    grown_expected = _allocated(overlay)
+    assert grown_expected > first_expected
     service.poll_node_metrics_once(disk_max_age_s=3600.0)
-    assert nrs._METRICS_CACHE[("lab-metrics", 1)]["disk_usage"] == 1024
+    assert nrs._METRICS_CACHE[("lab-metrics", 1)]["disk_usage"] == first_expected
 
     service.poll_node_metrics_once(disk_max_age_s=0.0)
-    assert nrs._METRICS_CACHE[("lab-metrics", 1)]["disk_usage"] == 4096
+    assert nrs._METRICS_CACHE[("lab-metrics", 1)]["disk_usage"] == grown_expected
+
+
+def test_disk_scan_measures_sparse_files_by_allocated_blocks(runtime_settings, fake_process):
+    """#521: sparse disks report actual allocated bytes, not virtual size."""
+    service = NodeRuntimeService()
+    _seed_runtime(service)
+    work_dir = runtime_settings.TMP_DIR / "lab-metrics" / "1"
+    work_dir.mkdir(parents=True)
+    sparse = work_dir / "virtioa.qcow2"
+    with sparse.open("wb") as fh:
+        fh.write(b"header")
+        fh.truncate(64 * 1024 * 1024)
+    (work_dir / "hardlink.qcow2").hardlink_to(sparse)
+
+    service.poll_node_metrics_once()
+    sample = nrs._METRICS_CACHE[("lab-metrics", 1)]
+    assert sample["disk_usage"] == _allocated(sparse)
+    assert sample["disk_usage"] < sparse.stat().st_size
+
+
+def test_disk_scan_tracks_docker_writable_layer_and_children(runtime_settings, monkeypatch):
+    """#521: Docker nodes count container SizeRw and include child CPU/RAM."""
+    service = NodeRuntimeService()
+    runtime = {
+        "lab_id": "lab-docker",
+        "node_id": 3,
+        "kind": "docker",
+        "name": "frr-1",
+        "console": "telnet",
+        "console_port": 12346,
+        "container_name": "nova-ve-lab-docker-3",
+        "pid": 5001,
+        "pid_create_time": 1.0,
+        "work_dir": str(runtime_settings.TMP_DIR / "lab-docker" / "3"),
+        "started_at": 1.0,
+    }
+    service._registry[service._key("lab-docker", 3)] = runtime
+    monkeypatch.setattr(service, "_runtime_record", lambda lab_id, node_id: runtime)
+    monkeypatch.setattr(service, "_docker_container_disk_bytes", lambda name: 12_582_912 if name == "nova-ve-lab-docker-3" else 0)
+
+    class _Proc:
+        def __init__(self, pid):
+            self.pid = pid
+            self.calls = 0
+
+        def cpu_percent(self, interval=None):
+            self.calls += 1
+            if self.calls == 1:
+                return 0.0
+            return 10.0 if self.pid == 5001 else 25.0
+
+        def memory_info(self):
+            return SimpleNamespace(rss=50 * 1024 * 1024 if self.pid == 5001 else 150 * 1024 * 1024)
+
+        def children(self, recursive=True):
+            return [_Proc(5002)] if self.pid == 5001 else []
+
+    monkeypatch.setattr("app.services.node_runtime_service.psutil.Process", _Proc)
+
+    service.poll_node_metrics_once()
+    service.poll_node_metrics_once()
+
+    sample = nrs._METRICS_CACHE[("lab-docker", 3)]
+    assert sample["cpu_usage"] == 35
+    assert sample["ram_usage"] == 200 * 1024 * 1024
+    assert sample["disk_usage"] == 12_582_912
+    assert service.docker_disk_bytes_by_lab("lab-docker") == 12_582_912
+
+
+def test_disk_scan_tracks_dynamips_vm_artifacts(runtime_settings, tmp_path, monkeypatch):
+    """#521: Dynamips nodes count VM files under _DYNAMIPS_VM_ROOT (running & stopped)."""
+    dyn_root = tmp_path / "dynamips"
+    dyn_root.mkdir()
+    monkeypatch.setattr("app.services.runtime.dynamips._DYNAMIPS_VM_ROOT", dyn_root)
+
+    vm_dir = dyn_root / "nv_lab-dyn_n1"
+    vm_dir.mkdir()
+    meta = vm_dir / "dynamips.json"
+    meta.write_text('{"vm_name": "nv_lab-dyn_n1"}')
+    nvram = dyn_root / "c3725_nv_lab-dyn_n1_nvram"
+    nvram.write_bytes(b"n" * (64 * 1024))
+    disk0 = dyn_root / "c3725_nv_lab-dyn_n1_disk0"
+    with disk0.open("wb") as fh:
+        fh.write(b"flash")
+        fh.truncate(16 * 1024 * 1024)
+    # Unrelated node's artifact must not be counted.
+    (dyn_root / "c3725_nv_lab-dyn_n2_nvram").write_bytes(b"x" * (64 * 1024))
+
+    service = NodeRuntimeService()
+    runtime = {
+        "lab_id": "lab-dyn",
+        "node_id": 1,
+        "kind": "dynamips",
+        "work_dir": str(vm_dir),
+        "vm_name": "nv_lab-dyn_n1",
+        "started_at": 1.0,
+    }
+    service._registry[service._key("lab-dyn", 1)] = runtime
+    monkeypatch.setattr(service, "_runtime_record", lambda lab_id, node_id: runtime)
+
+    service.poll_node_metrics_once()
+    expected = _allocated(meta) + _allocated(nvram) + _allocated(disk0)
+    assert nrs._METRICS_CACHE[("lab-dyn", 1)]["disk_usage"] == expected
+
+    # Stopped node enrichment also reports the Dynamips footprint.
+    monkeypatch.setattr(service, "_runtime_record", lambda lab_id, node_id: None)
+    enriched = service.enrich_node("lab-dyn", 1, {"id": 1, "name": "R1", "type": "dynamips"})
+    assert enriched["disk_usage"] == expected
+
+
+def test_disk_scan_tracks_iol_snapshot_and_work_subdir(runtime_settings, fake_process):
+    """#521: IOL fallback metrics count the whole node work_dir, not only .iol-work-*."""
+    service = NodeRuntimeService()
+    work_dir = runtime_settings.TMP_DIR / "lab-iol" / "1"
+    sub_dir = work_dir / ".iol-work-abc"
+    sub_dir.mkdir(parents=True)
+    snap = work_dir / ".iol-snapshot.bin"
+    snap.write_bytes(b"s" * (128 * 1024))
+    nvram = sub_dir / "nvram_00001"
+    nvram.write_bytes(b"n" * (64 * 1024))
+    runtime = {
+        "lab_id": "lab-iol",
+        "node_id": 1,
+        "kind": "iol",
+        "pid": 4242,
+        "pid_create_time": 1.0,
+        "work_dir": str(sub_dir),
+        "started_at": 1.0,
+    }
+
+    metrics = service._runtime_metrics(runtime)
+    assert metrics["disk_usage"] == _allocated(snap) + _allocated(nvram)
 
 
 def test_resources_by_lab_sums_over_running_nodes(runtime_settings, fake_process):

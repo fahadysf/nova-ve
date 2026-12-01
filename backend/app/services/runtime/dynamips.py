@@ -28,8 +28,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -777,6 +779,127 @@ class DynamipsLauncher:
         # Hypervisor identifiers can include dashes; namespacing prevents
         # collisions across labs sharing the host.
         return f"nv_{lab_id}_n{node_id}"
+
+    @staticmethod
+    def _allocated_bytes(info: os.stat_result) -> int:
+        blocks = getattr(info, "st_blocks", None)
+        return int(blocks) * 512 if blocks is not None else int(info.st_size)
+
+    @classmethod
+    def _tree_allocated_bytes(cls, root: Path, seen: set[tuple[int, int]]) -> int:
+        total = 0
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(directory, d))]
+            for name in files:
+                try:
+                    info = os.lstat(os.path.join(directory, name))
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) not in seen:
+                    seen.add((info.st_dev, info.st_ino))
+                    total += cls._allocated_bytes(info)
+        return total
+
+    @classmethod
+    def _vm_id_artifact_pattern(cls, node_dir: Path) -> re.Pattern[str] | None:
+        """Read ``vm_id``/``platform`` from ``dynamips.json`` to also match ``<platform>_i<vm_id>_*``."""
+        record_path = node_dir / "dynamips.json"
+        try:
+            if not record_path.exists() or record_path.is_symlink():
+                return None
+            data = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        platform = str(data.get("platform") or "").strip().lower()
+        vm_id = data.get("vm_id")
+        if not platform or not isinstance(vm_id, int) or vm_id < 0:
+            return None
+        return re.compile(rf"^{re.escape(platform)}_i{vm_id}_.+$")
+
+    @classmethod
+    def node_storage_bytes(cls, lab_id: str, node_id: int) -> int:
+        """Actual allocated bytes for a Dynamips node under ``_DYNAMIPS_VM_ROOT``.
+
+        Dynamips stores per-VM NVRAM, flash (disk0), ROM, and log files in
+        ``_DYNAMIPS_VM_ROOT`` named ``<platform>_<vm_name>_*`` (or
+        ``<platform>_i<vm_id>_*``) alongside the nova-ve metadata directory
+        ``_DYNAMIPS_VM_ROOT/<vm_name>/``.
+        """
+        if not lab_id or lab_id in {".", ".."} or any(c in lab_id for c in "/\\\0"):
+            return 0
+        if not _DYNAMIPS_VM_ROOT.exists():
+            return 0
+        vm_name = cls._vm_name(lab_id, node_id)
+        artifact_patterns = [re.compile(rf"^[a-z0-9]+_{re.escape(vm_name)}_.+$")]
+        seen: set[tuple[int, int]] = set()
+        total = 0
+        node_dir = _DYNAMIPS_VM_ROOT / vm_name
+        try:
+            if node_dir.exists() and not node_dir.is_symlink() and node_dir.is_dir():
+                total += cls._tree_allocated_bytes(node_dir, seen)
+                vm_id_pattern = cls._vm_id_artifact_pattern(node_dir)
+                if vm_id_pattern is not None:
+                    artifact_patterns.append(vm_id_pattern)
+        except OSError:
+            pass
+        try:
+            with os.scandir(_DYNAMIPS_VM_ROOT) as entries:
+                for entry in entries:
+                    if not any(p.match(entry.name) for p in artifact_patterns):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) not in seen:
+                        seen.add((info.st_dev, info.st_ino))
+                        total += cls._allocated_bytes(info)
+        except OSError:
+            pass
+        return total
+
+    @classmethod
+    def lab_storage_bytes(cls, lab_id: str) -> int:
+        """Actual allocated bytes for all Dynamips nodes belonging to *lab_id*."""
+        if not lab_id or lab_id in {".", ".."} or any(c in lab_id for c in "/\\\0"):
+            return 0
+        if not _DYNAMIPS_VM_ROOT.exists():
+            return 0
+        dir_pattern = re.compile(rf"^nv_{re.escape(lab_id)}_n\d+$")
+        artifact_patterns = [re.compile(rf"^[a-z0-9]+_nv_{re.escape(lab_id)}_n\d+_.+$")]
+        seen: set[tuple[int, int]] = set()
+        total = 0
+        file_entries: list[os.DirEntry[str]] = []
+        try:
+            with os.scandir(_DYNAMIPS_VM_ROOT) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(info.st_mode) and dir_pattern.match(entry.name):
+                        node_dir = Path(entry.path)
+                        total += cls._tree_allocated_bytes(node_dir, seen)
+                        vm_id_pattern = cls._vm_id_artifact_pattern(node_dir)
+                        if vm_id_pattern is not None:
+                            artifact_patterns.append(vm_id_pattern)
+                    elif stat.S_ISREG(info.st_mode):
+                        file_entries.append(entry)
+            for entry in file_entries:
+                if not any(p.match(entry.name) for p in artifact_patterns):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) not in seen:
+                    seen.add((info.st_dev, info.st_ino))
+                    total += cls._allocated_bytes(info)
+        except OSError:
+            pass
+        return total
 
     @staticmethod
     def _nio_name(lab_id: str, node_id: int, interface_index: int) -> str:

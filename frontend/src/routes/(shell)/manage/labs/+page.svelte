@@ -14,7 +14,7 @@
   import { apiRequest } from '$lib/api';
   import { authStore } from '$lib/stores/session';
   import { toastStore } from '$lib/stores/toasts';
-  import { formatSize } from '$lib/services/recordingSearch';
+  import { formatDiskBytes } from '$lib/services/formatBytes';
 
   interface ManagedLab {
     path: string;
@@ -152,7 +152,7 @@
       <div class="rounded-xl border border-gray-800 bg-gray-900/95 px-4 py-3">
         <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Disk used</div>
         <div class="mt-1 text-xl font-semibold text-gray-100">
-          {totals ? (totals.disk_bytes != null ? formatSize(totals.disk_bytes) : 'Unavailable') : '—'}
+          {totals ? (totals.disk_bytes != null ? formatDiskBytes(totals.disk_bytes) : 'Unavailable') : '—'}
         </div>
       </div>
     </section>
@@ -196,7 +196,7 @@
                 </td>
                 <td class="px-3 py-3 text-[12px] text-gray-300">{lab.cpu_allocated}</td>
                 <td class="px-3 py-3 text-[12px] text-gray-300">{ramGb(lab.ram_allocated_mb)}</td>
-                <td class="px-3 py-3 text-[12px] text-gray-300">{lab.disk_bytes != null ? formatSize(lab.disk_bytes) : 'Unavailable'}</td>
+                <td class="px-3 py-3 text-[12px] text-gray-300">{lab.disk_bytes != null ? formatDiskBytes(lab.disk_bytes) : 'Unavailable'}</td>
                 <td class="px-5 py-3 text-right">
                   <span class="inline-flex flex-wrap justify-end gap-1.5">
                     <button

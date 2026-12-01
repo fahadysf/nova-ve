@@ -9,6 +9,7 @@
   import { goto } from '$app/navigation';
   import { Cpu, FileText, Folder, FolderPlus, FilePlus, ChevronUp, HardDrive, MemoryStick, Users, Shield } from 'lucide-svelte';
   import { apiGetData, apiRequest, ApiError, moveLab } from '$lib/api';
+  import { formatDiskBytes } from '$lib/services/formatBytes';
   import { authStore } from '$lib/stores/auth';
   import { toastStore } from '$lib/stores/toasts';
   import FolderTreeNode from '$lib/components/labs/FolderTreeNode.svelte';
@@ -388,7 +389,7 @@
                   </span>
                   <span class="inline-flex items-center gap-1.5" title="Disk summed over the lab's nodes (work dir, recordings, snippet runs)">
                     <HardDrive size={12} class="shrink-0 text-amber-300" />
-                    {fmtGb(lab.resources.disk_usage)}
+                    {formatDiskBytes(lab.resources.disk_usage)}
                   </span>
                 {:else}
                   <span class="text-gray-600">—</span>
