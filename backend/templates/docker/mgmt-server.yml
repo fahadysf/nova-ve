@@ -16,3 +16,4 @@ console_type: telnet
 image: nova-ve/mgmt-server:latest
 extras:
   mgmt_access: "true"
+  persist_paths: "/root"

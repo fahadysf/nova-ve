@@ -65,6 +65,7 @@ def settings(tmp_path, monkeypatch):
 
     monkeypatch.setattr("app.services.ws_hub.ws_hub.publish", no_publish)
     monkeypatch.setattr(NodeRuntimeService, "stop_node", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(NodeRuntimeService, "remove_docker_volumes", lambda *_args, **_kwargs: None)
     return s
 
 

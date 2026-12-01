@@ -818,6 +818,20 @@ def _docker_extras_schema() -> list[dict[str, Any]]:
             "runtime": True,
         },
         {
+            "key": "persist_paths",
+            "label": "Persistent paths",
+            "type": "textarea",
+            "default": "",
+            "placeholder": "/root",
+            "description": (
+                "Container paths kept across stop and start, one absolute path "
+                "per line. Each path is a Docker volume that starts with the "
+                "image's content at that path. Wiping the node clears them."
+            ),
+            "stoppedOnly": True,
+            "runtime": True,
+        },
+        {
             "key": "extra_args",
             "label": "Extra docker args",
             "type": "textarea",

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -817,3 +818,208 @@ async def test_node_update_blocks_extras_changes_while_running(monkeypatch, popu
     )
     assert update["code"] == 400
     assert "stop the node" in update["message"].lower()
+
+
+# ---------------------------------------------------------------------------
+# Persistent paths (#551)
+# ---------------------------------------------------------------------------
+
+
+def _docker_lab_with_persist_paths(value):
+    lab = _docker_lab_with_command("")
+    lab["nodes"]["1"]["extras"] = {"persist_paths": value}
+    return lab
+
+
+@pytest.mark.asyncio
+async def test_docker_runtime_mounts_a_labelled_volume_per_persistent_path(monkeypatch, populated_templates):
+    lab = _docker_lab_with_persist_paths("/root\n\n  /home/lab/ \n/root\n")
+    (populated_templates.LABS_DIR / "docker.json").write_text(json.dumps(lab))
+
+    recorded: list[list[str]] = []
+    _stub_docker_subprocess(monkeypatch, recorded, {})
+
+    response = await labs.start_node("docker.json", 1, current_user=_admin(), db=_unregistered_lab_db())
+    assert response["code"] == 200
+
+    run_cmd = next(cmd for cmd in recorded if "run" in cmd and "--name" in cmd)
+    mounts = [run_cmd[idx + 1] for idx, value in enumerate(run_cmd) if value == "--mount"]
+    assert [mount.rpartition(",target=")[2] for mount in mounts] == ["/root", "/home/lab"]
+    assert all(mount.startswith("type=volume,source=nova-ve-lab-docker-1-") for mount in mounts)
+    assert run_cmd.index("--mount") < run_cmd.index("alpine:latest")
+
+    creates = [cmd for cmd in recorded if cmd[3:5] == ["volume", "create"]]
+    assert [cmd[-1] for cmd in creates] == [mount.split(",")[1].removeprefix("source=") for mount in mounts]
+    assert len({cmd[-1] for cmd in creates}) == 2
+    for cmd, path in zip(creates, ["/root", "/home/lab"]):
+        labels = [cmd[idx + 1] for idx, value in enumerate(cmd) if value == "--label"]
+        assert labels == ["nova-ve.lab=lab-docker", "nova-ve.node=1", f"nova-ve.path={path}"]
+        assert recorded.index(cmd) < recorded.index(run_cmd)
+    # The node now holds data, so its removal has to go through a wipe.
+    assert NodeRuntimeService()._work_dir("lab-docker", 1).is_dir()
+
+
+@pytest.mark.asyncio
+async def test_docker_runtime_without_persistent_paths_creates_no_volume(monkeypatch, populated_templates):
+    (populated_templates.LABS_DIR / "docker.json").write_text(json.dumps(_docker_lab_with_command("")))
+
+    recorded: list[list[str]] = []
+    _stub_docker_subprocess(monkeypatch, recorded, {})
+
+    response = await labs.start_node("docker.json", 1, current_user=_admin(), db=_unregistered_lab_db())
+    assert response["code"] == 200
+    assert not [cmd for cmd in recorded if "volume" in cmd or "--mount" in cmd]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value",
+    ["root", "/", "//root", "/root/../etc", "/a,readonly", "/a:b", "/with space", ["/root", 5], 7],
+)
+async def test_docker_runtime_rejects_invalid_persistent_paths(monkeypatch, populated_templates, value):
+    lab = _docker_lab_with_persist_paths(value)
+    (populated_templates.LABS_DIR / "docker.json").write_text(json.dumps(lab))
+
+    recorded: list[list[str]] = []
+    _stub_docker_subprocess(monkeypatch, recorded, {})
+
+    response = await labs.start_node("docker.json", 1, current_user=_admin(), db=_unregistered_lab_db())
+    assert response["code"] == 400
+    assert "persist_paths" in response["message"]
+    assert not [cmd for cmd in recorded if "run" in cmd or "volume" in cmd]
+
+
+def _stub_docker_volumes(monkeypatch, recorded, *, listed="vol-a\nvol-b\n", list_code=0, remove_code=0):
+    def fake_run(cmd, **_kwargs):
+        recorded.append(cmd)
+        if cmd[3:5] == ["volume", "ls"]:
+            return SimpleNamespace(returncode=list_code, stdout=listed, stderr="")
+        if cmd[3:5] == ["volume", "rm"]:
+            return SimpleNamespace(returncode=remove_code, stdout="", stderr="volume is in use")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(NodeRuntimeService, "_resolve_binary", staticmethod(lambda binary: binary))
+    monkeypatch.setattr("app.services.node_runtime_service.subprocess.run", fake_run)
+    monkeypatch.setattr(NodeRuntimeService, "stop_node", lambda *args, **kwargs: None)
+
+
+def test_wipe_removes_every_volume_labelled_for_the_node(monkeypatch, populated_templates):
+    lab = _docker_lab_with_persist_paths("/root")
+    service = NodeRuntimeService()
+    work_dir = service._work_dir("lab-docker", 1)
+    work_dir.mkdir(parents=True)
+    recorded: list[list[str]] = []
+    _stub_docker_volumes(monkeypatch, recorded)
+
+    service.wipe_node(lab, 1)
+
+    listing, removal = recorded
+    assert listing[3:] == [
+        "volume", "ls", "-q",
+        "--filter", "label=nova-ve.lab=lab-docker",
+        "--filter", "label=nova-ve.node=1",
+    ]
+    assert removal[3:] == ["volume", "rm", "vol-a", "vol-b"]
+    assert not work_dir.exists()
+
+
+@pytest.mark.parametrize("failure", [{"remove_code": 1}, {"list_code": 1}])
+def test_wipe_keeps_the_work_dir_when_volumes_cannot_be_removed(monkeypatch, populated_templates, failure):
+    lab = _docker_lab_with_persist_paths("/root")
+    service = NodeRuntimeService()
+    work_dir = service._work_dir("lab-docker", 1)
+    work_dir.mkdir(parents=True)
+    _stub_docker_volumes(monkeypatch, [], **failure)
+
+    with pytest.raises(NodeRuntimeError, match="Docker volumes"):
+        service.wipe_node(lab, 1)
+
+    assert work_dir.is_dir()
+
+
+def test_wipe_of_other_node_types_does_not_ask_docker(monkeypatch, populated_templates):
+    lab = _docker_lab_with_persist_paths("/root")
+    lab["nodes"]["1"]["type"] = "qemu"
+    recorded: list[list[str]] = []
+    _stub_docker_volumes(monkeypatch, recorded)
+
+    NodeRuntimeService().wipe_node(lab, 1)
+
+    assert recorded == []
+
+
+def test_volume_removal_is_skipped_in_sandbox_mode(monkeypatch, populated_templates):
+    recorded: list[list[str]] = []
+    _stub_docker_volumes(monkeypatch, recorded)
+    monkeypatch.setenv("NOVA_VE_SANDBOX_MODE", "1")
+
+    NodeRuntimeService().remove_docker_volumes("lab-docker", 1, required=True)
+
+    assert recorded == []
+
+
+def _failing_docker(monkeypatch, recorded, failing):
+    """The usual docker stub, with one subcommand made to fail."""
+    _stub_docker_subprocess(monkeypatch, recorded, {})
+    import app.services.node_runtime_service as runtime_module
+
+    stub = runtime_module.subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd[3:3 + len(failing)] == failing:
+            recorded.append(cmd)
+            return SimpleNamespace(returncode=1, stdout="", stderr="no space left on device")
+        return stub(cmd, **kwargs)
+
+    monkeypatch.setattr("app.services.node_runtime_service.subprocess.run", fake_run)
+
+
+@pytest.mark.asyncio
+async def test_docker_runtime_does_not_run_without_its_volume(monkeypatch, populated_templates):
+    lab = _docker_lab_with_persist_paths("/root")
+    (populated_templates.LABS_DIR / "docker.json").write_text(json.dumps(lab))
+    recorded: list[list[str]] = []
+    _failing_docker(monkeypatch, recorded, ["volume", "create"])
+
+    response = await labs.start_node("docker.json", 1, current_user=_admin(), db=_unregistered_lab_db())
+
+    assert response["code"] == 400
+    assert "Docker volume for /root" in response["message"]
+    assert not [cmd for cmd in recorded if cmd[3] == "run"]
+
+
+@pytest.mark.asyncio
+async def test_docker_node_with_a_volume_holds_data_even_if_the_run_fails(monkeypatch, populated_templates):
+    lab = _docker_lab_with_persist_paths("/root")
+    (populated_templates.LABS_DIR / "docker.json").write_text(json.dumps(lab))
+    recorded: list[list[str]] = []
+    _failing_docker(monkeypatch, recorded, ["run"])
+
+    response = await labs.start_node("docker.json", 1, current_user=_admin(), db=_unregistered_lab_db())
+
+    assert response["code"] == 400
+    assert [cmd for cmd in recorded if cmd[3:5] == ["volume", "create"]]
+    # Without the work directory the node could be removed without a wipe,
+    # and its volume would stay behind.
+    assert NodeRuntimeService()._work_dir("lab-docker", 1).is_dir()
+
+
+def test_volume_names_keep_unusual_lab_ids_apart():
+    from app.services.node_runtime_service import _docker_volume_name
+
+    names = {_docker_volume_name(lab_id, 1, "/root") for lab_id in ("a b", "a:b", "a_b")}
+    assert len(names) == 3
+    assert all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]+", name) for name in names)
+    assert _docker_volume_name("a_b", 1, "/root") != _docker_volume_name("a_b", 1, "/home/lab")
+    assert _docker_volume_name("a_b", 1, "/root") != _docker_volume_name("a_b", 11, "/root")
+
+
+def test_template_editor_rejects_invalid_persistent_paths():
+    from app.services.image_library_service import TemplateUpdateInvalid, _validate_engine_value
+
+    field = {"key": "persist_paths", "type": "textarea"}
+    _validate_engine_value(field, "/root\n/home/lab")
+    _validate_engine_value(field, "")
+    for value in ("root", "/a,b", "/"):
+        with pytest.raises(TemplateUpdateInvalid, match="persist_paths"):
+            _validate_engine_value(field, value)

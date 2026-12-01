@@ -438,6 +438,17 @@ def _cleanup_lab_node_runtime(data: dict, lab_filename: str) -> Path:
         for node_id in sorted(node_ids):
             service.stop_node(data, node_id, confirm_stopped=True)
 
+        # Nodes on other hosts were wiped there, volumes included. The rest
+        # of the lab's volumes are on this host (#551).
+        docker_ids = [
+            int(key) for key, node in nodes.items()
+            if isinstance(node, dict) and node.get("type") == "docker"
+        ]
+        if docker_ids:
+            # This host's Docker only has to answer for nodes that ran here.
+            local = any(service.remote_placement(lab_id, node_id) is None for node_id in docker_ids)
+            service.remove_docker_volumes(lab_id, required=local)
+
     return get_settings().TMP_DIR / lab_id
 
 

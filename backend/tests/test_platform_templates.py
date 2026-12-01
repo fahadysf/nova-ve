@@ -80,6 +80,17 @@ class TestPlatformTemplateContract:
             extras = real_templates_service.template_extras("docker", key)
             assert extras["mgmt_access"] == "true", key
 
+    def test_platform_templates_keep_their_home_directories(self, real_templates_service):
+        """#551: the desktop images also run a session as the ``lab`` user."""
+        expected = {
+            "mgmt-server": "/root",
+            "browser": "/root\n/home/lab",
+            "desktop": "/root\n/home/lab",
+        }
+        for key, paths in expected.items():
+            assert real_templates_service.template_extras("docker", key)["persist_paths"] == paths, key
+        assert real_templates_service.template_extras("docker", "docker")["persist_paths"] == ""
+
     def test_browser_template_vnc_port_default(self, real_templates_service):
         extras = real_templates_service.template_extras("docker", "browser")
         assert extras["vnc_port"] == 5900

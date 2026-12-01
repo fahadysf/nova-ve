@@ -30,9 +30,18 @@ Stopping:
 
 The lab JSON is unchanged — node configuration survives stops. Re-starting the node re-creates the runtime state from scratch.
 
+### What a Docker node keeps
+
+Stopping a Docker node removes its container, so files written inside it are gone at the next start. To keep some of them, list the container paths in the node's **Persistent paths** field, one absolute path per line, for example `/root` or `/etc/frr`. The field can be edited while the node is stopped.
+
+- Each path is stored in its own Docker volume on the host that runs the node. An empty volume is filled with what the image has at that path, so a kept path does not pick up later changes to the image; wipe the node to start from the image again.
+- The management server, browser station and lab desktop templates list their home directories by default, so shell history, SSH keys and browser profiles survive a stop. Nodes created before this default existed keep an empty field until you fill it in.
+- Removing a path from the field stops mounting it. Its stored data is deleted at the next wipe.
+- A cloned lab starts with empty volumes.
+
 ## Wiping a node
 
-**Wipe** in a node's right-click menu stops the node and deletes its runtime directory, so the node starts again from its base image with empty disks. The lab JSON is unchanged; for an IOL node the saved snapshot is removed as well.
+**Wipe** in a node's right-click menu stops the node and deletes its runtime directory, so the node starts again from its base image with empty disks. The lab JSON is unchanged; for an IOL node the saved snapshot is removed as well. For a Docker node the wipe also deletes the volumes of its persistent paths. Deleting a node or a lab does the same.
 
 ## Saving
 

@@ -153,6 +153,13 @@ def _validate_engine_value(field: dict[str, Any], value: Any) -> None:
                 shlex.split(value)
             except ValueError as exc:
                 raise TemplateUpdateInvalid(f"Invalid extras.{key}: {exc}") from exc
+        if key == "persist_paths":
+            from app.services.node_runtime_service import NodeRuntimeError, _docker_persist_paths
+
+            try:
+                _docker_persist_paths({key: value})
+            except NodeRuntimeError as exc:
+                raise TemplateUpdateInvalid(str(exc)) from exc
 
 
 def _patch_engine_extras(
