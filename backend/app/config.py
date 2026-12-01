@@ -4,6 +4,7 @@ import secrets
 from functools import lru_cache
 from pathlib import Path
 from sys import platform
+from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
@@ -441,12 +442,26 @@ def _resolve_database_url(settings: Settings) -> None:
     )
 
 
+def assistant_provider_origin(base_url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urlsplit(base_url.strip())
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+            return parsed.scheme, parsed.hostname, port
+    except ValueError:
+        pass
+    return None
+
+
 @lru_cache()
 def get_settings() -> Settings:
     settings = Settings()
     _resolve_database_url(settings)
     _resolve_secret_key(settings)
+    env_assistant_origin = assistant_provider_origin(settings.LAB_ASSISTANT_BASE_URL)
     _apply_persisted_settings_overrides(settings)
+    if env_assistant_origin != assistant_provider_origin(settings.LAB_ASSISTANT_BASE_URL):
+        settings.LAB_ASSISTANT_API_KEY = ""
     return settings
 
 

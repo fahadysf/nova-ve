@@ -656,6 +656,19 @@ async def test_model_failures_end_the_turn_with_a_reason(client, service, failur
     assert service._usage_view("alice")["used"] > 0  # a failed call still cost tokens
 
 
+@pytest.mark.parametrize("reported_output", [4096, None])
+async def test_truncated_reasoning_still_counts_toward_the_daily_budget(client, service, reported_output):
+    service.fake.error = assistant_model.ProviderError(
+        "output_limit", "The model's answer was cut off by the output limit.",
+        completion=assistant_model.Completion("", 300, reported_output, "length"),
+    )
+    _turn, events = await finished_turn(client, service)
+    assert event(events, "done")[0]["data"]["reason"] == "output_limit"
+    expected_output = reported_output or assistant_model.MAX_OUTPUT_TOKENS
+    assert service._usage_view("alice")["used"] == 300 + expected_output
+    assert service._usage.reserved("alice") == 0
+
+
 async def test_credential_key_never_reaches_the_client_or_events(client, service):
     service.fake.reply = {"reply": "ok", "design": None}
     _turn, events = await finished_turn(client, service)

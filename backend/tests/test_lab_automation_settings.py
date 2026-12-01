@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -97,6 +98,21 @@ async def test_put_and_get_lab_automation_settings_encrypts_key_and_applies_live
     assert payload["assistant_api_key_configured"] is True
     assert payload["assistant_api_key_source"] == "vault"
     assert payload["assistant_api_key_hint"] == "sk-o…7766"
+    settings_data = (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert settings_data["assistant_model"] == "anthropic/claude-sonnet-4"
+    presets = {item["id"]: item for item in settings_data["assistant_providers"]}
+    assert {key: preset["default_model"] for key, preset in presets.items()} == {
+        "openrouter": "anthropic/claude-sonnet-5.5",
+        "anthropic": "claude-sonnet-5-5",
+        "openai": "gpt-6.2-sol",
+        "gemini": "gemini-4-hydrogen",
+        "meta": "muse-spark-1.3",
+        "ollama": "qwen3.5:9b",
+        "custom": "",
+    }
+    assert all(preset["suggested_models"][0] == preset["default_model"]
+               for key, preset in presets.items() if key != "custom")
+
     assert secret_api_key not in resp.text
 
     # system-settings.json must never contain the API key.
@@ -208,6 +224,75 @@ async def test_lab_automation_settings_rejects_invalid_inputs(admin_client):
 
 
 @pytest.mark.asyncio
+async def test_switching_provider_requires_a_key_for_the_new_origin(
+    admin_client, monkeypatch, _isolated_data_dir,
+):
+    monkeypatch.setenv("LAB_ASSISTANT_BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setattr("app.routers.system.audit_service.record", AsyncMock())
+    secret_vault.set_secret("lab_assistant_api_key", "example-original", _isolated_data_dir)
+    update = {"assistant_base_url": "https://api.meta.ai/v1", "assistant_model": "muse-spark-1.3"}
+    path = "/api/system/settings/lab-automation"
+
+    rejected = await admin_client.put(path, json=update)
+    assert rejected.status_code == 422
+    assert "API key for the new endpoint" in rejected.json()["message"]
+    assert get_settings().LAB_ASSISTANT_BASE_URL == "https://openrouter.ai/api/v1"
+    assert secret_vault.get_secret("lab_assistant_api_key", _isolated_data_dir) == "example-original"
+
+    accepted = await admin_client.put(path, json={**update, "assistant_api_key": "example-replacement"})
+    assert accepted.status_code == 200
+    assert get_settings().LAB_ASSISTANT_BASE_URL == update["assistant_base_url"]
+    assert secret_vault.get_secret("lab_assistant_api_key", _isolated_data_dir) == "example-replacement"
+
+
+@pytest.mark.asyncio
+async def test_a_cleared_vault_key_does_not_forward_an_environment_key_to_a_new_origin(
+    admin_client, monkeypatch,
+):
+    monkeypatch.setenv("LAB_ASSISTANT_BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setenv("LAB_ASSISTANT_API_KEY", "example-environment-key")
+    monkeypatch.setattr("app.routers.system.audit_service.record", AsyncMock())
+    probe = AsyncMock(return_value={"message": "probe"})
+    monkeypatch.setattr("app.routers.system.lab_assistant_model.test_provider_connection", probe)
+    path = "/api/system/settings/lab-automation"
+    changed = await admin_client.put(path, json={
+        "assistant_base_url": "https://api.meta.ai/v1",
+        "assistant_model": "muse-spark-1.3",
+        "assistant_api_key": "example-vault-key",
+    })
+    assert changed.status_code == 200
+
+    cleared = await admin_client.put(path, json={"clear_api_key": True})
+    assert cleared.json()["data"]["assistant_api_key_source"] == "none"
+    assert get_settings().LAB_ASSISTANT_API_KEY == ""
+    assert (await admin_client.post(f"{path}/test")).status_code == 200
+    assert probe.await_args.kwargs["api_key"] == ""
+
+
+@pytest.mark.asyncio
+async def test_provider_settings_write_failure_restores_the_original_key(
+    admin_client, monkeypatch, _isolated_data_dir,
+):
+    monkeypatch.setenv("LAB_ASSISTANT_BASE_URL", "https://openrouter.ai/api/v1")
+    secret_vault.set_secret("lab_assistant_api_key", "example-original", _isolated_data_dir)
+    replace = Path.replace
+
+    def fail_write(staged, target):
+        if target == _isolated_data_dir / "system-settings.json":
+            raise OSError("simulated write failure")
+        return replace(staged, target)
+
+    monkeypatch.setattr(Path, "replace", fail_write)
+    response = await admin_client.put("/api/system/settings/lab-automation", json={
+        "assistant_base_url": "https://api.meta.ai/v1",
+        "assistant_api_key": "example-replacement",
+    })
+    assert response.status_code == 500
+    assert get_settings().LAB_ASSISTANT_BASE_URL == "https://openrouter.ai/api/v1"
+    assert secret_vault.get_secret("lab_assistant_api_key", _isolated_data_dir) == "example-original"
+
+
+@pytest.mark.asyncio
 async def test_anthropic_native_streaming_and_connection_probe():
     captured_requests: list[httpx.Request] = []
 
@@ -242,7 +327,7 @@ async def test_anthropic_native_streaming_and_connection_probe():
     assert completion.completion_tokens == 9
     assert captured_requests[0].url == httpx.URL("https://api.anthropic.com/v1/messages")
     assert captured_requests[0].headers["x-api-key"] == "sk-ant-test-key"
-    assert captured_requests[0].headers["anthropic-version"] == "2023-06-01"
+    assert captured_requests[0].headers["anthropic-version"] == "2026-10-21"
     sent_body = json.loads(captured_requests[0].content)
     assert sent_body["system"] == "You are a lab assistant."
     assert sent_body["messages"] == [{"role": "user", "content": "Say hello."}]
@@ -312,6 +397,7 @@ def test_provider_preset_inference():
     assert lab_assistant_providers.infer_provider_id("https://api.anthropic.com/v1") == "anthropic"
     assert lab_assistant_providers.infer_provider_id("https://api.openai.com/v1") == "openai"
     assert lab_assistant_providers.infer_provider_id("https://generativelanguage.googleapis.com/v1beta/openai") == "gemini"
+    assert lab_assistant_providers.infer_provider_id("https://api.meta.ai/v1") == "meta"
     assert lab_assistant_providers.infer_provider_id("https://api.llama.com/compat/v1") == "meta"
     assert lab_assistant_providers.infer_provider_id("http://127.0.0.1:11434/v1") == "ollama"
     assert lab_assistant_providers.infer_provider_id("https://llm.internal.example/v1") == "custom"
