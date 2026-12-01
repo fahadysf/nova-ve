@@ -83,9 +83,9 @@ describe('Lab management page (#262, live)', () => {
     expect(screen.getByText('2 / 4')).toBeInTheDocument(); // nodes running KPI
     expect(screen.getByText('6.5 GB')).toBeInTheDocument(); // RAM KPI (6656 MB)
     expect(screen.getByText('idle-lab')).toBeInTheDocument();
-    expect(within(screen.getByTestId('labs-kpis')).getByText('2.5 GiB')).toBeInTheDocument();
-    expect(within(screen.getByTestId('labs-row-arc-lab.json')).getByText('2.0 GiB')).toBeInTheDocument();
-    expect(within(screen.getByTestId('labs-row-idle-lab.json')).getByText('512.0 MiB')).toBeInTheDocument();
+    expect(within(screen.getByTestId('labs-kpis')).getByText('2.5 GB')).toBeInTheDocument();
+    expect(within(screen.getByTestId('labs-row-arc-lab.json')).getByText('2.0 GB')).toBeInTheDocument();
+    expect(within(screen.getByTestId('labs-row-idle-lab.json')).getByText('512.0 MB')).toBeInTheDocument();
   });
 
   it('stop action posts to the manage endpoint after confirm', async () => {

@@ -162,7 +162,7 @@ describe('console window chrome (#513)', () => {
     const stats = await screen.findByTestId('console-usage-stats', {}, { timeout: 3000 });
     expect(stats.textContent).toContain('21%');
     expect(stats.textContent).toContain('2.3 GB');
-    expect(stats.textContent).toContain('0.6 GB');
+    expect(stats.textContent).toContain('614.4 MB');
     // Icon + value pairs: three labelled readings.
     expect(stats.querySelectorAll('svg')).toHaveLength(3);
   });

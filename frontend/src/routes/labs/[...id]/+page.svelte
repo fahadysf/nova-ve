@@ -28,6 +28,7 @@
   } from 'lucide-svelte';
   import { authStore } from '$lib/stores/auth';
   import { apiGetData, apiRequest, ApiError } from '$lib/api';
+  import { formatDiskBytes } from '$lib/services/formatBytes';
   import { createLabRefreshQueue } from '$lib/services/labRefreshQueue';
   import { toastStore } from '$lib/stores/toasts';
   import { buildExternalConsoleUrl, externalConsoleStore } from '$lib/stores/externalConsole';
@@ -1793,7 +1794,7 @@
                       <MemoryStick class="h-3 w-3 text-violet-300" aria-hidden="true" />{fmtUsageGb(usage.ram)}
                     </span>
                     <span class="inline-flex items-center gap-1" title="Disk usage (last-polled footprint)">
-                      <HardDrive class="h-3 w-3 text-amber-300" aria-hidden="true" />{fmtUsageGb(usage.disk)}
+                      <HardDrive class="h-3 w-3 text-amber-300" aria-hidden="true" />{formatDiskBytes(usage.disk)}
                     </span>
                   </span>
                 {/if}
@@ -1989,7 +1990,7 @@
                         <MemoryStick class="h-3 w-3 text-violet-300" aria-hidden="true" />{fmtUsageGb(usage.ram)}
                       </span>
                       <span class="inline-flex items-center gap-1" title="Disk usage (last-polled footprint)">
-                        <HardDrive class="h-3 w-3 text-amber-300" aria-hidden="true" />{fmtUsageGb(usage.disk)}
+                        <HardDrive class="h-3 w-3 text-amber-300" aria-hidden="true" />{formatDiskBytes(usage.disk)}
                       </span>
                     </span>
                   {/if}

@@ -43,6 +43,14 @@ function listing() {
         resources: { cpu_usage: 275, ram_usage: 6 * GB, disk_usage: 11.5 * GB }
       },
       {
+        file: 'small.json',
+        path: '/small.json',
+        mtime: '30 Nov 2026 07:30',
+        owner: 'admin',
+        nodes_running: 1,
+        resources: { cpu_usage: 5, ram_usage: 128 * 1024 ** 2, disk_usage: 256 * 1024 }
+      },
+      {
         file: 'idle.json',
         path: '/idle.json',
         mtime: '30 Nov 2026 07:00',
@@ -77,6 +85,9 @@ describe('labs folder view resources column (#477)', () => {
     expect(busy).toHaveTextContent('275%');
     expect(busy).toHaveTextContent('6.0 GB');
     expect(busy).toHaveTextContent('11.5 GB');
+
+    const small = await screen.findByTestId('lab-row-small.json');
+    expect(small).toHaveTextContent('256.0 KB');
   });
 
   it('renders an em-dash for labs without running nodes', async () => {

@@ -81,6 +81,7 @@ describe('Running nodes page (#263, live)', () => {
     expect(screen.getByText('arc-lab')).toBeInTheDocument();
     expect(screen.getByText('2.5 GB')).toBeInTheDocument(); // RAM allocated KPI
     expect(screen.getByText('21%')).toBeInTheDocument(); // CPU usage cell
+    expect(screen.getByText('1.0 GB')).toBeInTheDocument(); // Disk usage auto-formatted
   });
 
   it('stop action calls the labs stop endpoint after confirm', async () => {

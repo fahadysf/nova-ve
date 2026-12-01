@@ -17,6 +17,7 @@
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
   import { apiRequest } from '$lib/api';
   import { toastStore } from '$lib/stores/toasts';
+  import { formatDiskBytes } from '$lib/services/formatBytes';
   import { clusterEnabledStore, hostNameFor, hostNamesStore, primeHostNames } from '$lib/services/cluster';
 
   interface ManagedNode {
@@ -308,7 +309,7 @@
                   {/if}
                 </td>
                 <td class="px-3 py-3 text-[12px] text-gray-300">
-                  {node.disk_usage ? `${(node.disk_usage / 1024 ** 3).toFixed(2)} GB` : '\u2014'}
+                  {node.disk_usage ? formatDiskBytes(node.disk_usage) : '\u2014'}
                 </td>
                 <td class="px-5 py-3 text-right">
                   <span class="inline-flex justify-end gap-1.5">
