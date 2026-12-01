@@ -339,6 +339,7 @@ class RecordingSession:
             shell=self._shell,
             term="xterm",
             force_binary=True,
+            encoding_errors="replace",
         )
         self.listen_port = self._server.sockets[0].getsockname()[1]
         self._pending_task = asyncio.create_task(self._expire_if_unattached())
@@ -550,10 +551,11 @@ class RecordingSession:
         try:
             done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
-                if task.exception() is not None:
-                    _logger.exception("relay pump failed")
-                else:
-                    _logger.warning("relay pump ended: %s", task)
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    _logger.warning("relay %s: pump failed", self.session_id, exc_info=exc)
         finally:
             for task in pumps:
                 if not task.done():
@@ -571,9 +573,12 @@ class RecordingSession:
         while not self._closed:
             data = await up_reader.read(4096)
             if not data:
-                _logger.warning("relay %s: output EOF from upstream", self.session_id)
-                return
-            _logger.warning("relay %s: out %d chars mindog %r", self.session_id, len(data), data[:20])
+                # #544: TelnetReaderUnicode.read() returns "" without EOF when
+                # a TCP segment ends on an incomplete multi-byte UTF-8 sequence
+                # (the leading byte(s) are buffered in its IncrementalDecoder).
+                if up_reader.at_eof():
+                    return
+                continue
             self._observe_output(data)
             self._record("o", data)
             # #429 — the snippet run owning this console observes the stream
@@ -582,16 +587,15 @@ class RecordingSession:
                 self._output_tap(data)
             down_writer.write(data)
             await down_writer.drain()
-            _logger.warning("relay %s: out delivered", self.session_id)
 
     async def _pump_input(self, down_reader, up_writer) -> None:
-        _logger.warning("relay %s: input pump started", self.session_id)
         while not self._closed:
             data = await down_reader.read(1024)
             if not data:
-                _logger.warning("relay %s: input EOF from downstream", self.session_id)
-                return
-            _logger.warning("relay %s: in %d chars %r", self.session_id, len(data), data[:20])
+                # #544: same split-UTF-8 guard for downstream input.
+                if down_reader.at_eof():
+                    return
+                continue
             # #429 — while a snippet run owns this console, keystrokes from the
             # browser are dropped: not forwarded, not buffered, not recorded.
             # The lease is physical: another relay to the same console drops
