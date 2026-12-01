@@ -29,13 +29,25 @@ def guacamole_deploy(tmp_path):
 import os
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
 state = Path(os.environ["GUAC_FIXTURE_STATE"])
 war = state / "fixture.war"
-if args[0] == "compose" and "ps" in args:
+fonts = state / "fonts"
+font_target = "/usr/local/share/fonts/nova-ve"
+if args[0] == "cp" and args[2] == f"guacd:{font_target}/":
+    # docker cp keeps source modes: model a checkout made under umask 077.
+    shutil.copytree(args[1], fonts, dirs_exist_ok=True)
+    for path in fonts.iterdir():
+        path.chmod(0o600)
+    fonts.chmod(0o700)
+elif args[0] == "exec" and "chmod" in args and args[-1] == font_target:
+    assert args[1:4] == ["-u", "0", "guacd"]
+    subprocess.run([*args[4:-1], str(fonts)], check=True)
+elif args[0] == "compose" and "ps" in args:
     print(args[-1])
 elif args[0] == "compose" and "port" in args:
     print(os.environ["GUAC_FIXTURE_PUBLISHED"])
@@ -103,6 +115,16 @@ def test_already_patched_unreadable_war_is_repaired(guacamole_deploy):
     assert result.returncode == 0, result.stderr
     assert war.stat().st_mode & 0o777 == 0o644
     assert (state / "restart").exists()
+
+
+def test_guacd_fonts_are_readable_after_restrictive_umask_checkout(guacamole_deploy):
+    result, state, _ = guacamole_deploy()
+    assert result.returncode == 0, result.stderr
+    fonts = state / "fonts"
+    assert fonts.stat().st_mode & 0o777 == 0o755
+    files = list(fonts.iterdir())
+    assert any(path.suffix == ".ttf" for path in files)
+    assert {path.stat().st_mode & 0o777 for path in files} == {0o644}
 
 
 def test_guacamole_readiness_failure_is_reported(guacamole_deploy):
