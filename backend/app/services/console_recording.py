@@ -552,6 +552,8 @@ class RecordingSession:
             for task in done:
                 if task.exception() is not None:
                     _logger.exception("relay pump failed")
+                else:
+                    _logger.warning("relay pump ended: %s", task)
         finally:
             for task in pumps:
                 if not task.done():
