@@ -155,6 +155,7 @@ describe('lab editor controls', () => {
   });
 
   it.each(['tabbed', 'floating'])(
+    // #513 — open consoles stay visible in zen mode; only the chrome hides.
     'Zen mode hides the chrome and preserves the canvas and %s console',
     async (consoleMode) => {
       document.cookie = `novaVeConsoleMode=${consoleMode}; path=/`;
@@ -186,15 +187,16 @@ describe('lab editor controls', () => {
       expect(toggle).toHaveAttribute('aria-expanded', 'false');
       expect(header).not.toBeVisible();
       expect(panel).not.toBeVisible();
-      expect(dialog).not.toBeVisible();
-      expect(dialog?.inert).toBe(true);
+      // #513 — the console stays open and interactive while zen hides the bar.
+      expect(dialog).toBeVisible();
+      expect(dialog).not.toHaveAttribute('inert');
       expect(iframe).toBeInTheDocument();
       expect(screen.getByTestId('topology-canvas-stub')).toBe(canvas);
       expect(canvas).toHaveAttribute('data-zen-mode', 'true');
 
       await fireEvent.click(screen.getByTestId('canvas-console-button'));
       expect(dialog).toBeVisible();
-      expect(dialog?.inert).toBe(false);
+      expect(dialog).not.toHaveAttribute('inert');
       expect(screen.getByTitle('Guacamole console for router-1')).toBe(iframe);
       expect(header).not.toBeVisible();
 
@@ -206,7 +208,7 @@ describe('lab editor controls', () => {
       expect(header).toBeVisible();
       expect(panel).toBeVisible();
       expect(dialog).toBeVisible();
-      expect(dialog?.inert).toBe(false);
+      expect(dialog).not.toHaveAttribute('inert');
       expect(screen.getByTitle('Guacamole console for router-1')).toBe(iframe);
       expect(iframe).toHaveAttribute('src', originalSrc);
       expect(screen.getByTestId('topology-canvas-stub')).toBe(canvas);

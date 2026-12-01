@@ -16,8 +16,10 @@
     ChevronsRight,
     Cpu,
     ExternalLink,
+    HardDrive,
     History,
     ListVideo,
+    MemoryStick,
     Monitor,
     Network as NetworkIcon,
     RefreshCw,
@@ -74,8 +76,6 @@
   // …and the console tab the snippet runner is open on. Keyed by tab so the
   // runner always follows that tab's current console attachment.
   let snippetRunnerTabId: number | null = null;
-  let showConsolesInZen = false;
-  $: hideConsoles = zenMode && !showConsolesInZen;
   type ConsoleBounds = { x: number; y: number; width: number; height: number };
   type FloatingWindowState = ConsoleBounds & {
     maximized: boolean;
@@ -237,7 +237,6 @@
   }
 
   function handleConsoleRestore(tabId: number) {
-    showConsolesInZen = zenMode;
     if (tabId === TABBED_WORKSPACE_BAR_ID) {
       if (consoleWorkspace?.minimized) toggleConsoleMinimize();
       focusConsoleWorkspace();
@@ -255,7 +254,6 @@
     closeFloatingWindow(tabId);
   }
   function handleConsoleMaximizeFromBar(tabId: number) {
-    showConsolesInZen = zenMode;
     if (tabId === TABBED_WORKSPACE_BAR_ID) {
       if (!consoleWorkspace) return;
       if (consoleWorkspace.minimized) toggleConsoleMinimize();
@@ -316,6 +314,7 @@
   onDestroy(() => {
     routeEpoch += 1;
     labRefreshQueue?.close();
+    if (usagePollTimer !== undefined) clearInterval(usagePollTimer);
     reportOpenConsolesClosed();
   });
 
@@ -351,7 +350,8 @@
   }
 
   function toggleZenMode(event: MouseEvent & { currentTarget: HTMLButtonElement }) {
-    showConsolesInZen = false;
+    // #513: open console windows stay visible in zen mode — collapsing the
+    // top bar must not hide them.
     zenMode = !zenMode;
     event.currentTarget.focus();
   }
@@ -642,25 +642,30 @@
   function maximizedConsoleBounds(): ConsoleBounds {
     const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440;
     const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 900;
+    // #513 — maximizing takes the whole window, top bar (or zen-mode
+    // annotation area) included; only a thin uniform margin remains.
+    const margin = 8;
     return {
-      x: 24,
-      y: 72,
-      width: Math.max(CONSOLE_MIN_WIDTH, viewportWidth - 48),
-      height: Math.max(CONSOLE_MIN_HEIGHT, viewportHeight - 96)
+      x: margin,
+      y: margin,
+      width: Math.max(CONSOLE_MIN_WIDTH, viewportWidth - margin * 2),
+      height: Math.max(CONSOLE_MIN_HEIGHT, viewportHeight - margin * 2)
     };
   }
 
   function clampConsoleBounds(bounds: ConsoleBounds): ConsoleBounds {
     const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440;
     const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 900;
-    const width = Math.min(Math.max(CONSOLE_MIN_WIDTH, bounds.width), Math.max(CONSOLE_MIN_WIDTH, viewportWidth - 32));
-    const height = Math.min(Math.max(CONSOLE_MIN_HEIGHT, bounds.height), Math.max(CONSOLE_MIN_HEIGHT, viewportHeight - 96));
+    // #513 — windows may be dragged/sized over the top bar, so the vertical
+    // clamp is the viewport itself, not the area below it.
+    const width = Math.min(Math.max(CONSOLE_MIN_WIDTH, bounds.width), Math.max(CONSOLE_MIN_WIDTH, viewportWidth - 16));
+    const height = Math.min(Math.max(CONSOLE_MIN_HEIGHT, bounds.height), Math.max(CONSOLE_MIN_HEIGHT, viewportHeight - 16));
 
     return {
       width,
       height,
-      x: Math.min(Math.max(16, bounds.x), Math.max(16, viewportWidth - width - 16)),
-      y: Math.min(Math.max(56, bounds.y), Math.max(56, viewportHeight - height - 16))
+      x: Math.min(Math.max(8, bounds.x), Math.max(8, viewportWidth - width - 8)),
+      y: Math.min(Math.max(8, bounds.y), Math.max(8, viewportHeight - height - 8))
     };
   }
 
@@ -761,8 +766,6 @@
   }
 
   function focusGuacamoleWindow(tabId?: number, attempts = 4) {
-    if (hideConsoles) return;
-
     const iframe = consoleIframe(tabId);
     if (!iframe) {
       if (attempts > 0) {
@@ -787,6 +790,47 @@
 
   function focusConsoleWorkspace() {
     setTimeout(() => focusGuacamoleWindow(activeConsoleTabState?.id), 0);
+  }
+
+  // #513 — the console titlebar shows the displayed node's last-polled
+  // cpu/ram/disk. The lab nodes listing serves the #468/#477 poller's
+  // cache; a light 5s poll runs only while a console window is open and
+  // the page is visible. Best-effort: no data means the stats stay hidden.
+  let usageByNode: Record<number, { cpu: number; ram: number; disk: number }> = {};
+  let usagePollTimer: ReturnType<typeof setInterval> | undefined;
+
+  async function pollNodeUsage() {
+    // Skip only genuinely hidden tabs; jsdom reports 'prerender', which is
+    // why this checks visibilityState instead of document.hidden.
+    if (!consoleWorkspace?.tabs.length || typeof document === 'undefined' || document.visibilityState === 'hidden') return;
+    try {
+      const nodes = await apiGetData<Record<string, NodeData>>(`/labs/${labId}/nodes`);
+      const next: typeof usageByNode = {};
+      for (const [key, node] of Object.entries(nodes)) {
+        next[Number(key)] = {
+          cpu: Number(node.cpu_usage ?? 0),
+          ram: Number(node.ram_usage ?? 0),
+          disk: Number(node.disk_usage ?? 0)
+        };
+      }
+      usageByNode = next;
+    } catch {
+      // The next cycle retries; the titlebar simply omits stats meanwhile.
+    }
+  }
+
+  $: {
+    if (consoleWorkspace?.tabs.length && usagePollTimer === undefined) {
+      void pollNodeUsage();
+      usagePollTimer = setInterval(() => void pollNodeUsage(), 5000);
+    } else if (!consoleWorkspace?.tabs.length && usagePollTimer !== undefined) {
+      clearInterval(usagePollTimer);
+      usagePollTimer = undefined;
+    }
+  }
+
+  function fmtUsageGb(bytes: number): string {
+    return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
   }
 
   function buildConsoleWorkspace(existingWorkspace?: ConsoleWorkspaceState): ConsoleWorkspaceState {
@@ -886,7 +930,8 @@
       tabId,
       tab.floating.maximized
         ? defaultFloatingWindowBounds(tab.floating.openingOffset)
-        : { ...floatingConsoleArea(), maximized: true, minimized: false }
+        : // #513 — floating maximize covers the whole window as well.
+          { ...maximizedConsoleBounds(), maximized: true, minimized: false }
     );
   }
 
@@ -996,7 +1041,6 @@
       // External launch failed — fall through to the embedded console.
     }
 
-    showConsolesInZen = zenMode;
     const existingTab = consoleWorkspace?.tabs.find(
       (tab) => tab.nodeId === node.id && (tab.mode ?? 'primary') === mode
     );
@@ -1312,11 +1356,14 @@
     const area = floatingConsoleArea();
     consoleWorkspace = {
       ...consoleWorkspace,
+      // #513 — a maximized window keeps covering the full viewport as it
+      // resizes; normal windows stay inside the floating area.
+      ...(consoleWorkspace.mode === 'tabbed' && consoleWorkspace.maximized ? maximizedConsoleBounds() : {}),
       tabs: consoleWorkspace.tabs.map((tab) => ({
         ...tab,
         floating: {
           ...tab.floating,
-          ...(tab.floating.maximized ? area : fitFloatingBounds(tab.floating, area))
+          ...(tab.floating.maximized ? maximizedConsoleBounds() : fitFloatingBounds(tab.floating, area))
         }
       }))
     };
@@ -1661,8 +1708,6 @@
           aria-label="Console workspace"
           class="pointer-events-auto fixed overflow-hidden rounded-2xl border border-gray-700 bg-gray-900/95 shadow-2xl"
           style={`left: ${consoleWorkspace.x}px; top: ${consoleWorkspace.y}px; width: ${consoleWorkspace.width}px; height: ${consoleWorkspace.height}px; z-index: 50; display: ${consoleWorkspace.minimized ? 'none' : 'flex'};`}
-          style:visibility={hideConsoles ? 'hidden' : null}
-          inert={hideConsoles}
           on:pointerdown={focusConsoleWorkspace}
         >
           <div class="flex h-full w-full flex-col">
@@ -1700,6 +1745,26 @@
                 </div>
               </div>
               <div class="flex items-center gap-2">
+                <!-- #513 — the displayed node's last-polled usage, kept
+                     compact for the thin bar. usageByNode is read directly so
+                     the block re-renders when a poll lands. -->
+                {#if activeConsoleTabState && usageByNode[activeConsoleTabState.nodeId]}
+                  {@const usage = usageByNode[activeConsoleTabState.nodeId]}
+                  <span
+                    class="mr-1 flex items-center gap-2 text-[10px] leading-none text-gray-400"
+                    data-testid="console-usage-stats"
+                  >
+                    <span class="inline-flex items-center gap-1" title="CPU usage (polled every few seconds)">
+                      <Cpu class="h-3 w-3 text-sky-300" aria-hidden="true" />{usage.cpu}%
+                    </span>
+                    <span class="inline-flex items-center gap-1" title="Memory usage (last-polled RSS)">
+                      <MemoryStick class="h-3 w-3 text-violet-300" aria-hidden="true" />{fmtUsageGb(usage.ram)}
+                    </span>
+                    <span class="inline-flex items-center gap-1" title="Disk usage (last-polled footprint)">
+                      <HardDrive class="h-3 w-3 text-amber-300" aria-hidden="true" />{fmtUsageGb(usage.disk)}
+                    </span>
+                  </span>
+                {/if}
                 {#if activeConsoleTabState && isRecordedTab(activeConsoleTabState)}
                   <RecordButton
                     recording={!!recordingStates[activeConsoleTabState.id]}
@@ -1827,8 +1892,6 @@
             aria-label={`Console window for ${tab.nodeName}`}
             class="pointer-events-auto fixed overflow-hidden rounded-2xl border border-gray-700 bg-gray-900/95 shadow-2xl"
             style={`left: ${tab.floating.x}px; top: ${tab.floating.y}px; width: ${tab.floating.width}px; height: ${tab.floating.height}px; z-index: ${zIndex}; display: ${tab.floating.minimized ? 'none' : 'flex'};`}
-            style:visibility={hideConsoles ? 'hidden' : null}
-            inert={hideConsoles}
             on:pointerdown={() => {
               bringFloatingWindowToFront(tab.id);
               setTimeout(() => focusGuacamoleWindow(tab.id), 0);
@@ -1871,6 +1934,24 @@
                   </div>
                 </div>
                 <div class="flex shrink-0 items-center gap-2">
+                  <!-- #513 — same compact usage readout as the tabbed bar. -->
+                  {#if usageByNode[tab.nodeId]}
+                    {@const usage = usageByNode[tab.nodeId]}
+                    <span
+                      class="mr-1 flex items-center gap-2 text-[10px] leading-none text-gray-400"
+                      data-testid="console-usage-stats"
+                    >
+                      <span class="inline-flex items-center gap-1" title="CPU usage (polled every few seconds)">
+                        <Cpu class="h-3 w-3 text-sky-300" aria-hidden="true" />{usage.cpu}%
+                      </span>
+                      <span class="inline-flex items-center gap-1" title="Memory usage (last-polled RSS)">
+                        <MemoryStick class="h-3 w-3 text-violet-300" aria-hidden="true" />{fmtUsageGb(usage.ram)}
+                      </span>
+                      <span class="inline-flex items-center gap-1" title="Disk usage (last-polled footprint)">
+                        <HardDrive class="h-3 w-3 text-amber-300" aria-hidden="true" />{fmtUsageGb(usage.disk)}
+                      </span>
+                    </span>
+                  {/if}
                   {#if isRecordedTab(tab)}
                     <RecordButton
                       recording={!!recordingStates[tab.id]}

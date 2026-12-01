@@ -906,6 +906,8 @@ export interface NodeData {
   url?: string;
   cpu_usage?: number;
   ram_usage?: number;
+  /** #477 — whole-node footprint in bytes, from the poller's disk scan. */
+  disk_usage?: number;
   extras?: Record<string, unknown>;
   /** Optional runtime/template capabilities echoed by newer backend responses. */
   capabilities?: TemplateCapabilities;
