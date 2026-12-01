@@ -31,12 +31,20 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-describe('Login page theme toggle (#430)', () => {
-  it('offers the appearance slider in the top-right corner before signing in', async () => {
+describe('Login page theme toggle (#430, #515)', () => {
+  it('offers the appearance slider under the Login button before signing in', async () => {
     render(LoginPage);
 
     const holder = screen.getByTestId('login-theme-toggle');
     expect(holder).toContainElement(screen.getByTestId('theme-toggle'));
+    // #515 — the toggle moved from the page corner into the form box,
+    // sitting after the Login submit button.
+    const form = holder.closest('form');
+    expect(form).not.toBeNull();
+    const button = form!.querySelector('button[type="submit"]');
+    expect(button).not.toBeNull();
+    expect(form!.contains(button as Element)).toBe(true);
+    expect(button!.compareDocumentPosition(holder) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     await fireEvent.click(screen.getByTestId('theme-toggle'));
     expect(get(appearance).activeThemeId).toBe('light');

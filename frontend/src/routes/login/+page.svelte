@@ -30,26 +30,24 @@
 </script>
 
 <div class="relative flex flex-1 items-center justify-center bg-gray-900 px-4 py-10">
-  <!-- #430: quick appearance switch, usable before signing in. -->
-  <div class="absolute right-4 top-4 z-10" data-testid="login-theme-toggle">
-    <ThemeToggle />
-  </div>
-  <div class="w-full max-w-sm rounded-xl border border-gray-700 bg-gray-800 px-8 py-8 shadow-2xl shadow-black/30">
+  <div class="w-full max-w-sm rounded-xl border border-gray-700 bg-gray-800 px-8 py-6 shadow-2xl shadow-black/30">
     <div class="text-center">
+      <!-- #515 — slightly larger brand mark + wordmark inside the same box:
+           the form paddings below absorb the extra rows. -->
       <div class="flex items-center justify-center gap-3">
-        <div class="flex h-11 w-11 items-center justify-center rounded-2xl border border-gray-700 bg-gray-950/90 shadow-lg shadow-black/20">
+        <div class="flex h-12 w-12 items-center justify-center rounded-2xl border border-gray-700 bg-gray-950/90 shadow-lg shadow-black/20">
           <BrandMark />
         </div>
-        <h1 class="text-[31px] font-bold leading-none text-gray-100" style="font-family: var(--font-sans); letter-spacing: -0.02em;">
+        <h1 class="text-[34px] font-bold leading-none text-gray-100" style="font-family: var(--font-sans); letter-spacing: -0.02em;">
           nova<span class="text-blue-500">-</span>ve
         </h1>
       </div>
-      <p class="mt-3 text-sm text-gray-400">
+      <p class="mt-2 text-sm text-gray-400">
         Sign in to manage labs, launch nodes, and open console sessions.
       </p>
     </div>
 
-    <form on:submit|preventDefault={handleLogin} class="mt-8 space-y-4">
+    <form on:submit|preventDefault={handleLogin} class="mt-6 space-y-4">
       <div>
         <label for="username" class="mb-1 block text-[13px] text-gray-400">Username</label>
         <input
@@ -84,6 +82,12 @@
       >
         Login
       </button>
+
+      <!-- #515 — the appearance switch lives under the Login button now,
+           centered, using the slack this box already had. -->
+      <div class="flex justify-center pt-1" data-testid="login-theme-toggle">
+        <ThemeToggle />
+      </div>
     </form>
   </div>
 </div>
