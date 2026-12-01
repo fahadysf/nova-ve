@@ -44,4 +44,23 @@ describe('DeleteConfirmDialog (#338)', () => {
     expect(cancelButton.className).toContain('border-gray-700');
     expect(cancelButton.className).toContain('text-gray-300');
   });
+
+  it('renders an item list only when items are provided (#527)', () => {
+    const { unmount } = render(DeleteConfirmDialogHarness);
+    expect(screen.queryByTestId('node-delete-confirm-items')).toBeNull();
+    unmount();
+
+    render(DeleteConfirmDialogHarness, {
+      props: {
+        title: 'Delete 2 nodes?',
+        message: 'Their disks and data will be deleted immediately and may not be recoverable.',
+        items: ['r1', 'r2'],
+        confirmLabel: 'Delete 2 nodes'
+      }
+    });
+
+    const list = screen.getByTestId('node-delete-confirm-items');
+    expect(list.textContent).toContain('r1');
+    expect(list.textContent).toContain('r2');
+  });
 });

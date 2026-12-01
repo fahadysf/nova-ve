@@ -15,9 +15,27 @@
       const { type, detail } = (event as CustomEvent<{ type: string; detail: unknown }>).detail;
       dispatch(type, detail);
     };
+    const beforeDeleteHandler = async (event: Event) => {
+      const { nodes = [], edges = [], onResult } = (
+        event as CustomEvent<{
+          nodes?: unknown[];
+          edges?: unknown[];
+          onResult?: (result: unknown) => void;
+        }>
+      ).detail;
+      const fn = rest.onbeforedelete as
+        | ((params: { nodes: unknown[]; edges: unknown[] }) => Promise<unknown> | unknown)
+        | undefined;
+      const result = fn ? await fn({ nodes, edges }) : true;
+      onResult?.(result);
+    };
     node.addEventListener('mock-flow-event', handler);
+    node.addEventListener('mock-before-delete', beforeDeleteHandler);
     return {
-      destroy: () => node.removeEventListener('mock-flow-event', handler),
+      destroy: () => {
+        node.removeEventListener('mock-flow-event', handler);
+        node.removeEventListener('mock-before-delete', beforeDeleteHandler);
+      },
     };
   }
 
