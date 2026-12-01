@@ -571,7 +571,9 @@ class RecordingSession:
         while not self._closed:
             data = await up_reader.read(4096)
             if not data:
+                _logger.warning("relay %s: output EOF from upstream", self.session_id)
                 return
+            _logger.warning("relay %s: out %d chars mindog %r", self.session_id, len(data), data[:20])
             self._observe_output(data)
             self._record("o", data)
             # #429 — the snippet run owning this console observes the stream
@@ -580,12 +582,16 @@ class RecordingSession:
                 self._output_tap(data)
             down_writer.write(data)
             await down_writer.drain()
+            _logger.warning("relay %s: out delivered", self.session_id)
 
     async def _pump_input(self, down_reader, up_writer) -> None:
+        _logger.warning("relay %s: input pump started", self.session_id)
         while not self._closed:
             data = await down_reader.read(1024)
             if not data:
+                _logger.warning("relay %s: input EOF from downstream", self.session_id)
                 return
+            _logger.warning("relay %s: in %d chars %r", self.session_id, len(data), data[:20])
             # #429 — while a snippet run owns this console, keystrokes from the
             # browser are dropped: not forwarded, not buffered, not recorded.
             # The lease is physical: another relay to the same console drops
