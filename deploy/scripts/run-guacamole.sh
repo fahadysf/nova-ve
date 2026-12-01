@@ -152,6 +152,8 @@ install_guacd_fonts() {
 
   docker exec -u 0 "${container_id}" sh -lc "mkdir -p '${target_dir}'"
   docker cp "${GUAC_FONT_DIR}/." "${container_id}:${target_dir}/"
+  # docker cp preserves the local file mode. guacd runs without root.
+  docker exec -u 0 "${container_id}" chmod -R u=rwX,go=rX "${target_dir}"
   docker exec -u 0 "${container_id}" sh -lc "fc-cache -f '${target_dir}' >/dev/null 2>&1 || fc-cache -f >/dev/null 2>&1"
 }
 
