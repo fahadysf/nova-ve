@@ -460,8 +460,8 @@
       }
     | null = null;
   let portMenuTarget: ConnectionPointTarget | null = null;
-  /** Node awaiting delete confirmation (#338); no DELETE is sent until confirmed. */
-  let nodeDeleteConfirm: { id: number; name: string } | null = null;
+  /** Nodes awaiting delete confirmation (#338, #527); no DELETE is sent until confirmed. */
+  let nodeDeleteConfirm: Array<{ id: number; name: string }> | null = null;
   let nodeDeleteBusy = false;
 
   // #268 — the node the context menu currently targets. The Console entry
@@ -1980,7 +1980,7 @@
 
     if (action === 'delete') {
       // #338: confirm first — the backend deletes disks/data immediately.
-      nodeDeleteConfirm = { id: decoded.id, name: node.name || `node ${decoded.id}` };
+      nodeDeleteConfirm = [{ id: decoded.id, name: node.name || `node ${decoded.id}` }];
       return;
     }
 
@@ -1997,25 +1997,110 @@
     await runNodeLifecycle(action, node);
   }
 
-  async function confirmNodeDelete() {
-    if (!nodeDeleteConfirm || nodeDeleteBusy) return;
-    const nodeId = nodeDeleteConfirm.id;
-    nodeDeleteBusy = true;
-    try {
-      const response = await apiRequest(`/labs/${labId}/nodes/${nodeId}`, { method: 'DELETE' });
-      if (!adoptRevision(response)) return;
-      const nextNodes = { ...$labState.nodes };
-      delete nextNodes[String(nodeId)];
-      labState.setNodes(nextNodes);
-      labState.setTopology(
-        $labState.topology.filter(
-          (link) => link.source !== `node${nodeId}` && link.destination !== `node${nodeId}`
-        )
+  /**
+   * Intercept SvelteFlow's Backspace deletion (#527) so selected nodes are
+   * never silently removed from the canvas store without confirmation and
+   * real backend deletion. Always returns false so SvelteFlow leaves
+   * nodesStore/edgesStore untouched; actual removal happens in
+   * confirmNodeDelete() after the user confirms.
+   */
+  async function handleBeforeDelete({ nodes }: { nodes: Node[]; edges: Edge[] }): Promise<boolean> {
+    if (
+      canvasLocked ||
+      zenMode ||
+      nodeDeleteBusy ||
+      nodeDeleteConfirm ||
+      nodeModalOpen ||
+      networkModalOpen ||
+      (typeof document !== 'undefined' &&
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null)
+    ) {
+      return false;
+    }
+
+    const seen = new Set<number>();
+    const targets: Array<{ id: number; name: string }> = [];
+    for (const flowNode of nodes) {
+      const decoded = decodeId(flowNode.id);
+      if (!decoded || decoded.type !== 'node' || seen.has(decoded.id)) continue;
+      const labNode = $labState.nodes[String(decoded.id)];
+      if (!labNode) continue;
+      seen.add(decoded.id);
+      targets.push({ id: decoded.id, name: labNode.name || `node ${decoded.id}` });
+    }
+
+    if (targets.length > 0) {
+      targets.sort(
+        (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || a.id - b.id
       );
-      recalculateNetworks();
-      publishFlowState();
-      dispatchCanvasChange('node-delete', { nodeId });
-      nodeDeleteConfirm = null;
+      closeMenu();
+      closeAddMenu();
+      nodeDeleteConfirm = targets;
+    }
+
+    return false;
+  }
+
+  async function confirmNodeDelete() {
+    if (!nodeDeleteConfirm || nodeDeleteConfirm.length === 0 || nodeDeleteBusy) return;
+    const targets = [...nodeDeleteConfirm];
+    nodeDeleteBusy = true;
+    const deletedIds: number[] = [];
+    const failedTargets: Array<{ id: number; name: string }> = [];
+    let staleRevision = false;
+    const isActiveLab = () => !canvasDestroyed && (!$labState.labId || $labState.labId === labId);
+    try {
+      for (const target of targets) {
+        if (!isActiveLab()) {
+          staleRevision = true;
+          break;
+        }
+        try {
+          const response = await apiRequest(`/labs/${labId}/nodes/${target.id}`, {
+            method: 'DELETE'
+          });
+          if (!adoptRevision(response)) {
+            staleRevision = true;
+            break;
+          }
+          deletedIds.push(target.id);
+        } catch {
+          failedTargets.push(target);
+        }
+      }
+
+      if (deletedIds.length > 0 && isActiveLab()) {
+        const deletedSet = new Set(deletedIds);
+        const deletedNodeRefs = new Set(deletedIds.map((id) => `node${id}`));
+        const nextNodes = { ...$labState.nodes };
+        for (const nodeId of deletedIds) {
+          delete nextNodes[String(nodeId)];
+        }
+        labState.setNodes(nextNodes);
+        labState.setTopology(
+          $labState.topology.filter(
+            (link) => !deletedNodeRefs.has(link.source) && !deletedNodeRefs.has(link.destination)
+          )
+        );
+        labState.setLinks(
+          $labState.links.filter(
+            (link) =>
+              (link.from?.node_id == null || !deletedSet.has(link.from.node_id)) &&
+              (link.to?.node_id == null || !deletedSet.has(link.to.node_id))
+          )
+        );
+        recalculateNetworks();
+        publishFlowState();
+        for (const nodeId of deletedIds) {
+          dispatchCanvasChange('node-delete', { nodeId });
+        }
+      }
+
+      if (staleRevision || failedTargets.length === 0) {
+        nodeDeleteConfirm = null;
+      } else {
+        nodeDeleteConfirm = failedTargets;
+      }
     } finally {
       nodeDeleteBusy = false;
     }
@@ -2894,6 +2979,8 @@
     zoomOnDoubleClick={!canvasLocked}
     zoomActivationKey={canvasLocked ? null : undefined}
     selectionOnDrag={!canvasLocked}
+    deleteKey={canvasLocked || zenMode ? null : 'Backspace'}
+    onbeforedelete={handleBeforeDelete}
     autoPanOnConnect={!canvasLocked}
     autoPanOnNodeDrag={!canvasLocked}
     {defaultEdgeOptions}
@@ -3714,11 +3801,18 @@
       on:cancel={handleLinkConfirmCancel}
     />
   </div>
-  {#if nodeDeleteConfirm}
+  {#if nodeDeleteConfirm && nodeDeleteConfirm.length > 0}
     <DeleteConfirmDialog
-      title={`Delete node "${nodeDeleteConfirm.name}"?`}
-      message="Its disks and data will be deleted immediately and may not be recoverable."
-      confirmLabel="Delete node"
+      title={nodeDeleteConfirm.length === 1
+        ? `Delete node "${nodeDeleteConfirm[0].name}"?`
+        : `Delete ${nodeDeleteConfirm.length} nodes?`}
+      message={nodeDeleteConfirm.length === 1
+        ? 'Its disks and data will be deleted immediately and may not be recoverable.'
+        : 'Their disks and data will be deleted immediately and may not be recoverable.'}
+      items={nodeDeleteConfirm.length > 1 ? nodeDeleteConfirm.map((target) => target.name) : []}
+      confirmLabel={nodeDeleteConfirm.length === 1
+        ? 'Delete node'
+        : `Delete ${nodeDeleteConfirm.length} nodes`}
       busy={nodeDeleteBusy}
       testId="node-delete-confirm"
       on:confirm={confirmNodeDelete}

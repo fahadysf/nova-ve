@@ -7,6 +7,7 @@
 
   export let title: string;
   export let message: string;
+  export let items: string[] = [];
   export let confirmLabel = 'Delete';
   export let busy = false;
   export let testId = 'delete-confirm';
@@ -48,6 +49,16 @@
   >
     <h2 id="{testId}-title" class="text-lg font-semibold text-gray-100">{title}</h2>
     <p id="{testId}-message" class="mt-2 text-sm text-gray-300">{message}</p>
+    {#if items.length > 0}
+      <ul
+        class="mt-3 max-h-40 space-y-1 overflow-y-auto rounded-lg border border-gray-700/80 bg-gray-950/60 px-3 py-2 text-xs text-gray-200"
+        data-testid="{testId}-items"
+      >
+        {#each items as item}
+          <li class="truncate" title={item}>{item}</li>
+        {/each}
+      </ul>
+    {/if}
     <div class="mt-5 flex justify-end gap-2">
       <button
         type="button"

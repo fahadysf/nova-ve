@@ -6,6 +6,8 @@
 
   export let title = 'Delete node "r1"?';
   export let message = 'Its disks and data will be deleted immediately and may not be recoverable.';
+  export let items: string[] = [];
+  export let confirmLabel = 'Delete node';
 
   let lastAction = 'none';
 
@@ -18,5 +20,5 @@
   }
 </script>
 
-<DeleteConfirmDialog {title} {message} confirmLabel="Delete node" testId="node-delete-confirm" on:confirm={handleConfirm} on:cancel={handleCancel} />
+<DeleteConfirmDialog {title} {message} {items} {confirmLabel} testId="node-delete-confirm" on:confirm={handleConfirm} on:cancel={handleCancel} />
 <output data-testid="last-action">{lastAction}</output>

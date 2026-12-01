@@ -2091,3 +2091,212 @@ describe('TopologyCanvas link inspector entry points (#473)', () => {
     expect(screen.queryByTestId('edge-menu-link-settings')).toBeNull();
   });
 });
+
+describe('Backspace multi-node deletion (#527)', () => {
+  async function triggerBeforeDelete(
+    nodes: Array<{ id: string }>,
+    edges: Array<{ id: string }> = []
+  ): Promise<unknown> {
+    const mock = screen.getByTestId('svelte-flow-mock');
+    return await new Promise((resolve) => {
+      mock.dispatchEvent(
+        new CustomEvent('mock-before-delete', {
+          detail: { nodes, edges, onResult: resolve }
+        })
+      );
+    });
+  }
+
+  const emptyCatalogResponse = {
+    data: {
+      templates: [],
+      icon_options: [],
+      create_fields: [],
+      edit_fields: [],
+      runtime_editability: { always: [], stopped_only: [], immutable: [] }
+    }
+  };
+
+  function seedMultiNodeLab() {
+    labState.setLabId('lab-527');
+    labState.setRevision(10);
+    labState.setNodes({
+      '1': { id: 1, name: 'r1', template: 'vyos', type: 'qemu', status: 0, left: 100, top: 100, interfaces: [] },
+      '2': { id: 2, name: 'r2', template: 'vyos', type: 'qemu', status: 0, left: 300, top: 100, interfaces: [] },
+      '3': { id: 3, name: 'sw1', template: 'iol', type: 'iol', status: 0, left: 200, top: 260, interfaces: [] }
+    });
+    labState.setNetworks({
+      '10': { id: 10, name: 'pnet0', type: 'bridge', left: 400, top: 200 }
+    });
+    labState.setTopology([
+      { source: 'node1', destination: 'node2', network_id: 10, source_label: 'eth0', destination_label: 'eth0' }
+    ]);
+    labState.setLinks([
+      { id: 'link-1', from: { node_id: 1, interface_index: 0 }, to: { network_id: 10 } },
+      { id: 'link-2', from: { node_id: 2, interface_index: 0 }, to: { network_id: 10 } },
+      { id: 'link-3', from: { node_id: 3, interface_index: 0 }, to: { network_id: 10 } }
+    ]);
+  }
+
+  it('intercepts Backspace for multiple selected nodes, shows count + names, and deletes via API only after confirm', async () => {
+    seedMultiNodeLab();
+    const deleteCalls: string[] = [];
+    let rev = 10;
+    vi.mocked(apiRequest).mockImplementation(async (path: string, init?: { method?: string }) => {
+      if (init?.method === 'DELETE') {
+        deleteCalls.push(path);
+        rev += 1;
+        return { revision: rev, data: {} } as never;
+      }
+      if (path.endsWith('/node-catalog')) {
+        return emptyCatalogResponse as never;
+      }
+      return { data: {} } as never;
+    });
+
+    render(TopologyCanvas, { props: { labId: 'lab-527' } });
+
+    // Select 2 nodes + a network + an edge (as a selection rectangle would).
+    const allowed = await triggerBeforeDelete(
+      [{ id: 'node2' }, { id: 'node1' }, { id: 'network10' }],
+      [{ id: 'edge-1' }]
+    );
+
+    // Must block SvelteFlow's frontend-only removal.
+    expect(allowed).toBe(false);
+    expect(deleteCalls).toEqual([]);
+
+    // Confirmation dialog shows count and sorted list of node names (excluding network).
+    const dialog = await screen.findByTestId('node-delete-confirm-dialog');
+    expect(within(dialog).getByText('Delete 2 nodes?')).toBeTruthy();
+    const list = within(dialog).getByTestId('node-delete-confirm-items');
+    const items = Array.from(list.querySelectorAll('li')).map((li) => li.textContent?.trim());
+    expect(items).toEqual(['r1', 'r2']);
+    expect(within(dialog).getByTestId('node-delete-confirm-confirm').textContent?.trim()).toBe(
+      'Delete 2 nodes'
+    );
+
+    // Pressing Backspace again while the dialog is already open is a no-op.
+    expect(await triggerBeforeDelete([{ id: 'node3' }])).toBe(false);
+    expect(within(dialog).getByText('Delete 2 nodes?')).toBeTruthy();
+
+    // Confirm triggers real backend DELETE calls and removes nodes + their links.
+    await fireEvent.click(within(dialog).getByTestId('node-delete-confirm-confirm'));
+    await waitFor(() => expect(screen.queryByTestId('node-delete-confirm-dialog')).toBeNull());
+
+    expect(deleteCalls).toEqual(['/labs/lab-527/nodes/1', '/labs/lab-527/nodes/2']);
+    expect(get(labState).revision).toBe(12);
+    expect(Object.keys(get(labState).nodes)).toEqual(['3']);
+    expect(get(labState).topology).toEqual([]);
+    expect(get(labState).links.map((link) => link.id)).toEqual(['link-3']);
+  });
+
+  it('canceling Backspace confirmation leaves nodes intact and sends no DELETE', async () => {
+    seedMultiNodeLab();
+    const deleteCalls: string[] = [];
+    vi.mocked(apiRequest).mockImplementation(async (path: string, init?: { method?: string }) => {
+      if (init?.method === 'DELETE') {
+        deleteCalls.push(path);
+      }
+      if (path.endsWith('/node-catalog')) {
+        return emptyCatalogResponse as never;
+      }
+      return { data: {} } as never;
+    });
+
+    render(TopologyCanvas, { props: { labId: 'lab-527' } });
+
+    const allowed = await triggerBeforeDelete([{ id: 'node1' }]);
+    expect(allowed).toBe(false);
+
+    const dialog = await screen.findByTestId('node-delete-confirm-dialog');
+    expect(within(dialog).getByText('Delete node "r1"?')).toBeTruthy();
+    expect(within(dialog).queryByTestId('node-delete-confirm-items')).toBeNull();
+
+    await fireEvent.click(within(dialog).getByTestId('node-delete-confirm-cancel'));
+    await waitFor(() => expect(screen.queryByTestId('node-delete-confirm-dialog')).toBeNull());
+
+    expect(deleteCalls).toEqual([]);
+    expect(Object.keys(get(labState).nodes)).toEqual(['1', '2', '3']);
+  });
+
+  it('retains failed nodes in state and dialog on partial multi-node delete failure', async () => {
+    seedMultiNodeLab();
+    vi.mocked(apiRequest).mockImplementation(async (path: string, init?: { method?: string }) => {
+      if (init?.method === 'DELETE') {
+        if (path.endsWith('/nodes/2')) {
+          throw new Error('node 2 busy');
+        }
+        return { revision: 11, data: {} } as never;
+      }
+      if (path.endsWith('/node-catalog')) {
+        return emptyCatalogResponse as never;
+      }
+      return { data: {} } as never;
+    });
+
+    render(TopologyCanvas, { props: { labId: 'lab-527' } });
+
+    await triggerBeforeDelete([{ id: 'node1' }, { id: 'node2' }]);
+    const dialog = await screen.findByTestId('node-delete-confirm-dialog');
+    await fireEvent.click(within(dialog).getByTestId('node-delete-confirm-confirm'));
+
+    // Node 1 was deleted; node 2 failed and remains in labState and dialog.
+    await waitFor(() => expect(Object.keys(get(labState).nodes)).toEqual(['2', '3']));
+    const retryDialog = await screen.findByTestId('node-delete-confirm-dialog');
+    expect(within(retryDialog).getByText('Delete node "r2"?')).toBeTruthy();
+  });
+
+  it('ignores Backspace when only networks/edges are selected or when canvas is locked/zen', async () => {
+    seedMultiNodeLab();
+    vi.mocked(apiRequest).mockImplementation(async (path: string) => {
+      if (path.endsWith('/node-catalog')) {
+        return emptyCatalogResponse as never;
+      }
+      return { data: {} } as never;
+    });
+    render(TopologyCanvas, { props: { labId: 'lab-527' } });
+    const flowMock = screen.getByTestId('svelte-flow-mock');
+    expect(flowMock.getAttribute('deletekey')).toBe('Backspace');
+
+    // Only network + edge selected -> returns false, no dialog.
+    expect(await triggerBeforeDelete([{ id: 'network10' }], [{ id: 'edge-1' }])).toBe(false);
+    expect(screen.queryByTestId('node-delete-confirm-dialog')).toBeNull();
+
+    // Locked canvas -> deleteKey disabled and onbeforedelete returns false without dialog.
+    await fireEvent.click(screen.getByLabelText('lock canvas'));
+    expect(flowMock.getAttribute('deletekey')).toBeNull();
+    expect(await triggerBeforeDelete([{ id: 'node1' }])).toBe(false);
+    expect(screen.queryByTestId('node-delete-confirm-dialog')).toBeNull();
+
+    // Zen mode -> deleteKey disabled and onbeforedelete returns false without dialog.
+    cleanup();
+    render(TopologyCanvas, { props: { labId: 'lab-527', zenMode: true } });
+    const zenFlowMock = screen.getByTestId('svelte-flow-mock');
+    expect(zenFlowMock.getAttribute('deletekey')).toBeNull();
+    expect(await triggerBeforeDelete([{ id: 'node1' }])).toBe(false);
+    expect(screen.queryByTestId('node-delete-confirm-dialog')).toBeNull();
+  });
+
+  it('ignores Backspace when another modal dialog is open', async () => {
+    seedMultiNodeLab();
+    vi.mocked(apiRequest).mockImplementation(async (path: string) => {
+      if (path.endsWith('/node-catalog')) {
+        return emptyCatalogResponse as never;
+      }
+      return { data: {} } as never;
+    });
+    render(TopologyCanvas, { props: { labId: 'lab-527' } });
+
+    const externalModal = document.createElement('div');
+    externalModal.setAttribute('role', 'dialog');
+    externalModal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(externalModal);
+    try {
+      expect(await triggerBeforeDelete([{ id: 'node1' }])).toBe(false);
+      expect(screen.queryByTestId('node-delete-confirm-dialog')).toBeNull();
+    } finally {
+      externalModal.remove();
+    }
+  });
+});
