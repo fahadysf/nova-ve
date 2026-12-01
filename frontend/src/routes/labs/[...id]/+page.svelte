@@ -46,8 +46,6 @@
   import SnippetRunner from '$lib/components/canvas/SnippetRunner.svelte';
   import SnippetRunsPanel from '$lib/components/canvas/SnippetRunsPanel.svelte';
   import InfoPanelStack from '$lib/components/canvas/InfoPanelStack.svelte';
-  // #515 — vertical light/dark pill docked to the canvas edge.
-  import ThemeToggle from '$lib/components/ThemeToggle.svelte';
   import { infoPanels } from '$lib/stores/infoPanels';
   import type {
     FolderListing,
@@ -1711,13 +1709,6 @@
             />
           {/if}
         </SvelteFlowProvider>
-        <!-- #515 — theme switch docked to the canvas' right edge. -->
-        <div
-          class="absolute right-2 top-1/2 z-30 -translate-y-1/2"
-          data-testid="canvas-theme-toggle"
-        >
-          <ThemeToggle orientation="vertical" />
-        </div>
       </div>
 
       {#if assistantOpen && assistantStatus?.enabled}

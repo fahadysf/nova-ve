@@ -52,6 +52,7 @@
   import { resolveNodeIcon } from '$lib/services/nodeIcons';
   import { nodeHostBadgeLabel, primeHostNames, snapshotHostNames } from '$lib/services/cluster';
   import { appearance, type SavedTheme } from '$lib/stores/appearance';
+  import ThemeToggle from '$lib/components/ThemeToggle.svelte';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
   import NetworkNode from '$lib/components/canvas/NetworkNode.svelte';
@@ -3303,50 +3304,59 @@
 
     <Panel position="bottom-left">
       <div class="flex items-end gap-3">
-        <div class="flex flex-col gap-1 rounded-2xl border border-gray-700 bg-gray-900/95 p-1 shadow-2xl shadow-black/30 backdrop-blur">
-          <button
-            type="button"
-            class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-            on:click={handleZoomIn}
-            title="zoom in"
-            aria-label="zoom in"
-            disabled={canvasLocked}
+        <div class="flex flex-col items-center gap-2">
+          <!-- #515 — vertical theme switcher right above zoom controls in matching pill format. -->
+          <div
+            class="flex flex-col rounded-2xl border border-gray-700 bg-gray-900/95 p-1 shadow-2xl shadow-black/30 backdrop-blur"
+            data-testid="canvas-theme-toggle"
           >
-            <ZoomIn class="h-5 w-5" />
-          </button>
-          <button
-            type="button"
-            class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-            on:click={handleZoomOut}
-            title="zoom out"
-            aria-label="zoom out"
-            disabled={canvasLocked}
-          >
-            <ZoomOut class="h-5 w-5" />
-          </button>
-          <button
-            type="button"
-            class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-            on:click={handleFitView}
-            title="center content"
-            aria-label="center content"
-            disabled={canvasLocked}
-          >
-            <LocateFixed class="h-5 w-5" />
-          </button>
-          <button
-            type="button"
-            class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white"
-            on:click={toggleCanvasLock}
-            title={canvasLocked ? 'unlock canvas' : 'lock canvas'}
-            aria-label={canvasLocked ? 'unlock canvas' : 'lock canvas'}
-          >
-            {#if canvasLocked}
-              <Lock class="h-5 w-5" />
-            {:else}
-              <LockOpen class="h-5 w-5" />
-            {/if}
-          </button>
+            <ThemeToggle orientation="vertical" variant="canvas" />
+          </div>
+          <div class="flex flex-col gap-1 rounded-2xl border border-gray-700 bg-gray-900/95 p-1 shadow-2xl shadow-black/30 backdrop-blur">
+            <button
+              type="button"
+              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+              on:click={handleZoomIn}
+              title="zoom in"
+              aria-label="zoom in"
+              disabled={canvasLocked}
+            >
+              <ZoomIn class="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+              on:click={handleZoomOut}
+              title="zoom out"
+              aria-label="zoom out"
+              disabled={canvasLocked}
+            >
+              <ZoomOut class="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+              on:click={handleFitView}
+              title="center content"
+              aria-label="center content"
+              disabled={canvasLocked}
+            >
+              <LocateFixed class="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-gray-800 bg-gray-950/80 text-gray-200 transition hover:border-blue-500/40 hover:text-white"
+              on:click={toggleCanvasLock}
+              title={canvasLocked ? 'unlock canvas' : 'lock canvas'}
+              aria-label={canvasLocked ? 'unlock canvas' : 'lock canvas'}
+            >
+              {#if canvasLocked}
+                <Lock class="h-5 w-5" />
+              {:else}
+                <LockOpen class="h-5 w-5" />
+              {/if}
+            </button>
+          </div>
         </div>
 
         {#if addMenuStep !== 'closed'}
@@ -3897,9 +3907,9 @@
     pointer-events: none;
   }
 
-  @media (max-height: 560px) {
+  @media (max-height: 640px) {
     :global(.svelte-flow__panel.lab-controls-panel) {
-      margin-left: 3.75rem;
+      margin-left: 4.1rem;
     }
   }
 
