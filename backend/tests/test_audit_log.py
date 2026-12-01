@@ -1842,7 +1842,7 @@ class TestConsoleOpenAndClose:
         response = await _open_console(client)
 
         assert response.status_code == 307
-        assert response.headers["location"] == "/html5/#/c/abc123"
+        assert response.headers["location"].startswith("/html5/#/c/abc123?novaVeLaunch=")
         assert audit_events == [
             AuditEvent(
                 event="console.open",
