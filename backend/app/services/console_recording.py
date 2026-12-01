@@ -548,7 +548,10 @@ class RecordingSession:
             asyncio.create_task(self._pump_input(reader, up_writer)),
         ]
         try:
-            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.exception() is not None:
+                    _logger.exception("relay pump failed")
         finally:
             for task in pumps:
                 if not task.done():
