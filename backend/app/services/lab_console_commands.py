@@ -1,0 +1,1185 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+"""Console commands for the lab assistant (#561): profile-classified commands
+run through the snippet engine on a shared or a headless console.
+
+A request names a node and up to ten CLI commands. The node's console profile
+(:mod:`app.services.console_profiles`) classifies every command; only the
+classes the caller allows run, and the profile turns them into a snippet
+definition at run time (paging off, one capture per command, paging restored).
+That definition never enters the snippet library: a private view of the engine
+(:class:`_CommandRunner`) offers it for this one run, so template allowlists of
+ordinary snippet runs stay exactly as they are.
+
+Safety rules, in order:
+
+* Nothing reaches the console before every precondition holds: the console
+  snippets switch, the node, its profile, every command's class, a running node
+  hosted here, a telnet console on loopback and a free console.
+* **One run per user.** A second run of the same user (or one while their
+  snippet run is live) refuses (``run_in_progress``) before anything attaches.
+* **Relay.** The caller's own ready browser console on the node is used
+  (``shared``): the engine drops the browser's keystrokes while it holds the
+  input, as for any snippet run. It is used only as it stands at the
+  profile's idle prompt; unsent input, or anything typed that no recognized
+  prompt followed, refuses (``user_typing``), configuration mode or an
+  unknown line refuses (``user_busy``) and any other mode (user EXEC, a
+  sign-in or setup prompt) refuses (``privilege_required``), all with nothing
+  typed. Only the run's own commands and the paging restore reach a shared
+  console. Anyone else's console, or a run already holding the endpoint,
+  refuses (``console_in_use``). Otherwise the run attaches headlessly exactly
+  as :mod:`app.services.lab_console_automation` does.
+* **Prepare.** Before the engine arms, the profile's ``ready`` and ``login``
+  flows bring the console to its idle prompt: a step is sent only when its
+  ``when`` mode is the console's classified mode right now, each step waits for
+  an answer within bounds, and a sign-in prompt without a saved or default
+  sign-in refuses (``login_required``) before anything is typed. RETURN is sent
+  only at the post-boot banner; an unknown line gets one ``^C`` (headless
+  only), then refuses.
+* **Secrets.** Password keystrokes go to the device only: no cast ``"i"``
+  event, no log line, no audit field, no result field. The enable secret is
+  typed only right after this run's own ``enable``; a sign-in password prompt
+  this run did not cause only when the line before it is the saved user name
+  at the sign-in prompt, and never when a command typed at the node's own
+  prompt may have opened a session to another device.
+* Captures are redacted by the node's profile and then by every shipped
+  profile's patterns **before** they are written (off the event loop), so the
+  run's files, its record and every read path see redacted text only.
+* **Failure.** A run that fails after sending anything is interrupted (the
+  profile's interrupt keystroke) until the idle prompt returns, then paging is
+  restored best effort; what stayed changed is ``unresolved_settings``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import re
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Mapping, Sequence
+
+from app.config import get_settings
+from app.schemas.user import UserRead
+from app.services import audit_service, console_logins, console_profiles
+from app.services.console_recording import (
+    CONSOLE_TAIL_CHARS,
+    ConsoleRecordingService,
+    ConsoleStalled,
+    ConsoleUnavailable,
+    RecordingSession,
+)
+from app.services.console_snippets import (
+    RESTORE_TIMEOUT,
+    STATUS_INTERRUPTED,
+    STATUS_SUCCEEDED,
+    ConsoleMatcher,
+    RunCancelled,
+    RunFailure,
+    SnippetRunService,
+    SnippetStartError,
+    clean_console_text,
+    lab_event_key,
+    publish_console_lease,
+    tail_line,
+)
+from app.services.lab_console_automation import (
+    CLOSE_TIMEOUT,
+    FINISH_SLACK,
+    IOS_STARTUP_BANNER,
+    READ_ONLY,
+    AttachedConsole,
+    LabConsoleAutomationService,
+    get_console_automation,
+    node_identity,
+)
+from app.services.node_runtime_service import NodeRuntimeService
+from app.services.snippet_definitions import PROMPT_MODE, RenderedPlan, SnippetDefinition
+from app.services.snippet_library import BUILTIN
+
+_logger = logging.getLogger("nova-ve.lab_console_commands")
+
+DEFINITION_ID = "assistant-console-commands"
+MAX_COMMANDS = 10
+READ_CONSOLE_CHARS = 4000
+LEASE_ASSISTANT = "assistant"
+VIA_SHARED = "shared"
+VIA_HEADLESS = "headless"
+
+# Prepare-phase bounds, in seconds.
+PREPARE_SETTLE = 0.5        # never classify faster than this
+PREPARE_STEP_TIMEOUT = 15.0  # longest wait for the device to answer one step
+PREPARE_TIMEOUT = 60.0      # the whole prepare phase
+SHARED_QUIET_WINDOW = 2.0   # how long a shared console may keep printing before it is refused
+SEND_TIMEOUT = 5.0
+MAX_PREPARE_SENDS = 8
+MAX_WAKES = 3
+WAKE_INTERRUPT = "\x03"
+WAKE_RETURN = "\r"
+# Stopping a diagnostic command that outlives its step timeout: Ctrl-C on
+# Linux-based consoles, the escape sequence (Ctrl-Shift-6) on Cisco IOS.
+INTERRUPT_KEY = "\x03"
+INTERRUPT_KEYS = {"ios": "\x1e"}
+INTERRUPT_WAIT = 10.0       # for the prompt after one interrupt keystroke
+INTERRUPT_ATTEMPTS = 2
+RECOVERY_QUIET = 1.0        # after a failure: how long to wait for an idle prompt before interrupting
+COMMAND_TIMEOUT = "command_timeout"
+# After a failure the console is beyond help: recovery would only fail again.
+_NO_RECOVERY = frozenset({"console_disconnected", "console_unresponsive", "node_stopped", "runtime_changed"})
+# Commands at the node's own prompt that end its session; any other command
+# before a sign-in prompt may have opened a session to another device.
+_LOGOUT_WORDS = frozenset({"exit", "logout", "quit"})
+_OWN_PROMPT_MODES = ("exec", "config")
+_MAX_CONTEXT_LINE = 256
+_VARIABLE = re.compile(r"\{\{\s*([A-Za-z][A-Za-z0-9_]*)\s*\}\}")
+
+_CODES = {
+    "feature_disabled": 409,
+    "html5_disabled": 403,
+    "invalid_commands": 400,
+    "node_missing": 404,
+    "console_unsupported": 422,
+    "command_not_allowed": 403,
+    "node_not_local": 422,
+    "node_stopped": 409,
+    "console_unavailable": 422,
+    "console_not_telnet": 422,
+    "console_not_local": 422,
+    "console_unreachable": 409,
+    "console_in_use": 409,
+    "run_in_progress": 409,
+    "user_typing": 409,
+    "user_busy": 409,
+    "no_profile": 422,
+    "redaction_unavailable": 503,
+    "console_not_idle": 409,
+    "login_required": 409,
+    "login_failed": 409,
+    "privilege_required": 409,
+    "unexpected_paging": 409,
+    "console_disconnected": 409,
+    "console_unresponsive": 409,
+}
+_MESSAGES = {
+    "feature_disabled": "Console automation is disabled on this instance.",
+    "html5_disabled": "This account may not use the built-in consoles.",
+    "invalid_commands": f"Send between 1 and {MAX_COMMANDS} commands as text.",
+    "node_missing": "Node does not exist.",
+    "console_unsupported": "No console profile covers this node's template, so commands cannot run on it.",
+    "node_not_local": "Console commands reach only nodes this controller hosts. The node is placed on a cluster host.",
+    "node_stopped": "Start the node before running console commands.",
+    "console_unavailable": "The node has no console of that kind.",
+    "console_not_telnet": "This console is not a text (telnet) console.",
+    "console_not_local": "The node's console does not resolve on this controller's loopback interface.",
+    "console_unreachable": "The node's console did not accept a connection. Make sure the node is running.",
+    "console_in_use": (
+        "Someone else's console or another run is using this node's console. Wait for it to close, then try again."
+    ),
+    "run_in_progress": "Another console command run of yours is still in progress.",
+    "user_typing": (
+        "Your open console on this node has a command line in progress. Finish or clear it, then try again."
+    ),
+    "user_busy": (
+        "Your open console on this node is not at its idle prompt (for example in configuration mode). "
+        "Return it to the prompt, then try again."
+    ),
+    "no_profile": "No console profile covers this node, so its console cannot be read.",
+    "redaction_unavailable": "Console text cannot be redacted right now, so it is not returned.",
+    "console_not_idle": "The console did not reach its idle command prompt.",
+    "login_required": "The console is at a sign-in prompt and no console sign-in is saved for this node.",
+    "login_failed": "The console rejected the saved console sign-in for this node.",
+    "privilege_required": (
+        "The console asks for an enable password and no enable secret is saved for this node."
+    ),
+    "unexpected_paging": "The console is paging output (--More--). Press q at the console, then try again.",
+    "console_disconnected": "The console session closed while it was being prepared.",
+    "console_unresponsive": "The console stopped accepting input.",
+}
+
+
+_SHARED_EXEC = (
+    "Your console is not in privileged mode; enter enable yourself or close the console so the assistant can "
+    "sign in headlessly."
+)
+
+
+class ConsoleCommandError(Exception):
+    """A console command run was refused or could not be prepared.
+
+    ``data`` carries extra, value-free detail (for ``command_not_allowed``:
+    the index and class of every refused command).
+    """
+
+    def __init__(self, reason: str, message: str | None = None, *, code: int | None = None,
+                 data: Mapping[str, Any] | None = None) -> None:
+        self.reason = reason
+        self.message = message or _MESSAGES.get(reason) or reason.replace("_", " ")
+        self.code = code or _CODES.get(reason, 409)
+        self.data = dict(data) if data else None
+        super().__init__(self.message)
+
+
+@dataclass(frozen=True)
+class CommandOutput:
+    command: str
+    output: str
+    truncated: bool
+    reason: str | None = None  # "command_timeout": interrupted after its step timeout
+
+
+@dataclass(frozen=True)
+class CommandRunResult:
+    """How one run on one node went.
+
+    ``outputs`` holds every command that ran to the idle prompt, in order —
+    an empty ``output`` is a command that printed nothing. ``not_run`` lists,
+    in order, the commands with no output because the run ended before or
+    while they ran; ``status`` and ``reason`` say why (``failed`` with the
+    engine's reason, ``cancelled``). It is empty after a successful run.
+    ``unresolved_settings`` names the settings the run changed (paging) that
+    could not be confirmed restored; the console may still have them.
+    """
+
+    node_id: int
+    via: str  # "shared" | "headless"
+    status: str
+    reason: str | None
+    run_id: str | None
+    outputs: tuple[CommandOutput, ...]
+    prompt: str | None
+    not_run: tuple[str, ...] = ()
+    unresolved_settings: tuple[str, ...] = ()
+
+
+def _redact(profile: Any, text: str) -> str:
+    """``text`` redacted by the node's profile, then by every shipped profile.
+
+    Raises :class:`console_profiles.ConsoleProfileError` when the shipped
+    profiles do not load: unredacted text is never returned.
+    """
+    return console_profiles.redact_generic(console_profiles.redact_output(profile, text))
+
+
+def _refusal(exc: SnippetStartError) -> ConsoleCommandError:
+    """The engine's or the headless attachment's refusal, in this service's terms."""
+    if exc.reason == "console_busy":
+        return ConsoleCommandError("console_in_use")
+    if exc.reason in _MESSAGES and exc.reason not in ("console_not_idle",):
+        return ConsoleCommandError(exc.reason)
+    return ConsoleCommandError(exc.reason, exc.message, code=exc.code)
+
+
+# ---------------------------------------------------------------------------
+# The engine, limited to one synthesized definition
+# ---------------------------------------------------------------------------
+
+
+class _Library:
+    def __init__(self, definition: SnippetDefinition) -> None:
+        self.definition = definition
+
+    @property
+    def definitions(self) -> tuple[Any, ...]:
+        return (self.find(self.definition.id),)
+
+    def find(self, snippet_id: str) -> Any:
+        if snippet_id != self.definition.id:
+            return None
+        return SimpleNamespace(definition=self.definition, source=BUILTIN, path=Path(f"{snippet_id}.yml"))
+
+
+class _CommandRunner(SnippetRunService):
+    """The run engine offering only this run's synthesized definition.
+
+    It shares the process runner's live-run table, so run limits, history,
+    cancel and shutdown treat these runs like every other run. Only this view
+    skips the template allowlist, and only for the definition it was built for.
+    Every capture is redacted with ``profile`` before it is written, and a run
+    that fails after sending anything is brought back to its prompt and has
+    paging restored (:meth:`_recover`).
+    """
+
+    def __init__(self, base: SnippetRunService, definition: SnippetDefinition, *, profile: Any,
+                 interruptible: frozenset[str] = frozenset(), interrupt_key: str = INTERRUPT_KEY) -> None:
+        super().__init__(library=_Library(definition))
+        self.base = base
+        self.definition = definition
+        self.profile = profile
+        self._runs = base._runs
+        # Captures of DIAGNOSTIC commands, which may run until interrupted,
+        # and those that were.
+        self.interruptible = interruptible
+        self.interrupt_key = interrupt_key
+        self.timed_out: set[str] = set()
+
+    def _offered(  # type: ignore[override]
+        self, node: Mapping[str, Any], console: str, library: Any, show_all: bool = False,
+    ) -> list[tuple[SnippetDefinition, list[str]]]:
+        return [(self.definition, [])] if console == self.definition.console else []
+
+    async def _read_until_prompt(self, run: Any, step: Any, timeout: float, *, expected: str = PROMPT_MODE) -> str:
+        """As the engine reads, but a diagnostic command (a traceroute, a long
+        ping) that outlives its step timeout is interrupted: the profile's
+        interrupt keystroke, then the idle prompt again. Its output so far is
+        kept and reported truncated; the run goes on and restores paging."""
+        try:
+            return await super()._read_until_prompt(run, step, timeout, expected=expected)
+        except RunFailure as failure:
+            capture = getattr(step, "capture", None)
+            if failure.reason != "prompt_timeout" or capture not in self.interruptible:
+                raise
+        for _attempt in range(INTERRUPT_ATTEMPTS):
+            await run.session.send_console(run.owner, self.interrupt_key)
+            try:
+                response = await super()._read_until_prompt(run, step, INTERRUPT_WAIT, expected=expected)
+            except RunFailure as failure:
+                if failure.reason != "prompt_timeout":
+                    raise
+                continue
+            self.timed_out.add(capture)
+            return response
+        raise RunFailure(
+            "command_timeout", f"{self._label(step)} outlived its time limit and did not stop when interrupted."
+        )
+
+    def _capture(self, run: Any, step: Any, response: str) -> str:
+        try:
+            return super()._capture(run, step, response)
+        except RunFailure as failure:
+            # The command echoed and the console came back to its idle prompt
+            # with nothing in between: an empty answer (``show vrrp`` without
+            # VRRP), not a failure. A missing echo still fails the run.
+            if failure.reason == "incomplete_capture":
+                return ""
+            raise
+
+    def start(self, **kwargs: Any) -> dict[str, Any]:  # type: ignore[override]
+        """As the engine starts, but a live run of the same user is
+        ``run_in_progress`` rather than the engine's ``console_busy``."""
+        username = kwargs.get("username")
+        if any(run.actor == username for run in self._runs.values()):
+            raise SnippetStartError("run_in_progress", _MESSAGES["run_in_progress"])
+        return super().start(**kwargs)
+
+    async def _captured(self, run: Any, step: Any, response: str) -> str:
+        # Redacted, off the event loop, before it is published: the capture
+        # file, its size in the record and every reader (run history, capture
+        # reads, this module's result) only ever see the redacted text. A
+        # redaction failure fails the run with nothing published.
+        text = await super()._captured(run, step, response)
+        return await asyncio.to_thread(_redact, self.profile, text)
+
+    def _finalize(self, run: Any, status: str, reason: str | None, message: str | None) -> None:
+        # A ``command_error`` message quotes one (short) line of the device's output.
+        if message:
+            try:
+                message = _redact(self.profile, message)
+            except console_profiles.ConsoleProfileError:
+                message = "The run failed; its message could not be redacted, so it is not kept."
+        super()._finalize(run, status, reason, message)
+
+    async def _finish(self, run: Any, status: str, reason: str | None, message: str | None) -> None:
+        if (status != STATUS_SUCCEEDED and not run.finalized and run.record.get("sent")
+                and reason not in _NO_RECOVERY and run.session.ready):
+            try:
+                await self._recover(run)
+            except asyncio.CancelledError:
+                # The event loop is shutting this task down: no more awaits.
+                self._finalize(run, STATUS_INTERRUPTED, "backend_restarted",
+                               "The backend stopped while this run was running.")
+                raise
+            except Exception:  # noqa: BLE001 — recovery is best effort; the run still ends
+                _logger.exception("assistant console run %s: recovery failed", run.id)
+        await super()._finish(run, status, reason, message)
+
+    async def _at_prompt(self, run: Any, timeout: float) -> bool:
+        """Whether, within ``timeout``, the console goes quiet at the run's
+        prompt. Judged from the run's own output since its last command was
+        sent, so a prompt printed before that command never counts."""
+        session = run.session
+        settle = run.definition.limits.settle_seconds
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while session.ready and not run.cancel_requested:
+            age = session.console_output_age
+            if age is not None and age >= settle:
+                line = run.stream.text.rsplit("\n", 1)[-1]
+                return run.matcher.classify(line, prefer_modes=run.config_write) == run.mode
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.02)
+        return False
+
+    async def _recover(self, run: Any) -> None:
+        """After a failure: interrupt whatever still runs, whatever its class,
+        until the idle prompt returns (bounded), then restore paging best
+        effort. A second cancel stops the recovery; what stayed changed ends
+        up in the record's ``unresolved_settings``."""
+        loop = asyncio.get_running_loop()
+        run.cancel_requested = False
+        restore_steps = max(len(run.definition.restore), 1)
+        run.deadline = loop.time() + RECOVERY_QUIET + INTERRUPT_WAIT + RESTORE_TIMEOUT * restore_steps
+        settled = await self._at_prompt(run, RECOVERY_QUIET)
+        interrupt_deadline = loop.time() + INTERRUPT_WAIT
+        for _attempt in range(INTERRUPT_ATTEMPTS):
+            if settled or run.cancel_requested:
+                break
+            version = run.stream.version
+            await run.session.send_console(run.owner, self.interrupt_key)
+            await run.stream.wait_change(version, max(interrupt_deadline - loop.time(), 0.0))
+            settled = await self._at_prompt(run, max(interrupt_deadline - loop.time(), 0.0))
+        if not settled:
+            _logger.info("assistant console run %s: the console did not return to its prompt", run.id)
+            return
+        with suppress(RunCancelled):
+            await self._restore(run)
+
+
+class _CommandAutomation(LabConsoleAutomationService):
+    """Headless attachments for one command run, sharing the process service's
+    attachment table (concurrency limits and console exclusivity). Arming is
+    this module's prepare phase instead of the single wake keystroke."""
+
+    def __init__(self, base: LabConsoleAutomationService, runner: _CommandRunner,
+                 arm: Callable[[AttachedConsole], Any] | None = None) -> None:
+        super().__init__()
+        self.base = base
+        self.view = runner
+        self.arm = arm
+        self._active = base._active
+        self._pending = base._pending
+
+    def _runner(self) -> SnippetRunService:
+        return self.view
+
+    def _recorder(self) -> ConsoleRecordingService:
+        return self.base._recorder()
+
+    def _plan(
+        self, target: Any, snippet_id: str, revision: object, variables: object, kinds: tuple[str, ...],
+        *, builtin_only: bool = False,
+    ) -> tuple[SnippetDefinition, str, RenderedPlan]:
+        # The profile classified every command; the headless grammar does not
+        # know profile verbs (``ping … count 3``), so it is not asked again.
+        definition = self.view.definition
+        return definition, READ_ONLY, SnippetRunService._render(definition, revision, variables)
+
+    async def _arm(self, attached: AttachedConsole) -> None:
+        if self.arm is None:
+            await super()._arm(attached)
+            return
+        await self.arm(attached)
+
+
+# ---------------------------------------------------------------------------
+# Prepare phase: reach the idle prompt through the profile's flows
+# ---------------------------------------------------------------------------
+
+
+def _at_startup_banner(session: RecordingSession) -> bool:
+    """Whether the last line the console printed, blank lines aside, is the
+    IOS post-boot banner: no command line is being edited there."""
+    lines = [line for line in clean_console_text(session.console_tail).split("\n") if line.strip()]
+    return bool(lines) and IOS_STARTUP_BANNER.fullmatch(lines[-1]) is not None
+
+
+def _flow(steps: Any) -> list[Any]:
+    """A profile flow as steps; a bare command is a step for any mode."""
+    return [
+        SimpleNamespace(when=None, send=step, secret=False, optional=False) if isinstance(step, str) else step
+        for step in (steps or ())
+    ]
+
+
+class _Prepare:
+    """Drives one console from wherever it is to the profile's idle prompt."""
+
+    def __init__(self, profile: Any, definition: SnippetDefinition, values: Mapping[str, str]) -> None:
+        self.profile = profile
+        self.values = dict(values)
+        self.matcher = ConsoleMatcher(
+            prompt=re.compile(profile.prompt),
+            modes={name: re.compile(pattern) for name, pattern in (profile.modes or {}).items()},
+            errors=(),
+            pager=re.compile(profile.pager) if profile.pager else None,
+        )
+        self.settle = max(float(definition.limits.settle_seconds), PREPARE_SETTLE)
+        self.flows = [("ready", _flow(profile.flows.ready)), ("login", _flow(profile.flows.login))]
+
+    def classify(self, session: RecordingSession) -> tuple[str, str | None]:
+        """The console's current line and its mode (``None``: not recognized)."""
+        line = tail_line(session.console_tail) or ""
+        return line, (self.matcher.classify(line) if line.strip() else None)
+
+    def render(self, send: str) -> str | None:
+        """``send`` with its variables filled in, or ``None`` when one is missing."""
+        missing = False
+
+        def value(match: re.Match[str]) -> str:
+            nonlocal missing
+            found = self.values.get(match.group(1))
+            if not found:
+                missing = True
+                return ""
+            return found
+
+        text = _VARIABLE.sub(value, send)
+        return None if missing else text
+
+    def next_step(self, kind: str, last: tuple[str, int] | None) -> tuple[str, int, Any] | None:
+        """The flow step for mode ``kind``: the one that follows the last step
+        sent in the same flow, else the sign-in flow's, else the first."""
+        candidates = [
+            (name, index, step)
+            for name, steps in self.flows
+            for index, step in enumerate(steps)
+            if step.when == kind
+        ]
+        if not candidates:
+            return None
+        if last is not None:
+            for candidate in candidates:
+                if candidate[0] == last[0] and candidate[1] == last[1] + 1:
+                    return candidate
+        return next((item for item in candidates if item[0] == "login"), candidates[0])
+
+    def typed_since_prompt(self, session: RecordingSession) -> bool:
+        """Whether the browser typed anything the console has not answered
+        with a recognized prompt since: a partial command stays "typed" even
+        when a log line printed after it."""
+        position = session.console_input_position
+        if position is None:
+            return False
+        after = clean_console_text(session.console_tail[position:]).split("\n")
+        return not any(self.matcher.classify(line) is not None for line in after if line.strip())
+
+    def _mode_pattern(self, name: str | None) -> re.Pattern[str] | None:
+        if name == PROMPT_MODE:
+            return self.matcher.prompt
+        return self.matcher.modes.get(name) if name else None
+
+    @staticmethod
+    def _earlier_lines(session: RecordingSession) -> list[str]:
+        """The console's non-blank lines before its current one, oldest first."""
+        lines = clean_console_text(session.console_tail).split("\n")
+        return [line for line in lines[:-1] if line.strip()]
+
+    def answered_flow(self, session: RecordingSession, kind: str) -> tuple[str, int, Any] | None:
+        """The sign-in step for mode ``kind`` whose flow the console's
+        previous line shows was in progress: that line is the previous step
+        as sent at its own prompt (``Username: admin``). ``None`` when no
+        step, or more than one, fits.
+
+        Only the sign-in flow is considered: an enable password prompt is
+        answered only right after this run's own ``enable`` (``R2>enable``
+        may be a session opened to another device).
+        """
+        earlier = self._earlier_lines(session)
+        if not earlier or len(earlier[-1]) > _MAX_CONTEXT_LINE:
+            return None
+        previous = earlier[-1].rstrip()
+        found = []
+        for name, steps in self.flows:
+            if name != "login":
+                continue
+            for index, step in enumerate(steps):
+                if step.when != kind or index == 0:
+                    continue
+                prior = steps[index - 1]
+                text = self.render(prior.send) if not prior.secret else None
+                pattern = self._mode_pattern(prior.when)
+                if not text or pattern is None or not previous.endswith(text):
+                    continue
+                if pattern.fullmatch(previous[: len(previous) - len(text)]):
+                    found.append((name, index, step))
+        return found[0] if len(found) == 1 else None
+
+    def _own_command(self, line: str) -> str | None:
+        """The command typed on ``line`` at the node's own prompt, if it is one."""
+        if len(line) > _MAX_CONTEXT_LINE:
+            return None
+        patterns = [self.matcher.prompt, *(self.matcher.modes[name] for name in _OWN_PROMPT_MODES
+                                           if name in self.matcher.modes)]
+        for end in range(1, len(line)):
+            rest = line[end:].strip()
+            if rest and any(pattern.fullmatch(line[:end]) for pattern in patterns):
+                return rest
+        return None
+
+    def maybe_nested(self, session: RecordingSession) -> bool:
+        """Whether the sign-in prompt now shown may belong to another device:
+        the last command typed at the node's own prompt (before any post-boot
+        banner) is not one that ends the node's session."""
+        for line in reversed(self._earlier_lines(session)):
+            if IOS_STARTUP_BANNER.fullmatch(line):
+                return False
+            command = self._own_command(line)
+            if command is not None:
+                return command.split()[0].lower() not in _LOGOUT_WORDS
+        return False
+
+    def login_complete(self, index: int) -> bool:
+        """Whether every step of the sign-in flow from ``index`` can be typed."""
+        steps = dict(self.flows)["login"]
+        return all(step.optional or self.render(step.send) is not None for step in steps[index:])
+
+    @staticmethod
+    async def _quiet(session: RecordingSession, settle: float, deadline: float) -> bool:
+        """Wait until the console has been quiet ``settle`` seconds; ``False`` at the deadline."""
+        loop = asyncio.get_running_loop()
+        await asyncio.sleep(min(settle, max(deadline - loop.time(), 0.0)))
+        while True:
+            if not session.ready:
+                raise ConsoleCommandError("console_disconnected")
+            age = session.console_output_age
+            if age is None or age >= settle:
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.02)
+
+    async def _send(self, session: RecordingSession, owner: object, text: str, *, record: bool,
+                    answered: asyncio.Event, deadline: float) -> None:
+        loop = asyncio.get_running_loop()
+        answered.clear()
+        try:
+            await asyncio.wait_for(session.send_console(owner, text, record=record), SEND_TIMEOUT)
+        except (ConsoleStalled, TimeoutError):
+            raise ConsoleCommandError("console_unresponsive") from None
+        except ConsoleUnavailable:
+            raise ConsoleCommandError("console_disconnected") from None
+        wait = max(min(PREPARE_STEP_TIMEOUT, deadline - loop.time()), 0.0)
+        try:
+            await asyncio.wait_for(answered.wait(), wait)
+        except TimeoutError:
+            raise ConsoleCommandError(
+                "console_not_idle", "The console did not answer while it was being prepared."
+            ) from None
+
+    async def run(self, session: RecordingSession, owner: object, *, shared: bool) -> None:
+        """Bring the console to the idle prompt; ``owner`` holds its input."""
+        answered = asyncio.Event()
+        session.set_output_tap(owner, lambda _data: answered.set())
+        try:
+            await self._run(session, owner, shared=shared, answered=answered)
+        finally:
+            with suppress(ConsoleUnavailable):
+                session.set_output_tap(owner, None)
+
+    async def _run(self, session: RecordingSession, owner: object, *, shared: bool, answered: asyncio.Event) -> None:
+        """``shared``: the user's own console. It is used only as it stands at
+        the profile's idle (privileged) prompt; anything else refuses with
+        nothing typed — no wake keystroke, setup answer, sign-in or enable."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + PREPARE_TIMEOUT
+        wakes = sends = 0
+        interrupted = False
+        last: tuple[str, int] | None = None
+        sent: set[tuple[str, int]] = set()
+        secret_sent = False
+        while True:
+            if not await self._quiet(session, self.settle, deadline):
+                raise ConsoleCommandError("console_not_idle", "The console kept printing; it never settled at a prompt.")
+            line, kind = self.classify(session)
+            if shared and (session.console_input_pending or self.typed_since_prompt(session)):
+                raise ConsoleCommandError("user_typing")
+            if kind == PROMPT_MODE:
+                return
+            if kind == "pager":
+                raise ConsoleCommandError("unexpected_paging")
+            if shared:
+                # Nothing is typed into the user's console to change its state:
+                # it would stay changed (privileged, signed in, past a dialog).
+                if kind is None or kind == "config":
+                    raise ConsoleCommandError("user_busy")
+                raise ConsoleCommandError("privilege_required", _SHARED_EXEC)
+            if sends >= MAX_PREPARE_SENDS or loop.time() >= deadline:
+                raise ConsoleCommandError("console_not_idle")
+            if kind is None:
+                # Not a prompt the profile knows. RETURN only at the post-boot
+                # banner, where no command line can be edited; otherwise one
+                # ^C on a headless console, and a refusal if that did not help.
+                if wakes >= MAX_WAKES:
+                    raise ConsoleCommandError("console_not_idle")
+                if _at_startup_banner(session):
+                    key = WAKE_RETURN
+                elif not interrupted:
+                    key = WAKE_INTERRUPT
+                    interrupted = True
+                else:
+                    raise ConsoleCommandError(
+                        "console_not_idle", "The console did not show a prompt it recognizes after an interrupt."
+                    )
+                wakes += 1
+                sends += 1
+                await self._send(session, owner, key, record=True, answered=answered, deadline=deadline)
+                continue
+            found = self.next_step(kind, last)
+            if found is not None and found[2].secret and last != (found[0], found[1] - 1):
+                # A password prompt this run did not cause: answer it only
+                # when the previous line shows which flow asked.
+                found = self.answered_flow(session, kind)
+                if found is None:
+                    raise ConsoleCommandError(
+                        "console_not_idle",
+                        "The console asks for a password and it is not clear what for. Nothing was typed.",
+                    )
+            if found is not None and found[0] == "login" and last is None and self.maybe_nested(session):
+                raise ConsoleCommandError(
+                    "console_not_idle",
+                    "The sign-in prompt may belong to a session opened from this node's console. Nothing was typed.",
+                )
+            if found is None:
+                if kind == "config":
+                    exits = _flow(self.profile.flows.config_exit)
+                    if not exits or ("config_exit", 0) in sent:
+                        raise ConsoleCommandError("console_not_idle", "The console is in configuration mode.")
+                    sent.add(("config_exit", 0))
+                    for step in exits:
+                        sends += 1
+                        await self._send(session, owner, step.send + "\r", record=True,
+                                         answered=answered, deadline=deadline)
+                        await self._quiet(session, self.settle, deadline)
+                    last = None
+                    continue
+                if kind == "exec":
+                    raise ConsoleCommandError(
+                        "privilege_required", "The console is at user EXEC and its profile has no way to enable."
+                    )
+                if kind in ("login", "password"):
+                    raise ConsoleCommandError("login_required")
+                raise ConsoleCommandError("console_not_idle", f"The console is in {kind} mode.")
+            flow, index, step = found
+            if (flow, index) in sent:
+                if secret_sent:
+                    raise ConsoleCommandError("login_failed")
+                raise ConsoleCommandError("console_not_idle", f"The console stayed in {kind} mode.")
+            if flow == "login" and not self.login_complete(index):
+                raise ConsoleCommandError("login_required")
+            text = self.render(step.send)
+            if text is None:
+                if flow == "login":
+                    raise ConsoleCommandError("login_required")
+                raise ConsoleCommandError("privilege_required")
+            sent.add((flow, index))
+            last = (flow, index)
+            secret = bool(step.secret)
+            secret_sent = secret_sent or secret
+            sends += 1
+            await self._send(session, owner, text + "\r", record=not secret, answered=answered, deadline=deadline)
+
+
+# ---------------------------------------------------------------------------
+# Service
+# ---------------------------------------------------------------------------
+
+
+class _Lease:
+    """One ``console_lease`` announcement pair: active once, inactive once."""
+
+    def __init__(self, lab_file: Path, node_id: int, console: str) -> None:
+        self.lab_file, self.node_id, self.console = lab_file, node_id, console
+        self.active = False
+
+    def take(self) -> None:
+        if not self.active:
+            self.active = True
+            publish_console_lease(self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, True)
+
+    def give_back(self) -> None:
+        if self.active:
+            self.active = False
+            publish_console_lease(self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, False)
+
+
+@dataclass
+class _Context:
+    user: UserRead
+    lab_file: Path
+    lab_id: str
+    lab_data: Mapping[str, Any]
+    node_id: int
+    console: str
+    profile: Any
+    commands: list[str]
+    definition: SnippetDefinition
+    runner: _CommandRunner
+    automation: _CommandAutomation
+    prepare: _Prepare
+    audit: dict[str, Any]
+    lease: _Lease
+    task: asyncio.Task | None = None  # the engine's run, once it started
+
+
+class ConsoleCommandService:
+    """Profile-classified console commands on a shared or a headless console."""
+
+    def __init__(self, *, automation: LabConsoleAutomationService | None = None) -> None:
+        # Injected once by tests; production resolves the process singletons.
+        self._automation_service = automation
+        # Users with a command run between its first keystroke and the end
+        # of its engine run: one at a time each.
+        self._busy: set[str] = set()
+
+    def _automation(self) -> LabConsoleAutomationService:
+        return self._automation_service if self._automation_service is not None else get_console_automation()
+
+    # -- preflight -------------------------------------------------------------
+
+    @staticmethod
+    def _classified(profile: Any, commands: Sequence[str], allowed: frozenset[str]) -> list[tuple[str, str]]:
+        """The normalized commands with their classes, or a refusal naming
+        every refused command's class."""
+        if isinstance(commands, str) or not 0 < len(commands) <= MAX_COMMANDS:
+            raise ConsoleCommandError("invalid_commands")
+        normalized: list[tuple[str, str]] = []
+        refused: list[dict[str, Any]] = []
+        for index, command in enumerate(commands):
+            if not isinstance(command, str):
+                raise ConsoleCommandError("invalid_commands")
+            try:
+                text = console_profiles.normalize_command(command)
+                kind = console_profiles.classify_command(profile, text)
+            except ValueError:
+                text, kind = command, "invalid"
+            normalized.append((text, kind))
+            if kind not in allowed:
+                refused.append({"index": index, "class": kind})
+        if refused:
+            classes = ", ".join(sorted({item["class"] for item in refused}))
+            permitted = ", ".join(sorted(allowed)) or "none"
+            raise ConsoleCommandError(
+                "command_not_allowed",
+                f"Nothing was sent: {len(refused)} command(s) classed {classes}; this operation allows {permitted}.",
+                data={"refused": refused},
+            )
+        return normalized
+
+    @staticmethod
+    def _login_values(lab_id: str, node: Mapping[str, Any], profile: Any) -> dict[str, str]:
+        """The sign-in values: the node's saved fields over the profile defaults."""
+        values = {key: str(value) for key, value in dict(getattr(profile, "defaults", None) or {}).items() if value}
+        node_uuid = node_identity(node)[2]
+        if node_uuid:
+            try:
+                saved = console_logins.get_login(lab_id, str(node_uuid))
+            except ValueError:
+                saved = None
+            values.update(saved or {})
+        return values
+
+    def _context(
+        self, *, user: UserRead, credential_id: str | None, lab_file: Path, lab_id: str, lab_data: Mapping[str, Any],
+        node_id: int, commands: Sequence[str], allowed: frozenset[str],
+    ) -> tuple[_Context, Any]:
+        if not get_settings().CONSOLE_SNIPPETS_ENABLED:
+            raise ConsoleCommandError("feature_disabled")
+        if not getattr(user, "html5", True):
+            raise ConsoleCommandError("html5_disabled")
+        node = (lab_data.get("nodes") or {}).get(str(node_id))
+        if not isinstance(node, dict):
+            raise ConsoleCommandError("node_missing")
+        profile = console_profiles.profile_for_node(node)
+        if profile is None:
+            raise ConsoleCommandError("console_unsupported")
+        classified = self._classified(profile, commands, allowed)
+        normalized = [text for text, _kind in classified]
+        definition = console_profiles.build_command_definition(profile, normalized, definition_id=DEFINITION_ID)
+        console = definition.console
+        base = self._automation()
+        runner = _CommandRunner(
+            base._runner(), definition, profile=profile,
+            interruptible=frozenset(
+                capture for (_text, kind), capture in zip(classified, definition.captures, strict=False)
+                if kind == console_profiles.DIAGNOSTIC
+            ),
+            interrupt_key=INTERRUPT_KEYS.get(getattr(profile, "id", ""), INTERRUPT_KEY),
+        )
+        automation = _CommandAutomation(base, runner)
+        try:
+            target = automation._target(lab_file, lab_id, lab_data, node_id, console, user.username)
+        except SnippetStartError as exc:
+            raise _refusal(exc) from None
+        key = lab_event_key(lab_file) or lab_file.name
+        audit = audit_service.node_context(
+            lab_data, node_id, audit_service.display_path(key),
+            detail={"console_mode": console, "assistant": True, "profile": getattr(profile, "id", None),
+                    **({"credential_id": credential_id} if credential_id else {})},
+        )
+        context = _Context(
+            user=user, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data, node_id=node_id, console=console,
+            profile=profile, commands=normalized, definition=definition, runner=runner, automation=automation,
+            prepare=_Prepare(profile, definition, self._login_values(lab_id, node, profile)), audit=audit,
+            lease=_Lease(lab_file, node_id, console),
+        )
+        return context, target
+
+    # -- running ---------------------------------------------------------------
+
+    async def run_commands(
+        self,
+        *,
+        user: UserRead,
+        credential_id: str | None,
+        lab_file: str | Path,
+        lab_id: str,
+        lab_data: dict,
+        node_id: int,
+        commands: Sequence[str],
+        allowed: frozenset[str],
+        audit: Callable[[str, dict[str, Any]], Any] | None = None,
+    ) -> CommandRunResult:
+        """Run ``commands`` on the node's console and return their outputs.
+
+        ``lab_file`` is the lab's recording file (the path the console relays
+        are keyed by). Refusals raise :class:`ConsoleCommandError` with nothing
+        sent; a run that started returns its status and reason, with the
+        output of every command that completed. ``audit``, when given, is
+        called once with ``("console.commands", detail)`` — ids, classes and
+        counts only — and may be a coroutine function.
+        """
+        lab_file = Path(lab_file)
+        context, target = self._context(
+            user=user, credential_id=credential_id, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data,
+            node_id=node_id, commands=commands, allowed=allowed,
+        )
+        # One run per user, claimed before anything attaches or is typed (no
+        # await between the check and the claim).
+        username = user.username
+        if username in self._busy:
+            raise ConsoleCommandError("run_in_progress")
+        if any(run.actor == username for run in context.runner._runs.values()):
+            raise ConsoleCommandError(
+                "run_in_progress", "A snippet run of yours is still in progress. Wait for it to end, then try again."
+            )
+        self._busy.add(username)
+        try:
+            recorder = context.automation._recorder()
+            own = recorder.find_attached(lab_file, lab_id, node_id, context.console, username)
+            if own is not None:
+                result = await self._run_shared(context, own, target)
+            else:
+                # Anyone else's console (a browser or a headless run) on the endpoint.
+                endpoint = (target.host, target.port)
+                if recorder.endpoint_attached(*endpoint) is not None or endpoint in context.automation._pending:
+                    raise ConsoleCommandError("console_in_use")
+                result = await self._run_headless(context)
+        finally:
+            self._when_released(context, lambda: self._busy.discard(username))
+        await self._report(audit, context, result, credential_id)
+        return result
+
+    @staticmethod
+    def _when_released(context: _Context, callback: Callable[[], None]) -> None:
+        """Call ``callback`` once the engine has let go of the console input:
+        now, or when a run that outlived its caller ends."""
+        task = context.task
+        if task is None or task.done():
+            callback()
+        else:
+            task.add_done_callback(lambda _task: callback())
+
+    async def _run_shared(self, context: _Context, session: RecordingSession, target: Any) -> CommandRunResult:
+        """Run on the caller's own browser console; its keystrokes wait meanwhile."""
+        if session.endpoint_busy:
+            raise ConsoleCommandError("console_in_use")
+        if session.console_input_pending:
+            raise ConsoleCommandError("user_typing")
+        loop = asyncio.get_running_loop()
+        if not await _Prepare._quiet(session, context.prepare.settle, loop.time() + SHARED_QUIET_WINDOW):
+            raise ConsoleCommandError("console_not_idle", "The console is still printing. Try again when it is quiet.")
+        if session.console_input_pending:
+            raise ConsoleCommandError("user_typing")
+        owner = object()
+        if not session.acquire_console(owner):
+            raise ConsoleCommandError("console_in_use")
+        context.lease.take()
+        try:
+            await context.prepare.run(session, owner, shared=True)
+            generation = NodeRuntimeService().runtime_generation(target.runtime_lab_id, context.node_id)
+            if generation is None:
+                raise ConsoleCommandError("node_stopped")
+            # No await from here to the engine taking the console.
+            session.release_console(owner)
+            try:
+                record = context.runner.start(
+                    lab_file=context.lab_file, lab_id=context.lab_id, lab_data=context.lab_data,
+                    node_id=context.node_id, console=context.console, username=context.user.username,
+                    snippet_id=context.definition.id, revision=context.definition.revision, variables={},
+                    console_session=session.session_id, runtime_generation=generation,
+                    recorder=context.automation._recorder(), audit=context.audit, headless=False, lease_owner=None,
+                )
+            except SnippetStartError as exc:
+                raise _refusal(exc) from None
+            await self._await_run(context, record["id"])
+        finally:
+            session.release_console(owner)
+            self._when_released(context, context.lease.give_back)
+        return self._result(context, VIA_SHARED, record["id"], session)
+
+    async def _run_headless(self, context: _Context) -> CommandRunResult:
+        """Attach headlessly (as the console automation does) and run there."""
+        automation = context.automation
+
+        async def arm(attached: AttachedConsole) -> None:
+            context.lease.take()
+            await context.prepare.run(attached.session, attached.owner, shared=False)
+
+        automation.arm = arm
+        try:
+            try:
+                attached = await automation.attach(
+                    lab_file=context.lab_file, lab_id=context.lab_id, lab_data=context.lab_data,
+                    node_id=context.node_id, console=context.console, username=context.user.username,
+                    snippet_id=context.definition.id, revision=context.definition.revision, variables={},
+                )
+            except SnippetStartError as exc:
+                raise _refusal(exc) from None
+            try:
+                record = automation.start(attached, audit=context.audit, lease_owner=None)
+            except SnippetStartError as exc:
+                await attached.aclose()
+                raise _refusal(exc) from None
+            except BaseException:
+                await attached.aclose()
+                raise
+            try:
+                await self._await_run(context, record["id"])
+            finally:
+                # The attachment closes once the run ends; wait for that, so a
+                # following run never meets a leftover relay.
+                with suppress(Exception):
+                    await asyncio.shield(
+                        automation._closed(lab_file=context.lab_file, lab_id=context.lab_id, run_id=record["id"])
+                    )
+        finally:
+            self._when_released(context, context.lease.give_back)
+        return self._result(context, VIA_HEADLESS, record["id"], attached.session)
+
+    async def _await_run(self, context: _Context, run_id: str) -> None:
+        """Wait for the run, bounded by its limits; a cancelled caller cancels it."""
+        runner = context.runner
+        where = {"lab_file": context.lab_file, "lab_id": context.lab_id, "run_id": run_id}
+        task = runner.run_task(**where)
+        if task is None:
+            return
+        context.task = task
+        limit = context.definition.limits.run_timeout + RESTORE_TIMEOUT + FINISH_SLACK + RECOVERY_QUIET + INTERRUPT_WAIT
+        try:
+            await asyncio.wait_for(asyncio.shield(task), limit)
+        except TimeoutError:
+            _logger.warning("assistant console run %s did not end in time; cancelling it", run_id)
+            runner.cancel(**where)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), CLOSE_TIMEOUT)
+        except asyncio.CancelledError:
+            runner.cancel(**where)
+            with suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), CLOSE_TIMEOUT)
+            raise
+
+    def _result(self, context: _Context, via: str, run_id: str, session: RecordingSession) -> CommandRunResult:
+        runner = context.runner
+        record = runner.get_run(lab_file=context.lab_file, lab_id=context.lab_id, run_id=run_id)
+        published = {str(item.get("name")) for item in record.get("artifacts") or []}
+        limit = int(context.profile.limits.per_command_chars)
+        outputs: list[CommandOutput] = []
+        not_run: list[str] = []
+        for command, capture in zip(context.commands, context.definition.captures, strict=False):
+            if capture not in published:
+                not_run.append(command)
+                continue
+            try:
+                path = runner.artifact_path(lab_file=context.lab_file, lab_id=context.lab_id, run_id=run_id, name=capture)
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                not_run.append(command)
+                continue
+            # Redacted before it was written (``_CommandRunner._captured``).
+            timed_out = capture in runner.timed_out
+            outputs.append(CommandOutput(
+                command=command, output=text[:limit], truncated=timed_out or len(text) > limit,
+                reason=COMMAND_TIMEOUT if timed_out else None,
+            ))
+        line, kind = context.prepare.classify(session)
+        return CommandRunResult(
+            node_id=context.node_id, via=via, status=str(record.get("status")), reason=record.get("reason"),
+            run_id=run_id, outputs=tuple(outputs), prompt=line.strip() if kind == PROMPT_MODE else None,
+            not_run=tuple(not_run),
+            unresolved_settings=tuple(str(item) for item in record.get("unresolved_settings") or ()),
+        )
+
+    @staticmethod
+    async def _report(audit: Callable[[str, dict[str, Any]], Any] | None, context: _Context,
+                      result: CommandRunResult, credential_id: str | None) -> None:
+        if audit is None:
+            return
+        detail = {
+            "node_id": context.node_id, "via": result.via, "run_id": result.run_id, "status": result.status,
+            "reason": result.reason, "commands": len(context.commands), "outputs": len(result.outputs),
+            "profile": getattr(context.profile, "id", None),
+            **({"credential_id": credential_id} if credential_id else {}),
+        }
+        try:
+            outcome = audit("console.commands", detail)
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception:  # noqa: BLE001 — the audit hook must never fail the run
+            _logger.exception("assistant console run %s: audit hook failed", result.run_id)
+
+    # -- reading ---------------------------------------------------------------
+
+    def read_console(
+        self, *, user: UserRead, lab_file: str | Path, lab_id: str, node_id: int,
+        lab_data: Mapping[str, Any] | None = None,
+    ) -> dict:
+        """The tail of the caller's own open console on the node, redacted by
+        the node's console profile.
+
+        Never attaches anything: without an open console of the caller's,
+        ``open`` is ``False``. Only nodes a console profile covers can be
+        read: without ``lab_data`` naming such a node this refuses
+        (``no_profile``), since there is nothing to redact secrets with.
+        """
+        node = ((lab_data or {}).get("nodes") or {}).get(str(node_id))
+        profile = console_profiles.profile_for_node(node) if isinstance(node, dict) else None
+        if profile is None:
+            raise ConsoleCommandError("no_profile")
+        recorder = self._automation()._recorder()
+        session = recorder.find_attached(Path(lab_file), lab_id, node_id, "primary", user.username)
+        if session is None:
+            return {"open": False, "text": "", "output_age_s": None, "input_pending": False, "leased": False}
+        text = clean_console_text(session.console_tail)
+        if len(session.console_tail) >= CONSOLE_TAIL_CHARS:
+            # The tail was cut at an arbitrary character: its first line may
+            # start inside a keyword (``cret 0 X``) that no redaction would
+            # recognize, so it is dropped whole.
+            text = text.partition("\n")[2]
+        try:
+            # At most CONSOLE_TAIL_CHARS: quick enough for the event loop.
+            text = _redact(profile, text)
+        except console_profiles.ConsoleProfileError:
+            raise ConsoleCommandError("redaction_unavailable") from None
+        age = session.console_output_age
+        return {
+            "open": True,
+            "text": text[-READ_CONSOLE_CHARS:],
+            "output_age_s": None if age is None else round(age, 1),
+            "input_pending": session.console_input_pending,
+            "leased": session.endpoint_busy,
+        }
+
+
+_service: ConsoleCommandService | None = None
+
+
+def get_console_command_service() -> ConsoleCommandService:
+    """The process-wide service (relays and runs are process-wide too)."""
+    global _service
+    if _service is None:
+        _service = ConsoleCommandService()
+    return _service

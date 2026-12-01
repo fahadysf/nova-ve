@@ -336,7 +336,7 @@ async def test_the_system_prompt_names_the_mode_and_the_open_lab(client, make_se
 async def test_status_reports_the_tool_settings(client, make_service, monkeypatch):
     make_service()
     data = (await client.get(f"{BASE}/status")).json()["data"]
-    assert data["tools"] == {"enabled": True, "modes": ["observe"], "max_tool_calls": 24}
+    assert data["tools"] == {"enabled": True, "modes": ["observe"], "max_tool_calls": 24, "console": False}
     monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_MAX_TOOL_CALLS", 5)
     assert (await client.get(f"{BASE}/status")).json()["data"]["tools"]["max_tool_calls"] == 5
     assert (await client.post(f"{BASE}/turns", json={"message": "hi", "mode": "autonomous"})).status_code == 422

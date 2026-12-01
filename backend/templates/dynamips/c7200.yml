@@ -8,3 +8,4 @@ cpu: 1
 ram: 512
 ethernet: 2
 console_type: telnet
+console_profile: ios

@@ -17,3 +17,5 @@ capabilities:
   machine: q35
 interface_naming:
   format: "eth{n}"
+# Console profile (#561): how the server drives the console.
+console_profile: vyos

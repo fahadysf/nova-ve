@@ -1,0 +1,90 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# Console profile (#561): VyOS. Operational mode runs in a bash-based
+# shell, so anything that is not a plain word list — `;`, `&`, `$`, quotes,
+# redirections — is refused before these patterns are consulted, and pipes
+# are allowed only through VyOS's own display filters.
+version: 1
+id: vyos
+name: VyOS
+console: primary
+# Ready = the operational mode prompt, for example `vyos@vyos:~$`.
+prompt: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\n$#]*\$[ \t]*$'
+modes:
+  # Configuration mode: `vyos@vyos#`, after an `[edit]` line.
+  config: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+#[ \t]*$'
+  login: '(?m)^[A-Za-z0-9._-]+ login:[ \t]*$'
+  password: '(?im)^[ \t]*password:[ \t]*$'
+pager: '(?m)^[ \t]*(:|\(END\)|lines [0-9]+-[0-9]+.*)[ \t]*$'
+errors:
+  - '(?m)^[ \t]*(Invalid|Incomplete|Ambiguous) command.*$'
+  - '(?m)^[ \t]*(ping|traceroute): .*$'
+flows:
+  # A signed-in console is already at the operational prompt.
+  ready: []
+  login:
+    - {when: login, send: "{{username}}"}
+    - {when: password, send: "{{password}}", secret: true}
+  # `set terminal ...` runs only here; ad hoc, `set` is a blocked word.
+  paging_off: [set terminal length 0]
+  paging_restore: [set terminal length 24]
+  config_enter: [configure]
+  config_exit: [exit]
+  # From configuration mode: apply, then write the boot configuration.
+  save: [commit, save]
+  export: [show configuration commands]
+verbs:
+  read_only:
+    - '^show( [A-Za-z0-9][A-Za-z0-9._:/+-]*){1,15}( \| (match|no-match)( [A-Za-z0-9][A-Za-z0-9._:/+-]*)| \| (count|no-more|strip-private))?$'
+  # `count` is required: VyOS ping otherwise runs until interrupted.
+  diagnostic:
+    - '^ping [A-Za-z0-9][A-Za-z0-9._:-]* count ([1-9]|1[0-9]|20)( (interface|source-address) [A-Za-z0-9][A-Za-z0-9._:-]*){0,2}$'
+    - '^traceroute [A-Za-z0-9][A-Za-z0-9._:-]*$'
+  # Refused before the allow patterns, so deny beats allow.
+  deny:
+    # Endless: following the log.
+    - '(?i)^sh(ow?)? log[a-z]*( .*)? (ta|tai|tail|fo|fol|foll|follo|follow)( .*)?$'
+    # A log file name that leaves the log directory.
+    - '(?i)^sh(ow?)? log[a-z]* (fil|file) .*(\.\.|/).*$'
+    # Huge output.
+    - '(?i)^sh(ow?)? tec[a-z-]*( .*)?$'
+    # SNMP community names, and PKI private keys and OpenVPN shared secrets.
+    - '(?i)^sh(ow?)? snm[a-z]* comm[a-z-]*( .*)?$'
+    - '(?i)^sh(ow?)? pki( .*)? (pr[a-z-]*|sh[a-z-]*)( .*)?$'
+    # WireGuard private keys and IKE pre-shared secrets.
+    - '(?i)^sh(ow?)? wi[a-z]* ke[a-z]*( .*)? pr[a-z]*( .*)?$'
+    - '(?i)^sh(ow?)? vp[a-z]* ik[a-z]* se[a-z]*( .*)?$'
+    # JSON puts SNMP community names in object keys on lines of their own,
+    # where line-by-line redaction cannot recognise them.
+    - '(?i)^sh(ow?)? conf[a-z]*( [a-z-]+)? j[a-z]*( .*)?$'
+  blocked_words: [
+    reboot, poweroff, halt, shutdown, delete, install, add, configure, set, commit, save,
+    restart, reset, clear, generate, sudo, su, bash, sh, vbash, run, monitor, exit, logout,
+    telnet, ssh, scp, ftp, tftp, copy, rename, force, connect, disconnect, release, renew,
+    update, execute, rollback, load, merge, discard, edit, import, upgrade, rm, mv, cp, dd,
+    kill, killall, systemctl, top, htop, watch, less, more, vi, vim, nano, python, python3,
+    perl, ip, vtysh, tcpdump, curl, wget, env, exec, eval, source, nohup, screen, tmux,
+  ]
+# Group 1 (the keyword and everything before it) is kept; the value after it
+# becomes [redacted]. Covers `show configuration` and `show configuration
+# commands` output, echoed commands and `compare` lines.
+redact:
+  # `(?=[...])` lists the keywords' first letters, so most positions fail on
+  # one character test.
+  - '(?i)^(.*?\b(?=[acekmpst])(plaintext-password|encrypted-password|password|passphrase|pre-shared-secret|secret|private-key|authentication-key|md5-key|key|token|cak|ckn)[ \t]+)\S.*$'
+  # snmp community NAME, trap-target ... community NAME, and the curly
+  # `community NAME {` and `community NAME` lines.
+  - '(?i)^(.*?(?<![\w-])community[ \t]+)\S.*$'
+  # `Name: value` tables.
+  - '(?i)^(.*?\b(?=[pst])(password|passphrase|secret|token|private key|pre-shared secret)[ \t]*:[ \t]*)\S.*$'
+  # JSON: every `"secret-key": "value"` on the line. The lookahead skips
+  # quotes that do not open a key cheaply.
+  - '(?i)("(?=[a-z0-9_-]*+"[ \t]*+:)([a-z0-9-]*-)?(password|passphrase|secret|key|token|cak|ckn|community)"[ \t]*:[ \t]*")([^"\\]|\\.)*'
+  # A command echoed at the configuration prompt may be abbreviated: keep
+  # the prompt and the first word, redact the rest. Anchored and
+  # possessive, so it costs one linear pass per line.
+  - '^([ \t]*+[A-Za-z0-9._-]++@[A-Za-z0-9._-]++#[ \t]*+\S++[ \t]++)\S.*$'
+limits: {step_timeout: 60, run_timeout: 150, max_output_bytes: 262144, per_command_chars: 20000}
+# The documented credentials of VyOS images.
+defaults: {username: vyos, password: vyos}

@@ -27,6 +27,7 @@ from app.services.icon_assets import (
     read_svg_asset,
 )
 from app.schemas.node import validate_second_console_mode_for_type
+from app.services.console_profiles import ConsoleProfileError, PROFILE_ID_RE, get_profile
 from app.services.snippet_definitions import snippet_id_problem
 
 
@@ -275,6 +276,7 @@ def validate_paired_template(data: dict[str, Any]) -> str | None:
                 child.get("capabilities"), child_kind, source=child_source
             )
             _validate_console_snippets(child.get("console_snippets"), source=child_source)
+            _validate_console_profile(child.get("console_profile"), source=child_source)
         except TemplateError as exc:
             return f"child {child_id!r} {exc}"
 
@@ -1124,6 +1126,31 @@ def _validate_console_snippets(payload: Any, source: str) -> list[str]:
     return allowed
 
 
+def _validate_console_profile(payload: Any, source: str) -> str | None:
+    """Normalize + validate a template's optional ``console_profile`` (#561).
+
+    ``None`` or an empty value leaves the template without a console profile.
+    The id must be well formed; an id that names no shipped profile is
+    logged and kept, and resolves to no profile (as if unset). Raises
+    :class:`TemplateError` on invalid input.
+    """
+
+    if payload is None or payload == "":
+        return None
+    if not isinstance(payload, str) or not PROFILE_ID_RE.fullmatch(payload):
+        raise TemplateError(
+            f"console_profile on {source} must be a profile id matching ^[a-z0-9][a-z0-9-]{{0,63}}$."
+        )
+    try:
+        known = get_profile(payload) is not None
+    except ConsoleProfileError as exc:
+        _logger.warning("Console profiles could not be loaded: %s", exc)
+        known = False
+    if not known:
+        _logger.warning("console_profile on %s names unknown profile %r.", source, payload)
+    return payload
+
+
 _INTERFACE_NAMING_FORMAT_PLACEHOLDERS = ("{n}", "{slot}", "{port}")
 
 
@@ -1278,6 +1305,9 @@ class TemplateDefinition:
     # past this list. Nodes never carry it: it is resolved from the
     # server-side template on every request.
     console_snippets: list[str] = field(default_factory=list)
+    # #561 — console profile id (backend/console_profiles) that says how the
+    # server drives this template's consoles. Resolved server-side only.
+    console_profile: str | None = None
 
     @property
     def custom_icon(self) -> str | None:
@@ -1316,6 +1346,7 @@ class TemplateDefinition:
             "image_aliases": list(self.image_aliases),
             "paired_parent": self.paired_parent,
             "console_snippets": list(self.console_snippets),
+            "console_profile": self.console_profile,
         }
 
 
@@ -2024,6 +2055,7 @@ class TemplateService:
             inherited_image_aliases=inherited,
             user_template_path=path if user else None,
             console_snippets=_validate_console_snippets(payload.get("console_snippets"), source=source),
+            console_profile=_validate_console_profile(payload.get("console_profile"), source=source),
         )
 
     def _load_standalone_templates(
@@ -2243,6 +2275,9 @@ class TemplateService:
                     child_snippets = _validate_console_snippets(
                         child.get("console_snippets"), source=source
                     )
+                    child_profile = _validate_console_profile(
+                        child.get("console_profile"), source=source
+                    )
                     yaml_extras = (
                         dict(child.get("extras") or {})
                         if isinstance(child.get("extras"), dict)
@@ -2269,6 +2304,7 @@ class TemplateService:
                             capabilities=child_caps,
                             paired_parent=paired_key,
                             console_snippets=child_snippets,
+                            console_profile=child_profile,
                         )
                     )
                 except (TemplateError, ValueError, TypeError) as exc:

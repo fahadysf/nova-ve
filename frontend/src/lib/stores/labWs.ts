@@ -195,6 +195,50 @@ export function applyNetworkRuntimeEvent(
   return event;
 }
 
+// ── #561: console leases ────────────────────────────────────────────────────
+//
+// ``console_lease`` {node_id, console, owner, active}: the assistant (or a
+// snippet) holds a node console, and browser typing on it is paused. Module
+// level, like ``networkRuntime``: the console tabs render on the lab page,
+// outside the canvas that owns the WsClient. Keyed ``${node_id}:${console}``.
+
+export type ConsoleLeaseOwner = 'assistant' | 'snippet';
+export type ConsoleLeases = Record<string, ConsoleLeaseOwner>;
+
+export function consoleLeaseKey(nodeId: number, console: string): string {
+  return `${nodeId}:${console}`;
+}
+
+/**
+ * Pure reducer for one ``console_lease`` payload. Malformed payloads return
+ * ``current`` untouched; unknown owners count as ``assistant`` so the tab
+ * still pauses typing; unknown extra fields are ignored.
+ */
+export function reduceConsoleLease(current: ConsoleLeases, payload: unknown): ConsoleLeases {
+  if (!isObject(payload)) return current;
+  const { node_id: nodeId, console: consoleName, owner, active } = payload;
+  if (typeof nodeId !== 'number' || !Number.isFinite(nodeId)) return current;
+  if (consoleName !== 'primary' && consoleName !== 'second') return current;
+  if (typeof active !== 'boolean') return current;
+  const key = consoleLeaseKey(nodeId, consoleName);
+  if (!active) {
+    if (!(key in current)) return current;
+    const { [key]: _released, ...rest } = current;
+    return rest;
+  }
+  const next: ConsoleLeaseOwner = owner === 'snippet' ? 'snippet' : 'assistant';
+  return current[key] === next ? current : { ...current, [key]: next };
+}
+
+const consoleLeasesSource = writable<ConsoleLeases>({});
+/** #561: consoles currently leased away from the browser user. */
+export const consoleLeases: Readable<ConsoleLeases> = { subscribe: consoleLeasesSource.subscribe };
+
+/** Test hook and reconnect handler: forget every lease. */
+export function resetConsoleLeases(): void {
+  consoleLeasesSource.set({});
+}
+
 function applyNodeRuntimeEvent(
   payload: Partial<NodeRuntimeEvent>,
   lastByNode: Record<number, NodeRuntimeEvent>
@@ -214,6 +258,7 @@ function applyNodeRuntimeEvent(
 }
 
 export function createLabWsStores(client: WsClient): LabWsStores {
+  resetConsoleLeases();
   const liveMacs = writable<Record<string, LiveMacState>>({});
   const linkStates = writable<Record<number, string>>({});
   const nodeStates = writable<Record<number, string>>({});
@@ -373,6 +418,14 @@ export function createLabWsStores(client: WsClient): LabWsStores {
     nodeRuntime.set({ ...lastByNode });
     emitNodeRuntime(event);
   });
+
+  client.on('console_lease', (msg: WsMessage) => {
+    consoleLeasesSource.update((current) => reduceConsoleLease(current, msg.payload));
+  });
+
+  // A lease release sent while the socket was down is lost; the backend does
+  // not replay it, so forget leases on disconnect rather than show a stale pause.
+  client.on('__close', resetConsoleLeases);
 
   client.on('network_runtime', (msg: WsMessage) => {
     if (!isObject(msg.payload)) return;

@@ -1,0 +1,688 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+"""Console profiles (#561).
+
+A console profile describes how to drive one platform family's serial
+console: the idle prompt and the other modes a console can be in, the pager
+and error lines, the keystroke flows that reach the prompt or sign in, the
+commands that switch paging off and back on, and — most importantly — which
+ad hoc commands may run at all. The server classifies every command against
+the profile; a model or a browser never decides that a command is safe.
+
+Profiles are strict, versioned YAML documents under
+``backend/console_profiles``. They are parsed with the same safe loader and
+validators as console snippet definitions
+(:mod:`app.services.snippet_definitions`): unknown keys are errors, lists are
+bounded and every pattern must compile and stay simple, because patterns are
+matched on the event loop against device output.
+
+Commands are classified in this order, and deny always beats allow:
+
+1. the command is normalised (outer whitespace stripped, inner whitespace
+   collapsed); control characters, non-ASCII text and commands longer than
+   :data:`COMMAND_MAX` characters are refused with :class:`ConsoleProfileError`;
+2. :data:`BLOCKED` when a character is outside :data:`SAFE_CHARACTERS`, the
+   first word is not a plain word, or the first word (case-folded) is a
+   blocked word or an abbreviation of one (IOS accepts unique prefixes);
+3. :data:`BLOCKED` when a ``deny`` pattern matches the whole command — commands
+   that dump secrets, write files or never end, whatever the allow patterns say;
+4. :data:`READ_ONLY` or :data:`DIAGNOSTIC` when a profile pattern matches the
+   whole command;
+5. :data:`BLOCKED` when the command pipes output (``|``) without matching an
+   allowed form — a pipe can write files on IOS or start processes on VyOS;
+6. :data:`CONFIG` otherwise.
+
+:func:`explain_command` returns the class with the reason for it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Mapping, Sequence
+
+from app.services.snippet_definitions import (
+    CONSOLE_ROLES,
+    MODE_NAME_RE,
+    PROMPT_MODE,
+    SNIPPET_ID_RE,
+    SnippetDefinition,
+    SnippetDefinitionError,
+    _command,
+    _compile_pattern,
+    _definition_from_mapping,
+    _integer,
+    _load_documents,
+    _mapping,
+    _sequence,
+    _text,
+    snippet_id_problem,
+)
+
+READ_ONLY = "read_only"
+DIAGNOSTIC = "diagnostic"
+CONFIG = "config"
+BLOCKED = "blocked"
+
+SCHEMA_VERSION = 1
+PROFILE_ID_RE = SNIPPET_ID_RE
+PROFILES_DIR = Path(__file__).resolve().parents[2] / "console_profiles"
+MAX_PROFILES = 64
+
+COMMAND_MAX = 256
+# Raw input is refused before normalising when it is this long.
+RAW_COMMAND_MAX = 4096
+#: Every character an ad hoc command may use. Anything else — quotes, ``;``,
+#: ``&``, ``$``, backticks, redirections, brackets, ``?`` (IOS help leaves
+#: the typed line pending), ``*`` and ``!`` — makes the command BLOCKED.
+SAFE_CHARACTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ._:/+-|"
+)
+_FIRST_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*$")
+_WHITESPACE_RE = re.compile(r"[ \t]+")
+_BLOCKED_WORD_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+#: Placeholders a flow step may send, and those that are credentials.
+FLOW_VARIABLES = ("username", "password", "enable_secret")
+SECRET_VARIABLES = frozenset({"password", "enable_secret"})
+_FLOW_PLACEHOLDER_RE = re.compile(r"^\{\{(username|password|enable_secret)\}\}$")
+
+REDACTED = "[redacted]"
+#: Lines longer than this are withheld whole instead of being searched.
+MAX_REDACT_LINE = 2048
+WITHHELD_LINE = "[line withheld: too long to check for secrets]"
+#: What a private key block (BEGIN through END) becomes.
+REDACTED_KEY_BLOCK = "[redacted private key]"
+
+_FLOW_STEP_KEYS = ("when", "send", "secret", "optional")
+_FLOW_KEYS = (
+    "ready", "login", "paging_off", "paging_restore", "config_enter", "config_exit", "save", "export",
+)
+_FLOW_STEP_LISTS = ("ready", "login")
+_LIMIT_KEYS = ("step_timeout", "run_timeout", "max_output_bytes", "per_command_chars")
+_SD_LOGIN = "login"
+_SD_PASSWORD = "password"
+
+
+class ConsoleProfileError(ValueError):
+    """A profile or a command is invalid; ``str()`` says where and why."""
+
+
+@dataclass(frozen=True)
+class FlowStep:
+    """When the console's last line is in mode ``when``, type ``send`` and Enter.
+
+    ``send`` is literal text (empty means Enter alone) or exactly one of
+    ``{{username}}``, ``{{password}}`` or ``{{enable_secret}}``. ``secret``
+    marks a credential that must never be recorded, logged or shown;
+    credentials always carry it. ``optional`` means the variable may have no
+    value: the flow is not refused up front, and if the device asks for it
+    anyway the flow stops without typing anything.
+    """
+
+    when: str
+    send: str
+    secret: bool = False
+    optional: bool = False
+
+    @property
+    def variable(self) -> str | None:
+        match = _FLOW_PLACEHOLDER_RE.fullmatch(self.send)
+        return match.group(1) if match else None
+
+
+@dataclass(frozen=True)
+class ProfileFlows:
+    ready: tuple[FlowStep, ...]
+    login: tuple[FlowStep, ...]
+    paging_off: tuple[str, ...]
+    paging_restore: tuple[str, ...]
+    config_enter: tuple[str, ...]
+    config_exit: tuple[str, ...]
+    save: tuple[str, ...]
+    export: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ProfileLimits:
+    step_timeout: int
+    run_timeout: int
+    max_output_bytes: int
+    per_command_chars: int
+
+
+@dataclass(frozen=True)
+class ConsoleProfile:
+    id: str
+    name: str
+    console: str
+    prompt: str
+    modes: Mapping[str, str]
+    pager: str | None
+    errors: tuple[str, ...]
+    flows: ProfileFlows
+    read_only: tuple[str, ...]
+    diagnostic: tuple[str, ...]
+    deny: tuple[str, ...]
+    blocked_words: frozenset[str]
+    redact: tuple[str, ...]
+    limits: ProfileLimits
+    defaults: Mapping[str, str]
+    revision: str
+
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+
+
+def _patterns(value: object, where: str, *, low: int, high: int) -> tuple[str, ...]:
+    entries = _sequence(value, where, low=low, high=high)
+    return tuple(_compile_pattern(entry, f"{where}[{index}]").pattern for index, entry in enumerate(entries))
+
+
+def _commands(value: object, where: str) -> tuple[str, ...]:
+    entries = _sequence(value if value is not None else [], where, low=0, high=8)
+    commands = []
+    for index, entry in enumerate(entries):
+        command = _command(entry, f"{where}[{index}]")
+        if "{" in command or "}" in command:
+            raise SnippetDefinitionError(f"{where}[{index}] must not use placeholders.")
+        commands.append(command)
+    return tuple(commands)
+
+
+def _flow_steps(value: object, where: str, modes: Mapping[str, str]) -> tuple[FlowStep, ...]:
+    entries = _sequence(value if value is not None else [], where, low=0, high=8)
+    steps = []
+    for index, body in enumerate(entries):
+        at = f"{where}[{index}]"
+        _mapping(body, at, allowed=_FLOW_STEP_KEYS, required=("when", "send"))
+        when = body["when"]
+        if not isinstance(when, str) or when not in modes:
+            raise SnippetDefinitionError(f"{at}.when must name a mode declared under modes.")
+        send = body["send"]
+        if not isinstance(send, str):
+            raise SnippetDefinitionError(f"{at}.send must be text.")
+        if send:
+            _command(send, f"{at}.send")
+        flags = {}
+        for key in ("secret", "optional"):
+            flag = body.get(key, False)
+            if not isinstance(flag, bool):
+                raise SnippetDefinitionError(f"{at}.{key} must be true or false.")
+            flags[key] = flag
+        step = FlowStep(when=when, send=send, **flags)
+        if step.variable is None and ("{" in send or "}" in send):
+            raise SnippetDefinitionError(
+                f"{at}.send may only be literal text or one of "
+                + ", ".join("{{%s}}" % name for name in FLOW_VARIABLES) + "."
+            )
+        if step.variable in SECRET_VARIABLES and not step.secret:
+            raise SnippetDefinitionError(f"{at} sends a credential and must set secret: true.")
+        if step.optional and step.variable is None:
+            raise SnippetDefinitionError(f"{at}.optional applies only to a step that sends a variable.")
+        steps.append(step)
+    return tuple(steps)
+
+
+def _parse_limits(body: object) -> ProfileLimits:
+    _mapping(body, "limits", allowed=_LIMIT_KEYS, required=_LIMIT_KEYS)
+    step_timeout = _integer(body["step_timeout"], "limits.step_timeout", low=1, high=300)
+    run_timeout = _integer(body["run_timeout"], "limits.run_timeout", low=1, high=900)
+    if run_timeout < step_timeout:
+        raise SnippetDefinitionError("limits.run_timeout must be at least step_timeout.")
+    return ProfileLimits(
+        step_timeout=step_timeout,
+        run_timeout=run_timeout,
+        max_output_bytes=_integer(body["max_output_bytes"], "limits.max_output_bytes", low=4096, high=4_194_304),
+        per_command_chars=_integer(body["per_command_chars"], "limits.per_command_chars", low=256, high=262_144),
+    )
+
+
+def _profile_from_mapping(document: object, source: str) -> ConsoleProfile:
+    if not isinstance(document, dict):
+        raise SnippetDefinitionError(f"{source} must be a mapping at the document root.")
+    _mapping(
+        document, source,
+        allowed=(
+            "version", "id", "name", "console", "prompt", "modes", "pager", "errors",
+            "flows", "verbs", "redact", "limits", "defaults",
+        ),
+        required=("version", "id", "name", "console", "prompt", "modes", "errors", "flows", "verbs", "limits"),
+    )
+    if type(document["version"]) is not int or document["version"] != SCHEMA_VERSION:
+        raise SnippetDefinitionError(f"version must be {SCHEMA_VERSION}.")
+    problem = snippet_id_problem(document["id"])
+    if problem:
+        raise SnippetDefinitionError(f"id {problem}")
+    name = _text(document["name"], "name", max_length=80)
+    console = document["console"]
+    if console not in CONSOLE_ROLES:
+        raise SnippetDefinitionError(f"console must be one of {', '.join(CONSOLE_ROLES)}.")
+    prompt = _compile_pattern(document["prompt"], "prompt").pattern
+
+    declared_modes = document["modes"]
+    if not isinstance(declared_modes, dict) or not 1 <= len(declared_modes) <= 16:
+        raise SnippetDefinitionError("modes must map 1 to 16 mode names to patterns.")
+    modes: dict[str, str] = {}
+    for key, body in declared_modes.items():
+        if not MODE_NAME_RE.fullmatch(key):
+            raise SnippetDefinitionError(f"modes has an invalid mode name {key!r}.")
+        if key == PROMPT_MODE:
+            raise SnippetDefinitionError("modes must not declare 'prompt'; it already names the expected prompt.")
+        modes[key] = _compile_pattern(body, f"modes.{key}").pattern
+
+    pager = None
+    if document.get("pager") is not None:
+        pager = _compile_pattern(document["pager"], "pager").pattern
+    errors = _patterns(document["errors"], "errors", low=1, high=32)
+
+    flows_body = _mapping(document["flows"], "flows", allowed=_FLOW_KEYS, required=())
+    flows = ProfileFlows(
+        **{key: _flow_steps(flows_body.get(key), f"flows.{key}", modes) for key in _FLOW_STEP_LISTS},
+        **{
+            key: _commands(flows_body.get(key), f"flows.{key}")
+            for key in _FLOW_KEYS if key not in _FLOW_STEP_LISTS
+        },
+    )
+
+    verbs = _mapping(
+        document["verbs"], "verbs", allowed=("read_only", "diagnostic", "deny", "blocked_words"),
+        required=("read_only", "blocked_words"),
+    )
+    read_only = _patterns(verbs["read_only"], "verbs.read_only", low=1, high=32)
+    diagnostic = _patterns(verbs.get("diagnostic") or [], "verbs.diagnostic", low=0, high=32)
+    deny = _patterns(verbs.get("deny") or [], "verbs.deny", low=0, high=32)
+    words = _sequence(verbs["blocked_words"], "verbs.blocked_words", low=1, high=128)
+    for index, word in enumerate(words):
+        if not isinstance(word, str) or not _BLOCKED_WORD_RE.fullmatch(word):
+            raise SnippetDefinitionError(f"verbs.blocked_words[{index}] must match ^[a-z][a-z0-9-]{{0,31}}$.")
+    if len(set(words)) != len(words):
+        raise SnippetDefinitionError("verbs.blocked_words repeats a word.")
+
+    redact = _patterns(document.get("redact") or [], "redact", low=0, high=32)
+    for index, pattern in enumerate(redact):
+        if re.compile(pattern).groups < 1:
+            raise SnippetDefinitionError(
+                f"redact[{index}] must capture the text to keep (group 1); the rest of the match is redacted."
+            )
+
+    limits = _parse_limits(document["limits"])
+
+    defaults_body = document.get("defaults") or {}
+    _mapping(defaults_body, "defaults", allowed=FLOW_VARIABLES, required=())
+    defaults = {
+        key: _text(value, f"defaults.{key}", max_length=64)
+        for key, value in defaults_body.items()
+    }
+    for key, value in defaults.items():
+        if any(not 0x20 <= ord(char) <= 0x7E for char in value):
+            raise SnippetDefinitionError(f"defaults.{key} must be printable ASCII.")
+
+    canonical = {
+        "version": SCHEMA_VERSION, "id": document["id"], "name": name, "console": console,
+        "prompt": prompt, "modes": modes, "pager": pager, "errors": list(errors),
+        "flows": {
+            key: (
+                [vars(step) for step in getattr(flows, key)]
+                if key in _FLOW_STEP_LISTS else list(getattr(flows, key))
+            )
+            for key in _FLOW_KEYS
+        },
+        "verbs": {
+            "read_only": list(read_only), "diagnostic": list(diagnostic), "deny": list(deny),
+            "blocked_words": sorted(words),
+        },
+        "redact": list(redact), "limits": vars(limits), "defaults": defaults,
+    }
+    revision = hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    return ConsoleProfile(
+        id=document["id"], name=name, console=console, prompt=prompt,
+        modes=MappingProxyType(modes), pager=pager, errors=errors, flows=flows,
+        read_only=read_only, diagnostic=diagnostic, deny=deny, blocked_words=frozenset(words),
+        redact=redact, limits=limits, defaults=MappingProxyType(defaults), revision=revision,
+    )
+
+
+def load_profile_text(text: str, *, source: str) -> ConsoleProfile:
+    """Parse and validate exactly one profile from YAML ``text``."""
+    try:
+        documents = _load_documents(text, source)
+        if len(documents) != 1:
+            raise SnippetDefinitionError(f"{source} must contain exactly one profile.")
+        return _profile_from_mapping(documents[0], source)
+    except SnippetDefinitionError as exc:
+        raise ConsoleProfileError(f"{source}: {exc}") from exc
+
+
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict[Path, tuple[tuple, dict[str, ConsoleProfile]]] = {}
+
+
+def _fingerprint(directory: Path) -> tuple:
+    try:
+        stat = directory.stat()
+    except FileNotFoundError:
+        return ()
+    files = tuple(
+        sorted((path.name, path.stat().st_mtime_ns, path.stat().st_size) for path in directory.glob("*.yml"))
+    )
+    return (stat.st_mtime_ns, files)
+
+
+def load_profiles(directory: Path | None = None) -> dict[str, ConsoleProfile]:
+    """Every profile in ``directory`` (default: the shipped profiles) by id.
+
+    Cached until a file is added, removed or changed. A file whose name
+    (without ``.yml``) differs from its id, or any invalid file, is an error.
+    """
+    directory = (directory or PROFILES_DIR).resolve()
+    fingerprint = _fingerprint(directory)
+    with _CACHE_LOCK:
+        cached = _CACHE.get(directory)
+    if cached is not None and cached[0] == fingerprint:
+        return dict(cached[1])
+    profiles: dict[str, ConsoleProfile] = {}
+    paths = sorted(directory.glob("*.yml")) if fingerprint else []
+    if len(paths) > MAX_PROFILES:
+        raise ConsoleProfileError(f"{directory} holds more than {MAX_PROFILES} console profiles.")
+    for path in paths:
+        profile = load_profile_text(path.read_text(encoding="utf-8"), source=f"console profile {path.name}")
+        if profile.id != path.stem:
+            raise ConsoleProfileError(f"console profile {path.name}: id {profile.id!r} must match the file name.")
+        profiles[profile.id] = profile
+    with _CACHE_LOCK:
+        _CACHE[directory] = (fingerprint, profiles)
+    return dict(profiles)
+
+
+def get_profile(profile_id: str) -> ConsoleProfile | None:
+    """The shipped profile ``profile_id``, or ``None``."""
+    if not isinstance(profile_id, str) or not PROFILE_ID_RE.fullmatch(profile_id):
+        return None
+    return load_profiles().get(profile_id)
+
+
+def profile_for_node(node: Mapping) -> ConsoleProfile | None:
+    """The profile the node's server-side template names, or ``None``.
+
+    The node only supplies its type and template key; the profile id comes
+    from the template on the server, never from the node or the caller.
+    """
+    from app.services.template_service import TemplateError, TemplateService
+
+    node_type, template_key = node.get("type"), node.get("template")
+    if not isinstance(node_type, str) or not isinstance(template_key, str) or not template_key:
+        return None
+    try:
+        template = TemplateService().get_template(node_type, template_key)
+    except (TemplateError, ValueError):
+        return None
+    profile_id = getattr(template, "console_profile", None)
+    return get_profile(profile_id) if profile_id else None
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def normalize_command(command: str) -> str:
+    """``command`` stripped, with runs of spaces and tabs collapsed to one space.
+
+    Raises :class:`ConsoleProfileError` for anything that is not one line of
+    printable ASCII of 1 to :data:`COMMAND_MAX` characters.
+    """
+    if not isinstance(command, str):
+        raise ConsoleProfileError("The command must be text.")
+    if len(command) > RAW_COMMAND_MAX:
+        raise ConsoleProfileError(f"The command must be at most {COMMAND_MAX} characters.")
+    if any(char != "\t" and not 0x20 <= ord(char) <= 0x7E for char in command):
+        raise ConsoleProfileError("The command must be one line of printable ASCII without control characters.")
+    normalized = _WHITESPACE_RE.sub(" ", command).strip(" ")
+    if not normalized:
+        raise ConsoleProfileError("The command is empty.")
+    if len(normalized) > COMMAND_MAX:
+        raise ConsoleProfileError(f"The command must be at most {COMMAND_MAX} characters.")
+    return normalized
+
+
+def _first_word_blocked(profile: ConsoleProfile, word: str) -> bool:
+    folded = word.casefold()
+    # IOS (and other CLIs) accept any unique prefix: "wr" is "write".
+    return any(blocked.startswith(folded) for blocked in profile.blocked_words)
+
+
+def explain_command(profile: ConsoleProfile, command: str) -> tuple[str, str]:
+    """The class of ``command`` (as :func:`classify_command`) and why, as one sentence.
+
+    The reason tells the rules apart, so a caller can say why a command was
+    refused. Raises :class:`ConsoleProfileError` for a command that is not one
+    printable line.
+    """
+    normalized = normalize_command(command)
+    if any(char not in SAFE_CHARACTERS for char in normalized):
+        return BLOCKED, "The command uses a character other than letters, digits, space and . _ : / + - |."
+    first = normalized.split(" ", 1)[0]
+    if not _FIRST_WORD_RE.fullmatch(first):
+        return BLOCKED, "The command must start with a plain word."
+    if _first_word_blocked(profile, first):
+        return BLOCKED, f"{first!r} is a blocked command word on this console, or an abbreviation of one."
+    if any(re.fullmatch(pattern, normalized) for pattern in profile.deny):
+        return BLOCKED, (
+            "The console profile denies this command: it can reveal secrets, write files or run without end."
+        )
+    if any(re.fullmatch(pattern, normalized) for pattern in profile.read_only):
+        return READ_ONLY, "The command only displays state."
+    if any(re.fullmatch(pattern, normalized) for pattern in profile.diagnostic):
+        return DIAGNOSTIC, "The command is a bounded diagnostic."
+    if "|" in normalized:
+        return BLOCKED, "The command pipes output through something other than an allowed display filter."
+    return CONFIG, "The command matches no read-only or diagnostic form, so it counts as configuration."
+
+
+def classify_command(profile: ConsoleProfile, command: str) -> str:
+    """:data:`READ_ONLY`, :data:`DIAGNOSTIC`, :data:`CONFIG` or :data:`BLOCKED`.
+
+    See the module docstring for the order, and :func:`explain_command` for
+    the reason. Raises :class:`ConsoleProfileError` for a command that is not
+    one printable line.
+    """
+    return explain_command(profile, command)[0]
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+
+#: A line that opens a private key block: PEM (any key type) or an OpenVPN
+#: static key. Group 1 is the label its END line repeats.
+_KEY_BLOCK_BEGIN_RE = re.compile(
+    r"-----BEGIN ([A-Za-z0-9 ]{0,64}PRIVATE KEY[A-Za-z ]{0,16}|OpenVPN Static key V1)-----", re.IGNORECASE
+)
+_KEY_BLOCK_END_RE = re.compile(
+    r"-----END ([A-Za-z0-9 ]{0,64}PRIVATE KEY[A-Za-z ]{0,16}|OpenVPN Static key V1)-----", re.IGNORECASE
+)
+
+#: Patterns :func:`redact_generic` adds to the shipped profiles' for Linux
+#: and container consoles: ``NAME=value`` where a ``_``-separated part of
+#: NAME names a secret (``DB_PASSWORD``, ``AWS_SECRET_ACCESS_KEY``,
+#: ``psk``, ``wpa_passphrase``, but not ``KEYBOARD``), ``/etc/shadow``
+#: hashes, and JSON keys with underscores (``"pre_shared_key"``). The
+#: lookaheads reject a name not followed by ``=`` or ``":`` cheaply.
+GENERIC_REDACT = (
+    r"(?i)((?<![A-Za-z0-9_])(?=[A-Za-z0-9_]*+[ \t]*+=[ \t]*+\S)([A-Za-z0-9_]*_)?"
+    r"(password|passwd|passphrase|secret|token|key|psk|credential)s?"
+    r"(_[A-Za-z0-9_]*+)?[ \t]*+=[ \t]*+)\S.*$",
+    r"^([A-Za-z0-9._-]++:)[!*]*+\$[^:]*+",
+    r'(?i)("(?=[a-z0-9_-]*+"[ \t]*+:)([a-z0-9_-]*[_-])?(password|passwd|passphrase|secret|token|key|psk|credential|community)s?"'
+    r'[ \t]*:[ \t]*")([^"\\]|\\.)*',
+)
+
+
+def _withhold_key_blocks(lines: list[str]) -> list[str]:
+    """``lines`` with each private key block, BEGIN through END, as one line.
+
+    A block without its END line is withheld to the end of the text, and an
+    END line without its BEGIN (scrolled out of a console tail) withholds
+    every line before it. One pass, so the work is linear in the output size.
+    """
+    kept: list[str] = []
+    end_marker: str | None = None
+    for line in lines:
+        if end_marker is not None:
+            if end_marker in line.casefold():
+                end_marker = None
+            continue
+        # Searched on long lines too: a withheld BEGIN line must still
+        # withhold the key lines after it. The literal prefix keeps it linear.
+        begin = _KEY_BLOCK_BEGIN_RE.search(line)
+        if begin is not None:
+            kept.append(REDACTED_KEY_BLOCK + ("\r" if line.endswith("\r") else ""))
+            marker = f"-----end {begin.group(1).casefold()}-----"
+            if marker not in line[begin.end():].casefold():
+                end_marker = marker
+            continue
+        if _KEY_BLOCK_END_RE.search(line) is not None:
+            kept = [REDACTED_KEY_BLOCK + ("\r" if line.endswith("\r") else "")]
+            continue
+        kept.append(line)
+    return kept
+
+
+def _redact(patterns: Sequence[str], text: str) -> str:
+    if not text:
+        return text
+    compiled = [re.compile(pattern) for pattern in patterns]
+
+    def replace(match: re.Match[str]) -> str:
+        return match.group(1) + REDACTED if match.end() > match.end(1) else match.group(0)
+
+    lines = _withhold_key_blocks(text.split("\n"))
+    for position, line in enumerate(lines):
+        ending = "\r" if line.endswith("\r") else ""
+        body = line[: len(line) - len(ending)]
+        if len(body) > MAX_REDACT_LINE:
+            lines[position] = WITHHELD_LINE + ending
+            continue
+        for pattern in compiled:
+            body = pattern.sub(replace, body)
+        lines[position] = body + ending
+    return "\n".join(lines)
+
+
+def redact_output(profile: ConsoleProfile, text: str) -> str:
+    """``text`` with private key blocks and the profile's secrets removed.
+
+    First every private key block (a PEM ``-----BEGIN ... PRIVATE KEY-----``
+    of any type, or an OpenVPN static key) becomes one
+    :data:`REDACTED_KEY_BLOCK` line, through its END line. Then each
+    ``redact`` pattern replaces every match on each line in turn; group 1
+    (the keyword and whatever precedes it) is kept and the rest of the match
+    becomes ``[redacted]``. Lines longer than :data:`MAX_REDACT_LINE` are
+    withheld whole, so the work stays linear in the output size.
+    """
+    return _redact(profile.redact, text)
+
+
+def redact_generic(text: str) -> str:
+    """``text`` redacted with the patterns of every shipped profile and :data:`GENERIC_REDACT`.
+
+    For output whose console profile is unknown. Raises
+    :class:`ConsoleProfileError` when the shipped profiles do not load, so
+    unredacted text is never returned.
+    """
+    patterns: dict[str, None] = {}
+    for profile_id in sorted(profiles := load_profiles()):
+        patterns.update(dict.fromkeys(profiles[profile_id].redact))
+    patterns.update(dict.fromkeys(GENERIC_REDACT))
+    return _redact(tuple(patterns), text)
+
+
+# ---------------------------------------------------------------------------
+# Synthesized snippet definitions
+# ---------------------------------------------------------------------------
+
+
+def _scoped(pattern: str) -> str:
+    """``pattern`` as a group whose leading global flags apply only inside it."""
+    match = re.match(r"^((?:\(\?[aimsux]+\))+)", pattern)
+    if match is None:
+        return f"(?:{pattern})"
+    flags = "".join(sorted(set("".join(re.findall(r"\(\?([aimsux]+)\)", match.group(1))))))
+    return f"(?{flags}:{pattern[match.end():]})"
+
+
+def _definition_modes(profile: ConsoleProfile) -> dict[str, str]:
+    """Profile modes in snippet terms.
+
+    Snippet definitions reserve ``login`` for "waiting for credentials" and
+    ``exec`` for "not privileged enough", so the profile's ``login`` and
+    ``password`` prompts become one ``login`` mode. Other modes keep their
+    names, which the engine reports as "not at the expected prompt".
+    """
+    credentials = [profile.modes[name] for name in (_SD_LOGIN, _SD_PASSWORD) if name in profile.modes]
+    modes: dict[str, str] = {}
+    for name, pattern in profile.modes.items():
+        if name in (_SD_LOGIN, _SD_PASSWORD):
+            if _SD_LOGIN not in modes:
+                modes[_SD_LOGIN] = (
+                    credentials[0] if len(credentials) == 1 else "|".join(_scoped(item) for item in credentials)
+                )
+            continue
+        modes[name] = pattern
+    return modes
+
+
+def build_command_definition(
+    profile: ConsoleProfile, commands: Sequence[str], *, definition_id: str
+) -> SnippetDefinition:
+    """A snippet definition that runs ``commands`` with the profile's settings.
+
+    Steps: the profile's ``paging_off`` commands, then each command with
+    capture ``c1`` … ``cN`` (the engine reads each response up to the idle
+    prompt), restoring paging afterwards. The result passes the same
+    validation as a YAML definition. Callers classify commands first; a
+    BLOCKED command is still refused here.
+    """
+    if isinstance(commands, str) or not commands:
+        raise ConsoleProfileError("At least one command is required.")
+    normalized = []
+    for command in commands:
+        if classify_command(profile, command) == BLOCKED:
+            raise ConsoleProfileError(f"The command {normalize_command(command)!r} is not allowed on this console.")
+        normalized.append(normalize_command(command))
+    document: dict[str, Any] = {
+        "version": 1,
+        "id": definition_id,
+        "name": profile.name,
+        "description": f"Ad hoc commands (console profile {profile.id} revision {profile.revision}).",
+        "console": profile.console,
+        "prompt": profile.prompt,
+        "modes": _definition_modes(profile),
+        "errors": list(profile.errors),
+        "limits": {
+            "step_timeout": profile.limits.step_timeout,
+            "run_timeout": profile.limits.run_timeout,
+            "max_output_bytes": profile.limits.max_output_bytes,
+        },
+        "steps": [{"command": command} for command in profile.flows.paging_off]
+        + [{"command": command, "capture": f"c{index}"} for index, command in enumerate(normalized, 1)],
+        "restore": [{"command": command, "label": "paging"} for command in profile.flows.paging_restore],
+    }
+    if profile.pager is not None:
+        document["pager"] = profile.pager
+    try:
+        return _definition_from_mapping(document, f"console profile {profile.id} commands")
+    except SnippetDefinitionError as exc:
+        raise ConsoleProfileError(str(exc)) from exc

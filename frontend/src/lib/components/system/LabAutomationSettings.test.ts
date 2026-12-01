@@ -220,6 +220,32 @@ describe('LabAutomationSettings', () => {
       });
     });
 
+    it('saves the console switch, off by default and disabled without tools', async () => {
+      apiRequestMock.mockResolvedValue({ code: 200, status: 'success', data: {} });
+      render(LabAutomationSettings, { props: { data: baseData } });
+      const consoleToggle = screen.getByLabelText('Let the assistant read node consoles') as HTMLInputElement;
+      expect(consoleToggle.checked).toBe(false);
+      expect(consoleToggle.disabled).toBe(false);
+      expect(screen.getByText(/Configuration commands are never sent\./)).toBeTruthy();
+      expect(consoleToggle.getAttribute('aria-describedby')).toBe('assistant-console-help');
+
+      await fireEvent.click(consoleToggle);
+      await fireEvent.click(screen.getByTestId('lab-automation-save'));
+      await waitFor(() => {
+        expect(apiRequestMock.mock.calls[0][1].body).toMatchObject({ assistant_console_enabled: true });
+      });
+
+      await fireEvent.click(screen.getByTestId('assistant-tools-enabled'));
+      expect(consoleToggle.disabled).toBe(true);
+    });
+
+    it('shows the stored console switch', () => {
+      render(LabAutomationSettings, {
+        props: { data: { ...baseData, assistant_tools_enabled: true, assistant_console_enabled: true } }
+      });
+      expect((screen.getByTestId('assistant-console-enabled') as HTMLInputElement).checked).toBe(true);
+    });
+
     it.each(['0', '101', '2.5', ''])('refuses to save %j tool calls', async (value) => {
       render(LabAutomationSettings, { props: { data: baseData } });
       const input = screen.getByTestId('assistant-max-tool-calls');

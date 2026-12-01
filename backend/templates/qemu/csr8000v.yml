@@ -17,3 +17,5 @@ capabilities:
   max_nics: 8
 interface_naming:
   format: Gi{port}
+# Console profile (#561): how the server drives the console.
+console_profile: ios

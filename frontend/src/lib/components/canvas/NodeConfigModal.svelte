@@ -17,6 +17,7 @@
   import { apiGetData, apiRequest } from '$lib/api';
   import { clusterEnabledStore, loadPlacementOptions, placementHostIdPayload, placementReasonLines, isClusterUnavailable } from '$lib/services/cluster';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
+  import NodeConsoleLogin from './NodeConsoleLogin.svelte';
 
   export let open = false;
   export let mode: 'create' | 'edit' = 'create';
@@ -1214,6 +1215,12 @@
                 </select>
               </label>
             </div>
+
+            {#if mode === 'edit' && node && labPath && consoleMode === 'telnet'}
+              {#key node.id}
+                <NodeConsoleLogin labId={labPath} nodeId={node.id} />
+              {/key}
+            {/if}
 
             {#if iourcRelevant}
               <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-4" data-testid="iourc-status-panel">

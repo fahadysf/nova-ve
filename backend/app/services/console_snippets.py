@@ -140,6 +140,44 @@ START_MESSAGES = {
 }
 
 
+# #561 — lab event announcing that a run took or returned a console's input.
+CONSOLE_LEASE_EVENT = "console_lease"
+LEASE_SNIPPET = "snippet"
+_lease_tasks: set[asyncio.Task] = set()
+
+
+def lab_event_key(lab_file: Path) -> str | None:
+    """The lab's key on the event hub (its path under ``LABS_DIR``), or ``None``."""
+    labs_dir = get_settings().LABS_DIR
+    for root in (labs_dir, labs_dir.resolve()):
+        with suppress(ValueError):
+            return lab_file.relative_to(root).as_posix()
+    return None
+
+
+def publish_console_lease(lab_file: Path, node_id: int, console: str, owner: str, active: bool) -> None:
+    """Announce on the lab's event stream that console input was taken or
+    returned (#561), so an open console tab can show who holds it.
+
+    Carries the node, the console role, the kind of holder and the state —
+    never a command or console output. Best-effort: scheduled on the running
+    loop and never raises.
+    """
+    key = lab_event_key(lab_file)
+    if key is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    from app.services.ws_hub import ws_hub
+
+    payload = {"node_id": int(node_id), "console": console, "owner": owner, "active": bool(active)}
+    task = loop.create_task(ws_hub.publish(key, CONSOLE_LEASE_EVENT, payload))
+    _lease_tasks.add(task)
+    task.add_done_callback(_lease_tasks.discard)
+
+
 class SnippetStartError(Exception):
     """A run was refused; nothing reached the console.
 
@@ -419,6 +457,7 @@ class _Run:
     task: asyncio.Task | None = None
     finalized: bool = False
     config_write: bool = False
+    lease_owner: str | None = None
 
     @property
     def directory(self) -> Path:
@@ -708,11 +747,14 @@ class SnippetRunService:
         show_all: bool = False,
         headless: bool = False,
         config_write: bool = False,
+        lease_owner: str | None = LEASE_SNIPPET,
     ) -> dict[str, Any]:
         """Validate everything, then take the console and start the run.
 
         ``show_all`` widens only which definitions apply (#463); every console,
         revision, variable and prompt check below holds either way.
+        ``lease_owner`` names the holder in the ``console_lease`` events the
+        run publishes (#561); ``None`` for a caller that publishes its own.
 
         Synchronous on purpose: from the last check to the acquisition of the
         console input there is no await, so nothing can slip in between.
@@ -827,6 +869,9 @@ class SnippetRunService:
         session.set_output_tap(run.owner, run.stream.feed)
         session.when_closed(run.stream.wake)
         run.task = asyncio.get_running_loop().create_task(self._execute(run))
+        if lease_owner is not None:
+            run.lease_owner = lease_owner
+            publish_console_lease(session.lab_file, node_id, console, lease_owner, True)
         _logger.info("snippet run %s started: %s on node %s by %s", run.id, definition.id, node_id, username)
         return _public(run.record)
 
@@ -1072,7 +1117,7 @@ class SnippetRunService:
                     response = await self._read_until_prompt(run, step, limits.step_timeout, expected=expected)
                     # A capture is still "pending" until it is published: a
                     # response that stops early fails here and is never saved.
-                    text = self._capture(run, step, response) if step.capture else None
+                    text = await self._captured(run, step, response) if step.capture else None
                 except RunFailure as failure:
                     # Confirmed not to have worked, or the console vanished
                     # before anyone could tell?
@@ -1110,6 +1155,11 @@ class SnippetRunService:
         finally:
             if not run.finalized:
                 await self._finish(run, status, reason, message)
+
+    async def _captured(self, run: _Run, step: RenderedStep, response: str) -> str:
+        """The text a capture step publishes (#561: a subclass may post-process
+        it, off the event loop, before anything is written)."""
+        return self._capture(run, step, response)
 
     def _capture(self, run: _Run, step: RenderedStep, response: str) -> str:
         """The response without setup output, the command echo and the prompt."""
@@ -1220,6 +1270,8 @@ class SnippetRunService:
         run.session.set_output_tap(run.owner, None)
         run.session.release_console(run.owner)
         self._runs.pop(run.id, None)
+        if run.lease_owner is not None:
+            publish_console_lease(run.session.lab_file, run.node_id, run.console, run.lease_owner, False)
         _logger.info(
             "snippet run %s finished: %s (%s) in %.1fs",
             run.id, status, reason or "ok", time.monotonic() - run.started,

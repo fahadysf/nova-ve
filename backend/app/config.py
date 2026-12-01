@@ -121,6 +121,8 @@ class Settings(BaseSettings):
     # Tool-using assistant (#560): read the lab through the MCP operations.
     LAB_ASSISTANT_TOOLS_ENABLED: bool = True
     LAB_ASSISTANT_MAX_TOOL_CALLS: int = 24
+    # Console tools for the assistant (#561): read-only commands on running nodes.
+    LAB_ASSISTANT_CONSOLE_ENABLED: bool = False
 
     # QEMU / System
     QEMU_BINARY: str = "/usr/bin/qemu-system-x86_64"
@@ -493,6 +495,7 @@ EDITABLE_SETTING_KEYS = (
     "LAB_ASSISTANT_DAILY_LIMIT",
     "LAB_ASSISTANT_TOOLS_ENABLED",
     "LAB_ASSISTANT_MAX_TOOL_CALLS",
+    "LAB_ASSISTANT_CONSOLE_ENABLED",
 )
 
 # Operational settings that require a backend restart to take effect (#265).

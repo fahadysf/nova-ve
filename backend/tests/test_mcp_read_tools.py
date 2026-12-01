@@ -211,6 +211,35 @@ async def test_read_recording_strips_control_text_and_pages_by_characters(labs_r
 
 
 @pytest.mark.asyncio
+async def test_read_recording_redacts_secret_looking_values(labs_root, alice_session):
+    raw = "R1#show running-config\r\nusername a secret 9 $9$SeCrEtHaSh\r\nenable password Plain-Pw\r\nR1#"
+    recording = seed_recording(labs_root, 1, "20261122-120000-aaaa1111", "alice", raw)
+
+    data = content(await call(principal("console:config"), "read_recording", {"lab": LAB, "recording_id": recording}))
+
+    assert "username a secret [redacted]" in data["text"] and "enable password [redacted]" in data["text"]
+    assert "SeCrEtHaSh" not in data["text"] and "Plain-Pw" not in data["text"]
+    assert data["total_chars"] == len(data["text"])
+    # The stored log keeps the original text.
+    log = lab_recordings_dir(labs_root / LAB, LAB_ID) / "1" / "20261122-120000-aaaa1111.log"
+    assert "SeCrEtHaSh" in log.read_text()
+
+
+@pytest.mark.asyncio
+async def test_read_recording_drops_the_first_line_of_a_truncated_log(labs_root, alice_session, monkeypatch):
+    async def rest(request, credential, method, path, **kwargs):
+        return {"data": {"text": "cret 9 TOPSECRET\nR1#show clock\nR1#", "truncated": True}}
+
+    monkeypatch.setattr(mcp_tools, "_rest", rest)
+
+    data = content(await call(principal("console:config"), "read_recording", {
+        "lab": LAB, "recording_id": "1--20261122-120000-aaaa1111.cast",
+    }))
+
+    assert data["text"] == "R1#show clock\nR1#" and data["truncated"] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("arguments", [
     {"recording_id": "../1--x.cast"}, {"recording_id": "1--x.cast/../../y"}, {"recording_id": "x--y.cast"},
     {"recording_id": "1--x.txt"}, {"recording_id": "1--x.cast", "offset": -1},
@@ -261,6 +290,99 @@ async def test_list_console_runs_is_compact_filtered_and_paged(labs_root, alice_
 
     denied = await call(console, "list_console_runs", {"lab": "bob/other.json"})
     assert denied["isError"] and content(denied)["code"] == 403
+
+
+@pytest.mark.asyncio
+async def test_read_console_capture_and_get_console_run_redact_any_runs_text(labs_root, alice_session):
+    run_id = "c" * 32
+    seed_run(labs_root, run_id, 2, "failed", "2026-11-22T12:00:00+00:00", captures=("running-config",))
+    directory = cs.runs_root(labs_root / LAB, LAB_ID) / run_id
+    record = json.loads((directory / cs.RUN_RECORD_NAME).read_text())
+    record["artifacts"] = [{"name": "running-config", "filename": "running-config.txt", "size": 60}]
+    record["message"] = "Step 2 reported an error: snmp-server community Comm-Str1ng RO"
+    (directory / cs.RUN_RECORD_NAME).write_text(json.dumps(record), encoding="utf-8")
+    (directory / "running-config.txt").write_text(
+        "hostname R2\nusername a secret 9 $9$XyZsEcReT\nend\n", encoding="utf-8",
+    )
+    console = principal("console:config")
+
+    capture = content(await call(console, "read_console_capture", {
+        "lab": LAB, "run_id": run_id, "capture": "running-config",
+    }))
+    run = content(await call(console, "get_console_run", {"lab": LAB, "run_id": run_id}))
+
+    assert "username a secret [redacted]" in capture["text"] and "XyZsEcReT" not in capture["text"]
+    assert "hostname R2" in capture["text"]
+    assert "Comm-Str1ng" not in run["message"] and "[redacted]" in run["message"]
+    # A safe subset of the record: never the plan, sent commands or variables.
+    assert run == {
+        "id": run_id, "node_id": 2, "node_name": "R2", "snippet_id": "show-version", "status": "failed",
+        "reason": "prompt_timeout", "started_at": "2026-11-22T12:00:00+00:00",
+        "finished_at": "2026-11-22T12:00:00+00:00", "captures": ["running-config"], "message": run["message"],
+    }
+    assert "hidden" not in json.dumps(run)
+    # Stored files keep the original text.
+    assert "XyZsEcReT" in (directory / "running-config.txt").read_text()
+
+
+@pytest.mark.asyncio
+async def test_node_logs_and_cancelled_run_messages_are_redacted(labs_root, alice_session, monkeypatch):
+    long_tail = "x" * 40000 + "\nenable secret 5 $1$AbCdEf\nsnmp-server community Pr1vate RO\nrouter ospf 1\n"
+
+    async def fake_rest(_request, _credential, method, path, **_):
+        if path.endswith("/logs"):
+            return {"data": {"logs": long_tail}}
+        if path.endswith("/cancel"):
+            return {"data": {"id": "c" * 32, "node_id": 2, "status": "cancelled", "headless": True,
+                             "unresolved_settings": ["paging"], "plan": [{"command": "show x Var-S3cret"}],
+                             "sent": [{"index": 0}], "variables": {"key": "Var-S3cret"},
+                             "artifacts": [{"name": "c1", "filename": "c1.txt"}],
+                             "message": "Step 1 reported an error: tacacs-server key S3cretKey"}}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(mcp_tools, "_rest", fake_rest)
+    console = principal("console:config")
+
+    logs = content(await call(console, "get_node_logs", {"lab": LAB, "node_id": 2}))
+    cancelled = content(await call(console, "cancel_console_run", {"lab": LAB, "run_id": "c" * 32}))
+
+    assert logs["truncated"] is True and "router ospf 1" in logs["logs"]
+    assert "$1$AbCdEf" not in logs["logs"] and "Pr1vate" not in logs["logs"]
+    assert not logs["logs"].startswith("x")  # the cut first line is dropped
+    assert "S3cretKey" not in cancelled["message"] and "[redacted]" in cancelled["message"]
+    assert set(cancelled) == {"id", "node_id", "status", "headless", "unresolved_settings", "captures", "message"}
+    assert cancelled["captures"] == ["c1"] and "Var-S3cret" not in json.dumps(cancelled)
+
+
+@pytest.mark.asyncio
+async def test_console_run_text_is_redacted_off_the_event_loop(labs_root, alice_session, monkeypatch):
+    threads = []
+    real = mcp_tools._redact_console_text
+
+    def redact(*args):
+        import threading
+        threads.append(threading.current_thread() is threading.main_thread())
+        return real(*args)
+
+    monkeypatch.setattr(mcp_tools, "_redact_console_text", redact)
+    recording = seed_recording(labs_root, 1, "20261122-120000-aaaa1111", "alice", "enable secret 5 x\r\n" * 2000)
+
+    data = content(await call(principal("console:config"), "read_recording", {"lab": LAB, "recording_id": recording}))
+
+    assert "enable secret [redacted]" in data["text"] and threads == [False]
+
+
+@pytest.mark.asyncio
+async def test_console_text_that_cannot_be_redacted_is_not_returned(labs_root, alice_session, monkeypatch):
+    def broken(_text):
+        raise mcp_tools.console_profiles.ConsoleProfileError("profiles do not load")
+
+    monkeypatch.setattr(mcp_tools.console_profiles, "redact_generic", broken)
+    recording = seed_recording(labs_root, 1, "20261122-120000-aaaa1111", "alice", "enable secret 5 x\r\n")
+
+    result = await call(principal("console:config"), "read_recording", {"lab": LAB, "recording_id": recording})
+
+    assert result["isError"] and content(result)["code"] == 503 and "enable secret" not in json.dumps(result)
 
 
 # --------------------------------------------------------------------------- discovery

@@ -89,6 +89,7 @@ async def test_put_and_get_lab_automation_settings_encrypts_key_and_applies_live
             "assistant_max_tokens": 4096,
             "assistant_daily_limit": 250000,
             "assistant_tools_enabled": False,
+            "assistant_console_enabled": True,
             "assistant_max_tool_calls": 40,
             "assistant_api_key": secret_api_key,
         },
@@ -140,6 +141,7 @@ async def test_put_and_get_lab_automation_settings_encrypts_key_and_applies_live
     assert live.LAB_ASSISTANT_MAX_TOKENS == 4096
     assert live.LAB_ASSISTANT_DAILY_LIMIT == 250000
     assert live.LAB_ASSISTANT_TOOLS_ENABLED is False
+    assert live.LAB_ASSISTANT_CONSOLE_ENABLED is True
     assert live.LAB_ASSISTANT_MAX_TOOL_CALLS == 40
 
     # LabAssistantService resolves the API key from the encrypted vault.
@@ -163,6 +165,7 @@ async def test_put_and_get_lab_automation_settings_encrypts_key_and_applies_live
     assert la["assistant_api_key_source"] == "vault"
     assert la["assistant_api_key_hint"] == "sk-o…7766"
     assert la["assistant_tools_enabled"] is False
+    assert la["assistant_console_enabled"] is True
     assert la["assistant_max_tool_calls"] == 40
     assert secret_api_key not in get_resp.text
     assert la["vault"]["encrypted"] is True

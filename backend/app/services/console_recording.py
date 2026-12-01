@@ -234,6 +234,11 @@ class RecordingSession:
         self._tail = ""
         self._tail_dirty = False
         self._last_output_at: float | None = None
+        # #561 — how much output the console has produced, and how much it
+        # had when the browser last sent a keystroke: where in the tail the
+        # user last typed, whatever output followed.
+        self._output_total = 0
+        self._input_at_output: int | None = None
 
     @property
     def ready(self) -> bool:
@@ -264,10 +269,24 @@ class RecordingSession:
         """Seconds since the console last produced output; ``None`` if never."""
         return None if self._last_output_at is None else time.monotonic() - self._last_output_at
 
+    @property
+    def console_input_position(self) -> int | None:
+        """Where in ``console_tail`` the browser last sent keystrokes (#561).
+
+        Everything from this index on was printed after them; ``0`` when
+        they predate the tail, ``None`` when the browser never typed. Unlike
+        :attr:`console_input_pending`, later output (an asynchronous log
+        line, an echo) does not clear it.
+        """
+        if self._input_at_output is None:
+            return None
+        return max(len(self._tail) - (self._output_total - self._input_at_output), 0)
+
     def _observe_output(self, data: str) -> None:
         self._tail = (self._tail + data)[-CONSOLE_TAIL_CHARS:]
         self._tail_dirty = False
         self._last_output_at = time.monotonic()
+        self._output_total += len(data)
 
     @property
     def endpoint_busy(self) -> bool:
@@ -304,16 +323,20 @@ class RecordingSession:
             raise ConsoleUnavailable("Console input is not owned by this caller.")
         self._output_tap = tap
 
-    async def send_console(self, owner: object, text: str) -> None:
+    async def send_console(self, owner: object, text: str, *, record: bool = True) -> None:
         """Write ``text`` to the node console on the owner's behalf.
 
         The keystrokes are recorded like a user's, so a whole-session
-        recording keeps matching the output it shows. The drain is bounded:
-        a device that stops reading fails the write instead of stalling.
+        recording keeps matching the output it shows. ``record=False`` is for
+        a secret (a console password, #561): it reaches the device and
+        nothing else — no cast ``"i"`` event, no log line. The drain is
+        bounded: a device that stops reading fails the write instead of
+        stalling.
         """
         if self._input_owner is not owner or not self.ready or self._up_writer is None:
             raise ConsoleUnavailable("The console session has ended.")
-        self._record("i", text)
+        if record:
+            self._record("i", text)
         self._up_writer.write(text)
         try:
             await asyncio.wait_for(self._up_writer.drain(), CONSOLE_SEND_TIMEOUT)
@@ -603,6 +626,7 @@ class RecordingSession:
             if self._input_owner is not None or self.service.endpoint_leased(self):
                 continue
             self._tail_dirty = True
+            self._input_at_output = self._output_total
             self._record("i", data)
             up_writer.write(data)
             await up_writer.drain()
