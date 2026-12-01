@@ -107,6 +107,8 @@ class GuacamoleDatabaseService:
         connection_key: str | None = None,
         rdp_password: str | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
+        font_name: str | None = None,
+        font_size: int | None = None,
     ) -> str:
         username = self._guacamole_username(current_user)
         password = self._guacamole_password(current_user)
@@ -132,6 +134,8 @@ class GuacamoleDatabaseService:
                         port=port,
                         rdp_password=rdp_password,
                         color_scheme=color_scheme,
+                        font_name=font_name,
+                        font_size=font_size,
                     )
                     await self._ensure_connection_permission(conn, entity_id, connection_id)
                 await conn.close()
@@ -307,6 +311,8 @@ class GuacamoleDatabaseService:
         port: int,
         rdp_password: str | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
+        font_name: str | None = None,
+        font_size: int | None = None,
     ) -> int:
         connection_id = await conn.fetchval(
             """
@@ -347,7 +353,13 @@ class GuacamoleDatabaseService:
         )
 
         params = self._connection_parameters(
-            host=host, port=port, protocol=protocol, rdp_password=rdp_password, color_scheme=color_scheme,
+            host=host,
+            port=port,
+            protocol=protocol,
+            rdp_password=rdp_password,
+            color_scheme=color_scheme,
+            font_name=font_name,
+            font_size=font_size,
         )
 
         for parameter_name, parameter_value in params.items():
@@ -368,8 +380,15 @@ class GuacamoleDatabaseService:
         return connection_id
 
     def _connection_parameters(
-        self, *, host: str, port: int, protocol: str, rdp_password: str | None = None,
+        self,
+        *,
+        host: str,
+        port: int,
+        protocol: str,
+        rdp_password: str | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
+        font_name: str | None = None,
+        font_size: int | None = None,
     ) -> dict[str, str]:
         params = {
             "hostname": host,
@@ -385,10 +404,15 @@ class GuacamoleDatabaseService:
             # #283: the default terminal font is operator-configurable;
             # omit the parameter when unset so guacd uses its own default
             # instead of an empty (invalid) font name.
-            font_name = str(self.settings.GUACAMOLE_TERMINAL_FONT_NAME).strip()
-            if font_name:
-                params["font-name"] = font_name
-            params["font-size"] = str(self.settings.GUACAMOLE_TERMINAL_FONT_SIZE)
+            resolved_font_name = (
+                font_name.strip()
+                if font_name is not None
+                else str(self.settings.GUACAMOLE_TERMINAL_FONT_NAME).strip()
+            )
+            if resolved_font_name:
+                params["font-name"] = resolved_font_name
+            resolved_font_size = font_size if font_size is not None else self.settings.GUACAMOLE_TERMINAL_FONT_SIZE
+            params["font-size"] = str(resolved_font_size)
             params["color-scheme"] = color_scheme
 
         return params

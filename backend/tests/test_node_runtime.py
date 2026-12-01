@@ -749,15 +749,31 @@ def test_html5_route_validates_and_passes_terminal_colors(monkeypatch, database_
     endpoint = "/sample.json/nodes/1/html5"
 
     client = TestClient(app, follow_redirects=False)
-    result = client.get(endpoint, params={"foreground": "#000000", "background": "#F5F5F5"})
+    result = client.get(
+        endpoint,
+        params={
+            "foreground": "#000000",
+            "background": "#F5F5F5",
+            "font_name": "JetBrainsMono Nerd Font Mono",
+            "font_size": 14,
+        },
+    )
     assert result.status_code == 307
     assert create_url.await_args.kwargs["color_scheme"] == "foreground: rgb:00/00/00; background: rgb:f5/f5/f5"
+    assert create_url.await_args.kwargs["font_name"] == "JetBrainsMono Nerd Font Mono"
+    assert create_url.await_args.kwargs["font_size"] == 14
 
     create_url.reset_mock()
     for params in (
         {"foreground": "#fff"},
         {"foreground": "#ffffff; color9: rgb:00/00/00"},
         {"background": "#abcdef\n"},
+        {"font_name": "   "},
+        {"font_name": "Roboto\nMono"},
+        {"font_name": "x" * 65},
+        {"font_size": 5},
+        {"font_size": 73},
+        {"font_size": "large"},
     ):
         assert client.get(endpoint, params=params).status_code == 422
     create_url.assert_not_awaited()
@@ -826,13 +842,31 @@ def test_guacamole_terminal_scheme_applies_only_to_telnet(patched_settings, prot
     scheme = "foreground: rgb:aa/ff/99; background: rgb:00/11/00"
     service = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
     service.settings = patched_settings
-    db_params = service._connection_parameters(host="target", port=2323, protocol=protocol, color_scheme=scheme)
-    json_params = Html5SessionService._connection_parameters("target", 2323, protocol, color_scheme=scheme)
+    db_params = service._connection_parameters(
+        host="target",
+        port=2323,
+        protocol=protocol,
+        color_scheme=scheme,
+        font_name="FiraCode Nerd Font Mono",
+        font_size=13,
+    )
+    json_params = Html5SessionService._connection_parameters(
+        "target",
+        2323,
+        protocol,
+        color_scheme=scheme,
+        font_name="FiraCode Nerd Font Mono",
+        font_size=13,
+    )
     for params in (db_params, json_params):
         if protocol == "telnet":
             assert params["color-scheme"] == scheme
+            assert params["font-name"] == "FiraCode Nerd Font Mono"
+            assert params["font-size"] == "13"
         else:
             assert "color-scheme" not in params
+            assert "font-name" not in params
+            assert "font-size" not in params
 
 
 @pytest.mark.asyncio

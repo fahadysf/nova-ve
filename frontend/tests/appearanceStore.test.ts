@@ -95,6 +95,42 @@ describe('parseAppearancePrefs (#421)', () => {
     }
   });
 
+  it('preserves valid console font preferences and drops invalid values', () => {
+    const stored = JSON.stringify({
+      version: 1,
+      activeThemeId: 'theme-font',
+      themes: [
+        {
+          id: 'theme-font',
+          name: 'Console',
+          appearance: 'dark',
+          accent: null,
+          consoleFont: '  FiraCode Nerd Font Mono  ',
+          consoleFontSize: 13,
+          iconPack: 'library',
+          templateIcons: {}
+        },
+        {
+          id: 'theme-bad-font',
+          name: 'Bad Console',
+          appearance: 'dark',
+          accent: null,
+          consoleFont: 'Bad\nFont',
+          consoleFontSize: 99,
+          iconPack: 'library',
+          templateIcons: {}
+        }
+      ]
+    });
+    const prefs = parseAppearancePrefs(stored);
+    expect(prefs.themes[0]).toMatchObject({
+      consoleFont: 'FiraCode Nerd Font Mono',
+      consoleFontSize: 13
+    });
+    expect(prefs.themes[1].consoleFont).toBeUndefined();
+    expect(prefs.themes[1].consoleFontSize).toBeUndefined();
+  });
+
   it('repairs malformed themes instead of throwing', () => {
     const stored = JSON.stringify({
       activeThemeId: 7,

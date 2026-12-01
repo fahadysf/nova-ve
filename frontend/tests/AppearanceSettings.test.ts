@@ -31,6 +31,21 @@ vi.mock('$lib/api', () => ({
         }
       };
     }
+    if (path === '/system/settings') {
+      return {
+        data: {
+          console: {
+            terminal_font_options: [
+              'Roboto Mono',
+              'JetBrainsMono Nerd Font Mono',
+              'FiraCode Nerd Font Mono',
+              'MesloLGS Nerd Font Mono'
+            ],
+            terminal_font_size: 10
+          }
+        }
+      };
+    }
     throw new Error(`unexpected request ${path}`);
   }),
   ApiError: class ApiError extends Error {}
@@ -496,6 +511,39 @@ describe('AppearanceSettings (#421)', () => {
     await fireEvent.click(screen.getByTestId('theme-editor-pack-network'));
     await fireEvent.click(screen.getByTestId('theme-editor-save'));
     expect(stored().themes[0]).toMatchObject({ name: 'Offline', iconPack: 'network' });
+  });
+
+  it('lets the user configure console font and free-form font size with validation', async () => {
+    render(AppearanceSettings);
+    await fireEvent.click(screen.getByTestId('appearance-new-theme'));
+    await screen.findByTestId('theme-editor');
+
+    await fireEvent.input(screen.getByTestId('theme-editor-name'), { target: { value: 'Big Terminal' } });
+    const fontSelect = screen.getByTestId('theme-editor-console-font') as HTMLSelectElement;
+    const sizeInput = screen.getByTestId('theme-editor-console-font-size') as HTMLInputElement;
+    expect(sizeInput.tagName).toBe('INPUT');
+
+    await fireEvent.change(fontSelect, { target: { value: 'JetBrainsMono Nerd Font Mono' } });
+    await fireEvent.input(sizeInput, { target: { value: '99' } });
+    expect(screen.getByTestId('theme-editor-console-font-size-error')).toBeInTheDocument();
+
+    await fireEvent.submit(screen.getByTestId('theme-editor'));
+    expect(screen.getByTestId('theme-editor-error')).toHaveTextContent('Fix the console font size');
+    expect(screen.getByTestId('theme-editor')).toBeInTheDocument();
+
+    await fireEvent.input(sizeInput, { target: { value: '14' } });
+    expect(screen.queryByTestId('theme-editor-console-font-size-error')).toBeNull();
+    const preview = screen.getByTestId('theme-editor-console-preview');
+    expect(preview.style.fontSize).toBe('14pt');
+    expect(preview.style.fontFamily).toContain('JetBrainsMono Nerd Font Mono');
+
+    await fireEvent.click(screen.getByTestId('theme-editor-save'));
+    expect(screen.queryByTestId('theme-editor')).toBeNull();
+    expect(stored().themes[0]).toMatchObject({
+      name: 'Big Terminal',
+      consoleFont: 'JetBrainsMono Nerd Font Mono',
+      consoleFontSize: 14
+    });
   });
 
   it('renders safely from malformed stored preferences', async () => {

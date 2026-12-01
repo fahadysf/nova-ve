@@ -45,6 +45,8 @@ class Html5SessionService:
         connection_name: str,
         rdp_password: str | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
+        font_name: str | None = None,
+        font_size: int | None = None,
     ) -> str:
         encrypted_payload = self._encrypted_payload(
             current_user=current_user,
@@ -54,6 +56,8 @@ class Html5SessionService:
             connection_name=connection_name,
             rdp_password=rdp_password,
             color_scheme=color_scheme,
+            font_name=font_name,
+            font_size=font_size,
         )
         auth_token, data_source = await self._request_auth_token(encrypted_payload)
         connection_identifier = await self._connection_identifier(auth_token, data_source, connection_name)
@@ -70,6 +74,8 @@ class Html5SessionService:
         connection_name: str,
         rdp_password: str | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
+        font_name: str | None = None,
+        font_size: int | None = None,
     ) -> str:
         secret_key = self.settings.GUACAMOLE_JSON_SECRET_KEY.strip().lower()
         if not secret_key:
@@ -86,7 +92,13 @@ class Html5SessionService:
                         "id": self._connection_id(connection_name, host, port, protocol),
                         "protocol": self._guacamole_protocol(protocol),
                         "parameters": self._connection_parameters(
-                            host, port, protocol, rdp_password, color_scheme=color_scheme,
+                            host,
+                            port,
+                            protocol,
+                            rdp_password,
+                            color_scheme=color_scheme,
+                            font_name=font_name,
+                            font_size=font_size,
                         ),
                     }
                 },
@@ -210,8 +222,14 @@ class Html5SessionService:
 
     @staticmethod
     def _connection_parameters(
-        host: str, port: int, protocol: str, rdp_password: str | None = None,
-        *, color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
+        host: str,
+        port: int,
+        protocol: str,
+        rdp_password: str | None = None,
+        *,
+        color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
+        font_name: str | None = None,
+        font_size: int | None = None,
     ) -> dict[str, str]:
         parameters = {
             "hostname": host,
@@ -221,8 +239,15 @@ class Html5SessionService:
             parameters.update(rdp_connection_parameters(rdp_password))
         if protocol == "telnet":
             settings = get_settings()
-            parameters["font-name"] = settings.GUACAMOLE_TERMINAL_FONT_NAME
-            parameters["font-size"] = str(settings.GUACAMOLE_TERMINAL_FONT_SIZE)
+            resolved_font_name = (
+                font_name.strip()
+                if font_name is not None
+                else str(settings.GUACAMOLE_TERMINAL_FONT_NAME).strip()
+            )
+            if resolved_font_name:
+                parameters["font-name"] = resolved_font_name
+            resolved_font_size = font_size if font_size is not None else settings.GUACAMOLE_TERMINAL_FONT_SIZE
+            parameters["font-size"] = str(resolved_font_size)
             parameters["color-scheme"] = color_scheme
         return parameters
 

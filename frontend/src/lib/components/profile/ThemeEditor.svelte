@@ -23,7 +23,17 @@
   } from '$lib/services/nodeIcons';
   import { LIBRARY_ICONS, LIBRARY_ICON_IDS, type NodeIconColors, type NodeIconStyle } from '$lib/icons/library';
   import NodeGlyphIcon from '$lib/components/NodeGlyphIcon.svelte';
-  import { CONSOLE_COLOR_PRESETS, resolveConsoleColors, type ConsoleColors } from '$lib/services/consoleColors';
+  import {
+    CONSOLE_COLOR_PRESETS,
+    CONSOLE_FONT_OPTIONS,
+    DEFAULT_CONSOLE_FONT_SIZE,
+    MAX_CONSOLE_FONT_SIZE,
+    MIN_CONSOLE_FONT_SIZE,
+    normalizeConsoleFont,
+    normalizeConsoleFontSize,
+    resolveConsoleColors,
+    type ConsoleColors
+  } from '$lib/services/consoleColors';
   import { ACCENT_SWATCHES, normalizeAccentHex } from '$lib/services/themeAccent';
   import { fetchAppearanceIconAssets, type AppearanceIconAsset } from '$lib/services/appearanceIconAssets';
 
@@ -43,8 +53,19 @@
 
   let nameInput: HTMLInputElement | null = null;
   let customAccentInput: HTMLInputElement | null = null;
+  let consoleFontSizeInput: HTMLInputElement | null = null;
   /** Why the last Save was refused (empty name, or the store's own message). */
   let saveError = '';
+
+  let consoleFontOptions: string[] = [...CONSOLE_FONT_OPTIONS];
+  let systemDefaultFontSize = DEFAULT_CONSOLE_FONT_SIZE;
+  let consoleFontSizeText = draft.consoleFontSize != null ? String(draft.consoleFontSize) : '';
+  let consoleFontSizeError = '';
+
+  $: allConsoleFontOptions =
+    draft.consoleFont && !consoleFontOptions.includes(draft.consoleFont)
+      ? [...consoleFontOptions, draft.consoleFont]
+      : consoleFontOptions;
 
   // --- Template list -------------------------------------------------------
   // Loaded independently of the other fields so name/appearance/pack editing
@@ -112,6 +133,29 @@
     assetsFailed = result.status === 'error';
     libraryIcons = result.status === 'ok' ? result.icons : [];
     libraryAssets = new Set(libraryIcons.map((icon) => icon.filename));
+  }
+
+  async function loadConsoleSettings(): Promise<void> {
+    try {
+      const response = await apiRequest<{
+        console?: {
+          terminal_font_options?: unknown;
+          terminal_font_size?: unknown;
+        };
+      }>('/system/settings', { suppressToast: true });
+      if (disposed) return;
+      const options = response.data?.console?.terminal_font_options;
+      if (Array.isArray(options)) {
+        const valid = options
+          .map((item) => normalizeConsoleFont(item))
+          .filter((item): item is string => item !== null);
+        if (valid.length > 0) consoleFontOptions = valid;
+      }
+      const defaultSize = normalizeConsoleFontSize(response.data?.console?.terminal_font_size);
+      if (defaultSize !== null) systemDefaultFontSize = defaultSize;
+    } catch {
+      // Keep shipped defaults when settings are unavailable.
+    }
   }
 
   async function loadTemplates(): Promise<void> {
@@ -286,6 +330,36 @@
     syncPreview();
   }
 
+  function setConsoleFont(value: string) {
+    const font = normalizeConsoleFont(value);
+    draft = { ...draft, consoleFont: font ?? undefined };
+    syncPreview();
+  }
+
+  function onConsoleFontSizeInput(event: Event) {
+    const raw = (event.currentTarget as HTMLInputElement).value;
+    consoleFontSizeText = raw;
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      consoleFontSizeError = '';
+      draft = { ...draft, consoleFontSize: undefined };
+      syncPreview();
+      return;
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      consoleFontSizeError = `Enter a whole number between ${MIN_CONSOLE_FONT_SIZE} and ${MAX_CONSOLE_FONT_SIZE}.`;
+      return;
+    }
+    const parsed = normalizeConsoleFontSize(Number(trimmed));
+    if (parsed === null) {
+      consoleFontSizeError = `Font size must be between ${MIN_CONSOLE_FONT_SIZE} and ${MAX_CONSOLE_FONT_SIZE}.`;
+      return;
+    }
+    consoleFontSizeError = '';
+    draft = { ...draft, consoleFontSize: parsed };
+    syncPreview();
+  }
+
   function setIconPack(value: string) {
     draft = { ...draft, iconPack: value };
     syncPreview();
@@ -321,6 +395,11 @@
       // shows. Fix the field (or pick another accent) before saving.
       saveError = 'Fix the custom accent color before saving.';
       customAccentInput?.focus();
+      return;
+    }
+    if (consoleFontSizeError) {
+      saveError = 'Fix the console font size before saving.';
+      consoleFontSizeInput?.focus();
       return;
     }
     const templateIcons: Record<string, string> = {};
@@ -359,6 +438,7 @@
     syncPreview();
     void loadTemplates();
     void loadLibraryIcons();
+    void loadConsoleSettings();
     return () => {
       disposed = true;
     };
@@ -519,23 +599,40 @@
 
       <fieldset>
         <legend class="block text-[11px] uppercase tracking-[0.05em] text-[var(--fg-4)]">Serial / Telnet console</legend>
-        <label class="mt-2 block text-[12px] text-[var(--fg-2)]">
-          Console palette
-          <select
-            value={consolePreset}
-            on:change={(event) => setConsoleColors(
-              CONSOLE_COLOR_PRESETS.find(({ label }) => label === event.currentTarget.value)?.colors
-            )}
-            class="mt-1 block w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--fg-1)]"
-          >
-            <option>Follow appearance</option>
-            {#each CONSOLE_COLOR_PRESETS as { label } (label)}
-              <option>{label}</option>
-            {/each}
-            <option disabled>Custom</option>
-          </select>
-        </label>
-        <div class="mt-2 flex flex-wrap gap-x-4 gap-y-2 text-[12px] text-[var(--fg-2)]">
+        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="block text-[12px] text-[var(--fg-2)]">
+            Console palette
+            <select
+              value={consolePreset}
+              on:change={(event) => setConsoleColors(
+                CONSOLE_COLOR_PRESETS.find(({ label }) => label === event.currentTarget.value)?.colors
+              )}
+              data-testid="theme-editor-console-palette"
+              class="mt-1 block w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--fg-1)]"
+            >
+              <option>Follow appearance</option>
+              {#each CONSOLE_COLOR_PRESETS as { label } (label)}
+                <option>{label}</option>
+              {/each}
+              <option disabled>Custom</option>
+            </select>
+          </label>
+          <label class="block text-[12px] text-[var(--fg-2)]">
+            Console font
+            <select
+              value={draft.consoleFont ?? ''}
+              on:change={(event) => setConsoleFont(event.currentTarget.value)}
+              data-testid="theme-editor-console-font"
+              class="mt-1 block w-full rounded-lg border border-[var(--border-default)] bg-[var(--surface-2)] px-3 py-2 text-sm text-[var(--fg-1)]"
+            >
+              <option value="">System default</option>
+              {#each allConsoleFontOptions as font (font)}
+                <option value={font}>{font}</option>
+              {/each}
+            </select>
+          </label>
+        </div>
+        <div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-[var(--fg-2)]">
           <label class="inline-flex items-center gap-2">
             <input
               type="color"
@@ -554,13 +651,46 @@
             />
             Background
           </label>
+          <label class="inline-flex items-center gap-2">
+            <span>Font size</span>
+            <input
+              bind:this={consoleFontSizeInput}
+              type="number"
+              min={MIN_CONSOLE_FONT_SIZE}
+              max={MAX_CONSOLE_FONT_SIZE}
+              step="1"
+              inputmode="numeric"
+              value={consoleFontSizeText}
+              placeholder={String(systemDefaultFontSize)}
+              aria-invalid={consoleFontSizeError ? 'true' : undefined}
+              aria-describedby={consoleFontSizeError ? 'theme-editor-console-font-size-error' : undefined}
+              on:input={onConsoleFontSizeInput}
+              data-testid="theme-editor-console-font-size"
+              class="w-20 rounded-lg border px-2.5 py-1 text-sm transition-colors {consoleFontSizeError
+                ? 'border-[var(--border-danger)] bg-[var(--surface-2)] text-[var(--fg-1)]'
+                : 'border-[var(--border-default)] bg-[var(--surface-2)] text-[var(--fg-1)] focus:border-[var(--border-focus)]'}"
+            />
+            <span class="text-[11px] text-[var(--fg-4)]">pt</span>
+          </label>
         </div>
+        {#if consoleFontSizeError}
+          <p
+            id="theme-editor-console-font-size-error"
+            data-testid="theme-editor-console-font-size-error"
+            class="mt-1.5 text-[11px] text-red-300"
+          >
+            {consoleFontSizeError}
+          </p>
+        {/if}
         <div
-          class="mt-2 rounded-lg border border-[var(--border-default)] px-3 py-2 font-mono text-sm"
+          data-testid="theme-editor-console-preview"
+          class="mt-2 overflow-hidden rounded-lg border border-[var(--border-default)] px-3 py-2 font-mono"
           style:color={consoleColors.foreground}
           style:background-color={consoleColors.background}
+          style:font-family={draft.consoleFont ? `"${draft.consoleFont}", var(--font-mono), monospace` : undefined}
+          style:font-size="{draft.consoleFontSize ?? systemDefaultFontSize}pt"
         >Router&gt; show version</div>
-        <p class="mt-1.5 text-[11px] text-[var(--fg-4)]">Save the theme, then open or reload the console to apply the colors.</p>
+        <p class="mt-1.5 text-[11px] text-[var(--fg-4)]">Save the theme, then open or reload the console to apply.</p>
       </fieldset>
 
       <fieldset>
@@ -641,13 +771,13 @@
       </fieldset>
     </div>
 
-    <div class="min-w-0">
-      <div class="block text-[11px] uppercase tracking-[0.05em] text-[var(--fg-4)]">Template icons</div>
+    <div class="flex min-w-0 flex-col lg:h-0 lg:min-h-full" data-testid="theme-editor-template-icons-column">
+      <div class="block shrink-0 text-[11px] uppercase tracking-[0.05em] text-[var(--fg-4)]">Template icons</div>
       {#if templatesLoading}
         <p class="mt-2 text-[12px] text-[var(--fg-4)]" data-testid="theme-editor-templates-loading">Loading templates…</p>
       {:else}
         {#if templatesFailed || assetsFailed}
-          <div class="mt-2 flex flex-wrap items-center gap-3">
+          <div class="mt-2 flex shrink-0 flex-wrap items-center gap-3">
             {#if templatesFailed}
               <p class="text-[12px] text-red-300">Template icons could not be loaded.</p>
             {/if}
@@ -670,7 +800,10 @@
         {#if templateGroups.length === 0}
           <p class="mt-2 text-[12px] text-[var(--fg-4)]">No templates.</p>
         {:else}
-          <div class="mt-2 max-h-[26rem] space-y-3 overflow-y-auto pr-1">
+          <div
+            data-testid="theme-editor-template-list"
+            class="mt-2 max-h-[26rem] space-y-3 overflow-y-auto pr-1 lg:min-h-0 lg:max-h-none lg:flex-1"
+          >
             {#each templateGroups as group (group.type)}
               <div>
                 <div class="text-[10px] uppercase tracking-[0.05em] text-[var(--fg-4)]">{typeLabel(group.type)}</div>

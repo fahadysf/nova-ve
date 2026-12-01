@@ -15,6 +15,17 @@ export const CONSOLE_COLOR_PRESETS = [
   { label: 'Amber on charcoal', colors: { foreground: '#fcd34d', background: '#171717' } }
 ];
 
+export const CONSOLE_FONT_OPTIONS = [
+  'Roboto Mono',
+  'JetBrainsMono Nerd Font Mono',
+  'FiraCode Nerd Font Mono',
+  'MesloLGS Nerd Font Mono'
+] as const;
+
+export const DEFAULT_CONSOLE_FONT_SIZE = 10;
+export const MIN_CONSOLE_FONT_SIZE = 6;
+export const MAX_CONSOLE_FONT_SIZE = 72;
+
 export function resolveConsoleColors(theme: {
   appearance: ThemeAppearance;
   consoleColors?: ConsoleColors | null;
@@ -28,4 +39,17 @@ export function normalizeConsoleColors(value: unknown): ConsoleColors | null {
   const foreground = normalizeAccentHex(colors.foreground);
   const background = normalizeAccentHex(colors.background);
   return foreground && background ? { foreground, background } : null;
+}
+
+export function normalizeConsoleFont(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64 || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function normalizeConsoleFontSize(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return null;
+  if (value < MIN_CONSOLE_FONT_SIZE || value > MAX_CONSOLE_FONT_SIZE) return null;
+  return value;
 }

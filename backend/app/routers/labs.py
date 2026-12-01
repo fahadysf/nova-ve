@@ -3067,6 +3067,11 @@ async def node_html5(
     *,
     foreground: Annotated[str | None, Query(pattern=r"^#[0-9a-fA-F]{6}$")] = None,
     background: Annotated[str | None, Query(pattern=r"^#[0-9a-fA-F]{6}$")] = None,
+    font_name: Annotated[
+        str | None,
+        Query(min_length=1, max_length=64, pattern=r"^[^\x00-\x1f\x7f]*\S[^\x00-\x1f\x7f]*$"),
+    ] = None,
+    font_size: Annotated[int | None, Query(ge=6, le=72)] = None,
 ):
     # #268 — ``console`` selects which declared console session to open:
     # ``primary`` (default) or ``second`` when the node exposes one.
@@ -3147,6 +3152,7 @@ async def node_html5(
         if console_info["console"] == "rdp":
             rdp_password = await asyncio.to_thread(runtime_service.platform_rdp_password, data, node_id)
         color_scheme = terminal_color_scheme(foreground, background)
+        resolved_font_name = font_name.strip() if font_name else None
         if settings.GUACAMOLE_DATABASE_URL.strip():
             # The secondary session gets its own stable connection key so the
             # two consoles of one node never share a Guacamole connection.
@@ -3162,6 +3168,8 @@ async def node_html5(
                 connection_key=connection_key,
                 rdp_password=rdp_password,
                 color_scheme=color_scheme,
+                font_name=resolved_font_name,
+                font_size=font_size,
             )
         else:
             html5_url = await Html5SessionService().create_console_url(
@@ -3172,6 +3180,8 @@ async def node_html5(
                 connection_name=console_info["name"],
                 rdp_password=rdp_password,
                 color_scheme=color_scheme,
+                font_name=resolved_font_name,
+                font_size=font_size,
             )
     except (Html5SessionError, GuacamoleDatabaseError, NodeRuntimeError) as exc:
         return {

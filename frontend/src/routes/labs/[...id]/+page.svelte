@@ -966,8 +966,11 @@
   function buildHtml5ConsoleUrl(nodeId: number, mode: ConsoleTab['mode'], attachment: string): string {
     // ``attachment`` (#429) names the relay session this launch creates; the
     // snippet runner presents it back so a run lands on this console only.
-    const { foreground, background } = resolveConsoleColors($appearance.activeTheme);
+    const theme = $appearance.activeTheme;
+    const { foreground, background } = resolveConsoleColors(theme);
     const query = new URLSearchParams({ ts: String(Date.now()), attachment, foreground, background });
+    if (theme.consoleFont) query.set('font_name', theme.consoleFont);
+    if (theme.consoleFontSize != null) query.set('font_size', String(theme.consoleFontSize));
     if (mode === 'second') query.set('console', mode);
     return `/api/labs/${labId}/nodes/${nodeId}/html5?${query}`;
   }
@@ -977,8 +980,11 @@
   // in a live console; the embedded window keeps its own session. No
   // attachment nonce: a snippet runner can only ride an embedded console.
   function popOutConsoleTab(nodeId: number, mode: 'primary' | 'second' = 'primary') {
-    const { foreground, background } = resolveConsoleColors($appearance.activeTheme);
+    const theme = $appearance.activeTheme;
+    const { foreground, background } = resolveConsoleColors(theme);
     const query = new URLSearchParams({ ts: String(Date.now()), foreground, background });
+    if (theme.consoleFont) query.set('font_name', theme.consoleFont);
+    if (theme.consoleFontSize != null) query.set('font_size', String(theme.consoleFontSize));
     if (mode === 'second') query.set('console', mode);
     window.open(`/api/labs/${labId}/nodes/${nodeId}/html5?${query}`, '_blank', 'noopener');
   }
