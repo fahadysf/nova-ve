@@ -66,22 +66,40 @@ verify_wallpaper() {
 }
 
 verify_telnet_shell() {
-  listener_up 23 || fail "telnet second console is not listening on 23"
+  listener_up 23 || fail "telnet console is not listening on 23"
 
-  # A quote inside the marker prevents the input echo from matching.
-  local console_ok
-  console_ok="$(docker exec -i "$container" /bin/bash -s <<'EOF' 2>/dev/null || echo no
+  # One session that is dropped, never exited, as a closed console tab does.
+  # A quote inside each marker prevents the input echo from matching.
+  local console_state
+  console_state="$(docker exec -i "$container" /bin/bash -s <<'EOF' 2>/dev/null || true
 exec 3<>/dev/tcp/127.0.0.1/23
-printf 'echo nova-ve-console-"ok"\nexit\n' >&3
+# A fresh tag per run, so a line left by an earlier attempt cannot pass this one.
+tag="${RANDOM}${RANDOM}"
+printf 'echo nova-ve-console-"ok"-%s; [ "$PWD" = "$HOME" ] && echo nova-ve-console-"home"\n' "${tag}" >&3
+shell=no home=no saved=no
 for _ in {1..10}; do
   IFS= read -r -t 1 line <&3 || continue
-  [[ "${line}" == *nova-ve-console-ok* ]] && { echo yes; exit 0; }
+  [[ "${line}" == *nova-ve-console-ok* ]] && shell=yes
+  [[ "${line}" == *nova-ve-console-home* ]] && { home=yes; break; }
 done
-echo no
+# The command must reach the history file while the session is still open.
+for _ in {1..10}; do
+  grep -qs "nova-ve-console-\"ok\"-${tag}" "${HOME}/.bash_history" && { saved=yes; break; }
+  sleep 0.5
+done
+exec 3>&-
+sed -i '/nova-ve-console-/d' "${HOME}/.bash_history" 2>/dev/null
+echo "${shell} ${home} ${saved}"
 EOF
   )"
-  [[ "${console_ok}" == yes ]] || fail "telnet second console does not offer a shell"
-  say "telnet second console offers a shell"
+  local shell home saved
+  read -r shell home saved <<<"${console_state:-no no no}"
+  [[ "${shell}" == yes ]] || fail "telnet console does not offer a shell"
+  say "telnet console offers a shell"
+  [[ "${home}" == yes ]] || fail "telnet console does not start in the home directory"
+  say "telnet console starts in the home directory"
+  [[ "${saved}" == yes ]] || fail "telnet console does not save history before the session ends"
+  say "telnet console saves history as commands run"
 }
 
 verify_eth0_dhcp_client() {
@@ -183,8 +201,7 @@ case "$kind" in
     listener_up 22 || fail "sshd is not listening on 22"
     say "sshd listening (port 22)"
 
-    listener_up 23 || fail "telnet console is not listening on 23"
-    say "telnet console listening (port 23)"
+    verify_telnet_shell
 
     for tool in ssh iperf3 tcpdump git curl; do
       run "command -v $tool >/dev/null" || fail "$tool missing"
