@@ -11,6 +11,9 @@ from app.core.security import hash_password, verify_password
 
 settings = get_settings()
 MIN_SESSION_MAX_AGE = 14400
+#: Renew ``session_expires`` at most once per interval so concurrent requests
+#: do not serialize on a single ``users`` row lock and WAL fsync.
+SESSION_EXTEND_INTERVAL = 60
 
 
 def session_max_age_seconds() -> int:
@@ -79,13 +82,31 @@ class AuthService:
         )
         user = result.scalar_one_or_none()
         if user:
-            user.session_expires = now + session_max_age_seconds()
-            # #475: keep the badge honest when the reconcile sweep raced an
-            # in-flight request — a session that still validates is online,
-            # whatever a sweep that read a stale expiry decided.
-            if not user.online:
-                user.online = True
-            await self.db.commit()
+            new_expires = now + session_max_age_seconds()
+            extend_threshold = new_expires - SESSION_EXTEND_INTERVAL
+            needs_extend = user.session_expires <= extend_threshold
+            needs_online = not user.online
+            if needs_extend or needs_online:
+                # Guard the UPDATE on session_token and the same staleness
+                # predicate so concurrent callers or a concurrent logout cannot
+                # overwrite a newer token or stamp stale expiry values.
+                await self.db.execute(
+                    update(User)
+                    .where(
+                        User.username == username,
+                        User.session_token == token,
+                        or_(
+                            User.session_expires <= extend_threshold,
+                            User.online.is_(False),
+                        ),
+                    )
+                    .values(session_expires=new_expires, online=True)
+                    .execution_options(synchronize_session=False)
+                )
+                await self.db.commit()
+                user.session_expires = new_expires
+                if needs_online:
+                    user.online = True
         return user
 
     async def destroy_session(self, user: User) -> None:

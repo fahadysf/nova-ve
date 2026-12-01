@@ -546,12 +546,114 @@ async def test_auth_validate_session_renews_expiry(monkeypatch):
         session_expires=now + 30,
         online=True,
     )
-    db = FakeDB(execute_results=[FakeResult(scalar=user)])
+    db = FakeDB(execute_results=[FakeResult(scalar=user), FakeResult()])
 
     validated = await AuthService(db).validate_session("token-1", "admin")
     assert validated is user
     assert user.session_expires > now + 14000
     assert db.commit_count == 1
+
+
+@pytest.mark.asyncio
+async def test_auth_validate_session_skips_write_when_expiry_is_fresh(monkeypatch):
+    monkeypatch.setattr("app.services.auth_service.settings", SimpleNamespace(SESSION_MAX_AGE=14400))
+    now = int(__import__("time").time())
+    fresh_expiry = now + 14350
+    user = SimpleNamespace(
+        username="admin",
+        session_token="token-1",
+        session_expires=fresh_expiry,
+        online=True,
+    )
+    db = FakeDB(execute_results=[FakeResult(scalar=user)])
+
+    validated = await AuthService(db).validate_session("token-1", "admin")
+    assert validated is user
+    assert user.session_expires == fresh_expiry
+    assert db.commit_count == 0
+
+
+@pytest.mark.asyncio
+async def test_auth_validate_session_renews_at_throttle_boundary(monkeypatch):
+    from app.services.auth_service import SESSION_EXTEND_INTERVAL
+
+    monkeypatch.setattr("app.services.auth_service.settings", SimpleNamespace(SESSION_MAX_AGE=14400))
+    now = int(__import__("time").time())
+    monkeypatch.setattr("app.services.auth_service.time.time", lambda: now)
+    boundary_expiry = now + 14400 - SESSION_EXTEND_INTERVAL
+    user = SimpleNamespace(
+        username="admin",
+        session_token="token-1",
+        session_expires=boundary_expiry,
+        online=True,
+    )
+    db = FakeDB(execute_results=[FakeResult(scalar=user), FakeResult()])
+
+    validated = await AuthService(db).validate_session("token-1", "admin")
+    assert validated is user
+    assert user.session_expires == now + 14400
+    assert db.commit_count == 1
+
+
+@pytest.mark.asyncio
+async def test_auth_validate_session_self_heals_offline_even_when_fresh(monkeypatch):
+    monkeypatch.setattr("app.services.auth_service.settings", SimpleNamespace(SESSION_MAX_AGE=14400))
+    now = int(__import__("time").time())
+    monkeypatch.setattr("app.services.auth_service.time.time", lambda: now)
+    fresh_expiry = now + 14390
+    user = SimpleNamespace(
+        username="admin",
+        session_token="token-1",
+        session_expires=fresh_expiry,
+        online=False,
+    )
+    db = FakeDB(execute_results=[FakeResult(scalar=user), FakeResult()])
+
+    validated = await AuthService(db).validate_session("token-1", "admin")
+    assert validated is user
+    assert user.online is True
+    assert user.session_expires == now + 14400
+    assert db.commit_count == 1
+
+
+@pytest.mark.asyncio
+async def test_auth_validate_session_conditional_update_guards_against_concurrent_races(monkeypatch):
+    from sqlalchemy.dialects import postgresql
+
+    monkeypatch.setattr("app.services.auth_service.settings", SimpleNamespace(SESSION_MAX_AGE=14400))
+    now = int(__import__("time").time())
+    monkeypatch.setattr("app.services.auth_service.time.time", lambda: now)
+    user = SimpleNamespace(
+        username="admin",
+        session_token="token-1",
+        session_expires=now + 30,
+        online=True,
+    )
+    executed = []
+
+    class RecordingDB(FakeDB):
+        async def execute(self, query):
+            executed.append(query)
+            return await super().execute(query)
+
+    db = RecordingDB(execute_results=[FakeResult(scalar=user), FakeResult()])
+    await AuthService(db).validate_session("token-1", "admin")
+
+    assert len(executed) == 2
+    sql = str(executed[1].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "UPDATE users SET" in sql
+    assert "users.session_token = 'token-1'" in sql
+    assert "users.session_expires <=" in sql
+    assert "users.online IS false" in sql
+
+
+@pytest.mark.asyncio
+async def test_auth_validate_session_skips_write_for_none_user(monkeypatch):
+    monkeypatch.setattr("app.services.auth_service.settings", SimpleNamespace(SESSION_MAX_AGE=14400))
+    db = FakeDB(execute_results=[FakeResult(scalar=None)])
+
+    assert await AuthService(db).validate_session("token-1", "admin") is None
+    assert db.commit_count == 0
 
 
 @pytest.mark.asyncio
