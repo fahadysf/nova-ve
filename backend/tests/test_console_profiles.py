@@ -917,6 +917,87 @@ def test_redaction_stays_fast_on_hostile_lines(ios, vyos):
     assert time.monotonic() - started < 5
 
 
+# ------------------------------------------------------ configuration rules
+
+
+def test_shipped_configuration_rules(ios, vyos):
+    from app.services.console_profiles import FlowCommand
+
+    assert ios.flows.config_enter == (FlowCommand("configure terminal", "config"),)
+    assert ios.flows.config_exit == (FlowCommand("end", "ready"),)
+    assert ios.flows.save == (FlowCommand("write memory", "ready"),)
+    assert ios.config.allow is None and ios.config.commit == ()
+    assert ios.config.discard == (FlowCommand("end", "ready"),)
+    assert ios.config.forbidden_chars == "[?]" and ios.config.errors == ()
+    assert (ios.config.max_lines, ios.config.max_line_chars) == (50, 240)
+    assert vyos.flows.config_enter == (FlowCommand("configure", "config"),)
+    assert vyos.flows.config_exit == (FlowCommand("exit", "ready"),)
+    # From the operational prompt back to it.
+    assert vyos.flows.save == (
+        FlowCommand("configure", "config"), FlowCommand("save", "config"), FlowCommand("exit", "ready"),
+    )
+    assert vyos.config.commit == (FlowCommand("commit", "config"),)
+    assert vyos.config.discard == (FlowCommand("exit discard", "ready"),)
+    assert len(vyos.config.allow) == 3 and len(vyos.config.errors) == 3
+    assert (vyos.config.max_lines, vyos.config.max_line_chars) == (50, 240)
+
+
+def test_vyos_config_errors_match_vyos_failure_lines(vyos):
+    import re
+
+    errors = [re.compile(pattern) for pattern in vyos.config.errors]
+    failing = [
+        "  Set failed", "  Delete failed", "Commit failed", "  Configuration path: [interfaces foo] is not valid",
+        "[[interfaces ethernet eth1]] failed",
+    ]
+    passing = ["No configuration changes to commit", "[edit]", "vyos@R1# ", "Done", "  Value validation passed"]
+    assert all(any(pattern.fullmatch(line) for pattern in errors) for line in failing)
+    assert not any(pattern.fullmatch(line) for pattern in errors for line in passing)
+
+
+def test_revision_tracks_configuration_rules(ios):
+    changed = load_profile_text(_mutated(config__max_lines=10), source="changed")
+    assert changed.config.max_lines == 10 and changed.revision != ios.revision
+    without = load_profile_text(_mutated(config=None), source="without")
+    assert without.config is None and without.revision != ios.revision
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        (_mutated(config__surprise=1), "unknown key 'surprise'"),
+        (_mutated(config={"deny": []}), "is missing discard"),
+        (_mutated(config__discard=[]), "config.discard must have between 1 and 8"),
+        (_mutated(config__discard=[{"send": "end", "expect": "config"}]), "must end with a step that expects ready"),
+        (_mutated(config__commit=["commit"]), "every step must expect config"),
+        (_mutated(config__commit=[{"send": "commit", "expect": "maybe"}]), "expect must be one of"),
+        (_mutated(config__commit=[{"send": "commit {{x}}", "expect": "config"}]), "placeholders"),
+        (_mutated(config__commit=[{"send": "commit", "when": "config"}]), "unknown key 'when'"),
+        (_mutated(config__forbidden_chars="ab"), "one character class"),
+        (_mutated(config__forbidden_chars="[a]b"), "one character class"),
+        (_mutated(config__allow=[]), "between 1 and 32"),
+        (_mutated(config__allow=["^(a+)+$"]), "must not nest"),
+        (_mutated(config__deny=["^set( .*)*$"]), "must not nest"),
+        (_mutated(config__errors=["a*a*"]), "same atom twice"),
+        (_mutated(config__max_lines=51), "between 1 and 50"),
+        (_mutated(config__max_lines=0), "between 1 and 50"),
+        (_mutated(config__max_line_chars=257), "between 16 and 256"),
+        (_mutated(config__max_lines=True), "must be an integer"),
+        (_mutated(flows__config_enter=["configure terminal"]), "config_enter must end with a step that expects config"),
+        (_mutated(flows__config_enter=[]), "needs flows.config_enter"),
+        (_mutated(flows__config_exit=[{"send": "end", "expect": "config"}]), "config_exit must end"),
+        (_mutated(flows__save=[{"send": "write memory", "expect": "config"}]), "flows.save must end"),
+        (_mutated(flows__paging_off=["terminal length 0"] * 8, flows__save=["write memory"] * 8),
+         "must stay within 64"),
+        (_mutated(modes={"exec": "x"}, flows__ready=[], flows__login=[]), "config mode declared under modes"),
+    ],
+    ids=lambda value: value if len(value) < 40 else "-",
+)
+def test_invalid_configuration_rules_are_rejected(text, problem):
+    with pytest.raises(ConsoleProfileError, match=problem):
+        load_profile_text(text, source="test")
+
+
 # ----------------------------------------------------- synthesized definitions
 
 

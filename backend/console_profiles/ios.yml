@@ -37,8 +37,9 @@ flows:
     - {when: password, send: "{{password}}", secret: true}
   paging_off: [terminal length 0]
   paging_restore: [terminal length 24]
-  config_enter: [configure terminal]
+  config_enter: [{send: configure terminal, expect: config}]
   config_exit: [end]
+  # From the privileged prompt back to it.
   save: [write memory]
   export: [show running-config]
 verbs:
@@ -118,6 +119,37 @@ redact:
   - '^([ \t]*+[0-9]++[ \t]++[0-9]++[ \t]++[^ \t@]++@\S++[ \t]++\|[ \t]*+\S++[ \t]++)\S.*$'
   - '^([ \t]*+CMD:[ \t]*+''[ \t]*+[^ \t'']++[ \t]++)\S.*$'
   - '^(.*logged command:[ \t]*+\S++[ \t]++)\S.*$'
+# Configuration lines (#562), each matched whole after normalising. IOS
+# applies every line as it is typed: there is no commit, and the discard flow
+# only leaves configuration mode, so lines already typed stay applied.
+config:
+  # `?` prints help and leaves the typed line pending.
+  forbidden_chars: '[?]'
+  # Word prefixes cover the abbreviations IOS accepts (`boo`, `ban`, `conf`).
+  deny:
+    # An EXEC command from configuration mode, and leaving configuration
+    # mode: the run does that itself.
+    - '(?i)^do( .*)?$'
+    - '(?i)^end( .*)?$'
+    # The boot image and configuration register: the node may not boot again.
+    - '(?i)^((no|de[a-z]*) )?bo[a-z-]*( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?config-r[a-z-]*( .*)?$'
+    # Banners and macros read text up to a delimiter and would swallow the
+    # lines after them. `ban` followed by a banner type is a banner;
+    # `bandwidth` stays allowed.
+    - '(?i)^((no|de[a-z]*) )?bann[a-z]*( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?ban (mo|lo|ex|inc|sl|pr|co)[a-z-]*( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?macr[a-z]*( .*)?$'
+    # The console line: a wrong setting locks this console out.
+    - '(?i)^lin[a-z]* (c[a-z]*|0)( .*)?$'
+    # Tcl, shells, command aliases, and commands run on a schedule or event.
+    - '(?i)^((no|de[a-z]*) )?(tc[a-z]*|she[a-z]*|ali[a-z]*|kr[a-z]*|ev[a-z-]*)( .*)?$'
+    # Zeroizing removes the SSH and PKI keys.
+    - '(?i)^cr[a-z]* k[a-z]* z[a-z]*( .*)?$'
+  # Leave configuration mode after a failure (lines already typed stay).
+  discard: [end]
+  max_lines: 50
+  max_line_chars: 240
 # A ping of 20 probes with a 5 second timeout takes 100 seconds. A run
 # stays well inside the 300 second budget of a multi-node batch.
 limits: {step_timeout: 110, run_timeout: 150, max_output_bytes: 262144, per_command_chars: 20000}

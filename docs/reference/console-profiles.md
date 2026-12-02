@@ -41,6 +41,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `redact` | no | Up to 32 patterns for secrets in output. See [Redaction](#redaction). |
 | `limits` | yes | `step_timeout` (1 to 300 seconds), `run_timeout` (1 to 900 seconds, at least `step_timeout`), `max_output_bytes` (4096 to 4194304) and `per_command_chars` (256 to 262144). |
 | `defaults` | no | A documented `username`, `password` or `enable_secret` to try when the user saved none. Printable ASCII, up to 64 characters. |
+| `config` | no | Which configuration lines may be typed, and how a configuration run commits and backs out. See [Configuration lines](#configuration-lines). Without it, the profile allows no configuration. |
 
 ### Flows
 
@@ -51,9 +52,13 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `ready` | Steps | Bring the console to the idle `prompt`, for example by answering a setup dialog or entering privileged mode. |
 | `login` | Steps | Sign in at a login prompt. |
 | `paging_off`, `paging_restore` | Commands | Turn paging off before a run and back on after it. |
-| `config_enter`, `config_exit`, `save`, `export` | Commands | Enter and leave configuration mode, save, and print the running configuration. |
+| `config_enter`, `config_exit` | Commands with `expect` | Enter configuration mode from the idle prompt, and return to it. |
+| `save` | Commands with `expect` | Save the running configuration, starting and ending at the idle prompt. |
+| `export` | Commands | Print the running configuration. |
 
 A step has `when` (a mode name), `send` and optional `secret` and `optional`. The server sends `send` only while the console's last line is in mode `when`. `send` is literal text, empty for Enter alone, or exactly one of `{{username}}`, `{{password}}` and `{{enable_secret}}`. A step that sends a password or enable secret must set `secret: true`, which keeps the keystrokes out of recordings, logs and results. `optional: true` on a variable step means the value may be missing. If the device asks for it anyway, the flow stops and nothing is typed.
+
+A command is plain text, or a mapping `{send: <text>, expect: ready|config}` in the flows that take `expect`. `expect` names the prompt the command must end at: `ready` (the idle `prompt`, the default) or `config` (the `config` mode, which `modes` must then declare). A command that ends anywhere else fails the run. The loader checks the shape of each flow: `config_enter` must end at `config`, and `config_exit` and `save` must end at `ready`.
 
 ```yaml
 flows:
@@ -64,6 +69,9 @@ flows:
     - {when: login, send: "{{username}}"}
     - {when: password, send: "{{password}}", secret: true}
   paging_off: [terminal length 0]
+  config_enter: [{send: configure, expect: config}]
+  config_exit: [exit]
+  save: [{send: configure, expect: config}, {send: save, expect: config}, exit]
 ```
 
 ### Verbs
@@ -94,6 +102,54 @@ The shipped profiles deny these commands:
 | --- | --- |
 | `ios` | `show tech-support`, `show crypto isakmp key`, `show snmp community`, `show snmp host`, `show snmp group`, `show vtp password`, `show archive config differences` or `incremental-diffs` with a file argument, any command with the word `to-file`, `redirect`, `append`, `tee` or `format`, and any command with a URL (`tftp://…`) or file system prefix (`flash:`, `nvram:…`). |
 | `vyos` | `show log tail`, `show log follow`, `show log file` with a path that contains `/` or `..`, `show tech-support`, `show snmp community` and `show snmp community-mapping`, `show pki … private`, `show pki openvpn shared-secret`, `show wireguard keypairs privkey`, `show vpn ike secrets` and `show configuration json`. In JSON, SNMP community names are object keys on lines of their own, where redaction cannot recognize them. |
+
+## Configuration lines
+
+The `config` section decides which lines may be typed in configuration mode. The server checks every line of a request before it types anything: if one line is refused, nothing is typed, and the result names each refused line and why.
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `allow` | no | One to 32 patterns. When set, a line must fully match one of them. When absent, any line that no other rule refuses is allowed. |
+| `deny` | no | Up to 32 patterns. A line that fully matches one is refused, even when an allow pattern matches it too. |
+| `forbidden_chars` | no | One character class, such as `'[;&\|]'`. A line that contains any of its characters is refused. |
+| `commit` | no | Commands that make the typed lines take effect, run in configuration mode after the last line. Every command must expect `config`. Leave it out for a platform that applies each line as it is typed. |
+| `discard` | yes | Commands that leave configuration mode without keeping uncommitted changes, ending at `ready`. A failed run types them. |
+| `errors` | no | Up to 32 patterns for lines that report a configuration error. They add to the profile's `errors`. |
+| `max_lines` | no | The most lines one request may hold, 1 to 50 (default 50). |
+| `max_line_chars` | no | The longest line after normalizing, 16 to 256 characters (default 240). |
+
+A profile with `config` must declare a `config` mode and both `config_enter` and `config_exit`. Paging, configuration and save flows plus `max_lines` must stay within 64 steps.
+
+Each line is normalized like a command, then checked in this order:
+
+1. A line with control characters or non-ASCII text, an empty line, or one longer than `max_line_chars` is refused. Control characters are always refused, whatever the profile says.
+2. A line that contains `{{` or `}}` is refused.
+3. A line that contains a character of `forbidden_chars` is refused.
+4. A line that fully matches a `deny` pattern is refused.
+5. When `allow` is set, a line that fully matches no `allow` pattern is refused.
+
+The shipped profiles use these rules:
+
+| Profile | Rules |
+| --- | --- |
+| `ios` | Any line except: `do`, `end`, `boot …` and `config-register …` (also after `no` or `default`), banners (`banner …`, and `ban` followed by a banner type), `macro …`, `line con …` and `line 0`, `tclsh`, `shell …`, `alias …`, `kron …`, `event …` and `crypto key zeroize …`, in any abbreviation IOS accepts. `?` is forbidden, because it prints help and leaves the line pending. No commit; `discard` is `end`. |
+| `vyos` | Only `set` with at least one path word, `delete` with at least two, and `comment` with a path and a quoted text. A quoted value may only end the line. Lines that touch `system image` or `system console` are refused, as is a word starting with `#`, which starts a shell comment. The characters `` $ ` \ ; & \| < > ! * ? ~ { } ( ) [ ] `` are forbidden, because the VyOS shell would expand or interpret them. `commit` is `commit`; `discard` is `exit discard`. Errors: `Set failed`, `Delete failed`, `Comment failed`, `Commit failed`, `Save failed`, `Configuration path: […] is not valid` and `[[…]] failed`. |
+
+### How a configuration run works
+
+A configuration run follows the same rules as a command run: the same console checks, sign-in, one run per user, and use of your own open console only while it sits at its idle prompt. It then:
+
+1. turns paging off and runs `config_enter`;
+2. types each line, waits for a configuration-mode prompt, and checks the answer for errors;
+3. runs `commit`, then `config_exit`;
+4. if a save was requested, runs `save` from the idle prompt;
+5. restores paging.
+
+A line error, a commit error or a line that leaves configuration mode stops the run. The remaining lines are not sent, `discard` runs and paging is restored. A step that outlives `limits.step_timeout`, or a run that outlives `limits.run_timeout`, is stopped with the profile's interrupt key first. A run cancelled by its caller backs out the same way.
+
+On IOS each line takes effect as it is typed. After a failure, lines reported as `ok` stay applied; `discard` only leaves configuration mode.
+
+The run record lists the lines with secrets redacted, as described below.
 
 ## Redaction
 

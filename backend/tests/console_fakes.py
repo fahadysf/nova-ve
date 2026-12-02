@@ -33,6 +33,8 @@ IOL_VRRP = [
     "  Master Advertisement interval is 1.000 sec",
     "  Master Down interval is 3.570 sec",
 ]
+IOS_INVALID = "                  ^\r\n% Invalid input detected at '^' marker.\r\n\r\n"
+IOS_CONFIG_LOG = "\r\n*Dec  2 10:00:00.000: %SYS-5-CONFIG_I: Configured from console by console\r\n"
 IOL_RUNNING = [
     "Building configuration...",
     "",
@@ -209,14 +211,25 @@ class FakeIol(_Console):
     opens a session to another device that asks for a password (or, with
     ``remote_login``, a user name first). The password ``r2`` signs in there
     (``R2>``), where ``enable`` asks for a password that is never right.
+
+    Configuration mode (#562): ``interface <x>`` enters ``Router(config-if)#``,
+    ``exit`` leaves a sub-mode (and configuration mode from the top), ``end``
+    returns to ``Router#``; a line starting with ``bad`` is invalid input and
+    every other line is accepted into ``config_lines``. ``config_log`` prints
+    the ``%SYS-5-CONFIG_I`` message after the prompt on ``end``, without
+    reprinting the prompt, as IOS without ``logging synchronous`` does.
+    ``write memory`` saves ``config_lines`` into ``saved``.
     """
 
     SILENT_MODES = frozenset({"enable_password", "remote_password", "remote_enable"})
     ABORT_KEY = "\x1e"  # Ctrl-Shift-6
 
     def __init__(self, *, setup: bool = True, enable_secret: str | None = None, mode: str = "exec",
-                 remote_login: bool = False, silent_interrupt: bool = False) -> None:
+                 remote_login: bool = False, silent_interrupt: bool = False, config_log: bool = False) -> None:
         super().__init__()
+        self.config_log = config_log
+        self.config_lines: list[str] = []
+        self.saved: list[str] | None = None
         # A real IOL prints nothing for ^C at an idle prompt.
         self.silent_interrupt = silent_interrupt
         self.setup = setup
@@ -228,6 +241,7 @@ class FakeIol(_Console):
     def prompt(self) -> str:
         return {
             "exec": "Router>", "privileged": "Router#", "enable_password": "Password: ", "config": "Router(config)#",
+            "config-if": "Router(config-if)#",
             "remote_user": "Username: ", "remote_password": "Password: ", "remote_exec": "R2>",
             "remote_enable": "Password: ",
         }.get(self.mode, "")
@@ -288,12 +302,22 @@ class FakeIol(_Console):
                 await send("% Access denied\r\n\r\n")
             await send(self.prompt())
             return
-        if mode == "config":
+        if mode in ("config", "config-if"):
+            await self.paused(line)
             if line == "end":
                 self.mode = "privileged"
+            elif line == "exit":
+                self.mode = "config" if mode == "config-if" else "privileged"
+            elif line.startswith("bad"):
+                await send(IOS_INVALID)
             elif line:
-                await send("                  ^\r\n% Invalid input detected at '^' marker.\r\n\r\n")
+                self.config_lines.append(line)
+                if line.startswith("interface "):
+                    self.mode = "config-if"
             await send(self.prompt())
+            if self.mode == "privileged" and self.config_log:
+                await asyncio.sleep(0.05)
+                await send(IOS_CONFIG_LOG)
             return
         await self.paused(line)
         if line == "" or line in self.empty:
@@ -310,6 +334,9 @@ class FakeIol(_Console):
         elif line == "configure terminal" and mode == "privileged":
             self.mode = "config"
             await send("Enter configuration commands, one per line.  End with CNTL/Z.\r\n")
+        elif line == "write memory" and mode == "privileged":
+            self.saved = list(self.config_lines)
+            await send("Building configuration...\r\n[OK]\r\n")
         elif line.startswith("telnet "):
             await send(f"Trying {line.split()[1]} ... Open\r\n\r\nUser Access Verification\r\n\r\n")
             self.mode = "remote_user" if self.remote_login else "remote_password"
@@ -334,6 +361,13 @@ class FakeVyos(_Console):
     ``^C`` brings it up), ``Password:`` without echo, then the operational
     prompt ``vyos@R1:~$``. ``set terminal length``, ``show vrrp`` and
     ``ping <host> count <n>`` answer.
+
+    Configuration mode (#562): ``configure`` shows ``[edit]`` and
+    ``vyos@R1#``. ``set``/``delete``/``comment`` lines collect in ``pending``
+    (a ``set bad…`` or ``delete bad…`` line fails as VyOS reports it);
+    ``commit`` moves them to ``committed`` (or fails with ``commit_fails``);
+    ``exit discard`` drops them; ``exit`` refuses while changes are pending;
+    ``save`` copies ``committed`` to ``saved`` (or fails with ``save_fails``).
     """
 
     SILENT_MODES = frozenset({"password"})
@@ -346,9 +380,16 @@ class FakeVyos(_Console):
         self.mode = "login"
         self.login_name = ""
         self.terminal_length = 24
+        self.pending: list[str] = []
+        self.committed: list[str] = []
+        self.saved: list[str] | None = None
+        self.commit_fails = False
+        self.save_fails = False
 
     def prompt(self) -> str:
-        return {"login": "vyos login: ", "password": "Password: ", "op": "vyos@R1:~$ "}[self.mode]
+        return {
+            "login": "vyos login: ", "password": "Password: ", "op": "vyos@R1:~$ ", "config": "vyos@R1# ",
+        }[self.mode]
 
     async def on_connect(self, send) -> None:
         if self.banner:
@@ -375,8 +416,14 @@ class FakeVyos(_Console):
                 await send("\r\nLogin incorrect\r\n" + self.prompt())
             return
         await self.paused(line)
+        if self.mode == "config":
+            await self.configure(line, send)
+            return
         if line == "" or line in self.empty:
             pass
+        elif line == "configure":
+            self.mode = "config"
+            await send("[edit]\r\n")
         elif line.startswith("set terminal length "):
             self.terminal_length = int(line.rsplit(" ", 1)[1])
         elif line == "show vrrp":
@@ -389,3 +436,47 @@ class FakeVyos(_Console):
         else:
             await send(f"\r\n  Invalid command: [{line.split(' ', 1)[0]}]\r\n\r\n")
         await send(self.prompt())
+
+    async def configure(self, line: str, send) -> None:
+        """One line typed in configuration mode."""
+        word = line.split(" ", 1)[0]
+        if line == "":
+            pass
+        elif word in ("set", "delete", "comment") and line.split(" ")[1:2] == ["bad"]:
+            if word == "delete":
+                await send("\r\n  Nothing to delete (the specified node does not exist)\r\n  Delete failed\r\n\r\n")
+            else:
+                await send(f"\r\n  Configuration path: [{line.split(' ', 1)[1]}] is not valid\r\n"
+                           f"  {word.capitalize()} failed\r\n\r\n")
+        elif word in ("set", "delete", "comment"):
+            self.pending.append(line)
+        elif line == "commit":
+            if self.commit_fails:
+                await send("\r\n[ interfaces ethernet eth1 ]\r\nVyOS had an issue completing a command.\r\n\r\n"
+                           "[[interfaces ethernet eth1]] failed\r\nCommit failed\r\n")
+            elif not self.pending:
+                await send("No configuration changes to commit\r\n")
+            else:
+                self.committed += self.pending
+                self.pending = []
+        elif line == "save":
+            if self.save_fails:
+                await send("Cannot open /config/config.boot\r\nSave failed\r\n")
+            else:
+                self.saved = list(self.committed)
+                await send("Saving configuration to '/config/config.boot'...\r\nDone\r\n")
+        elif line == "exit discard":
+            self.pending = []
+            self.mode = "op"
+            await send("exit\r\n" + self.prompt())
+            return
+        elif line == "exit":
+            if self.pending:
+                await send("Cannot exit: configuration modified.\r\nUse 'exit discard' to discard the changes and exit.\r\n")
+            else:
+                self.mode = "op"
+                await send("exit\r\n" + self.prompt())
+                return
+        else:
+            await send(f"\r\n  Invalid command: [{word}]\r\n\r\n")
+        await send("[edit]\r\n" + self.prompt())
