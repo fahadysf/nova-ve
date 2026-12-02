@@ -177,7 +177,7 @@ async def test_a_console_config_token_runs_commands_and_reads_the_screen(api, se
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert (body["code"], body["status"]) == (200, "success")
+    assert (body["code"], body["status"], body["message"]) == (200, "success", "Commands ran.")
     data = body["data"]
     assert (data["node_id"], data["via"], data["status"], data["prompt"]) == (1, "headless", "succeeded", "R1#")
     assert data["outputs"][0] == {"command": "show vrrp", "output": "output of show vrrp", "truncated": False, "reason": None}

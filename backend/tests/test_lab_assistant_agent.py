@@ -1121,12 +1121,67 @@ async def test_an_empty_answer_mid_loop_asks_for_the_final_answer(client, make_s
 )
 async def test_a_failing_final_call_keeps_the_partial_reply(client, make_service, monkeypatch, error):
     monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_MAX_TOOL_CALLS", 1)
+    monkeypatch.setattr(agent, "PROVIDER_RETRIES", 0)  # retries have their own tests
     service = make_service(use(call("whoami"), call("whoami")), error)
     turn, events = await run_turn(client, service)
     assert turn["status"] == "failed" and turn["reason"] == error.reason and turn["message"] == error.message
     assert "stopped early" in turn["reply"] and "whoami -> ok" in turn["reply"]
     assert turn["steps"] and event(events, "message")
     assert service._usage.reserved("alice") == 0
+
+
+async def test_a_busy_model_endpoint_is_retried_and_the_turn_succeeds(client, make_service, monkeypatch):
+    monkeypatch.setattr(agent, "PROVIDER_RETRY_DELAYS", (0.0, 0.0))
+    busy = model.ProviderError("provider_busy", "The model endpoint is busy. Try again shortly.", 429)
+    overloaded = model.ProviderError("provider_error", "The model endpoint answered with status 503.", 503)
+    service = make_service(use(call("whoami")), busy, overloaded, say("Done after retries."))
+    turn, _events = await run_turn(client, service)
+    assert turn["status"] == "succeeded" and turn["reply"] == "Done after retries."
+    assert len(service.script.calls) == 4
+    assert service._usage.reserved("alice") == 0
+
+
+async def test_a_model_endpoint_that_stays_busy_after_tools_ran_ends_with_the_partial_reply(client, make_service, monkeypatch):
+    monkeypatch.setattr(agent, "PROVIDER_RETRY_DELAYS", (0.0, 0.0))
+    busy = model.ProviderError("provider_busy", "The model endpoint is busy. Try again shortly.", 429)
+    service = make_service(use(call("whoami")), busy, busy, busy)
+    turn, events = await run_turn(client, service)
+    assert turn["status"] == "failed" and turn["reason"] == "provider_busy"
+    assert "stopped early" in turn["reply"] and "whoami -> ok" in turn["reply"] and event(events, "message")
+    assert len(service.script.calls) == 4  # the first round, then one call and two retries
+    assert service._usage.reserved("alice") == 0
+
+
+async def test_a_busy_endpoint_before_any_tool_ran_fails_without_a_reply(client, make_service, monkeypatch):
+    monkeypatch.setattr(agent, "PROVIDER_RETRY_DELAYS", (0.0, 0.0))
+    busy = model.ProviderError("provider_busy", "The model endpoint is busy. Try again shortly.", 429)
+    service = make_service(busy, busy, busy)
+    turn, _events = await run_turn(client, service)
+    assert turn["status"] == "failed" and turn["reason"] == "provider_busy" and not turn["reply"]
+    assert len(service.script.calls) == 3
+
+
+async def test_a_busy_first_call_still_gets_the_tool_support_probe_and_fallback(client, make_service, monkeypatch):
+    """A 429 retried into a tools_unsupported 400 is still the turn's first call:
+    the probe and the single-answer fallback apply."""
+    monkeypatch.setattr(agent, "PROVIDER_RETRY_DELAYS", (0.0, 0.0))
+    legacy = FakeModel()
+    legacy.reply = {"reply": "From the summary.", "design": None}
+    busy = model.ProviderError("provider_busy", "The model endpoint is busy. Try again shortly.", 429)
+    service = make_service(busy, model.ProviderError("tools_unsupported", "no", 400), legacy=legacy, probe=False)
+    turn, events = await run_turn(client, service)
+    assert turn["status"] == "succeeded" and turn["reply"] == "From the summary."
+    assert service.probe.calls == 1
+    assert event(events, "notice")[0]["data"]["reason"] == "tools_unsupported"
+
+
+async def test_an_unreachable_endpoint_is_not_charged_for_its_retries(client, make_service, monkeypatch):
+    monkeypatch.setattr(agent, "PROVIDER_RETRY_DELAYS", (0.0, 0.0))
+    down = model.ProviderError("provider_unreachable", "The model endpoint could not be reached.")
+    service = make_service(down, down, say("Back."))
+    turn, _events = await run_turn(client, service)
+    assert turn["status"] == "succeeded" and turn["reply"] == "Back."
+    assert turn["usage"]["total"] == 120  # only the answered call
 
 
 async def test_a_plain_text_retry_that_fails_keeps_the_partial_reply(client, make_service, monkeypatch):
