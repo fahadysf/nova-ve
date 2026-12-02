@@ -115,9 +115,11 @@ sudo python3 deploy/scripts/prepare-vyos-image.py \
     /var/lib/nova-ve/images/qemu/vyos-<version>-clean
 ```
 
-The first argument is a qcow2 file or an image directory holding one `*.qcow2`. The second is a new directory and must not exist; its name becomes the image name, so start it with `vyos-` for the built-in template to match it. The new directory is owned like the source's directory unless you pass `--owner USER[:GROUP]`.
+The first argument is a qcow2 file or an image directory holding one `*.qcow2`. The second is a new directory and must not exist; its name becomes the image name, so start it with `vyos-` for the built-in template to match it.
 
-The script never modifies the source. Node disks are qcow2 overlays that point at the base image by path, so editing it in place would corrupt every node already built from it.
+The script never modifies the source. Node disks are qcow2 overlays that point at the base image by path, so editing it in place would corrupt every node already built from it. It refuses a source that has a backing file or an external data file, works on a scratch copy outside the image directory, re-reads and `e2fsck`-checks the result before writing it, and removes anything it created if a step fails. A pending ext4 journal is replayed in the copy only.
+
+Run with `sudo`, the script drops to the owner of the destination's parent directory (the image directory's owner, normally the service user) before it touches any file, so that user cannot steer root into writing elsewhere. The parent must not be group- or world-writable, the source must be readable by that user, and the new files belong to it. `--owner USER[:GROUP]` is accepted only when it names that same user and group. A root-owned parent keeps root, and `--owner` then sets the owner.
 
 Existing nodes keep their own interface names until you wipe them. Add new nodes from the cleaned image. A VyOS installed from the ISO inside a nova-ve node is not affected, because it first booted with that node's own NICs.
 

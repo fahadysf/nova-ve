@@ -17,6 +17,11 @@ This tool copies SOURCE to a NEW image directory with both removed.  It never
 modifies SOURCE: nova-ve node disks are qcow2 overlays backed by the base image
 by path, so editing a base image in place would corrupt every node built from it.
 
+When started as root it first drops to the owner of DEST_DIR's parent directory
+(the image directory's owner), so a user who controls that directory cannot use
+the tool to make root write elsewhere.  The parent must not be group- or
+world-writable.  A root-owned parent keeps root.
+
 Python 3 standard library only; needs ``qemu-img`` (qemu-utils), ``sfdisk``
 (fdisk; util-linux on older releases) and ``debugfs`` (e2fsprogs).
 """
@@ -31,6 +36,8 @@ import os
 import pwd
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,6 +47,7 @@ REQUIRED_TOOLS = {
     "qemu-img": "qemu-utils",
     "sfdisk": "fdisk",
     "debugfs": "e2fsprogs",
+    "e2fsck": "e2fsprogs",
 }
 EXTRA_PATH = ("/sbin", "/usr/sbin", "/usr/local/sbin")
 CONFIG_SUBPATH = "rw/opt/vyatta/etc/config"
@@ -50,6 +58,7 @@ HW_ID_RE = re.compile(rb"^[ \t]*hw-id[ \t]+\S+[ \t]*$")
 LS_P_RE = re.compile(r"^/(\d+)/(\d+)/(\d+)/(\d+)/(.*)/(\d*)/$")
 STAT_MODE_RE = re.compile(r"Mode:\s+([0-7]+)")
 STAT_OWNER_RE = re.compile(r"User:\s+(\d+)\s+Group:\s+(\d+)")
+FS_FEATURES_RE = re.compile(r"^Filesystem features:\s*(.*)$", re.MULTILINE)
 EXTENDED_DOS_TYPES = {"5", "f", "85"}
 S_IFMT = 0o170000
 S_IFDIR = 0o040000
@@ -181,6 +190,44 @@ def build_debugfs_commands(
     return commands
 
 
+def fs_needs_recovery(stats_text: str) -> bool:
+    """True when ``debugfs stats`` lists ``needs_recovery`` among the features."""
+    match = FS_FEATURES_RE.search(stats_text)
+    return bool(match) and "needs_recovery" in match.group(1).split()
+
+
+def validate_image_info(info: dict) -> None:
+    """Refuse qcow2 images that read data from files other than themselves."""
+    if info.get("format") != "qcow2":
+        raise PrepareError(f"source is not a qcow2 image (format: {info.get('format')})")
+    specific = (info.get("format-specific") or {}).get("data") or {}
+    if info.get("backing-filename") or info.get("full-backing-filename"):
+        raise PrepareError("source has a backing file; flatten it first (qemu-img convert -O qcow2)")
+    if specific.get("data-file"):
+        raise PrepareError("source uses an external data file, which is not supported")
+
+
+def scratch_candidates(dest_parent: str, tmpdir: str, euid: int | None = None) -> list[str]:
+    """Where to put the large raw copy, best first.
+
+    Prefer ``<DEST parent's parent>`` (same filesystem as the images) when we own
+    it and can write there, else the system temp dir.  Paths with ``?`` are
+    dropped because debugfs reads ``?`` as the start of its io options.
+    """
+    euid = os.geteuid() if euid is None else euid
+    candidates: list[str] = []
+    grand = os.path.dirname(dest_parent)
+    if grand and grand != dest_parent:
+        try:
+            owned = os.stat(grand).st_uid == euid
+        except OSError:
+            owned = False
+        if owned and os.access(grand, os.W_OK | os.X_OK):
+            candidates.append(grand)
+    candidates.append(tmpdir)
+    return [c for c in candidates if "?" not in c]
+
+
 # ---------------------------------------------------------------------------
 # Subprocess + debugfs access
 # ---------------------------------------------------------------------------
@@ -246,8 +293,8 @@ def inspect_partition(raw: str, offset: int) -> list[ConfigDirInfo]:
             data = read_file(raw, offset, config)
             cleaned, removed = strip_hw_ids(data)
             if removed:
-                stat = _debugfs(raw, offset, f"stat {debugfs_quote(config)}")
-                info.meta = parse_stat(stat.decode("utf-8", "replace"))
+                stat_out = _debugfs(raw, offset, f"stat {debugfs_quote(config)}")
+                info.meta = parse_stat(stat_out.decode("utf-8", "replace"))
                 info.config_new = cleaned
                 info.hw_id_lines = removed
         found.append(info)
@@ -269,21 +316,73 @@ def apply_partition(raw: str, offset: int, infos: list[ConfigDirInfo], workdir: 
     run([_tool("debugfs"), "-w", "-f", cmdfile, f"{raw}?offset={offset}"], check=False)
 
 
+def _copy_range(src: str, src_offset: int, dst: str, dst_offset: int, length: int, *, create: bool) -> None:
+    with open(src, "rb") as reader, open(dst, "wb" if create else "r+b") as writer:
+        reader.seek(src_offset)
+        writer.seek(dst_offset)
+        remaining = length
+        while remaining > 0:
+            chunk = reader.read(min(remaining, 1 << 20))
+            if not chunk:
+                break
+            writer.write(chunk)
+            remaining -= len(chunk)
+
+
+def ensure_recovered(raw: str, offset: int, size: int, scratch: str) -> None:
+    """Replay a pending ext4 journal in the scratch copy (never the source).
+
+    e2fsck loses its ``?offset=`` option when it re-opens the filesystem after
+    replaying, so the partition is checked out to its own file and copied back.
+    """
+    stats = _debugfs(raw, offset, "stats").decode("utf-8", "replace")
+    if not fs_needs_recovery(stats):
+        return
+    print(f"[prepare-vyos] filesystem at byte offset {offset} needs journal recovery; replaying it in the copy")
+    part = os.path.join(scratch, f"part-{offset}.img")
+    _copy_range(raw, offset, part, 0, size, create=True)
+    proc = run([_tool("e2fsck"), "-fy", "-E", "journal_only", part], check=False)
+    if proc.returncode not in (0, 1):
+        detail = proc.stdout.decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise PrepareError(f"journal recovery failed at byte offset {offset} (exit {proc.returncode}): {' | '.join(detail)}")
+    _copy_range(part, 0, raw, offset, size, create=False)
+    os.unlink(part)
+    stats = _debugfs(raw, offset, "stats").decode("utf-8", "replace")
+    if fs_needs_recovery(stats):
+        raise PrepareError(f"filesystem at byte offset {offset} still needs journal recovery; refusing")
+
+
 def verify_partition(raw: str, offset: int, infos: list[ConfigDirInfo]) -> None:
+    """Re-read what debugfs wrote; debugfs -f does not report per-command failures."""
     for info in infos:
-        names = {entry.name for entry in list_dir(raw, offset, info.path)}
+        entries = list_dir(raw, offset, info.path)
+        if not entries:
+            raise PrepareError(f"verification failed: {info.path} is empty or unreadable")
+        names = {entry.name for entry in entries if not entry.is_dir}
         if MAPPING_NAME in names:
             raise PrepareError(f"verification failed: {info.path}/{MAPPING_NAME} is still present")
-        if CONFIG_NAME in names:
-            data = read_file(raw, offset, f"{info.path}/{CONFIG_NAME}")
-            if strip_hw_ids(data)[1]:
-                raise PrepareError(f"verification failed: hw-id lines remain in {info.path}/{CONFIG_NAME}")
-            if not data and info.config_new:
-                raise PrepareError(f"verification failed: {info.path}/{CONFIG_NAME} is empty")
+        config = f"{info.path}/{CONFIG_NAME}"
+        if info.config_new is not None:
+            if CONFIG_NAME not in names:
+                raise PrepareError(f"verification failed: {config} is missing after the rewrite")
+            if read_file(raw, offset, config) != info.config_new:
+                raise PrepareError(f"verification failed: {config} does not hold the cleaned content")
+            stat_out = _debugfs(raw, offset, f"stat {debugfs_quote(config)}").decode("utf-8", "replace")
+            if parse_stat(stat_out) != info.meta:
+                raise PrepareError(f"verification failed: mode or owner of {config} changed")
+        elif CONFIG_NAME in names and strip_hw_ids(read_file(raw, offset, config))[1]:
+            raise PrepareError(f"verification failed: hw-id lines remain in {config}")
+    check = run([_tool("e2fsck"), "-fn", f"{raw}?offset={offset}"], check=False)
+    if check.returncode != 0:
+        tail = check.stdout.decode("utf-8", "replace").strip().splitlines()[-5:]
+        raise PrepareError(
+            f"verification failed: e2fsck reports problems at byte offset {offset} "
+            f"(exit {check.returncode}): {' | '.join(tail)}"
+        )
 
 
 # ---------------------------------------------------------------------------
-# Source / owner handling
+# Source / owner / privilege handling
 # ---------------------------------------------------------------------------
 
 
@@ -298,10 +397,16 @@ def resolve_source(source: str) -> str:
     raise PrepareError(f"source not found: {source}")
 
 
-def resolve_owner(spec: str | None, source_dir: str) -> tuple[int, int]:
-    if spec is None:
-        st = os.stat(source_dir)
-        return st.st_uid, st.st_gid
+def check_source_image(src: str) -> None:
+    proc = run([_tool("qemu-img"), "info", "-f", "qcow2", "--output=json", src])
+    try:
+        info = json.loads(proc.stdout.decode("utf-8", "replace"))
+    except ValueError:
+        raise PrepareError(f"could not read image info for {src}") from None
+    validate_image_info(info)
+
+
+def resolve_owner(spec: str) -> tuple[int, int]:
     user, _, group = spec.partition(":")
     try:
         if user.isdigit():
@@ -324,12 +429,34 @@ def resolve_owner(spec: str | None, source_dir: str) -> tuple[int, int]:
     return uid, gid
 
 
-def apply_owner(paths: list[str], uid: int, gid: int) -> None:
-    if (uid, gid) == (os.getuid(), os.getgid()):
-        return
+def plan_privileges(parent: str) -> tuple[int, int] | None:
+    """Return the (uid, gid) to drop to, or None to keep the current identity.
+
+    Only root drops: to the owner of DEST's parent, which must not be group- or
+    world-writable.  A root-owned parent keeps root.
+    """
+    try:
+        st = os.stat(parent)
+    except OSError as exc:
+        raise PrepareError(f"cannot stat {parent}: {exc.strerror}") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise PrepareError(f"destination parent is not a directory: {parent}")
     if os.geteuid() != 0:
-        print(f"[prepare-vyos] not root: leaving ownership as is (wanted {uid}:{gid})", file=sys.stderr)
-        return
+        return None
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise PrepareError(f"refusing to run as root: {parent} is group- or world-writable")
+    if st.st_uid == 0:
+        return None
+    return st.st_uid, st.st_gid
+
+
+def drop_privileges(uid: int, gid: int) -> None:
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
+def apply_owner(paths: list[str], uid: int, gid: int) -> None:
     for path in paths:
         os.chown(path, uid, gid)
 
@@ -368,25 +495,66 @@ def _report(plans: list[tuple[int, list[ConfigDirInfo]]], dry_run: bool) -> bool
     return any_change
 
 
+def make_scratch(dest_parent: str) -> str:
+    for candidate in scratch_candidates(dest_parent, tempfile.gettempdir()):
+        try:
+            return tempfile.mkdtemp(prefix=".prepare-vyos-", dir=candidate)
+        except OSError:
+            continue
+    raise PrepareError("no usable scratch directory (debugfs cannot use paths containing '?')")
+
+
 def prepare(source: str, dest: str, *, dry_run: bool, owner: str | None) -> int:
-    src = resolve_source(source)
     dest = os.path.abspath(dest)
+    parent = os.path.realpath(os.path.dirname(dest))
+    name = os.path.basename(dest)
+    if not name:
+        raise PrepareError(f"invalid destination: {dest}")
+    dest = os.path.join(parent, name)
+    drop = plan_privileges(parent)
+    explicit = resolve_owner(owner) if owner else None
+    check_tools()
+
+    # Everything below this point touches the filesystem, so shed root first.
+    if drop is not None:
+        if explicit is not None and explicit != drop:
+            raise PrepareError(
+                f"--owner {owner} would need root, but this run drops to the owner of {parent} "
+                f"({drop[0]}:{drop[1]}); use --owner {drop[0]}:{drop[1]} or omit it"
+            )
+        drop_privileges(*drop)
+    elif os.geteuid() != 0 and explicit is not None and explicit != (os.geteuid(), os.getegid()):
+        raise PrepareError(f"--owner {owner} needs root; run as root or omit --owner")
+
+    src = resolve_source(source)
+    check_source_image(src)
+    chown_to = None
+    if os.geteuid() == 0:  # root kept only for a root-owned parent: honour --owner or copy the source dir's
+        src_dir = os.stat(os.path.dirname(os.path.abspath(src)))
+        chown_to = explicit or (src_dir.st_uid, src_dir.st_gid)
+
     if os.path.lexists(dest):
         raise PrepareError(f"destination already exists: {dest}")
-    parent = os.path.dirname(dest)
-    if not os.path.isdir(parent):
-        raise PrepareError(f"destination parent directory does not exist: {parent}")
-    check_tools()
-    uid, gid = resolve_owner(owner, os.path.dirname(os.path.abspath(src)))
-
-    workdir = tempfile.mkdtemp(prefix=".prepare-vyos-", dir=parent)
+    created = False
+    partial = os.path.join(dest, f".{os.path.basename(src)}.partial")
+    scratch = None
+    done = False
     try:
-        raw = os.path.join(workdir, "disk.raw")
+        if not dry_run:
+            try:
+                os.mkdir(dest, 0o755)
+            except FileExistsError:
+                raise PrepareError(f"destination already exists: {dest}") from None
+            created = True
+            os.chmod(dest, 0o755)
+        scratch = make_scratch(parent)
+        raw = os.path.join(scratch, "disk.raw")
         print(f"[prepare-vyos] reading {src}")
-        run([_tool("qemu-img"), "convert", "-O", "raw", src, raw])
+        run([_tool("qemu-img"), "convert", "-f", "qcow2", "-O", "raw", src, raw])
 
         plans = []
-        for offset, _size in _partitions(raw):
+        for offset, size in _partitions(raw):
+            ensure_recovered(raw, offset, size, scratch)
             infos = inspect_partition(raw, offset)
             if infos:
                 plans.append((offset, infos))
@@ -396,27 +564,32 @@ def prepare(source: str, dest: str, *, dry_run: bool, owner: str | None) -> int:
         any_change = _report(plans, dry_run)
         if dry_run:
             print("[prepare-vyos] dry run: nothing written")
+            done = True
             return 0
 
         for offset, infos in plans:
-            if any(info.changed for info in infos):
-                apply_partition(raw, offset, infos, workdir, str(offset))
-        for offset, infos in plans:
-            verify_partition(raw, offset, infos)
+            changed = [info for info in infos if info.changed]
+            if changed:
+                apply_partition(raw, offset, changed, scratch, str(offset))
+                verify_partition(raw, offset, changed)
 
-        stage = os.path.join(workdir, "out")
-        os.mkdir(stage)
-        os.chmod(stage, 0o755)
-        out_file = os.path.join(stage, os.path.basename(src))
         print("[prepare-vyos] writing qcow2")
-        run([_tool("qemu-img"), "convert", "-O", "qcow2", raw, out_file])
-        os.chmod(out_file, 0o644)
-        apply_owner([out_file, stage], uid, gid)
-        if os.path.lexists(dest):
-            raise PrepareError(f"destination appeared meanwhile: {dest}")
-        os.rename(stage, dest)
+        run([_tool("qemu-img"), "convert", "-f", "raw", "-O", "qcow2", raw, partial])
+        os.chmod(partial, 0o644)
+        if chown_to is not None:
+            apply_owner([partial, dest], *chown_to)
+        os.rename(partial, os.path.join(dest, os.path.basename(src)))
+        done = True
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if created and not done:
+            if os.path.lexists(partial):
+                os.unlink(partial)
+            try:
+                os.rmdir(dest)
+            except OSError:
+                pass
 
     print(f"[prepare-vyos] {'cleaned' if any_change else 'image was already clean; copied unchanged'}: {dest}")
     print(f"[prepare-vyos] source left untouched: {src}")
@@ -437,7 +610,10 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "The basename of DEST_DIR becomes the image name; start it with 'vyos-' "
-            "(for example vyos-2026.01.01-clean) so the built-in VyOS template matches it."
+            "(for example vyos-2026.01.01-clean) so the built-in VyOS template matches it. "
+            "Run as root, the tool drops to the owner of DEST_DIR's parent directory "
+            "(which must not be group- or world-writable) before touching any file, so "
+            "SOURCE must be readable by that user and the new files belong to it."
         ),
     )
     parser.add_argument("source", metavar="SOURCE", help="a qcow2 file, or an image directory holding exactly one *.qcow2")
@@ -446,13 +622,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--owner",
         metavar="USER[:GROUP]",
-        help="owner of the new directory and file (default: owner of SOURCE's directory)",
+        help=(
+            "owner of the new directory and file; only accepted when it is the identity the run "
+            "ends up with (the owner of DEST_DIR's parent when started as root, unless "
+            "that parent is root-owned). Default: that identity, or the owner of SOURCE's "
+            "directory when root is kept"
+        ),
     )
     return parser
 
 
+def _terminate(signum, _frame) -> None:
+    raise SystemExit(128 + signum)  # unwinds through prepare()'s cleanup
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    signal.signal(signal.SIGTERM, _terminate)
+    signal.signal(signal.SIGINT, _terminate)
     try:
         return prepare(args.source, args.dest_dir, dry_run=args.dry_run, owner=args.owner)
     except PrepareError as exc:
