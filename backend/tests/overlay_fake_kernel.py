@@ -300,7 +300,7 @@ def install(helper, monkeypatch, tmp_path):
         kernel.servers.discard(bridge)
         return True
 
-    def replace(bridge, gateway, start, end, no_router, executable, uids):
+    def replace(bridge, gateway, start, end, no_router, executable, uids, *, dhcp_hosts=None):
         kernel.mutations.append(["dnsmasq", bridge])
         conf = helper._dnsmasq_paths(bridge)[0]
         conf.parent.mkdir(parents=True, exist_ok=True)

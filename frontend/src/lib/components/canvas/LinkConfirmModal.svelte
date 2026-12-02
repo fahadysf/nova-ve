@@ -77,6 +77,28 @@
     return indexes;
   }
 
+  function reservedMgmtInterfaceIndex(node: NodeData): number | null {
+    const extras = (node.extras ?? {}) as Record<string, unknown>;
+    const enabled = ['true', '1', 'yes', 'on'].includes(
+      String(extras['mgmt_access'] ?? '').trim().toLowerCase()
+    );
+    if (!enabled) return null;
+    const ethernet = node.interfaces?.length ?? node.ethernet ?? 0;
+    const pos = String(extras['mgmt_nic_position'] ?? 'last').trim().toLowerCase();
+    if (pos === 'first') return ethernet > 0 ? 0 : null;
+    if (pos === 'manual') {
+      const rawIdx = extras['mgmt_nic_index'];
+      const parsed =
+        typeof rawIdx === 'number'
+          ? rawIdx
+          : typeof rawIdx === 'string' && /^\d+$/.test(rawIdx.trim())
+            ? Number.parseInt(rawIdx.trim(), 10)
+            : Number.NaN;
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed < ethernet) return parsed;
+    }
+    return null;
+  }
+
   function interfaceOptionsFor(endpoint: DragEndpoint | null): InterfaceOption[] {
     if (!endpoint || endpoint.kind !== 'node-slot') {
       return [];
@@ -86,6 +108,7 @@
       return [];
     }
     const connected = connectedInterfaceIndexes(endpoint.nodeId);
+    const reservedMgmtIndex = reservedMgmtInterfaceIndex(node);
     return node.interfaces
       .map((iface, index) => {
         const interfaceIndex = iface.index ?? index;
@@ -98,7 +121,7 @@
           plannedMac: iface.planned_mac ?? null,
         };
       })
-      .filter((option) => !connected.has(option.index));
+      .filter((option) => !connected.has(option.index) && option.index !== reservedMgmtIndex);
   }
 
   $: sourceInterfaceOptions = interfaceOptionsFor(snapshot.source);

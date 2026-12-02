@@ -336,7 +336,14 @@ describe('NodeConfigModal secondary console', () => {
     render(NodeConfigModalHarness, { props: { open: true, mode: 'edit', catalog, node } });
     await tick();
 
-    expect([...secondConsoleSelect().options].map((option) => option.value)).toEqual(['', 'vnc']);
+    expect([...secondConsoleSelect().options].map((option) => option.value)).toEqual([
+      '',
+      'vnc',
+      'rdp',
+      'ssh',
+      'http',
+      'https',
+    ]);
   });
 
   it('clears the secondary via the none option', async () => {
@@ -362,6 +369,9 @@ describe('NodeConfigModal secondary console', () => {
       'telnet',
       'vnc',
       'rdp',
+      'ssh',
+      'http',
+      'https',
     ]);
     const payload = await submitModalForm();
     expect(payload.payload.second_console).toBe('vnc');
@@ -453,12 +463,144 @@ describe('TemplateDialog second console field', () => {
     expect(edit.second_console).toBeNull();
   });
 
-  it('shows none by default for templates without a secondary', async () => {
+  it('shows none by default for templates without a secondary and offers all 6 modes on qemu/docker', async () => {
     render(TemplateDialogHarness, { props: { template: makeLibraryTemplate() } });
     await tick();
 
+    const primarySelect = screen.getByLabelText('Primary console') as HTMLSelectElement;
+    expect([...primarySelect.options].map((option) => option.value)).toEqual([
+      'telnet',
+      'vnc',
+      'rdp',
+      'ssh',
+      'http',
+      'https',
+    ]);
+
     const select = screen.getByTestId('template-dialog-second-console') as HTMLSelectElement;
     expect(select.value).toBe('');
-    expect([...select.options].map((option) => option.value)).toEqual(['', 'vnc']);
+    expect([...select.options].map((option) => option.value)).toEqual([
+      '',
+      'vnc',
+      'rdp',
+      'ssh',
+      'http',
+      'https',
+    ]);
+  });
+
+  it('offers all 6 modes for docker templates and restricts iol/dynamips to telnet', async () => {
+    const { rerender } = render(TemplateDialogHarness, {
+      props: { template: makeLibraryTemplate({ type: 'docker', key: 'docker', console_type: 'rdp' }) },
+    });
+    await tick();
+    const dockerPrimary = screen.getByLabelText('Primary console') as HTMLSelectElement;
+    expect([...dockerPrimary.options].map((option) => option.value)).toEqual([
+      'telnet',
+      'vnc',
+      'rdp',
+      'ssh',
+      'http',
+      'https',
+    ]);
+
+    await rerender({ template: makeLibraryTemplate({ type: 'iol', key: 'iol', console_type: 'telnet' }) });
+    await tick();
+    const iolPrimary = screen.getByLabelText('Primary console') as HTMLSelectElement;
+    expect([...iolPrimary.options].map((option) => option.value)).toEqual(['telnet']);
+  });
+
+  it('hides mgmt_nic_position/mgmt_nic_index when disabled, emits default index 0 on manual, and validates bounds', async () => {
+    render(TemplateDialogHarness, {
+      props: {
+        template: makeLibraryTemplate({
+          extras: { mgmt_access: 'false', mgmt_nic_position: 'last' },
+          extras_schema: [
+            { key: 'mgmt_access', label: 'Management access', type: 'select', default: 'false', options: [{ value: 'false' }, { value: 'true' }] },
+            { key: 'mgmt_nic_position', label: 'Management NIC position', type: 'select', default: 'last', options: [{ value: 'last' }, { value: 'first' }, { value: 'manual' }] },
+            { key: 'mgmt_nic_index', label: 'Management NIC index', type: 'number', default: 0 },
+          ],
+        }),
+      },
+    });
+    await tick();
+    expect(screen.queryByLabelText('Management NIC position')).toBeNull();
+    expect(screen.queryByLabelText('Management NIC index')).toBeNull();
+
+    await fireEvent.change(screen.getByLabelText('Management access'), { target: { value: 'true' } });
+    await tick();
+    await fireEvent.change(screen.getByLabelText('Management NIC position'), { target: { value: 'manual' } });
+    await tick();
+
+    const idxInput = screen.getByLabelText('Management NIC index') as HTMLInputElement;
+    expect(idxInput.value).toBe('0');
+    expect(screen.getByTestId('template-dialog-save')).toBeEnabled();
+
+    // Out-of-bounds index disables Save
+    await fireEvent.input(idxInput, { target: { value: '99' } });
+    await tick();
+    expect(screen.getByRole('alert')).toHaveTextContent('between 0 and 4');
+    expect(screen.getByTestId('template-dialog-save')).toBeDisabled();
+
+    // Switching mgmt_access back to false hides both fields and clears error
+    await fireEvent.change(screen.getByLabelText('Management access'), { target: { value: 'false' } });
+    await tick();
+    expect(screen.queryByLabelText('Management NIC position')).toBeNull();
+    expect(screen.queryByLabelText('Management NIC index')).toBeNull();
+  });
+
+  it('includes default mgmt_nic_index: 0 in edit.extras when switching to manual without editing index', async () => {
+    render(TemplateDialogHarness, {
+      props: {
+        template: makeLibraryTemplate({
+          extras: { mgmt_access: 'false' },
+          extras_schema: [
+            { key: 'mgmt_access', label: 'Management access', type: 'select', default: 'false', options: [{ value: 'false' }, { value: 'true' }] },
+            { key: 'mgmt_nic_position', label: 'Management NIC position', type: 'select', default: 'last', options: [{ value: 'last' }, { value: 'first' }, { value: 'manual' }] },
+            { key: 'mgmt_nic_index', label: 'Management NIC index', type: 'number', default: 0 },
+          ],
+        }),
+      },
+    });
+    await tick();
+
+    await fireEvent.change(screen.getByLabelText('Management access'), { target: { value: 'true' } });
+    await tick();
+    await fireEvent.change(screen.getByLabelText('Management NIC position'), { target: { value: 'manual' } });
+    await tick();
+
+    await fireEvent.click(screen.getByTestId('template-dialog-save'));
+    await tick();
+    const edit = JSON.parse(screen.getByTestId('saved-edit').textContent ?? 'null');
+    expect(edit.extras).toEqual({
+      mgmt_access: 'true',
+      mgmt_nic_position: 'manual',
+      mgmt_nic_index: 0,
+    });
+  });
+
+  it('emits default mgmt_nic_index: 0 instead of null when clicking Use default on a saved manual template', async () => {
+    render(TemplateDialogHarness, {
+      props: {
+        template: makeLibraryTemplate({
+          extras: { mgmt_access: 'true', mgmt_nic_position: 'manual', mgmt_nic_index: 2 },
+          extras_schema: [
+            { key: 'mgmt_access', label: 'Management access', type: 'select', default: 'false', options: [{ value: 'false' }, { value: 'true' }] },
+            { key: 'mgmt_nic_position', label: 'Management NIC position', type: 'select', default: 'last', options: [{ value: 'last' }, { value: 'first' }, { value: 'manual' }] },
+            { key: 'mgmt_nic_index', label: 'Management NIC index', type: 'number', default: 0 },
+          ],
+        }),
+      },
+    });
+    await tick();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Use default for Management NIC index' }));
+    await tick();
+    expect(screen.getByTestId('template-dialog-save')).toBeEnabled();
+
+    await fireEvent.click(screen.getByTestId('template-dialog-save'));
+    await tick();
+    const edit = JSON.parse(screen.getByTestId('saved-edit').textContent ?? 'null');
+    expect(edit.extras).toEqual({ mgmt_nic_index: 0 });
   });
 });

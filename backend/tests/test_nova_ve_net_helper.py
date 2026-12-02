@@ -13,6 +13,7 @@ argv WOULD have been spawned.
 
 from __future__ import annotations
 
+import ipaddress
 import importlib.util
 import io
 import json
@@ -222,6 +223,9 @@ def _seed_pid(mod, pid: int, *, kind: str = "docker", cgroup: str | None = None)
         (pid_dir / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in cmdline) + b"\0")
     else:
         (pid_dir / "comm").write_text("dockerd-shim\n")
+        ns_dir = pid_dir / "ns"
+        ns_dir.mkdir(exist_ok=True)
+        (ns_dir / "net").write_text(f"container {pid} net namespace fixture")
 
 
 # ---------------------------------------------------------------------------
@@ -1431,8 +1435,8 @@ def test_each_size_guard_refuses_an_oversized_legacy_lease_file_on_its_own(helpe
 @pytest.mark.parametrize(
     "argv",
     [
-        # management bridges never run isolated DHCP
-        ["dnsmasq-start", "novec0demg", "10.40.1.254", "10.40.1.128", "10.40.1.253", "--no-router"],
+        # host-owned bridge never runs isolated DHCP
+        ["dnsmasq-start", "br-eth0", "10.40.1.254", "10.40.1.128", "10.40.1.253", "--no-router"],
         # server inside its own scope
         ["dnsmasq-start", "novec0den2", "10.40.1.200", "10.40.1.128", "10.40.1.253", "--no-router"],
     ],
@@ -1467,6 +1471,7 @@ def test_bridge_guard_apply_installs_one_transaction(helper):
     assert lines[5:] == [
         f'add rule {table} in_novec0den2 iifname "novec0den2" meta nfproto ipv4 udp sport 68 udp dport 67 accept',
         f'add rule {table} in_novec0den2 iifname "novec0den2" icmp type echo-reply accept',
+        f'add rule {table} in_novec0den2 iifname "novec0den2" ct state established,related accept',
         f'add rule {table} in_novec0den2 iifname "novec0den2" drop',
         f'add rule {table} fwd_novec0den2 iifname "novec0den2" oifname "novec0den2" accept',
         f'add rule {table} fwd_novec0den2 iifname "novec0den2" drop',
@@ -1577,7 +1582,6 @@ def test_bridge_addr_del_reports_other_listing_failures(helper, monkeypatch):
 @pytest.mark.parametrize(
     "argv",
     [
-        ["bridge-guard-apply", "novec0demg"],
         ["bridge-guard-apply", "br-eth0"],
         ["bridge-guard-apply", "novec0den2; nft flush ruleset"],
         ["bridge-guard-remove", "eth0"],
@@ -1873,3 +1877,300 @@ def test_link_master_rejects_random_iface(helper):
     rc = helper.main(["link-master", "eth0", "novec0den1"])
     assert rc == 2
     assert not helper._test_calls
+
+def test_re_tap_name_accepts_mgmt_tap(helper):
+    assert helper.validate_tap_name("nveabcdd12mt") == "nveabcdd12mt"
+    assert helper.main(["tap-add", "nveabcdd12mt"]) == 0
+
+
+@pytest.mark.parametrize("bridge", ["noveabcdmg", "noveabcdn1"])
+def test_guard_script_allows_established_related_before_drop(helper, bridge):
+    _bridge_conf(helper, bridge)
+    assert helper.main(["bridge-guard-apply", bridge]) == 0
+    [(_argv, script)] = helper._test_input_calls
+    lines = script.splitlines()
+    est_rule = f'add rule inet nova_ve_bridge_guard in_{bridge} iifname "{bridge}" ct state established,related accept'
+    drop_rule = f'add rule inet nova_ve_bridge_guard in_{bridge} iifname "{bridge}" drop'
+    assert est_rule in lines
+    assert drop_rule in lines
+    assert lines.index(est_rule) < lines.index(drop_rule)
+
+
+def test_dnsmasq_start_isolated_accepts_mgmt_bridge_and_dhcp_hosts(helper, monkeypatch):
+    rc = _start_dnsmasq(
+        helper,
+        monkeypatch,
+        [
+            "dnsmasq-start",
+            "noveabcdmg",
+            "172.16.42.1",
+            "172.16.42.2",
+            "172.16.42.251",
+            "--no-router",
+            "--dhcp-host",
+            "52:54:00:11:22:33,172.16.42.2",
+            "--dhcp-host",
+            "52:54:00:AA:BB:CC,172.16.42.3",
+        ],
+    )
+    assert rc == 0
+    lines = (helper._dnsmasq_paths("noveabcdmg")[0]).read_text().splitlines()
+    assert "dhcp-host=52:54:00:11:22:33,172.16.42.2" in lines
+    assert "dhcp-host=52:54:00:aa:bb:cc,172.16.42.3" in lines
+
+
+@pytest.mark.parametrize(
+    "bad_dhcp_host",
+    [
+        "52:54:00:11:22:33,172.16.42.2\naddn-hosts=/etc/passwd",
+        "bad-mac,172.16.42.2",
+        "52:54:00:11:22:33,172.16.42.1",
+        "52:54:00:11:22:33,172.16.42.0",
+        "52:54:00:11:22:33,172.16.42.255",
+        "52:54:00:11:22:33,172.16.99.2",
+    ],
+)
+def test_dnsmasq_start_isolated_rejects_invalid_dhcp_host(helper, bad_dhcp_host):
+    rc = helper.main(
+        [
+            "dnsmasq-start",
+            "noveabcdmg",
+            "172.16.42.1",
+            "172.16.42.2",
+            "172.16.42.251",
+            "--no-router",
+            "--dhcp-host",
+            bad_dhcp_host,
+        ]
+    )
+    assert rc == 2
+    assert helper._test_calls == []
+
+
+# ---------------------------------------------------------------------------
+# console-proxy SSRF defense & isolated Dynamips loopback auth
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_ip",
+    [
+        "127.0.0.1",
+        "127.0.0.2",
+        "169.254.169.254",
+        "172.16.42.0",
+        "172.16.42.1",
+        "172.16.42.255",
+        "10.99.0.5",
+        "224.0.0.1",
+        "0.0.0.0",
+        "255.255.255.255",
+    ],
+)
+def test_console_proxy_pid0_rejects_ssrf_and_broadcast_targets(helper, monkeypatch, bad_ip):
+    monkeypatch.setattr(
+        helper,
+        "_bridge_ipv4_interfaces",
+        lambda br: [ipaddress.IPv4Interface("172.16.42.1/24")],
+    )
+    with pytest.raises(helper._ValidationError):
+        helper._validate_bridge_proxy_target("noveabcdmg", bad_ip)
+
+
+def test_console_proxy_pid0_accepts_valid_bridge_subnet_guest_ip(helper, monkeypatch):
+    monkeypatch.setattr(
+        helper,
+        "_bridge_ipv4_interfaces",
+        lambda br: [ipaddress.IPv4Interface("172.16.42.1/24")],
+    )
+    assert helper._validate_bridge_proxy_target("noveabcdmg", "172.16.42.15") == "172.16.42.15"
+
+
+
+def test_console_proxy_pid0_rejects_secondary_bridge_ip(helper, monkeypatch):
+    monkeypatch.setattr(
+        helper,
+        "_bridge_ipv4_interfaces",
+        lambda br: [
+            ipaddress.IPv4Interface("172.16.42.1/24"),
+            ipaddress.IPv4Interface("172.16.42.2/24"),
+        ],
+    )
+    with pytest.raises(helper._ValidationError, match="target_ip_is_bridge_ip"):
+        helper._validate_bridge_proxy_target("noveabcdmg", "172.16.42.2")
+
+def test_console_proxy_start_pid0_non_loopback_requires_bridge_and_qemu_watch_pid(helper, monkeypatch):
+    _seed_pid(helper, 5555, kind="qemu")
+    _seed_pid(helper, 4242, kind="docker")
+    monkeypatch.setattr(
+        helper,
+        "_bridge_ipv4_interfaces",
+        lambda br: [ipaddress.IPv4Interface("172.16.42.1/24")],
+    )
+    # Missing --bind-bridge / --watch-pid rejected
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15"]) == 2
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg"]) == 2
+    # Non-qemu watch-pid rejected for bridge proxy
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg", "--watch-pid", "4242"]) == 2
+    # Bad bridge name rejected
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15", "--bind-bridge", "eth0", "--watch-pid", "5555"]) == 2
+    # Valid qemu watch-pid + bridge + guest IP passes validation and execs proxy
+    execs = []
+    monkeypatch.setattr(helper.os, "access", lambda p, m: True)
+    monkeypatch.setattr(helper.os, "pipe", lambda: (10, 11))
+    fork_values = [9001]
+    monkeypatch.setattr(helper.os, "fork", lambda: fork_values.pop(0))
+    monkeypatch.setattr(helper.os, "setsid", lambda: None)
+    monkeypatch.setattr(helper.os, "open", lambda *a, **k: 3)
+    monkeypatch.setattr(helper.os, "dup2", lambda *a, **k: None)
+    monkeypatch.setattr(helper.os, "close", lambda fd: None)
+    monkeypatch.setattr(helper.os, "write", lambda fd, data: len(data))
+    def fake_execv(path, argv):
+        execs.append((path, argv))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(helper.os, "execv", fake_execv)
+    monkeypatch.setattr(helper.os, "fdopen", lambda fd, mode: io.StringIO("9002\n"))
+    monkeypatch.setattr(helper.os, "waitpid", lambda pid, opts: (pid, 0))
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--proto", "udp", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg", "--watch-pid", "5555"]) == 0
+
+    fork_values[:] = [0, 0]
+    with pytest.raises(SystemExit):
+        helper.main(["console-proxy-start", "0", "40001", "80", "--proto", "udp", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg", "--watch-pid", "5555"])
+    assert execs == [(
+        helper.CONSOLE_PROXY_BIN,
+        [
+            helper.CONSOLE_PROXY_BIN,
+            "0",
+            "40001",
+            "80",
+            "--proto",
+            "udp",
+            "--target-ip",
+            "172.16.42.15",
+            "--bind-bridge",
+            "noveabcdmg",
+            "--watch-pid",
+            "5555",
+        ],
+    )]
+
+    # QEMU pid > 1 MUST be rejected on container netns proxy path (SSRF bypass prevention)
+    assert helper.main(["console-proxy-start", "5555", "20001", "5432", "--target-ip", "127.0.0.1"]) == 2
+    # QEMU watch-pid without matching QMP cmdline must be rejected on bridge proxy
+    (helper._test_proc_root / "5555" / "cmdline").write_bytes(
+        b"/usr/bin/qemu-system-x86_64\x00-qmp\x00unix:/tmp/other.sock,server,nowait\x00"
+    )
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg", "--watch-pid", "5555"]) == 2
+
+    # Docker pid > 1 rejects --watch-pid and fails closed on missing or host-identical netns
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432", "--watch-pid", "4242"]) == 2
+
+    # Missing <pid>/ns/net fails closed (exit 2)
+    docker_ns_file = helper._test_proc_root / "4242" / "ns" / "net"
+    docker_ns_file.unlink()
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432"]) == 2
+
+    # Same inode as self/ns/net fails closed (exit 2)
+    os.link(helper._test_proc_root / "self" / "ns" / "net", docker_ns_file)
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432"]) == 2
+
+    # Distinct inode passes validation and execs proxy
+    docker_ns_file.unlink()
+    docker_ns_file.write_text("distinct container netns")
+    fork_values[:] = [9001]
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432"]) == 0
+
+def test_dynamips_pid_rejected_by_netns_verbs_and_hypervisor_control_port_blocked(helper, monkeypatch):
+    _seed_pid(helper, 12345, kind="dynamips")
+    (helper._test_proc_root / "12345" / "comm").write_text("dynamips\n")
+    (helper._test_proc_root / "12345" / "cmdline").write_bytes(
+        b"/usr/local/bin/dynamips\x00-H\x00127.0.0.1:7201\x00"
+    )
+
+    # Shared _cgroup_or_comm_matches must NEVER accept dynamips (host netns)
+    assert helper._cgroup_or_comm_matches(12345) is False
+    # Netns verbs and pid>1 console-proxy-start must reject dynamips
+    assert helper.main(["link-netns", "nve0000d1i1p", "12345"]) == 2
+    assert helper.main(["link-set-name-in-netns", "12345", "nve0000d1i1p", "eth0"]) == 2
+    assert helper.main(["addr-add-in-netns", "12345", "eth0", "10.0.0.2/24"]) == 2
+    assert helper.main(["addr-up-in-netns", "12345", "eth0"]) == 2
+    assert helper.main(["read-iface-mac", "12345", "eth0"]) == 2
+    assert helper.main(["console-proxy-start", "12345", "15001", "2001"]) == 2
+
+    # pid=0 127.0.0.1 requires --watch-pid
+    assert helper.main(["console-proxy-start", "0", "15001", "2001"]) == 2
+
+    # Dedicated dynamips watch-pid check rejects hypervisor -H control port
+    with pytest.raises(helper._ValidationError, match="hypervisor control port"):
+        helper._authorize_dynamips_watch_pid("12345", target_port=7201)
+
+
+def test_dynamips_watch_pid_requires_loopback_listen_socket_owned_by_pid(helper, monkeypatch):
+    _seed_pid(helper, 12345, kind="dynamips")
+    (helper._test_proc_root / "12345" / "comm").write_text("dynamips\n")
+    (helper._test_proc_root / "12345" / "cmdline").write_bytes(
+        b"/usr/local/bin/dynamips\x00-H\x00127.0.0.1:7201\x00"
+    )
+    monkeypatch.setattr(helper, "_proc_socket_inodes", lambda pid: {998877})
+    # Port 2001 (0x07D1) owned by inode 998877 in TCP_LISTEN (0A) on 127.0.0.1 (0100007F)
+    monkeypatch.setattr(
+        helper,
+        "_proc_net_tcp_entries",
+        lambda: [("0100007F:07D1", "0A", 998877)],
+    )
+    assert helper._authorize_dynamips_watch_pid("12345", target_port=2001) == 12345
+
+    # Port not owned by that PID's socket inodes is rejected
+    monkeypatch.setattr(
+        helper,
+        "_proc_net_tcp_entries",
+        lambda: [("0100007F:07D1", "0A", 111111)],
+    )
+    with pytest.raises(helper._ValidationError):
+        helper._authorize_dynamips_watch_pid("12345", target_port=2001)
+
+    # Non-LISTEN state is rejected
+    monkeypatch.setattr(
+        helper,
+        "_proc_net_tcp_entries",
+        lambda: [("0100007F:07D1", "01", 998877)],
+    )
+    with pytest.raises(helper._ValidationError):
+        helper._authorize_dynamips_watch_pid("12345", target_port=2001)
+
+    # Reject udp or --bind-bridge on pid=0 loopback proxy
+    monkeypatch.setattr(
+        helper,
+        "_proc_net_tcp_entries",
+        lambda: [("0100007F:07D1", "0A", 998877)],
+    )
+    assert helper.main(["console-proxy-start", "0", "15001", "2001", "--proto", "udp", "--watch-pid", "12345"]) == 2
+    assert helper.main(["console-proxy-start", "0", "15001", "2001", "--bind-bridge", "noveabcdmg", "--watch-pid", "12345"]) == 2
+
+    # Multiple -H flags on dynamips cmdline must be rejected
+    (helper._test_proc_root / "12345" / "cmdline").write_bytes(
+        b"/usr/local/bin/dynamips\x00-H\x00127.0.0.1:7201\x00-H\x000.0.0.0:7202\x00"
+    )
+    with pytest.raises(helper._ValidationError, match="dynamips_watch_pid_cmdline_mismatch"):
+        helper._authorize_dynamips_watch_pid("12345", target_port=2001)
+
+
+def test_dnsmasq_start_rejects_duplicate_dhcp_host_mac_or_ip(helper):
+    for flag_args in (
+        ["--dhcp-host", "52:54:00:aa:bb:01,172.16.10.2", "--dhcp-host", "52:54:00:AA:BB:01,172.16.10.3"],
+        ["--dhcp-host", "52:54:00:aa:bb:01,172.16.10.2", "--dhcp-host", "52:54:00:aa:bb:02,172.16.10.2"],
+    ):
+        assert (
+            helper.main(
+                [
+                    "dnsmasq-start",
+                    "noveabcdmg",
+                    "172.16.10.1",
+                    "172.16.10.10",
+                    "172.16.10.200",
+                    *flag_args,
+                ]
+            )
+            == 2
+        )

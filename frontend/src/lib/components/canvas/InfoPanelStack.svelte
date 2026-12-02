@@ -42,11 +42,41 @@
     const runtime = (node as unknown as Record<string, unknown>).runtime as
       | Record<string, unknown>
       | undefined;
+    const extras = (node.extras ?? {}) as Record<string, unknown>;
     const ipsRaw = runtime?.['ip_addresses'];
     const pid = runtime?.['pid'];
     const ips = Array.isArray(ipsRaw)
       ? (ipsRaw as unknown[]).map((entry) => String(entry)).join(', ')
       : '';
+    const mgmtEnabled = ['true', '1', 'yes', 'on'].includes(String(extras['mgmt_access'] ?? '').trim().toLowerCase());
+    const mgmtPos = String(extras['mgmt_nic_position'] ?? 'last');
+    const mgmtIdx = extras['mgmt_nic_index'];
+    const runtimeMgmt = runtime?.['mgmt'] as Record<string, unknown> | undefined;
+    const mgmtIp = String(
+      runtimeMgmt?.['ip'] ??
+      (typeof runtimeMgmt?.['container_ip'] === 'string'
+        ? String(runtimeMgmt['container_ip']).split('/')[0]
+        : '')
+    ).trim();
+    const mgmtLabel = mgmtEnabled || mgmtIp
+      ? `${mgmtPos === 'manual' && mgmtIdx !== undefined && mgmtIdx !== '' ? `manual #${mgmtIdx}` : mgmtPos}${mgmtIp ? ` (${mgmtIp})` : ''}`
+      : '';
+    const forwardsRaw = Array.isArray(runtime?.['port_forwards'])
+      ? (runtime?.['port_forwards'] as Array<Record<string, unknown>>)
+      : Array.isArray(extras['port_forwards'])
+        ? (extras['port_forwards'] as Array<Record<string, unknown>>)
+        : [];
+    const forwardsLabel = forwardsRaw
+      .map((rule) => {
+        const proto = String(rule['protocol'] ?? 'tcp');
+        const hostPort = Number(rule['host_port'] ?? 0);
+        const hostText = hostPort > 0 ? String(hostPort) : 'auto';
+        const targetIp = String(rule['target_ip'] ?? '').trim();
+        const targetPort = Number(rule['target_port'] ?? 0);
+        const targetText = targetIp ? `${targetIp}:${targetPort}` : String(targetPort);
+        return `${proto} ${hostText} → ${targetText}`;
+      })
+      .join(', ');
     const placement = describePlacement(node, names);
     // F13 — the controller-resolved name wins; the cache and raw id follow.
     const assignedHost = node.assigned_host_id
@@ -60,6 +90,7 @@
       { label: 'Type', value: String(node.type ?? '—') },
       { label: 'Template', value: String(node.template ?? '—') },
       { label: 'Console', value: String(node.console ?? '—') },
+      ...(node.secondConsole ? [{ label: 'Second console', value: String(node.secondConsole) }] : []),
       { label: 'Image', value: String(node.image ?? '—') },
       { label: 'CPU', value: `${node.cpu ?? 0} vCPU` },
       { label: 'RAM', value: `${node.ram ?? 0} MB` },
@@ -73,6 +104,8 @@
         ? [{ label: 'Data host', value: dataHost }]
         : []),
       { label: 'Status', value: statusValue(node) },
+      ...(mgmtLabel ? [{ label: 'Management', value: mgmtLabel }] : []),
+      ...(forwardsLabel ? [{ label: 'Port forwards', value: forwardsLabel }] : []),
       ...(pid != null ? [{ label: 'PID', value: String(pid) }] : []),
       ...(ips ? [{ label: 'IPs', value: ips }] : []),
     ];

@@ -99,7 +99,7 @@ class TemplateEditBody(BaseModel):
     console_type: str | None = None
     # Explicit null clears the secondary console; the edit service re-runs
     # the primary/secondary combination check on save.
-    second_console: Literal["telnet", "vnc", "rdp"] | None = None
+    second_console: Literal["telnet", "vnc", "rdp", "ssh", "http", "https"] | None = None
     # #422 — a registered icon file name assigns the template's icon; an
     # explicit null clears it so the template uses its category default.
     icon: str | None = None

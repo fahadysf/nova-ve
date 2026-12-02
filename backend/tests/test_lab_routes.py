@@ -285,7 +285,7 @@ def test_validate_node_update_running_blocks_actual_cpu_change():
     assert error == "Stop the node before changing: cpu."
 
 
-def test_validate_node_update_rejects_qemu_rdp_console_change():
+def test_validate_node_update_accepts_qemu_rdp_console_change():
     node = {
         "name": "win",
         "type": "qemu",
@@ -301,7 +301,26 @@ def test_validate_node_update_rejects_qemu_rdp_console_change():
     }
     request = NodeUpdate(console="rdp")
     error = _validate_node_update_request(node, request, node_running=False)
-    assert "Console mode 'rdp' is not supported for qemu nodes" in str(error)
+    assert error is None
+
+
+def test_validate_node_update_rejects_iol_rdp_console_change():
+    node = {
+        "name": "iol-1",
+        "type": "iol",
+        "template": "iol",
+        "image": "i86bi.bin",
+        "cpu": 1,
+        "ram": 512,
+        "ethernet": 4,
+        "console": "telnet",
+        "delay": 0,
+        "extras": {},
+        "icon": "Router.png",
+    }
+    request = NodeUpdate(console="rdp")
+    error = _validate_node_update_request(node, request, node_running=False)
+    assert "Console mode 'rdp' is not supported for iol nodes" in str(error)
 
 
 @pytest.mark.asyncio
@@ -884,3 +903,459 @@ async def test_get_lab_db_branch_exposes_file_revision(monkeypatch, patched_rout
     assert data["sat"] == "7"
     assert data["viewport"] == authored["viewport"]
     assert data["viewport_authored"] is True
+
+
+@pytest.mark.asyncio
+async def test_credential_masking_across_all_node_routes_and_running_rename(monkeypatch, patched_route_settings):
+    monkeypatch.setattr(
+        "app.services.template_service.TemplateService._docker_image_catalog",
+        lambda _self, **_kwargs: {
+            "nova-ve/mgmt-server:latest": {
+                "image": "nova-ve/mgmt-server:latest",
+                "files": [],
+                "path": "nova-ve/mgmt-server:latest",
+                "source": "docker",
+            }
+        },
+    )
+    docker_dir = patched_route_settings.TEMPLATES_DIR / "docker"
+    docker_dir.mkdir(parents=True, exist_ok=True)
+    (docker_dir / "mgmt-server.yml").write_text(
+        "type: docker\nname: Mgmt Server\ncpu: 1\nram: 1024\nethernet: 1\nconsole_type: telnet\nicon_type: server\ncpulimit: 1\n"
+    )
+    (patched_route_settings.TEMPLATES_DIR / "paired.yml").write_text("")
+    user_dir = patched_route_settings.TEMPLATES_DIR.parent / "user-templates"
+    user_dir.mkdir(parents=True, exist_ok=True)
+    patched_route_settings.USER_TEMPLATES_DIR = user_dir
+    (user_dir / "paired-secret.yml").write_text(
+        "kind: paired\nname: PairedSecret\n"
+        "nodes:\n"
+        "  - id: cp\n    kind: docker\n    name: CP\n    image: nova-ve/mgmt-server:latest\n"
+        "    console: ssh\n"
+        "    extras:\n      ssh_password: paired-secret-pw\n"
+        "  - id: fp\n    kind: docker\n    name: FP\n    image: nova-ve/mgmt-server:latest\n"
+        "    console: telnet\n"
+        "links: []\n"
+    )
+
+    lab_path = patched_route_settings.LABS_DIR / "mask-probe.json"
+    lab_path.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "id": "mask-probe",
+                "meta": {"name": "mask-probe"},
+                "viewport": {"x": 0, "y": 0, "zoom": 1.0},
+                "nodes": {},
+                "networks": {},
+                "links": [],
+                "defaults": {"link_style": "orthogonal"},
+            }
+        )
+    )
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        username="admin", role="admin", html5=True, folder="/"
+    )
+    app.dependency_overrides[get_db] = _stub_db
+    monkeypatch.setattr(
+        "app.services.lab_service.LabService.get_lab_by_filename",
+        lambda _self, _fn: __import__("asyncio").sleep(0, result=None),
+    )
+
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            create_resp = await client.post(
+                "/api/labs/mask-probe.json/nodes",
+                json={
+                    "name": "mgmt-1",
+                    "type": "docker",
+                    "template": "mgmt-server",
+                    "image": "nova-ve/mgmt-server:latest",
+                    "console": "ssh",
+                    "extras": {
+                        "rdp_password": "secret-rdp",
+                        "vnc_password": "secret-vnc",
+                        "ssh_password": "secret-ssh",
+                        "telnet_password": "secret-telnet",
+                        "has_rdp_password": True,
+                        "clear_vnc_password": True,
+                        "environment": [
+                            {"key": "NOVA_VE_MGMT_PASSWORD", "value": "env-secret", "has_value": True},
+                            {"key": "APP_ENV", "value": "dev"},
+                        ],
+                    },
+                },
+            )
+            assert create_resp.status_code == 200
+            created = create_resp.json()["data"]
+            assert "secret-rdp" not in create_resp.text
+            assert "secret-vnc" not in create_resp.text
+            assert "secret-ssh" not in create_resp.text
+            assert "secret-telnet" not in create_resp.text
+            assert "env-secret" not in create_resp.text
+            assert created["extras"]["has_rdp_password"] is True
+            assert created["extras"]["has_vnc_password"] is True
+            assert created["extras"]["has_ssh_password"] is True
+            assert created["extras"]["has_telnet_password"] is True
+            assert created["extras"]["environment"] == [
+                {"key": "NOVA_VE_MGMT_PASSWORD", "value": "", "has_value": True},
+                {"key": "APP_ENV", "value": "dev"},
+            ]
+
+            batch_resp = await client.post(
+                "/api/labs/mask-probe.json/nodes/batch",
+                json={
+                    "name_prefix": "batch",
+                    "count": 1,
+                    "type": "docker",
+                    "template": "mgmt-server",
+                    "image": "nova-ve/mgmt-server:latest",
+                    "console": "ssh",
+                    "extras": {"ssh_password": "batch-secret"},
+                },
+            )
+            assert batch_resp.status_code == 200
+            assert "batch-secret" not in batch_resp.text
+            assert batch_resp.json()["data"]["nodes"][0]["extras"]["has_ssh_password"] is True
+
+            paired_resp = await client.post(
+                "/api/labs/mask-probe.json/nodes/from-paired-template",
+                json={"template_key": "paired-secret"},
+            )
+            assert paired_resp.status_code == 200
+            assert "paired-secret-pw" not in paired_resp.text
+            assert paired_resp.json()["data"]["nodes"][0]["extras"]["has_ssh_password"] is True
+
+            list_resp = await client.get("/api/labs/mask-probe.json/nodes")
+            assert list_resp.status_code == 200
+            assert "secret-rdp" not in list_resp.text
+            assert "env-secret" not in list_resp.text
+
+            get_resp = await client.get("/api/labs/mask-probe.json/nodes/1")
+            assert get_resp.status_code == 200
+            assert "secret-rdp" not in get_resp.text
+            assert "env-secret" not in get_resp.text
+
+            # Running node rename echoing back masked extras must succeed without Stop error
+            monkeypatch.setattr("app.routers.labs._node_is_running", lambda _d, _nid: True)
+            rename_resp = await client.put(
+                "/api/labs/mask-probe.json/nodes/1",
+                json={
+                    "name": "mgmt-renamed",
+                    "extras": get_resp.json()["data"]["extras"],
+                },
+            )
+            assert rename_resp.status_code == 200
+            assert rename_resp.json()["code"] == 200
+            assert "secret-rdp" not in rename_resp.text
+            assert "env-secret" not in rename_resp.text
+
+            # Stopped node clear_rdp_password=true deletes stored rdp_password
+            monkeypatch.setattr("app.routers.labs._node_is_running", lambda _d, _nid: False)
+            clear_resp = await client.put(
+                "/api/labs/mask-probe.json/nodes/1",
+                json={
+                    "extras": {
+                        **get_resp.json()["data"]["extras"],
+                        "clear_rdp_password": True,
+                    }
+                },
+            )
+            assert clear_resp.status_code == 200
+            assert "has_rdp_password" not in clear_resp.json()["data"]["extras"]
+            assert clear_resp.json()["data"]["extras"]["has_ssh_password"] is True
+
+            # PUT /topology cannot overwrite extras or console
+            topo_resp = await client.put(
+                "/api/labs/mask-probe.json/topology",
+                json={
+                    "topology": [],
+                    "nodes": {
+                        "1": {
+                            "name": "mgmt-topo",
+                            "extras": {"ssh_password": "hacked"},
+                            "console": "telnet",
+                        }
+                    },
+                },
+            )
+            assert topo_resp.status_code == 200
+
+            # GET /{lab_path} must not leak raw passwords if ever included
+            lab_resp = await client.get("/api/labs/mask-probe.json")
+            assert lab_resp.status_code == 200
+            assert "secret-ssh" not in lab_resp.text
+    finally:
+        app.dependency_overrides.clear()
+
+    persisted = json.loads(lab_path.read_text())
+    saved_extras = persisted["nodes"]["1"]["extras"]
+    assert persisted["nodes"]["1"]["name"] == "mgmt-topo"
+    assert persisted["nodes"]["1"]["console"] == "ssh"
+    assert "rdp_password" not in saved_extras
+    assert saved_extras["ssh_password"] == "secret-ssh"
+    assert saved_extras["environment"] == [
+        {"key": "NOVA_VE_MGMT_PASSWORD", "value": "env-secret"},
+        {"key": "APP_ENV", "value": "dev"},
+    ]
+    for transient in ("has_rdp_password", "has_ssh_password", "clear_rdp_password", "clear_vnc_password"):
+        assert transient not in saved_extras
+    assert "has_value" not in saved_extras["environment"][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["http", "https"])
+async def test_node_html5_rejects_http_and_https_with_400(monkeypatch, patched_route_settings, protocol):
+    lab_path = patched_route_settings.LABS_DIR / "http-html5.json"
+    lab_path.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "id": "http-html5",
+                "meta": {"name": "http-html5"},
+                "viewport": {"x": 0, "y": 0, "zoom": 1.0},
+                "nodes": {"1": {"id": 1, "name": "web-1", "type": "docker", "console": protocol}},
+                "networks": {},
+                "links": [],
+                "defaults": {"link_style": "orthogonal"},
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "app.routers.labs.NodeRuntimeService",
+        lambda: SimpleNamespace(
+            console_info=lambda _data, _nid, mode="primary": {
+                "name": "web-1",
+                "console": protocol,
+                "host": "127.0.0.1",
+                "port": 30001,
+                "mode": mode,
+                "url": "",
+            }
+        ),
+    )
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        username="admin", role="admin", html5=True, folder="/"
+    )
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.get("/api/labs/http-html5.json/nodes/1/html5")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 400
+    assert response.json()["code"] == 400
+    assert protocol in response.json()["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_create_and_update_node_validate_extras_against_resolved_ethernet(monkeypatch, patched_route_settings):
+    monkeypatch.setattr(
+        "app.services.template_service.TemplateService._docker_image_catalog",
+        lambda _self, **_kwargs: {
+            "alpine:latest": {
+                "image": "alpine:latest",
+                "files": [],
+                "path": "alpine:latest",
+                "source": "docker",
+            }
+        },
+    )
+    docker_dir = patched_route_settings.TEMPLATES_DIR / "docker"
+    docker_dir.mkdir(parents=True, exist_ok=True)
+    (docker_dir / "zero-nic-oob.yml").write_text(
+        "type: docker\nname: ZeroOOB\ncpu: 1\nram: 512\nethernet: 0\nconsole_type: telnet\n"
+        "icon_type: server\ncpulimit: 1\nextras:\n  mgmt_access: 'true'\n"
+    )
+    qemu_dir = patched_route_settings.TEMPLATES_DIR / "qemu"
+    qemu_dir.mkdir(parents=True, exist_ok=True)
+    (qemu_dir / "quad-nic.yml").write_text(
+        "type: qemu\nname: Quad\ncpu: 1\nram: 512\nethernet: 4\nconsole_type: telnet\n"
+        "icon_type: router\ncpulimit: 1\n"
+    )
+    img_dir = patched_route_settings.IMAGES_DIR / "qemu" / "quad-linux"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    (img_dir / "hda.qcow2").write_text("base")
+    lab_path = patched_route_settings.LABS_DIR / "oob-bounds.json"
+    lab_path.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "id": "oob-bounds",
+                "meta": {"name": "oob-bounds"},
+                "viewport": {"x": 0, "y": 0, "zoom": 1.0},
+                "nodes": {},
+                "networks": {},
+                "links": [],
+                "defaults": {"link_style": "orthogonal"},
+            }
+        )
+    )
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        username="admin", role="admin", html5=True, folder="/"
+    )
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            bad_create = await client.post(
+                "/api/labs/oob-bounds.json/nodes",
+                json={
+                    "name": "z1",
+                    "type": "docker",
+                    "template": "zero-nic-oob",
+                    "image": "alpine:latest",
+                    "extras": {"mgmt_nic_position": "first"},
+                },
+            )
+            assert bad_create.status_code == 422
+
+            good_create = await client.post(
+                "/api/labs/oob-bounds.json/nodes",
+                json={
+                    "name": "q1",
+                    "type": "qemu",
+                    "template": "quad-nic",
+                    "image": "quad-linux",
+                    "extras": {"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": 3},
+                },
+            )
+            assert good_create.status_code == 200
+            assert good_create.json()["code"] == 200
+            assert good_create.json()["data"]["ethernet"] == 4
+
+            bad_shrink = await client.put(
+                "/api/labs/oob-bounds.json/nodes/1",
+                json={"ethernet": 2},
+            )
+            assert bad_shrink.status_code == 422
+
+            bad_from_template = await client.post(
+                "/api/labs/oob-bounds.json/nodes/from-template",
+                json={
+                    "template_type": "qemu",
+                    "template_key": "quad-nic",
+                    "name": "q2",
+                    "image": "quad-linux",
+                    "extras": {"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": 5},
+                },
+            )
+            assert bad_from_template.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_create_node_validates_second_console_role_against_template_inheritance(
+    monkeypatch, patched_route_settings
+):
+    monkeypatch.setattr(
+        "app.services.template_service.TemplateService._docker_image_catalog",
+        lambda _self, **_kwargs: {
+            "alpine:latest": {
+                "image": "alpine:latest",
+                "files": [],
+                "path": "alpine:latest",
+                "source": "docker",
+            }
+        },
+    )
+    docker_dir = patched_route_settings.TEMPLATES_DIR / "docker"
+    docker_dir.mkdir(parents=True, exist_ok=True)
+    (docker_dir / "dual-console.yml").write_text(
+        "type: docker\nname: Dual\ncpu: 1\nram: 512\nethernet: 1\nconsole_type: ssh\n"
+        "second_console: telnet\nicon_type: server\ncpulimit: 1\n"
+    )
+    (docker_dir / "single-console.yml").write_text(
+        "type: docker\nname: Single\ncpu: 1\nram: 512\nethernet: 1\nconsole_type: ssh\n"
+        "icon_type: server\ncpulimit: 1\n"
+    )
+    lab_path = patched_route_settings.LABS_DIR / "second-role.json"
+    lab_path.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "id": "second-role",
+                "meta": {"name": "second-role"},
+                "viewport": {"x": 0, "y": 0, "zoom": 1.0},
+                "nodes": {},
+                "networks": {},
+                "links": [],
+                "defaults": {"link_style": "orthogonal"},
+            }
+        )
+    )
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        username="admin", role="admin", html5=True, folder="/"
+    )
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            ok_resp = await client.post(
+                "/api/labs/second-role.json/nodes",
+                json={
+                    "name": "dual-1",
+                    "type": "docker",
+                    "template": "dual-console",
+                    "image": "alpine:latest",
+                    "extras": {
+                        "port_forwards": [
+                            {
+                                "id": "s",
+                                "protocol": "tcp",
+                                "host_port": 0,
+                                "target_port": 2323,
+                                "console_role": "second",
+                            }
+                        ]
+                    },
+                },
+            )
+            assert ok_resp.status_code == 200
+            assert ok_resp.json()["code"] == 200
+            assert ok_resp.json()["data"]["second_console"] == "telnet"
+
+            bad_resp = await client.post(
+                "/api/labs/second-role.json/nodes",
+                json={
+                    "name": "single-1",
+                    "type": "docker",
+                    "template": "single-console",
+                    "image": "alpine:latest",
+                    "extras": {
+                        "port_forwards": [
+                            {
+                                "id": "s",
+                                "protocol": "tcp",
+                                "host_port": 0,
+                                "target_port": 2323,
+                                "console_role": "second",
+                            }
+                        ]
+                    },
+                },
+            )
+            assert bad_resp.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_stop_and_wipe_node_return_422_on_legacy_v1_lab(patched_route_settings):
+    from app.routers import labs
+
+    lab_path = patched_route_settings.LABS_DIR / "legacy-v1.json"
+    lab_path.write_text(json.dumps({"id": "legacy-v1", "nodes": {"1": {"id": 1}}}))
+    user = SimpleNamespace(username="admin", role="admin", html5=True, folder="/")
+
+    stop_resp = await labs.stop_node("legacy-v1.json", 1, current_user=user)
+    assert stop_resp["code"] == 422
+    assert stop_resp["status"] == "fail"
+
+    wipe_resp = await labs.wipe_node("legacy-v1.json", 1, current_user=user)
+    assert wipe_resp["code"] == 422
+    assert wipe_resp["status"] == "fail"

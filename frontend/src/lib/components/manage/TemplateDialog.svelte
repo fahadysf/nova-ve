@@ -14,7 +14,7 @@
     templateSnippetOptions
   } from '$lib/services/consoleSnippetUi';
   import type {
-    LibraryTemplate, LibraryTemplateEdit, NodeCatalogExtraField, SnippetLibrary, TemplateCapabilities,
+    ConsoleMode, LibraryTemplate, LibraryTemplateEdit, NodeCatalogExtraField, SnippetLibrary, TemplateCapabilities,
     TemplateInterfaceNaming
   } from '$lib/types';
   import TemplateExtraField from './TemplateExtraField.svelte';
@@ -35,8 +35,8 @@
   // category defaults the server falls back to.
   const categoryGlyphs = { router: Router, switch: Network, firewall: Shield, server: Server, host: Server } as const;
   const consolesByType: Record<string, string[]> = {
-    qemu: ['telnet', 'vnc'],
-    docker: ['telnet', 'vnc', 'rdp'],
+    qemu: ['telnet', 'vnc', 'rdp', 'ssh', 'http', 'https'],
+    docker: ['telnet', 'vnc', 'rdp', 'ssh', 'http', 'https'],
     iol: ['telnet'],
     dynamips: ['telnet'],
   };
@@ -92,12 +92,43 @@
   $: namingError = edit.interface_naming === undefined
     ? null
     : validateNaming(draft.namingMode, draft.format, draft.explicit);
+  function isTruthyMgmt(value: unknown): boolean {
+    return ['true', '1', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
+  }
+
+  $: effectiveMgmtEnabled = isTruthyMgmt(
+    'mgmt_access' in extraChanges ? (extraChanges.mgmt_access ?? 'false') : (template.extras?.mgmt_access ?? 'false')
+  );
+  $: effectiveMgmtPos = String(
+    'mgmt_nic_position' in extraChanges
+      ? (extraChanges.mgmt_nic_position ?? 'last')
+      : (template.extras?.mgmt_nic_position ?? 'last')
+  ).trim().toLowerCase();
+  $: mgmtIndexDefault = template.extras_schema?.find((field) => field.key === 'mgmt_nic_index')?.default ?? 0;
+  $: effectiveMgmtIndex = 'mgmt_nic_index' in extraChanges
+    ? (extraChanges.mgmt_nic_index ?? mgmtIndexDefault)
+    : (template.extras?.mgmt_nic_index ?? mgmtIndexDefault);
+  $: oobTemplateError = validateTemplateOob(
+    template.type,
+    draft.ethernet,
+    effectiveMgmtEnabled,
+    effectiveMgmtPos,
+    effectiveMgmtIndex,
+  );
   $: snippetOptions = templateSnippetOptions(snippetLibrary, template.console_snippets ?? []);
   // Display order only: a changed allowlist is still sent in library order.
   $: listedSnippets = savedSnippetsFirst(snippetOptions, template.console_snippets ?? []);
   // The allowlist order is passed in, not read inside buildEdit, so Svelte
   // orders this statement after ``snippetOptions``.
-  $: edit = buildEdit(template, draft, extraChanges, snippetOptions.map((option) => option.id));
+  $: edit = buildEdit(
+    template,
+    draft,
+    extraChanges,
+    effectiveMgmtEnabled,
+    effectiveMgmtPos,
+    mgmtIndexDefault,
+    snippetOptions.map((option) => option.id),
+  );
 
   onMount(() => {
     const opener = document.activeElement;
@@ -149,7 +180,7 @@
   }
 
   function setConsole(value: string) {
-    draft.console_type = value;
+    draft.console_type = value as ConsoleMode;
     if (draft.second_console === value) draft.second_console = '';
   }
 
@@ -175,7 +206,10 @@
     source: LibraryTemplate,
     values: ReturnType<typeof makeDraft>,
     extras: Record<string, unknown>,
-    snippetOrder: string[]
+    mgmtEnabled: boolean,
+    mgmtPos: string,
+    defaultMgmtIndex: unknown,
+    snippetOrder: string[],
   ) {
     const fields = {
       name: values.name,
@@ -230,10 +264,66 @@
     const snippets = orderSnippetAllowlist(values.console_snippets, snippetOrder);
     if (!sameSnippetSet(snippets, source.console_snippets ?? [])) changed.console_snippets = snippets;
 
-    if (Object.keys(extras).length) changed.extras = extras;
+    const filteredExtras = Object.fromEntries(
+      Object.entries(extras).filter(([key]) => {
+        if (!mgmtEnabled && (key === 'mgmt_nic_position' || key === 'mgmt_nic_index')) {
+          return false;
+        }
+        if (key === 'mgmt_nic_index' && mgmtPos !== 'manual') {
+          return false;
+        }
+        return true;
+      })
+    );
+    if (mgmtEnabled && mgmtPos === 'manual') {
+      if (filteredExtras.mgmt_nic_index === null) {
+        if (source.extras?.mgmt_nic_index === defaultMgmtIndex) {
+          delete filteredExtras.mgmt_nic_index;
+        } else {
+          filteredExtras.mgmt_nic_index = defaultMgmtIndex;
+        }
+      } else if (source.extras?.mgmt_nic_index == null && filteredExtras.mgmt_nic_index === undefined) {
+        filteredExtras.mgmt_nic_index = defaultMgmtIndex;
+      }
+    }
+    if (Object.keys(filteredExtras).length) changed.extras = filteredExtras;
     return changed;
   }
 
+  function validateTemplateOob(
+    type: string,
+    ethernet: number,
+    mgmtEnabled: boolean,
+    mgmtPos: string,
+    mgmtIndex: unknown,
+  ): string | null {
+    if (type !== 'qemu' && type !== 'docker') return null;
+    if (!mgmtEnabled) return null;
+    if (mgmtPos === 'first' && Number(ethernet) === 0) {
+      return 'First NIC cannot be reserved when Interfaces is 0.';
+    }
+    if (mgmtPos === 'manual') {
+      const num = typeof mgmtIndex === 'number' ? mgmtIndex : Number(mgmtIndex);
+      if (mgmtIndex === undefined || mgmtIndex === null || mgmtIndex === '' || !Number.isInteger(num) || num < 0 || num > Number(ethernet)) {
+        return `Management NIC index must be an integer between 0 and ${ethernet}.`;
+      }
+    }
+    return null;
+  }
+
+  function shouldRenderExtraField(
+    field: NodeCatalogExtraField,
+    mgmtEnabled: boolean,
+    mgmtPos: string,
+  ): boolean {
+    if (field.key === 'mgmt_nic_position') {
+      return mgmtEnabled;
+    }
+    if (field.key === 'mgmt_nic_index') {
+      return mgmtEnabled && mgmtPos === 'manual';
+    }
+    return true;
+  }
   function extraValue(field: NodeCatalogExtraField, configured: Record<string, unknown>, changes: Record<string, unknown>) {
     return field.key in changes
       ? (changes[field.key] ?? field.default)
@@ -266,7 +356,7 @@
   }
 
   function submit() {
-    if (saving || namingError || !Object.keys(edit).length) return;
+    if (saving || namingError || oobTemplateError || !Object.keys(edit).length) return;
     dispatch('save', { template, edit });
   }
 </script>
@@ -549,7 +639,7 @@
             <section class="space-y-2 border-t border-gray-800 pt-4" aria-labelledby="template-engine-title">
               <h3 id="template-engine-title" class="text-sm font-semibold text-gray-100">Engine settings</h3>
               <div class="grid gap-3 sm:grid-cols-2">
-                {#each template.extras_schema as field (field.key)}
+                {#each template.extras_schema.filter((field) => shouldRenderExtraField(field, effectiveMgmtEnabled, effectiveMgmtPos)) as field (field.key)}
                   <TemplateExtraField {field}
                     value={extraValue(field, template.extras ?? {}, extraChanges)}
                     canReset={field.key in extraChanges ? extraChanges[field.key] !== null : field.key in (template.extras ?? {})}
@@ -562,6 +652,9 @@
       </div>
 
       <footer class="shrink-0 space-y-2 border-t border-gray-800 px-5 py-3">
+        {#if oobTemplateError}
+          <p class="text-sm text-red-300" role="alert">{oobTemplateError}</p>
+        {/if}
         {#if saveError}
           <p class="text-sm text-red-300" role="alert">{saveError}</p>
         {/if}
@@ -569,7 +662,7 @@
           <button type="button" class="rounded-lg border border-gray-700 px-4 py-2 text-xs text-gray-300 transition hover:bg-gray-800 disabled:opacity-50"
             disabled={saving} on:click={() => dispatch('close')}>Cancel</button>
           <button type="submit" class="rounded-lg bg-[var(--primary-action)] px-4 py-2 text-xs font-medium text-white transition hover:bg-[var(--primary-action-hover)] disabled:opacity-50"
-            disabled={saving || Boolean(namingError) || !Object.keys(edit).length} data-testid="template-dialog-save">
+            disabled={saving || Boolean(namingError) || Boolean(oobTemplateError) || !Object.keys(edit).length} data-testid="template-dialog-save">
             {saving ? 'Saving…' : 'Save template'}
           </button>
         </div>

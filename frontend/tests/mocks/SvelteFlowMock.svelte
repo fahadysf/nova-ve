@@ -46,7 +46,27 @@
   // live as the store republishes.
   function summarize(items: unknown) {
     const list = Array.isArray(items) ? items : [];
-    return JSON.stringify(list.map((item: { id: string; class?: string }) => ({ id: item.id, class: item.class ?? null })));
+    return JSON.stringify(
+      list.map(
+        (item: {
+          id: string;
+          class?: string;
+          data?: {
+            reservedMgmtInterfaceIndex?: unknown;
+            newConnectionPortPosition?: unknown;
+          };
+        }) => ({
+          id: item.id,
+          class: item.class ?? null,
+          data: item.data
+            ? {
+                reservedMgmtInterfaceIndex: item.data.reservedMgmtInterfaceIndex ?? null,
+                newConnectionPortPosition: item.data.newConnectionPortPosition ?? null,
+              }
+            : undefined,
+        })
+      )
+    );
   }
 
   // #421: artwork projection (fallback glyph + number of image sources) so

@@ -44,6 +44,8 @@ class Html5SessionService:
         protocol: str,
         connection_name: str,
         rdp_password: str | None = None,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
@@ -55,6 +57,8 @@ class Html5SessionService:
             protocol=protocol,
             connection_name=connection_name,
             rdp_password=rdp_password,
+            credentials=credentials,
+            rdp_options=rdp_options,
             color_scheme=color_scheme,
             font_name=font_name,
             font_size=font_size,
@@ -73,6 +77,8 @@ class Html5SessionService:
         protocol: str,
         connection_name: str,
         rdp_password: str | None = None,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
@@ -96,6 +102,8 @@ class Html5SessionService:
                             port,
                             protocol,
                             rdp_password,
+                            credentials=credentials,
+                            rdp_options=rdp_options,
                             color_scheme=color_scheme,
                             font_name=font_name,
                             font_size=font_size,
@@ -216,7 +224,7 @@ class Html5SessionService:
 
     @staticmethod
     def _guacamole_protocol(protocol: str) -> str:
-        if protocol in {"telnet", "vnc", "rdp"}:
+        if protocol in {"telnet", "vnc", "rdp", "ssh"}:
             return protocol
         raise Html5SessionError(f"Unsupported HTML5 console protocol: {protocol}")
 
@@ -227,37 +235,117 @@ class Html5SessionService:
         protocol: str,
         rdp_password: str | None = None,
         *,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
     ) -> dict[str, str]:
-        parameters = {
-            "hostname": host,
-            "port": str(port),
-        }
-        if protocol == "rdp":
-            parameters.update(rdp_connection_parameters(rdp_password))
-        if protocol == "telnet":
-            settings = get_settings()
-            resolved_font_name = (
-                font_name.strip()
-                if font_name is not None
-                else str(settings.GUACAMOLE_TERMINAL_FONT_NAME).strip()
-            )
-            if resolved_font_name:
-                parameters["font-name"] = resolved_font_name
-            resolved_font_size = font_size if font_size is not None else settings.GUACAMOLE_TERMINAL_FONT_SIZE
-            parameters["font-size"] = str(resolved_font_size)
-            parameters["color-scheme"] = color_scheme
+        settings = get_settings()
+        effective_credentials = credentials
+        if effective_credentials is None and protocol == "rdp" and rdp_password is not None:
+            effective_credentials = {"username": "lab", "password": rdp_password}
+        resolved_font_name = (
+            font_name.strip()
+            if font_name is not None
+            else str(getattr(settings, "GUACAMOLE_TERMINAL_FONT_NAME", "") or "").strip()
+        )
+        resolved_font_size = (
+            font_size
+            if font_size is not None
+            else int(getattr(settings, "GUACAMOLE_TERMINAL_FONT_SIZE", 12) or 12)
+        )
+        return build_guacamole_connection_parameters(
+            host,
+            port,
+            protocol,
+            credentials=effective_credentials,
+            rdp_options=rdp_options,
+            font_name=resolved_font_name,
+            font_size=resolved_font_size,
+            color_scheme=color_scheme,
+            include_telnet_disable_auth=False,
+        )
+
+
+def build_guacamole_connection_parameters(
+    host: str,
+    port: int,
+    protocol: str,
+    *,
+    credentials: dict[str, str] | None = None,
+    rdp_options: dict[str, str] | None = None,
+    font_name: str = "",
+    font_size: int = 12,
+    color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
+    include_telnet_disable_auth: bool = True,
+) -> dict[str, str]:
+    parameters: dict[str, str] = {
+        "hostname": host,
+        "port": str(port),
+    }
+    creds = credentials or {}
+    username = str(creds.get("username", "") or "").strip()
+    password = creds.get("password")
+    domain = str(creds.get("domain", "") or "").strip()
+
+    if protocol == "rdp":
+        opts = rdp_options or {}
+        ignore_cert = str(opts.get("ignore-cert", "true") or "true").strip().lower()
+        security = str(opts.get("security", "any") or "any").strip()
+        parameters.update(
+            {
+                "ignore-cert": ignore_cert if ignore_cert in {"true", "false"} else "true",
+                "security": security or "any",
+                "resize-method": "display-update",
+            }
+        )
+        if username:
+            parameters["username"] = username
+        if password is not None and password != "":
+            parameters["password"] = str(password)
+        if domain:
+            parameters["domain"] = domain
+        return parameters
         return parameters
 
+    if protocol == "vnc":
+        if username:
+            parameters["username"] = username
+        if password is not None and password != "":
+            parameters["password"] = str(password)
+        return parameters
 
-def rdp_connection_parameters(password: str | None = None) -> dict[str, str]:
-    parameters = {
-        "ignore-cert": "true",
-        "security": "any",
-        "resize-method": "display-update",
-    }
-    if password is not None:
-        parameters.update({"username": "lab", "password": password})
+    if protocol == "ssh":
+        if font_name:
+            parameters["font-name"] = font_name
+        parameters["font-size"] = str(font_size)
+        if color_scheme:
+            parameters["color-scheme"] = color_scheme
+        if username:
+            parameters["username"] = username
+        if password is not None and password != "":
+            parameters["password"] = str(password)
+        return parameters
+
+    if protocol == "telnet":
+        if include_telnet_disable_auth:
+            parameters["disable-auth"] = "true"
+        if font_name:
+            parameters["font-name"] = font_name
+        parameters["font-size"] = str(font_size)
+        if color_scheme:
+            parameters["color-scheme"] = color_scheme
+        if username:
+            parameters["username"] = username
+        if password is not None and password != "":
+            parameters["password"] = str(password)
+        username_regex = str(creds.get("username-regex", "") or "").strip()
+        password_regex = str(creds.get("password-regex", "") or "").strip()
+        if username_regex:
+            parameters["username-regex"] = username_regex
+        if password_regex:
+            parameters["password-regex"] = password_regex
+        return parameters
+
     return parameters
