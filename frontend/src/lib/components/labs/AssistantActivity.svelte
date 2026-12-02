@@ -122,6 +122,9 @@
             {#if shown !== 'ok' && shown !== 'running'}
               <span class="ml-1 rounded border border-gray-700 px-1 text-[10px] text-gray-300" aria-hidden="true">{STEP_STATUS_TEXT[shown]}</span>
             {/if}
+            {#if step.plan_id && plans[step.plan_id]?.applied_by === 'autonomy'}
+              <span class="ml-1 rounded border border-amber-500/50 px-1 text-[10px] text-amber-200" data-testid="assistant-step-auto">applied automatically</span>
+            {/if}
             {#if step.summary}
               <span class="block break-words text-[10px] text-gray-400" data-testid="assistant-step-summary">{step.summary}</span>
             {/if}

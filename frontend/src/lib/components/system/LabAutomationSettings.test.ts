@@ -239,6 +239,37 @@ describe('LabAutomationSettings', () => {
       expect(consoleToggle.disabled).toBe(true);
     });
 
+    it('saves the Autonomous switch, roles (admin by default) and caps', async () => {
+      apiRequestMock.mockResolvedValue({ code: 200, status: 'success', data: {} });
+      render(LabAutomationSettings, { props: { data: baseData } });
+      const toggle = screen.getByTestId('assistant-autonomous-enabled') as HTMLInputElement;
+      expect(toggle.checked).toBe(false);
+      expect((screen.getByTestId('assistant-autonomous-role-admin') as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId('assistant-autonomous-role-editor') as HTMLInputElement).checked).toBe(false);
+      expect(screen.getByText(/also needs Console access/)).toBeTruthy();
+      await fireEvent.click(toggle);
+      await fireEvent.click(screen.getByTestId('assistant-autonomous-role-editor'));
+      await fireEvent.input(screen.getByTestId('assistant-autonomous-minutes'), { target: { value: '45' } });
+      await fireEvent.click(screen.getByTestId('lab-automation-save'));
+      await waitFor(() => {
+        expect(apiRequestMock.mock.calls[0][1].body).toMatchObject({
+          assistant_autonomous_enabled: true,
+          assistant_autonomous_roles: ['admin', 'editor'],
+          assistant_autonomous_max_minutes: 45,
+          assistant_autonomous_max_plans: 20,
+          assistant_autonomous_max_config_lines: 200
+        });
+      });
+    });
+
+    it('refuses caps outside the hard limits', async () => {
+      render(LabAutomationSettings, { props: { data: baseData } });
+      await fireEvent.click(screen.getByTestId('assistant-autonomous-enabled'));
+      await fireEvent.input(screen.getByTestId('assistant-autonomous-minutes'), { target: { value: '61' } });
+      expect(screen.getByTestId('assistant-autonomous-error')).toBeTruthy();
+      expect((screen.getByTestId('lab-automation-save') as HTMLButtonElement).disabled).toBe(true);
+    });
+
     it('shows the stored console switch', () => {
       render(LabAutomationSettings, {
         props: { data: { ...baseData, assistant_tools_enabled: true, assistant_console_enabled: true } }

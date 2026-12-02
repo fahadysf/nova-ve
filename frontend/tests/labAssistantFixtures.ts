@@ -23,7 +23,9 @@ import type {
   AssistantStatus,
   AssistantStep,
   AssistantTurn,
-  AssistantUsage
+  AssistantUsage,
+  AutonomyGrant,
+  AutonomySummary
 } from '$lib/services/labAssistant';
 
 export const PLAN_ID = 'a'.repeat(32);
@@ -490,6 +492,56 @@ export function consoleConfigRunResult(overrides: Record<string, unknown> = {}) 
       { index: 2, line: 'no [redacted]', status: 'ok', output: '*Dec  2 10:00:00: %LINK-3-UPDOWN: [redacted]' }
     ],
     counts: { lines: 3, ok: 3, error: 0, unknown: 0, not_sent: 0 },
+    ...overrides
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous mode (#563), built from the contract's shapes
+// ---------------------------------------------------------------------------
+
+export const GRANT_ID = '9'.repeat(32);
+
+export function autonomyStatus(overrides: Record<string, unknown> = {}): AssistantStatus {
+  return status({
+    tools: {
+      enabled: true,
+      modes: ['observe', 'review', 'autonomous'],
+      max_tool_calls: 24,
+      autonomy: { enabled: true, max_minutes: 30, max_plans: 20, max_config_lines: 200, console_config: false, ...overrides }
+    }
+  });
+}
+
+export function grant(overrides: Partial<AutonomyGrant> = {}, budgets: Partial<AutonomyGrant['budgets']> = {}): AutonomyGrant {
+  return {
+    id: GRANT_ID,
+    conversation_id: CONVERSATION_ID,
+    lab: { path: '/' + LAB, lab_id: '11111111-1111-1111-1111-111111111111' },
+    state: 'active',
+    end_reason: null,
+    created_at: 1_700_000_000,
+    expires_at: 1_700_001_800,
+    expires_in: 1800,
+    budgets: { max_plans: 20, plans_applied: 3, max_config_lines: 200, lines_used: 0, ...budgets },
+    console_config: false,
+    ...overrides
+  };
+}
+
+export function autonomySummary(overrides: Partial<AutonomySummary> = {}): AutonomySummary {
+  return {
+    grant: grant(),
+    generated_at: 1_700_000_100,
+    counts: { plans_applied: 2, lines_used: 0, fallbacks: 1 },
+    plans: [
+      { plan_id: 'p1', kind: 'edit', summary: 'Add router R3', applied_by: 'autonomy', outcome: 'applied', reason: null, at: 1_700_000_050 },
+      { plan_id: 'p2', kind: 'node_remove', summary: 'Remove R1', applied_by: null, outcome: 'awaiting_approval', reason: 'node_removal', at: 1_700_000_060 }
+    ],
+    topology: [
+      { change: 'node_added', subject: 'R3 <b>x</b>', before: null, after: { name: 'R3' }, plan_id: 'p1', revert_hint: 'Remove node R3' }
+    ],
+    nodes: [],
     ...overrides
   };
 }
