@@ -249,6 +249,12 @@ class FakeIol(_Console):
         else:
             await send("^C\r\n" + self.prompt())
 
+    async def redisplay(self, send) -> None:
+        # An ended session (the banner state) has no line to redraw: IOS stays silent.
+        if self.mode == "banner":
+            return
+        await super().redisplay(send)
+
     async def answer(self, line: str, send) -> None:
         mode = self.mode
         if mode == "setup":
