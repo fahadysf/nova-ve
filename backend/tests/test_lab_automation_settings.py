@@ -417,3 +417,28 @@ def test_provider_preset_inference():
     assert lab_assistant_providers.infer_provider_id("https://api.llama.com/compat/v1") == "meta"
     assert lab_assistant_providers.infer_provider_id("http://127.0.0.1:11434/v1") == "ollama"
     assert lab_assistant_providers.infer_provider_id("https://llm.internal.example/v1") == "custom"
+
+
+@pytest.mark.asyncio
+async def test_review_roles_are_validated_and_round_trip(admin_client, monkeypatch):
+    """#562: the roles that may use review mode are a runtime-editable Lab Automation setting."""
+    monkeypatch.setattr("app.routers.system.audit_service.record", AsyncMock())
+    settings = (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert settings["assistant_review_roles"] == ["admin", "editor", "user"]
+
+    resp = await admin_client.put(
+        "/api/system/settings/lab-automation", json={"assistant_review_roles": ["Admin", "editor", "admin"]},
+    )
+    assert resp.status_code == 200, resp.text
+    settings = (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert settings["assistant_review_roles"] == ["admin", "editor"]
+    assert get_settings().LAB_ASSISTANT_REVIEW_ROLES == ["admin", "editor"]
+
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_review_roles": ["root"]})
+    assert resp.status_code == 422 and "review mode role" in resp.json()["message"]
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_review_roles": "admin"})
+    assert resp.status_code == 422
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_review_roles": []})
+    assert resp.status_code == 200
+    assert get_settings().LAB_ASSISTANT_REVIEW_ROLES == []
+    assert (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]["assistant_review_roles"] == []

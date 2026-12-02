@@ -17,7 +17,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api';
-import { editPlan, layoutPlan, plan, status, turn, usage } from './labAssistantFixtures';
+import { REVIEW_PLAN_ID, editPlan, layoutPlan, linkPlan, plan, reviewEditPlan, status, turn, usage } from './labAssistantFixtures';
 
 const apiRequest = vi.fn();
 
@@ -40,6 +40,9 @@ import {
   describeUsage,
   discardAssistantPlan,
   formatCountdown,
+  formatSettingValue,
+  isReviewPlan,
+  linkSettingChanges,
   loadAssistantConversation,
   loadLabAssistantStatus,
   loadAssistantPlan,
@@ -57,6 +60,7 @@ import {
   noticeFromEvent,
   stepFromEvent,
   STEP_STATUS_TEXT,
+  usableMode,
   storeConversation,
   subscribeAssistantTurn,
   upsertStep,
@@ -478,5 +482,70 @@ describe('assistant tool activity', () => {
     });
     expect(noticeFromEvent({ reason: 'x' })).toBeNull();
     expect(noticeFromEvent(null)).toBeNull();
+  });
+});
+
+
+describe('review mode client (#562)', () => {
+  it('sends the chosen mode with a turn', async () => {
+    apiRequest.mockResolvedValue(reply(turn()));
+    await startAssistantTurn({ message: 'Give R1 2 GB', conversation_id: null, lab: 'a.json', mode: 'review' });
+    expect(apiRequest.mock.calls[0][1].body).toMatchObject({ mode: 'review' });
+  });
+
+  it('sends the second confirmation only when asked, and nothing else', async () => {
+    apiRequest.mockResolvedValue(reply({ plan_id: REVIEW_PLAN_ID, kind: 'node_remove', replayed: false, node_remove: {} }));
+    await applyAssistantPlan(REVIEW_PLAN_ID, { confirm: true });
+    expect(apiRequest).toHaveBeenLastCalledWith(`/api/lab-assistant/plans/${REVIEW_PLAN_ID}/apply`, {
+      method: 'POST', body: { confirm: true }, suppressToast: true
+    });
+    await applyAssistantPlan(REVIEW_PLAN_ID, { confirm: false });
+    await applyAssistantPlan(REVIEW_PLAN_ID);
+    expect(apiRequest.mock.calls[1][1]).toEqual({ method: 'POST', suppressToast: true });
+    expect(apiRequest.mock.calls[2][1]).toEqual({ method: 'POST', suppressToast: true });
+  });
+
+  it('sends the reviewed revision, with the confirmation when there is one', async () => {
+    apiRequest.mockResolvedValue(reply({ plan_id: REVIEW_PLAN_ID, kind: 'edit', replayed: false, edit: {} }));
+    await applyAssistantPlan(REVIEW_PLAN_ID, { revision: 4 });
+    await applyAssistantPlan(REVIEW_PLAN_ID, { confirm: true, revision: 0 });
+    expect(apiRequest.mock.calls[0][1].body).toEqual({ revision: 4 });
+    expect(apiRequest.mock.calls[1][1].body).toEqual({ confirm: true, revision: 0 });
+  });
+
+  it('keeps the plan id and kind a step stored, and nothing when it stored none', () => {
+    const step = { id: 's1', tool: 'update_node', label: 'Change R1: awaiting approval', status: 'ok', summary: 'Waiting for your approval' };
+    expect(stepFromEvent({ step: { ...step, plan_id: REVIEW_PLAN_ID, plan_kind: 'edit' } })).toMatchObject({
+      plan_id: REVIEW_PLAN_ID, plan_kind: 'edit'
+    });
+    expect('plan_id' in (stepFromEvent({ step }) ?? {})).toBe(false);
+  });
+
+  it('tells a request awaiting approval from a proposal', () => {
+    expect(isReviewPlan(reviewEditPlan())).toBe(true);
+    expect(isReviewPlan(linkPlan())).toBe(true);
+    expect(isReviewPlan(editPlan())).toBe(false);
+    expect(isReviewPlan(plan())).toBe(false);
+    expect(isReviewPlan(null)).toBe(false);
+  });
+
+  it('falls back to observe when the wanted mode is not allowed', () => {
+    expect(usableMode('review', ['observe', 'review'])).toBe('review');
+    expect(usableMode('review', ['observe'])).toBe('observe');
+    expect(usableMode(undefined, ['observe', 'review'])).toBe('observe');
+  });
+
+  it('words setting values and lists only the link settings that change', () => {
+    expect(formatSettingValue('ram', 2048)).toBe('2048 MB');
+    expect(formatSettingValue('cpu', 2)).toBe('2');
+    expect(formatSettingValue('planned_mac', null)).toBe('not set');
+    expect(linkSettingChanges(linkPlan().preview.diff)).toEqual([
+      { field: 'state', before: 'up', after: 'down' },
+      { field: 'delay (ms)', before: '0', after: '80' }
+    ]);
+  });
+
+  it('explains a busy apply in words', () => {
+    expect(describeApplyError(new ApiError('', { statusCode: 409, reason: 'busy' }))).toBe('This plan is already being applied.');
   });
 });
