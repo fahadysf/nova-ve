@@ -17,6 +17,7 @@
   import { Ban, ChevronRight, CircleCheck, CircleX, LoaderCircle } from 'lucide-svelte';
   import {
     STEP_STATUS_TEXT,
+    autoApplied,
     displayStepArgs,
     displayStepResult,
     isReviewPlan,
@@ -122,7 +123,7 @@
             {#if shown !== 'ok' && shown !== 'running'}
               <span class="ml-1 rounded border border-gray-700 px-1 text-[10px] text-gray-300" aria-hidden="true">{STEP_STATUS_TEXT[shown]}</span>
             {/if}
-            {#if step.applied_by === 'autonomy' || (step.plan_id && plans[step.plan_id]?.applied_by === 'autonomy')}
+            {#if step.plan_id && plans[step.plan_id] ? autoApplied(plans[step.plan_id]) : step.applied_by === 'autonomy'}
               <span class="ml-1 rounded border border-amber-500/50 px-1 text-[10px] text-amber-200" data-testid="assistant-step-auto">applied automatically</span>
             {/if}
             {#if step.summary}

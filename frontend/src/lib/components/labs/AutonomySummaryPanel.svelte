@@ -57,7 +57,7 @@
           <li class="rounded border border-gray-800 px-1.5 py-1" data-outcome={entry.outcome}>
             <span class="break-words">{entry.summary}</span>
             <span class="ml-1 rounded border border-gray-700 px-1 text-[10px] text-gray-300">{OUTCOME_TEXT[entry.outcome] ?? entry.outcome}</span>
-            {#if entry.applied_by === 'autonomy'}
+            {#if entry.applied_by === 'autonomy' && (entry.outcome === 'applied' || entry.outcome === 'applying')}
               <span class="ml-1 text-[10px] text-amber-200">applied automatically</span>
             {/if}
             {#if entry.reason}

@@ -18,6 +18,8 @@
   export let ended = false;
   export let stopping = false;
   export let summaryAvailable = true;
+  /** The session is not this conversation's: where it is on ("lab x", "another conversation of lab x"). */
+  export let elsewhere: string | null = null;
   export let onStop: () => void = () => {};
   export let onSummary: () => void = () => {};
   /** The local countdown reached zero: read the grant again. */
@@ -75,7 +77,11 @@
   >
     <span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
       <Zap class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-      <span class="font-semibold">Autonomous: changes apply without asking</span>
+      {#if elsewhere}
+        <span class="font-semibold break-words" data-testid="autonomy-elsewhere">Autonomous mode is on in {elsewhere}</span>
+      {:else}
+        <span class="font-semibold">Autonomous: changes apply without asking</span>
+      {/if}
       <span class="font-mono" data-testid="autonomy-countdown">{formatMmSs(left)}</span>
       <span data-testid="autonomy-budget">
         {grant.budgets.plans_applied}/{grant.budgets.max_plans} changes{#if grant.console_config}{' · '}{grant.budgets.lines_used}/{grant.budgets.max_config_lines} lines{/if}

@@ -1596,6 +1596,8 @@ export const AUTONOMY_REASON_TEXT: Record<string, string> = {
   console_disabled: 'console access is off for the assistant',
   budget_exhausted: 'the change budget was used up',
   halted: 'automatic changes stopped earlier in this answer',
+  apply_uncertain: 'the change ended without an answer; it may or may not have been made',
+  apply_interrupted: 'a change did not finish normally, so automatic changes stopped',
   busy: 'the lab was busy, so it was not applied automatically',
   plan_stale: 'the lab changed before it could be applied'
 };
@@ -1612,6 +1614,11 @@ export function describeAutonomyReason(
   }
   const text = AUTONOMY_REASON_TEXT[reason];
   return text ? `Needs your confirmation: ${text}` : 'Needs your confirmation';
+}
+
+/** The server applied this plan without asking (or is applying it): the only time the automatic badges show. */
+export function autoApplied(plan: { applied_by?: string | null; status?: string } | null | undefined): boolean {
+  return !!plan && plan.applied_by === 'autonomy' && (plan.status === 'applied' || plan.status === 'applying');
 }
 
 /** Halt notices of an autonomous answer: the grant may have ended, so the banner reads it again. */

@@ -187,6 +187,11 @@
   $: allowedModes = labId ? modesFor(status) : (['observe'] as AssistantMode[]);
   $: if (!allowedModes.includes(mode)) mode = 'observe';
   $: grantLive = !!grant && grant.state === 'active' && !grantEnded;
+  // The live session is this conversation's: only then is the mode, the intro and New conversation about it.
+  // A session elsewhere (another conversation or lab) keeps its banner and Stop, and names where it is on.
+  $: grantHere = grantLive && !!grant && grant.conversation_id === conversation?.id;
+  $: grantElsewhere = grantLive && grant && !grantHere ? describeGrantPlace(grant) : null;
+  $: if (mode === 'autonomous' && !grantHere && !dialogOpen) mode = fallbackMode();
   $: autonomyCaps = status?.tools?.autonomy ?? DEFAULT_AUTONOMY_CAPS;
   $: blockedText = status && !status.can_send ? describeBlockedReason(status.blocked_reason) : '';
 
@@ -197,6 +202,12 @@
 
   function fallbackMode(): AssistantMode {
     return allowedModes.includes('review') ? 'review' : 'observe';
+  }
+
+  function describeGrantPlace(live: AutonomyGrant): string {
+    const path = live.lab.path;
+    const here = !!labId && path.replace(/^\/+/, '') === labId.replace(/^\/+/, '');
+    return here ? `another conversation of ${path}` : path;
   }
 
   function stopGrantSync() {
@@ -283,7 +294,7 @@
   }
 
   function chooseMode(option: AssistantMode) {
-    if (option === 'autonomous' && !grantLive) {
+    if (option === 'autonomous' && !grantHere) {
       dialogReturnFocus = document.activeElement as HTMLElement | null;
       dialogError = '';
       dialogOpen = true;
@@ -296,7 +307,7 @@
     dialogOpen = false;
     dialogBusy = false;
     dialogError = '';
-    if (mode === 'autonomous' && !grantLive) mode = fallbackMode();
+    if (mode === 'autonomous' && !grantHere) mode = fallbackMode();
     await tick();
     dialogReturnFocus?.focus();
   }
@@ -632,7 +643,7 @@
 
   async function send() {
     if (!canSend || !status) return;
-    if (mode === 'autonomous' && !grantLive) {
+    if (mode === 'autonomous' && !grantHere) {
       chooseMode('autonomous');
       return;
     }
@@ -840,15 +851,18 @@
 
   function startOver() {
     // A live Autonomous session belongs to this conversation: leaving it would hide its banner and Stop.
-    if (grantLive) return;
+    if (grantHere) return;
     conversation = null;
     mode = 'observe';
-    grant = null;
-    grantEnded = false;
-    lastGrantId = null;
-    summary = null;
-    summaryOpen = false;
-    stopGrantSync();
+    if (!grantLive) {
+      // A live session elsewhere keeps its banner and Stop; an ended one goes with the conversation.
+      grant = null;
+      grantEnded = false;
+      lastGrantId = null;
+      summary = null;
+      summaryOpen = false;
+      stopGrantSync();
+    }
     reviewPlans = {};
     applyingIds = {};
     reviewNotes = {};
@@ -950,6 +964,7 @@
   {#if grantLive || grantEnded}
     <AutonomyBanner
       {grant}
+      elsewhere={grantElsewhere}
       ended={grantEnded}
       {stopping}
       onStop={stopGrant}
@@ -990,7 +1005,7 @@
       data-testid="assistant-log"
     >
       {#if !messages.length}
-        {#if mode === 'autonomous' && grantLive}
+        {#if mode === 'autonomous' && grantHere}
           <p class="text-xs text-gray-400" data-testid="assistant-intro">
             Ask for changes to this lab. In Autonomous mode they are applied without asking, within this session's time and change limits. Removing or wiping nodes, external networks, new labs and console configuration still wait for your confirmation.
           </p>
@@ -1188,7 +1203,7 @@
         rows="3"
         maxlength={status.limits.max_request_chars}
         placeholder={status.can_send || running
-          ? (mode === 'autonomous' && grantLive ? 'Ask for a change to this lab…' : 'Describe the lab you need…')
+          ? (mode === 'autonomous' && grantHere ? 'Ask for a change to this lab…' : 'Describe the lab you need…')
           : describeBlockedReason(status.blocked_reason)}
         disabled={!status.can_send && !running}
         class="w-full resize-none rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5 text-xs text-gray-100 outline-none focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
@@ -1198,11 +1213,11 @@
         <span class="text-[10px] text-gray-500" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
         <div class="flex gap-2">
           {#if conversation && !running && !applied}
-            {#if grantLive}
+            {#if grantHere}
               <span class="self-center text-[10px] text-amber-200" id="assistant-new-blocked" data-testid="assistant-new-blocked">Stop Autonomous mode first</span>
             {/if}
-            <button type="button" class={buttonClass} on:click={startOver} disabled={grantLive}
-              aria-describedby={grantLive ? 'assistant-new-blocked' : undefined} data-testid="assistant-new">New conversation</button>
+            <button type="button" class={buttonClass} on:click={startOver} disabled={grantHere}
+              aria-describedby={grantHere ? 'assistant-new-blocked' : undefined} data-testid="assistant-new">New conversation</button>
           {/if}
           {#if running}
             <button type="button" class="inline-flex items-center gap-1.5 rounded-md border border-red-500/60 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-100 hover:bg-red-500/25 disabled:opacity-40"
