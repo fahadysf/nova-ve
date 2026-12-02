@@ -7,6 +7,7 @@ nodes is observed at the lifecycle operation boundary, as in the review tests.
 """
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -1470,3 +1471,115 @@ async def test_limits_must_be_whole_numbers_not_booleans_or_text(client, auto, f
         response = await opt_in(client, **{field: value})
         assert response.status_code == 422, (field, value)
     assert not auto._grants
+
+
+# -- verification fixes -------------------------------------------------------------------------------------------
+
+
+async def test_a_users_replay_that_makes_the_first_real_write_is_credited_to_the_user(
+    client, auto, labs, monkeypatch, audit_events,
+):
+    from app.routers import lab_edits as edit_router
+
+    grant, conversation_id = await grant_on(client)
+    original = edit_router.edit_lab
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def waits_before_saving(**kwargs):
+        entered.set()
+        await release.wait()
+        return await original(**kwargs)
+
+    monkeypatch.setattr(edit_router, "edit_lab", waits_before_saving)
+    auto.script.steps[:] = [use(call("update_node", node_id=1, changes={"ram": 2048})), say("x")]
+    response = await client.post(f"{BASE}/turns", json=start_turn_body(conversation_id))
+    record = auto._turns[response.json()["data"]["id"]]
+    await asyncio.wait_for(entered.wait(), 5)
+    # Stop lands before the save starts: nothing was written, but the outcome was unknown to the turn.
+    assert (await client.post(f"{BASE}/autonomy/{grant['id']}/stop")).status_code == 200
+    plan = auto._plans[record.plan_ids[0]]
+    assert plan.recovery and ram(labs) == 128 and saved(labs)["meta"]["revision"] == 4
+    assert auto._grants[grant["id"]].plans_applied == 1
+    monkeypatch.setattr(edit_router, "edit_lab", original)
+    release.set()
+
+    replay = await apply(client, plan.id)
+    assert replay.status_code == 201 and replay.json()["data"]["replayed"] is False
+    assert ram(labs) == 2048 and saved(labs)["meta"]["revision"] == 5
+    assert plan.applied_by == "user"
+    await auto.settle()
+    last = events_named(audit_events, "assistant.apply")[-1]
+    assert last.detail["approval"] == "plan_confirmed" and "grant_id" not in last.detail
+    summary = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+    assert [(entry["outcome"], entry["applied_by"]) for entry in summary["plans"]] == [("applied", "user")]
+    # The automatic attempt changed nothing, so its budget is given back.
+    assert summary["counts"]["plans_applied"] == 0 and auto._grants[grant["id"]].plans_applied == 0
+
+
+@pytest.mark.parametrize("how", ["stop", "switch_off"])
+async def test_a_write_held_after_its_turn_was_cancelled_gives_the_budget_back_once(
+    client, auto, labs, lifecycle, monkeypatch, how,
+):
+    grant, conversation_id = await grant_on(client)
+    record = auto._grants[grant["id"]]
+    original = service_module._binding_problem
+
+    def ended_meanwhile(plan, data):
+        # Inside the start's own task (it outlives the turn): the session ends and its turn is cancelled.
+        if record.live:
+            if how == "stop":
+                auto._end_grant(record, "stopped", "stopped")
+                auto._cancel_grant_turn(record)
+            else:
+                monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_AUTONOMOUS_ENABLED", False)
+                assert auto.end_disabled_grants() == 1
+        return original(plan, data)
+
+    monkeypatch.setattr(service_module, "_binding_problem", ended_meanwhile)
+    # Once the session ended, the start's task waits for its (cancelled) turn to finish before going on: the
+    # turn's own bookkeeping is over before the hold, so only the hold can give the budget back.
+    original_db = auto._db
+    turns = []
+
+    @asynccontextmanager
+    async def db_after_the_turn():
+        if not record.live and turns:
+            await until(lambda: turns[0].task.done())
+        async with original_db() as db:
+            yield db
+
+    monkeypatch.setattr(auto, "_db", db_after_the_turn)
+    auto.script.steps[:] = [use(call("start_nodes", node_ids=[2])), say("x")]
+    response = await client.post(f"{BASE}/turns", json=start_turn_body(conversation_id))
+    turn_record = auto._turns[response.json()["data"]["id"]]
+    turns.append(turn_record)
+    await until(lambda: turn_record.task.done() and turn_record.plan_ids
+                and auto._plans[turn_record.plan_ids[0]].status == "proposed")
+    await auto.settle()
+    plan = auto._plans[turn_record.plan_ids[0]]
+    reason = "autonomy_stopped" if how == "stop" else "autonomy_disabled"
+    assert turn_record.status == "cancelled" and not lifecycle.calls
+    assert plan.autonomy_reason == reason and plan.budget_reserved is False
+    assert record.plans_applied == 0
+    summary = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+    assert summary["counts"]["plans_applied"] == 0 and summary["grant"]["budgets"]["plans_applied"] == 0
+    assert [(entry["outcome"], entry["reason"]) for entry in summary["plans"]] == [("awaiting_approval", reason)]
+
+
+async def test_the_budget_is_given_back_once_when_both_the_hold_and_the_turn_see_it(client, auto, labs, monkeypatch):
+    grant, conversation_id = await grant_on(client, max_plans=3)
+    record = auto._grants[grant["id"]]
+    original = service_module._binding_problem
+
+    def stopped_inside(plan, data):
+        auto._end_grant(record, "stopped", "stopped")
+        return original(plan, data)
+
+    await auto_turn(client, auto, conversation_id, use(call("update_node", node_id=2, changes={"ram": 512})), say("x"))
+    assert record.plans_applied == 1
+    monkeypatch.setattr(service_module, "_binding_problem", stopped_inside)
+    auto.script.steps[:] = [use(call("update_node", node_id=1, changes={"ram": 2048})), say("x")]
+    # The grant is stopped from inside the apply: the hold refunds, and the turn's own refund must not again.
+    response = await client.post(f"{BASE}/turns", json=start_turn_body(conversation_id))
+    await auto._turns[response.json()["data"]["id"]].task
+    assert record.plans_applied == 1 and ram(labs) == 128

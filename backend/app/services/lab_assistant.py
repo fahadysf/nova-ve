@@ -350,6 +350,9 @@ class Plan:
     # by Stop or a switch turned off. ``applied_by`` is the credit, which a replay of a recovery keeps.
     actor: str | None = None
     grant_id: str | None = None
+    # One change of the grant's budget is reserved for this plan's automatic apply: given back once, when the plan
+    # ends up not changed by Autonomous mode (refused, held, or written by the user's own replay).
+    budget_reserved: bool = False
     autonomy_reason: str | None = None
     attaches_external: list = field(default_factory=list)
 
@@ -3540,6 +3543,7 @@ class LabAssistantService:
         plan.result_status = int(response.status_code or 201)
         plan.result = result.data.model_dump(mode="json")
         replayed = bool(plan.result.get("replayed"))
+        self._credit(plan, replayed)
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "success", plan.result_status, replayed)
         return self._success(plan, replayed=replayed)
@@ -3715,6 +3719,7 @@ class LabAssistantService:
         plan.status, plan.recovery, plan.errors = PLAN_APPLIED, False, []
         plan.result_status = int(result.code)
         plan.result = saved
+        self._credit(plan, bool(saved.get("replayed")))
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "success", plan.result_status, bool(saved.get("replayed")))
         return self._success(plan, replayed=bool(saved.get("replayed")))
@@ -4024,7 +4029,8 @@ class LabAssistantService:
         between: the user stopped the grant, or the assistant, its tools or
         Autonomous mode were turned off since the checks; with ``data`` (the lab
         as the write will meet it), the plan now connects the lab to an external
-        network. An approval by the user (``applied_by == "user"``) is never held.
+        network. Only an attempt Autonomous mode started (``plan.actor ==
+        "autonomy"``) is held; the user's own approval or replay never is.
         """
         if plan.actor != "autonomy":
             return None
@@ -4040,8 +4046,29 @@ class LabAssistantService:
                 return "external_attach"
         return None
 
+    def _refund(self, plan: Plan) -> None:
+        """Give back the budget reserved for ``plan``'s automatic apply, at most once."""
+        if not plan.budget_reserved:
+            return
+        plan.budget_reserved = False
+        grant = self._grants.get(plan.grant_id or "")
+        if grant is not None:
+            grant.plans_applied = max(0, grant.plans_applied - 1)
+
+    def _credit(self, plan: Plan, replayed: bool) -> None:
+        """A successful apply is credited by its outcome: the user's replay that made the first real write is
+        theirs (not Autonomous mode's), and the budget reserved for the automatic attempt is given back."""
+        if plan.actor == "user" and not replayed:
+            plan.applied_by = "user"
+            self._refund(plan)
+
     async def _autonomy_refused(self, user: UserRead, plan: Plan, reason: str) -> tuple[int, dict]:
         plan.status = PLAN_PROPOSED
+        if plan.actor == "autonomy":
+            # Held, perhaps after its turn was cancelled: nothing was changed, so the card says why and the budget
+            # is given back here (the turn's own bookkeeping may be gone).
+            plan.autonomy_reason = reason
+            self._refund(plan)
         message = {
             "autonomy_stopped": "Autonomous mode was stopped before this change was made; nothing was changed.",
             "autonomy_disabled": "Autonomous mode was turned off before this change was made; nothing was changed.",
@@ -4316,6 +4343,7 @@ class LabAssistantService:
                 return self._autonomy_card(grant, plan, reason, halt=not eligible_kind)
             assert grant is not None and fresh is not None
             grant.plans_applied += 1
+            plan.budget_reserved = True
             plan.applied_by, plan.actor, plan.grant_id, plan.autonomy_reason = "autonomy", "autonomy", grant.id, None
             if on_applying is not None:
                 on_applying()
@@ -4331,7 +4359,7 @@ class LabAssistantService:
             finally:
                 if plan.status == PLAN_PROPOSED and not plan.recovery:
                     # Nothing was changed: the reservation is given back.
-                    grant.plans_applied = max(0, grant.plans_applied - 1)
+                    self._refund(plan)
             if plan.kind not in _TASK_KINDS:
                 self._track(plan, status_before, stale_before)
             if plan.status == PLAN_PROPOSED and plan.recovery:
