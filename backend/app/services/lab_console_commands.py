@@ -60,6 +60,12 @@ line that leaves configuration mode, a timeout or a cancel stops the run;
 the remaining lines are not sent and the profile's ``discard`` flow leaves
 configuration mode before paging is restored. The record's plan keeps the
 lines redacted.
+
+Snapshots (#563) run the same way from the profile's ``snapshot`` section
+(:meth:`ConsoleCommandService.snapshot`, :meth:`~ConsoleCommandService.export_config`,
+:meth:`~ConsoleCommandService.restore_snapshot`): the export's redacted text
+is returned to the caller and never written to the run's files; the
+checkpoint file name is masked in the record and in every redacted read.
 """
 
 from __future__ import annotations
@@ -188,13 +194,24 @@ _CONFIG_ERRORS = {
     "paging_off": "command_error", "session_check": "nested_session",
     "config_enter": "config_enter_failed", "line": "line_error",
     "commit": "commit_failed", "config_exit": "config_exit_failed", "save": "save_failed",
+    "export": "export_failed", "checkpoint": "checkpoint_failed", "restore": "restore_failed",
 }
 _WITHHELD = "[line withheld: it could not be redacted]"
 _PHASE_LABELS = {
     "paging_off": "Turning paging off", "session_check": "The session check",
     "config_enter": "Entering configuration mode", "commit": "The commit",
     "config_exit": "Leaving configuration mode", "save": "The save",
+    "export": "The configuration export", "checkpoint": "The checkpoint", "restore": "The restore",
 }
+# Snapshot runs (#563).
+SNAPSHOT_DEFINITION_ID = "assistant-console-snapshot"
+RESTORE_DEFINITION_ID = "assistant-console-restore"
+SNAPSHOT_TAKEN = "taken"
+SNAPSHOT_FAILED = "failed"
+RESTORE_DONE = "restored"
+# Phases that change the device's configuration, and those a failure waits for rather than interrupts.
+_CHANGING_PHASES = ("line", "commit", "save", "restore")
+_AWAITED_PHASES = ("commit", "save", "restore")
 # After a failure the console is beyond help: recovery would only fail again.
 _NO_RECOVERY = frozenset({"console_disconnected", "console_unresponsive", "node_stopped", "runtime_changed"})
 # Commands at the node's own prompt that end its session; any other command
@@ -234,6 +251,7 @@ _CODES = {
     "console_needs_answer": 409,
     "wrong_device": 409,
     "nested_session": 409,
+    "snapshot_unsupported": 422,
     "console_disconnected": 409,
     "console_unresponsive": 409,
 }
@@ -277,6 +295,7 @@ _MESSAGES = {
         "session opened from this console, then try again."
     ),
     "nested_session": "This console is inside a session to another device; close it first.",
+    "snapshot_unsupported": "This node's console profile declares no configuration snapshot or restore.",
     "console_needs_answer": (
         "The console is waiting for an answer to a question ([confirm] or [yes/no]). Answer it in the console, "
         "then try again."
@@ -407,6 +426,55 @@ class ConfigRunResult:
         return dataclasses.replace(self, lines=tuple(
             dataclasses.replace(line, line=_line_head(line.line)) for line in self.lines
         ))
+
+
+@dataclass(frozen=True)
+class SnapshotResult:
+    """How one snapshot or export run went (#563).
+
+    ``status`` is ``taken`` when the export (and, when asked for, the
+    checkpoint) completed, else ``failed`` with ``reason``. ``export_text``
+    is the export's redacted output, cut to the profile's ``max_chars`` with
+    ``truncated`` set; it lives only in this result. ``checkpoint_ok`` is
+    ``None`` when no checkpoint was asked for. ``prompt`` is the prompt the
+    run started at.
+    """
+
+    node_id: int
+    status: str
+    reason: str | None
+    message: str | None
+    export_text: str | None
+    truncated: bool
+    checkpoint_ok: bool | None
+    run_id: str | None
+    via: str | None
+    prompt: str | None
+
+
+@dataclass(frozen=True)
+class RestoreResult:
+    """How one restore run went (#563).
+
+    ``status`` is ``restored`` when every restore step completed (and the
+    profile's ``restore_success`` line appeared), ``failed`` or ``pending``
+    (the run outlived the wait). ``changes_sent`` says whether a restore step
+    reached the device; ``discarded`` whether backing out left configuration
+    mode after a failure. ``export_text`` is the redacted configuration
+    exported right after the restore (``None`` when it did not run).
+    """
+
+    node_id: int
+    status: str
+    reason: str | None
+    message: str | None
+    export_text: str | None
+    truncated: bool
+    run_id: str | None
+    via: str | None
+    prompt: str | None
+    changes_sent: bool
+    discarded: bool | None = None
 
 
 def _line_head(line: str) -> str:
@@ -664,7 +732,8 @@ class _ConfigRunner(_CommandRunner):
     """
 
     def __init__(self, base: SnippetRunService, definition: SnippetDefinition, *, profile: Any,
-                 layout: Sequence[Any], interrupt_key: str, redisplay_key: str | None) -> None:
+                 layout: Sequence[Any], interrupt_key: str, redisplay_key: str | None,
+                 allowed_hosts: Sequence[str] = ()) -> None:
         super().__init__(base, definition, profile=profile, interrupt_key=interrupt_key)
         rules = profile.config
         self.layout = tuple(layout)
@@ -673,13 +742,37 @@ class _ConfigRunner(_CommandRunner):
         self.config_errors = (
             tuple(re.compile(pattern) for pattern in rules.errors) if rules.errors else self.profile_errors
         )
+        # Snapshot runs (#563): the checkpoint and restore flows' own errors, on top of the configuration errors.
+        snapshot = getattr(profile, "snapshot", None)
+        self.checkpoint_errors = self.config_errors + tuple(
+            re.compile(pattern) for pattern in (snapshot.checkpoint_errors if snapshot else ())
+        )
+        self.restore_errors = self.config_errors + tuple(
+            re.compile(pattern) for pattern in (snapshot.restore_errors if snapshot else ())
+        )
+        self.restore_success = (
+            re.compile(snapshot.restore_success) if snapshot is not None and snapshot.restore_success else None
+        )
+        # Hosts besides the one at the start prompt that the console may show (a restore that sets the host name
+        # back to the snapshot's is not another device).
+        self.allowed_hosts = frozenset(host for host in allowed_hosts if host)
+        self.export_text: str | None = None
+        self.checkpoint_done = False
+        self.restore_done = False
+        self._restore_answers: list[str] = []
         self.discard_flow = tuple(rules.discard)
         self.session_pass = re.compile(rules.session_check.passes) if rules.session_check else None
         self.want: str = PROMPT_MODE  # the mode the console should show now
         self.last = {item.phase: index for index, item in enumerate(self.layout)}
         # What the record and the recording show of each step: lines redacted.
         self.shown = {
-            step.index: _redact_line(profile, step.command) if item.phase == "line" else step.command
+            step.index: (
+                _redact_line(profile, step.command) if item.phase == "line"
+                else "" if item.enter
+                # A checkpoint file name is masked (console_profiles.GENERIC_REDACT).
+                else _redact(profile, step.command) if item.phase in ("checkpoint", "restore")
+                else step.command
+            )
             for step, item in zip(definition.steps, self.layout, strict=True)
         }
         # The text after each line's first word: replaced wherever device
@@ -708,7 +801,7 @@ class _ConfigRunner(_CommandRunner):
     def cleanup_budget(self) -> float:
         """The longest :meth:`_cleanup` may take, in seconds."""
         limits = self.definition.limits
-        waits = min(COMMIT_WAIT, limits.step_timeout) if {"commit", "save"} & set(self.last) else 0.0
+        waits = min(COMMIT_WAIT, limits.step_timeout) if set(_AWAITED_PHASES) & set(self.last) else 0.0
         steps = len(self.discard_flow) + max(len(self.definition.restore), 1)
         return RECOVERY_QUIET + 2 * CLEANUP_KEY_WAIT + waits + RESTORE_TIMEOUT * steps + 4 * limits.settle_seconds
 
@@ -722,7 +815,10 @@ class _ConfigRunner(_CommandRunner):
         return f"Line {item.line + 1}" if item.phase == "line" else _PHASE_LABELS[item.phase]
 
     def _error_line(self, response: str, phase: str) -> str | None:
-        patterns = self.profile_errors if phase in ("paging_off", "session_check") else self.config_errors
+        patterns = {
+            "paging_off": self.profile_errors, "session_check": self.profile_errors, "export": self.profile_errors,
+            "checkpoint": self.checkpoint_errors, "restore": self.restore_errors,
+        }.get(phase, self.config_errors)
         for line in response.split("\n"):
             if len(line) <= MAX_LINE_FOR_PATTERN and any(pattern.fullmatch(line) for pattern in patterns):
                 return line
@@ -835,7 +931,7 @@ class _ConfigRunner(_CommandRunner):
         # The device the lines are meant for: the one at the prompt the run
         # armed from.
         self.start_prompt = (tail_line(run.session.console_tail) or "").strip() or None
-        self.hosts = {_prompt_host(self.start_prompt)} if self.start_prompt else set()
+        self.hosts = {_prompt_host(self.start_prompt)} | self.allowed_hosts if self.start_prompt else set()
         limit = run.definition.limits.run_timeout
         run.deadline = run.started + max(limit - CLEANUP_RESERVE, limit / 2)
         status, reason, message = STATUS_FAILED, None, None
@@ -884,7 +980,9 @@ class _ConfigRunner(_CommandRunner):
         """Send one step from its verified prompt and check how it ended."""
         limits = run.definition.limits
         record = run.record
-        expected = PROMPT_MODE if item.expect == console_profiles.EXPECT_READY else console_profiles.CONFIG_MODE
+        expected = {
+            console_profiles.EXPECT_READY: PROMPT_MODE, console_profiles.EXPECT_CONFIG: console_profiles.CONFIG_MODE,
+        }.get(item.expect, item.expect)  # else a snapshot step's own answer pattern (a mode of this definition)
         label = self._label(step)
         self.want = run.mode
         await self._await_idle_prompt(run, limits.step_timeout, label)
@@ -895,13 +993,15 @@ class _ConfigRunner(_CommandRunner):
         entry = self._dispatch(run, record["sent"], step.index)
         self.phase = item.phase
         self.commit_sent = self.commit_sent or item.phase == "commit"
-        self.changes_sent = self.changes_sent or item.phase in ("line", "commit", "save")
+        self.changes_sent = self.changes_sent or item.phase in _CHANGING_PHASES
         self.paging_sent = self.paging_sent or item.phase == "paging_off"
         try:
             if item.phase == "line":
                 # The recording gets the redacted line, the device the line.
                 run.session.record_input(run.owner, self.shown[step.index] + "\r")
                 await run.session.send_console(run.owner, step.command + "\r", record=False)
+            elif item.enter:
+                await run.session.send_console(run.owner, "\r")
             else:
                 await run.session.send_console(run.owner, step.command + "\r")
             response = await self._read_until_prompt(run, step, limits.step_timeout, expected=expected)
@@ -921,7 +1021,9 @@ class _ConfigRunner(_CommandRunner):
         if item.phase == "line":
             self.hosts.update(_hostname_set_by(step.command))
         host = _prompt_host(self._current_line(run))
-        if self.hosts and host not in self.hosts:
+        # A snapshot step may end at a question of its own (``Destination filename [...]?``): no host there.
+        at_prompt = expected in (PROMPT_MODE, console_profiles.CONFIG_MODE)
+        if at_prompt and self.hosts and host not in self.hosts:
             entry["status"] = DISPATCH_FAILED
             if item.phase == "line":
                 self.line_status[item.line] = LINE_ERROR
@@ -950,6 +1052,19 @@ class _ConfigRunner(_CommandRunner):
                 _CONFIG_ERRORS[item.phase], f"{label} reported an error: {_sanitize_line(self._scrub(error))}",
             )
         last = self.last.get(item.phase) == step.index
+        if item.phase == "export":
+            # Redacted off the event loop; kept in memory for the caller only, never published to a file.
+            self.export_text = await self._captured(run, step, response)
+            limit = getattr(getattr(self.profile, "snapshot", None), "max_chars", None)
+            if limit is not None and len(self.export_text) > limit:
+                # Nothing after it runs (no checkpoint of a configuration the snapshot cannot hold).
+                raise RunFailure("export_truncated", f"{label} is longer than the profile's {limit} characters.")
+        elif item.phase == "restore":
+            self._restore_answers.append(response)
+            if last:
+                self._confirm_restored(label)
+        elif last and item.phase == "checkpoint":
+            self.checkpoint_done = True
         if last and item.phase == "commit":
             self.committed = True
         # Applied once the last line (or its commit) went through; a save-only run once it saved.
@@ -958,6 +1073,16 @@ class _ConfigRunner(_CommandRunner):
             self.applied = True
         if last and item.phase == "save":
             self.saved = True
+
+    def _confirm_restored(self, label: str) -> None:
+        """The last restore step ended without an error: with ``restore_success``, one line of the restore's
+        answers must say it finished."""
+        if self.restore_success is not None and not any(
+            len(line) <= MAX_LINE_FOR_PATTERN and self.restore_success.fullmatch(line.strip("\r"))
+            for answer in self._restore_answers for line in answer.split("\n")
+        ):
+            raise RunFailure("restore_unconfirmed", f"{label} did not report that it finished.")
+        self.restore_done = True
 
     async def _keep_line(self, run: Any, step: Any, response: str) -> None:
         """Publish a line's (redacted) answer as its capture."""
@@ -1022,7 +1147,7 @@ class _ConfigRunner(_CommandRunner):
         config = console_profiles.CONFIG_MODE
         run.cancel_requested = False
         run.deadline = loop.time() + self.cleanup_budget
-        if self.phase in ("commit", "save"):
+        if self.phase in _AWAITED_PHASES:
             mode = await self._settled_mode(run, min(COMMIT_WAIT, run.definition.limits.step_timeout),
                                             wanted=(PROMPT_MODE, config))
         else:
@@ -1510,6 +1635,16 @@ class _Context:
     lease: _Lease
     task: asyncio.Task | None = None  # the engine's run, once it started
     expected_host: str | None = None  # the host the ready prompt must name
+    # Called with the run id once the engine started the run (#563: Autonomous mode's Stop cancels it by id).
+    on_started: Callable[[str], Any] | None = None
+
+    def started(self, run_id: str) -> None:
+        if self.on_started is None:
+            return
+        try:
+            self.on_started(run_id)
+        except Exception:  # noqa: BLE001 — the caller's bookkeeping must never fail a run that started
+            _logger.exception("assistant console run %s: on_started failed", run_id)
 
     def check_host(self, session: RecordingSession) -> None:
         """Refuse (``wrong_device``) when the ready prompt names another host
@@ -1687,6 +1822,7 @@ class ConsoleCommandService:
         save: bool,
         audit: Callable[[str, dict[str, Any]], Any] | None = None,
         expected_host: str | None = None,
+        on_started: Callable[[str], Any] | None = None,
     ) -> ConfigRunResult:
         """Type ``lines`` in the node's configuration mode (#562).
 
@@ -1705,6 +1841,9 @@ class ConsoleCommandService:
         is refused (``wrong_device``) before any command of the run is typed.
         ``audit``, when given, is called once with
         ``("console.config", detail)`` — ids, counts and outcome only.
+        ``on_started``, when given, is called with the run id as soon as the
+        engine started the run (before it types anything), so the caller can
+        cancel it (:meth:`cancel_run`).
         """
         lab_file = Path(lab_file)
         node, profile = self._node_profile(user, lab_data, node_id)
@@ -1755,6 +1894,7 @@ class ConsoleCommandService:
             node_id=node_id, node=node, profile=profile, commands=normalized, runner=runner,
         )
         context.expected_host = expected_host
+        context.on_started = on_started
         via, run_id, _session = await self._run(context, target, slack=runner.cleanup_budget)
         result = self._config_result(context, via, run_id)
         await self._audit(audit, "console.config", {
@@ -1762,6 +1902,179 @@ class ConsoleCommandService:
             "lines": len(normalized), "ok": sum(1 for line in result.lines if line.status == LINE_OK),
             "committed": result.committed, "saved": result.saved, "profile": profile_id or None,
             **({"credential_id": credential_id} if credential_id else {}),
+        }, run_id)
+        return result
+
+    # -- snapshots (#563) ---------------------------------------------------------
+
+    def busy(self, username: str) -> bool:
+        """Whether ``username`` has an assistant console run, or any snippet run, going on."""
+        return username in self._busy or any(run.actor == username for run in self._automation()._runner()._runs.values())
+
+    def cancel_run(self, *, lab_file: str | Path, lab_id: str, run_id: str) -> bool:
+        """Ask a running assistant run to stop (Autonomous mode's Stop); whether it was still running.
+
+        The engine stops before its next step and backs out as on any cancel:
+        uncommitted configuration is discarded and paging restored.
+        """
+        _record, running = self._automation()._runner().cancel(lab_file=Path(lab_file), lab_id=lab_id, run_id=run_id)
+        return running
+
+    async def _snapshot_run(
+        self, *, user: UserRead, lab_file: str | Path, lab_id: str, lab_data: dict, node_id: int,
+        build: Callable[[Any], tuple[SnippetDefinition, tuple[Any, ...]]], expected_host: str | None,
+        allowed_hosts: Sequence[str], on_started: Callable[[str], Any] | None,
+    ) -> tuple[Any, _ConfigRunner, dict[str, Any], str, str]:
+        """Run a synthesized snapshot or restore definition; ``(profile, runner, record, via, run_id)``.
+
+        The same preconditions, relay rules, prepare phase, one run per user,
+        device check and lease events as :meth:`apply_config`; refusals raise
+        :class:`ConsoleCommandError` with nothing typed.
+        """
+        lab_file = Path(lab_file)
+        node, profile = self._node_profile(user, lab_data, node_id)
+        if getattr(profile, "snapshot", None) is None or profile.config is None:
+            raise ConsoleCommandError("snapshot_unsupported")
+        try:
+            _redact(profile, "probe")
+        except console_profiles.ConsoleProfileError:
+            raise ConsoleCommandError("redaction_unavailable") from None
+        try:
+            definition, layout = build(profile)
+        except console_profiles.ConsoleProfileError as exc:
+            raise ConsoleCommandError("snapshot_unsupported", str(exc)) from None
+        profile_id = getattr(profile, "id", "")
+        try:
+            runner = _ConfigRunner(
+                self._automation()._runner(), definition, profile=profile, layout=layout,
+                interrupt_key=INTERRUPT_KEYS.get(profile_id, INTERRUPT_KEY),
+                redisplay_key=REDISPLAY_KEYS.get(profile_id), allowed_hosts=allowed_hosts,
+            )
+        except console_profiles.ConsoleProfileError:
+            raise ConsoleCommandError("redaction_unavailable") from None
+        context, target = self._bind(
+            user=user, credential_id=None, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data,
+            node_id=node_id, node=node, profile=profile, commands=[], runner=runner,
+        )
+        context.expected_host = expected_host
+        context.on_started = on_started
+        via, run_id, _session = await self._run(context, target, slack=runner.cleanup_budget)
+        record = runner.get_run(lab_file=lab_file, lab_id=lab_id, run_id=run_id)
+        return profile, runner, record, via, run_id
+
+    @staticmethod
+    def _export(profile: Any, runner: _ConfigRunner) -> tuple[str | None, bool]:
+        """The run's redacted export, cut to the profile's ``max_chars``, and whether it was cut."""
+        text = runner.export_text
+        if text is None:
+            return None, False
+        limit = int(profile.snapshot.max_chars)
+        return (text[:limit], True) if len(text) > limit else (text, False)
+
+    async def snapshot(
+        self, *, user: UserRead, lab_file: str | Path, lab_id: str, lab_data: dict, node_id: int,
+        checkpoint_name: str | None, audit: Callable[[str, dict[str, Any]], Any] | None = None,
+        on_started: Callable[[str], Any] | None = None, expected_host: str | None = None,
+    ) -> SnapshotResult:
+        """Export the node's configuration and, with ``checkpoint_name``, write it to that file on the device.
+
+        ``checkpoint_name`` must be a name :func:`console_profiles.new_snapshot_name`
+        generated. Nothing of the configuration is typed or changed. The
+        result is ``taken`` only when the export completed within the
+        profile's ``max_chars`` and, when asked for, the checkpoint completed
+        without an error. ``audit`` is called once with
+        ``("console.snapshot", detail)`` — ids, counts and outcome only.
+        """
+        def build(profile: Any) -> tuple[SnippetDefinition, tuple[Any, ...]]:
+            return console_profiles.build_snapshot_definition(
+                profile, definition_id=SNAPSHOT_DEFINITION_ID, checkpoint_name=checkpoint_name,
+            )
+
+        profile, runner, record, via, run_id = await self._snapshot_run(
+            user=user, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data, node_id=node_id, build=build,
+            expected_host=expected_host, allowed_hosts=(), on_started=on_started,
+        )
+        text, truncated = self._export(profile, runner)
+        succeeded = record.get("status") == STATUS_SUCCEEDED
+        reason = None if succeeded else str(record.get("reason") or "failed")
+        if record.get("status") == STATUS_RUNNING:
+            reason = "outcome_pending"
+        elif succeeded and text is None:
+            reason = "export_failed"
+        elif succeeded and not text.strip():
+            reason = "export_empty"
+        elif succeeded and truncated:
+            reason = "export_truncated"
+        elif succeeded and checkpoint_name is not None and not runner.checkpoint_done:
+            reason = "checkpoint_failed"
+        checkpoint_ok = None if checkpoint_name is None else (runner.checkpoint_done and succeeded)
+        result = SnapshotResult(
+            node_id=node_id, status=SNAPSHOT_TAKEN if reason is None else SNAPSHOT_FAILED, reason=reason,
+            message=None if reason is None else (record.get("message") or _MESSAGES.get(reason) or None),
+            export_text=text, truncated=truncated, checkpoint_ok=checkpoint_ok, run_id=run_id, via=via,
+            prompt=runner.start_prompt,
+        )
+        await self._audit(audit, "console.snapshot", {
+            "node_id": node_id, "via": via, "run_id": run_id, "status": result.status, "reason": result.reason,
+            "chars": len(text or ""), "checkpoint": checkpoint_name is not None, "checkpoint_ok": checkpoint_ok,
+            "profile": getattr(profile, "id", None),
+        }, run_id)
+        return result
+
+    async def export_config(
+        self, *, user: UserRead, lab_file: str | Path, lab_id: str, lab_data: dict, node_id: int,
+        audit: Callable[[str, dict[str, Any]], Any] | None = None, on_started: Callable[[str], Any] | None = None,
+        expected_host: str | None = None,
+    ) -> SnapshotResult:
+        """The node's configuration as exported now (redacted), with no checkpoint: :meth:`snapshot` without a
+        file name."""
+        return await self.snapshot(
+            user=user, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data, node_id=node_id, checkpoint_name=None,
+            audit=audit, on_started=on_started, expected_host=expected_host,
+        )
+
+    async def restore_snapshot(
+        self, *, user: UserRead, lab_file: str | Path, lab_id: str, lab_data: dict, node_id: int,
+        checkpoint_name: str, expected_host: str | None, snapshot_host: str | None,
+        audit: Callable[[str, dict[str, Any]], Any] | None = None, on_started: Callable[[str], Any] | None = None,
+    ) -> RestoreResult:
+        """Replace the node's running configuration with the checkpoint file ``checkpoint_name``, then export it.
+
+        Refused (``wrong_device``) when the console does not show
+        ``expected_host``; during the run the console may show it or
+        ``snapshot_host`` (a restore sets the host name back), any other host
+        stops the run. Nothing is saved. A failed restore backs out as a
+        failed configuration run does (uncommitted changes are discarded).
+        ``audit`` is called once with ``("console.config", detail)`` with
+        ``operation: "restore"`` — ids and outcome only.
+        """
+        def build(profile: Any) -> tuple[SnippetDefinition, tuple[Any, ...]]:
+            return console_profiles.build_restore_definition(
+                profile, definition_id=RESTORE_DEFINITION_ID, checkpoint_name=checkpoint_name,
+            )
+
+        profile, runner, record, via, run_id = await self._snapshot_run(
+            user=user, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data, node_id=node_id, build=build,
+            expected_host=expected_host, allowed_hosts=(snapshot_host,) if snapshot_host else (), on_started=on_started,
+        )
+        text, truncated = self._export(profile, runner)
+        if record.get("status") == STATUS_RUNNING:
+            status, reason = CONFIG_PENDING, "outcome_pending"
+        elif runner.restore_done:
+            # Restored; the export after it is best effort (a failure there leaves no text to compare).
+            status = RESTORE_DONE
+            reason = None if record.get("status") == STATUS_SUCCEEDED else str(record.get("reason") or "failed")
+        else:
+            status, reason = CONFIG_FAILED, str(record.get("reason") or "failed")
+        result = RestoreResult(
+            node_id=node_id, status=status, reason=reason,
+            message=None if reason is None else (record.get("message") or _MESSAGES.get(reason) or None),
+            export_text=text, truncated=truncated, run_id=run_id, via=via, prompt=runner.start_prompt,
+            changes_sent=runner.changes_sent, discarded=runner.discarded,
+        )
+        await self._audit(audit, "console.config", {
+            "operation": "restore", "node_id": node_id, "via": via, "run_id": run_id, "status": status,
+            "reason": reason, "profile": getattr(profile, "id", None),
         }, run_id)
         return result
 
@@ -1837,6 +2150,7 @@ class ConsoleCommandService:
                 )
             except SnippetStartError as exc:
                 raise _refusal(exc) from None
+            context.started(record["id"])
             await self._await_run(context, record["id"], slack=slack)
         finally:
             session.release_console(owner)
@@ -1872,6 +2186,7 @@ class ConsoleCommandService:
             except BaseException:
                 await attached.aclose()
                 raise
+            context.started(record["id"])
             try:
                 await self._await_run(context, record["id"], slack=slack)
             finally:

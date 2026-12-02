@@ -541,6 +541,8 @@ def shipped_profiles(cmd_env):
     """The shipped ios and vyos profiles, with short time limits."""
     for name in ("ios", "vyos"):
         text = re.sub(r"(?m)^limits: .*$", SHORT_LIMITS, (SHIPPED / f"{name}.yml").read_text())
+        # A snapshot's export stays within the run's output limit (#563).
+        text = text.replace("max_chars: 200000", "max_chars: 60000")
         (cmd_env / "profiles" / f"{name}.yml").write_text(text)
     profiles = load_profiles(cmd_env / "profiles")
     assert profiles["ios"].config is not None and profiles["ios"].limits.step_timeout == 2
