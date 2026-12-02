@@ -368,25 +368,44 @@ def build_agent_messages(
     return messages
 
 
-# A request id: "plan"/"request", an optional "id" or "_id", then 8 to 32 hex characters. A bare hex token
-# anywhere else (an operation, a console run, a recording) is not a request id.
+# A request id: "plan"/"request", an optional "id" ("_id", "-id"), a separator (space, ":", "#", "=", markdown
+# marks), then either exactly 32 hex characters or a shorter prefix of 8 to 31 that ends in an ellipsis (the
+# short form a model writes: "Plan 28841a2f..."). A bare hex token anywhere else (an operation, a console run,
+# a recording) and a short number after "request" (an SNMP request 12345678) are not request ids.
 _REQUEST_ID = re.compile(
-    r"\b(?:plans?|requests?)(?:[ _]?ids?)?[\s:#]+([0-9a-f]{8,32})(?![0-9a-z_])", re.IGNORECASE,
+    r"\b(?:plans?|requests?)(?:[ _-]?ids?)?[\s:#=`*(\[-]+([0-9a-f]{32}(?![0-9a-z_])|[0-9a-f]{8,31}(?=\u2026|\.\.\.))",
+    re.IGNORECASE,
 )
 _NOUN = r"(?:change\s+requests?|plans?|proposals?|requests?)"
 _VERB = r"(?:created|raised|opened|filed|drafted|prepared|added|set\s+up|put\s+in)"
 # One broad trigger: the reply talks as if a request or proposal was made or waits for approval. Every
 # alternative starts at a word, and the gaps are bounded and stay inside a sentence, so the cost is linear.
+_FIRST_PERSON = r"\bi(?:'ve|\s+have)?\s+(?:(?:also|just|now|then)\s+)?"
 _TRIGGER = re.compile(
     "|".join((
-        # No \b: "awaiting_approval" is a status word, and an underscore is a word character.
-        r"(?<![a-z0-9])(?:requested|proposed|proposals?|submitted|queued|approval|approv(?:e|es|ed|ing)|awaiting|pending)(?![a-z0-9])",
+        # No \b: "awaiting_approval" is a status word, and an underscore is a word character. "confirm" is the
+        # panel's own word; "confirms" and "confirmed" (a ping confirms reachability) are not.
+        r"(?<![a-z0-9])(?:requested|proposed|proposals?|submitted|queued|approval|approv(?:e|es|ed|ing)|awaiting|pending"
+        r"|confirm(?:ation)?)(?![a-z0-9])",
         r"\b" + _VERB + r"\b[^.\n]{0,40}?\b" + _NOUN + r"\b",
         r"\b" + _NOUN + r"\b[^.\n]{0,40}?\b" + _VERB + r"\b",
         # "made" only where a person makes a request: a protocol "request was made to 8.8.8.8" is not one.
         r"\bmade\s+(?:a|an|the|this|that)\s+(?:change\s+)?(?:requests?|plans?|proposals?)\b",
         r"\b(?:change\s+requests?|plans?|proposals?)\b[^.\n]{0,40}?\bmade\b",
         r"\bi(?:'ve|\s+have)?\s+made\b[^.\n]{0,40}?\b" + _NOUN + r"\b",
+        # The product's own words: the card, a change request, a review.
+        r"\b(?:the|this|that|your|a)\s+(?:approval\s+|proposal\s+)?card\b",
+        r"\bchange\s+requests?\b",
+        r"\b" + _NOUN + r"\b[^.\n]{0,40}?\b(?:ready|open)\b",
+        r"\b" + _NOUN + r"\s+on\s*(?:[.!?,;]|$)",
+        r"\bfor\s+(?:your\s+)?review\b",
+        r"\bready\s+for\s+you\b",
+        # Synonyms of approving and of making a request.
+        r"\byour\s+(?:ok|okay|sign-?off|go-?ahead)\b",
+        r"\byou\s+ok(?:ay)?\s+it\b",
+        r"\bgreen\s+light\b",
+        _FIRST_PERSON + r"asked\s+for\b",
+        _FIRST_PERSON + r"(?:scheduled|lined\s+up|staged|arranged|initiated|filed|raised|logged|teed\s+up)\b",
     )),
     re.IGNORECASE,
 )
@@ -1673,10 +1692,11 @@ class AgentLoop:
 
     def _notices(self, text: str) -> list[dict]:
         """The server's lines under a reply (#581), built from server state: what the turn stored, the plans and what the user wrote."""
-        from app.services.lab_assistant import PLAN_PROPOSED, ROLE_USER
+        from app.services.lab_assistant import PLAN_PROPOSED, ROLE_USER, _now
 
         plans = [plan for plan in self.service._plans.values() if plan.conversation_id == self.conversation.id]
-        waiting = sum(1 for plan in plans if plan.status == PLAN_PROPOSED)
+        now = _now()
+        waiting = sum(1 for plan in plans if plan.status == PLAN_PROPOSED and now <= plan.expires_at)
         # Ids the user typed are theirs; the tools note, tool results and device output are not.
         user_text = "\n".join(message.text for message in self.conversation.messages if message.role == ROLE_USER)
         claim, unknown_id = unverified_claim(

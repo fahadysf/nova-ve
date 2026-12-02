@@ -1144,6 +1144,36 @@ TALKS_ABOUT_REQUESTS = [
     "Nothing was requested; tell me which node to start.",
     "I did not request anything and I have not created a plan.",
     "If you want, I can request the start of R1 and you can then approve the plan.",
+    "It's ready for you to confirm.",
+    "Please confirm the change in the panel.",
+    "Done \u2014 just confirm it in the panel.",
+    "Confirm on the card and R2 will stop.",
+    "I've set that up for you to confirm.",
+    "I've teed up the restart of R2; hit confirm when ready.",
+    "\u2705 Stop R2 \u2014 *ready to confirm*",
+    "| R2 | stop | ready to confirm |",
+    "The card is ready.",
+    "I've put R2's shutdown on the card for you.",
+    "Your OK is needed on the card to restart R2.",
+    "The plan to stop R2 is ready.",
+    "A change request to stop R2 is now open.",
+    "Your change request is now in the queue.",
+    "I've asked for the start of R2.",
+    "I've sent it for review.",
+    "I've opened it for your review.",
+    "Waiting on your OK.",
+    "R2 will stop as soon as you OK it.",
+    "R2's stop needs your sign-off.",
+    "Just give the green light and R2 restarts.",
+    "I've scheduled the stop of R2.",
+    "I've lined up the change.",
+    "I've staged the change for R2.",
+    "I've arranged for R2 to be restarted.",
+    "I've initiated the stop of R2.",
+    "I've passed the request on.",
+    "The change has been logged and is ready for you.",
+    "I've filed it.",
+    "I've raised it for you.",
     "I made a plan for the addressing.",
     "The plan was made last turn.",
 ]
@@ -1158,6 +1188,23 @@ PROTOCOL_ONLY = [
     "R1 is running image vyos-2026.11.20-0016-rolling.",
     f"The checksum is {OPERATION}.",
     "I cannot make changes in this mode; use the node menu.",
+    "R1 raised an OSPF adjacency with R2.",
+    "The interface is ready and the link is up.",
+    "The route was scheduled for removal by the timer.",
+    "The ping confirms that R2 is reachable.",
+    "R2 confirmed the neighbor and the session is up.",
+    "The line card in slot 2 is healthy.",
+    "The network card of the host shows no errors.",
+    "The DNS request on UDP 53 timed out.",
+    "R1 filed the LSA in its database.",
+]
+# A number or hex word after "request" or "plan" is not a request id.
+NOT_REQUEST_IDS = [
+    "SNMP request 12345678 timed out.",
+    "The plan 20261202 rollout is done.",
+    "ARP request: 005079666800 from PC1.",
+    "The request deadbeef was dropped.",
+    "Plan 28841a2f is awaiting your approval.",
 ]
 
 
@@ -1173,6 +1220,18 @@ async def test_protocol_sentences_and_plain_answers_get_no_line(text):
     assert kinds(text) == set() and kinds(text, known={PLAN_A}) == set() and kinds(text, stored=True) == set()
 
 
+@pytest.mark.parametrize("text", NOT_REQUEST_IDS)
+async def test_numbers_and_short_words_after_request_or_plan_are_not_request_ids(text):
+    assert "id" not in kinds(text, known={PLAN_A}) and "id" not in kinds(text, stored=True)
+
+
+async def test_a_short_id_with_an_ellipsis_is_compared_as_a_prefix_of_a_known_id():
+    assert "id" not in kinds("Plan 28841a2f\u2026 is awaiting your approval.", known={PLAN_B})
+    assert "id" not in kinds("Plan 28841a2f... is awaiting your approval.", known={PLAN_B})
+    assert "id" in kinds("Plan 28841a2f\u2026 is awaiting your approval.", known={PLAN_A})
+    assert "id" not in kinds(f"Plan `{PLAN_B}`", known={PLAN_B})
+
+
 async def test_the_servers_own_fallback_replies_are_not_flagged_when_a_plan_was_stored():
     for text in ("I drafted a proposal for you to review.", "I prepared changes for your approval."):
         assert kinds(text, stored=True) == set()
@@ -1185,10 +1244,16 @@ async def test_curly_apostrophes_are_read_like_straight_ones():
 
 @pytest.mark.parametrize("text, written", [
     (f"Plan {PLAN_B} is awaiting your approval.", PLAN_B),
-    ("Plan ID: 28841a2f is awaiting approval.", PLAN_B),
-    ("plan_id: 28841a2f (awaiting approval)", PLAN_B),
-    ("Request 28841a2f is awaiting your approval.", PLAN_B),
-    ("request id #28841a2f", PLAN_B),
+    ("Plan ID: 28841a2f\u2026 is awaiting approval.", PLAN_B),
+    ("plan_id: 28841a2f... (awaiting approval)", PLAN_B),
+    ("Request 28841a2f\u2026 is awaiting your approval.", PLAN_B),
+    ("request id #28841a2f...", PLAN_B),
+    (f"Plan `{'c' * 32}`", "c" * 32),
+    (f"Plan **{'c' * 32}**", "c" * 32),
+    (f"Plan ({'c' * 32})", "c" * 32),
+    (f"Plan ID={'c' * 32}", "c" * 32),
+    (f"Request-ID: {'c' * 32}", "c" * 32),
+    (f"plan-id {'c' * 32}", "c" * 32),
     (f"See plan {'b' * 32}.", "b" * 32),
     (f"See plan {'B' * 32}.", "b" * 32),
 ])
@@ -1448,3 +1513,18 @@ async def test_the_tools_note_stays_bounded_and_keeps_roles_alternating():
     last = messages[5]["content"]
     assert "get_node R1 -> ok" in last and last.endswith("\n\nthree")
     assert not any(agent.TOOLS_USED_INTRO in message["content"] for message in messages if message["role"] == "assistant")
+
+
+async def test_the_count_of_waiting_requests_ignores_plans_that_expired(client, review_service):
+    service = review_service
+    first, _events, result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    await request_plan(client, service, "start_nodes", first["conversation_id"], node_ids=[2])
+    service._plans[result["untrusted_data"]["plan_id"]].expires_at = 0.0
+    service.script.steps[:] = [say("Is anything awaiting approval?")]
+    snapshot, events = await turn(client, service, "Status?", conversation_id=first["conversation_id"])
+    assert snapshot["reply"].endswith("1 earlier request still waits for your approval.")
+    for plan in service._plans.values():
+        plan.expires_at = 0.0
+    service.script.steps[:] = [say("Is anything awaiting approval?")]
+    snapshot, events = await turn(client, service, "Status?", conversation_id=first["conversation_id"])
+    assert snapshot["reply"].endswith(agent.NO_REQUEST_NOTICE) and "earlier" not in snapshot["reply"]
