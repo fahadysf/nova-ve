@@ -63,6 +63,7 @@ import {
   refreshAssistantPlan,
   startAssistantTurn,
   noticeFromEvent,
+  replyText,
   stepFromEvent,
   STEP_STATUS_TEXT,
   usableMode,
@@ -487,6 +488,13 @@ describe('assistant tool activity', () => {
     });
     expect(noticeFromEvent({ reason: 'x' })).toBeNull();
     expect(noticeFromEvent(null)).toBeNull();
+  });
+
+  it('takes the appended notice off the reply text', () => {
+    const notice = { reason: 'unverified_claim', message: 'No change request was created in this answer; nothing is waiting for approval.' };
+    expect(replyText({ text: `Done.\n\n${notice.message}`, notice })).toBe('Done.');
+    expect(replyText({ text: 'Done.', notice })).toBe('Done.');
+    expect(replyText({ text: `Done.\n\n${notice.message}` })).toBe(`Done.\n\n${notice.message}`);
   });
 });
 

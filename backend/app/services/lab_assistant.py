@@ -268,6 +268,8 @@ class Message:
     step_notes: list[str] | None = None
     # What happened to plans since the previous turn (#562), told to the model with this message.
     outcomes: list[str] | None = None
+    # A server-written notice about this reply (#581): ``{reason, message}``.
+    notice: dict | None = None
 
 
 @dataclass
@@ -1382,6 +1384,8 @@ class LabAssistantService:
             view["design_error"] = message.design_error
         if message.steps:
             view["steps"] = message.steps
+        if message.notice:
+            view["notice"] = message.notice
         return view
 
     # -- status --------------------------------------------------------------

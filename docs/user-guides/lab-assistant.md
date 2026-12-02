@@ -67,6 +67,10 @@ A running node accepts a change to CPU, RAM or start delay, and it takes effect 
 
 The assistant is told how each request ended, so its next answer can build on it. It is told not to claim that a change was made before you approve it.
 
+### When a reply claims a request that does not exist
+
+A model can say it asked for a change without having done so. Only an approval card means a request exists. The nova-ve server checks each reply: if it names a request ID that is not one of this conversation's requests, or says a request is waiting for your approval when the answer made none, the server adds **No change request was created in this answer; nothing is waiting for approval.** The notice appears under the reply and stays with it when you reopen the conversation. Ask again, or check the activity timeline: a request that was made has an approval card under its step. The check looks for common phrases, so a reply can claim a request without this notice. Trust the card, not the wording.
+
 Your administrator chooses which roles may use Review. If your role may not, the panel shows the **Read-only** label instead of the selector.
 
 ### Console configuration

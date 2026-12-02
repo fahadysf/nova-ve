@@ -47,6 +47,7 @@
     planSecondsLeft,
     readStoredConversation,
     refreshAssistantPlan,
+    replyText,
     startAssistantTurn,
     stepFromEvent,
     storeConversation,
@@ -758,12 +759,18 @@
           {/if}
           <div class={`max-w-[92%] whitespace-pre-wrap break-words rounded-lg px-3 py-2 text-xs leading-relaxed ${
             message.role === 'user' ? 'bg-blue-500/15 text-gray-100' : 'bg-gray-800 text-gray-100'
-          }`}>{message.text}</div>
+          }`}>{replyText(message)}</div>
           {#if message.role === 'user' && message.at}
             <span class="mt-0.5 text-[10px] text-gray-500">{formatTime(message.at)}</span>
           {/if}
           {#if message.role === 'user' && index === lastUserIndex && steps.length && !messages[index + 1]}
             <AssistantActivity {steps} turnRunning={running} plans={reviewPlans} {applyingIds} notes={reviewNotes} onPlanNote={onCardNote} onPlanUpdate={onCardUpdate} onPlanApplied={onCardApplied} {onApplyStart} {onApplyEnd} />
+          {/if}
+          {#if message.notice && !notices.some((entry) => entry.reason === message.notice?.reason && entry.message === message.notice?.message)}
+            <div role="status" class="mt-1 flex max-w-[92%] items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-100" data-testid="assistant-notice" data-reason={message.notice.reason}>
+              <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span class="min-w-0 break-words">{message.notice.message}</span>
+            </div>
           {/if}
           {#if message.design_error}
             <div role="note" class="mt-1 max-w-[92%] rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-100" data-testid="assistant-design-error">

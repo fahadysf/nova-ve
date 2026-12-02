@@ -117,6 +117,8 @@ export type AssistantMessage = {
   text: string;
   at: string | null;
   design_error?: AssistantDesignError[];
+  /** A server-written notice about this reply, for example a claim that no tool backed (#581). */
+  notice?: AssistantNotice;
   /** What the assistant did for this reply, compact (no raw details). */
   steps?: AssistantStep[];
 };
@@ -907,6 +909,13 @@ export function noticeFromEvent(data: unknown): AssistantNotice | null {
   const notice = data as Partial<AssistantNotice> | null;
   if (!notice || typeof notice.message !== 'string' || !notice.message) return null;
   return { reason: typeof notice.reason === 'string' ? notice.reason : '', message: notice.message };
+}
+
+/** A reply's text without the notice the server appended to it: the panel shows the notice apart from the reply. */
+export function replyText(message: Pick<AssistantMessage, 'text' | 'notice'>): string {
+  const notice = message.notice?.message;
+  if (!notice || !message.text.endsWith(notice)) return message.text;
+  return message.text.slice(0, message.text.length - notice.length).trimEnd();
 }
 
 /** The words that carry a step's outcome, so colour is never the only signal. */

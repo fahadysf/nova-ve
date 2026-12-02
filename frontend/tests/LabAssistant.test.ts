@@ -697,6 +697,37 @@ describe('LabAssistant tool activity', () => {
     expect(notices[0]).toHaveAttribute('data-reason', 'tools_unsupported');
   });
 
+  it('shows the unverified-claim notice apart from the reply, once', async () => {
+    renderPanel();
+    await send();
+    const message = 'No change request was created in this answer; nothing is waiting for approval.';
+    const notice = { reason: 'unverified_claim', message };
+    await emit('notice', notice);
+    await emit('message', { message: { id: 'm9', role: 'assistant', text: `Plan abc is awaiting your approval.\n\n${message}`, at: null, notice } });
+    await emit('done', { status: 'succeeded' });
+    const notices = screen.getAllByTestId('assistant-notice');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toHaveAttribute('data-reason', 'unverified_claim');
+    expect(notices[0]).toHaveTextContent(message);
+    const reply = screen.getAllByTestId('assistant-message').find((entry) => entry.getAttribute('data-role') === 'assistant');
+    expect(reply).toHaveTextContent('Plan abc is awaiting your approval.');
+    // The reply bubble carries the model's words only: the notice shows once, as the box under it.
+    expect(reply).not.toHaveTextContent(message);
+    expect(screen.getByTestId('assistant-log').textContent?.split(message).length).toBe(2);
+  });
+
+  it('shows a stored unverified-claim notice under the reply of a reloaded conversation', async () => {
+    renderPanel();
+    await send();
+    const message = 'No change request was created in this answer; nothing is waiting for approval.';
+    await emit('message', {
+      message: { id: 'm9', role: 'assistant', text: `I requested it.\n\n${message}`, at: null, notice: { reason: 'unverified_claim', message } },
+    });
+    const notices = screen.getAllByTestId('assistant-notice');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toHaveAttribute('data-reason', 'unverified_claim');
+  });
+
   it('keeps a visible Stop button while the turn runs and cancels through it', async () => {
     cancelAssistantTurn.mockResolvedValue(turn({ status: 'cancelled', reason: 'cancelled', message: 'The request was cancelled.' }));
     renderPanel();

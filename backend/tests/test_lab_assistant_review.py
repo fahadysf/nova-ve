@@ -16,6 +16,7 @@ from app.config import get_settings
 from app.routers import lab_operations, labs as labs_router
 from app.schemas.lab_operations import LifecycleResponse, LifecycleResult, OutcomeSummary
 from app.services import host_net
+from app.services import lab_assistant_model as model
 from app.services import lab_assistant as service_module
 from app.services import lab_assistant_agent as agent
 from tests.api_token_fakes import account
@@ -73,8 +74,16 @@ async def plan_of(client, service, name, conversation_id=None, **args):
     return (await client.get(f"{BASE}/plans/{plan_id}")).json()["data"], snapshot
 
 
+def untooled(content):
+    """A user message without the note about the tools of the earlier answer (#581)."""
+    if not content.startswith(agent.TOOLS_USED_INTRO):
+        return content
+    return content.split("\n\n", 1)[1]
+
+
 def plan_updates(content):
     """The fenced outcome notes in front of a user message (``None`` when there are none)."""
+    content = untooled(content)
     if not content.startswith(service_module.PLAN_UPDATES_INTRO):
         return None
     block = content.split("\n", 2)[1]
@@ -846,7 +855,7 @@ async def test_an_instruction_in_a_node_name_stays_inside_the_fenced_outcomes(cl
     assert (await apply(client, start["id"])).status_code == 200
     service.script.steps[:] = [say("ok")]
     await turn(client, service, "What happened?", conversation_id=snapshot["conversation_id"])
-    request = service.script.calls[-1]["messages"][-1]["content"]
+    request = untooled(service.script.calls[-1]["messages"][-1]["content"])
     intro, block, rest = request.split("\n", 2)
     assert intro == service_module.PLAN_UPDATES_INTRO and rest == "\nWhat happened?"
     notes = json.loads(block)["untrusted_data"]["plan_updates"]
@@ -1045,3 +1054,161 @@ async def test_an_unexpected_failure_is_diagnosable_without_its_arguments(client
     assert records[0].exc_info is not None and "4096" not in records[0].getMessage()
     tool = next(entry for entry in audit_events if entry.event == "assistant.tool")
     assert tool.detail["error_type"] == "KeyError" and "4096" not in json.dumps(tool.detail)
+
+
+# -- claims of requests that were never made (#581) -------------------------------------------
+
+PLAN_A = "a" * 32
+PLAN_B = "28841a2f" + "0" * 24
+
+
+def claims(text, *, known=(), context="", review=True, stored=False, pending=False):
+    return agent.unverified_claim(
+        text, known_ids=set(known), context=context, review=review, stored=stored, pending=pending,
+    )
+
+
+@pytest.mark.parametrize("text", [
+    f"Plan {PLAN_B} is awaiting your approval.",
+    "Plan 28841a2f… is awaiting your approval.",
+    "I've requested the start of vyos-2 as a plan.",
+    "I have requested the start of vyos-2.",
+    "The change is waiting for your approval.",
+    "Please approve the plan to continue.",
+    "A change request was created for R1.",
+    "I created a change request for R1.",
+    "Done.\nThe change request has been submitted.",
+])
+async def test_a_claimed_request_with_no_plan_in_review_mode_is_flagged(text):
+    assert claims(text)
+
+
+@pytest.mark.parametrize("text", [
+    f"Plan {PLAN_A} is awaiting your approval.",
+    f"Plan {PLAN_A[:8]} is awaiting your approval.",
+    "Nothing was requested; tell me which node to start.",
+    "No change request was created in this answer.",
+    "I did not request anything and I have not created a plan.",
+    "If you want, I can request the start of R1 and you can then approve the plan.",
+    "R1 has 128 MB of RAM and two interfaces.",
+    "I cannot make changes in this mode; use the node menu.",
+])
+async def test_replies_that_cite_a_real_plan_or_make_no_claim_are_not_flagged(text):
+    assert not claims(text, known={PLAN_A})
+
+
+async def test_a_request_claim_is_ignored_when_the_turn_stored_a_plan_or_one_is_pending():
+    text = "I've requested the start of vyos-2 as a plan. It is awaiting your approval."
+    assert not claims(text, stored=True)
+    assert not claims(text, known={PLAN_A}, pending=True)
+    # Observe mode has no requests to claim; the sentence is only text there.
+    assert not claims(text, review=False)
+    assert not claims("I cannot make changes in observe mode.", review=False)
+
+
+async def test_an_unknown_plan_id_is_flagged_in_any_mode():
+    unknown = "b" * 32
+    for review in (True, False):
+        assert claims(f"See plan {unknown}.", known={PLAN_A}, review=review, stored=True)
+    assert claims("Plan deadbeef1234 was approved.", known={PLAN_A}, review=False)
+    assert not claims(f"See plan {PLAN_A}.", known={PLAN_A}, review=False)
+    # An id the model was handed (a tool result, the user's own words) is not invented.
+    assert not claims(f"The checksum is {unknown}.", context=f'{{"checksum": "{unknown}"}}', review=False)
+
+
+async def test_a_reply_claiming_a_request_that_no_tool_made_gets_the_notice(client, review_service):
+    service = review_service
+    claim = f"Plan {PLAN_B[:8]}… is awaiting your approval."
+    service.script.steps[:] = [say(claim)]
+    snapshot, events = await turn(client, service)
+    expected = claim + "\n\n" + agent.UNVERIFIED_CLAIM_NOTICE
+    assert snapshot["reply"] == expected and snapshot["plan_ids"] == []
+    notices = [entry["data"] for entry in event(events, "notice")]
+    assert notices == [{"reason": "unverified_claim", "message": agent.UNVERIFIED_CLAIM_NOTICE}]
+    message = event(events, "message")[-1]["data"]["message"]
+    assert message["text"] == expected and message["notice"] == notices[0]
+    # The notice is stored with the message and comes back when the conversation is reloaded.
+    conversation = (await client.get(f"{BASE}/conversations/{snapshot['conversation_id']}")).json()["data"]
+    assert conversation["messages"][-1]["notice"] == notices[0]
+    assert conversation["messages"][-1]["text"] == expected
+
+
+async def test_a_reply_that_follows_a_real_request_has_no_notice(client, review_service):
+    service = review_service
+    _snapshot, events, result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    plan_id = result["untrusted_data"]["plan_id"]
+    assert not event(events, "notice")
+    assert "notice" not in event(events, "message")[-1]["data"]["message"]
+    # A later turn that cites the pending plan is not flagged either.
+    service.script.steps[:] = [say(f"Plan {plan_id} is awaiting your approval.")]
+    snapshot, events = await turn(client, service, "What is pending?", conversation_id=_snapshot["conversation_id"])
+    assert snapshot["reply"] == f"Plan {plan_id} is awaiting your approval."
+    assert not event(events, "notice")
+
+
+async def test_an_observe_reply_that_declines_changes_has_no_notice(client, review_service):
+    service = review_service
+    service.script.steps[:] = [say("I cannot start nodes in this mode. Use the node menu.")]
+    snapshot, events = await turn(client, service, mode="observe")
+    assert snapshot["reply"] == "I cannot start nodes in this mode. Use the node menu."
+    assert not event(events, "notice")
+
+
+async def test_a_partial_reply_never_gets_the_notice(client, review_service):
+    service = review_service
+    service.script.steps[:] = [
+        use(call("update_node", node_id=1, changes={"ram": 2048})),
+        model.ProviderError("provider_error", "The model endpoint answered with status 500."),
+    ]
+    snapshot, events = await turn(client, service)
+    assert snapshot["status"] == "failed" and "Changes are waiting for your approval" in snapshot["reply"]
+    assert not event(events, "notice")
+
+
+async def test_the_review_prompt_says_only_a_tool_result_creates_a_request(client, review_service):
+    service = review_service
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service)
+    system = service.script.calls[0]["messages"][0]["content"]
+    assert "Only a tool result creates a change request." in system
+    assert "Never mention a request id that a tool did not return in this conversation" in system
+    assert "never say you requested or created a change unless a tool in this answer did" in system
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service, mode="observe")
+    assert "Only a tool result creates a change request" not in service.script.calls[-1]["messages"][0]["content"]
+
+
+async def test_earlier_tool_use_reaches_the_model_as_a_data_note_not_assistant_text(client, review_service):
+    service = review_service
+    snapshot, _events, _result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service, "And now?", conversation_id=snapshot["conversation_id"])
+    messages = service.script.calls[-1]["messages"][1:]
+    assert [message["role"] for message in messages] == ["user", "assistant", "user"]
+    assert "Tools used" not in messages[1]["content"] and "update_node" not in messages[1]["content"]
+    request = messages[-1]["content"]
+    assert request.startswith(agent.TOOLS_USED_INTRO)
+    block = json.loads(request.split("\n", 2)[1])
+    assert "update_node" in block["untrusted_data"]["tools_used"]
+    assert len(block["untrusted_data"]["tools_used"]) <= agent.HISTORY_NOTES_CHARS
+    assert request.endswith("\n\nAnd now?")
+
+
+async def test_the_tools_note_stays_bounded_and_keeps_roles_alternating():
+    history = [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "answer", "notes": [f"tool{n} -> ok " + "x" * 200 for n in range(30)]},
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "content": "answer two", "notes": ["get_node R1 -> ok"]},
+    ]
+    messages = agent.build_agent_messages(
+        lab=None, open_lab_path=None, catalog=[], proposal=None, rejected=None, history=history, request="three",
+    )
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user", "assistant", "user"]
+    assert all(message["content"] == message["content"].strip() for message in messages)
+    second = messages[3]["content"]
+    assert second.startswith(agent.TOOLS_USED_INTRO) and second.endswith("\n\ntwo")
+    assert len(json.loads(second.split("\n", 2)[1])["untrusted_data"]["tools_used"]) <= agent.HISTORY_NOTES_CHARS
+    last = messages[5]["content"]
+    assert "get_node R1 -> ok" in last and last.endswith("\n\nthree")
+    assert not any(agent.TOOLS_USED_INTRO in message["content"] for message in messages if message["role"] == "assistant")
