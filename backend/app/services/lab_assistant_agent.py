@@ -119,6 +119,8 @@ UNVERIFIED_CLAIM_REASON = "unverified_claim"
 UNVERIFIED_CLAIM_NOTICE = "No change request was created in this answer; nothing is waiting for approval."
 # The same, when an earlier request of the conversation still waits.
 UNVERIFIED_CLAIM_NOTICE_PENDING = "No change request was created in this answer."
+# A request id that no request of the conversation has, whatever the answer stored.
+UNVERIFIED_CLAIM_NOTICE_ID = "This answer names a request ID that is not one of this conversation's requests."
 # Registry tool executions running at once, process-wide.
 REGISTRY_CONCURRENCY = 4
 DEFAULT_MAX_TOOL_CALLS = 24
@@ -355,77 +357,87 @@ def build_agent_messages(
 
 
 _HEX32 = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.IGNORECASE)
-_PLAN_PREFIX = re.compile(r"\bplan\s+#?([0-9a-f]{8,31})(?![0-9a-f])", re.IGNORECASE)
-_HEX_RUN = re.compile(r"(?<![0-9a-f])[0-9a-f]{8,32}(?![0-9a-f])", re.IGNORECASE)
+_PLAN_PREFIX = re.compile(r"\bplans?\b(?:\s+ids?)?[\s:#]*([0-9a-f]{8,31})(?![0-9a-f])", re.IGNORECASE)
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
 _LINE = re.compile(r"(?<=[.!?])\s+|\n+")
 _CLAUSE = re.compile(r"\s*[;:\u2014\u2013]\s*|,\s+")
-_ABOUT_REQUESTS = re.compile(r"\b(?:plan|requests?|requested|approv\w*)", re.IGNORECASE)
-# A clause that denies, asks, plans or conditions is not a claim that a request exists...
+_ABOUT_REQUESTS = re.compile(r"\b(?:plans?|requests?|requested|approv\w*)", re.IGNORECASE)
+# Words before a claim that deny, ask, plan or condition it: it is then not a claim that a request exists.
 _NOT_A_CLAIM = re.compile(
     r"\b(?:no|not|nothing|none|never|cannot|unable|without|if|would|could|can|will|once|when|unless|should|may|"
     r"whether)\b|n't|'ll",
     re.IGNORECASE,
 )
-# ...and neither is a sentence that recalls one.
-_RECALLS = re.compile(r"\b(?:earlier|previous|previously|before|already)\b", re.IGNORECASE)
+# A sentence that recalls an earlier request is not a claim of one made now (when the conversation made any).
+_RECALLS = re.compile(r"\b(?:earlier|previous|previously|already|last\s+(?:turn|time|answer|message))\b", re.IGNORECASE)
 _I = r"\bi(?:'ve|\s+have)?\s+(?:(?:also|now|just|then)\s+)?"
-_CLAIM = re.compile(
+# Having MADE a request in this answer.
+_MADE = re.compile(
     "|".join((
-        r"\bawait(?:s|ing)\s+(?:your\s+)?approval",
-        r"\bwaiting\s+(?:for\s+)?(?:your\s+)?approval",
-        r"\bpending\s+(?:your\s+)?approval",
-        r"\bsent\s+for\s+(?:your\s+)?approval",
-        r"\bapprove\s+(?:the|this|that|my)\s+(?:plan|request|change)",
         r"\brequested\b.{0,80}\bas\s+a\s+plan",
-        r"\b(?:created|submitted|raised|filed|queued)\b.{0,40}\b(?:plan|change\s+request)",
+        r"\b(?:created|submitted|raised|filed|queued)\b.{0,40}\b(?:plans?|change\s+requests?)",
         _I + r"(?:requested|submitted)\s+(?:the|a|an|that|this)\s+"
         r"(?:start|stop|wipe|removal|deletion|change|changes|update|plan|request|link|rename|resize)",
         _I + r"(?:requested|asked)\s+(?:to|that)\b",
         _I + r"requested\s+an?\s+\w+",
-        r"\bchange\s+request\b.{0,60}\b(?:was|has\s+been|is)\s+(?:created|submitted|made|sent|raised|filed|opened|pending)",
+        _I + r"put\s+in\s+an?\s+(?:change\s+)?(?:request|plan)",
+        _I + r"made\s+(?:a|an|the)\s+(?:change\s+)?(?:request|plan)",
+        _I + r"queued\b.{0,60}\bfor\s+(?:your\s+)?approval",
+        r"\b(?:plans?|requests?)\b.{0,40}\b(?:was|were|has\s+been|have\s+been|is|are)\s+"
+        r"(?:created|submitted|queued|made|sent|raised|filed|opened)",
+    )),
+    re.IGNORECASE,
+)
+# The STATUS of a request: true of a request that really waits, so it says nothing when one does.
+_STATUS = re.compile(
+    "|".join((
+        r"\bawait(?:s|ing)[\s_]+(?:your\s+)?approval",
+        r"\bwaiting\s+(?:for\s+)?(?:your\s+)?approval",
+        r"\bpending\s+(?:your\s+)?approval",
+        r"\b(?:sent|ready)\s+for\s+(?:your\s+)?approval",
+        r"\bapprove\s+(?:the|this|that|my)\s+(?:plans?|requests?|changes?)",
     )),
     re.IGNORECASE,
 )
 
 
 def unverified_claim(
-    text: str, *, known_ids: set[str], pending_ids: set[str], context: str, review: bool, stored: bool,
-) -> bool:
-    """Whether ``text`` names a change request that this answer did not create (#581).
+    text: str, *, known_ids: set[str], pending_ids: set[str], context: str, stored: bool,
+) -> str | None:
+    """What is wrong with ``text`` as an account of this answer's change requests (#581): ``"claim"``, ``"id"`` or ``None``.
 
     ``known_ids`` are every plan the conversation made and ``pending_ids`` those still awaiting approval;
     ``context`` is what the model was given (system prompt, user messages, tool results): ids it was
-    handed are not invented. A turn that ``stored`` a plan is never flagged. A 32-hex id (or "plan" and
-    8 or more hex characters) that is no known plan counts, in any mode, when its sentence is about plans,
-    requests or approval. In review mode, a clause that claims a request was made counts too, unless it
-    denies, asks or conditions, its sentence recalls an earlier request, or its sentence cites a pending plan.
+    handed are not invented.
+
+    - ``"claim"``: a clause says a request was made, and the answer ``stored`` no plan. While a request
+      waits, only claims of MAKING one count (a status such as "awaiting your approval" is true of it).
+      Words before the claim that deny, ask or condition it cancel it, and so does a sentence that
+      recalls an earlier request when the conversation made one.
+    - ``"id"``: a 32-hex id (or "plan" and 8 or more hex characters) that is no known plan, in a sentence
+      about plans, requests or approval. This holds whatever the answer stored.
     """
-    if stored:
-        return False
+    if not stored:
+        made_only = bool(pending_ids)
+        for sentence in _LINE.split(text):
+            if known_ids and _RECALLS.search(sentence):
+                continue
+            for clause in _CLAUSE.split(sentence):
+                for pattern in ((_MADE,) if made_only else (_MADE, _STATUS)):
+                    if any(not _NOT_A_CLAIM.search(clause[: found.start()]) for found in pattern.finditer(clause)):
+                        return "claim"
     context = context.lower()
     for sentence in _SENTENCE.split(text):
         if not _ABOUT_REQUESTS.search(sentence):
             continue
         for token in _HEX32.findall(sentence):
             if token.lower() not in known_ids and token.lower() not in context:
-                return True
+                return "id"
         for match in _PLAN_PREFIX.finditer(sentence):
             prefix = match.group(1).lower()
             if not any(known.startswith(prefix) for known in known_ids) and prefix not in context:
-                return True
-    if not review:
-        return False
-    for sentence in _LINE.split(text):
-        if _RECALLS.search(sentence):
-            continue
-        # A sentence that names a pending plan is about that plan.
-        cited = [token.lower() for token in _HEX_RUN.findall(sentence)]
-        if any(pending.startswith(token) for token in cited for pending in pending_ids):
-            continue
-        if any(not _NOT_A_CLAIM.search(clause) and _CLAIM.search(clause) for clause in _CLAUSE.split(sentence)):
-            return True
-    return False
+                return "id"
+    return None
 
 
 def _flatten(messages: list[dict]) -> list[dict]:
@@ -1697,12 +1709,14 @@ class AgentLoop:
             str(message.get("content") or "") for message in self.messages if message.get("role") != "assistant"
         )
         flagged = unverified_claim(
-            text, known_ids=known, pending_ids=pending, context=context, review=self.mode == MODE_REVIEW,
+            text, known_ids=known, pending_ids=pending, context=context,
             stored=bool(self.turn.plan_ids or self.turn.plan_id),
         )
-        if not flagged:
-            return None
-        return UNVERIFIED_CLAIM_NOTICE_PENDING if pending else UNVERIFIED_CLAIM_NOTICE
+        if flagged == "id":
+            return UNVERIFIED_CLAIM_NOTICE_ID
+        if flagged:
+            return UNVERIFIED_CLAIM_NOTICE_PENDING if pending else UNVERIFIED_CLAIM_NOTICE
+        return None
 
     def _finish(self, reply: str, *, fail: tuple[str, str] | None = None) -> None:
         from app.services.lab_assistant import ROLE_ASSISTANT, Message, _now
