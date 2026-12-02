@@ -401,7 +401,7 @@ _TRIGGER = re.compile(
         # The panel's own words. "confirm" and "card" count only in the forms the panel uses: a ping confirms,
         # a line card or a network card does not.
         r"\b(?:please|just)\s+confirm\s+(?:it|this|the\s+(?:change|plan|request|proposal|edit|layout|stop|start|restart|wipe))"
-        r"\s*(?:[.!,;]|$|\s+(?:in|on|below|above|from)\b)",
+        r"(?:\s*(?:[.!,;]|$)|\s+(?:in|on|below|above|from)\b)",
         r"\b(?:hit|click|press|tap)\s+[\"'\u201c*]*confirm\b",
         # The panel's own button labels: "Confirm and move the objects", "Confirm and create the lab",
         # "Confirm and save the changes", "Confirm removal and save changes".
@@ -412,7 +412,8 @@ _TRIGGER = re.compile(
         r"\b(?:approval|proposal|confirmation|request|change)\s+card\b",
         r"\b(?:on|in)\s+the\s+card\b",
         r"\bthe\s+card\s+(?:is\s+ready|below|above)\b",
-        r"\b(?:check|see|open|use|look\s+at)\s+the\s+card\s*(?:[.!?,;]|$|\s+(?:below|above|in\s+the\s+panel)\b)",
+        r"\b(?:check|see|open|use|look\s+at)\s+the\s+card"
+        r"(?:\s*(?:[.!?,;]|$)|\s+(?:below|above|in\s+the\s+panel|and\s+(?:use|click|press|tap|approve|confirm))\b)",
         r"\bchange\s+requests?\b",
         r"\b(?:start|stop|restart|reboot|wipe|removal|deletion|rename)\s+requests?\b",
         r"\b" + _PLAN_NOUN + r"\b[^.\n]{0,40}?\b(?:ready|open)\b",

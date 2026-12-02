@@ -1202,6 +1202,7 @@ TALKS_ABOUT_REQUESTS = [
     "Press Confirm and save the changes.",
     "Run 'commit-confirm 5' and then confirm and save the changes on the router.",
     "Check the card below.",
+    "Open the card and use the buttons.",
     "Open the card in the panel.",
     "I made a plan for the addressing.",
     "The plan was made last turn.",
@@ -1359,6 +1360,7 @@ async def test_the_trigger_is_linear_in_the_length_of_the_reply(size):
         " " * size, "request " * (size // 8), "a," * (size // 2), "plan " + " " * size + "a", "i " * (size // 2),
         "I've " + "also " * (size // 5), "\n" * size, "made " * (size // 5), "created plan " * (size // 13),
         "request created " * (size // 16), "plan id " * (size // 8), "plan 28841a2f" * (size // 13),
+        "please confirm it" + " " * size + "x", "check the card" + " " * size + "x",
     ):
         started = time.perf_counter()
         kinds(text, known={PLAN_A})
