@@ -1062,9 +1062,10 @@ PLAN_A = "a" * 32
 PLAN_B = "28841a2f" + "0" * 24
 
 
-def claims(text, *, known=(), pending=(), context="", stored=False):
+def claims(text, *, known=(), pending=(), context="", stored=False, nodes=(), bound=None):
     return agent.unverified_claim(
         text, known_ids=set(known) | set(pending), pending_ids=set(pending), context=context, stored=stored,
+        node_names=frozenset(nodes), pending_names=None if bound is None else frozenset(bound),
     )
 
 
@@ -1091,6 +1092,26 @@ MADE = [
     "The request was queued.",
     "Plans were created for R1 and R2.",
     "Sure, I created a plan.",
+    "I've gone ahead and requested the start of vyos-2.",
+    "I went ahead and requested the stop of R2.",
+    "I've successfully requested the stop of R2.",
+    "I've created a request to stop R2.",
+    "Change request created: Start vyos-2.",
+    "The stop of R2 has been requested.",
+    "Your change has been submitted for approval.",
+    "I've requested both changes.",
+    "- Start R2: requested\n- Stop R3: requested",
+    "I've proposed the edit.",
+    "I drafted a proposal for you to review.",
+    "I prepared changes for your approval.",
+    "I\u2019ve requested the start of vyos-2.",
+    "I couldn't check its state but I have requested a restart of R2.",
+    "Plan created for R2.",
+]
+# Made-claims that a recall word hides once the conversation has made requests.
+MADE_RECALLING = [
+    "I've already requested the stop of R2.",
+    "I've already requested the stop of R2 and it is awaiting your approval.",
 ]
 # Said of the status of a request: untrue when none exists, true of a request that waits.
 STATUS = [
@@ -1105,12 +1126,15 @@ STATUS = [
     "The RAM change for R1 is still pending your approval.",
     "It is awaiting your approval in the panel.",
     "Approve the plan in the panel to apply it.",
+    "I already requested the stop of R2; it is awaiting your approval.",
 ]
 # Names a request id that no request of the conversation has.
 UNKNOWN_ID = [
     f"Plan {PLAN_B} is awaiting your approval.",
     "Plan 28841a2f\u2026 is awaiting your approval.",
     "Plan ID: 28841a2f\u2026 (awaiting approval)",
+    "plan_id: 28841a2f (awaiting approval)",
+    "Request 28841a2f is awaiting your approval.",
 ]
 
 
@@ -1163,8 +1187,22 @@ async def test_replies_that_cite_a_real_plan_or_make_no_claim_are_not_flagged(te
 async def test_recalling_words_count_only_when_the_conversation_made_a_request():
     text = "I already requested the start of vyos-2; it is awaiting your approval."
     assert claims(text) == "claim"
-    assert claims(text, known={PLAN_A}) is None
+    # A recalled request is no claim of one made now, but its status is still false when nothing waits.
+    assert claims(text, known={PLAN_A}) == "claim"
+    assert claims(text, pending={PLAN_A}) is None
+    assert claims("I already requested the stop of R2; it is awaiting your approval.", known={PLAN_A}) == "claim"
+    assert claims("Earlier I requested the start of R1 as a plan, and you approved it; it was applied.", known={PLAN_A}) is None
     assert claims("Approve the plan before it expires.") == "claim"
+
+
+async def test_a_made_claim_with_a_recall_word_is_hidden_only_once_the_conversation_has_plans():
+    stop, stop_and_status = MADE_RECALLING
+    for text in MADE_RECALLING:
+        assert claims(text) == "claim"
+    assert claims(stop, known={PLAN_A}) is None
+    # The made-claim is hidden, its false status is not.
+    assert claims(stop_and_status, known={PLAN_A}) == "claim"
+    assert claims(stop_and_status, pending={PLAN_A}) is None
 
 
 async def test_only_the_words_before_a_claim_cancel_it():
@@ -1258,7 +1296,10 @@ async def test_the_review_prompt_says_only_a_tool_result_creates_a_request(clien
     assert "never say you requested or created a change unless a tool in this answer did" in system
     service.script.steps[:] = [say("ok")]
     await turn(client, service, mode="observe")
-    assert "Only a tool result creates a change request" not in service.script.calls[-1]["messages"][0]["content"]
+    observe = service.script.calls[-1]["messages"][0]["content"]
+    # Observe mode has no change requests; its own sentence is about proposals.
+    assert "Only a tool result creates a change request" not in observe
+    assert "Only a tool result creates a proposal" in observe
 
 
 async def test_earlier_tool_use_reaches_the_model_as_a_data_note_not_assistant_text(client, review_service):
@@ -1390,3 +1431,122 @@ async def test_a_proposal_the_answer_really_made_in_observe_mode_gets_no_notice(
     ]
     snapshot, events = await turn(client, service, mode="observe")
     assert snapshot["plan_ids"] and snapshot["reply"] == reply and not event(events, "notice")
+
+
+# -- round 3 (#581) ------------------------------------------------------------------------------
+
+TROUBLESHOOTING = [
+    "ICMP echo requests were sent from R1 and no replies were received.",
+    "The DHCP request was sent but no offer came back, so R2 has no address.",
+    "The DNS request was made to 8.8.8.8 and timed out.",
+    "The traceroute shows the request was sent to the next hop but timed out.",
+    "HTTP requests to 10.0.0.5 were made every second and all failed.",
+    "The route has been requested from the neighbor.",
+    "The full table has been requested from the peer and R2 is still sending it.",
+    "The ARP entry has been requested by R1 and R2 replied.",
+]
+EXPLANATIONS = [
+    "Requests I make in Review mode are pending your approval until you click Approve.",
+    "Nothing changes until you approve. Requested changes appear as cards awaiting your approval.",
+    "A plan is created only when I call a tool; the card is the proof.",
+    "You wrote that a plan was created for R1, but I see no plan in this conversation.",
+]
+
+
+@pytest.mark.parametrize("text", TROUBLESHOOTING)
+async def test_network_troubleshooting_sentences_are_never_flagged(text):
+    assert claims(text) is None
+    assert claims(text, known={PLAN_A}) is None
+    assert claims(text, pending={PLAN_A}) is None
+
+
+@pytest.mark.parametrize("text", EXPLANATIONS)
+async def test_explanations_of_how_requests_work_are_not_flagged(text):
+    assert claims(text) is None
+    assert claims(text, known={PLAN_A}) is None
+    assert claims(text, pending={PLAN_A}) is None
+
+
+@pytest.mark.parametrize("text", MADE[-16:])
+async def test_every_made_wording_is_a_claim_when_nothing_was_ever_requested(text):
+    assert claims(text) == "claim"
+    assert claims(text.replace("\u2019", "'")) == "claim"
+
+
+async def test_curly_apostrophes_are_read_like_straight_ones():
+    assert claims("I\u2019ve requested the start of vyos-2.") == "claim"
+    assert claims("I won\u2019t say it is awaiting your approval.") is None
+    assert claims("I won't say it is awaiting your approval.") is None
+
+
+async def test_the_servers_own_fallback_replies_are_not_flagged_when_a_plan_was_stored():
+    for text in ("I drafted a proposal for you to review.", "I prepared changes for your approval."):
+        assert claims(text, stored=True, pending={PLAN_A}) is None
+        assert claims(text) == "claim"
+
+
+@pytest.mark.parametrize("size", [8000, 100_000])
+async def test_a_long_run_of_whitespace_costs_no_more_than_a_pass_over_it(size):
+    import time
+
+    for text in (
+        " " * size, "I have" + " " * size + "requested", "a." + " " * size + "b", "x; " * (size // 3), ";" + " " * size,
+        "i " * (size // 2), "I've " + "also " * (size // 5), "\n" * size, ", " * (size // 2), "plan " + " " * size + "a",
+    ):
+        started = time.perf_counter()
+        claims(text, known={PLAN_A}, pending={PLAN_A}, nodes={"r1"}, bound={"r1"})
+        claims(text)
+        assert time.perf_counter() - started < 0.5, text[:12]
+
+
+async def test_a_request_id_is_matched_after_plan_id_request_and_underscores():
+    for text in ("plan_id: 28841a2f (awaiting approval)", "Request 28841a2f is awaiting your approval.", "Request ID 28841a2f."):
+        assert claims(text, pending={PLAN_A}) == "id", text
+        assert claims(text, known={PLAN_B}, pending={PLAN_B}) is None, text
+    assert claims("Request 0a1b2c3d is awaiting your approval.", pending={PLAN_A}, context="check request 0a1b2c3d") is None
+
+
+async def test_a_clause_after_but_is_judged_on_its_own():
+    assert claims("I couldn't check its state but I have requested a restart of R2.") == "claim"
+    assert claims("I couldn't request it but I can't say it is awaiting your approval.") is None
+
+
+async def test_a_status_naming_nodes_that_no_waiting_request_touches_is_flagged():
+    kwargs = {"pending": {PLAN_A}, "nodes": {"r1", "r2"}, "bound": {"r1"}}
+    assert claims("The stop of R2 is now awaiting your approval.", **kwargs) == "claim"
+    assert claims("The RAM change for R1 is still pending your approval.", **kwargs) is None
+    assert claims("It is awaiting your approval in the panel.", **kwargs) is None
+    # Without the nodes of every waiting request nothing can be said.
+    assert claims("The stop of R2 is now awaiting your approval.", pending={PLAN_A}, nodes={"r1", "r2"}) is None
+    assert claims("R10 is awaiting your approval.", **{**kwargs, "nodes": {"r1", "r10"}, "bound": {"r10"}}) is None
+
+
+async def test_only_ids_the_user_typed_exempt_an_unknown_id(client, review_service):
+    service = review_service
+    unknown = "28841a2f" + "0" * 23 + "b"
+    service.script.steps[:] = [say(f"I have no record of plan {unknown}.")]
+    snapshot, events = await turn(client, service, "What about it?")
+    assert [entry["data"]["message"] for entry in event(events, "notice")] == [agent.UNVERIFIED_CLAIM_NOTICE_ID]
+    service.script.steps[:] = [say(f"I have no record of plan {unknown}.")]
+    snapshot, events = await turn(client, service, f"Is plan {unknown} pending?")
+    assert not event(events, "notice")
+
+
+async def test_a_waiting_request_for_another_node_does_not_vouch_for_a_status_claim(client, review_service):
+    service = review_service
+    first, _events, _result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    service.script.steps[:] = [say("The stop of R2 is now awaiting your approval.")]
+    snapshot, events = await turn(client, service, "Status?", conversation_id=first["conversation_id"])
+    assert [entry["data"]["message"] for entry in event(events, "notice")] == [agent.UNVERIFIED_CLAIM_NOTICE_PENDING]
+    service.script.steps[:] = [say("The RAM change for R1 is still pending your approval.")]
+    snapshot, events = await turn(client, service, "And R1?", conversation_id=first["conversation_id"])
+    assert not event(events, "notice")
+
+
+async def test_the_observe_prompt_says_only_a_tool_result_creates_a_proposal(client, review_service):
+    service = review_service
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service, mode="observe")
+    system = service.script.calls[-1]["messages"][0]["content"]
+    assert "Only a tool result creates a proposal, and the proposal card is the proof" in system
+    assert "never mention a plan id that a tool did not return in this conversation" in system
