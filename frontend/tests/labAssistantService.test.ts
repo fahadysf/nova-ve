@@ -621,3 +621,40 @@ describe('console configuration helpers (#562)', () => {
     expect(isReviewPlan(consoleConfigPlan())).toBe(true);
   });
 });
+
+describe('Autonomous mode service (#563)', () => {
+  it('opts in with confirm: true on the session-only route', async () => {
+    const { createAutonomyGrant } = await import('$lib/services/labAssistant');
+    const { grant } = await import('./labAssistantFixtures');
+    apiRequest.mockResolvedValue({ data: { grant: grant(), conversation_id: 'c'.repeat(32) } });
+    await createAutonomyGrant({ lab: 'team/existing.json', minutes: 10, max_plans: 5 });
+    expect(apiRequest).toHaveBeenLastCalledWith('/api/lab-assistant/autonomy', {
+      method: 'POST',
+      body: { lab: 'team/existing.json', minutes: 10, max_plans: 5, confirm: true },
+      suppressToast: true
+    });
+  });
+
+  it('loads, stops and summarises a grant by id, and refuses a malformed id', async () => {
+    const { loadAutonomyGrant, stopAutonomy, loadAutonomySummary } = await import('$lib/services/labAssistant');
+    apiRequest.mockResolvedValue({ data: {} });
+    await loadAutonomyGrant('ab12');
+    expect(apiRequest.mock.calls.at(-1)?.[0]).toBe('/api/lab-assistant/autonomy/ab12');
+    await stopAutonomy('ab12');
+    expect(apiRequest.mock.calls.at(-1)?.[0]).toBe('/api/lab-assistant/autonomy/ab12/stop');
+    expect(apiRequest.mock.calls.at(-1)?.[1]).toMatchObject({ method: 'POST' });
+    await loadAutonomySummary('ab12');
+    expect(apiRequest.mock.calls.at(-1)?.[0]).toBe('/api/lab-assistant/autonomy/ab12/summary');
+    await expect(stopAutonomy('../x')).rejects.toThrow('Invalid assistant identifier.');
+  });
+
+  it('words why a plan stayed a card and why a grant ended', async () => {
+    const { describeAutonomyReason, describeAutonomyEnd, formatMmSs, MODE_LABELS } = await import('$lib/services/labAssistant');
+    expect(MODE_LABELS.autonomous).toBe('Autonomous');
+    expect(describeAutonomyReason('external_attach', [{ name: 'Uplink' }])).toBe('Needs your confirmation: connects to external network Uplink');
+    expect(describeAutonomyEnd(null)).toContain('server restarted');
+    expect(describeAutonomyEnd({ state: 'revoked', end_reason: 'lab_changed' })).toContain('lab changed');
+    expect(formatMmSs(125)).toBe('02:05');
+    expect(formatMmSs(-4)).toBe('00:00');
+  });
+});

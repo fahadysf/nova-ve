@@ -52,6 +52,11 @@
     assistant_tools_enabled?: boolean;
     assistant_console_enabled?: boolean;
     assistant_review_roles?: string[];
+    assistant_autonomous_enabled?: boolean;
+    assistant_autonomous_roles?: string[];
+    assistant_autonomous_max_minutes?: number;
+    assistant_autonomous_max_plans?: number;
+    assistant_autonomous_max_config_lines?: number;
     assistant_max_tool_calls?: number;
     assistant_api_key_configured?: boolean;
     assistant_api_key_source?: 'vault' | 'env' | 'none';
@@ -102,6 +107,11 @@
   let consoleEnabled = false;
   let reviewRoles: string[] = ['admin', 'editor', 'user'];
   let maxToolCalls: number | string = 24;
+  let autonomousEnabled = false;
+  let autonomousRoles: string[] = ['admin'];
+  let autonomousMinutes: number | string = 30;
+  let autonomousPlans: number | string = 20;
+  let autonomousLines: number | string = 200;
   let apiKeyInput = '';
   let showApiKey = false;
   let saving = false;
@@ -124,6 +134,10 @@
     String(maxToolCalls).trim() !== '' &&
     Number(maxToolCalls) >= MIN_TOOL_CALLS &&
     Number(maxToolCalls) <= MAX_TOOL_CALLS;
+  $: autonomousMinutesValid = isWhole(autonomousMinutes, 5, 60);
+  $: autonomousPlansValid = isWhole(autonomousPlans, 1, 50);
+  $: autonomousLinesValid = isWhole(autonomousLines, 0, 1000);
+  $: autonomousValid = autonomousMinutesValid && autonomousPlansValid && autonomousLinesValid;
   $: toolSupport =
     testResult?.supports_tools === true
       ? 'supported'
@@ -152,6 +166,23 @@
     consoleEnabled = data.assistant_console_enabled ?? false;
     reviewRoles = [...(data.assistant_review_roles ?? ['admin', 'editor', 'user'])];
     maxToolCalls = data.assistant_max_tool_calls ?? 24;
+    autonomousEnabled = data.assistant_autonomous_enabled ?? false;
+    autonomousRoles = [...(data.assistant_autonomous_roles ?? ['admin'])];
+    autonomousMinutes = data.assistant_autonomous_max_minutes ?? 30;
+    autonomousPlans = data.assistant_autonomous_max_plans ?? 20;
+    autonomousLines = data.assistant_autonomous_max_config_lines ?? 200;
+  }
+
+  function isWhole(value: number | string, min: number, max: number): boolean {
+    const text = String(value).trim();
+    const n = Number(text);
+    return text !== '' && Number.isInteger(n) && n >= min && n <= max;
+  }
+
+  function toggleAutonomousRole(role: string) {
+    autonomousRoles = autonomousRoles.includes(role)
+      ? autonomousRoles.filter((r) => r !== role)
+      : [...autonomousRoles, role];
   }
 
   function endpointOrigin(url: string) {
@@ -197,7 +228,7 @@
   }
 
   async function save() {
-    if (!maxToolCallsValid) return;
+    if (!maxToolCallsValid || !autonomousValid) return;
     saving = true;
     testResult = null;
     try {
@@ -218,7 +249,12 @@
         assistant_tools_enabled: toolsEnabled,
         assistant_console_enabled: consoleEnabled,
         assistant_review_roles: reviewRoles,
-        assistant_max_tool_calls: Number(maxToolCalls)
+        assistant_max_tool_calls: Number(maxToolCalls),
+        assistant_autonomous_enabled: autonomousEnabled,
+        assistant_autonomous_roles: autonomousRoles,
+        assistant_autonomous_max_minutes: Number(autonomousMinutes),
+        assistant_autonomous_max_plans: Number(autonomousPlans),
+        assistant_autonomous_max_config_lines: Number(autonomousLines)
       };
       if (apiKeyInput.trim()) {
         body.assistant_api_key = apiKeyInput.trim();
@@ -624,6 +660,67 @@
             </p>
           {/if}
         </div>
+        <label class="flex items-center gap-2 text-sm text-gray-200">
+          <input
+            type="checkbox"
+            role="switch"
+            bind:checked={autonomousEnabled}
+            disabled={!toolsEnabled}
+            aria-describedby="assistant-autonomous-help"
+            data-testid="assistant-autonomous-enabled"
+          />
+          Allow Autonomous mode
+        </label>
+        <p id="assistant-autonomous-help" class="text-[11px] leading-relaxed text-gray-500">
+          In Autonomous mode the assistant applies lab changes without asking, for a limited time and
+          number of changes. Removing nodes, wiping, external networks and new labs still ask.
+          Configuring devices through the console also needs Console access above; it is not applied
+          automatically in this release.
+        </p>
+        <fieldset class="space-y-1.5" disabled={!toolsEnabled || !autonomousEnabled} aria-describedby="assistant-autonomous-roles-help">
+          <legend class="text-[11px] uppercase tracking-[0.05em] text-gray-500">Autonomous mode roles</legend>
+          <div class="flex flex-wrap gap-3">
+            {#each ALL_ROLES as role (role)}
+              <label class="flex items-center gap-1.5 text-sm text-gray-200">
+                <input
+                  type="checkbox"
+                  checked={autonomousRoles.includes(role)}
+                  on:change={() => toggleAutonomousRole(role)}
+                  data-testid={`assistant-autonomous-role-${role}`}
+                />
+                <span class="capitalize">{role}</span>
+              </label>
+            {/each}
+          </div>
+          <p id="assistant-autonomous-roles-help" class="text-[11px] leading-relaxed text-gray-500">
+            Roles that may turn it on. They also need Review mode.
+          </p>
+        </fieldset>
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <label class="block text-[11px] uppercase tracking-[0.05em] text-gray-500" for="assistant-autonomous-minutes">
+            Maximum minutes (5–60)
+            <input id="assistant-autonomous-minutes" type="number" min="5" max="60" step="1" disabled={!toolsEnabled || !autonomousEnabled}
+              aria-invalid={!autonomousMinutesValid} bind:value={autonomousMinutes} data-testid="assistant-autonomous-minutes"
+              class="mt-1 w-full rounded-lg border bg-gray-950 px-3 py-2 text-sm normal-case text-gray-100 focus:border-blue-500 focus:outline-none disabled:opacity-50 {autonomousMinutesValid ? 'border-gray-700' : 'border-red-500/60'}" />
+          </label>
+          <label class="block text-[11px] uppercase tracking-[0.05em] text-gray-500" for="assistant-autonomous-plans">
+            Maximum changes (1–50)
+            <input id="assistant-autonomous-plans" type="number" min="1" max="50" step="1" disabled={!toolsEnabled || !autonomousEnabled}
+              aria-invalid={!autonomousPlansValid} bind:value={autonomousPlans} data-testid="assistant-autonomous-plans"
+              class="mt-1 w-full rounded-lg border bg-gray-950 px-3 py-2 text-sm normal-case text-gray-100 focus:border-blue-500 focus:outline-none disabled:opacity-50 {autonomousPlansValid ? 'border-gray-700' : 'border-red-500/60'}" />
+          </label>
+          <label class="block text-[11px] uppercase tracking-[0.05em] text-gray-500" for="assistant-autonomous-lines">
+            Maximum console lines (0–1000)
+            <input id="assistant-autonomous-lines" type="number" min="0" max="1000" step="1" disabled={!toolsEnabled || !autonomousEnabled}
+              aria-invalid={!autonomousLinesValid} bind:value={autonomousLines} data-testid="assistant-autonomous-lines"
+              class="mt-1 w-full rounded-lg border bg-gray-950 px-3 py-2 text-sm normal-case text-gray-100 focus:border-blue-500 focus:outline-none disabled:opacity-50 {autonomousLinesValid ? 'border-gray-700' : 'border-red-500/60'}" />
+          </label>
+        </div>
+        {#if !autonomousValid}
+          <p role="alert" class="text-[11px] text-red-300" data-testid="assistant-autonomous-error">
+            Enter whole numbers within the limits shown.
+          </p>
+        {/if}
       </div>
 
       <!-- Advanced Parameters -->
@@ -723,7 +820,7 @@
         </button>
         <button
           type="submit"
-          disabled={saving || !maxToolCallsValid}
+          disabled={saving || !maxToolCallsValid || !autonomousValid}
           class="rounded-lg bg-[var(--primary-action)] px-4 py-2 text-[12px] font-medium text-white transition hover:bg-[var(--primary-action-hover)] disabled:opacity-50"
           data-testid="lab-automation-save"
         >

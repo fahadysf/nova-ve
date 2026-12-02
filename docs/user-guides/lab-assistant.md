@@ -1,6 +1,6 @@
 # The lab assistant
 
-The lab assistant answers questions about the open lab by reading it, and drafts builds, edits and layouts for you to review. In **Observe** mode it only reads. In **Review** mode it can also ask to change the lab, start or stop nodes, or remove a node. It never changes a lab itself: a change happens only when you approve it.
+The lab assistant answers questions about the open lab by reading it, and drafts builds, edits and layouts for you to review. In **Observe** mode it only reads. In **Review** mode it can also ask to change the lab, start or stop nodes, or remove a node; a change happens only when you approve it. In **Autonomous** mode, which you turn on for one conversation at a time, the changes it asks for are applied without asking, within limits you set: see [Autonomous mode](#autonomous-mode).
 
 An administrator must turn the assistant on and connect a model first. See [Administering the assistant](#administering-the-assistant).
 
@@ -29,7 +29,7 @@ A proposal appears as text and on the canvas. Revise it in the conversation, dis
 
 - Run configuration commands on a console by itself. In Review mode, with [console access](#console-access) on, it can ask for configuration lines that are typed only after you approve them: see [Console configuration](#console-configuration). Unless an administrator allows console access, it runs no commands at all and reads existing recordings and snippet captures only.
 - Change lab or system settings, or users.
-- Apply a change by itself. Every change waits for your approval.
+- Apply a change by itself, unless you turned on [Autonomous mode](#autonomous-mode) for the conversation. Otherwise every change waits for your approval.
 - In Observe mode, start, stop, wipe, remove or change anything.
 - Read other people's labs, or anything your account cannot open.
 
@@ -89,6 +89,41 @@ When an administrator turns on [console access](#console-access), Review mode ca
 - **While the assistant is still answering.** A console configuration request cannot be approved until the answer that made it has finished (**Wait for the answer to finish**); the request stays on the card.
 - **When it is refused.** The node must be running, and the console must be free: a console someone else is using, your own console while you type in it, or a sign-in the node needs and nova-ve has no credentials for refuses the run with nothing typed. The request then stays on the card to approve again. The request is bound to the node and its console profile, and to the exact lines: a node that was replaced or renamed, or a different console profile, makes the card stale. Other edits to the lab do not.
 - **What is kept.** After the run the card shows each line's result (`ok`, `error`, `unknown` or `not sent`), the device's answer to it (closed until you open the line), and whether the lines were committed, saved or rolled back. A failed run names the line it stopped at and the reason. From then on nova-ve keeps only each line's first word, with the rest shown as `[redacted]`: in the request and its result, in what the assistant is told, in the conversation (your messages and the assistant's replies where they repeat a line or a value it sets, such as a password or community string, even reworded), and in the activity timeline and its event stream, including anything the assistant writes after the request ended. Addresses, numbers and plain keywords are not removed. The activity timeline never shows the lines, only how many there are. The device's answers are redacted the same way, and the activity log records counts only. This applies once a request is applied, failed, discarded or expired; until then the card shows the lines so that you can review them. The model provider received the lines when the assistant wrote them.
+
+## Autonomous mode
+
+In Autonomous mode the assistant's requests are applied without asking, so a task such as "add a router between R1 and R2 and connect it" can finish without a confirmation per step. It uses exactly the Review mode requests, and each one is applied the way your approval would apply it: once, with your own account and permissions, and with the same checks.
+
+**Turning it on.** Choose **Autonomous** in the mode selector. It appears only when an administrator has turned the mode on for your role and a lab is open. A dialog shows the lab, says that changes are applied without asking and what still asks, and lets you lower the session's length, the number of changes and the number of configuration lines below the administrator's caps. Tick **I understand** to turn it on. Cancel returns to Review.
+
+A session belongs to one conversation and the lab open in it. It is never extended: when it ends, turn it on again for a new session. You can have one session at a time.
+
+**What still asks.** These always stay approval cards, as in Review mode, with the reason on the card:
+
+- removing a node, and wiping nodes, which delete disk state (they still ask a second time);
+- anything that connects the lab to a network outside it: a new link to a cloud, NAT, management or physical network, or to a network shared with or joined from another lab; starting a node that is already connected to one; and bringing up the carrier of a link to one. Plain bridges inside the lab do not count;
+- creating a new lab;
+- console configuration and saves, which in this release always wait for your approval.
+
+The assistant cannot delete or move a lab in any mode.
+
+**The banner.** While a session is active an amber banner stays above the conversation. It shows the time left, the changes and lines used, **Stop**, and **Changes so far**. Steps the server applied read, for example, "Change R1: applied" and carry an **applied automatically** badge.
+
+**Stop.** **Stop** ends the session at once and stops the answer in progress. The banner and **Stop** stay on the panel for as long as your session is active, also in another tab or after you reload the page; **New conversation** is unavailable until you stop it. Nothing the assistant asks for after that is applied; a start or stop of nodes that had already begun finishes, and its outcome is shown. Plans that were not applied stay as cards for you to approve or discard.
+
+**When it ends by itself.** The session ends, and later requests stay cards, when:
+
+| End | Why |
+| --- | --- |
+| Expired | Its time ran out. |
+| Exhausted | Applying one more change would exceed its change budget. |
+| Revoked | An administrator turned off the assistant, its tools or Autonomous mode (the session ends at once, like Stop), removed your role from Autonomous mode, your account changed (removed, or outside its validity dates), or the lab at that path was replaced or you lost access to it. |
+
+The assistant then answers from what it has done. A change that the server refused at the last moment, for example because the lab changed or was busy, stays a card and the assistant stops applying changes for the rest of that answer. It also stops when a change does not finish normally (it timed out or failed unexpectedly). A change whose save ended without an answer is shown as **outcome unknown**: it may or may not have been made, so check the lab; applying it again returns its result and never saves it twice. A change that ran and failed, such as a start refused by your quota, is reported and counts against the budget.
+
+**Changes so far.** The summary lists every request of the session with its outcome (applied, being applied, failed, waiting for approval, stale, discarded, expired, or unknown when an apply ended without an answer and may or may not have been saved) and the reason a card waited, and every topology change that was applied with a hint for undoing it, for example "Set ram of R1 back to 1024". It updates while it is open. Configuration differences per node are not part of this release.
+
+**Restarts.** Sessions are kept in the backend's memory. A backend restart ends every session: the panel shows that Autonomous mode ended, and nothing more is applied until you turn it on again. A deployment that runs more than one backend worker is not supported.
 
 ## Console access
 
@@ -210,6 +245,9 @@ An administrator controls the assistant in **System → Settings → MCP & AI La
 | **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. |
 | **Let the assistant read node consoles** | Off by default, and available only while tools are on. Lets the assistant run read-only and diagnostic commands on running nodes and read consoles a user has open. Device output is sent to the model provider. Configuration commands are never sent. |
 | **Review mode roles** | Which roles (`admin`, `editor`, `user`) may use Review mode: roles that may let the assistant request changes for approval. All three by default. A role that is not ticked sees Observe only, and a request in Review mode from it is refused. |
+| **Autonomous mode** | Off by default. Lets users turn on [Autonomous mode](#autonomous-mode) for a conversation. Needs tools on. Turning it off, or turning off the assistant or its tools, ends every active session at once and stops its answer in progress, like Stop. |
+| **Autonomous mode roles** | Which roles may use Autonomous mode. `admin` only by default. A role must also be a Review mode role. Removing a role ends its users' sessions at their next change. |
+| **Autonomous session limits** | The longest session, from 5 to 60 minutes (default 30); the most changes per session, from 1 to 50 (default 20); and the most console configuration lines per session, from 0 to 1000 (default 200, reserved: console configuration is not applied automatically in this release). Users may choose lower values. |
 | **Maximum tool calls per answer** | A whole number from 1 to 100. Default 24. Applies to each answer. |
 
 Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.
@@ -220,6 +258,8 @@ Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.
 
 The [activity log](../operations/activity-log.md) records each tool call as an `assistant.tool` event, next to the existing `assistant.request` (one per answer) and `assistant.apply` (a confirmed plan) events. When the assistant stores a plan or a request for approval, an `assistant.plan` event records its kind, the lab and the plan ID. An `assistant.apply` event records the plan's kind, the outcome, whether it was a Review mode request, and that you confirmed it (`approval`). The change itself is also recorded by the usual event for it, as you: node and interface settings as a `lab.edit` event, which records only counts (nodes, fields and interfaces changed, nodes that need a restart) and never the values; starting, stopping, wiping or deleting a node by its node event; and link settings as a `link.control` event. A tool event holds the answer's turn ID, the tool name, the mode, the outcome (success, failed or denied), the duration, the size of the result in bytes, and the node ID when the call named one. It never holds the tool's arguments or output, or your message or the model's reply.
 
+Autonomous mode adds `assistant.autonomy.grant` (a session turned on, or refused with the reason: its ID, the conversation, the lab ID, its length and budgets), `assistant.autonomy.end` (once per session: how it ended, why, the changes and lines used and its length; a session that a backend restart ends has no end event) and `assistant.autonomy.fallback` (a request that stayed a card: the session, the plan, its kind and the reason). Each change the server applied is an `assistant.apply` event with `approval` set to `autonomy_grant` and the session's `grant_id`, next to the change's own event as you. These events hold IDs and counts only.
+
 ### Data and risk
 
-Anyone who can use the assistant on a lab can have the assistant read that lab's logs and console recordings and send them to the provider. With console access on, anyone who also has HTML5 console access can have it run read-only commands on the lab's running nodes and send their output to the provider. Limit use with account roles, folder permissions and the provider you configure. Set a spending limit at the provider as well: the daily token budget here is per user and held in memory, so it resets when the backend restarts.
+Anyone who can use the assistant on a lab can have the assistant read that lab's logs and console recordings and send them to the provider. With console access on, anyone who also has HTML5 console access can have it run read-only commands on the lab's running nodes and send their output to the provider. Limit use with account roles, folder permissions and the provider you configure. Autonomous mode lets the model's requests change a lab without a person checking each one: keep its role list short and its limits low. Set a spending limit at the provider as well: the daily token budget here is per user and held in memory, so it resets when the backend restarts.

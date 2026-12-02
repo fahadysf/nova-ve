@@ -342,10 +342,18 @@ async def test_the_system_prompt_names_the_mode_and_the_open_lab(client, make_se
 async def test_status_reports_the_tool_settings(client, make_service, monkeypatch):
     make_service()
     data = (await client.get(f"{BASE}/status")).json()["data"]
-    assert data["tools"] == {"enabled": True, "modes": ["observe", "review"], "max_tool_calls": 24, "console": False}
+    assert data["tools"] == {
+        "enabled": True, "modes": ["observe", "review"], "max_tool_calls": 24, "console": False,
+        # #563: Autonomous mode is off by default; its caps are reported for the opt-in dialog.
+        "autonomy": {"enabled": False, "max_minutes": 30, "max_plans": 20, "max_config_lines": 200,
+                     "console_config": False},
+    }
     monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_MAX_TOOL_CALLS", 5)
     assert (await client.get(f"{BASE}/status")).json()["data"]["tools"]["max_tool_calls"] == 5
-    assert (await client.post(f"{BASE}/turns", json={"message": "hi", "mode": "autonomous"})).status_code == 422
+    assert (await client.post(f"{BASE}/turns", json={"message": "hi", "mode": "chaos"})).status_code == 422
+    # #563: autonomous is a mode now, refused while it is off.
+    refused = await client.post(f"{BASE}/turns", json={"message": "hi", "mode": "autonomous"})
+    assert refused.status_code == 403 and refused.json()["reason"] == "mode_not_allowed"
 
 
 def test_settings_are_validated_like_the_daily_limit():

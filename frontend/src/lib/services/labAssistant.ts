@@ -38,13 +38,24 @@ export type AssistantTarget =
   | { kind: 'lab'; path: string; name?: string; revision?: number };
 
 /** What the assistant may do in one turn: read only, or also request changes for approval. */
-export type AssistantMode = 'observe' | 'review';
+export type AssistantMode = 'observe' | 'review' | 'autonomous';
 
 export type AssistantToolsStatus = {
   enabled: boolean;
   /** The modes this user may pick (review only when allowed to this role). */
   modes: AssistantMode[];
   max_tool_calls: number;
+  /** Admin caps for Autonomous mode (#563); absent on a server without it. */
+  autonomy?: AssistantAutonomyStatus;
+};
+
+export type AssistantAutonomyStatus = {
+  enabled: boolean;
+  max_minutes: number;
+  max_plans: number;
+  max_config_lines: number;
+  /** Console configuration is available in Autonomous mode (never in the first release). */
+  console_config: boolean;
 };
 
 export type AssistantStatus = {
@@ -59,6 +70,8 @@ export type AssistantStatus = {
   target: AssistantTarget | null;
   /** Absent on a server without tool calling. */
   tools?: AssistantToolsStatus;
+  /** Autonomous mode (#563): the caller's live session, wherever it is, so its banner and Stop are always shown. */
+  autonomy_grant?: AutonomyGrant | null;
 };
 
 export type AssistantDesignError = { loc?: (string | number)[]; message: string };
@@ -86,6 +99,8 @@ export type AssistantStep = {
   /** The plan this step stored (a proposal or a request awaiting approval). */
   plan_id?: string | null;
   plan_kind?: AssistantPlanKind | null;
+  /** Autonomous mode (#563): the server applied this step's plan without asking. */
+  applied_by?: 'autonomy' | null;
 };
 
 /** Something the user should know about how this answer is produced. */
@@ -353,6 +368,12 @@ interface AssistantPlanBase {
   expires_in: number;
   /** True for a change the assistant requested in review mode (approved inline). */
   review?: boolean;
+  /** Who applied the plan (#563): the Autonomous grant or the user. */
+  applied_by?: 'autonomy' | 'user' | null;
+  /** Why an Autonomous turn left this plan as a card for the user. */
+  autonomy_reason?: string | null;
+  /** External networks applying the plan would connect the lab to; empty when none (every kind). */
+  attaches_external?: { network_id: number | string; name: string; type: string }[];
   destructive?: boolean;
   /** Applying needs `{"confirm": true}`: the plan deletes data. */
   confirm_required?: boolean;
@@ -534,6 +555,8 @@ export type AssistantConversation = {
   plans?: AssistantAnyPlan[];
   /** The mode of the last turn the server accepted. */
   mode?: AssistantMode;
+  /** The Autonomous grant of this conversation, if any (#563). */
+  autonomy?: AutonomyGrant | null;
   active_turn_id: string | null;
   turns_used: number;
   max_turns: number;
@@ -629,12 +652,70 @@ export type AssistantTurnEventName =
   | 'usage'
   | 'step'
   | 'notice'
+  | 'autonomy_summary'
   | 'done';
 
 export type AssistantTurnEvent = {
   id: number | null;
   event: AssistantTurnEventName;
   data: unknown;
+};
+
+export type AutonomyGrantState = 'active' | 'stopped' | 'expired' | 'exhausted' | 'revoked';
+
+/** The grant view of the server (§3 of the #563 contract). */
+export type AutonomyGrant = {
+  id: string;
+  conversation_id: string;
+  lab: { path: string; lab_id: string };
+  state: AutonomyGrantState;
+  end_reason: string | null;
+  created_at: number;
+  expires_at: number;
+  expires_in: number;
+  budgets: { max_plans: number; plans_applied: number; max_config_lines: number; lines_used: number };
+  console_config: boolean;
+};
+
+export type AutonomySummaryPlan = {
+  plan_id: string;
+  kind: string;
+  summary: string;
+  applied_by: 'autonomy' | 'user' | null;
+  outcome: 'applied' | 'applying' | 'failed' | 'stale' | 'awaiting_approval' | 'discarded' | 'expired' | 'unknown';
+  reason: string | null;
+  at: number | string | null;
+};
+
+export type AutonomyTopologyChange = {
+  change: string;
+  subject: string;
+  before: unknown;
+  after: unknown;
+  plan_id: string;
+  revert_hint: string | null;
+};
+
+/** Per-node snapshot and diff: 4b; always empty in the first release. */
+export type AutonomySummaryNode = {
+  node_id: number;
+  name: string;
+  profile_id: string;
+  snapshot: 'taken' | 'none' | 'failed';
+  taken_at: number | null;
+  checkpoint: boolean;
+  saved_during_run: boolean;
+  diff: { status: 'ok' | 'not_refreshed' | 'unavailable'; as_of: number | null; unified: string; added: number; removed: number; truncated: boolean };
+  restore: { available: boolean; reason: string | null };
+};
+
+export type AutonomySummary = {
+  grant: AutonomyGrant;
+  generated_at: number | string;
+  counts: { plans_applied: number; lines_used: number; fallbacks: number };
+  plans: AutonomySummaryPlan[];
+  topology: AutonomyTopologyChange[];
+  nodes: AutonomySummaryNode[];
 };
 
 export type AssistantProgress = { received_chars: number; elapsed_ms: number };
@@ -744,6 +825,48 @@ export async function applyAssistantPlan<T extends AssistantAnyApplyResult = Ass
   const response = await apiRequest<T>(`${BASE}/plans${idPath(planId)}/apply`, {
     method: 'POST',
     ...(Object.keys(body).length ? { body } : {}),
+    suppressToast: true
+  });
+  return response.data;
+}
+
+/** Opt in to Autonomous mode for one lab: the server only grants it with `confirm: true`. */
+export async function createAutonomyGrant(body: {
+  lab: string;
+  conversation_id?: string | null;
+  minutes?: number;
+  max_plans?: number;
+  max_config_lines?: number;
+}): Promise<{ grant: AutonomyGrant; conversation_id: string }> {
+  const response = await apiRequest<{ grant: AutonomyGrant; conversation_id: string }>(`${BASE}/autonomy`, {
+    method: 'POST',
+    body: { ...body, confirm: true },
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function loadAutonomyGrant(grantId: string, signal?: AbortSignal): Promise<AutonomyGrant> {
+  const response = await apiRequest<AutonomyGrant>(`${BASE}/autonomy${idPath(grantId)}`, {
+    signal,
+    retry: 0,
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function stopAutonomy(grantId: string): Promise<AutonomyGrant> {
+  const response = await apiRequest<AutonomyGrant>(`${BASE}/autonomy${idPath(grantId)}/stop`, {
+    method: 'POST',
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function loadAutonomySummary(grantId: string, signal?: AbortSignal): Promise<AutonomySummary> {
+  const response = await apiRequest<AutonomySummary>(`${BASE}/autonomy${idPath(grantId)}/summary`, {
+    signal,
+    retry: 0,
     suppressToast: true
   });
   return response.data;
@@ -900,7 +1023,8 @@ export function stepFromEvent(data: unknown): AssistantStep | null {
       : null,
     ...(typeof step.plan_id === 'string' && step.plan_id
       ? { plan_id: step.plan_id, plan_kind: (step.plan_kind as AssistantPlanKind | undefined) ?? null }
-      : {})
+      : {}),
+    ...(step.applied_by === 'autonomy' ? { applied_by: 'autonomy' as const } : {})
   };
 }
 
@@ -939,11 +1063,12 @@ export const STEP_STATUS_TEXT: Record<AssistantStepStatus | 'interrupted', strin
 export const READ_ONLY_HINT =
   'The assistant can read this lab, its nodes and logs. It cannot change anything without your review.';
 
-export const MODE_LABELS: Record<AssistantMode, string> = { observe: 'Observe', review: 'Review' };
+export const MODE_LABELS: Record<AssistantMode, string> = { observe: 'Observe', review: 'Review', autonomous: 'Autonomous' };
 
 export const MODE_HINTS: Record<AssistantMode, string> = {
   observe: 'The assistant reads this lab, its nodes and logs. It changes nothing.',
-  review: 'Changes need your approval'
+  review: 'Changes need your approval',
+  autonomous: 'Changes are applied without asking, within a time and change budget'
 };
 
 /** The mode a conversation starts in, and the one a stored mode falls back to when it is not allowed. */
@@ -1443,4 +1568,86 @@ export function describeApplyError(error: unknown): string {
     return message.includes('Check it again') ? message : `${message} Check it again before applying.`;
   }
   return error instanceof Error && error.message ? error.message : 'The plan could not be applied.';
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous mode (#563)
+// ---------------------------------------------------------------------------
+
+/**
+ * Why a plan stayed a card, after "Needs your confirmation: ". The kind of change (removal, wipe, external
+ * network, new lab, console), a check before the automatic apply that failed, or the apply's own refusal.
+ */
+export const AUTONOMY_REASON_TEXT: Record<string, string> = {
+  node_removal: 'removes a node',
+  wipe: 'wipes disks',
+  other_lab: 'creates a new lab',
+  console_not_in_this_release: 'console configuration is not applied automatically in this release',
+  not_eligible: 'this kind of change is not applied automatically',
+  lab_changed: 'the lab changed since Autonomous mode was turned on',
+  grant_expired: 'Autonomous mode has ended',
+  grant_ended: 'Autonomous mode has ended',
+  grant_missing: 'Autonomous mode has ended',
+  grant_stopped: 'you stopped Autonomous mode',
+  autonomy_stopped: 'you stopped Autonomous mode before it was applied',
+  autonomy_disabled: 'an administrator turned Autonomous mode off',
+  account_changed: 'your account changed',
+  role_not_allowed: 'your role may no longer use Autonomous mode',
+  console_disabled: 'console access is off for the assistant',
+  budget_exhausted: 'the change budget was used up',
+  halted: 'automatic changes stopped earlier in this answer',
+  apply_uncertain: 'the change ended without an answer; it may or may not have been made',
+  apply_interrupted: 'a change did not finish normally, so automatic changes stopped',
+  busy: 'the lab was busy, so it was not applied automatically',
+  plan_stale: 'the lab changed before it could be applied'
+};
+
+/** Why a plan stayed a card, in the words the card shows. */
+export function describeAutonomyReason(
+  reason: string | null | undefined,
+  external: { name: string }[] = []
+): string {
+  if (!reason) return '';
+  if (reason === 'external_attach') {
+    const names = external.map((net) => net.name).filter(Boolean).join(', ');
+    return `Needs your confirmation: connects to external network${names ? ` ${names}` : 's'}`;
+  }
+  const text = AUTONOMY_REASON_TEXT[reason];
+  return text ? `Needs your confirmation: ${text}` : 'Needs your confirmation';
+}
+
+/** The server applied this plan without asking (or is applying it): the only time the automatic badges show. */
+export function autoApplied(plan: { applied_by?: string | null; status?: string } | null | undefined): boolean {
+  return !!plan && plan.applied_by === 'autonomy' && (plan.status === 'applied' || plan.status === 'applying');
+}
+
+/** Halt notices of an autonomous answer: the grant may have ended, so the banner reads it again. */
+export function isAutonomyHaltReason(reason: string): boolean {
+  return reason in AUTONOMY_REASON_TEXT && reason !== 'node_removal' && reason !== 'wipe' &&
+    reason !== 'other_lab' && reason !== 'console_not_in_this_release' && reason !== 'not_eligible';
+}
+
+/** The mm:ss of a countdown from whole seconds (never negative). */
+export function formatMmSs(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+export const AUTONOMY_END_TEXT: Record<string, string> = {
+  expired: 'The time limit was reached.',
+  stopped: 'You stopped it.',
+  exhausted: 'The change budget was used up.',
+  autonomy_disabled: 'An administrator turned Autonomous mode off.',
+  role_not_allowed: 'Your role is no longer allowed to use Autonomous mode.',
+  account_changed: 'Your account changed.',
+  lab_changed: 'The lab changed or is no longer available.',
+  conversation_gone: 'The conversation is gone.',
+  server_restarted: 'The server restarted, so the session was lost.'
+};
+
+/** The words for why a grant ended; a revoked grant names its reason. */
+export function describeAutonomyEnd(grant: Pick<AutonomyGrant, 'state' | 'end_reason'> | null): string {
+  if (!grant) return AUTONOMY_END_TEXT.server_restarted;
+  const key = grant.state === 'revoked' ? grant.end_reason ?? 'revoked' : grant.state;
+  return AUTONOMY_END_TEXT[key] ?? (grant.end_reason ? `Ended: ${grant.end_reason}` : 'It ended.');
 }

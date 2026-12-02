@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -39,7 +39,7 @@ class TurnRequest(BaseModel):
     message: str = Field(min_length=1, max_length=model.MAX_REQUEST_CHARS * 10)
     conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
     lab: str | None = Field(default=None, max_length=1024)
-    mode: Literal["observe", "review"] = "observe"
+    mode: Literal["observe", "review", "autonomous"] = "observe"
 
 
 class ApplyRequest(BaseModel):
@@ -56,6 +56,25 @@ class ApplyRequest(BaseModel):
     revision: int | None = Field(default=None, ge=0)
     # The plan's ``binding_version`` the user approved: "Check again" may re-bind a plan without a new revision.
     binding_version: int | None = Field(default=None, ge=1)
+
+
+class AutonomyRequest(BaseModel):
+    """Turn Autonomous mode on for one conversation and the lab open in it (#563).
+
+    ``confirm`` must be ``true``: the user's explicit acknowledgement that
+    changes are applied without asking. Omitted limits take the
+    administrator's caps; larger ones are refused.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
+    lab: str = Field(min_length=1, max_length=1024)
+    minutes: StrictInt | None = None
+    max_plans: StrictInt | None = None
+    max_config_lines: StrictInt | None = None
+    # Anything but JSON ``true`` is refused by the service as ``invalid_request``, never coerced.
+    confirm: Any = None
 
 
 def _credential(request: Request) -> Any:
@@ -240,3 +259,58 @@ async def discard_plan(
     except AssistantRefusal as exc:
         return _refusal(exc)
     return _ok(200, data, "Plan discarded.")
+
+
+@router.post("/autonomy", status_code=201, summary="Turn Autonomous mode on for a conversation")
+async def create_autonomy(
+    body: AutonomyRequest,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Opt in to Autonomous mode (#563) for one conversation and its lab, for a limited time and number of changes: the plans the assistant's review tools store are then applied without asking, as you, except removals, wipes, external networks, new labs and console configuration. Needs `{"confirm": true}`; a new conversation is started when none is named. One live session per user (`409 grant_active`); it is never extended. Refusals: `422 invalid_request`, `403 mode_not_allowed`, `404 not_found`, `403 access_denied`, `404 lab_not_found`."""
+    try:
+        data = await lab_assistant.create_grant(
+            current_user, lab=body.lab, conversation_id=body.conversation_id or None, minutes=body.minutes,
+            max_plans=body.max_plans, max_config_lines=body.max_config_lines, confirm=body.confirm,
+        )
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(201, data, "Autonomous mode is on.")
+
+
+@router.get("/autonomy/{grant_id}", summary="One Autonomous mode session")
+async def get_autonomy(
+    grant_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """The session's state, expiry and budgets. A session another user owns, or one lost to a restart, answers `404`."""
+    try:
+        data = lab_assistant.grant(current_user, grant_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Autonomous session loaded.")
+
+
+@router.post("/autonomy/{grant_id}/stop", summary="Stop Autonomous mode")
+async def stop_autonomy(
+    grant_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Ends the session at once and cancels its running answer: nothing more is applied. Safe to repeat."""
+    try:
+        data = await lab_assistant.stop_grant(current_user, grant_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Autonomous mode stopped.")
+
+
+@router.get("/autonomy/{grant_id}/summary", summary="Changes made in an Autonomous mode session")
+async def autonomy_summary(
+    grant_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Every plan of the session with its outcome, and the topology changes applied, with hints for undoing them."""
+    try:
+        data = lab_assistant.grant_summary(current_user, grant_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Autonomous session summary.")

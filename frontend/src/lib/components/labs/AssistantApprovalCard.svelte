@@ -17,6 +17,8 @@
   import { onDestroy, tick } from 'svelte';
   import { Ban, ChevronRight, CircleCheck, CircleHelp, CircleMinus, CircleX, Clock, RefreshCw, Trash2, TriangleAlert } from 'lucide-svelte';
   import {
+    autoApplied,
+    describeAutonomyReason,
     applyAssistantPlan,
     consoleConfigRun,
     describeApplyError,
@@ -458,6 +460,13 @@
     {/if}
   </div>
   <p class="break-words text-gray-100" data-testid="approval-summary">{plan.preview.summary}</p>
+  {#if autoApplied(plan)}
+    <p class="text-[10px] font-medium text-amber-200" data-testid="approval-auto-badge">Applied automatically</p>
+  {:else if plan.autonomy_reason && plan.status === 'proposed'}
+    <p role="note" class="break-words text-[11px] text-amber-200" data-testid="approval-autonomy-reason">
+      {describeAutonomyReason(plan.autonomy_reason, plan.attaches_external ?? [])}
+    </p>
+  {/if}
 
   {#if plan.kind === 'edit'}
     {@const changed = plan.preview.diff.changed ?? []}

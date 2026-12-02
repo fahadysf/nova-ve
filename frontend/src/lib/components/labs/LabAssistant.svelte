@@ -22,9 +22,16 @@
     CircleStop, Eye, LoaderCircle, LocateFixed, RefreshCw, Trash2, TriangleAlert, X
   } from 'lucide-svelte';
   import AssistantActivity from './AssistantActivity.svelte';
+  import AutonomyBanner from './AutonomyBanner.svelte';
+  import AutonomyDialog from './AutonomyDialog.svelte';
+  import AutonomySummaryPanel from './AutonomySummaryPanel.svelte';
   import {
     applyAssistantPlan,
     cancelAssistantTurn,
+    createAutonomyGrant,
+    loadAutonomyGrant,
+    loadAutonomySummary,
+    stopAutonomy,
     describeApplyError,
     describeBlockedReason,
     describeDesignErrors,
@@ -43,6 +50,7 @@
     loadAssistantTurn,
     loadLabAssistantStatus,
     noticeFromEvent,
+    isAutonomyHaltReason,
     planIsApplicable,
     planSecondsLeft,
     readStoredConversation,
@@ -59,6 +67,9 @@
     MODE_HINTS,
     MODE_LABELS,
     READ_ONLY_HINT,
+    type AssistantAutonomyStatus,
+    type AutonomyGrant,
+    type AutonomySummary,
     type AssistantAnyApplyResult,
     type AssistantAnyPlan,
     type AssistantApplyResult,
@@ -96,6 +107,9 @@
   const RESTORE_POLL_MS = 1000;
   const RESTORE_POLL_LIMIT = 8;
   const EXPIRY_TICK_MS = 1000;
+  // The banner counts down locally; the grant is re-read this often so the server stays the clock.
+  const GRANT_SYNC_MS = 15000;
+  const DEFAULT_AUTONOMY_CAPS: AssistantAutonomyStatus = { enabled: true, max_minutes: 30, max_plans: 20, max_config_lines: 200, console_config: false };
 
   const buttonClass =
     'inline-flex items-center gap-1.5 rounded-md border border-gray-700 px-2 py-1 text-xs text-gray-300 hover:border-blue-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
@@ -139,6 +153,21 @@
   // What each card told the user last, for the card that is on screen when the answer comes.
   let reviewNotes: Record<string, { error: string; rechecked: boolean }> = {};
 
+  // Autonomous mode (#563): the live grant, how it ended, the opt-in dialog and the summary.
+  let grant: AutonomyGrant | null = null;
+  let grantEnded = false;
+  let stopping = false;
+  let dialogOpen = false;
+  let dialogBusy = false;
+  let dialogError = '';
+  let summaryOpen = false;
+  let summaryLoading = false;
+  let summaryError = '';
+  let summary: AutonomySummary | null = null;
+  let lastGrantId: string | null = null;
+  let grantTimer: ReturnType<typeof setInterval> | null = null;
+  let dialogReturnFocus: HTMLElement | null = null;
+
   let expiryTimer: ReturnType<typeof setInterval> | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let restorePolls = 0;
@@ -157,11 +186,189 @@
   // Every review tool needs an open lab: the labs index is read-only.
   $: allowedModes = labId ? modesFor(status) : (['observe'] as AssistantMode[]);
   $: if (!allowedModes.includes(mode)) mode = 'observe';
+  $: grantLive = !!grant && grant.state === 'active' && !grantEnded;
+  // The live session is this conversation's: only then is the mode, the intro and New conversation about it.
+  // A session elsewhere (another conversation or lab) keeps its banner and Stop, and names where it is on.
+  $: grantHere = grantLive && !!grant && grant.conversation_id === conversation?.id;
+  $: grantElsewhere = grantLive && grant && !grantHere ? describeGrantPlace(grant) : null;
+  $: if (mode === 'autonomous' && !grantHere && !dialogOpen) mode = fallbackMode();
+  $: autonomyCaps = status?.tools?.autonomy ?? DEFAULT_AUTONOMY_CAPS;
   $: blockedText = status && !status.can_send ? describeBlockedReason(status.blocked_reason) : '';
 
   /** The modes this user may pick: read-only unless the server lists more. */
   function modesFor(current: AssistantStatus | null): AssistantMode[] {
     return current?.tools?.enabled && current.tools.modes?.length ? current.tools.modes : ['observe'];
+  }
+
+  function fallbackMode(): AssistantMode {
+    return allowedModes.includes('review') ? 'review' : 'observe';
+  }
+
+  function describeGrantPlace(live: AutonomyGrant): string {
+    const path = live.lab.path;
+    const here = !!labId && path.replace(/^\/+/, '') === labId.replace(/^\/+/, '');
+    return here ? `another conversation of ${path}` : path;
+  }
+
+  function stopGrantSync() {
+    if (grantTimer !== null) clearInterval(grantTimer);
+    grantTimer = null;
+  }
+
+  /** Take a grant view from the server; a grant that is not active ends Autonomous mode. */
+  function adoptGrant(next: AutonomyGrant | null) {
+    grant = next;
+    if (!next) return;
+    lastGrantId = next.id;
+    if (next.state === 'active') {
+      grantEnded = false;
+      if (grantTimer === null) grantTimer = setInterval(() => void syncGrant(), GRANT_SYNC_MS);
+    } else {
+      endAutonomy();
+    }
+  }
+
+  /**
+   * The user's live session as the status reports it (#563): its banner and Stop are shown whatever this
+   * panel holds, also in another tab or after a reload. A session for this lab brings its conversation back
+   * when the page has none.
+   */
+  function adoptOwnGrant(own: AutonomyGrant | null) {
+    if (!own || own.state !== 'active' || (grantLive && grant?.id === own.id)) return;
+    adoptGrant(own);
+    const forThisLab = !!labId && own.lab.path.replace(/^\/+/, '') === labId.replace(/^\/+/, '');
+    if (forThisLab && !readStoredConversation(window.sessionStorage, labId)) {
+      storeConversation(window.sessionStorage, labId, own.conversation_id);
+    }
+  }
+
+  /** Read the open summary again (a plan changed, or the session ended), without a loading state. */
+  async function refreshSummary() {
+    const id = grant?.id ?? lastGrantId;
+    if (!summaryOpen || !id || summaryLoading) return;
+    try {
+      const loaded = await loadAutonomySummary(id);
+      if (!destroyed && summaryOpen) summary = loaded;
+    } catch {
+      // The open summary keeps what it showed; "Changes so far" loads it again.
+    }
+  }
+
+  function endAutonomy() {
+    grantEnded = true;
+    stopGrantSync();
+    void refreshSummary();
+    if (mode === 'autonomous') mode = fallbackMode();
+  }
+
+  /** Read the grant again: the server's answer decides, a 404 means the server lost it. */
+  async function syncGrant() {
+    const id = grant?.id ?? lastGrantId;
+    if (!id || destroyed || grantEnded) return;
+    try {
+      const fresh = await loadAutonomyGrant(id);
+      if (!destroyed) adoptGrant(fresh);
+    } catch (failure) {
+      if (destroyed) return;
+      if ((failure as { statusCode?: number }).statusCode === 404) {
+        grant = null;
+        endAutonomy();
+      }
+    }
+  }
+
+  async function stopGrant() {
+    if (!grant || stopping) return;
+    stopping = true;
+    try {
+      const stopped = await stopAutonomy(grant.id);
+      if (!destroyed) adoptGrant(stopped);
+    } catch (failure) {
+      if (destroyed) return;
+      error = messageOf(failure, 'Could not stop Autonomous mode.');
+      // The grant may have ended anyway; read it back.
+      void syncGrant();
+    } finally {
+      if (!destroyed) stopping = false;
+    }
+  }
+
+  function chooseMode(option: AssistantMode) {
+    if (option === 'autonomous' && !grantHere) {
+      dialogReturnFocus = document.activeElement as HTMLElement | null;
+      dialogError = '';
+      dialogOpen = true;
+      return;
+    }
+    mode = option;
+  }
+
+  async function closeDialog() {
+    dialogOpen = false;
+    dialogBusy = false;
+    dialogError = '';
+    if (mode === 'autonomous' && !grantHere) mode = fallbackMode();
+    await tick();
+    dialogReturnFocus?.focus();
+  }
+
+  async function confirmGrant(values: { minutes: number; max_plans: number; max_config_lines?: number }) {
+    if (!labId || dialogBusy) return;
+    dialogBusy = true;
+    dialogError = '';
+    try {
+      const created = await createAutonomyGrant({
+        lab: labId,
+        conversation_id: conversation?.id ?? readStoredConversation(window.sessionStorage, labId),
+        ...values
+      });
+      if (destroyed) return;
+      if (!conversation) {
+        conversation = {
+          id: created.conversation_id, target: { kind: 'none' }, messages: [], plan: null, active_turn_id: null,
+          turns_used: 0, max_turns: status?.limits.max_turns_per_conversation ?? 0, usage: usage as AssistantUsage, limits: status!.limits
+        };
+      }
+      storeConversation(window.sessionStorage, labId, created.conversation_id);
+      summary = null;
+      summaryOpen = false;
+      adoptGrant(created.grant);
+      mode = 'autonomous';
+      dialogOpen = false;
+      await tick();
+      inputElement?.focus();
+    } catch (failure) {
+      if (destroyed) return;
+      const reason = (failure as { reason?: string }).reason;
+      if (reason === 'invalid_request') {
+        dialogError = messageOf(failure, 'Autonomous mode could not be turned on.');
+      } else {
+        // Refused (not allowed, already active, lab gone): back to Review with the server's words.
+        await closeDialog();
+        error = messageOf(failure, 'Autonomous mode could not be turned on.');
+        void loadStatus();
+      }
+    } finally {
+      if (!destroyed) dialogBusy = false;
+    }
+  }
+
+  async function openSummary() {
+    const id = grant?.id ?? lastGrantId;
+    if (!id) return;
+    summaryOpen = true;
+    summaryLoading = true;
+    summaryError = '';
+    try {
+      const loaded = await loadAutonomySummary(id);
+      if (!destroyed) summary = loaded;
+    } catch (failure) {
+      if (!destroyed) summaryError = (failure as { statusCode?: number }).statusCode === 404
+        ? 'The summary is no longer available.'
+        : messageOf(failure, 'Could not load the summary.');
+    } finally {
+      if (!destroyed) summaryLoading = false;
+    }
   }
 
   function messageOf(failure: unknown, fallback: string): string {
@@ -195,6 +402,7 @@
       status = await loadLabAssistantStatus(labId);
       usage = status.usage;
       statusError = '';
+      adoptOwnGrant(status.autonomy_grant ?? null);
     } catch (failure) {
       if (destroyed) return;
       statusError = messageOf(failure, 'Could not reach the lab assistant.');
@@ -239,6 +447,9 @@
     messages = data.messages;
     usage = data.usage ?? usage;
     for (const entry of data.plans ?? []) keepReviewPlan(entry);
+    // An ended session of this conversation never hides another live one (its banner holds the Stop).
+    const otherLive = grantLive && !!grant && grant.id !== data.autonomy?.id;
+    if (data.autonomy && !(otherLive && data.autonomy.state !== 'active')) adoptGrant(data.autonomy);
     if (data.plan && (!plan || plan.id !== data.plan.id || plan.status !== data.plan.status)) {
       adoptPlan(data.plan);
     } else if (!data.plan && plan && plan.status === 'proposed') {
@@ -273,6 +484,15 @@
       if (request.signal.aborted || destroyed) return;
       adoptConversation(data);
       mode = usableMode(data.mode, modesFor(status));
+      if (mode === 'autonomous') {
+        if (data.autonomy?.state === 'active') grantEnded = false;
+        else if (grantLive && grant && grant.conversation_id !== data.id) mode = fallbackMode();
+        else {
+          // No live grant (ended, or lost with a restart): show it and fall back to Review.
+          if (!data.autonomy) grant = null;
+          endAutonomy();
+        }
+      }
       if (data.active_turn_id) follow(data.active_turn_id);
     } catch {
       if (!request.signal.aborted) storeConversation(window.sessionStorage, labId, null);
@@ -320,12 +540,15 @@
         // A request for approval is decided under its step; only a proposal takes the plan section.
         // A plan event is the plan as created (the server replays them to a panel that reopens):
         // it must not undo what happened to the plan since.
-        if (isReviewPlan(stored)) {
+        // A proposal Autonomous mode already applied is a step's outcome, not a plan to review (#563).
+        if (isReviewPlan(stored) || stored.applied_by === 'autonomy') {
           if (!reviewPlans[stored.id]) keepReviewPlan(stored);
+          if (grantLive) void syncGrant();
         } else {
           adoptPlan(stored as AssistantPlan);
           void focusPlan();
         }
+        void refreshSummary();
         break;
       }
       case 'design_error': {
@@ -350,12 +573,18 @@
         if (notice && !REPLY_NOTICE_REASONS.includes(notice.reason) && !notices.some((entry) => entry.reason === notice.reason && entry.message === notice.message)) {
           notices = [...notices, notice];
         }
+        // Autonomous mode stopped applying changes in this answer (#563): the session may have ended.
+        if (notice && grantLive && isAutonomyHaltReason(notice.reason)) void syncGrant();
         break;
       }
       case 'usage':
         if (data && typeof data === 'object' && 'today' in data) usage = (data as { today: AssistantUsage }).today;
         break;
+      case 'autonomy_summary':
+        void syncGrant();
+        break;
       case 'done':
+        if (grantLive) void syncGrant();
         if (turn) {
           adoptTurn({ ...turn, steps, status: (data as { status: AssistantTurn['status'] }).status,
             reason: (data as { reason?: string }).reason ?? null, message: (data as { message?: string }).message ?? null });
@@ -414,6 +643,10 @@
 
   async function send() {
     if (!canSend || !status) return;
+    if (mode === 'autonomous' && !grantHere) {
+      chooseMode('autonomous');
+      return;
+    }
     const text = draft.trim();
     sending = true;
     error = '';
@@ -444,6 +677,10 @@
     } catch (failure) {
       if (destroyed) return;
       error = messageOf(failure, 'The request could not be sent.');
+      if ((failure as { reason?: string }).reason === 'autonomy_grant_required') {
+        // The server has no live grant for this conversation (it restarted, or it ended).
+        void syncGrant();
+      }
       if ((failure as { reason?: string }).reason === 'mode_not_allowed') {
         // The role list changed under us: fall back to read-only and show what is allowed now.
         mode = 'observe';
@@ -613,8 +850,19 @@
   }
 
   function startOver() {
+    // A live Autonomous session belongs to this conversation: leaving it would hide its banner and Stop.
+    if (grantHere) return;
     conversation = null;
     mode = 'observe';
+    if (!grantLive) {
+      // A live session elsewhere keeps its banner and Stop; an ended one goes with the conversation.
+      grant = null;
+      grantEnded = false;
+      lastGrantId = null;
+      summary = null;
+      summaryOpen = false;
+      stopGrantSync();
+    }
     reviewPlans = {};
     applyingIds = {};
     reviewNotes = {};
@@ -654,6 +902,7 @@
     destroyed = true;
     stopFollowing();
     stopExpiryTicker();
+    stopGrantSync();
     if (pollTimer !== null) clearTimeout(pollTimer);
     restoreRequest?.abort();
   });
@@ -683,7 +932,7 @@
                 class={`rounded-full px-2.5 py-0.5 text-[10px] font-medium focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400 disabled:cursor-not-allowed disabled:opacity-60 ${
                   mode === option ? 'bg-[var(--primary-action)] text-white' : 'text-gray-300 hover:text-white'
                 }`}
-                on:click={() => (mode = option)}
+                on:click={() => chooseMode(option)}
                 data-testid={`assistant-mode-${option}`}
               >{MODE_LABELS[option]}</button>
             {/each}
@@ -711,6 +960,19 @@
       <X class="h-4 w-4" aria-hidden="true" />
     </button>
   </header>
+
+  {#if grantLive || grantEnded}
+    <AutonomyBanner
+      {grant}
+      elsewhere={grantElsewhere}
+      ended={grantEnded}
+      {stopping}
+      onStop={stopGrant}
+      onSummary={openSummary}
+      onExpired={() => void syncGrant()}
+      onDismissEnded={() => { grantEnded = false; grant = null; }}
+    />
+  {/if}
 
   {#if statusError}
     <div class="px-3 py-3">
@@ -743,9 +1005,15 @@
       data-testid="assistant-log"
     >
       {#if !messages.length}
-        <p class="text-xs text-gray-400" data-testid="assistant-intro">
-          Describe the lab you need. The assistant proposes a design; you review every node, network and link before anything is created.
-        </p>
+        {#if mode === 'autonomous' && grantHere}
+          <p class="text-xs text-gray-400" data-testid="assistant-intro">
+            Ask for changes to this lab. In Autonomous mode they are applied without asking, within this session's time and change limits. Removing or wiping nodes, external networks, new labs and console configuration still wait for your confirmation.
+          </p>
+        {:else}
+          <p class="text-xs text-gray-400" data-testid="assistant-intro">
+            Describe the lab you need. The assistant proposes a design; you review every node, network and link before anything is created.
+          </p>
+        {/if}
       {/if}
       {#each messages as message, index (message.id)}
         <div class={`flex flex-col ${message.role === 'user' ? 'items-end' : 'items-start'}`} data-testid="assistant-message" data-role={message.role}>
@@ -817,6 +1085,10 @@
         <p role="alert" class="text-xs text-red-300" data-testid="assistant-error">{error}</p>
       {/if}
     </div>
+
+    {#if summaryOpen}
+      <AutonomySummaryPanel {summary} loading={summaryLoading} error={summaryError} onClose={() => (summaryOpen = false)} />
+    {/if}
 
     {#if plan}
       <section
@@ -930,7 +1202,9 @@
         bind:value={draft}
         rows="3"
         maxlength={status.limits.max_request_chars}
-        placeholder={status.can_send || running ? 'Describe the lab you need…' : describeBlockedReason(status.blocked_reason)}
+        placeholder={status.can_send || running
+          ? (mode === 'autonomous' && grantHere ? 'Ask for a change to this lab…' : 'Describe the lab you need…')
+          : describeBlockedReason(status.blocked_reason)}
         disabled={!status.can_send && !running}
         class="w-full resize-none rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5 text-xs text-gray-100 outline-none focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
         data-testid="assistant-input"
@@ -939,7 +1213,11 @@
         <span class="text-[10px] text-gray-500" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
         <div class="flex gap-2">
           {#if conversation && !running && !applied}
-            <button type="button" class={buttonClass} on:click={startOver} data-testid="assistant-new">New conversation</button>
+            {#if grantHere}
+              <span class="self-center text-[10px] text-amber-200" id="assistant-new-blocked" data-testid="assistant-new-blocked">Stop Autonomous mode first</span>
+            {/if}
+            <button type="button" class={buttonClass} on:click={startOver} disabled={grantHere}
+              aria-describedby={grantHere ? 'assistant-new-blocked' : undefined} data-testid="assistant-new">New conversation</button>
           {/if}
           {#if running}
             <button type="button" class="inline-flex items-center gap-1.5 rounded-md border border-red-500/60 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-100 hover:bg-red-500/25 disabled:opacity-40"
@@ -955,3 +1233,15 @@
     </form>
   {/if}
 </section>
+
+{#if dialogOpen && labId}
+  <AutonomyDialog
+    labName={labName}
+    labPath={labId}
+    caps={autonomyCaps}
+    busy={dialogBusy}
+    error={dialogError}
+    onCancel={closeDialog}
+    onConfirm={confirmGrant}
+  />
+{/if}
