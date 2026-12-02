@@ -42,7 +42,7 @@ from tests.test_lab_assistant_review import plan_updates, rewrite, saved
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
 from tests.test_console_config import config_env, shipped_profiles  # noqa: F401 - fixtures
 from tests.test_lab_console_commands import ADMIN, cmd_env, make_env  # noqa: F401 - fixtures
-from tests.test_console_snippets import NODE_ID
+from tests.test_console_snippets import NODE_ID, until
 
 pytestmark = pytest.mark.asyncio
 
@@ -352,10 +352,7 @@ async def test_a_concurrent_apply_is_busy(client, console):
     plan, _ = await plan_of(client, console)
     console.engine.gate = asyncio.Event()
     first = asyncio.create_task(apply(client, plan["id"]))
-    for _ in range(100):
-        await asyncio.sleep(0)
-        if console.engine.calls:
-            break
+    assert await until(lambda: console.engine.calls), "the first apply never reached the engine within 5 s"
     busy = await apply(client, plan["id"])
     assert busy.status_code == 409 and busy.json()["reason"] == "busy"
     console.engine.gate.set()
@@ -738,10 +735,7 @@ async def _turn_paused_after(client, service, *, first_call, reply, message="Con
     service.script.steps[:] = [use(first_call), wait_then_answer]
     response = await client.post(f"{BASE}/turns", json={"message": message, "lab": LAB, "mode": "review"})
     turn_id = response.json()["data"]["id"]
-    for _ in range(200):
-        await asyncio.sleep(0)
-        if service._turns[turn_id].plan_ids:
-            break
+    assert await until(lambda: service._turns[turn_id].plan_ids), "the turn never stored its plan within 5 s"
     return turn_id, gate
 
 

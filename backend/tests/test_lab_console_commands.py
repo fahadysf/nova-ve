@@ -1254,7 +1254,7 @@ async def test_a_second_run_of_the_same_user_is_refused_before_anything_is_typed
     env.fake.pause["show vrrp"] = 0.8
 
     first = asyncio.create_task(env.run(["show vrrp"]))
-    await asyncio.sleep(0)  # the first run claimed its slot and is attaching
+    assert await until(lambda: ADMIN.username in env.service._busy), "the first run never claimed its slot"
     with pytest.raises(lcc.ConsoleCommandError) as refused:
         await env.run(["show vrrp"])
 

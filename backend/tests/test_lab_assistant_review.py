@@ -35,6 +35,7 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     who,
 )
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
+from tests.test_console_snippets import until
 
 pytestmark = pytest.mark.asyncio
 
@@ -491,10 +492,7 @@ async def test_a_concurrent_apply_is_busy(client, review_service, lifecycle):
     start, _ = await plan_of(client, review_service, "start_nodes", node_ids=[1])
     lifecycle.state["gate"] = asyncio.Event()
     first = asyncio.create_task(apply(client, start["id"]))
-    for _ in range(50):
-        await asyncio.sleep(0)
-        if lifecycle.calls:
-            break
+    assert await until(lambda: lifecycle.calls), "the first apply never reached the lifecycle within 5 s"
     second = await apply(client, start["id"])
     assert second.status_code == 409 and second.json()["reason"] == "busy"
     discard = await client.delete(f"{BASE}/plans/{start['id']}")
@@ -601,10 +599,7 @@ async def test_a_lab_changed_while_the_node_stopped_is_not_removed(client, revie
     monkeypatch.setattr(labs_router, "delete_node", delete_node)
     lifecycle.state["gate"] = asyncio.Event()
     pending = asyncio.create_task(apply(client, remove["id"], {"confirm": True}))
-    for _ in range(100):
-        await asyncio.sleep(0)
-        if lifecycle.calls:
-            break
+    assert await until(lambda: lifecycle.calls), "the apply never reached the lifecycle within 5 s"
     rewrite(labs, bump_revision)
     lifecycle.state["gate"].set()
     response = await pending
@@ -769,10 +764,7 @@ async def test_an_apply_whose_request_goes_away_still_finishes_once(client, revi
     start, snapshot = await plan_of(client, service, "start_nodes", node_ids=[1])
     lifecycle.state["gate"] = asyncio.Event()
     request = asyncio.create_task(service.apply_plan(ALICE, start["id"], request=None, db=None))
-    for _ in range(100):
-        await asyncio.sleep(0)
-        if lifecycle.calls:
-            break
+    assert await until(lambda: lifecycle.calls), "the apply never reached the lifecycle within 5 s"
     request.cancel()
     with pytest.raises(asyncio.CancelledError):
         await request
@@ -781,10 +773,7 @@ async def test_an_apply_whose_request_goes_away_still_finishes_once(client, revi
     assert busy.status_code == 409 and busy.json()["reason"] == "busy"
 
     lifecycle.state["gate"].set()
-    for _ in range(100):
-        await asyncio.sleep(0)
-        if service._plans[start["id"]].status == "applied":
-            break
+    assert await until(lambda: service._plans[start["id"]].status == "applied"), "the detached apply never finished within 5 s"
     assert service._plans[start["id"]].status == "applied"
     replay = await apply(client, start["id"])
     assert replay.status_code == 200 and replay.json()["data"]["replayed"] is True
