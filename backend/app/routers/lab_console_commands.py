@@ -323,7 +323,7 @@ async def run_console_commands(
         return _failure(500, "Unexpected error; see the server log.")
     view = CommandRunView(**dataclasses.asdict(result))
     return CommandRunResponse(
-        message="Commands ran." if view.status == "success" else f"The commands did not finish ({view.reason or view.status}).",
+        message="Commands ran." if view.status in ("success", "succeeded") else f"The commands did not finish ({view.reason or view.status}).",
         data=view,
     )
 

@@ -74,6 +74,9 @@ READ_SCOPES = frozenset({"labs:read", "admin"})
 
 # Model calls per turn, the final answer included.
 MAX_MODEL_CALLS = 12
+# A busy or failing model endpoint (#574): retries per call and their backoff in seconds.
+PROVIDER_RETRIES = 2
+PROVIDER_RETRY_DELAYS = (2.0, 5.0)
 # One model call, and the turn as a whole (local models can be slow).
 MODEL_CALL_TIMEOUT_SECONDS = 240.0
 TOOL_TURN_TIMEOUT_SECONDS = 480.0
@@ -647,6 +650,35 @@ class AgentLoop:
     async def _model_call(
         self, messages: list[dict], tools: list[model.ToolSpec], tool_choice: str = "auto", *, final: bool = False,
     ) -> model.ToolCompletion:
+        """One model call, retried when the endpoint is busy or fails on its side (#574).
+
+        A busy (429, overloaded) or 5xx answer is tried again up to
+        ``PROVIDER_RETRIES`` times after a short backoff, while the turn has
+        time for it. Every attempt reserves and settles usage on its own; a
+        refused 429 costs nothing.
+        """
+        # One logical call, however many attempts: the first-call probe for
+        # endpoints without tool support keys on this count.
+        self.attempts += 1
+        for attempt in range(PROVIDER_RETRIES + 1):
+            try:
+                return await self._model_call_once(messages, tools, tool_choice, final=final)
+            except model.ProviderError as exc:
+                transient = exc.reason in ("provider_busy", "provider_unreachable") or (
+                    exc.reason == "provider_error" and exc.status is not None and exc.status >= 500
+                )
+                delay = PROVIDER_RETRY_DELAYS[min(attempt, len(PROVIDER_RETRY_DELAYS) - 1)]
+                if (
+                    not transient or attempt == PROVIDER_RETRIES or self.model_calls >= MAX_MODEL_CALLS
+                    or self.deadline - time.monotonic() < delay + 5
+                ):
+                    raise
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _model_call_once(
+        self, messages: list[dict], tools: list[model.ToolSpec], tool_choice: str = "auto", *, final: bool = False,
+    ) -> model.ToolCompletion:
         svc, turn = self.service, self.turn
         remaining = self.deadline - time.monotonic()
         if final:
@@ -665,7 +697,6 @@ class AgentLoop:
         completion = None
         rejected = False
         received_before = turn.received_chars
-        self.attempts += 1
         self.model_calls += 1
         try:
             completion = await asyncio.wait_for(
@@ -678,9 +709,10 @@ class AgentLoop:
         except model.ProviderError as exc:
             completion = exc.completion
             # A request the endpoint refused outright, before it produced anything, costs nothing.
-            rejected = (
-                completion is None and exc.status is not None and 400 <= exc.status < 500
-                and turn.received_chars == received_before
+            rejected = completion is None and turn.received_chars == received_before and (
+                (exc.status is not None and 400 <= exc.status < 500)
+                # Never reached the endpoint: nothing was processed, so nothing is charged.
+                or exc.reason == "provider_unreachable"
             )
             raise
         except (asyncio.TimeoutError, TimeoutError):
@@ -1198,6 +1230,9 @@ class AgentLoop:
                     ) from None
                 if exc.reason == "output_limit" and self.tool_calls > 0:
                     break
+                if self.tool_calls > 0:
+                    # Work was done: end with what was gathered rather than nothing.
+                    raise StopEarly(exc.reason, exc.message, "the model endpoint stopped answering") from None
                 raise
             if not completion.tool_calls:
                 if completion.text.strip():
