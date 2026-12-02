@@ -282,8 +282,14 @@ async def test_a_turn_reads_the_lab_with_tools_and_answers(client, make_service,
     service.script.steps.append(followup)
     await run_turn(client, service, "And R2?", conversation_id=turn["conversation_id"])
     history = service.script.calls[-1]["messages"]
-    assert any("get_node R1 -> ok" in message["content"] for message in history if message["role"] == "assistant")
-    assert "untrusted_data" not in json.dumps([m for m in history if m["role"] != "system"])
+    # The note is data in the user message that follows the answer, never text of an assistant message (#581).
+    assert not any("Tools used" in message["content"] for message in history if message["role"] == "assistant")
+    assert not any("get_node R1" in message["content"] for message in history if message["role"] == "assistant")
+    followed = [message for message in history[1:] if message["role"] == "user"]
+    assert agent.TOOLS_USED_INTRO in followed[-1]["content"] and "get_node R1 -> ok" in followed[-1]["content"]
+    # No raw tool result reaches the history: only the compact note, fenced as data.
+    assert '"name": "R1"' not in json.dumps([m for m in history if m["role"] != "system"])
+    assert [message["role"] for message in history[1:]] == ["user", "assistant", "user"]
 
 
 async def test_loose_references_to_the_open_lab_resolve_to_its_path(client, make_service):

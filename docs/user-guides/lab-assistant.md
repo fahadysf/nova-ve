@@ -67,6 +67,15 @@ A running node accepts a change to CPU, RAM or start delay, and it takes effect 
 
 The assistant is told how each request ended, so its next answer can build on it. It is told not to claim that a change was made before you approve it.
 
+### When a reply says a request exists
+
+Only an approval card means a change request (or, in Observe mode, a proposal) exists. A model can still write as if one was made. The server therefore adds a line under a reply when the reply mentions requests, proposals or approval and that answer created no request or proposal:
+
+- **No change request was created by this reply.** When requests from earlier answers still wait, it reads **No new change request was created by this reply. N earlier requests still wait for your approval.** The line is a fact about the answer, taken from the server's own records. It appears whenever a reply talks about requests or approval without having created one, so it can also appear on an explanation, a design answer or a status update. The card is the proof: a request that was made has an approval card under its step.
+- **This answer names a request ID that is not one of this conversation's requests.** This is a warning. It appears when a reply gives an ID after "plan" or "request" that this conversation never made and that you did not write yourself. Other IDs, such as operation or console run IDs, are not checked. It appears even on an answer that did create a request.
+
+The lines stay with the reply when you reopen the conversation, and the assistant never reads them back as its own words. The check reads English wording about requests and approval; it does not judge a reply that claims an action was done directly, and it can miss other wordings (tracked in #585). Answers that stopped early, and answers from a model without tool calling, get no line.
+
 Your administrator chooses which roles may use Review. If your role may not, the panel shows the **Read-only** label instead of the selector.
 
 ### Console configuration

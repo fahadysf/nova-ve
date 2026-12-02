@@ -117,6 +117,8 @@ export type AssistantMessage = {
   text: string;
   at: string | null;
   design_error?: AssistantDesignError[];
+  /** Server-written lines about this reply (#581): ``no_request_created`` is a plain fact, ``unverified_claim`` a warning. */
+  notices?: AssistantNotice[];
   /** What the assistant did for this reply, compact (no raw details). */
   steps?: AssistantStep[];
 };
@@ -908,6 +910,21 @@ export function noticeFromEvent(data: unknown): AssistantNotice | null {
   if (!notice || typeof notice.message !== 'string' || !notice.message) return null;
   return { reason: typeof notice.reason === 'string' ? notice.reason : '', message: notice.message };
 }
+
+/** A reply's text without the lines the server appended to it: the panel shows them apart from the reply. */
+export function replyText(message: Pick<AssistantMessage, 'text' | 'notices'>): string {
+  let text = message.text;
+  for (const notice of [...(message.notices ?? [])].reverse()) {
+    if (text.endsWith(notice.message)) text = text.slice(0, text.length - notice.message.length).trimEnd();
+  }
+  return text;
+}
+
+/** The notice reason of the plain line under a reply that created no change request. */
+export const NO_REQUEST_REASON = 'no_request_created';
+
+/** Notice reasons that belong to one reply: its message event carries them, so the panel does not list them again. */
+export const REPLY_NOTICE_REASONS = [NO_REQUEST_REASON, 'unverified_claim'];
 
 /** The words that carry a step's outcome, so colour is never the only signal. */
 export const STEP_STATUS_TEXT: Record<AssistantStepStatus | 'interrupted', string> = {

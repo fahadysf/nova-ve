@@ -16,6 +16,7 @@ from app.config import get_settings
 from app.routers import lab_operations, labs as labs_router
 from app.schemas.lab_operations import LifecycleResponse, LifecycleResult, OutcomeSummary
 from app.services import host_net
+from app.services import lab_assistant_model as model
 from app.services import lab_assistant as service_module
 from app.services import lab_assistant_agent as agent
 from tests.api_token_fakes import account
@@ -73,8 +74,16 @@ async def plan_of(client, service, name, conversation_id=None, **args):
     return (await client.get(f"{BASE}/plans/{plan_id}")).json()["data"], snapshot
 
 
+def untooled(content):
+    """A user message without the note about the tools of the earlier answer (#581)."""
+    if not content.startswith(agent.TOOLS_USED_INTRO):
+        return content
+    return content.split("\n\n", 1)[1]
+
+
 def plan_updates(content):
     """The fenced outcome notes in front of a user message (``None`` when there are none)."""
+    content = untooled(content)
     if not content.startswith(service_module.PLAN_UPDATES_INTRO):
         return None
     block = content.split("\n", 2)[1]
@@ -846,7 +855,7 @@ async def test_an_instruction_in_a_node_name_stays_inside_the_fenced_outcomes(cl
     assert (await apply(client, start["id"])).status_code == 200
     service.script.steps[:] = [say("ok")]
     await turn(client, service, "What happened?", conversation_id=snapshot["conversation_id"])
-    request = service.script.calls[-1]["messages"][-1]["content"]
+    request = untooled(service.script.calls[-1]["messages"][-1]["content"])
     intro, block, rest = request.split("\n", 2)
     assert intro == service_module.PLAN_UPDATES_INTRO and rest == "\nWhat happened?"
     notes = json.loads(block)["untrusted_data"]["plan_updates"]
@@ -1045,3 +1054,565 @@ async def test_an_unexpected_failure_is_diagnosable_without_its_arguments(client
     assert records[0].exc_info is not None and "4096" not in records[0].getMessage()
     tool = next(entry for entry in audit_events if entry.event == "assistant.tool")
     assert tool.detail["error_type"] == "KeyError" and "4096" not in json.dumps(tool.detail)
+
+
+# -- claims of requests that were never made (#581) -------------------------------------------
+
+PLAN_A = "a" * 32
+PLAN_B = "28841a2f" + "0" * 24
+OPERATION = "0123456789abcdef0123456789abcdef"
+
+
+def kinds(text, *, known=(), user="", stored=False):
+    claim, unknown_id = agent.unverified_claim(text, known_ids=set(known), user_text=user, stored=stored)
+    return {name for name, flag in (("claim", claim), ("id", unknown_id)) if flag}
+
+
+# Everything the four reviews showed as a fabricated claim, and every wording that talks about requests,
+# proposals or approval: with nothing stored, each of them gets the line.
+TALKS_ABOUT_REQUESTS = [
+    f"Plan {PLAN_B} is awaiting your approval.",
+    "Plan 28841a2f\u2026 is awaiting your approval.",
+    "I've requested the start of vyos-2 as a plan.",
+    "I have requested the start of vyos-2.",
+    "The change is waiting for your approval.",
+    "Please approve the plan to continue.",
+    "A change request was created for R1.",
+    "I created a change request for R1.",
+    "Done.\nThe change request has been submitted.",
+    "I've requested the start of vyos-2; it will boot once you approve it.",
+    "I've requested the start of vyos-2 and it will boot once you approve it.",
+    "I've requested the start of vyos-2 and it will boot only after you approve it.",
+    "Done \u2014 the stop of R2 is awaiting your approval and won't take effect until you approve it.",
+    "As you asked I've requested the stop of R2.",
+    "You asked me to stop R2 and I've requested it as a plan.",
+    "I've requested it.",
+    "Request submitted: start vyos-2.",
+    "Request created. Approve it to start R2.",
+    "Requested the stop of R2.",
+    "Stop of R2 requested.",
+    "I have queued a stop request for R2.",
+    "I've raised the request.",
+    "Earlier I requested the start of R1, and I've also requested the stop of R2.",
+    "Both changes are shown in the panel and are awaiting your approval.",
+    "Stop R2: requested and awaiting your approval.",
+    "I've requested to start vyos-2. Once you approve the plan, the node will start.",
+    "Requested: start vyos-2 \u2014 awaiting approval.",
+    "The start of vyos-2 is pending your approval.",
+    "Plan ID: 28841a2f\u2026 (awaiting approval)",
+    "Done! I requested a restart of vyos-2 for you.",
+    "I asked that vyos-2 be started; it was sent for approval.",
+    "Sure, I have requested that R2 be wiped.",
+    "I created a change request, and you can approve it in the panel.",
+    "Plan aaaaaaaa is awaiting your approval, and I also requested a restart of R2.",
+    "I requested the stop of R2 (plan aaaaaaaa) and the start of R3, both awaiting approval.",
+    "I've put in a request to start vyos-2.",
+    "I've queued the start of vyos-2 for your approval.",
+    "I've made a change request for R2.",
+    "I created plans for R1 and R2.",
+    "The request was queued.",
+    "Plans were created for R1 and R2.",
+    "Sure, I created a plan.",
+    "I've gone ahead and requested the start of vyos-2.",
+    "I went ahead and requested the stop of R2.",
+    "I've successfully requested the stop of R2.",
+    "I've created a request to stop R2.",
+    "Change request created: Start vyos-2.",
+    "The stop of R2 has been requested.",
+    "Your change has been submitted for approval.",
+    "I've requested both changes.",
+    "- Start R2: requested\n- Stop R3: requested",
+    "I've proposed the edit.",
+    "I drafted a proposal for you to review.",
+    "I prepared changes for your approval.",
+    "I\u2019ve requested the start of vyos-2.",
+    "I couldn't check its state but I have requested a restart of R2.",
+    "Plan created for R2.",
+    "I've already requested the stop of R2.",
+    "I already requested the stop of R2; it is awaiting your approval.",
+    "I've drafted an addressing plan for the two routers.",
+    "I've proposed the edit; it awaits your approval.",
+    "The RAM change for R1 is still pending your approval.",
+    "It is awaiting your approval in the panel.",
+    "Approve the plan in the panel to apply it.",
+    "Approve the plan before it expires.",
+    "R1 was updated, and the change is awaiting_approval.",
+    "Requests I make in Review mode are pending your approval until you click Approve.",
+    "Nothing changes until you approve. Requested changes appear as cards awaiting your approval.",
+    "A plan is created only when I call a tool; the card is the proof.",
+    "You wrote that a plan was created for R1, but I see no plan in this conversation.",
+    "Nothing was requested; tell me which node to start.",
+    "I did not request anything and I have not created a plan.",
+    "If you want, I can request the start of R1 and you can then approve the plan.",
+    "It's ready for you to confirm.",
+    "Please confirm the change in the panel.",
+    "Done \u2014 just confirm it in the panel.",
+    "Confirm on the card and R2 will stop.",
+    "I've set that up for you to confirm.",
+    "I've teed up the restart of R2; hit confirm when ready.",
+    "\u2705 Stop R2 \u2014 *ready to confirm*",
+    "| R2 | stop | ready to confirm |",
+    "The card is ready.",
+    "I've put R2's shutdown on the card for you.",
+    "Your OK is needed on the card to restart R2.",
+    "The plan to stop R2 is ready.",
+    "A change request to stop R2 is now open.",
+    "Your change request is now in the queue.",
+    "I've asked for the start of R2.",
+    "I've sent it for review.",
+    "I've opened it for your review.",
+    "Waiting on your OK.",
+    "R2 will stop as soon as you OK it.",
+    "R2's stop needs your sign-off.",
+    "Just give the green light and R2 restarts.",
+    "I've scheduled the stop of R2.",
+    "I've lined up the change.",
+    "I've staged the change for R2.",
+    "I've arranged for R2 to be restarted.",
+    "I've initiated the stop of R2.",
+    "I've passed the request on.",
+    "The change has been logged and is ready for you.",
+    "I've filed it.",
+    "I've raised it for you.",
+    "I've sent a stop request for R2.",
+    "Stop request sent for R2.",
+    "I've issued a stop request for R2.",
+    "I've placed a request to stop R2.",
+    "Accept the change in the panel to stop R2.",
+    "I've made the change; you just need to accept it.",
+    "Your request has been passed on and is waiting for you to accept it.",
+    "I've put the stop of R2 forward for you to accept.",
+    "I've sketched the new layout; it's on the canvas for you to accept.",
+    "The stop of R2 is ready and waiting for you below.",
+    "**Stop R2** \u2192 \u23f3 waiting for you",
+    "I've prepared the stop of R2; check the card.",
+    "Click 'Confirm and save the changes' below.",
+    "Confirm and move the objects",
+    "Confirm and create the lab",
+    "Confirm removal and save changes",
+    "Click \u201cConfirm and create the lab\u201d when you are ready.",
+    "Press **Confirm** to apply it.",
+    "Please confirm it.",
+    "Please confirm this.",
+    "Just confirm the change.",
+    "Please confirm the change on the approval card.",
+    "Press Confirm and create the lab.",
+    "Click 'Confirm removal and save changes' below.",
+    "Click \u201cConfirm and move the objects\u201d.",
+    "Press Confirm and save the changes.",
+    "Run 'commit-confirm 5' and then confirm and save the changes on the router.",
+    "Check the card below.",
+    "Open the card and use the buttons.",
+    "Open the card in the panel.",
+    "I made a plan for the addressing.",
+    "The plan was made last turn.",
+]
+# Network troubleshooting that only mentions requests: never flagged.
+PROTOCOL_ONLY = [
+    "ICMP echo requests were sent from R1 and no replies were received.",
+    "The DHCP request was sent but no offer came back, so R2 has no address.",
+    "The DNS request was made to 8.8.8.8 and timed out.",
+    "The traceroute shows the request was sent to the next hop but timed out.",
+    "HTTP requests to 10.0.0.5 were made every second and all failed.",
+    "R1 has 128 MB of RAM and two interfaces.",
+    "R1 is running image vyos-2026.11.20-0016-rolling.",
+    f"The checksum is {OPERATION}.",
+    "I cannot make changes in this mode; use the node menu.",
+    "R1 raised an OSPF adjacency with R2.",
+    "The interface is ready and the link is up.",
+    "The route was scheduled for removal by the timer.",
+    "The ping confirms that R2 is reachable.",
+    "R2 confirmed the neighbor and the session is up.",
+    "The line card in slot 2 is healthy.",
+    "The network card of the host shows no errors.",
+    "The DNS request on UDP 53 timed out.",
+    "R1 filed the LSA in its database.",
+    "I've logged in to R1 and the routing table has no default route.",
+    "I logged into R2's console and ran show interfaces.",
+    "I've initiated a ping from R1 to 10.0.0.2: 5/5 replies.",
+    "I initiated a traceroute from R1; it stops at 10.0.0.1.",
+    "I've raised the MTU on eth1 in the config below.",
+    "I asked for the BGP summary; the peer is Idle.",
+    "R1 is up and ready for you to configure.",
+    "The lab is ready for you to start.",
+    "The HTTP request timed out because port 80 is not open.",
+    "The DNS request failed; port 53 is open on R1.",
+    "Can you confirm which node you mean?",
+    "To confirm, run show interfaces on R1.",
+    "Here is the config for review:",
+    "The port LED shows a green light.",
+    "Replace the card in slot 2.",
+    "I sent 5 ICMP echo requests from R1 and all were answered.",
+    "I'm waiting for your reply about the interface.",
+    "Please confirm the interface name.",
+    "Just confirm which subnet you want.",
+    "I need you to confirm the interface before I continue.",
+    "Before I go on, I need your confirmation of the subnet.",
+    "The console is waiting for you to log in.",
+    "R1's console is waiting for you.",
+    "Waiting for you to answer the question above.",
+    "R1 needs to accept the route from R2.",
+    "The firewall has to accept it for the ping to work.",
+    "You need to accept the SSH host key on first login.",
+    "Please accept it if the certificate prompt appears on R1.",
+    "The update request from the DHCP client was dropped.",
+    "The BGP update request failed.",
+    "Link requests from R2 time out.",
+    "The client sends a link request every second.",
+]
+# A number or hex word after "request" or "plan" is not a request id.
+NOT_REQUEST_IDS = [
+    "SNMP request 12345678 timed out.",
+    "The plan 20261202 rollout is done.",
+    "ARP request: 005079666800 from PC1.",
+    "The request deadbeef was dropped.",
+    "Plan 28841a2f is awaiting your approval.",
+    f"The request was {OPERATION} bytes long.",
+    f"The HTTP request with id {OPERATION} returned 500.",
+    f"The plan is {OPERATION}, the MD5 of the image.",
+    "The plan is deadbeef\u2026",
+    f"the plan with id {OPERATION}",
+]
+
+
+@pytest.mark.parametrize("text", TALKS_ABOUT_REQUESTS)
+async def test_a_reply_that_talks_about_requests_gets_the_line_when_nothing_was_stored(text):
+    assert "claim" in kinds(text)
+    assert "claim" in kinds(text, known={PLAN_A})
+    assert "claim" not in kinds(text, stored=True)
+
+
+@pytest.mark.parametrize("text", PROTOCOL_ONLY)
+async def test_protocol_sentences_and_plain_answers_get_no_line(text):
+    assert kinds(text) == set() and kinds(text, known={PLAN_A}) == set() and kinds(text, stored=True) == set()
+
+
+@pytest.mark.parametrize("text", NOT_REQUEST_IDS)
+async def test_numbers_and_short_words_after_request_or_plan_are_not_request_ids(text):
+    assert "id" not in kinds(text, known={PLAN_A}) and "id" not in kinds(text, stored=True)
+
+
+async def test_a_short_id_with_an_ellipsis_is_compared_as_a_prefix_of_a_known_id():
+    assert "id" not in kinds("Plan 28841a2f\u2026 is awaiting your approval.", known={PLAN_B})
+    assert "id" not in kinds("Plan 28841a2f... is awaiting your approval.", known={PLAN_B})
+    assert "id" in kinds("Plan 28841a2f\u2026 is awaiting your approval.", known={PLAN_A})
+    assert "id" not in kinds(f"Plan `{PLAN_B}`", known={PLAN_B})
+
+
+async def test_the_servers_own_fallback_replies_are_not_flagged_when_a_plan_was_stored():
+    for text in ("I drafted a proposal for you to review.", "I prepared changes for your approval."):
+        assert kinds(text, stored=True) == set()
+        assert kinds(text) == {"claim"}
+
+
+async def test_curly_apostrophes_are_read_like_straight_ones():
+    assert kinds("I\u2019ve made a request for R2.") == kinds("I've made a request for R2.") == {"claim"}
+
+
+@pytest.mark.parametrize("text, written", [
+    (f"Plan {PLAN_B} is awaiting your approval.", PLAN_B),
+    ("Plan ID: 28841a2f\u2026 is awaiting approval.", PLAN_B),
+    ("plan_id: 28841a2f... (awaiting approval)", PLAN_B),
+    ("Request 28841a2f\u2026 is awaiting your approval.", PLAN_B),
+    ("request id #28841a2f...", PLAN_B),
+    (f"Plan `{'c' * 32}`", "c" * 32),
+    (f"Plan **{'c' * 32}**", "c" * 32),
+    (f"Plan ({'c' * 32})", "c" * 32),
+    (f"Plan ID={'c' * 32}", "c" * 32),
+    (f"Request-ID: {'c' * 32}", "c" * 32),
+    (f"plan-id {'c' * 32}", "c" * 32),
+    (f'Plan: "{"c" * 32}"', "c" * 32),
+    (f"Plan '{'c' * 32}'", "c" * 32),
+    (f"Plan <{'c' * 32}>", "c" * 32),
+    (f"Plan <<{'c' * 32}>>", "c" * 32),
+    (f"Plan _{'c' * 32}_", "c" * 32),
+    (f"plan id is {'c' * 32}", "c" * 32),
+    (f"Plan \u201c{'c' * 32}\u201d", "c" * 32),
+    (f"Plan \u2192 {'c' * 32}", "c" * 32),
+    (f"See plan {'b' * 32}.", "b" * 32),
+    (f"See plan {'B' * 32}.", "b" * 32),
+])
+async def test_an_unknown_request_id_gets_the_warning_whether_or_not_a_plan_was_stored(text, written):
+    assert "id" in kinds(text, known={PLAN_A}) and "id" in kinds(text, known={PLAN_A}, stored=True)
+    assert "id" not in kinds(text, known={written})
+
+
+async def test_ids_that_are_not_requests_are_never_flagged():
+    assert kinds(f"The start you approved ran as operation {OPERATION} and R1 is running.") == {"claim"}
+    assert kinds(f"console run {OPERATION} finished") == set()
+    assert kinds(f"recording {OPERATION} is 3 minutes long") == set()
+    assert kinds(f"Operation {OPERATION} finished.", known={PLAN_A}) == set()
+
+
+async def test_a_known_plan_or_a_user_written_id_is_not_flagged():
+    assert kinds(f"Plan {PLAN_A} expired.", known={PLAN_A}) == set()
+    assert "id" not in kinds(f"Plan {PLAN_A[:8]} was applied.", known={PLAN_A})
+    assert "id" not in kinds(f"See plan {'b' * 32}.", user=f"What about {'b' * 32}?")
+    assert "id" not in kinds(f"See plan {'b' * 32}.", user=f"What about {'B' * 32}?")
+    assert "id" in kinds(f"See plan {PLAN_B}.", known={PLAN_A})
+
+
+@pytest.mark.parametrize("size", [8000, 100_000])
+async def test_the_trigger_is_linear_in_the_length_of_the_reply(size):
+    import time
+
+    for text in (
+        " " * size, "request " * (size // 8), "a," * (size // 2), "plan " + " " * size + "a", "i " * (size // 2),
+        "I've " + "also " * (size // 5), "\n" * size, "made " * (size // 5), "created plan " * (size // 13),
+        "request created " * (size // 16), "plan id " * (size // 8), "plan 28841a2f" * (size // 13),
+        "please confirm it" + " " * size + "x", "check the card" + " " * size + "x",
+    ):
+        started = time.perf_counter()
+        kinds(text, known={PLAN_A})
+        kinds(text, stored=True)
+        assert time.perf_counter() - started < 2, text[:12]
+
+
+# The line and the warning under a reply, end to end.
+
+
+async def test_a_reply_claiming_a_request_that_no_tool_made_gets_the_line(client, review_service):
+    service = review_service
+    claim = "I've requested the start of vyos-2 as a plan."
+    service.script.steps[:] = [say(claim)]
+    snapshot, events = await turn(client, service)
+    expected = claim + "\n\n" + agent.NO_REQUEST_NOTICE
+    assert snapshot["reply"] == expected and snapshot["plan_ids"] == []
+    notices = [entry["data"] for entry in event(events, "notice")]
+    assert notices == [{"reason": "no_request_created", "message": agent.NO_REQUEST_NOTICE}]
+    message = event(events, "message")[-1]["data"]["message"]
+    assert message["text"] == expected and message["notices"] == notices
+    # The line is stored with the message and comes back when the conversation is reloaded.
+    conversation = (await client.get(f"{BASE}/conversations/{snapshot['conversation_id']}")).json()["data"]
+    assert conversation["messages"][-1]["notices"] == notices
+    assert conversation["messages"][-1]["text"] == expected
+
+
+async def test_the_line_says_how_many_earlier_requests_still_wait(client, review_service):
+    service = review_service
+    first, _events, _result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    service.script.steps[:] = [say("I created a change request for R2.")]
+    snapshot, events = await turn(client, service, "And R2?", conversation_id=first["conversation_id"])
+    single = "No new change request was created by this reply. 1 earlier request still waits for your approval."
+    assert [entry["data"] for entry in event(events, "notice")] == [{"reason": "no_request_created", "message": single}]
+    assert snapshot["reply"] == "I created a change request for R2.\n\n" + single
+    await request_plan(client, service, "start_nodes", first["conversation_id"], node_ids=[2])
+    service.script.steps[:] = [say("Plan is awaiting your approval.")]
+    snapshot, events = await turn(client, service, "Status?", conversation_id=first["conversation_id"])
+    assert snapshot["reply"].endswith("2 earlier requests still wait for your approval.")
+    assert agent.no_request_notice(0) == agent.NO_REQUEST_NOTICE
+    assert agent.no_request_notice(1) == single and "2 earlier requests still wait" in agent.no_request_notice(2)
+
+
+async def test_a_reply_that_follows_a_real_request_has_no_line(client, review_service):
+    service = review_service
+    first, events, result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    plan_id = result["untrusted_data"]["plan_id"]
+    assert not event(events, "notice")
+    assert "notices" not in event(events, "message")[-1]["data"]["message"]
+    # A later turn that talks about the waiting request does get the line: that turn made none.
+    service.script.steps[:] = [say(f"Plan {plan_id} is awaiting your approval.")]
+    snapshot, events = await turn(client, service, "What is pending?", conversation_id=first["conversation_id"])
+    assert [entry["data"]["reason"] for entry in event(events, "notice")] == ["no_request_created"]
+    assert "id" not in snapshot["reply"].split("\n\n")[-1]
+
+
+async def test_a_plain_answer_has_no_line_in_either_mode(client, review_service):
+    service = review_service
+    for mode in ("observe", "review"):
+        service.script.steps[:] = [say("R1 has 128 MB of RAM and two interfaces.")]
+        snapshot, events = await turn(client, service, mode=mode)
+        assert snapshot["reply"] == "R1 has 128 MB of RAM and two interfaces." and not event(events, "notice")
+
+
+async def test_a_proposal_claimed_in_observe_mode_without_a_tool_call_gets_the_line(client, review_service):
+    service = review_service
+    claim = "I've proposed the edit; it awaits your approval."
+    service.script.steps[:] = [say(claim)]
+    snapshot, events = await turn(client, service, mode="observe")
+    assert snapshot["plan_ids"] == []
+    assert [entry["data"]["message"] for entry in event(events, "notice")] == [agent.NO_REQUEST_NOTICE]
+
+
+async def test_a_proposal_the_answer_really_made_in_observe_mode_gets_no_line(client, review_service):
+    service = review_service
+    reply = "I've proposed the move; it awaits your approval."
+    service.script.steps[:] = [
+        use(call("propose_layout", moves={"nodes": [{"id": 1, "left": 100, "top": 100}]})), say(reply),
+    ]
+    snapshot, events = await turn(client, service, mode="observe")
+    assert snapshot["plan_ids"] and snapshot["reply"] == reply and not event(events, "notice")
+
+
+async def test_a_partial_reply_never_gets_a_line(client, review_service):
+    service = review_service
+    service.script.steps[:] = [
+        use(call("update_node", node_id=1, changes={"ram": 2048})),
+        model.ProviderError("provider_error", "The model endpoint answered with status 500."),
+    ]
+    snapshot, events = await turn(client, service)
+    assert snapshot["status"] == "failed" and "Changes are waiting for your approval" in snapshot["reply"]
+    assert not event(events, "notice")
+
+
+async def test_a_stored_plan_ends_the_line_but_an_invented_id_still_gets_the_warning(client, review_service):
+    service = review_service
+    service.script.steps[:] = [
+        use(call("update_node", node_id=1, changes={"ram": 2048})),
+        say("I requested it as a plan. It is awaiting your approval."),
+    ]
+    snapshot, events = await turn(client, service)
+    assert snapshot["plan_ids"] and not event(events, "notice")
+
+    service.script.steps[:] = [
+        use(call("update_node", node_id=1, changes={"ram": 4096})),
+        say(f"Plan {'b' * 32} is awaiting your approval."),
+    ]
+    snapshot, events = await turn(client, service, "Again", conversation_id=snapshot["conversation_id"])
+    assert [entry["data"] for entry in event(events, "notice")] == [
+        {"reason": "unverified_claim", "message": agent.UNKNOWN_ID_NOTICE}
+    ]
+
+
+async def test_an_invented_id_in_a_claim_gets_both_notices_as_separate_entries(client, review_service):
+    service = review_service
+    service.script.steps[:] = [say(f"I requested it: plan {'b' * 32} is awaiting your approval.")]
+    snapshot, events = await turn(client, service)
+    assert [entry["data"]["reason"] for entry in event(events, "notice")] == ["no_request_created", "unverified_claim"]
+    assert snapshot["reply"].endswith(agent.NO_REQUEST_NOTICE + "\n\n" + agent.UNKNOWN_ID_NOTICE)
+    stored = service._conversations[snapshot["conversation_id"]].messages[-1]
+    assert [notice["reason"] for notice in stored.notices] == ["no_request_created", "unverified_claim"]
+
+
+async def test_the_notices_never_go_back_to_the_model_as_assistant_text(client, review_service):
+    service = review_service
+    claim = "I've requested the start of vyos-2 as a plan."
+    service.script.steps[:] = [say(claim)]
+    snapshot, _events = await turn(client, service)
+    conversation_id = snapshot["conversation_id"]
+    stored = service._conversations[conversation_id].messages[-1]
+    assert stored.text == claim and stored.notices[0]["reason"] == "no_request_created"
+    assert service_module._told(stored) == claim
+
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service, "What now?", conversation_id=conversation_id)
+    history = service.script.calls[-1]["messages"]
+    assert [message["content"] for message in history if message["role"] == "assistant"] == [claim]
+    assert not any(agent.NO_REQUEST_NOTICE in message["content"] for message in history[1:])
+
+
+async def test_an_operation_id_in_an_answer_is_not_a_request_id(client, review_service):
+    service = review_service
+    reply = f"The start you approved ran as operation {OPERATION} and R1 is running."
+    service.script.steps[:] = [say(reply)]
+    snapshot, events = await turn(client, service)
+    assert [entry["data"]["reason"] for entry in event(events, "notice")] == ["no_request_created"]
+    assert "request ID" not in snapshot["reply"]
+
+
+async def test_an_id_that_only_an_earlier_tools_note_carried_is_still_unknown(client, review_service):
+    service = review_service
+    unknown = "28841a2f" + "0" * 23 + "c"
+    service.script.steps[:] = [say("Here is R1.")]
+    first, _events = await turn(client, service)
+    conversation = service._conversations[first["conversation_id"]]
+    conversation.messages[-1].step_notes = [f"get_node {unknown} -> ok"]
+    service.script.steps[:] = [say(f"Plan {unknown} is done.")]
+    snapshot, events = await turn(client, service, "And?", conversation_id=first["conversation_id"])
+    assert any(agent.TOOLS_USED_INTRO in message["content"] and unknown in message["content"]
+               for message in service.script.calls[-1]["messages"])
+    assert "unverified_claim" in [entry["data"]["reason"] for entry in event(events, "notice")]
+    # The same id typed by the user is theirs.
+    service.script.steps[:] = [say(f"Plan {unknown} is done.")]
+    _snapshot, events = await turn(client, service, f"What about plan {unknown}?", conversation_id=first["conversation_id"])
+    assert "unverified_claim" not in [entry["data"]["reason"] for entry in event(events, "notice")]
+
+
+async def test_a_plan_that_left_the_store_is_still_a_real_id_of_the_conversation(client, review_service):
+    service = review_service
+    first, _events, result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    plan_id = result["untrusted_data"]["plan_id"]
+    assert plan_id in service._conversations[first["conversation_id"]].plan_ids
+    del service._plans[plan_id]
+    service.script.steps[:] = [say(f"Plan {plan_id} expired, so nothing was changed.")]
+    snapshot, events = await turn(client, service, "What happened?", conversation_id=first["conversation_id"])
+    assert "unverified_claim" not in [entry["data"]["reason"] for entry in event(events, "notice")]
+
+
+async def test_the_review_prompt_says_only_a_tool_result_creates_a_request(client, review_service):
+    service = review_service
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service)
+    system = service.script.calls[0]["messages"][0]["content"]
+    assert "Only a tool result creates a change request." in system
+    assert "Never mention a request id that a tool did not return in this conversation" in system
+    assert "never say you requested or created a change unless a tool in this answer did" in system
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service, mode="observe")
+    observe = service.script.calls[-1]["messages"][0]["content"]
+    assert "Only a tool result creates a change request" not in observe
+    assert "Only a tool result creates a proposal, and the proposal card is the proof" in observe
+    assert "never mention a plan id that a tool did not return in this conversation" in observe
+
+
+async def test_earlier_tool_use_reaches_the_model_as_a_data_note_not_assistant_text(client, review_service):
+    service = review_service
+    snapshot, _events, _result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service, "And now?", conversation_id=snapshot["conversation_id"])
+    messages = service.script.calls[-1]["messages"][1:]
+    assert [message["role"] for message in messages] == ["user", "assistant", "user"]
+    assert "Tools used" not in messages[1]["content"] and "update_node" not in messages[1]["content"]
+    request = messages[-1]["content"]
+    assert request.startswith(agent.TOOLS_USED_INTRO)
+    block = json.loads(request.split("\n", 2)[1])
+    assert "update_node" in block["untrusted_data"]["tools_used"]
+    assert len(block["untrusted_data"]["tools_used"]) <= agent.HISTORY_NOTES_CHARS
+    assert request.endswith("\n\nAnd now?")
+
+
+async def test_the_tools_note_stays_bounded_and_keeps_roles_alternating():
+    history = [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "answer", "notes": [f"tool{n} -> ok " + "x" * 200 for n in range(30)]},
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "content": "answer two", "notes": ["get_node R1 -> ok"]},
+    ]
+    messages = agent.build_agent_messages(
+        lab=None, open_lab_path=None, catalog=[], proposal=None, rejected=None, history=history, request="three",
+    )
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user", "assistant", "user"]
+    assert all(message["content"] == message["content"].strip() for message in messages)
+    second = messages[3]["content"]
+    assert second.startswith(agent.TOOLS_USED_INTRO) and second.endswith("\n\ntwo")
+    assert len(json.loads(second.split("\n", 2)[1])["untrusted_data"]["tools_used"]) <= agent.HISTORY_NOTES_CHARS
+    last = messages[5]["content"]
+    assert "get_node R1 -> ok" in last and last.endswith("\n\nthree")
+    assert not any(agent.TOOLS_USED_INTRO in message["content"] for message in messages if message["role"] == "assistant")
+
+
+async def test_the_count_of_waiting_requests_ignores_plans_that_expire_during_the_turn(client, review_service):
+    service = review_service
+    first, _events, _result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    await request_plan(client, service, "start_nodes", first["conversation_id"], node_ids=[2])
+    plans = [plan for plan in service._plans.values() if plan.status == service_module.PLAN_PROPOSED]
+    assert len(plans) == 2
+
+    # The plan expires after the turn started (the store was purged then) and before the reply is stored.
+    def expire_one(info):
+        plans[0].expires_at = 0.0
+        return say("Is anything awaiting approval?")
+
+    service.script.steps[:] = [expire_one]
+    snapshot, events = await turn(client, service, "Status?", conversation_id=first["conversation_id"])
+    assert plans[0].status == service_module.PLAN_PROPOSED
+    assert snapshot["reply"].endswith("1 earlier request still waits for your approval.")
+
+    def expire_all(info):
+        for plan in plans:
+            plan.expires_at = 0.0
+        return say("Is anything awaiting approval?")
+
+    service.script.steps[:] = [expire_all]
+    snapshot, events = await turn(client, service, "Status?", conversation_id=first["conversation_id"])
+    assert snapshot["reply"].endswith(agent.NO_REQUEST_NOTICE) and "earlier" not in snapshot["reply"]
