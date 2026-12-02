@@ -117,7 +117,7 @@ PREPARE_TIMEOUT = 60.0      # the whole prepare phase
 SHARED_QUIET_WINDOW = 2.0   # how long a shared console may keep printing before it is refused
 SEND_TIMEOUT = 5.0
 MAX_PREPARE_SENDS = 8
-MAX_WAKES = 3
+MAX_WAKES = 4  # boot-banner RETURN, ^C, the redisplay key, and one RETURN after silence
 WAKE_INTERRUPT = "\x03"
 WAKE_RETURN = "\r"
 # Stopping a diagnostic command that outlives its step timeout: Ctrl-C on
@@ -691,7 +691,7 @@ class _Prepare:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + PREPARE_TIMEOUT
         wakes = sends = 0
-        interrupted = redisplayed = wake_silent = False
+        interrupted = redisplayed = wake_silent = activated = False
         last: tuple[str, int] | None = None
         sent: set[tuple[str, int]] = set()
         secret_sent = False
@@ -714,32 +714,48 @@ class _Prepare:
             if sends >= MAX_PREPARE_SENDS or loop.time() >= deadline:
                 raise ConsoleCommandError("console_not_idle")
             if kind is None:
-                # Not a prompt the profile knows. RETURN only at the post-boot
-                # banner, where no command line can be edited; otherwise one
-                # ^C on a headless console, and a refusal if that did not help.
+                # Not a prompt the profile knows. RETURN at the post-boot banner,
+                # where no command line can be edited. Otherwise ^C on a headless
+                # console; if it drew nothing, the profile's redisplay key; and if
+                # every wake key drew nothing, one RETURN (#572): a console that
+                # answers neither has no interactive line (an ended IOS session,
+                # a sign-in prompt printed before this attachment), so RETURN can
+                # only start a session or redraw the prompt. Any output the
+                # profile does not know is refused without RETURN. (Known limit:
+                # a console left halfway through an IOS raw-text paste, such as a
+                # certificate ending "with a blank line", may also stay silent.)
                 if wakes >= MAX_WAKES:
                     raise ConsoleCommandError("console_not_idle")
+                if answered.is_set():
+                    # The last wake key was answered after its short wait (a slow
+                    # device): that output counts, so silence no longer holds.
+                    wake_silent = False
+                silent_key = False
                 if _at_startup_banner(session):
                     key = WAKE_RETURN
                 elif not interrupted:
-                    key = WAKE_INTERRUPT
+                    key, silent_key = WAKE_INTERRUPT, True
                     interrupted = True
                 elif self.redisplay_key and not redisplayed and wake_silent:
-                    # Only when ^C drew nothing: an idle IOS prompt. Output after ^C
-                    # that the profile does not know (e.g. a session to another
-                    # system) is not redrawn — Ctrl-R means something else there.
-                    key = self.redisplay_key
+                    # Ctrl-R means something else outside IOS (e.g. a shell's
+                    # history search), so only after a silent ^C.
+                    key, silent_key = self.redisplay_key, True
                     redisplayed = True
+                elif wake_silent and not activated:
+                    key = WAKE_RETURN
+                    activated = True
                 else:
                     raise ConsoleCommandError(
-                        "console_not_idle", "The console did not show a prompt it recognizes after an interrupt."
+                        "console_not_idle", "The console did not show a prompt it recognizes after the wake keys."
                     )
                 wakes += 1
                 sends += 1
                 printed = await self._send(session, owner, key, record=True, answered=answered, deadline=deadline,
-                                           required=key != WAKE_INTERRUPT)
+                                           required=not silent_key)
                 if key == WAKE_INTERRUPT:
                     wake_silent = not printed
+                elif silent_key:
+                    wake_silent = wake_silent and not printed
                 continue
             found = self.next_step(kind, last)
             if found is not None and found[2].secret and last != (found[0], found[1] - 1):

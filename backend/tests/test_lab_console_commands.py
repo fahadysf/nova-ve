@@ -440,16 +440,70 @@ async def test_ctrl_r_is_not_sent_after_ctrl_c_printed_something_unknown(make_en
 
 
 @pytest.mark.asyncio
-async def test_a_silent_vyos_console_never_gets_ctrl_r(make_env):
+async def test_a_vyos_console_silent_at_its_sign_in_prompt_gets_one_return_and_no_ctrl_r(make_env):
+    """#572: the login prompt was printed before this attachment and ^C gets no
+    reply, so no line is active: one RETURN redraws the prompt and sign-in follows."""
     class Silent(FakeVyos):
         async def interrupt(self, send):
             return
 
     env = await make_env(Silent(banner=False), template="vyos", node_type="qemu")
-    with pytest.raises(lcc.ConsoleCommandError):
-        await env.run(["show vrrp"])
-    assert "\x12" not in env.fake.received and "\r" not in env.fake.received
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.via, result.status) == ("headless", "succeeded"), result
+    keys = "".join(env.fake.received)
+    assert keys.startswith("\x03\rvyos\r") and "\x12" not in keys
     await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_unknown_output_after_ctrl_r_is_refused_without_return(make_env):
+    class Odd(FakeIol):
+        async def redisplay(self, send):
+            await send("\r\n?? something unknown\r\n")
+
+    env = await make_env(Odd(setup=False, mode="privileged", silent_interrupt=True))
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "console_not_idle"
+    assert env.fake.received == ["\x03", "\x12"]  # no RETURN
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_to_ctrl_c_counts_and_stops_the_silent_wake_sequence(make_env, monkeypatch):
+    monkeypatch.setattr(lcc, "SILENT_WAKE_WAIT", 0.05)
+
+    class Slow(FakeIol):
+        async def interrupt(self, send):
+            await asyncio.sleep(0.15)  # after the short wait, inside the settle window
+            await send("\r\n?? late and unknown\r\n")
+
+    env = await make_env(Slow(setup=False, mode="privileged"))
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "console_not_idle"
+    assert env.fake.received == ["\x03"]  # neither Ctrl-R nor RETURN
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_an_ended_ios_session_is_started_with_return_after_silent_wake_keys(make_env):
+    """#572: after its exec timeout IOS printed its banner while nobody was attached;
+    ^C and Ctrl-R get no reply, so one RETURN starts a session."""
+    device = FakeIol(setup=False, mode="banner", silent_interrupt=True)
+    env = await make_env(device)
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.via, result.status) == ("headless", "succeeded"), result
+    keys = "".join(device.received)
+    assert keys.startswith("\x03\x12\renable\r")
 
 
 @pytest.mark.asyncio
