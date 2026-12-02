@@ -75,14 +75,14 @@ _VALID_MCP_ROLES = ("admin", "editor", "user")
 _LAB_ASSISTANT_API_KEY_SECRET = "lab_assistant_api_key"
 
 
-def _validate_mcp_roles(value) -> list[str]:
+def _validate_mcp_roles(value, setting: str = "MCP_ALLOWED_ROLES", label: str = "MCP") -> list[str]:
     if not isinstance(value, list):
-        raise ValueError("MCP_ALLOWED_ROLES must be a list of roles.")
+        raise ValueError(f"{setting} must be a list of roles.")
     cleaned: list[str] = []
     for item in value:
         role = str(item).strip().lower()
         if role not in _VALID_MCP_ROLES:
-            raise ValueError(f"Unsupported MCP role: {role!r}. Allowed: {', '.join(_VALID_MCP_ROLES)}.")
+            raise ValueError(f"Unsupported {label} role: {role!r}. Allowed: {', '.join(_VALID_MCP_ROLES)}.")
         if role not in cleaned:
             cleaned.append(role)
     return cleaned
@@ -139,6 +139,8 @@ def _validate_override(key: str, value) -> object:
         return bool(value)
     if key == "MCP_ALLOWED_ROLES":
         return _validate_mcp_roles(value)
+    if key == "LAB_ASSISTANT_REVIEW_ROLES":
+        return _validate_mcp_roles(value, key, "review mode")
     if key == "MCP_ALLOWED_ORIGINS":
         return _validate_mcp_origins(value)
     if key == "LAB_ASSISTANT_PROVIDER":
@@ -418,6 +420,7 @@ async def get_settings_route(
             "assistant_tools_enabled": bool(getattr(settings, "LAB_ASSISTANT_TOOLS_ENABLED", True)),
             "assistant_max_tool_calls": int(getattr(settings, "LAB_ASSISTANT_MAX_TOOL_CALLS", 24)),
             "assistant_console_enabled": bool(getattr(settings, "LAB_ASSISTANT_CONSOLE_ENABLED", False)),
+            "assistant_review_roles": list(getattr(settings, "LAB_ASSISTANT_REVIEW_ROLES", ["admin", "editor", "user"])),
             "assistant_api_key_configured": api_key_source != "none",
             "assistant_api_key_source": api_key_source,
             "assistant_api_key_hint": api_key_hint,
@@ -582,6 +585,7 @@ class LabAutomationUpdateBody(BaseModel):
     assistant_tools_enabled: bool | None = None
     assistant_max_tool_calls: int | None = None
     assistant_console_enabled: bool | None = None
+    assistant_review_roles: list[str] | None = None
     assistant_api_key: str | None = None
     clear_api_key: bool = False
 
@@ -609,6 +613,7 @@ _LAB_AUTOMATION_FIELD_MAP = {
     "assistant_tools_enabled": "LAB_ASSISTANT_TOOLS_ENABLED",
     "assistant_max_tool_calls": "LAB_ASSISTANT_MAX_TOOL_CALLS",
     "assistant_console_enabled": "LAB_ASSISTANT_CONSOLE_ENABLED",
+    "assistant_review_roles": "LAB_ASSISTANT_REVIEW_ROLES",
 }
 
 

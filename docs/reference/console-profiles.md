@@ -41,6 +41,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `redact` | no | Up to 32 patterns for secrets in output. See [Redaction](#redaction). |
 | `limits` | yes | `step_timeout` (1 to 300 seconds), `run_timeout` (1 to 900 seconds, at least `step_timeout`), `max_output_bytes` (4096 to 4194304) and `per_command_chars` (256 to 262144). |
 | `defaults` | no | A documented `username`, `password` or `enable_secret` to try when the user saved none. Printable ASCII, up to 64 characters. |
+| `config` | no | Which configuration lines may be typed, and how a configuration run commits and backs out. See [Configuration lines](#configuration-lines). Without it, the profile allows no configuration. |
 
 ### Flows
 
@@ -51,9 +52,13 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `ready` | Steps | Bring the console to the idle `prompt`, for example by answering a setup dialog or entering privileged mode. |
 | `login` | Steps | Sign in at a login prompt. |
 | `paging_off`, `paging_restore` | Commands | Turn paging off before a run and back on after it. |
-| `config_enter`, `config_exit`, `save`, `export` | Commands | Enter and leave configuration mode, save, and print the running configuration. |
+| `config_enter`, `config_exit` | Commands with `expect` | Enter configuration mode from the idle prompt, and return to it. |
+| `save` | Commands with `expect` | Save the running configuration, starting and ending at the idle prompt. |
+| `export` | Commands | Print the running configuration. |
 
 A step has `when` (a mode name), `send` and optional `secret` and `optional`. The server sends `send` only while the console's last line is in mode `when`. `send` is literal text, empty for Enter alone, or exactly one of `{{username}}`, `{{password}}` and `{{enable_secret}}`. A step that sends a password or enable secret must set `secret: true`, which keeps the keystrokes out of recordings, logs and results. `optional: true` on a variable step means the value may be missing. If the device asks for it anyway, the flow stops and nothing is typed.
+
+A command is plain text, or a mapping `{send: <text>, expect: ready|config}` in the flows that take `expect`. `expect` names the prompt the command must end at: `ready` (the idle `prompt`, the default) or `config` (the `config` mode, which `modes` must then declare). A command that ends anywhere else fails the run. The loader checks the shape of each flow: `config_enter` must end at `config`, and `config_exit` and `save` must end at `ready`.
 
 ```yaml
 flows:
@@ -64,6 +69,9 @@ flows:
     - {when: login, send: "{{username}}"}
     - {when: password, send: "{{password}}", secret: true}
   paging_off: [terminal length 0]
+  config_enter: [{send: configure, expect: config}]
+  config_exit: [exit]
+  save: [{send: configure, expect: config}, {send: save, expect: config}, exit]
 ```
 
 ### Verbs
@@ -94,6 +102,67 @@ The shipped profiles deny these commands:
 | --- | --- |
 | `ios` | `show tech-support`, `show crypto isakmp key`, `show snmp community`, `show snmp host`, `show snmp group`, `show vtp password`, `show archive config differences` or `incremental-diffs` with a file argument, any command with the word `to-file`, `redirect`, `append`, `tee` or `format`, and any command with a URL (`tftp://…`) or file system prefix (`flash:`, `nvram:…`). |
 | `vyos` | `show log tail`, `show log follow`, `show log file` with a path that contains `/` or `..`, `show tech-support`, `show snmp community` and `show snmp community-mapping`, `show pki … private`, `show pki openvpn shared-secret`, `show wireguard keypairs privkey`, `show vpn ike secrets` and `show configuration json`. In JSON, SNMP community names are object keys on lines of their own, where redaction cannot recognize them. |
+
+## Configuration lines
+
+The `config` section decides which lines may be typed in configuration mode. The server checks every line of a request before it types anything: if one line is refused, nothing is typed, and the result names each refused line and why.
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `allow` | no | One to 32 patterns. When set, a line must fully match one of them. When absent, any line that no other rule refuses is allowed. |
+| `deny` | no | Up to 32 patterns. A line that fully matches one is refused, even when an allow pattern matches it too. |
+| `forbidden_chars` | no | One character class, such as `'[;&\|]'`. A line that contains any of its characters is refused. |
+| `commit` | no | Commands that make the typed lines take effect, run in configuration mode after the last line. Every command must expect `config`. Leave it out for a platform that applies each line as it is typed. |
+| `discard` | yes | Commands that leave configuration mode without keeping uncommitted changes, ending at `ready`. A failed run types them. |
+| `errors` | no | Up to 32 patterns for lines that report a configuration error. When set, they replace the profile's `errors` for every step in or around configuration mode: entering and leaving it, the lines, `commit`, `save` and `discard`. Turning paging off and back on keeps the profile's `errors`. Use them to tell real errors from information that looks alike. |
+| `max_lines` | no | The most lines one request may hold, 1 to 50 (default 50). |
+| `max_line_chars` | no | The longest line after normalizing, 16 to 256 characters (default 240). |
+| `deny_paths` | no | Up to 64 paths of keywords, such as `set system login user * authentication`: a line whose words match one from its start is refused. A line word matches a keyword when it is a non-empty prefix of it, because the device expands abbreviations; `a\|b` lists alternatives and `*` matches any one word, a value such as a name. Paths are anchored at the start of the line, so a value elsewhere never matches. A line is checked twice: with each quoted value as one word without its quotes, as the shell hands it over, and with its quotes removed and split on spaces, so a quoted chunk cannot complete a denied path. |
+| `session_check` | no | `{send, pass}`: a command run at the idle prompt before configuration, and a pattern that one line of its answer must fully match. If none does, the console is taken to be inside a session opened from it to another device, and the run stops with `nested_session`. |
+
+A profile with `config` must declare a `config` mode and both `config_enter` and `config_exit`. Paging, configuration and save flows plus `max_lines` must stay within 64 steps.
+
+Each line is normalized like a command, then checked in this order:
+
+1. A line with control characters or non-ASCII text, an empty line, or one longer than `max_line_chars` is refused. Control characters are always refused, whatever the profile says.
+2. A line with a quoted value that holds a tab or repeated spaces is refused, because normalizing would change the value. A line is never changed in any other way than collapsing whitespace between words.
+3. A line that contains `{{` or `}}` is refused.
+4. A line that contains a character of `forbidden_chars` is refused.
+5. A line that fully matches a `deny` pattern is refused. Deny patterns are also matched against the line with its quotes removed, because the VyOS shell removes them before VyOS sees the words: `delete system login 'user'` is `delete system login user`.
+6. A line that reaches a `deny_paths` path is refused.
+7. When `allow` is set, a line that fully matches no `allow` pattern is refused.
+
+A request may hold at most 100 lines, or twice `max_lines` if that is more; a longer request is refused before any line is checked.
+
+The shipped profiles use these rules:
+
+| Profile | Rules |
+| --- | --- |
+| `ios` | A line is refused when its first word is a denied command's keyword or any abbreviation of it, down to the shortest IOS could accept (`ena s`, `li con0`, `al`, `confi`, `u`, `c`), also after `no` or `default` (from `def`, so `description` text may start with any word). A different command that only shares the first letters stays allowed, such as `encapsulation`, `encryption`, `enrollment`, `conform-action`, `capability`, `carrier-delay`, `cablelength`, `evaluate`, `crypto keyring`, `keepalive`, `key chain`, `private-vlan`, `priority` and `priority-queue`. Two short forms are refused although another command shares them: `ba` and `ban`, which also abbreviate `bandwidth` (write `band` or longer), and `call`, which abbreviates `call-home`, so voice `call …` commands are refused too. Refused: `do` and `do-exec`, `end`, `boot …` and `conf…` such as `config-register` (also `configuration …`); commands that read free text up to a delimiter or `quit`: banners (`ba`, `ban` and every `banner` form, so write `bandwidth` in full), `macro …`, `menu …`, `certificate …` and its abbreviations down to `c` (also `c self-signed …`), and `crypto pki import …` and `crypto key import …`; copies off the device: `archive …`, `tftp-server …` and any line with a `tftp:`, `ftp:`, `sftp:`, `scp:`, `rcp:`, `http:` or `https:` URL; sign-in changes that can lock the console out: `aaa …` (`aaa new-model`, or an authentication list without a local fallback), `username …` in any form and down to `u` (a password hash, `autocommand exit`, `no username`), `enable secret …`, `enable password …` and `enable algorithm-type …` in any form, because a hash or a value the saved console sign-in does not hold locks out sign-in or privileged mode, so the user changes sign-in and enable credentials; `privilege …` levels down to `pri`; start-up Tcl scripts (`scripting tcl …`), hosted applications (`iox`, `app-hosting …` down to `ap`), `call-home …` down to `ca`, CNS agents (`cns …`) and `service config`, which loads configuration from the network; commands that ask a question: `crypto key generate rsa` without `modulus`, `crypto pki authenticate …` and `key config-key …` (also `ke co…`); prompt changes: `prompt …` and `service prompt …`; `line con …` and `line 0` (any number of zeros); `tclsh`, `shell …` (also `sh` followed by words), `alias …` down to `al`, `kron …`, `event …`; and `crypto key zeroize …`. `?` is forbidden, because it prints help and leaves the line pending. No commit; `discard` is `end`. Every `% ` line is an error, such as `% Invalid input`, `% Duplicate …` or `% Command rejected …`, except these known information lines: `% Generating …`, `% The key modulus …`, `% Key pair was generated …`, `% You already have RSA keys …` and `% Interface … IP address … removed due to enabling VRF …`. Any parenthesised prompt, such as `R1(config-if)#` or `R1(dhcp-config)#`, is configuration mode, except the Tcl shell `R1(tcl)#`. The session check runs `show users \| include ^\*`, which prints only the line marked `*`, so a long list of sessions cannot page: that line must be the console (`con 0` or `CTY`), not a `vty`. |
+| `vyos` | Only `set` with at least one path word, `delete` with at least two, and `comment` with a path and a quoted text, each verb written in full; `edit`, `run`, `load`, `merge`, `copy`, `rename`, `rollback`, `commit-confirm`, `save` and every abbreviated verb are refused. A quoted value may only end the line. Path words must not start with `-`. VyOS configuration mode expands each path word to the keyword it abbreviates (`set sys login us x auth …` is `set system login user x authentication …`), so each refused path below also refuses every abbreviation of its words, at their place in the path. Values (names, descriptions, levels, addresses) are never matched. Refused paths: `system image` and `system console`; programs run as root: `system task-scheduler`, `service event-handler`, `container`, `high-availability vrrp group\|sync-group X transition-script` and `… health-check script`, `high-availability virtual-server X real-server Y health-check script`, `load-balancing wan hook`, `load-balancing wan interface-health X test Y test-script`, `interfaces openvpn X openvpn-option`, `service pppoe-server\|ipoe-server\|l2tp-server\|sstp-server\|pptp-server extended-scripts`, `service snmp script-extensions`, `system sysctl`, `service ids ddos-protection alert-script` and `service salt-minion`; sign-in changes that can lock the console out or demote its user: anything under `delete system login`, `set system login user X authentication\|disable\|operator-group\|level` for any user (a new user cannot be told from an existing one, so the user changes sign-in settings), and `set system login radius\|tacacs`; leaving the lab: `service console-server`, `service https api`, `service tftp-server`, `service config-sync` and `system config-management commit-archive`. A line is also refused when a quoted chunk, split into words, completes one of these paths (`set system 'login user vyos authentication …'`); a quoted description in a value position is fine. Also refused: any other `-script` or `-scripts` keyword followed by a program path (a name or description ending in `-script` is a value and is allowed), any line containing `://`, and a word starting with `#`, which starts a shell comment. A short word is refused only where it can abbreviate a refused keyword at that place: for example `set system c …` (could be `console`), `set service s …` (`salt-minion`) `set system login user X l …` (`level`) or `… health-check s …` (`script`; ping health checks such as `health-check interval 5` stay allowed); write such words in full. Other user settings, such as `full-name`, stay allowed. The characters `` $ ` \ ; & \| < > ! * ? ~ { } ( ) [ ] `` are forbidden, because the VyOS shell would expand or interpret them. The session check runs `tty`: the answer must be a serial device (`/dev/ttyS<N>` or `/dev/console`), not a pseudo-terminal such as `/dev/pts/0`. `commit` is `commit`; `discard` is `exit discard`. Errors: `Invalid command`, `Incomplete command` and `Ambiguous command`, `Set failed`, `Delete failed`, `Comment failed`, `Commit failed`, `Save failed`, `Configuration path: […] is not valid` and `[[…]] failed`. |
+
+### How a configuration run works
+
+A configuration run follows the same rules as a command run: the same console checks, sign-in, one run per user, and use of your own open console only while it sits at its idle prompt. It then:
+
+1. runs the profile's `session_check`, if it has one, before anything else: when no line of the answer passes, the run stops with `nested_session`, and the check is the only thing typed, because the console belongs to another device. A run that stops before turning paging off never restores paging;
+2. turns paging off and runs `config_enter`;
+3. types each line, waits for a configuration-mode prompt, and checks the answer for errors;
+4. runs `commit`, then `config_exit`;
+5. if a save was requested, runs `save` from the idle prompt;
+6. restores paging.
+
+A request with no lines and a save only saves: it runs the session check, turns paging off, runs `save` from the idle prompt and restores paging, without entering configuration mode. A request with no lines and no save is refused.
+
+A line error, a commit error, a line that leaves configuration mode, or a line that asks a question stops the run. Leaving configuration mode means any recognized prompt other than a configuration prompt, such as the idle prompt, user EXEC or the IOS Tcl shell. A question is a line in the profile's `confirm` mode, such as `[confirm]` or `[yes/no]`. The line fails with `needs_confirmation`, and while backing out the run answers no (`no` at `[yes/no]`, `n` at `[confirm]`) so the console is not left waiting. Command runs do not use the `confirm` mode, so a `show` output line that ends in `[confirm]` does not end them. The remaining lines are not sent, `discard` runs and paging is restored. A step that outlives `limits.step_timeout`, or a run that outlives `limits.run_timeout`, is stopped with the profile's interrupt key first, except a commit or save: the run never interrupts one, and waits for its prompt instead. A run cancelled by its caller backs out the same way. If the console shows an unknown prompt that ends in `)#`, `discard` still runs.
+
+The result reports each line as `ok`, `error`, `unknown` (typed, but the run ended before the device confirmed it) or `not_sent`. `changes_sent` says whether any line, commit or save reached the device; a failed run without one, such as a `nested_session`, configured nothing and can be run again. `committed` and `saved` are unknown when a commit or save was typed but never confirmed. `rolled_back` says whether the typed lines were undone. A profile with a commit flow rolls back uncommitted lines through `discard`; after a commit that failed, `rolled_back` is unknown, because parts of it may have been committed.
+
+The result's `prompt` is the device prompt the run started at, so it shows which device received the lines. If a later prompt names another host, for example because a session to another device opened on the console, the run stops with `prompt_changed` and types no more lines. It backs out only from a configuration or idle prompt it recognizes, without interrupt or redisplay keys. An IOS `hostname X` line (or an abbreviation such as `hostn X`) or a VyOS `set system host-name X` line may change the host to the name it sets. A caller that knows which device it means can pass the expected host name: if the idle prompt names another host when the run starts, the run is refused with `wrong_device` before it types any command of its own.
+
+A console waiting for an answer to a question (`[confirm]` or `[yes/no]`) when a run starts is refused with `console_needs_answer`: answer the question in the console, then try again. The server never answers it. On IOS each line takes effect as it is typed, so after a failure lines reported as `ok` stay applied and `rolled_back` is false; `discard` only leaves configuration mode.
+
+The run's revision, stored in the run record and the audit log, hashes the lines together with a random value chosen for each run, so it cannot be used to test guesses at a secret. The run record lists each line with everything after its first word redacted, as the line would be redacted when echoed at a configuration prompt. Step labels and failure messages name a line by its number, never by its text. Wherever the device's answer repeats a line or part of it, as in IOS `% Ambiguous command: "…"`, it is replaced with `[redacted]` in the line's output and in the run's message, on top of the profile's patterns. Replaced are the line's text from each word after the first to the end (at least 6 characters) and each quoted value in it (at least 3 characters). When the echo of a long line is garbled because IOS scrolled it sideways, the echo is dropped from the line's output. The result itself holds the lines as the caller sent them; store or show its redacted copy instead. A console recording made during the run records the redacted lines as keystrokes. The device's echo of each line is kept in the recording as the console showed it: the assistant's recording tools redact it when they read it, but the recording download and viewer in the web UI show it unredacted, as they show anything typed on a console.
 
 ## Redaction
 

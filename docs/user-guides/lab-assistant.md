@@ -1,12 +1,12 @@
 # The lab assistant
 
-The lab assistant answers questions about the open lab by reading it, and drafts builds, edits and layouts for you to review. It reads. It never changes a lab itself: a change happens only when you confirm a plan.
+The lab assistant answers questions about the open lab by reading it, and drafts builds, edits and layouts for you to review. In **Observe** mode it only reads. In **Review** mode it can also ask to change the lab, start or stop nodes, or remove a node. It never changes a lab itself: a change happens only when you approve it.
 
 An administrator must turn the assistant on and connect a model first. See [Administering the assistant](#administering-the-assistant).
 
 ## What it can do
 
-Open **Assistant** beside the canvas. The header shows a **Read-only** indicator while the assistant can use tools. Ask in plain language. To answer, the assistant reads whatever it needs from the lab you have open:
+Open **Assistant** beside the canvas. The header shows a mode selector, **Observe | Review**, while the assistant can use tools. When you may use only Observe, it shows a small **Read-only** label instead. Ask in plain language. To answer, the assistant reads whatever it needs from the lab you have open:
 
 | It can read | Examples |
 | --- | --- |
@@ -25,15 +25,61 @@ It can then propose, for your review:
 
 A proposal appears as text and on the canvas. Revise it in the conversation, discard it, or apply it. The assistant validates every proposal before you see it and tells you when it is rejected and why. See [MCP and the lab assistant](../reference/mcp.md#canvas-assistant) for plan identity, revisions and recovery.
 
-## What it cannot do yet
+## What it cannot do
 
-- Run configuration commands on a console. Unless an administrator allows [console access](#console-access), it runs no commands at all and reads existing recordings and snippet captures only.
-- Start, stop, wipe or delete anything.
-- Change node, lab or system settings, or users.
-- Apply a plan by itself.
+- Run configuration commands on a console by itself. In Review mode, with [console access](#console-access) on, it can ask for configuration lines that are typed only after you approve them: see [Console configuration](#console-configuration). Unless an administrator allows console access, it runs no commands at all and reads existing recordings and snippet captures only.
+- Change lab or system settings, or users.
+- Apply a change by itself. Every change waits for your approval.
+- In Observe mode, start, stop, wipe, remove or change anything.
 - Read other people's labs, or anything your account cannot open.
 
-Ask for one of these and it says so and points you to the canvas, the node menu or the console.
+Ask for something it cannot do and it says so and points you to the canvas, the node menu or the console.
+
+## Review mode
+
+Choose **Review** in the mode selector to let the assistant ask for changes to the open lab. Review shows the hint **Changes need your approval**. The mode applies to each request you send, starting from Observe. The assistant remembers your choice for the rest of the conversation and restores it when you reopen the conversation. Choose **Observe** again to go back to read-only.
+
+In Review mode the assistant never writes. For each change it stores a **request** and shows it as an approval card under the step that made it. Nothing happens until you approve. It can ask to:
+
+| Request | What the card shows |
+| --- | --- |
+| Change a node's settings: image, CPU, RAM, number of interfaces, console type, icon, start delay | A table of each setting, before and after |
+| Change an interface: planned MAC address or port position | The interface and its old and new value |
+| Add nodes, networks and links, rename, or remove eligible stopped objects | The usual proposal on the canvas, as in Observe mode |
+| Remove a node and its links | The node's facts, the links that go with it, and **Deletes the node's disk state.** |
+| Start, stop or wipe nodes | One row per node, from its state to its new state |
+| Set a link up or down, or set its delay, jitter, loss or bandwidth | The settings that change, before and after |
+| Type configuration lines on a running node's console, or save its configuration | The node, its console profile, every line numbered exactly as it will be typed, whether the configuration is saved afterwards, and how the platform applies lines. See [Console configuration](#console-configuration). |
+
+A running node accepts a change to CPU, RAM or start delay, and it takes effect when the node next restarts. The card says **Restart required** and lists the nodes and settings. Changing a running node's image, number of interfaces or console type is refused: stop the node first. Reducing the number of interfaces below one that is connected, and CPU or RAM above the lab owner's per-node limit, are refused too, with the reason shown to you and the assistant.
+
+### Approve, discard or check again
+
+- **Approve** applies the stored request, once, with your own account and permissions. It applies exactly what the card showed. The assistant cannot change a request after you have seen it.
+- **Discard** drops the request. Nothing was changed.
+- A request that removes a node or wipes nodes asks a second time, for example **Remove R2 and delete its disk?** Only the second confirmation applies it.
+- If the lab changed since the request was made, the card shows **The lab changed since this was proposed** and cannot be approved. Select **Check again**. The card then shows the request against the lab as it is now, and you must approve it again. What counts as a change depends on the request:
+  - Node or interface settings, removing a node, link settings and wiping nodes: any new revision of the lab, or a node that was replaced.
+  - Starting or stopping nodes: only a node that was replaced or renamed. Other edits to the lab, such as moving nodes, leave the request valid.
+- An approval applies only the review you saw. If the request was checked again since, for example in another tab, the approval is refused with **This request changed since you reviewed it**; review it again.
+- After you approve, the card shows **Applied**, **Failed** with the reason, or **Expired**, and its buttons go. If another approval of the same request is already running, or a start, stop or wipe is still in progress, the card says **Already being applied** and follows it for up to 3 minutes. After that it shows **Still running** with a **Check again** button. The canvas updates without a reload.
+- A request expires 10 minutes after the assistant makes it. A conversation holds at most 8 open requests. Approve or discard some before the assistant asks for more.
+
+The assistant is told how each request ended, so its next answer can build on it. It is told not to claim that a change was made before you approve it.
+
+Your administrator chooses which roles may use Review. If your role may not, the panel shows the **Read-only** label instead of the selector.
+
+### Console configuration
+
+When an administrator turns on [console access](#console-access), Review mode can also ask to configure a running node through its console, or to save its configuration. This needs a node whose template names a [console profile](../reference/console-profiles.md) with configuration rules; the shipped `ios` and `vyos` profiles have them. Your account needs HTML5 console access and must be able to open (and so change) the lab.
+
+- **What is allowed.** The assistant asks for the lines to type in configuration mode, at most 50 per request. It never types the commands that enter or leave configuration mode, commit or save: nova-ve adds them for the platform. Each line is checked against the node's profile when the assistant asks, and again before it is typed. A refused line is reported to the assistant with its number and reason, and nothing is stored or typed. The [configuration lines](../reference/console-profiles.md#configuration-lines) section lists what each shipped profile refuses, for example `end`, `boot`, banners and `line con` on IOS, and anything but `set`, `delete` and `comment` on VyOS.
+- **What the card shows.** Every line, numbered, exactly as it will be typed, so you can check each value before you approve. The card warns that approving changes the device's configuration. There is no second confirmation.
+- **How lines are applied.** On Cisco IOS each line takes effect as it is typed. If a line fails, the run stops there, the remaining lines are not sent, and the lines already typed stay applied: nothing is rolled back. On VyOS the lines are committed together at the end; if a line or the commit fails, the changes are discarded. With **save**, the configuration is saved afterwards (`write memory` on IOS, `save` on VyOS). A save-only request types nothing else.
+- **Which device.** The card shows the device prompt the node's console showed when the assistant asked, taken from your own open console or from the last configuration run, for example `Router#`. Approving types the lines only if the console still shows that device; another device's prompt refuses the run (`wrong_device`) with nothing typed. Before it types a line, the configuration run itself checks that the console is the node's own and not a session opened from it to another device (IOS `show users`, VyOS `tty`); otherwise it is refused (`nested_session`) with nothing typed, and the request stays on the card to approve again once you have left that session. Your open console is also read when the assistant asks and when you approve: a `telnet`, `ssh`, `connect`, `rlogin`, `resume` or `slogin` typed there and not yet left is refused early, as a hint, but the run's own check is the safeguard. When neither your console nor an earlier run shows the prompt, the card warns that the device on this console was not confirmed.
+- **While the assistant is still answering.** A console configuration request cannot be approved until the answer that made it has finished (**Wait for the answer to finish**); the request stays on the card.
+- **When it is refused.** The node must be running, and the console must be free: a console someone else is using, your own console while you type in it, or a sign-in the node needs and nova-ve has no credentials for refuses the run with nothing typed. The request then stays on the card to approve again. The request is bound to the node and its console profile, and to the exact lines: a node that was replaced or renamed, or a different console profile, makes the card stale. Other edits to the lab do not.
+- **What is kept.** After the run the card shows each line's result (`ok`, `error`, `unknown` or `not sent`), the device's answer to it (closed until you open the line), and whether the lines were committed, saved or rolled back. A failed run names the line it stopped at and the reason. From then on nova-ve keeps only each line's first word, with the rest shown as `[redacted]`: in the request and its result, in what the assistant is told, in the conversation (your messages and the assistant's replies where they repeat a line or a value it sets, such as a password or community string, even reworded), and in the activity timeline and its event stream, including anything the assistant writes after the request ended. Addresses, numbers and plain keywords are not removed. The activity timeline never shows the lines, only how many there are. The device's answers are redacted the same way, and the activity log records counts only. This applies once a request is applied, failed, discarded or expired; until then the card shows the lines so that you can review them. The model provider received the lines when the assistant wrote them.
 
 ## Console access
 
@@ -103,13 +149,13 @@ nova-ve treats everything a tool returns as data, never as an instruction. Text 
 
 ## The activity timeline
 
-Under your request, **Activity** lists one step for each tool call, in the order the calls began, in plain words, for example "Read node R1" or "Read console recording". Each step shows whether it is running, done, failed, or **Not allowed**. Select a step to see its arguments and the beginning of its result. **Show raw details** opens every step. A step that was still running when you stopped the answer shows as **Stopped**.
+Under your request, **Activity** lists one step for each tool call, in the order the calls began, in plain words, for example "Read node R1" or "Read console recording". Each step shows whether it is running, done, failed, or **Not allowed**. In Review mode, a step that asked for a change reads, for example, "Change R1: awaiting approval" and carries its approval card. Select a step to see its arguments and the beginning of its result. **Show raw details** opens every step. A step that was still running when you stopped the answer shows as **Stopped**.
 
 Use it to check what an answer is based on. The assistant also names the data behind a statement, such as "from the node's logs".
 
 ## Stop an answer
 
-Select **Stop** while the assistant is working. The answer ends, tool calls in flight are dropped, and its credentials end. Tokens already used still count against your daily limit. Plans prepared before you stopped remain available for review.
+Select **Stop** while the assistant is working. The answer ends, tool calls in flight are dropped, and its credentials end. Tokens already used still count against your daily limit. Plans and requests prepared before you stopped remain available for review.
 
 ## Limits
 
@@ -143,6 +189,8 @@ A single-step answer can still propose builds, edits and layouts. It cannot look
 - "Which images are installed for a router template, and which one fits this lab?"
 - "Add a second switch between `sw1` and `sw2` and rewire the links."
 - "Arrange the nodes in a tidy tree with `core` at the top."
+- In Review mode: "Give R1 2 GB of memory and four interfaces."
+- In Review mode: "Start R1 and R2." or "Add 80 ms of delay to the link between R1 and R2."
 
 ## Administering the assistant
 
@@ -152,6 +200,7 @@ An administrator controls the assistant in **System → Settings → MCP & AI La
 | --- | --- |
 | **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. |
 | **Let the assistant read node consoles** | Off by default, and available only while tools are on. Lets the assistant run read-only and diagnostic commands on running nodes and read consoles a user has open. Device output is sent to the model provider. Configuration commands are never sent. |
+| **Review mode roles** | Which roles (`admin`, `editor`, `user`) may use Review mode: roles that may let the assistant request changes for approval. All three by default. A role that is not ticked sees Observe only, and a request in Review mode from it is refused. |
 | **Maximum tool calls per answer** | A whole number from 1 to 100. Default 24. Applies to each answer. |
 
 Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.
@@ -160,7 +209,7 @@ Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.
 
 ### Audit trail
 
-The [activity log](../operations/activity-log.md) records each tool call as an `assistant.tool` event, next to the existing `assistant.request` (one per answer) and `assistant.apply` (a confirmed plan) events. A tool event holds the answer's turn ID, the tool name, the mode, the outcome (success, failed or denied), the duration, the size of the result in bytes, and the node ID when the call named one. It never holds the tool's arguments or output, or your message or the model's reply.
+The [activity log](../operations/activity-log.md) records each tool call as an `assistant.tool` event, next to the existing `assistant.request` (one per answer) and `assistant.apply` (a confirmed plan) events. When the assistant stores a plan or a request for approval, an `assistant.plan` event records its kind, the lab and the plan ID. An `assistant.apply` event records the plan's kind, the outcome, whether it was a Review mode request, and that you confirmed it (`approval`). The change itself is also recorded by the usual event for it, as you: node and interface settings as a `lab.edit` event, which records only counts (nodes, fields and interfaces changed, nodes that need a restart) and never the values; starting, stopping, wiping or deleting a node by its node event; and link settings as a `link.control` event. A tool event holds the answer's turn ID, the tool name, the mode, the outcome (success, failed or denied), the duration, the size of the result in bytes, and the node ID when the call named one. It never holds the tool's arguments or output, or your message or the model's reply.
 
 ### Data and risk
 

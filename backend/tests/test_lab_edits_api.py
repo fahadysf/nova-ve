@@ -226,6 +226,7 @@ async def test_apply_commits_renames_layout_and_additions_as_one_revision(client
         "moved": {"nodes": [1], "networks": [1]},
         "viewport": {"x": 0.0, "y": 0.0, "zoom": 1.5}, "defaults": {"link_style": "bezier"},
         "annotations": {"added": [], "updated": [], "removed": []},
+        "changed": [], "interfaces_changed": [], "restart_required": [],
     }
     assert data["resources"] == {"cpu": 2, "ram_mb": 256}
     assert data["lab_resources"] == {"cpu": 4, "ram_mb": 768}

@@ -44,7 +44,7 @@ The library pack picks an icon in this order:
 | Cisco NX-OS | `nxosv9k`, `titanium` |
 | Cisco ASA / FTD / FMC / ISE / WLC / SD-WAN | `asav`; `firepower`, `firepower6`, `ftd7`; `fmc7`; `ise`; `c9800cl`, `vwlc`; `vtbond`, `vtedge`, `vtmgmt`, `vtsmart` |
 | Arista vEOS / CloudVision | `veos`, `cvp` |
-| Fortinet FortiGate | `fortinet` |
+| Fortinet FortiGate | `fortinet`, `fortiadc`, `fortianalyzer`, `fortimanager`, `fortiweb` |
 | Palo Alto Networks PAN-OS / Panorama | `paloalto`, `panorama` |
 | Juniper MX / SRX / QFX / EX / vRR / Junos / SSR | `vmx`, `vmxvcp`, `vmxvfp`; `vsrx`, `vsrx30`, `vsrxng`; `vqfxre`, `vqfxpfe`; `vjunosswitch`; `junipervrr`; `olive`; `128T` |
 | VyOS | `vyos` |

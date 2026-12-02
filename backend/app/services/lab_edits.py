@@ -13,13 +13,15 @@ attempted or reported. A change that would need the host right away, such as a
 new link on a running node or removing anything a host still holds, is refused
 before anything is saved.
 
-Supported: renaming a node or a non-implicit network, moving existing nodes and
+Supported: renaming a node or a non-implicit network, changing the settings
+of existing nodes (the rules of ``PUT /nodes/{id}``, see
+:mod:`app.services.node_settings`), moving existing nodes and
 networks, the canvas viewport and default link style, template nodes, plain
 ``linux_bridge`` networks, links between new (batch alias) and existing (id)
 node ports and networks, plain-text canvas notes
 (:mod:`app.services.lab_annotations`), and the removals
-:mod:`app.services.lab_edit_removals` can make with the file alone. Settings,
-lab metadata, managed or shared networks and anything that needs teardown stay
+:mod:`app.services.lab_edit_removals` can make with the file alone. Lab
+metadata, managed or shared networks and anything that needs teardown stay
 with the granular routes.
 """
 
@@ -35,9 +37,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
+from app.schemas.node import ConsoleMode
 from app.services.async_utils import wait_for_mutation
 from app.services.lab_annotations import EditAnnotations, edit_annotations
-from app.services.lab_build_nodes import BuildNodeSpec, Name, build_nodes
+from app.services.lab_build_nodes import BuildInterface, BuildNodeSpec, Name, build_nodes
 from app.services.cluster.protocol import ClusterError
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import cluster_service
@@ -52,6 +55,7 @@ from app.services.lab_service import (
 )
 from app.services.link_service import _recompute_mac_registry
 from app.services.network_service import _network_name_in_use
+from app.services.node_settings import NodeSettingsRefusal, check_node_icon, check_node_settings, planned_mac_collision
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +136,51 @@ class EditRename(_Authored):
         return self
 
 
+#: The node fields a ``settings`` entry may set; ``name`` stays in ``rename``.
+SETTING_FIELDS = ("image", "cpu", "ram", "ethernet", "console", "second_console", "icon", "delay")
+#: Stopped-only fields a running node is still given; they take effect on its next start.
+RESTART_FIELDS = ("cpu", "ram", "delay")
+
+
+class EditInterface(BuildInterface):
+    """The planned MAC address and port anchor of one existing interface. ``null`` clears either."""
+
+    @model_validator(mode="after")
+    def changes(self):
+        if not self.model_fields_set & {"planned_mac", "port_position"}:
+            raise ValueError("give planned_mac or port_position")
+        return self
+
+
+class EditNodeSettings(_Authored):
+    """New launch settings for one existing node, with the bounds of a new node.
+
+    Omitting a field leaves it as it is. ``second_console: null`` clears the
+    secondary console; no other field takes ``null``.
+    """
+
+    node_id: int = Field(ge=1)
+    image: str | None = Field(default=None, min_length=1, max_length=255)
+    cpu: int | None = Field(default=None, ge=1)
+    ram: int | None = Field(default=None, ge=1)
+    ethernet: int | None = Field(default=None, ge=0, le=256)
+    console: Literal["telnet", "vnc", "rdp", "serial"] | None = None
+    second_console: ConsoleMode | None = None
+    icon: str | None = Field(default=None, max_length=255, pattern=r"^[^/\\\x00]*$")
+    delay: int | None = Field(default=None, ge=0)
+    interfaces: list[EditInterface] = Field(default_factory=list, max_length=256)
+
+    @model_validator(mode="after")
+    def changes(self):
+        given = self.model_fields_set & set(SETTING_FIELDS)
+        nulls = sorted(field for field in given if getattr(self, field) is None and field != "second_console")
+        if nulls:
+            raise ValueError(f"{', '.join(nulls)} cannot be null; omit the ones to leave unchanged")
+        if not given and not self.interfaces:
+            raise ValueError("give at least one setting or interface change")
+        return self
+
+
 class EditNetworkConfig(_Authored):
     """A plain bridge takes an informational CIDR here and nothing else."""
 
@@ -165,6 +214,7 @@ class LabEditBatch(_Authored):
     expected_lab_id: str | None = Field(default=None, min_length=1, max_length=255)
     remove: EditRemovals = Field(default_factory=EditRemovals)
     rename: list[EditRename] = Field(default_factory=list)
+    settings: list[EditNodeSettings] = Field(default_factory=list)
     layout: EditLayout | None = None
     add: EditAdditions = Field(default_factory=EditAdditions)
     annotations: EditAnnotations = Field(default_factory=EditAnnotations)
@@ -174,6 +224,7 @@ class LabEditBatch(_Authored):
         layout = self.layout or EditLayout()
         operations = (
             self.remove.count() + len(self.rename)
+            + len(self.settings) + sum(len(entry.interfaces) for entry in self.settings)
             + len(self.add.nodes) + len(self.add.networks) + len(self.add.links)
             + len(layout.nodes) + len(layout.networks) + self.annotations.count()
             + (layout.viewport is not None) + (layout.defaults is not None)
@@ -381,6 +432,188 @@ def _check_new_macs(candidate: dict, new_links: set[str], authored: dict[str, in
             )
 
 
+def _linked_interfaces(candidate: dict, node_id: int) -> list[int]:
+    """Indexes of the node's interfaces that a link still ends on."""
+    linked = set()
+    for link in candidate["links"]:
+        if not isinstance(link, dict):
+            continue
+        for side in ("from", "to"):
+            end = link.get(side)
+            if isinstance(end, dict) and end.get("node_id") == node_id and type(end.get("interface_index")) is int:
+                linked.add(end["interface_index"])
+    return sorted(linked)
+
+
+def _over_quota(path: str, node_id: int, node: dict, limits: tuple[int, int]) -> EditError | None:
+    """The refusal for a node asking for more cpu or ram than its lab owner's per-node limit."""
+    for field, limit, unit in (("cpu", limits[0], ""), ("ram", limits[1], " MB")):
+        value = node.get(field)
+        if limit >= 0 and isinstance(value, int) and value > limit:
+            return EditError(
+                409, "quota_exceeded",
+                f"{path}.{field}: {value}{unit} is above the lab owner's limit of {limit}{unit} per node.",
+                path=f"{path}.{field}", node_id=node_id,
+            )
+    return None
+
+
+def _settings(batch: LabEditBatch, candidate: dict, live: dict, *, filename: str, limits) -> dict:
+    """Change the settings of existing nodes by the rules of ``PUT /nodes/{id}``.
+
+    Reports only what really changed. A running node takes ``RESTART_FIELDS``
+    for its next start; any other launch setting needs it stopped.
+    """
+    from app.routers import labs
+
+    report = {"changed": [], "interfaces_changed": [], "restart_required": []}
+    unchanged: list[bool] = []
+    seen = set()
+    claimed: dict[tuple[int, str], tuple[int, int]] = {}
+    for index, spec in enumerate(batch.settings):
+        path = f"settings[{index}]"
+        try:
+            if spec.node_id in seen:
+                raise ValueError(f"node {spec.node_id} is changed twice")
+            seen.add(spec.node_id)
+            node = _existing(candidate, "node", spec.node_id)
+        except ValueError as exc:
+            raise EditError(422, "invalid_edit", f"{path}: {exc}", path=path, node_id=spec.node_id) from exc
+        name = node.get("name", spec.node_id)
+        # A value equal to the stored one is no change: it is neither checked nor reported (an echoed icon
+        # must not refuse the rest). An entry left with nothing to change is refused below.
+        payload = {
+            field: getattr(spec, field) for field in SETTING_FIELDS
+            if field in spec.model_fields_set and getattr(spec, field) != node.get(field)
+        }
+        running = bool(payload) and labs._node_is_running(live, spec.node_id)
+        try:
+            check_node_settings(node, payload, node_running=running, restart_fields=RESTART_FIELDS)
+            if "icon" in payload:
+                check_node_icon(payload["icon"])
+        except NodeSettingsRefusal as exc:
+            if exc.reason == "node_running":
+                where = f"{path}.{exc.fields[0]}" if len(exc.fields) == 1 else path
+                raise EditError(
+                    409, "node_running", f"Stop {name} before changing {', '.join(exc.fields)}.",
+                    path=where, node_id=spec.node_id,
+                ) from exc
+            raise EditError(422, "invalid_edit", f"{path}: {exc}", path=path, node_id=spec.node_id) from exc
+        if "ethernet" in payload and payload["ethernet"] != node.get("ethernet"):
+            if node.get("type") == "dynamips":
+                raise EditError(
+                    422, "invalid_edit",
+                    f"{path}.ethernet: a Dynamips node's ports follow its slot layout; they cannot be set here.",
+                    path=f"{path}.ethernet", node_id=spec.node_id,
+                )
+            linked = _linked_interfaces(candidate, spec.node_id)
+            if linked and payload["ethernet"] <= linked[-1]:
+                top = linked[-1]
+                interfaces = node.get("interfaces") or []
+                label = interfaces[top].get("name") if top < len(interfaces) and isinstance(interfaces[top], dict) else None
+                raise EditError(
+                    409, "interface_linked",
+                    f"{path}.ethernet: interface {top}{f' ({label})' if label else ''} of {name} is connected; "
+                    f"disconnect it, or keep at least {top + 1} interfaces.",
+                    path=f"{path}.ethernet", node_id=spec.node_id, interface_index=top,
+                )
+        if limits is not None:
+            wanted = {
+                field: payload[field] for field in ("cpu", "ram")
+                if field in payload and payload[field] != node.get(field)
+            }
+            refusal = _over_quota(path, spec.node_id, wanted, limits)
+            if refusal is not None:
+                raise refusal
+        deferred = []
+        reported = len(report["changed"]) + len(report["interfaces_changed"])
+        for field, value in payload.items():
+            before = node.get(field)
+            if before == value:
+                continue
+            node[field] = value
+            report["changed"].append({
+                "node_id": spec.node_id, "node": name, "field": field, "before": before, "after": value,
+            })
+            if running and field in RESTART_FIELDS:
+                deferred.append(field)
+        if "ethernet" in payload and any(change["field"] == "ethernet" and change["node_id"] == spec.node_id
+                                          for change in report["changed"]):
+            node["interfaces"] = labs._resize_node_interfaces(node)
+        if deferred:
+            report["restart_required"].append({"node_id": spec.node_id, "node": name, "fields": deferred})
+        _interfaces(spec, node, path, name, candidate, filename, claimed, report)
+        unchanged.append(len(report["changed"]) + len(report["interfaces_changed"]) == reported)
+    others = (
+        batch.remove.count() + len(batch.rename) + len(batch.add.nodes) + len(batch.add.networks)
+        + len(batch.add.links) + batch.annotations.count() + (batch.layout is not None)
+    )
+    if batch.settings and all(unchanged) and not others:
+        # Every value given equals the stored one and nothing else is asked: refused, so no write is
+        # reported that changed nothing. Echoed values beside a real change are simply ignored.
+        raise EditError(
+            422, "invalid_edit", "settings: nothing to change; every value given is already the stored one.",
+            path="settings",
+        )
+    return report
+
+
+def _interfaces(spec: EditNodeSettings, node: dict, path: str, name: str, candidate: dict, filename: str,
+                claimed: dict, report: dict) -> None:
+    """Planned MACs and port anchors, with the checks of ``PATCH .../interfaces/{index}``."""
+    from app.routers import labs
+
+    seen = set()
+    for position, entry in enumerate(spec.interfaces):
+        where = f"{path}.interfaces[{position}]"
+        interfaces = node.get("interfaces") or []
+        if entry.index in seen:
+            raise EditError(422, "invalid_edit", f"{where}.index: interface {entry.index} is changed twice",
+                            path=where, node_id=spec.node_id)
+        seen.add(entry.index)
+        if entry.index >= len(interfaces) or not isinstance(interfaces[entry.index], dict):
+            raise EditError(422, "invalid_edit", f"{where}.index: {name} has no interface {entry.index}",
+                            path=where, node_id=spec.node_id)
+        interface = interfaces[entry.index]
+        for field in ("planned_mac", "port_position"):
+            if field not in entry.model_fields_set:
+                continue
+            value = getattr(entry, field)
+            if field == "port_position" and value is not None:
+                value = value.model_dump()
+            if interface.get(field) == value:
+                continue
+            if field == "planned_mac" and value:
+                network_id = labs._interface_network_id(candidate, spec.node_id, entry.index)
+                suggested = planned_mac_collision(filename, spec.node_id, entry.index, network_id, value)
+                twin = claimed.get((network_id, value)) if network_id else None
+                if suggested is not None or (twin is not None and twin != (spec.node_id, entry.index)):
+                    raise EditError(
+                        409, "mac_collision",
+                        f"{where}.planned_mac: {value} is already planned on network {network_id}.",
+                        path=f"{where}.planned_mac", node_id=spec.node_id, suggested_mac=suggested,
+                    )
+                claimed[(network_id, value)] = (spec.node_id, entry.index)
+            before = interface.get(field)
+            if before == value:
+                continue
+            interface[field] = value
+            report["interfaces_changed"].append({
+                "node_id": spec.node_id, "node": name, "index": entry.index,
+                "field": field, "before": before, "after": value,
+            })
+
+
+def _check_added_quota(batch: LabEditBatch, candidate: dict, node_refs: dict, limits: tuple[int, int]) -> None:
+    """The per-node limit of the lab owner holds for the nodes a batch adds, too."""
+    for index, spec in enumerate(batch.add.nodes):
+        for ref, node_id in node_refs.items():
+            if ref == spec.ref or ref.startswith(f"{spec.ref}."):
+                refusal = _over_quota(f"add.nodes[{index}]", node_id, candidate["nodes"][str(node_id)], limits)
+                if refusal is not None:
+                    raise refusal
+
+
 def _resources(nodes) -> dict:
     return {
         "cpu": sum(int(node.get("cpu") or 0) for node in nodes),
@@ -396,11 +629,14 @@ def _indexed(message: str) -> str:
     return message
 
 
-def draft(batch: LabEditBatch, live: dict, *, user, filename: str) -> tuple[dict, dict]:
+def draft(
+    batch: LabEditBatch, live: dict, *, user, filename: str, limits: tuple[int, int] | None = None,
+) -> tuple[dict, dict]:
     """Apply ``batch`` to a copy of ``live`` with the canonical builders and validate all of it.
 
     Nothing is written and ``live`` is left as it was. Any refusal raises
     before a candidate is returned, so a caller only ever saves a whole batch.
+    ``limits`` is the lab owner's ``(cpu, ram)`` per-node limit, ``-1`` unlimited.
     """
     from app.routers import labs
 
@@ -410,6 +646,7 @@ def draft(batch: LabEditBatch, live: dict, *, user, filename: str) -> tuple[dict
     # First, so the rest of the batch can reuse a freed port or name.
     removed = remove(batch.remove, candidate, live)
     renames = _rename(batch, candidate)
+    node_settings = _settings(batch, candidate, live, filename=filename, limits=limits)
     moved, canvas = _layout(batch, candidate)
     annotations = edit_annotations(batch.annotations, candidate)
     try:
@@ -428,6 +665,8 @@ def draft(batch: LabEditBatch, live: dict, *, user, filename: str) -> tuple[dict
         # surface as a server error or, worse, as a candidate to save.
         logger.exception("lab edit %s: the lab's records could not be read", filename)
         raise EditError(422, "unreadable_lab", "The lab file has records that cannot be edited.") from exc
+    if limits is not None:
+        _check_added_quota(batch, candidate, node_refs, limits)
     _refuse_live_links(batch, candidate, link_refs, live)
     authored = {
         link_id: index for index, spec in enumerate(batch.add.links) for link_id in link_refs[spec.ref]
@@ -451,6 +690,7 @@ def draft(batch: LabEditBatch, live: dict, *, user, filename: str) -> tuple[dict
             "viewport": canvas.get("viewport"),
             "defaults": canvas.get("defaults"),
             "annotations": annotations,
+            **node_settings,
         },
         "resources": _resources(new_nodes),
         "lab_resources": _resources(candidate["nodes"].values()),
@@ -555,20 +795,21 @@ async def _hold_removed_nodes(batch: LabEditBatch):
 
 async def validate_edit(
     filename: str, batch: LabEditBatch, *, user, if_match: str | None = None,
+    limits: tuple[int, int] | None = None,
 ) -> EditOutcome:
     """Draft the batch against one snapshot and report it. Writes nothing."""
     _validate_lab_membership_path(filename)
     live = await asyncio.to_thread(read_lab, filename)
     check_precondition(batch, live, if_match)
     _require_cluster_state(batch)
-    _, result = await asyncio.to_thread(draft, batch, live, user=user, filename=filename)
+    _, result = await asyncio.to_thread(draft, batch, live, user=user, filename=filename, limits=limits)
     meta = live.get("meta")
     return EditOutcome(result, False, meta.get("name") if isinstance(meta, dict) else None)
 
 
 async def apply_edit(
     filename: str, batch: LabEditBatch, *, user, idempotency_key: str | None = None,
-    if_match: str | None = None,
+    if_match: str | None = None, limits: tuple[int, int] | None = None,
 ) -> tuple[EditOutcome, bool]:
     """Save the batch as one revision, or answer an earlier save of it.
 
@@ -592,7 +833,9 @@ async def apply_edit(
                     return _replay(receipt, live, owner=owner, digest=digest)
             check_precondition(batch, live, if_match)
             _require_cluster_state(batch)
-            candidate, result = await asyncio.to_thread(draft, batch, live, user=user, filename=filename)
+            candidate, result = await asyncio.to_thread(
+                draft, batch, live, user=user, filename=filename, limits=limits,
+            )
             # The precondition held, so this is the revision the write will land.
             result["revision"] = batch.expected_revision + 1
             if key_hash:

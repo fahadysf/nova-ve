@@ -580,6 +580,24 @@ describe('Images & Templates library page (#264, live)', () => {
     });
   });
 
+  it('keeps the bay width of a bay/unit interface format when the format is edited (#580)', async () => {
+    mockApi([{
+      ...TEMPLATES[0],
+      interface_naming: { format: 'e{bay}/{unit}', ports_per_bay: 4 },
+    }]);
+    render(LibraryPage);
+    await fireEvent.click(await screen.findByTestId('template-edit-veos'));
+
+    await fireEvent.input(screen.getByLabelText('Interface name format'), { target: { value: 'Ethernet{bay}/{unit}' } });
+    await fireEvent.click(screen.getByTestId('template-dialog-save'));
+
+    expect(apiRequest).toHaveBeenCalledWith('/library/templates/qemu/veos', {
+      method: 'PATCH',
+      suppressToast: true,
+      body: { interface_naming: { format: 'Ethernet{bay}/{unit}', ports_per_bay: 4 } },
+    });
+  });
+
   it('edits Docker environment variables without changing engine defaults', async () => {
     mockApi([{
       ...TEMPLATES[0],

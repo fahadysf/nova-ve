@@ -323,6 +323,13 @@ class RecordingSession:
             raise ConsoleUnavailable("Console input is not owned by this caller.")
         self._output_tap = tap
 
+    def record_input(self, owner: object, text: str) -> None:
+        """Record ``text`` as the owner's keystrokes (a cast ``"i"`` event)
+        without sending it: the redacted copy of a line sent with
+        ``record=False`` (#562)."""
+        if self._input_owner is owner:
+            self._record("i", text)
+
     async def send_console(self, owner: object, text: str, *, record: bool = True) -> None:
         """Write ``text`` to the node console on the owner's behalf.
 

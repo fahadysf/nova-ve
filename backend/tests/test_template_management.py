@@ -415,7 +415,7 @@ def test_builtin_paloalto_template_matches_eve_pnetlab_image_layout(
     # virtio-net-pci default (was e1000): modern PAN-OS ships virtio
     # drivers and virtio NICs avoid the e1000 device-limit issues.
     assert paloalto["extras"]["qemu_nic"] == "virtio-net-pci"
-    assert paloalto["extras"]["qemu_version"] == "2.12.0"
+    assert "qemu_version" not in paloalto["extras"]
     assert paloalto["capabilities"] == {
         "hotplug": True,
         "max_nics": 25,
@@ -518,6 +518,26 @@ def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
         ("csr1000vng", ["csr1000vng-universalk9.16.12"], ["csr1000v-universalk9-15.4"]),
         ("fmc7", ["fmc7-7.7.0"], ["ftd7-FTD-7.7.0", "firepower6-FMC-7.0.0"]),
         ("aruba", ["aruba-VMC_8.4.0"], ["arubacx-10.14", "arubamm-8.12.0"]),
+        (
+            "fortiadc",
+            ["fortinet-FAD-v700-build0347", "fortiadc-7.0"],
+            ["fortinet-FGT-v7.6.2", "fortinet-FAZ-v7.6.2", "fortinet-FMG-v7.6.2", "fortinet-FWB-v700"],
+        ),
+        (
+            "fortianalyzer",
+            ["fortinet-FAZ-v7.6.2.F-build3415", "fortianalyzer-7.6"],
+            ["fortinet-FGT-v7.6.2", "fortinet-FMG-v7.6.2", "fortinet-FAD-v700", "fortinet-FWB-v700"],
+        ),
+        (
+            "fortimanager",
+            ["fortinet-FMG-v7.6.2.F-build3415", "fortimanager-7.6"],
+            ["fortinet-FGT-v7.6.2", "fortinet-FAZ-v7.6.2", "fortinet-FAD-v700", "fortinet-FWB-v700"],
+        ),
+        (
+            "fortiweb",
+            ["fortinet-FWB-v700-build0638", "fortiweb-7.0"],
+            ["fortinet-FGT-v7.6.2", "fortinet-FAZ-v7.6.2", "fortinet-FMG-v7.6.2", "fortinet-FAD-v700"],
+        ),
     ],
 )
 def test_builtin_qemu_image_patterns_match_the_appliance_family(
@@ -661,3 +681,22 @@ cpulimit: 1
     assert "nova-ve/alpine-telnet:latest" in images_response["data"]
     assert images_response["data"]["nova-ve/alpine-telnet:latest"]["source"] == "docker"
     assert "postgres:16-alpine" not in images_response["data"]
+
+
+def test_builtin_fortinet_management_templates_default_to_vendor_minimum_ram(
+    monkeypatch, template_settings
+):
+    """FortiManager and FortiAnalyzer VMs need 8 GB per Fortinet sizing (#539)."""
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    definitions = {
+        template.key: template
+        for template in TemplateService()._load_templates()
+        if template.type == "qemu"
+    }
+
+    assert definitions["fortimanager"].ram == 8192
+    assert definitions["fortianalyzer"].ram == 8192
+    assert definitions["fortiadc"].ram == 4096
+    assert definitions["fortiweb"].ram == 4096

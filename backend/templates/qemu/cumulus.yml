@@ -5,7 +5,7 @@ image_aliases:
 description: NVIDIA Cumulus VX
 icon_type: switch
 cpu: 1
-ram: 256
+ram: 2048
 ethernet: 8
 console_type: telnet
 qemu_nic: virtio-net-pci
