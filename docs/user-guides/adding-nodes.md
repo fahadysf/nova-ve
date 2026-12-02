@@ -131,6 +131,33 @@ A port label carries at most four letters before its first digit, slash or dot, 
 
 Juniper (`ge-0/0/0`), Nokia (`1/1/c1/1`), F5 (`1.1`), Fortinet (`port1`) and the Linux family (`eth0`, `swp1`) are already short and are used unchanged.
 
+## VyOS disk images: interface names start at eth1
+
+**Symptom.** A VyOS node booted from a pre-installed qcow2 image names its first NIC `eth1` and its second `eth2`, while the canvas and API label them `eth0` and `eth1`. Configuration written against the canvas names does not apply.
+
+**Cause.** An image installed on another machine carries that machine's interface naming state inside its root filesystem. `/boot/<version>/rw/opt/vyatta/etc/config/interface-mapping.json` reserves `eth0` for the MAC address of the NIC the installer ran with, and older releases also keep `hw-id <mac>` lines (typically inside `interfaces { ethernet ethX { ... } }`) in `config.boot`. Neither matches your nodes' MAC addresses, so VyOS skips `eth0`. The template's `eth{n}` naming is right for a clean image, so the image is what needs fixing.
+
+**Fix.** Make a cleaned copy with `deploy/scripts/prepare-vyos-image.py`. It needs Linux and `qemu-img` (`qemu-utils`), `sfdisk` (`fdisk`) and `debugfs` and `e2fsck` (`e2fsprogs`). Run it as the service user, the owner of the image directory, and never as root; root is refused. `-I` keeps Python from importing modules out of the checkout:
+
+```sh
+sudo -u nova-ve python3 -I /var/lib/nova-ve/nova-ve-git/deploy/scripts/prepare-vyos-image.py --dry-run \
+    /var/lib/nova-ve/images/qemu/vyos-<version> \
+    /var/lib/nova-ve/images/qemu/vyos-<version>-clean      # show what would change
+sudo -u nova-ve python3 -I /var/lib/nova-ve/nova-ve-git/deploy/scripts/prepare-vyos-image.py \
+    /var/lib/nova-ve/images/qemu/vyos-<version> \
+    /var/lib/nova-ve/images/qemu/vyos-<version>-clean
+```
+
+The first argument is a qcow2 file or an image directory holding one `*.qcow2`. The second is a new directory and must not exist; its name becomes the image name, so start it with `vyos-` for the built-in template to match it. Its parent must be owned by the user running the script and must not be group- or world-writable; if the image directory is owned by root, hand it over first with `sudo chown nova-ve: /var/lib/nova-ve/images/qemu`. The source must be owned by root or by the user running the script and must not be group- or world-writable, so nobody else can change it while it is read. The new files belong to the user running the script. The output file keeps the source file's own permission bits (limited to owner read/write and group/other read), so a source that is readable by others stays readable by others even if it sat in a private directory, and the output directory is world-readable: check the source file's mode first.
+
+The scratch copy needs free space equal to the image's declared virtual size (plus 10%); the script checks again with the sizes actually in use before writing the output, because a compressed image expands while it is converted. It refuses images that declare more than 64 GiB unless you raise the limit with `--max-virtual-size 128G`. It refuses an image whose filesystem was not shut down cleanly (its journal needs recovery, or still holds data even though the flag is clear): boot the image once and shut it down cleanly, then run the script again, because replaying a journal means running `e2fsck` over data the image controls. It also refuses a `config.boot` that has extended attributes or immutable/append-only flags, since rewriting it would lose them, one that is not a regular file or has other hard links (in any directory), and a filesystem larger than its partition. The script removes every `hw-id` line in `config.boot`, wherever it is, and prints each one. The rewritten file gets a new modification time. Each tool it runs has a time limit and limits on memory and on the size of the files it may write, and everything the script creates is private to you until the output is complete.
+
+The script never modifies the source. Node disks are qcow2 overlays that point at the base image by path, so editing it in place would corrupt every node already built from it. It opens the source once, reads it through that open file, and refuses a source that has a backing file or an external data file, checking again after the copy that none appeared and that the file did not change. It works on a scratch copy outside the image directory, clamps partition-table entries to the size of the disk, refuses a filesystem with an external journal, re-reads the result and checks it with `e2fsck` before writing it, and removes anything it created if a step fails or it is interrupted.
+
+Existing nodes keep their own interface names until you wipe them. Add new nodes from the cleaned image. A VyOS installed from the ISO inside a nova-ve node is not affected, because it first booted with that node's own NICs.
+
+See also [Importing images](../importing-eveng/images.md) for how image directories are laid out and [Filesystem layout](../reference/filesystem.md).
+
 ## Where node state lives
 
 | Path | Holds |
