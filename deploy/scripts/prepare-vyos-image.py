@@ -21,13 +21,15 @@ Run it as the owner of the image directory (for example
 ``sudo -u nova-ve python3 -I deploy/scripts/prepare-vyos-image.py SOURCE DEST_DIR``);
 root is refused, because a script that reads and writes user-controlled paths
 as root can be steered elsewhere.  DEST_DIR's parent must be owned by the user
-running the tool and must not be group- or world-writable.  Linux only: SOURCE
-is opened once and both ``qemu-img info`` and ``qemu-img convert`` read that
-open file through ``/proc/self/fd``, so it cannot be swapped between the checks
-and the copy.
+running the tool and must not be group- or world-writable.  SOURCE must be
+owned by root or by that user and not be group- or world-writable, so nobody
+else can rewrite it (for example to add a backing file) while it is read.
+Linux only: SOURCE is opened once and ``qemu-img`` reads that open file through
+``/proc/self/fd``; its info is re-checked after the copy.
 
 Python 3 standard library only; needs ``qemu-img`` (qemu-utils), ``sfdisk``
-(fdisk; util-linux on older releases) and ``debugfs`` (e2fsprogs).
+(fdisk; util-linux on older releases), and ``debugfs`` and ``e2fsck``
+(e2fsprogs).
 """
 
 from __future__ import annotations
@@ -166,6 +168,13 @@ def debugfs_quote(arg: str) -> str:
     return '"' + arg.replace('"', '""') + '"'
 
 
+def printable(data: bytes | str, limit: int = 500) -> str:
+    """Quote text from an untrusted image so it cannot inject terminal escapes."""
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+    text = text.strip()
+    return ascii(text[:limit]) + ("..." if len(text) > limit else "")
+
+
 def build_debugfs_commands(
     items: list[tuple[ConfigDirInfo, str | None]],
 ) -> list[str]:
@@ -213,7 +222,7 @@ def scratch_candidates(dest_parent: str, tmpdir: str, euid: int | None = None) -
     """Where to put the large raw copy, best first.
 
     Prefer ``<DEST parent's parent>`` (same filesystem as the images) when we own
-    it and can write there, else the system temp dir.  Paths with ``?`` are
+    it, can write there and nobody else can, else the system temp dir.  Paths with ``?`` are
     dropped because debugfs reads ``?`` as the start of its io options.
     """
     euid = os.geteuid() if euid is None else euid
@@ -221,10 +230,11 @@ def scratch_candidates(dest_parent: str, tmpdir: str, euid: int | None = None) -
     grand = os.path.dirname(dest_parent)
     if grand and grand != dest_parent:
         try:
-            owned = os.stat(grand).st_uid == euid
+            st = os.stat(grand)
+            private = st.st_uid == euid and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
         except OSError:
-            owned = False
-        if owned and os.access(grand, os.W_OK | os.X_OK):
+            private = False
+        if private and os.access(grand, os.W_OK | os.X_OK):
             candidates.append(grand)
     candidates.append(tmpdir)
     return [c for c in candidates if "?" not in c]
@@ -355,14 +365,20 @@ def _copy_back(src: str, dst: str, offset: int, length: int) -> None:
             done += len(chunk)
 
 
+def _e2fsck_text(proc: subprocess.CompletedProcess) -> str:
+    return (proc.stdout + proc.stderr).decode("utf-8", "replace")
+
+
 def ensure_recovered(raw: str, offset: int, size: int, scratch: str) -> None:
     """Replay a pending ext4 journal in the scratch copy (never the source).
 
-    Only the replay runs here (no ``-f``, so no full check and no auto-repair);
-    ``verify_partition`` runs a read-only ``e2fsck -fn`` afterwards and refuses
-    a damaged filesystem.  e2fsck loses its ``?offset=`` option when it
-    re-opens the filesystem after replaying, so the partition is checked out
-    to its own file and copied back.
+    ``e2fsck -y -E journal_only`` repairs more than the journal when the journal
+    is damaged (it clears it and runs the full passes), so a read-only
+    ``e2fsck -n -E journal_only`` must report a healthy journal first.  The
+    replay then runs without ``-f``, and ``verify_partition`` runs a read-only
+    ``e2fsck -fn`` afterwards, so a damaged filesystem is refused.  e2fsck loses
+    its ``?offset=`` option when it re-opens the filesystem after replaying, so
+    the partition is checked out to its own file and copied back.
     """
     stats = _debugfs(raw, offset, "stats").decode("utf-8", "replace")
     if not fs_needs_recovery(stats):
@@ -370,10 +386,18 @@ def ensure_recovered(raw: str, offset: int, size: int, scratch: str) -> None:
     print(f"[prepare-vyos] filesystem at byte offset {offset} needs journal recovery; replaying it in the copy")
     part = os.path.join(scratch, f"part-{offset}.img")
     _copy_out(raw, offset, part, size)
+    probe = run([_tool("e2fsck"), "-n", "-E", "journal_only", part], check=False)
+    if probe.returncode != 0:
+        raise PrepareError(
+            f"the journal at byte offset {offset} is not healthy (e2fsck exit {probe.returncode}); refusing to repair it"
+        )
     proc = run([_tool("e2fsck"), "-y", "-E", "journal_only", part], check=False)
-    if proc.returncode not in (0, 1):
-        detail = proc.stdout.decode("utf-8", "replace").strip().splitlines()[-3:]
-        raise PrepareError(f"journal recovery failed at byte offset {offset} (exit {proc.returncode}): {' | '.join(detail)}")
+    output = _e2fsck_text(proc)
+    if proc.returncode not in (0, 1) or any(word in output for word in ("Clear", "Fix?", "Pass 1")):
+        detail = output.strip().splitlines()[-3:]
+        raise PrepareError(
+            f"journal recovery at byte offset {offset} did more than replay (exit {proc.returncode}): {' | '.join(detail)}"
+        )
     _copy_back(part, raw, offset, size)
     os.unlink(part)
     stats = _debugfs(raw, offset, "stats").decode("utf-8", "replace")
@@ -386,21 +410,21 @@ def verify_partition(raw: str, offset: int, infos: list[ConfigDirInfo]) -> None:
     for info in infos:
         entries = list_dir(raw, offset, info.path)
         if not entries:
-            raise PrepareError(f"verification failed: {info.path} is empty or unreadable")
+            raise PrepareError(f"verification failed: {printable(info.path)} is empty or unreadable")
         names = {entry.name for entry in entries if not entry.is_dir}
         if MAPPING_NAME in names:
-            raise PrepareError(f"verification failed: {info.path}/{MAPPING_NAME} is still present")
+            raise PrepareError(f"verification failed: {printable(info.path)}/{MAPPING_NAME} is still present")
         config = f"{info.path}/{CONFIG_NAME}"
         if info.config_new is not None:
             if CONFIG_NAME not in names:
-                raise PrepareError(f"verification failed: {config} is missing after the rewrite")
+                raise PrepareError(f"verification failed: {printable(config)} is missing after the rewrite")
             if read_file(raw, offset, config) != info.config_new:
-                raise PrepareError(f"verification failed: {config} does not hold the cleaned content")
+                raise PrepareError(f"verification failed: {printable(config)} does not hold the cleaned content")
             stat_out = _debugfs(raw, offset, f"stat {debugfs_quote(config)}").decode("utf-8", "replace")
             if parse_stat(stat_out) != info.meta:
-                raise PrepareError(f"verification failed: mode or owner of {config} changed")
+                raise PrepareError(f"verification failed: mode or owner of {printable(config)} changed")
         elif CONFIG_NAME in names and strip_hw_ids(read_file(raw, offset, config))[1]:
-            raise PrepareError(f"verification failed: hw-id lines remain in {config}")
+            raise PrepareError(f"verification failed: hw-id lines remain in {printable(config)}")
     check = run([_tool("e2fsck"), "-fn", f"{raw}?offset={offset}"], check=False)
     if check.returncode != 0:
         tail = check.stdout.decode("utf-8", "replace").strip().splitlines()[-5:]
@@ -476,16 +500,15 @@ def _report(plans: list[tuple[int, list[ConfigDirInfo]]], dry_run: bool) -> bool
     any_change = False
     for offset, infos in plans:
         for info in infos:
-            print(f"[prepare-vyos] partition at byte offset {offset}: {info.path}")
+            print(f"[prepare-vyos] partition at byte offset {offset}: {printable(info.path)}")
             if info.mapping is not None:
                 any_change = True
-                text = info.mapping.decode("utf-8", "replace").strip()
-                print(f"[prepare-vyos]   {verb} {MAPPING_NAME}: {text}")
+                print(f"[prepare-vyos]   {verb} {MAPPING_NAME}: {printable(info.mapping)}")
             if info.hw_id_lines:
                 any_change = True
                 print(f"[prepare-vyos]   {verb} {len(info.hw_id_lines)} hw-id line(s) from {CONFIG_NAME}:")
                 for line in info.hw_id_lines:
-                    print(f"[prepare-vyos]     {line}")
+                    print(f"[prepare-vyos]     {printable(line)}")
             if not info.changed:
                 print("[prepare-vyos]   nothing to change")
     return any_change
@@ -509,9 +532,17 @@ def open_source(source: str) -> tuple[str, int]:
         fd = os.open(src, os.O_RDONLY)
     except OSError as exc:
         raise PrepareError(f"cannot read {src}: {exc.strerror}") from None
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    st = os.fstat(fd)
+    problem = None
+    if not stat.S_ISREG(st.st_mode):
+        problem = "is not a regular file"
+    elif st.st_uid not in (0, os.geteuid()):
+        problem = "must be owned by root or the user running this tool"
+    elif st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        problem = "is group- or world-writable, so it could change while it is read"
+    if problem:
         os.close(fd)
-        raise PrepareError(f"source is not a regular file: {src}")
+        raise PrepareError(f"source {src} {problem}")
     return src, fd
 
 
@@ -546,7 +577,12 @@ def prepare(source: str, dest: str, *, dry_run: bool) -> int:
         scratch = make_scratch(parent)
         raw = os.path.join(scratch, "disk.raw")
         print(f"[prepare-vyos] reading {src}")
+        before = os.fstat(fd)
         run([_tool("qemu-img"), "convert", "-f", "qcow2", "-O", "raw", src_path, raw], pass_fds=(fd,))
+        check_source_image(src_path, (fd,))  # a backing file must not have appeared meanwhile
+        after = os.fstat(fd)
+        if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            raise PrepareError(f"source {src} changed while it was being copied")
 
         plans = []
         for offset, size in _partitions(raw):
@@ -634,16 +670,17 @@ def _terminate(signum, _frame) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    previous = {signum: signal.getsignal(signum) for signum in HANDLED_SIGNALS}
     for signum in HANDLED_SIGNALS:
         signal.signal(signum, _terminate)
     try:
         return prepare(args.source, args.dest_dir, dry_run=args.dry_run)
-    except PrepareError as exc:
+    except (PrepareError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    except OSError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":

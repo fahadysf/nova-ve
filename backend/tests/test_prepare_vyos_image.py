@@ -43,14 +43,22 @@ pvi = _load_module()
 
 TOOL_NAMES = ("qemu-img", "sfdisk", "mkfs.ext4", "debugfs", "e2fsck")
 MISSING_TOOLS = [name for name in TOOL_NAMES if not pvi.find_tool(name)]
-needs_tools = pytest.mark.skipif(
+# The tool refuses root, so tests that run it for real skip as root, except the
+# one that checks the refusal itself (needs_disk_tools).
+needs_disk_tools = pytest.mark.skipif(
     bool(MISSING_TOOLS), reason=f"missing disk tools: {', '.join(MISSING_TOOLS)}"
+)
+needs_tools = pytest.mark.skipif(
+    bool(MISSING_TOOLS) or os.geteuid() == 0,
+    reason=f"missing disk tools ({', '.join(MISSING_TOOLS)}) or running as root",
 )
 
 
-def test_ci_has_image_tools():
+def test_ci_has_image_tools(tmp_path):
     if os.environ.get("CI"):
         assert not MISSING_TOOLS, f"CI must provide {MISSING_TOOLS} so the VyOS image tests run"
+        assert os.geteuid() != 0, "CI must run the VyOS image tests as a non-root user"
+        assert _supports_holes(tmp_path), "CI temp dir must support sparse files so those checks run"
 
 
 # ---------------------------------------------------------------------------
@@ -222,8 +230,14 @@ def test_scratch_candidates(tmp_path):
     grand = tmp_path / "images"
     parent = grand / "qemu"
     parent.mkdir(parents=True)
+    grand.chmod(0o755)
     tmpdir = str(tmp_path / "tmp")
     assert pvi.scratch_candidates(str(parent), tmpdir) == [str(grand), tmpdir]
+    # Writable by others: not a place for a scratch copy.
+    for mode in (0o775, 0o757):
+        grand.chmod(mode)
+        assert pvi.scratch_candidates(str(parent), tmpdir) == [tmpdir]
+    grand.chmod(0o755)
     # Not owned by us: keep the large scratch file out of it.
     assert pvi.scratch_candidates(str(parent), tmpdir, euid=os.geteuid() + 1) == [tmpdir]
     # debugfs cannot name a device whose path contains "?".
@@ -270,11 +284,21 @@ def test_root_is_refused_before_anything_is_touched(tmp_path, monkeypatch, capsy
     parent = tmp_path / "images"
     _mkdir(parent)
     monkeypatch.setattr(pvi.os, "geteuid", lambda: 0)
+    handlers = {s_: signal.getsignal(s_) for s_ in pvi.HANDLED_SIGNALS}
     assert pvi.main([str(source), str(parent / "vyos-clean")]) == 1
+    assert {s_: signal.getsignal(s_) for s_ in pvi.HANDLED_SIGNALS} == handlers  # main restores them
     err = capsys.readouterr().err
     assert "root is refused" in err and "sudo -u nova-ve python3 -I" in err
     assert _leftovers(parent) == []
     assert _leftovers(tmp_path) == ["images", "src.qcow2"]
+
+
+def test_printable_neutralises_terminal_escapes():
+    nasty = b'{"a": "\x1b[2J\x07 \xe2\x80\xae"}\n'
+    shown = pvi.printable(nasty)
+    assert "\x1b" not in shown and "\x07" not in shown and "\u202e" not in shown
+    assert shown.startswith("'") and "\\x1b" in shown
+    assert pvi.printable("x" * 600).endswith("'...")
 
 
 def test_no_owner_option():
@@ -424,6 +448,7 @@ def _make_disk(
         raw.unlink()
     fs_img.unlink()
     shutil.rmtree(root)
+    qcow.chmod(0o644)
     return qcow
 
 
@@ -668,6 +693,11 @@ def test_e2e_scratch_lives_outside_the_image_directory(tmp_path):
     lines = record.read_text().splitlines()
     assert any(f"{tmp_path / 'images' / '.prepare-vyos-'}" in line for line in lines)
     assert not any(str(qemu / ".prepare-vyos-") in line for line in lines)
+    # Every read of the source goes through the open file, never its path.
+    source_reads = [line for line in lines if line.startswith(("info", "convert -f qcow2"))]
+    assert len(source_reads) == 3  # info, convert, info again
+    assert all("/proc/self/fd/" in line for line in source_reads)
+    assert not any(str(source) in line for line in lines)
 
 
 @needs_tools
@@ -679,6 +709,8 @@ def test_e2e_backing_file_and_non_qcow2_sources_are_refused(tmp_path):
     _sh([qemu_img, "create", "-q", "-f", "qcow2", "-b", str(base), "-F", "qcow2", str(overlay)])
     not_qcow = tmp_path / "plain.qcow2"
     not_qcow.write_bytes(b"\0" * 4096)
+    for path in (base, overlay, not_qcow):
+        path.chmod(0o644)
     out = tmp_path / "out"
     _mkdir(out)
     proc = _run_script(overlay, out / "vyos-clean")
@@ -867,7 +899,7 @@ def test_e2e_damage_found_after_replay_is_refused(tmp_path):
     assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
 
 
-@needs_tools
+@needs_disk_tools
 def test_e2e_root_is_refused_and_others_are_not(tmp_path):
     source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
     out = tmp_path / "out"
@@ -881,3 +913,97 @@ def test_e2e_root_is_refused_and_others_are_not(tmp_path):
     else:
         assert proc.returncode == 0, proc.stderr
         assert _leftovers(out) == ["vyos-clean"]
+
+
+# ---------------------------------------------------------------------------
+# End to end: source and parent trust, journal health
+# ---------------------------------------------------------------------------
+
+
+@needs_tools
+@pytest.mark.parametrize("mode", [0o664, 0o646])
+def test_e2e_writable_source_is_refused(tmp_path, mode):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    source.chmod(mode)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "group- or world-writable" in proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+@pytest.mark.parametrize("mode", [0o775, 0o757])
+def test_e2e_writable_parent_is_refused(tmp_path, mode):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    out.chmod(mode)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "group- or world-writable" in proc.stderr
+    assert _leftovers(out) == []
+    assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+
+
+@needs_tools
+def test_e2e_source_that_changes_during_the_copy_is_refused(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    body = (
+        '@REAL@ "$@"\nrc=$?\n'
+        f'case "$*" in *"-O raw"*) touch -d 2001-01-01 {shlex.quote(str(source))};; esac\nexit $rc'
+    )
+    proc = _run_script(source, out / "vyos-clean", env=_wrap_tools(tmp_path, {"qemu-img": body}))
+    assert proc.returncode != 0
+    assert "changed while it was being copied" in proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_backing_file_that_appears_during_the_copy_is_refused(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    counter = tmp_path / "info-calls"
+    body = (
+        'case "$1" in info)\n'
+        f'  echo x >> {shlex.quote(str(counter))}\n'
+        f'  if [ "$(wc -l < {shlex.quote(str(counter))})" -ge 2 ]; then\n'
+        '    echo \'{"format": "qcow2", "backing-filename": "/etc/secret"}\'; exit 0\n'
+        '  fi;;\nesac\nexec @REAL@ "$@"'
+    )
+    proc = _run_script(source, out / "vyos-clean", env=_wrap_tools(tmp_path, {"qemu-img": body}))
+    assert proc.returncode != 0
+    assert "backing file" in proc.stderr
+    assert _leftovers(out) == []
+
+
+def _corrupt_journal_superblock(fs_img: pathlib.Path) -> None:
+    debugfs = pvi.find_tool("debugfs")
+    out = _sh([debugfs, "-R", "bmap <8> 0", str(fs_img)]).stdout
+    block = int(out.decode().split()[-1])
+    stats = _sh([debugfs, "-R", "stats", str(fs_img)]).stdout.decode()
+    block_size = int(re.search(r"Block size:\s+(\d+)", stats).group(1))
+    with open(fs_img, "r+b") as handle:
+        handle.seek(block * block_size)
+        handle.write(b"\xff" * 16)  # destroys the journal magic
+
+
+@needs_tools
+def test_e2e_corrupt_journal_is_refused_not_repaired(tmp_path):
+    def damaged(fs_img):
+        _set_needs_recovery(fs_img)
+        _corrupt_journal_superblock(fs_img)
+
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos, fs_hook=damaged)
+    before = _sha256(source)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "journal" in proc.stderr and "not healthy" in proc.stderr
+    assert _sha256(source) == before
+    assert _leftovers(out) == []
