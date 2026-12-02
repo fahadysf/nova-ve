@@ -127,6 +127,7 @@
     { label: 'Linux — eth{n}', value: 'eth{n}' },
     { label: 'Cisco IOS — Gi{port}', value: 'Gi{port}' },
     { label: 'Cisco IOS-XE — Gi0/0/{n}', value: 'Gi0/0/{n}' },
+    { label: 'Cisco IOL — e{bay}/{unit}', value: 'e{bay}/{unit}' },
     { label: 'Arista — Et{port}', value: 'Et{port}' },
     { label: 'Linux + mgmt0 — mgmt0,eth{n}', value: 'mgmt0,eth{n}' },
     { label: 'Juniper vMX — fxp0,ge-0/0/{n}', value: 'fxp0,ge-0/0/{n}' },
@@ -1344,7 +1345,7 @@
                   <div class="mt-1 text-[11px] text-red-400">{interfaceNamingError}</div>
                 {:else}
                   <div class="mt-1 text-[11px] text-slate-500">
-                    Empty keeps template default. Comma-separated list: only the last entry may use {'{n}'}, {'{slot}'}, or {'{port}'}.
+                    Empty keeps template default. Comma-separated list: only the last entry may use {'{n}'}, {'{slot}'}, {'{port}'}, {'{bay}'}, or {'{unit}'} (4 ports per bay).
                   </div>
                 {/if}
               </label>

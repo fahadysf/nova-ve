@@ -127,6 +127,22 @@ async def test_ethernet_resizes_the_interfaces_in_the_same_write(client, lab_roo
     assert [i["index"] for i in saved(lab_root)["nodes"]["1"]["interfaces"]] == [0]
 
 
+async def test_ethernet_growth_names_added_interfaces_with_the_template_naming(client, lab_root):
+    """#580: a node on a bay/unit template continues its names; a legacy eth node keeps eth."""
+    template = labs.get_settings().TEMPLATES_DIR / "qemu" / "router.yml"
+    template.write_text(template.read_text() + 'interface_naming:\n  format: "e{bay}/{unit}"\n  ports_per_bay: 2\n')
+    named = [
+        {"index": 0, "name": "e0/0", "planned_mac": None, "port_position": None},
+        {"index": 1, "name": "e0/1", "planned_mac": None, "port_position": None},
+    ]
+    write_lab(lab_root, nodes={"1": {**_node(1, "R1"), "interfaces": named}, "2": _node(2, "R2")})
+    grown = await apply(client, settings({"node_id": 1, "ethernet": 5}, {"node_id": 2, "ethernet": 3}))
+    assert grown.status_code == 201, grown.text
+    nodes = saved(lab_root)["nodes"]
+    assert [i["name"] for i in nodes["1"]["interfaces"]] == ["e0/0", "e0/1", "e1/0", "e1/1", "e2/0"]
+    assert [i["name"] for i in nodes["2"]["interfaces"]] == ["eth0", "eth1", "eth2"]
+
+
 async def test_second_console_null_clears_it_and_an_entry_equal_to_the_stored_values_is_refused(client, lab_root):
     write_lab(lab_root, nodes={"1": {**_node(1, "R1"), "second_console": "vnc"}, "2": _node(2, "R2")})
     before = (lab_root / LAB).read_bytes()

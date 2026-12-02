@@ -539,9 +539,7 @@ def _settings(batch: LabEditBatch, candidate: dict, live: dict, *, filename: str
                 deferred.append(field)
         if "ethernet" in payload and any(change["field"] == "ethernet" and change["node_id"] == spec.node_id
                                           for change in report["changed"]):
-            node["interfaces"] = labs._resize_interfaces(
-                node.get("interfaces") or [], node.get("type", "qemu"), int(node["ethernet"]),
-            )
+            node["interfaces"] = labs._resize_node_interfaces(node)
         if deferred:
             report["restart_required"].append({"node_id": spec.node_id, "node": name, "fields": deferred})
         _interfaces(spec, node, path, name, candidate, filename, claimed, report)

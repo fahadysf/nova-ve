@@ -91,7 +91,7 @@ export interface LibraryTemplateImage {
   size: number | null;
 }
 
-export type TemplateInterfaceNaming = { format: string } | { explicit: string[] };
+export type TemplateInterfaceNaming = { format: string; ports_per_bay?: number } | { explicit: string[] };
 export type LibraryTemplateType = 'qemu' | 'docker' | 'iol' | 'dynamips';
 export type LibraryDiskType = Exclude<LibraryTemplateType, 'docker'>;
 

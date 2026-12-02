@@ -146,8 +146,9 @@ def _paired_child_iface_names(child: dict[str, Any]) -> list[str]:
     base = [f"eth{i}" for i in range(ethernet)]
     if iface_naming is not None:
         fmt = iface_naming.get("format")
+        per_bay = iface_naming.get("ports_per_bay", DEFAULT_PORTS_PER_BAY)
         if isinstance(fmt, str) and fmt.strip():
-            base = [render_interface_name(fmt, i) for i in range(ethernet)]
+            base = [render_interface_name(fmt, i, per_bay) for i in range(ethernet)]
         elif isinstance(fmt, list) and fmt:
             # Pre-validation list shape (#179) — _validate_interface_naming
             # would normalize this to a comma-string before reaching the
@@ -155,7 +156,7 @@ def _paired_child_iface_names(child: dict[str, Any]) -> list[str]:
             # here too.
             normalized = ",".join(str(item).strip() for item in fmt if str(item).strip())
             if normalized:
-                base = [render_interface_name(normalized, i) for i in range(ethernet)]
+                base = [render_interface_name(normalized, i, per_bay) for i in range(ethernet)]
 
     # Step 2 — overlay explicit names onto the front of the base list.
     if iface_naming is not None:
@@ -1151,10 +1152,12 @@ def _validate_console_profile(payload: Any, source: str) -> str | None:
     return payload
 
 
-_INTERFACE_NAMING_FORMAT_PLACEHOLDERS = ("{n}", "{slot}", "{port}")
+_INTERFACE_NAMING_FORMAT_PLACEHOLDERS = ("{n}", "{slot}", "{port}", "{bay}", "{unit}")
+DEFAULT_PORTS_PER_BAY = 4
+MAX_PORTS_PER_BAY = 64
 
 
-def render_interface_name(fmt: str, index: int) -> str:
+def render_interface_name(fmt: str, index: int, ports_per_bay: int = DEFAULT_PORTS_PER_BAY) -> str:
     """Render an interface name from a format string and a 0-based interface index.
 
     Supports comma-separated lists where only the last entry may carry a
@@ -1165,7 +1168,19 @@ def render_interface_name(fmt: str, index: int) -> str:
     - ``{n}``    — 0-based index (e.g. ``eth{n}`` → ``eth0``)
     - ``{slot}`` — alias for ``{n}``
     - ``{port}`` — 1-based index (e.g. ``Gi{port}`` → ``Gi1``)
+    - ``{bay}``  — ``n // ports_per_bay`` (e.g. ``e{bay}/{unit}`` → ``e1/0`` at 4)
+    - ``{unit}`` — ``n % ports_per_bay``
+
+    ``{bay}`` and ``{unit}`` use the same relative numbering as the others:
+    with fixed leading names they count from the first interface the trailing
+    entry covers. ``ports_per_bay`` defaults to 4, the IOL bay width.
     """
+    if (
+        not isinstance(ports_per_bay, int)
+        or isinstance(ports_per_bay, bool)
+        or not 1 <= ports_per_bay <= MAX_PORTS_PER_BAY
+    ):
+        raise ValueError(f"ports_per_bay must be an integer from 1 to {MAX_PORTS_PER_BAY}.")
     items = [s.strip() for s in str(fmt).split(",") if s.strip()]
     if not items:
         return ""
@@ -1174,7 +1189,13 @@ def render_interface_name(fmt: str, index: int) -> str:
         return items[index]
     last = items[-1]
     rel = index - fixed_count
-    return last.replace("{n}", str(rel)).replace("{slot}", str(rel)).replace("{port}", str(rel + 1))
+    return (
+        last.replace("{n}", str(rel))
+        .replace("{slot}", str(rel))
+        .replace("{port}", str(rel + 1))
+        .replace("{bay}", str(rel // ports_per_bay))
+        .replace("{unit}", str(rel % ports_per_bay))
+    )
 
 
 def _validate_interface_naming(payload: dict[str, Any], source: str) -> dict[str, Any]:
@@ -1192,6 +1213,10 @@ def _validate_interface_naming(payload: dict[str, Any], source: str) -> dict[str
       fixed; only the last entry may carry a placeholder. The list is
       normalized to a comma-separated string for downstream consumers
       (``render_interface_name`` already understands that form).
+
+    ``ports_per_bay`` (an integer from 1 to 64, default 4) sets the bay width
+    for the ``{bay}`` / ``{unit}`` placeholders. It is valid only beside
+    ``format``.
     """
 
     if not isinstance(payload, dict):
@@ -1201,6 +1226,25 @@ def _validate_interface_naming(payload: dict[str, Any], source: str) -> dict[str
 
     has_format = "format" in payload
     has_explicit = "explicit" in payload
+
+    ports_per_bay = None
+    if "ports_per_bay" in payload:
+        if not has_format:
+            raise TemplateError(
+                f"interface_naming.ports_per_bay on {source} is only valid with 'format'."
+            )
+        ports_per_bay = payload["ports_per_bay"]
+        if (
+            not isinstance(ports_per_bay, int)
+            or isinstance(ports_per_bay, bool)
+            or not 1 <= ports_per_bay <= MAX_PORTS_PER_BAY
+        ):
+            raise TemplateError(
+                f"interface_naming.ports_per_bay on {source} must be an integer from 1 to {MAX_PORTS_PER_BAY}."
+            )
+
+    def with_bay(block: dict[str, Any]) -> dict[str, Any]:
+        return block if ports_per_bay is None else {**block, "ports_per_bay": ports_per_bay}
 
     if has_format and has_explicit:
         raise TemplateError(
@@ -1236,7 +1280,7 @@ def _validate_interface_naming(payload: dict[str, Any], source: str) -> dict[str
                     f"{', '.join(_INTERFACE_NAMING_FORMAT_PLACEHOLDERS)} "
                     f"(use 'explicit: [...]' for a fixed-only list)."
                 )
-            return {"format": ",".join(item.strip() for item in fmt)}
+            return with_bay({"format": ",".join(item.strip() for item in fmt)})
         if not isinstance(fmt, str) or not fmt.strip():
             raise TemplateError(
                 f"interface_naming.format on {source} must be a non-empty string or list of strings."
@@ -1246,7 +1290,7 @@ def _validate_interface_naming(payload: dict[str, Any], source: str) -> dict[str
                 f"interface_naming.format on {source} must contain at least one of "
                 f"{', '.join(_INTERFACE_NAMING_FORMAT_PLACEHOLDERS)}."
             )
-        return {"format": fmt}
+        return with_bay({"format": fmt})
 
     explicit = payload["explicit"]
     if not isinstance(explicit, list) or not explicit:

@@ -71,6 +71,31 @@ Each node's NICs are named after a naming scheme (e.g. `eth0`, `eth1` for Linux;
 
 To use your own scheme, open the node editor → **Interface naming** → choose **Custom…** → enter a comma-separated list (e.g. `mgmt0, lan0, lan1`). A node keeps the scheme it was created with, so a change to a template's labels applies to nodes added afterwards. Custom schemes are used exactly as typed.
 
+### Placeholders
+
+A scheme is a comma-separated list. Entries before the last are fixed names, one per interface in order; the last entry carries a placeholder and names every remaining interface, counting from the first one it covers.
+
+| Placeholder | Value | Example |
+|---|---|---|
+| `{n}`, `{slot}` | 0-based number | `eth{n}` gives `eth0`, `eth1` |
+| `{port}` | 1-based number | `Gi{port}` gives `Gi1`, `Gi2` |
+| `{bay}` | number divided by the bay width, rounded down | `e{bay}/{unit}` gives `e0/0` … `e0/3`, `e1/0` |
+| `{unit}` | remainder of that division | |
+
+The bay width is 4 unless a template sets `ports_per_bay` (a whole number from 1 to 64) beside `format` in its `interface_naming` block. A scheme typed on a node always uses 4. Counting is relative, so with `Ma0,Et{bay}/{unit}` the first interface is `Ma0`, the second `Et0/0` and the sixth `Et1/0`.
+
+### Cisco IOL
+
+IOL numbers its Ethernet interfaces by bay and unit, four units to a bay, so the built-in IOL template names new nodes' interfaces `e0/0`, `e0/1`, `e0/2`, `e0/3`, `e1/0` and so on. These are the abbreviations of the `Ethernet0/0`, `Ethernet0/1`, … names that `show ip interface brief` lists, and they match the device for any interface count. The L2 and L3 images use the same numbering.
+
+```yaml
+interface_naming:
+  format: "e{bay}/{unit}"
+  ports_per_bay: 4
+```
+
+Nodes that already exist keep the names stored in their lab, and no lab file is rewritten; only IOL nodes created after the update get the new names. When you raise a node's interface count, the added interfaces follow the node: a node that still has the default `eth0`, `eth1`, … names keeps adding `eth` names so it stays consistent, and any other node adds names from its template. To relabel an existing IOL node on the canvas, open the node editor, choose **Interface naming**, pick **Cisco IOL — e{bay}/{unit}** and save. That changes the labels drawn on the canvas; the names stored in the lab file, and so those the API and the lab assistant report, stay as they were. To get the stored names too, create the node again.
+
 ### Label abbreviations
 
 A port label carries at most four letters before its first digit, slash or dot, so that it stays readable on a node card. Numbering is never changed — only the words are shortened. Built-in templates use the short form the platform itself prints where there is one, and a chosen short form otherwise:
@@ -80,6 +105,7 @@ A port label carries at most four letters before its first digit, slash or dot, 
 | Cisco IOS, IOS-XE | `FastEthernet`, `GigabitEthernet`, `TwoGigabitEthernet`, `FiveGigabitEthernet` | `Fa`, `Gi`, `Tw`, `Fi` |
 | Cisco IOS, IOS-XE | `TenGigabitEthernet`, `TwentyFiveGigE`, `FortyGigabitEthernet`, `FiftyGigabitEthernet` | `Te`, `Twe`, `Fo`, `Fif` |
 | Cisco IOS, IOS-XE | `HundredGigE`, `TwoHundredGigE`, `FourHundredGigE` | `Hu`, `Two`, `Fou` |
+| Cisco IOL | `Ethernet0/0` | `e0/0` |
 | Cisco IOS, IOS-XE | `Loopback`, `Tunnel`, `Port-channel`, `Vlan`, `Serial`, `Dialer` | `Lo`, `Tu`, `Po`, `Vl`, `Se`, `Di` |
 | Cisco ASAv, FTD | `Management0/0`, `Diagnostic0/0` | `Ma0/0`, `Diag0/0` |
 | Cisco NX-OS | `Ethernet`, `Loopback`, `Port-channel` | `Eth`, `Lo`, `Po` |
