@@ -415,7 +415,7 @@ def test_builtin_paloalto_template_matches_eve_pnetlab_image_layout(
     # virtio-net-pci default (was e1000): modern PAN-OS ships virtio
     # drivers and virtio NICs avoid the e1000 device-limit issues.
     assert paloalto["extras"]["qemu_nic"] == "virtio-net-pci"
-    assert paloalto["extras"]["qemu_version"] == "2.12.0"
+    assert "qemu_version" not in paloalto["extras"]
     assert paloalto["capabilities"] == {
         "hotplug": True,
         "max_nics": 25,

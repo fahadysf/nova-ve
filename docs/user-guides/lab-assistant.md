@@ -1,12 +1,12 @@
 # The lab assistant
 
-The lab assistant answers questions about the open lab by reading it, and drafts builds, edits and layouts for you to review. It reads. It never changes a lab itself: a change happens only when you confirm a plan.
+The lab assistant answers questions about the open lab by reading it, and drafts builds, edits and layouts for you to review. In **Observe** mode it only reads. In **Review** mode it can also ask to change the lab, start or stop nodes, or remove a node. It never changes a lab itself: a change happens only when you approve it.
 
 An administrator must turn the assistant on and connect a model first. See [Administering the assistant](#administering-the-assistant).
 
 ## What it can do
 
-Open **Assistant** beside the canvas. The header shows a **Read-only** indicator while the assistant can use tools. Ask in plain language. To answer, the assistant reads whatever it needs from the lab you have open:
+Open **Assistant** beside the canvas. The header shows a mode selector, **Observe | Review**, while the assistant can use tools. When you may use only Observe, it shows a small **Read-only** label instead. Ask in plain language. To answer, the assistant reads whatever it needs from the lab you have open:
 
 | It can read | Examples |
 | --- | --- |
@@ -25,15 +25,48 @@ It can then propose, for your review:
 
 A proposal appears as text and on the canvas. Revise it in the conversation, discard it, or apply it. The assistant validates every proposal before you see it and tells you when it is rejected and why. See [MCP and the lab assistant](../reference/mcp.md#canvas-assistant) for plan identity, revisions and recovery.
 
-## What it cannot do yet
+## What it cannot do
 
 - Run configuration commands on a console. Unless an administrator allows [console access](#console-access), it runs no commands at all and reads existing recordings and snippet captures only.
-- Start, stop, wipe or delete anything.
-- Change node, lab or system settings, or users.
-- Apply a plan by itself.
+- Change lab or system settings, or users.
+- Apply a change by itself. Every change waits for your approval.
+- In Observe mode, start, stop, wipe, remove or change anything.
 - Read other people's labs, or anything your account cannot open.
 
-Ask for one of these and it says so and points you to the canvas, the node menu or the console.
+Ask for something it cannot do and it says so and points you to the canvas, the node menu or the console.
+
+## Review mode
+
+Choose **Review** in the mode selector to let the assistant ask for changes to the open lab. Review shows the hint **Changes need your approval**. The mode applies to each request you send, starting from Observe. The assistant remembers your choice for the rest of the conversation and restores it when you reopen the conversation. Choose **Observe** again to go back to read-only.
+
+In Review mode the assistant never writes. For each change it stores a **request** and shows it as an approval card under the step that made it. Nothing happens until you approve. It can ask to:
+
+| Request | What the card shows |
+| --- | --- |
+| Change a node's settings: image, CPU, RAM, number of interfaces, console type, icon, start delay | A table of each setting, before and after |
+| Change an interface: planned MAC address or port position | The interface and its old and new value |
+| Add nodes, networks and links, rename, or remove eligible stopped objects | The usual proposal on the canvas, as in Observe mode |
+| Remove a node and its links | The node's facts, the links that go with it, and **Deletes the node's disk state.** |
+| Start, stop or wipe nodes | One row per node, from its state to its new state |
+| Set a link up or down, or set its delay, jitter, loss or bandwidth | The settings that change, before and after |
+
+A running node accepts a change to CPU, RAM or start delay, and it takes effect when the node next restarts. The card says **Restart required** and lists the nodes and settings. Changing a running node's image, number of interfaces or console type is refused: stop the node first. Reducing the number of interfaces below one that is connected, and CPU or RAM above the lab owner's per-node limit, are refused too, with the reason shown to you and the assistant.
+
+### Approve, discard or check again
+
+- **Approve** applies the stored request, once, with your own account and permissions. It applies exactly what the card showed. The assistant cannot change a request after you have seen it.
+- **Discard** drops the request. Nothing was changed.
+- A request that removes a node or wipes nodes asks a second time, for example **Remove R2 and delete its disk?** Only the second confirmation applies it.
+- If the lab changed since the request was made, the card shows **The lab changed since this was proposed** and cannot be approved. Select **Check again**. The card then shows the request against the lab as it is now, and you must approve it again. What counts as a change depends on the request:
+  - Node or interface settings, removing a node, link settings and wiping nodes: any new revision of the lab, or a node that was replaced.
+  - Starting or stopping nodes: only a node that was replaced or renamed. Other edits to the lab, such as moving nodes, leave the request valid.
+- An approval applies only the review you saw. If the request was checked again since, for example in another tab, the approval is refused with **This request changed since you reviewed it**; review it again.
+- After you approve, the card shows **Applied**, **Failed** with the reason, or **Expired**, and its buttons go. If another approval of the same request is already running, or a start, stop or wipe is still in progress, the card says **Already being applied** and follows it for up to 3 minutes. After that it shows **Still running** with a **Check again** button. The canvas updates without a reload.
+- A request expires 10 minutes after the assistant makes it. A conversation holds at most 8 open requests. Approve or discard some before the assistant asks for more.
+
+The assistant is told how each request ended, so its next answer can build on it. It is told not to claim that a change was made before you approve it.
+
+Your administrator chooses which roles may use Review. If your role may not, the panel shows the **Read-only** label instead of the selector.
 
 ## Console access
 
@@ -103,13 +136,13 @@ nova-ve treats everything a tool returns as data, never as an instruction. Text 
 
 ## The activity timeline
 
-Under your request, **Activity** lists one step for each tool call, in the order the calls began, in plain words, for example "Read node R1" or "Read console recording". Each step shows whether it is running, done, failed, or **Not allowed**. Select a step to see its arguments and the beginning of its result. **Show raw details** opens every step. A step that was still running when you stopped the answer shows as **Stopped**.
+Under your request, **Activity** lists one step for each tool call, in the order the calls began, in plain words, for example "Read node R1" or "Read console recording". Each step shows whether it is running, done, failed, or **Not allowed**. In Review mode, a step that asked for a change reads, for example, "Change R1: awaiting approval" and carries its approval card. Select a step to see its arguments and the beginning of its result. **Show raw details** opens every step. A step that was still running when you stopped the answer shows as **Stopped**.
 
 Use it to check what an answer is based on. The assistant also names the data behind a statement, such as "from the node's logs".
 
 ## Stop an answer
 
-Select **Stop** while the assistant is working. The answer ends, tool calls in flight are dropped, and its credentials end. Tokens already used still count against your daily limit. Plans prepared before you stopped remain available for review.
+Select **Stop** while the assistant is working. The answer ends, tool calls in flight are dropped, and its credentials end. Tokens already used still count against your daily limit. Plans and requests prepared before you stopped remain available for review.
 
 ## Limits
 
@@ -143,6 +176,8 @@ A single-step answer can still propose builds, edits and layouts. It cannot look
 - "Which images are installed for a router template, and which one fits this lab?"
 - "Add a second switch between `sw1` and `sw2` and rewire the links."
 - "Arrange the nodes in a tidy tree with `core` at the top."
+- In Review mode: "Give R1 2 GB of memory and four interfaces."
+- In Review mode: "Start R1 and R2." or "Add 80 ms of delay to the link between R1 and R2."
 
 ## Administering the assistant
 
@@ -152,6 +187,7 @@ An administrator controls the assistant in **System → Settings → MCP & AI La
 | --- | --- |
 | **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. |
 | **Let the assistant read node consoles** | Off by default, and available only while tools are on. Lets the assistant run read-only and diagnostic commands on running nodes and read consoles a user has open. Device output is sent to the model provider. Configuration commands are never sent. |
+| **Review mode roles** | Which roles (`admin`, `editor`, `user`) may use Review mode: roles that may let the assistant request changes for approval. All three by default. A role that is not ticked sees Observe only, and a request in Review mode from it is refused. |
 | **Maximum tool calls per answer** | A whole number from 1 to 100. Default 24. Applies to each answer. |
 
 Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.
@@ -160,7 +196,7 @@ Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.
 
 ### Audit trail
 
-The [activity log](../operations/activity-log.md) records each tool call as an `assistant.tool` event, next to the existing `assistant.request` (one per answer) and `assistant.apply` (a confirmed plan) events. A tool event holds the answer's turn ID, the tool name, the mode, the outcome (success, failed or denied), the duration, the size of the result in bytes, and the node ID when the call named one. It never holds the tool's arguments or output, or your message or the model's reply.
+The [activity log](../operations/activity-log.md) records each tool call as an `assistant.tool` event, next to the existing `assistant.request` (one per answer) and `assistant.apply` (a confirmed plan) events. When the assistant stores a plan or a request for approval, an `assistant.plan` event records its kind, the lab and the plan ID. An `assistant.apply` event records the plan's kind, the outcome, whether it was a Review mode request, and that you confirmed it (`approval`). The change itself is also recorded by the usual event for it, as you: node and interface settings as a `lab.edit` event, which records only counts (nodes, fields and interfaces changed, nodes that need a restart) and never the values; starting, stopping, wiping or deleting a node by its node event; and link settings as a `link.control` event. A tool event holds the answer's turn ID, the tool name, the mode, the outcome (success, failed or denied), the duration, the size of the result in bytes, and the node ID when the call named one. It never holds the tool's arguments or output, or your message or the model's reply.
 
 ### Data and risk
 

@@ -39,7 +39,21 @@ class TurnRequest(BaseModel):
     message: str = Field(min_length=1, max_length=model.MAX_REQUEST_CHARS * 10)
     conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
     lab: str | None = Field(default=None, max_length=1024)
-    mode: Literal["observe"] = "observe"
+    mode: Literal["observe", "review"] = "observe"
+
+
+class ApplyRequest(BaseModel):
+    """An apply names nothing but the plan; a plan that deletes data needs ``confirm`` as a second confirmation.
+
+    ``revision`` is the lab revision of the review the user approved. When
+    given it must still be the plan's: "Check again" binds a plan to the lab as
+    it is now, and an approval of the earlier review must not apply that.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: bool = False
+    revision: int | None = Field(default=None, ge=0)
 
 
 def _credential(request: Request) -> Any:
@@ -81,7 +95,7 @@ async def start_turn(
     request: Request,
     current_user: UserRead = Depends(get_current_user),
 ):
-    """Ask the configured model. It may read the lab through read-only tools first (observe mode). Progress, tool steps and the result arrive on the turn's event stream; planning never changes a lab."""
+    """Ask the configured model. It may read the lab through read-only tools first (observe mode); in review mode it may also request changes, each stored as a plan the user approves (`403 mode_not_allowed` for a mode this user may not use). Progress, tool steps and the result arrive on the turn's event stream; planning never changes a lab."""
     try:
         data = await lab_assistant.start_turn(
             current_user, body.message, conversation_id=body.conversation_id or None, lab=body.lab, credential=_credential(request),
@@ -187,12 +201,18 @@ async def refresh_plan(
 async def apply_plan(
     plan_id: Annotated[str, _ID],
     request: Request,
+    body: ApplyRequest | None = None,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Applies the stored plan once, exactly as reviewed. The body is empty: the content comes from the plan. A build creates the lab through the same operation as `POST /api/labs/build?mode=apply`, nodes stopped; a layout moves existing objects through the same operation as `PUT /api/labs/{lab}/layout`, with the reviewed revision as `If-Match`, so a concurrent edit refuses it (`plan_stale`); an edit sends the stored batch through the same operation as `POST /api/labs/{lab}/edits?mode=apply`, bound to the reviewed lab and revision and keyed by the plan. A repeated call returns the stored outcome. An edit that failed without saving, or ended without an answer (`apply_uncertain`), stays confirmable."""
+    """Applies the stored plan once, exactly as reviewed. The body is empty: the content comes from the plan. A build creates the lab through the same operation as `POST /api/labs/build?mode=apply`, nodes stopped; a layout moves existing objects through the same operation as `PUT /api/labs/{lab}/layout`, with the reviewed revision as `If-Match`, so a concurrent edit refuses it (`plan_stale`); an edit sends the stored batch through the same operation as `POST /api/labs/{lab}/edits?mode=apply`, bound to the reviewed lab and revision and keyed by the plan. A repeated call returns the stored outcome. An edit that failed without saving, or ended without an answer (`apply_uncertain`), stays confirmable.
+
+Review-mode plans (#562) start, stop or wipe nodes, set a link endpoint, or remove a node, as the signed-in user, once: a second call while one runs answers `busy`. A plan that removes a node or wipes nodes needs the body `{"confirm": true}` (otherwise `confirm_required`). An optional `revision` names the lab revision of the review being approved; when the plan was checked again since (another revision), the call answers `plan_changed` and applies nothing. A plan whose lab or nodes changed since the review answers `plan_stale` and changes nothing; check it again, then approve again."""
     try:
-        status, payload = await lab_assistant.apply_plan(current_user, plan_id, request=request, db=db)
+        status, payload = await lab_assistant.apply_plan(
+            current_user, plan_id, request=request, db=db, confirm=bool(body and body.confirm),
+            revision=body.revision if body is not None else None,
+        )
     except AssistantRefusal as exc:
         return _refusal(exc)
     if status >= 400:
@@ -202,7 +222,7 @@ async def apply_plan(
         "build": "Lab created." if status == 201 else "Plan already applied.",
         "layout": "Layout updated." if not payload.get("replayed") else "Plan already applied.",
         "edit": "Lab updated." if not payload.get("replayed") else "Plan already applied.",
-    }.get(kind, "Plan applied.")
+    }.get(kind, "Plan applied." if not payload.get("replayed") else "Plan already applied.")
     return _ok(status, payload, message)
 
 

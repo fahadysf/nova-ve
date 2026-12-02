@@ -51,6 +51,7 @@
     assistant_daily_limit?: number;
     assistant_tools_enabled?: boolean;
     assistant_console_enabled?: boolean;
+    assistant_review_roles?: string[];
     assistant_max_tool_calls?: number;
     assistant_api_key_configured?: boolean;
     assistant_api_key_source?: 'vault' | 'env' | 'none';
@@ -99,6 +100,7 @@
   let dailyLimit = 100000;
   let toolsEnabled = true;
   let consoleEnabled = false;
+  let reviewRoles: string[] = ['admin', 'editor', 'user'];
   let maxToolCalls: number | string = 24;
   let apiKeyInput = '';
   let showApiKey = false;
@@ -148,6 +150,7 @@
     dailyLimit = data.assistant_daily_limit ?? 100000;
     toolsEnabled = data.assistant_tools_enabled ?? true;
     consoleEnabled = data.assistant_console_enabled ?? false;
+    reviewRoles = [...(data.assistant_review_roles ?? ['admin', 'editor', 'user'])];
     maxToolCalls = data.assistant_max_tool_calls ?? 24;
   }
 
@@ -182,6 +185,10 @@
     }
   }
 
+  function toggleReviewRole(role: string) {
+    reviewRoles = reviewRoles.includes(role) ? reviewRoles.filter((r) => r !== role) : [...reviewRoles, role];
+  }
+
   function parseOrigins(raw: string): string[] {
     return raw
       .split(/[\n,]+/)
@@ -210,6 +217,7 @@
         assistant_daily_limit: Number(dailyLimit),
         assistant_tools_enabled: toolsEnabled,
         assistant_console_enabled: consoleEnabled,
+        assistant_review_roles: reviewRoles,
         assistant_max_tool_calls: Number(maxToolCalls)
       };
       if (apiKeyInput.trim()) {
@@ -572,6 +580,25 @@
           running nodes and read consoles you have open. Device output is sent to the model provider.
           Configuration commands are never sent.
         </p>
+        <fieldset class="space-y-1.5" disabled={!toolsEnabled} aria-describedby="assistant-review-roles-help">
+          <legend class="text-[11px] uppercase tracking-[0.05em] text-gray-500">Review mode roles</legend>
+          <div class="flex flex-wrap gap-3">
+            {#each ALL_ROLES as role (role)}
+              <label class="flex items-center gap-1.5 text-sm text-gray-200">
+                <input
+                  type="checkbox"
+                  checked={reviewRoles.includes(role)}
+                  on:change={() => toggleReviewRole(role)}
+                  data-testid={`assistant-review-role-${role}`}
+                />
+                <span class="capitalize">{role}</span>
+              </label>
+            {/each}
+          </div>
+          <p id="assistant-review-roles-help" class="text-[11px] leading-relaxed text-gray-500">
+            Roles that may let the assistant request changes for approval.
+          </p>
+        </fieldset>
         <div>
           <label class="block text-[11px] uppercase tracking-[0.05em] text-gray-500" for="assistant-max-tool-calls">
             Maximum tool calls per answer ({MIN_TOOL_CALLS}–{MAX_TOOL_CALLS})

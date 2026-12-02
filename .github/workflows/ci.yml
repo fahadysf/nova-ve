@@ -47,6 +47,9 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: mkdir -p .nova-data/labs .nova-data/images .nova-data/tmp .nova-data/templates
 
+      - name: Install disk image tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils e2fsprogs fdisk
+
       - name: Run backend tests
         run: python -m pytest
 

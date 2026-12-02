@@ -14,6 +14,6 @@ qemu_options: -machine type=q35,accel=kvm -nodefaults -rtc base=utc -cpu host
 capabilities:
   machine: q35
   hotplug: true
-  max_nics: 8
+  max_nics: 22
 interface_naming:
   format: 10GE1/0/{port}
