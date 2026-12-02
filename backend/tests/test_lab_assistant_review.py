@@ -1062,9 +1062,10 @@ PLAN_A = "a" * 32
 PLAN_B = "28841a2f" + "0" * 24
 
 
-def claims(text, *, known=(), context="", review=True, stored=False, pending=False):
+def claims(text, *, known=(), pending=(), context="", review=True, stored=False):
     return agent.unverified_claim(
-        text, known_ids=set(known), context=context, review=review, stored=stored, pending=pending,
+        text, known_ids=set(known) | set(pending), pending_ids=set(pending), context=context, review=review,
+        stored=stored,
     )
 
 
@@ -1078,42 +1079,79 @@ def claims(text, *, known=(), context="", review=True, stored=False, pending=Fal
     "A change request was created for R1.",
     "I created a change request for R1.",
     "Done.\nThe change request has been submitted.",
+    "I've requested the start of vyos-2; it will boot once you approve it.",
+    "I've requested to start vyos-2. Once you approve the plan, the node will start.",
+    "Requested: start vyos-2 — awaiting approval.",
+    "The start of vyos-2 is pending your approval.",
+    "Plan ID: 28841a2f… (awaiting approval)",
+    "Done! I requested a restart of vyos-2 for you.",
+    "I asked that vyos-2 be started; it was sent for approval.",
+    "R1 was updated, and the change is awaiting approval.",
+    "Sure, I have requested that R2 be wiped.",
+    "I created a change request, and you can approve it in the panel.",
 ])
 async def test_a_claimed_request_with_no_plan_in_review_mode_is_flagged(text):
     assert claims(text)
+    # Another request that waits does not make the claim true.
+    assert claims(text, pending={PLAN_A})
 
 
 @pytest.mark.parametrize("text", [
     f"Plan {PLAN_A} is awaiting your approval.",
     f"Plan {PLAN_A[:8]} is awaiting your approval.",
+    f"Your earlier request, plan {PLAN_A[:12]}, is still pending your approval.",
     "Nothing was requested; tell me which node to start.",
     "No change request was created in this answer.",
     "I did not request anything and I have not created a plan.",
     "If you want, I can request the start of R1 and you can then approve the plan.",
+    "I can request that if you want.",
+    "Earlier I requested the start of R1 as a plan, and you approved it; it was applied.",
+    "Before, I created a change request for R2, and it is already applied.",
     "R1 has 128 MB of RAM and two interfaces.",
     "I cannot make changes in this mode; use the node menu.",
+    "I can't request that: the node is running.",
+    "Once you tell me which node, I will request the start as a plan.",
+    "Tell me the new RAM size and I'll ask for the change.",
+    "The checksum is 0123456789abcdef0123456789abcdef.",
+    "R1 is running image vyos-2026.11.20-0016-rolling.",
 ])
 async def test_replies_that_cite_a_real_plan_or_make_no_claim_are_not_flagged(text):
-    assert not claims(text, known={PLAN_A})
+    assert not claims(text, pending={PLAN_A}, known={PLAN_A})
 
 
-async def test_a_request_claim_is_ignored_when_the_turn_stored_a_plan_or_one_is_pending():
+async def test_a_plan_that_expired_or_was_dropped_is_still_a_real_id():
+    assert not claims(f"Plan {PLAN_B} expired.", known={PLAN_B})
+    assert not claims(f"Plan {PLAN_B[:8]} was applied.", known={PLAN_B})
+    assert claims(f"Plan {PLAN_B} expired.", known={PLAN_A})
+
+
+async def test_a_claim_is_ignored_when_the_turn_stored_a_plan_or_the_mode_cannot_request():
     text = "I've requested the start of vyos-2 as a plan. It is awaiting your approval."
     assert not claims(text, stored=True)
-    assert not claims(text, known={PLAN_A}, pending=True)
+    assert not claims(f"See plan {'b' * 32}.", stored=True)
     # Observe mode has no requests to claim; the sentence is only text there.
     assert not claims(text, review=False)
     assert not claims("I cannot make changes in observe mode.", review=False)
 
 
+async def test_a_clause_citing_the_pending_plan_is_not_a_claim_but_a_second_one_is():
+    text = f"Plan {PLAN_A[:8]} is awaiting your approval. I also requested a restart of R2."
+    assert claims(text, pending={PLAN_A})
+    assert not claims(f"Plan {PLAN_A[:8]} is awaiting your approval.", pending={PLAN_A})
+
+
 async def test_an_unknown_plan_id_is_flagged_in_any_mode():
     unknown = "b" * 32
     for review in (True, False):
-        assert claims(f"See plan {unknown}.", known={PLAN_A}, review=review, stored=True)
+        assert claims(f"See plan {unknown}.", known={PLAN_A}, review=review)
+        assert claims(f"See plan {unknown.upper()}.", known={PLAN_A}, review=review)
     assert claims("Plan deadbeef1234 was approved.", known={PLAN_A}, review=False)
     assert not claims(f"See plan {PLAN_A}.", known={PLAN_A}, review=False)
+    assert not claims(f"See plan {PLAN_A.upper()}.", known={PLAN_A}, review=False)
     # An id the model was handed (a tool result, the user's own words) is not invented.
-    assert not claims(f"The checksum is {unknown}.", context=f'{{"checksum": "{unknown}"}}', review=False)
+    assert not claims(f"The plan checksum is {unknown}.", context=f'{{"checksum": "{unknown}"}}', review=False)
+    # A hash in a sentence that has nothing to do with plans or requests is left alone.
+    assert not claims(f"The image hash is {unknown}.", review=False)
 
 
 async def test_a_reply_claiming_a_request_that_no_tool_made_gets_the_notice(client, review_service):
@@ -1212,3 +1250,60 @@ async def test_the_tools_note_stays_bounded_and_keeps_roles_alternating():
     last = messages[5]["content"]
     assert "get_node R1 -> ok" in last and last.endswith("\n\nthree")
     assert not any(agent.TOOLS_USED_INTRO in message["content"] for message in messages if message["role"] == "assistant")
+
+
+async def test_a_claim_beside_a_pending_request_gets_the_narrower_notice(client, review_service):
+    service = review_service
+    first, _events, result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    pending_id = result["untrusted_data"]["plan_id"]
+    service.script.steps[:] = [say("I created a change request for R2.")]
+    snapshot, events = await turn(client, service, "And R2?", conversation_id=first["conversation_id"])
+    expected = {"reason": "unverified_claim", "message": agent.UNVERIFIED_CLAIM_NOTICE_PENDING}
+    assert [entry["data"] for entry in event(events, "notice")] == [expected]
+    assert "nothing is waiting" not in snapshot["reply"]
+    assert snapshot["reply"] == "I created a change request for R2.\n\n" + agent.UNVERIFIED_CLAIM_NOTICE_PENDING
+    # The pending request is still the one that waits.
+    service.script.steps[:] = [say(f"Plan {pending_id[:8]} is awaiting your approval.")]
+    _snapshot, events = await turn(client, service, "Anything pending?", conversation_id=first["conversation_id"])
+    assert not event(events, "notice")
+
+
+async def test_no_notice_when_this_answer_stored_a_plan(client, review_service):
+    service = review_service
+    service.script.steps[:] = [
+        use(call("update_node", node_id=1, changes={"ram": 2048})),
+        say(f"I requested it as a plan: {'b' * 32} is awaiting your approval."),
+    ]
+    snapshot, events = await turn(client, service)
+    assert snapshot["plan_ids"] and not event(events, "notice")
+
+
+async def test_the_notice_never_goes_back_to_the_model_as_assistant_text(client, review_service):
+    service = review_service
+    claim = "I've requested the start of vyos-2 as a plan."
+    service.script.steps[:] = [say(claim)]
+    snapshot, _events = await turn(client, service)
+    conversation_id = snapshot["conversation_id"]
+    # The panel and the API show the reply with its notice, apart from the stored words of the model.
+    assert snapshot["reply"] == claim + "\n\n" + agent.UNVERIFIED_CLAIM_NOTICE
+    stored = service._conversations[conversation_id].messages[-1]
+    assert stored.text == claim and stored.notice["reason"] == "unverified_claim"
+    assert service_module._told(stored) == claim
+
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service, "What now?", conversation_id=conversation_id)
+    history = service.script.calls[-1]["messages"]
+    assistant = [message["content"] for message in history if message["role"] == "assistant"]
+    assert assistant == [claim]
+    assert not any(agent.UNVERIFIED_CLAIM_NOTICE in message["content"] for message in history[1:])
+
+
+async def test_a_plan_that_left_the_store_is_still_a_real_id_of_the_conversation(client, review_service):
+    service = review_service
+    first, _events, result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    plan_id = result["untrusted_data"]["plan_id"]
+    assert plan_id in service._conversations[first["conversation_id"]].plan_ids
+    del service._plans[plan_id]
+    service.script.steps[:] = [say(f"Plan {plan_id} expired, so nothing was changed.")]
+    snapshot, events = await turn(client, service, "What happened?", conversation_id=first["conversation_id"])
+    assert snapshot["reply"] == f"Plan {plan_id} expired, so nothing was changed." and not event(events, "notice")

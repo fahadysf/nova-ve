@@ -268,7 +268,8 @@ class Message:
     step_notes: list[str] | None = None
     # What happened to plans since the previous turn (#562), told to the model with this message.
     outcomes: list[str] | None = None
-    # A server-written notice about this reply (#581): ``{reason, message}``.
+    # A server-written notice about this reply (#581): ``{reason, message}``. It is shown after the
+    # text but kept out of it, so the model never reads it back as its own words.
     notice: dict | None = None
 
 
@@ -292,6 +293,8 @@ class Conversation:
     # What ended console configuration plans may have left in this conversation: text removed wherever it appears
     # (line text past its first word, the values the profile redacts). Never shown.
     scrub_tails: set = field(default_factory=set)
+    # Every plan the conversation ever made, so a plan that expired or was dropped is still a real id (#581).
+    plan_ids: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -1379,7 +1382,8 @@ class LabAssistantService:
 
     @staticmethod
     def _message_view(message: Message) -> dict:
-        view: dict[str, Any] = {"id": message.id, "role": message.role, "text": message.text, "at": _iso(message.at)}
+        text = message.text + ("\n\n" + message.notice["message"] if message.notice else "")
+        view: dict[str, Any] = {"id": message.id, "role": message.role, "text": text, "at": _iso(message.at)}
         if message.design_error is not None:
             view["design_error"] = message.design_error
         if message.steps:
@@ -1896,6 +1900,7 @@ class LabAssistantService:
             expires_at=now + PLAN_TTL_SECONDS,
         )
         self._plans[plan.id] = plan
+        self._remember_plan(plan)
         self._schedule_plan_audit(turn.user, plan)
         return plan
 
@@ -1928,6 +1933,7 @@ class LabAssistantService:
             positions=positions,
         )
         self._plans[plan.id] = plan
+        self._remember_plan(plan)
         self._schedule_plan_audit(turn.user, plan)
         return plan
 
@@ -1960,6 +1966,7 @@ class LabAssistantService:
             revision=preview["target"]["revision"],
         )
         self._plans[plan.id] = plan
+        self._remember_plan(plan)
         self._schedule_plan_audit(turn.user, plan)
         return plan
 
@@ -2198,6 +2205,7 @@ class LabAssistantService:
             scrub_tails=tuple(draft.get("scrub_tails") or ()),
         )
         self._plans[plan.id] = plan
+        self._remember_plan(plan)
         self._schedule_plan_audit(turn.user, plan)
         return plan
 
@@ -3056,6 +3064,12 @@ class LabAssistantService:
             )
         except Exception:  # noqa: BLE001 — the audit writer must never fail a turn
             logger.exception("lab assistant plan %s: audit write failed", plan.id)
+
+    def _remember_plan(self, plan: Plan) -> None:
+        """Keep the id of ``plan`` with its conversation for as long as the conversation lives (#581)."""
+        conversation = self._conversations.get(plan.conversation_id)
+        if conversation is not None:
+            conversation.plan_ids.add(plan.id)
 
     def _note_outcome(self, plan: Plan, outcome: str) -> None:
         """Tell the conversation's next turn what happened to ``plan`` (applied, failed, stale, discarded, expired)."""

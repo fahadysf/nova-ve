@@ -117,6 +117,8 @@ REPLY_TRUNCATED_NOTE = "\n\n[Reply truncated]"
 # Appended to a reply that names a change request this answer never created (#581).
 UNVERIFIED_CLAIM_REASON = "unverified_claim"
 UNVERIFIED_CLAIM_NOTICE = "No change request was created in this answer; nothing is waiting for approval."
+# The same, when an earlier request of the conversation still waits.
+UNVERIFIED_CLAIM_NOTICE_PENDING = "No change request was created in this answer."
 # Registry tool executions running at once, process-wide.
 REGISTRY_CONCURRENCY = 4
 DEFAULT_MAX_TOOL_CALLS = 24
@@ -352,25 +354,35 @@ def build_agent_messages(
     return messages
 
 
-_HEX32 = re.compile(r"(?<![0-9A-Fa-f])[0-9a-f]{32}(?![0-9A-Fa-f])")
-_PLAN_PREFIX = re.compile(r"\bplan\s+#?([0-9a-f]{8,31})(?![0-9A-Fa-f])", re.IGNORECASE)
-_SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
-# A sentence that denies, asks, plans or conditions is not a claim that a request exists.
+_HEX32 = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.IGNORECASE)
+_PLAN_PREFIX = re.compile(r"\bplan\s+#?([0-9a-f]{8,31})(?![0-9a-f])", re.IGNORECASE)
+_HEX_RUN = re.compile(r"(?<![0-9a-f])[0-9a-f]{8,32}(?![0-9a-f])", re.IGNORECASE)
+_SENTENCE = re.compile(r"(?<=[.!?])\s+")
+_LINE = re.compile(r"(?<=[.!?])\s+|\n+")
+_CLAUSE = re.compile(r"\s*[;:\u2014\u2013]\s*|,\s+")
+_ABOUT_REQUESTS = re.compile(r"\b(?:plan|requests?|requested|approv\w*)", re.IGNORECASE)
+# A clause that denies, asks, plans or conditions is not a claim that a request exists...
 _NOT_A_CLAIM = re.compile(
     r"\b(?:no|not|nothing|none|never|cannot|unable|without|if|would|could|can|will|once|when|unless|should|may|"
     r"whether)\b|n't|'ll",
     re.IGNORECASE,
 )
+# ...and neither is a sentence that recalls one.
+_RECALLS = re.compile(r"\b(?:earlier|previous|previously|before|already)\b", re.IGNORECASE)
+_I = r"\bi(?:'ve|\s+have)?\s+(?:(?:also|now|just|then)\s+)?"
 _CLAIM = re.compile(
     "|".join((
-        r"\bawait(?:s|ing)\s+your\s+approval",
-        r"\bwaiting\s+(?:for\s+)?your\s+approval",
+        r"\bawait(?:s|ing)\s+(?:your\s+)?approval",
+        r"\bwaiting\s+(?:for\s+)?(?:your\s+)?approval",
+        r"\bpending\s+(?:your\s+)?approval",
+        r"\bsent\s+for\s+(?:your\s+)?approval",
         r"\bapprove\s+(?:the|this|that|my)\s+(?:plan|request|change)",
         r"\brequested\b.{0,80}\bas\s+a\s+plan",
         r"\b(?:created|submitted|raised|filed|queued)\b.{0,40}\b(?:plan|change\s+request)",
-        r"\bi(?:'ve|\s+have)?\s+(?:requested|submitted)\s+(?:the|a|an|that|this)\s+"
+        _I + r"(?:requested|submitted)\s+(?:the|a|an|that|this)\s+"
         r"(?:start|stop|wipe|removal|deletion|change|changes|update|plan|request|link|rename|resize)",
-        r"\bplan\s+#?[0-9a-f]{8,32}\b",
+        _I + r"(?:requested|asked)\s+(?:to|that)\b",
+        _I + r"requested\s+an?\s+\w+",
         r"\bchange\s+request\b.{0,60}\b(?:was|has\s+been|is)\s+(?:created|submitted|made|sent|raised|filed|opened|pending)",
     )),
     re.IGNORECASE,
@@ -378,29 +390,40 @@ _CLAIM = re.compile(
 
 
 def unverified_claim(
-    text: str, *, known_ids: set[str], context: str, review: bool, stored: bool, pending: bool,
+    text: str, *, known_ids: set[str], pending_ids: set[str], context: str, review: bool, stored: bool,
 ) -> bool:
     """Whether ``text`` names a change request that this answer did not create (#581).
 
-    ``known_ids`` are the plans of the conversation and ``pending`` says one still awaits approval;
+    ``known_ids`` are every plan the conversation made and ``pending_ids`` those still awaiting approval;
     ``context`` is what the model was given (system prompt, user messages, tool results): ids it was
-    handed are not invented. In review mode, a reply that claims a request was made when the turn
-    ``stored`` no plan counts too, unless the sentence cites a real plan or a real plan is pending.
+    handed are not invented. A turn that ``stored`` a plan is never flagged. A 32-hex id (or "plan" and
+    8 or more hex characters) that is no known plan counts, in any mode, when its sentence is about plans,
+    requests or approval. In review mode, a clause that claims a request was made counts too, unless it
+    denies, asks or conditions, its sentence recalls an earlier request, or its sentence cites a pending plan.
     """
-    for token in _HEX32.findall(text):
-        if token not in known_ids and token not in context:
-            return True
-    for match in _PLAN_PREFIX.finditer(text):
-        prefix = match.group(1).lower()
-        if not any(known.startswith(prefix) for known in known_ids) and prefix not in context:
-            return True
-    if not review or stored or pending:
+    if stored:
         return False
+    context = context.lower()
     for sentence in _SENTENCE.split(text):
-        if _NOT_A_CLAIM.search(sentence) or not _CLAIM.search(sentence):
+        if not _ABOUT_REQUESTS.search(sentence):
             continue
-        cited = [token.lower() for token in re.findall(r"[0-9a-fA-F]{8,32}", sentence)]
-        if not any(known.startswith(token) for token in cited for known in known_ids):
+        for token in _HEX32.findall(sentence):
+            if token.lower() not in known_ids and token.lower() not in context:
+                return True
+        for match in _PLAN_PREFIX.finditer(sentence):
+            prefix = match.group(1).lower()
+            if not any(known.startswith(prefix) for known in known_ids) and prefix not in context:
+                return True
+    if not review:
+        return False
+    for sentence in _LINE.split(text):
+        if _RECALLS.search(sentence):
+            continue
+        # A sentence that names a pending plan is about that plan.
+        cited = [token.lower() for token in _HEX_RUN.findall(sentence)]
+        if any(pending.startswith(token) for token in cited for pending in pending_ids):
+            continue
+        if any(not _NOT_A_CLAIM.search(clause) and _CLAIM.search(clause) for clause in _CLAUSE.split(sentence)):
             return True
     return False
 
@@ -1663,20 +1686,23 @@ class AgentLoop:
             text += " Changes are waiting for your approval."
         return text
 
-    def _unverified_claim(self, text: str) -> bool:
-        """The reply names a request id or a request that no tool of this conversation created (#581)."""
+    def _unverified_claim(self, text: str) -> str | None:
+        """The notice for a reply that names a request id or a request that no tool of this answer created (#581)."""
         from app.services.lab_assistant import PLAN_PROPOSED
 
         plans = [plan for plan in self.service._plans.values() if plan.conversation_id == self.conversation.id]
-        known = {plan.id for plan in plans}
+        known = {plan.id for plan in plans} | set(self.conversation.plan_ids)
+        pending = {plan.id for plan in plans if plan.status == PLAN_PROPOSED}
         context = "\n".join(
             str(message.get("content") or "") for message in self.messages if message.get("role") != "assistant"
         )
-        stored = bool(self.turn.plan_ids or self.turn.plan_id)
-        pending = any(plan.status == PLAN_PROPOSED for plan in plans)
-        return unverified_claim(
-            text, known_ids=known, context=context, review=self.mode == MODE_REVIEW, stored=stored, pending=pending,
+        flagged = unverified_claim(
+            text, known_ids=known, pending_ids=pending, context=context, review=self.mode == MODE_REVIEW,
+            stored=bool(self.turn.plan_ids or self.turn.plan_id),
         )
+        if not flagged:
+            return None
+        return UNVERIFIED_CLAIM_NOTICE_PENDING if pending else UNVERIFIED_CLAIM_NOTICE
 
     def _finish(self, reply: str, *, fail: tuple[str, str] | None = None) -> None:
         from app.services.lab_assistant import ROLE_ASSISTANT, Message, _now
@@ -1693,16 +1719,17 @@ class AgentLoop:
             elif fail is None:
                 raise model.ProviderError("bad_output", "The model returned no answer.")
         notice = None
-        if fail is None and text and self._unverified_claim(text):
-            notice = {"reason": UNVERIFIED_CLAIM_REASON, "message": UNVERIFIED_CLAIM_NOTICE}
-            text += "\n\n" + UNVERIFIED_CLAIM_NOTICE
+        flagged = self._unverified_claim(text) if fail is None and text else None
+        if flagged:
+            notice = {"reason": UNVERIFIED_CLAIM_REASON, "message": flagged}
         entry = Message(
             id=secrets.token_hex(8), role=ROLE_ASSISTANT, text=text, at=_now(),
             steps=[compact_step(step) for step in turn.steps] or None, step_notes=list(self.notes) or None,
             notice=notice,
         )
         conversation.messages.append(entry)
-        turn.reply = text
+        # The model's own words stay in ``entry.text``; the notice is shown with them but never read back.
+        turn.reply = svc._message_view(entry)["text"]
         rejection = self.rejection
         if rejection is not None and fail is None:
             conversation.rejected = rejection

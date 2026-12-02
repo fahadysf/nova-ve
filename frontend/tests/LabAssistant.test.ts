@@ -712,20 +712,54 @@ describe('LabAssistant tool activity', () => {
     const reply = screen.getAllByTestId('assistant-message').find((entry) => entry.getAttribute('data-role') === 'assistant');
     expect(reply).toHaveTextContent('Plan abc is awaiting your approval.');
     // The reply bubble carries the model's words only: the notice shows once, as the box under it.
-    expect(reply).not.toHaveTextContent(message);
+    expect(reply?.textContent?.split(message).length).toBe(2);
     expect(screen.getByTestId('assistant-log').textContent?.split(message).length).toBe(2);
   });
 
-  it('shows a stored unverified-claim notice under the reply of a reloaded conversation', async () => {
+  it('keeps each reply\'s own notice across turns', async () => {
     renderPanel();
     await send();
-    const message = 'No change request was created in this answer; nothing is waiting for approval.';
+    const first = 'No change request was created in this answer; nothing is waiting for approval.';
+    const second = 'No change request was created in this answer.';
     await emit('message', {
-      message: { id: 'm9', role: 'assistant', text: `I requested it.\n\n${message}`, at: null, notice: { reason: 'unverified_claim', message } },
+      message: { id: 'a1', role: 'assistant', text: `I requested it.\n\n${first}`, at: null, notice: { reason: 'unverified_claim', message: first } }
     });
+    await emit('done', { status: 'succeeded' });
+    typeRequest('Again');
+    startAssistantTurn.mockResolvedValue(turn({ id: 'cd'.repeat(16) }));
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await emit('notice', { reason: 'unverified_claim', message: second });
+    await emit('message', {
+      message: { id: 'a2', role: 'assistant', text: `I created a change request.\n\n${second}`, at: null, notice: { reason: 'unverified_claim', message: second } }
+    });
+    await emit('done', { status: 'succeeded' });
+    const notices = screen.getAllByTestId('assistant-notice');
+    expect(notices.map((entry) => entry.textContent?.trim())).toEqual([first, second]);
+    const replies = screen.getAllByTestId('assistant-message').filter((entry) => entry.getAttribute('data-role') === 'assistant');
+    expect(replies[0]).toHaveTextContent(first);
+    expect(replies[1]).toHaveTextContent(second);
+  });
+
+  it('shows a stored unverified-claim notice under the reply of a reloaded conversation', async () => {
+    const message = 'No change request was created in this answer; nothing is waiting for approval.';
+    window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'lab', path: '/' + LAB }, messages: [
+        { id: 'm1', role: 'user', text: 'Start vyos-2', at: null },
+        {
+          id: 'm2', role: 'assistant', text: `I requested it.\n\n${message}`, at: null,
+          notice: { reason: 'unverified_claim', message }
+        }
+      ],
+      plan: null, active_turn_id: null, turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits
+    });
+    renderPanel();
+    expect(await screen.findByText('I requested it.')).toBeTruthy();
     const notices = screen.getAllByTestId('assistant-notice');
     expect(notices).toHaveLength(1);
     expect(notices[0]).toHaveAttribute('data-reason', 'unverified_claim');
+    expect(notices[0]).toHaveTextContent(message);
+    expect(screen.getByTestId('assistant-log').textContent?.split(message).length).toBe(2);
   });
 
   it('keeps a visible Stop button while the turn runs and cancels through it', async () => {
