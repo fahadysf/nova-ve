@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -109,13 +110,17 @@ async def test_worker_warning_and_live_mac_cadence_use_the_backend_loop(
             lab_id=lab_id, node_id=1, interface_index=0, message="fixture warning",
         )
         await asyncio.to_thread(service._schedule_live_mac_cadence, lab_data, lab_id, 1, [{"index": 0}])
-        event_types = set()
-        for _ in range(2):
+        # Collect every event: one warning plus the cadence's three reads.
+        # Their order is not guaranteed. Each publish takes the lab lock,
+        # which retries every 50 ms, and with the cadence waits skipped a
+        # warning that misses the lock once can arrive last (#586).
+        event_types = Counter()
+        for _ in range(4):
             sending_loop, event = await asyncio.wait_for(listener.events.get(), timeout=3)
             assert sending_loop is loop
-            event_types.add(event["type"])
+            event_types[event["type"]] += 1
             assert event["payload"]["node_id"] == 1
-        assert event_types == {"node_warning", "interface_live_mac"}
+        assert event_types == {"node_warning": 1, "interface_live_mac": 3}
         assert hub.head_seq(lab_id) == 0
     finally:
         cadence_tasks = asyncio.all_tasks() - current_tasks
