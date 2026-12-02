@@ -73,6 +73,12 @@ def _load_settings_overrides() -> dict:
 
 _VALID_MCP_ROLES = ("admin", "editor", "user")
 _LAB_ASSISTANT_API_KEY_SECRET = "lab_assistant_api_key"
+# Autonomous mode caps (#563): the duration has a hard maximum of 60 minutes.
+_AUTONOMOUS_BOUNDS = {
+    "LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES": (5, 60),
+    "LAB_ASSISTANT_AUTONOMOUS_MAX_PLANS": (1, 50),
+    "LAB_ASSISTANT_AUTONOMOUS_MAX_CONFIG_LINES": (0, 1000),
+}
 
 
 def _validate_mcp_roles(value, setting: str = "MCP_ALLOWED_ROLES", label: str = "MCP") -> list[str]:
@@ -135,12 +141,25 @@ def _validate_assistant_url(value) -> str:
 
 
 def _validate_override(key: str, value) -> object:
-    if key in {"MCP_ENABLED", "LAB_ASSISTANT_ENABLED", "LAB_ASSISTANT_TOOLS_ENABLED", "LAB_ASSISTANT_CONSOLE_ENABLED"}:
+    if key in {
+        "MCP_ENABLED", "LAB_ASSISTANT_ENABLED", "LAB_ASSISTANT_TOOLS_ENABLED", "LAB_ASSISTANT_CONSOLE_ENABLED",
+        "LAB_ASSISTANT_AUTONOMOUS_ENABLED",
+    }:
         return bool(value)
     if key == "MCP_ALLOWED_ROLES":
         return _validate_mcp_roles(value)
     if key == "LAB_ASSISTANT_REVIEW_ROLES":
         return _validate_mcp_roles(value, key, "review mode")
+    if key == "LAB_ASSISTANT_AUTONOMOUS_ROLES":
+        return _validate_mcp_roles(value, key, "autonomous mode")
+    if key in _AUTONOMOUS_BOUNDS:
+        low, high = _AUTONOMOUS_BOUNDS[key]
+        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            raise ValueError(f"{key} must be a whole number.")
+        ivalue = int(value)
+        if not low <= ivalue <= high:
+            raise ValueError(f"{key} must be between {low} and {high}.")
+        return ivalue
     if key == "MCP_ALLOWED_ORIGINS":
         return _validate_mcp_origins(value)
     if key == "LAB_ASSISTANT_PROVIDER":
@@ -421,6 +440,13 @@ async def get_settings_route(
             "assistant_max_tool_calls": int(getattr(settings, "LAB_ASSISTANT_MAX_TOOL_CALLS", 24)),
             "assistant_console_enabled": bool(getattr(settings, "LAB_ASSISTANT_CONSOLE_ENABLED", False)),
             "assistant_review_roles": list(getattr(settings, "LAB_ASSISTANT_REVIEW_ROLES", ["admin", "editor", "user"])),
+            "assistant_autonomous_enabled": bool(getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_ENABLED", False)),
+            "assistant_autonomous_roles": list(getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_ROLES", ["admin"])),
+            "assistant_autonomous_max_minutes": int(getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES", 30)),
+            "assistant_autonomous_max_plans": int(getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_MAX_PLANS", 20)),
+            "assistant_autonomous_max_config_lines": int(
+                getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_MAX_CONFIG_LINES", 200)
+            ),
             "assistant_api_key_configured": api_key_source != "none",
             "assistant_api_key_source": api_key_source,
             "assistant_api_key_hint": api_key_hint,
@@ -586,6 +612,11 @@ class LabAutomationUpdateBody(BaseModel):
     assistant_max_tool_calls: int | None = None
     assistant_console_enabled: bool | None = None
     assistant_review_roles: list[str] | None = None
+    assistant_autonomous_enabled: bool | None = None
+    assistant_autonomous_roles: list[str] | None = None
+    assistant_autonomous_max_minutes: int | None = None
+    assistant_autonomous_max_plans: int | None = None
+    assistant_autonomous_max_config_lines: int | None = None
     assistant_api_key: str | None = None
     clear_api_key: bool = False
 
@@ -614,6 +645,11 @@ _LAB_AUTOMATION_FIELD_MAP = {
     "assistant_max_tool_calls": "LAB_ASSISTANT_MAX_TOOL_CALLS",
     "assistant_console_enabled": "LAB_ASSISTANT_CONSOLE_ENABLED",
     "assistant_review_roles": "LAB_ASSISTANT_REVIEW_ROLES",
+    "assistant_autonomous_enabled": "LAB_ASSISTANT_AUTONOMOUS_ENABLED",
+    "assistant_autonomous_roles": "LAB_ASSISTANT_AUTONOMOUS_ROLES",
+    "assistant_autonomous_max_minutes": "LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES",
+    "assistant_autonomous_max_plans": "LAB_ASSISTANT_AUTONOMOUS_MAX_PLANS",
+    "assistant_autonomous_max_config_lines": "LAB_ASSISTANT_AUTONOMOUS_MAX_CONFIG_LINES",
 }
 
 

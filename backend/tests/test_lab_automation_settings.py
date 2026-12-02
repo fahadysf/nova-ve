@@ -442,3 +442,40 @@ async def test_review_roles_are_validated_and_round_trip(admin_client, monkeypat
     assert resp.status_code == 200
     assert get_settings().LAB_ASSISTANT_REVIEW_ROLES == []
     assert (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]["assistant_review_roles"] == []
+
+
+async def test_autonomous_settings_are_validated_and_round_trip(admin_client, monkeypatch):
+    """#563: Autonomous mode is off by default, for administrators only, with caps held to their ranges."""
+    monkeypatch.setattr("app.routers.system.audit_service.record", AsyncMock())
+    settings = (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert settings["assistant_autonomous_enabled"] is False
+    assert settings["assistant_autonomous_roles"] == ["admin"]
+    assert settings["assistant_autonomous_max_minutes"] == 30
+    assert settings["assistant_autonomous_max_plans"] == 20
+    assert settings["assistant_autonomous_max_config_lines"] == 200
+
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={
+        "assistant_autonomous_enabled": True, "assistant_autonomous_roles": ["Editor", "admin", "editor"],
+        "assistant_autonomous_max_minutes": 60, "assistant_autonomous_max_plans": 50,
+        "assistant_autonomous_max_config_lines": 0,
+    })
+    assert resp.status_code == 200, resp.text
+    current = get_settings()
+    assert current.LAB_ASSISTANT_AUTONOMOUS_ENABLED is True
+    assert current.LAB_ASSISTANT_AUTONOMOUS_ROLES == ["editor", "admin"]
+    assert (current.LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES, current.LAB_ASSISTANT_AUTONOMOUS_MAX_PLANS,
+            current.LAB_ASSISTANT_AUTONOMOUS_MAX_CONFIG_LINES) == (60, 50, 0)
+    settings = (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert settings["assistant_autonomous_roles"] == ["editor", "admin"]
+
+    for field, value in (
+        ("assistant_autonomous_max_minutes", 61), ("assistant_autonomous_max_minutes", 4),
+        ("assistant_autonomous_max_plans", 0), ("assistant_autonomous_max_plans", 51),
+        ("assistant_autonomous_max_config_lines", -1), ("assistant_autonomous_max_config_lines", 1001),
+        ("assistant_autonomous_roles", ["root"]), ("assistant_autonomous_roles", "admin"),
+    ):
+        resp = await admin_client.put("/api/system/settings/lab-automation", json={field: value})
+        assert resp.status_code == 422, (field, value, resp.text)
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_autonomous_roles": ["x"]})
+    assert "autonomous mode role" in resp.json()["message"]
+    assert get_settings().LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES == 60
