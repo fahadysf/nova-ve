@@ -44,9 +44,11 @@ import selectors
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 
 REQUIRED_TOOLS = {
@@ -76,6 +78,8 @@ MAX_BOOT_ENTRIES = 256
 MAX_CONFIG_DIRS = 16
 MAX_PARTITIONS = 16
 DEFAULT_MAX_VIRTUAL_SIZE = 64 << 30
+DEFAULT_TIMEOUT = 120  # seconds for debugfs, e2fsck, sfdisk and qemu-img info
+CONVERT_MIN_TIMEOUT = 600  # seconds for a qemu-img convert; longer images get 1 s per 64 MiB
 FS_FEATURES_RE = re.compile(r"^Filesystem features:\s*(.*)$", re.MULTILINE)
 EXTERNAL_JOURNAL_RE = re.compile(r"^Journal (?:UUID|device):", re.MULTILINE)
 EXTENDED_DOS_TYPES = {"5", "f", "85"}
@@ -205,6 +209,27 @@ def check_partitions(parts: list[tuple[int, int]]) -> list[tuple[int, int]]:
         if next_start < start + size:
             raise PrepareError("the partition table has overlapping or duplicate partitions")
     return ordered
+
+
+def scaled_timeout(nbytes: int, minimum: int) -> int:
+    """Seconds allowed for a tool working through ``nbytes``: ``minimum``, or 1 s per 64 MiB if more."""
+    return max(minimum, nbytes // (64 << 20))
+
+
+def check_qcow2_header(data: bytes) -> None:
+    """Refuse a qcow2 whose own header points at other files, before qemu-img is asked about it."""
+    if len(data) < 72 or data[:4] != b"QFI\xfb":
+        raise PrepareError("source is not a qcow2 image")
+    version = struct.unpack(">I", data[4:8])[0]
+    if version not in (2, 3):
+        raise PrepareError(f"unsupported qcow2 version {version}")
+    if struct.unpack(">Q", data[8:16])[0] != 0:
+        raise PrepareError("source has a backing file; flatten it first (qemu-img convert -O qcow2)")
+    if version == 3:
+        if len(data) < 80:
+            raise PrepareError("truncated qcow2 header")
+        if struct.unpack(">Q", data[72:80])[0] & (1 << 2):
+            raise PrepareError("source uses an external data file, which is not supported")
 
 
 def check_space(
@@ -358,13 +383,18 @@ def run(
     check: bool = True,
     pass_fds: tuple[int, ...] = (),
     max_output: int | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a tool, keeping at most ``max_output`` bytes of each of stdout and stderr.
 
     The tools read untrusted images, so a crafted one must not be able to make
-    them print without limit: past the cap the child is killed and the run fails.
+    them print without limit or run forever: past the output cap or the time
+    limit the child is killed and the run fails.
     """
     limit = MAX_OUTPUT if max_output is None else max_output
+    seconds = DEFAULT_TIMEOUT if timeout is None else timeout
+    deadline = time.monotonic() + seconds
+    timed_out = f"{os.path.basename(cmd[0])} did not finish within {int(seconds)} s; refusing to continue"
     proc = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds
     )
@@ -376,7 +406,10 @@ def run(
         for stream in (proc.stdout, proc.stderr):
             selector.register(stream, selectors.EVENT_READ)
         while selector.get_map():
-            for key, _events in selector.select():
+            events = selector.select(timeout=max(0.0, deadline - time.monotonic()))
+            if not events and time.monotonic() >= deadline:
+                raise PrepareError(timed_out)
+            for key, _events in events:
                 data = os.read(key.fd, 65536)
                 if not data:
                     selector.unregister(key.fileobj)
@@ -387,7 +420,10 @@ def run(
                         f"{os.path.basename(cmd[0])} printed more than {limit >> 10} KiB; refusing to continue"
                     )
                 chunks[key.fd].append(data)
-        returncode = proc.wait()
+        try:
+            returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise PrepareError(timed_out) from None
     except BaseException:
         proc.kill()
         proc.wait()
@@ -434,6 +470,31 @@ def read_file(raw: str, offset: int, path: str) -> bytes:
     return _debugfs(raw, offset, f"cat {debugfs_quote(path)}")
 
 
+def check_free(target, need: int, what: str) -> None:
+    """Refuse unless ``need`` bytes (plus margin and reserve) are free now on ``target``'s filesystem."""
+    fs = os.statvfs(target)
+    free = fs.f_bavail * fs.f_frsize
+    reserve = min(fs.f_blocks * fs.f_frsize // 20, 5 << 30)
+    margin = need // 10 + (16 << 20)
+    if free < need + margin + reserve:
+        raise PrepareError(
+            f"not enough free space to {what}: need about {(need + margin + reserve) >> 20} MiB, "
+            f"{free >> 20} MiB free"
+        )
+
+
+def check_fs_fits(raw: str, offset: int, size: int) -> None:
+    """debugfs writes without a length limit, so the filesystem must fit inside its partition."""
+    fs_bytes = parse_fs_bytes(_debugfs(raw, offset, "stats").decode("utf-8", "replace"))
+    if fs_bytes is None:
+        raise PrepareError(f"cannot read the size of the filesystem at byte offset {offset}")
+    if fs_bytes > size:
+        raise PrepareError(
+            f"the filesystem at byte offset {offset} is {fs_bytes} bytes but its partition holds only {size}; "
+            "editing it could write into the next partition"
+        )
+
+
 def inspect_partition(raw: str, offset: int) -> list[ConfigDirInfo]:
     """Find VyOS config dirs in the filesystem at ``offset`` and note what to change."""
     boot = list_dir(raw, offset, "/boot")
@@ -442,14 +503,29 @@ def inspect_partition(raw: str, offset: int) -> list[ConfigDirInfo]:
     candidates = [f"/boot/{entry.name}/{CONFIG_SUBPATH}" for entry in boot if entry.is_dir]
     candidates.extend(FLAT_CONFIG_DIRS)
     found: list[ConfigDirInfo] = []
+    seen_dirs: set[frozenset] = set()
+    seen_configs: set[int] = set()
     for path in candidates:
-        names = {entry.name for entry in list_dir(raw, offset, path) if not entry.is_dir}
-        if MAPPING_NAME not in names and CONFIG_NAME not in names:
+        entries = list_dir(raw, offset, path)
+        files = {entry.name: entry for entry in entries if not entry.is_dir}
+        if MAPPING_NAME not in files and CONFIG_NAME not in files:
             continue
+        signature = frozenset((entry.name, entry.inode) for entry in entries)
+        if signature in seen_dirs:
+            continue  # the same directory reached through another path
+        seen_dirs.add(signature)
+        for name in (MAPPING_NAME, CONFIG_NAME):
+            entry = files.get(name)
+            if entry is not None and entry.mode & S_IFMT != S_IFREG:
+                raise PrepareError(f"{printable(path)}/{name} is not a regular file; refusing")
+        if CONFIG_NAME in files:
+            if files[CONFIG_NAME].inode in seen_configs:
+                raise PrepareError(f"{printable(path)}/{CONFIG_NAME} is a hard link to another config.boot; refusing")
+            seen_configs.add(files[CONFIG_NAME].inode)
         info = ConfigDirInfo(path)
-        if MAPPING_NAME in names:
+        if MAPPING_NAME in files:
             info.mapping = read_file(raw, offset, f"{path}/{MAPPING_NAME}")
-        if CONFIG_NAME in names:
+        if CONFIG_NAME in files:
             config = f"{path}/{CONFIG_NAME}"
             data = read_file(raw, offset, config)
             cleaned, removed = strip_hw_ids(data)
@@ -552,14 +628,16 @@ def ensure_recovered(raw: str, offset: int, size: int, scratch: str) -> None:
     if fs_bytes is None:
         raise PrepareError(f"cannot read the size of the filesystem at byte offset {offset}")
     size = min(size, fs_bytes)  # copy only the filesystem, not the partition around it
+    check_free(scratch, size, "copy the partition for journal replay")  # the up-front check cannot see this copy
     part = os.path.join(scratch, f"part-{offset}.img")
     _copy_out(raw, offset, part, size)
-    probe = run([_tool("e2fsck"), "-n", "-E", "journal_only", part], check=False)
+    limit = scaled_timeout(size, DEFAULT_TIMEOUT)
+    probe = run([_tool("e2fsck"), "-n", "-E", "journal_only", part], check=False, timeout=limit)
     if probe.returncode != 0:
         raise PrepareError(
             f"the journal at byte offset {offset} is not healthy (e2fsck exit {probe.returncode}); refusing to repair it"
         )
-    proc = run([_tool("e2fsck"), "-y", "-E", "journal_only", part], check=False)
+    proc = run([_tool("e2fsck"), "-y", "-E", "journal_only", part], check=False, timeout=limit)
     output = _e2fsck_text(proc)
     if proc.returncode not in (0, 1) or any(word in output for word in ("Clear", "Fix?", "Pass 1")):
         detail = " | ".join(output.strip().splitlines()[-3:])
@@ -593,7 +671,11 @@ def verify_partition(raw: str, offset: int, infos: list[ConfigDirInfo]) -> None:
                 raise PrepareError(f"verification failed: mode or owner of {printable(config)} changed")
         elif CONFIG_NAME in names and strip_hw_ids(read_file(raw, offset, config))[1]:
             raise PrepareError(f"verification failed: hw-id lines remain in {printable(config)}")
-    check = run([_tool("e2fsck"), "-fn", f"{raw}?offset={offset}"], check=False)
+    check = run(
+        [_tool("e2fsck"), "-fn", f"{raw}?offset={offset}"],
+        check=False,
+        timeout=scaled_timeout(os.path.getsize(raw), DEFAULT_TIMEOUT),
+    )
     if check.returncode != 0:
         tail = " | ".join(_e2fsck_text(check).strip().splitlines()[-5:])
         raise PrepareError(
@@ -688,6 +770,7 @@ def qemu_info(path: str, fmt: str, fds: tuple[int, ...] = ()) -> dict:
 
 
 def check_source_image(path: str, fds: tuple[int, ...]) -> dict:
+    check_qcow2_header(os.pread(fds[0], 80, 0))  # before qemu-img is asked anything about it
     info = qemu_info(path, "qcow2", fds)
     validate_image_info(info)
     return info
@@ -783,9 +866,11 @@ def prepare(source: str, dest: str, *, dry_run: bool, max_virtual: int = DEFAULT
     dest = os.path.join(parent, name)
     check_tools()
     parent_fd = open_parent(parent)
+    previous_umask = os.umask(0o077)  # nothing we create is readable by others until it is final
     try:
         return _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual)
     finally:
+        os.umask(previous_umask)
         os.close(parent_fd)
 
 
@@ -816,12 +901,11 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
         if not dry_run:
             with _signals_blocked():  # a signal must not land between mkdir and the flag
                 try:
-                    os.mkdir(name, 0o755, dir_fd=parent_fd)
+                    os.mkdir(name, 0o700, dir_fd=parent_fd)
                 except FileExistsError:
                     raise PrepareError(f"destination already exists: {printable(dest)}") from None
                 created = True
             dest_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-            os.fchmod(dest_fd, 0o755)
         with _signals_blocked():
             scratch = make_scratch(parent)
         before = os.fstat(fd)
@@ -837,7 +921,11 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
         )
         raw = os.path.join(scratch, "disk.raw")
         print(f"[prepare-vyos] reading {printable(src)}")
-        run([_tool("qemu-img"), "convert", "-f", "qcow2", "-O", "raw", src_path, raw], pass_fds=(fd,))
+        run(
+            [_tool("qemu-img"), "convert", "-f", "qcow2", "-O", "raw", src_path, raw],
+            pass_fds=(fd,),
+            timeout=scaled_timeout(source_info["virtual-size"], CONVERT_MIN_TIMEOUT),
+        )
         check_source_image(src_path, (fd,))  # a backing file must not have appeared meanwhile
         after = os.fstat(fd)
         if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
@@ -851,6 +939,7 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
             ensure_recovered(raw, offset, size, scratch)
             infos = inspect_partition(raw, offset)
             if infos:
+                check_fs_fits(raw, offset, size)  # before anything is edited
                 plans.append((offset, infos))
         if not plans:
             raise PrepareError(f"no VyOS configuration found in {printable(src)}")
@@ -869,13 +958,21 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
 
         if os.path.getsize(raw) != raw_size:
             raise PrepareError("the disk image changed size while it was being edited")
+        check_free(dest_fd, os.stat(raw).st_blocks * 512, "write the output")  # real size, not the declared one
         print("[prepare-vyos] writing qcow2")
         partial_path = f"/proc/self/fd/{dest_fd}/{partial_name}"
-        run([_tool("qemu-img"), "convert", "-f", "raw", "-O", "qcow2", raw, partial_path], pass_fds=(dest_fd,))
+        run(
+            [_tool("qemu-img"), "convert", "-f", "raw", "-O", "qcow2", raw, partial_path],
+            pass_fds=(dest_fd,),
+            timeout=scaled_timeout(raw_size, CONVERT_MIN_TIMEOUT),
+        )
         if qemu_info(partial_path, "qcow2", (dest_fd,))["virtual-size"] != source_info["virtual-size"]:
             raise PrepareError("the output's virtual size differs from the source's")
-        os.chmod(partial_name, before.st_mode & 0o644, dir_fd=dest_fd)  # a private source stays private
+        # A private source stays private; a source in another group does not leak to our group.
+        file_mode = before.st_mode & (0o644 if before.st_gid == os.getegid() else 0o604)
+        os.chmod(partial_name, file_mode, dir_fd=dest_fd)
         os.rename(partial_name, final_name, src_dir_fd=dest_fd, dst_dir_fd=dest_fd)
+        os.fchmod(dest_fd, 0o755)  # only now may others look in
         done = True
     finally:
         _ignore_signals()  # cleanup must not be interrupted

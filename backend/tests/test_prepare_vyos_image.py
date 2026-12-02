@@ -526,6 +526,77 @@ def test_remove_scratch_deletes_the_big_file_first_and_warns_on_leftovers(tmp_pa
     assert not scratch.exists()
 
 
+def test_scaled_timeout():
+    assert pvi.scaled_timeout(1 << 20, 600) == 600
+    assert pvi.scaled_timeout(64 << 30, 600) == 1024
+    assert pvi.scaled_timeout(1 << 40, 120) == 16384
+
+
+def test_run_kills_a_tool_that_overruns_its_time_limit():
+    started = time.time()
+    with pytest.raises(pvi.PrepareError, match="did not finish within"):
+        pvi.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+    assert time.time() - started < 10
+
+
+def test_run_kills_a_tool_that_closes_its_pipes_and_keeps_running():
+    code = "import os, time; os.close(1); os.close(2); time.sleep(30)"
+    started = time.time()
+    with pytest.raises(pvi.PrepareError, match="did not finish within"):
+        pvi.run([sys.executable, "-c", code], timeout=0.5)
+    assert time.time() - started < 10
+
+
+def _qcow2_header(version=3, backing=0, incompatible=0):
+    header = b"QFI\xfb" + struct.pack(">IQI", version, backing, 0)
+    header = header.ljust(72, b"\0")
+    return header + struct.pack(">Q", incompatible) if version == 3 else header
+
+
+def test_check_qcow2_header():
+    pvi.check_qcow2_header(_qcow2_header(2))
+    pvi.check_qcow2_header(_qcow2_header(3))
+    pvi.check_qcow2_header(_qcow2_header(3, incompatible=1 << 4))  # other feature bits are qemu-img's to judge
+    with pytest.raises(pvi.PrepareError, match="not a qcow2"):
+        pvi.check_qcow2_header(b"\0" * 100)
+    with pytest.raises(pvi.PrepareError, match="not a qcow2"):
+        pvi.check_qcow2_header(b"QFI")
+    for version in (1, 4):
+        with pytest.raises(pvi.PrepareError, match="version"):
+            pvi.check_qcow2_header(_qcow2_header(version))
+    with pytest.raises(pvi.PrepareError, match="backing file"):
+        pvi.check_qcow2_header(_qcow2_header(3, backing=512))
+    with pytest.raises(pvi.PrepareError, match="backing file"):
+        pvi.check_qcow2_header(_qcow2_header(2, backing=512))
+    with pytest.raises(pvi.PrepareError, match="external data file"):
+        pvi.check_qcow2_header(_qcow2_header(3, incompatible=1 << 2))
+    with pytest.raises(pvi.PrepareError, match="truncated"):
+        pvi.check_qcow2_header(_qcow2_header(3)[:76])
+
+
+def test_check_free(monkeypatch):
+    def fs(free_mib, total_mib):
+        return types.SimpleNamespace(f_bavail=free_mib * 256, f_frsize=4096, f_blocks=total_mib * 256)
+
+    def free_on(free_mib, total_mib):
+        monkeypatch.setattr(pvi.os, "statvfs", lambda target: fs(free_mib, total_mib))
+
+    # Writing 100 MiB needs 10 MiB + 16 MiB margin on top, and a reserve of min(5%, 5 GiB).
+    free_on(6000, 100_000)  # 126 MiB + 5000 MiB reserve
+    pvi.check_free("x", 100 << 20, "do it")
+    free_on(5100, 100_000)  # the data and margin fit, the reserve does not
+    with pytest.raises(pvi.PrepareError, match="not enough free space to do it"):
+        pvi.check_free("x", 100 << 20, "do it")
+    free_on(100, 100_000)
+    with pytest.raises(pvi.PrepareError, match="not enough free space"):
+        pvi.check_free("x", 100 << 20, "do it")
+    free_on(300, 1000)  # 126 MiB + 50 MiB reserve
+    pvi.check_free("x", 100 << 20, "do it")
+    free_on(150, 1000)
+    with pytest.raises(pvi.PrepareError, match="not enough free space"):
+        pvi.check_free("x", 100 << 20, "do it")
+
+
 # ---------------------------------------------------------------------------
 # End to end
 # ---------------------------------------------------------------------------
@@ -580,7 +651,15 @@ def _sha256(path: pathlib.Path) -> str:
 
 
 def _make_disk(
-    tmp: pathlib.Path, *, label: str, populate, mkfs_args=(), fs_hook=None, table_hook=None
+    tmp: pathlib.Path,
+    *,
+    label: str,
+    populate,
+    mkfs_args=(),
+    fs_hook=None,
+    table_hook=None,
+    fs_sectors: int = FS_SECTORS,
+    part_sectors: int | None = None,
 ) -> pathlib.Path:
     """Build ``<tmp>/disk.qcow2``.
 
@@ -593,7 +672,7 @@ def _make_disk(
     fs_img = tmp / "fs.img"
     _sh(
         [pvi.find_tool("mkfs.ext4"), "-F", "-q", *mkfs_args, "-d", str(root), str(fs_img)]
-        + [f"{FS_SECTORS * SECTOR // 1024}k"]
+        + [f"{fs_sectors * SECTOR // 1024}k"]
     )
     if fs_hook:
         fs_hook(fs_img)
@@ -604,18 +683,23 @@ def _make_disk(
     else:
         raw = tmp / "disk.raw"
         with open(raw, "wb") as handle:
-            handle.truncate(DISK_BYTES)
+            handle.truncate((FS_START + fs_sectors + 2048) * SECTOR)
+        own = part_sectors or fs_sectors  # the partition may be smaller than the filesystem put in it
+        tail_gpt = tail_dos = ""
+        if part_sectors:
+            tail_gpt = f"start={FS_START + own}, size={fs_sectors - own}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4\n"
+            tail_dos = f"start={FS_START + own}, size={fs_sectors - own}, type=83\n"
         if label == "gpt":
             script = (
                 "label: gpt\n"
                 f"start={DUMMY_START}, size={DUMMY_SECTORS}, type=21686148-6449-6E6F-744E-656564454649\n"
-                f"start={FS_START}, size={FS_SECTORS}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4\n"
+                f"start={FS_START}, size={own}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4\n" + tail_gpt
             )
         else:
             script = (
                 "label: dos\n"
                 f"start={DUMMY_START}, size={DUMMY_SECTORS}, type=7\n"
-                f"start={FS_START}, size={FS_SECTORS}, type=83\n"
+                f"start={FS_START}, size={own}, type=83\n" + tail_dos
             )
         _sh([pvi.find_tool("sfdisk"), str(raw)], input=script.encode())
         with open(raw, "r+b") as disk, open(fs_img, "rb") as fs:
@@ -1661,3 +1745,195 @@ def test_e2e_paths_in_messages_cannot_carry_escape_sequences(tmp_path):
     proc = _run_script(source, out / "vyos\x1b[31m-clean", "--dry-run")
     assert proc.returncode == 0, proc.stderr
     assert "\x1b" not in proc.stderr + proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# End to end: privacy while writing, late space checks, partition fit, config file kinds
+# ---------------------------------------------------------------------------
+
+
+def _statvfs_big_then_tiny(monkeypatch, big_calls: int):
+    big = types.SimpleNamespace(f_bavail=10**9, f_frsize=4096, f_blocks=10**9)
+    tiny = types.SimpleNamespace(f_bavail=10, f_frsize=4096, f_blocks=10**9)
+    calls = []
+
+    def fake(target):
+        calls.append(target)
+        return big if len(calls) <= big_calls else tiny
+
+    monkeypatch.setattr(pvi.os, "statvfs", fake)
+    return calls
+
+
+@needs_tools
+def test_e2e_partial_output_and_destination_are_private_while_written(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    record = tmp_path / "modes"
+    body = (
+        'case "$*" in *"-f raw -O qcow2"*) @REAL@ "$@"; rc=$?; for a; do last=$a; done; '
+        f'stat -L -c %a "${{last%/*}}" "$last" >> {shlex.quote(str(record))}; exit $rc;; esac\n'
+        'exec @REAL@ "$@"'
+    )
+    proc = _run_script(source, out / "vyos-clean", env=_wrap_tools(tmp_path, {"qemu-img": body}))
+    assert proc.returncode == 0, proc.stderr
+    assert record.read_text().split() == ["700", "600"]  # directory, then the partial file, mid-run
+    assert (out / "vyos-clean").stat().st_mode & 0o777 == 0o755  # opened up only at the end
+
+
+@needs_tools
+def test_e2e_space_is_checked_again_before_the_journal_copy(tmp_path, monkeypatch, capsys):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos, fs_hook=_set_needs_recovery)
+    out = tmp_path / "out"
+    _mkdir(out)
+    _statvfs_big_then_tiny(monkeypatch, big_calls=2)  # the up-front check passes
+    assert pvi.main([str(source), str(out / "vyos-clean")]) == 1
+    assert "not enough free space to copy the partition for journal replay" in capsys.readouterr().err
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_space_is_checked_again_before_the_output_is_written(tmp_path, monkeypatch, capsys):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    _statvfs_big_then_tiny(monkeypatch, big_calls=2)
+    assert pvi.main([str(source), str(out / "vyos-clean")]) == 1
+    assert "not enough free space to write the output" in capsys.readouterr().err
+    assert _leftovers(out) == []
+    assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+
+
+@needs_tools
+@pytest.mark.parametrize("label", ["gpt", "dos"])
+def test_e2e_filesystem_larger_than_its_partition_is_refused(tmp_path, label):
+    source = _make_disk(
+        tmp_path,
+        label=label,
+        populate=_populate_vyos,
+        fs_sectors=2 * FS_SECTORS,
+        part_sectors=FS_SECTORS,
+    )
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "could write into the next partition" in proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_tool_that_overruns_its_time_limit_is_killed(tmp_path, monkeypatch, capsys):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    env = _wrap_tools(tmp_path, {"debugfs": "exec sleep 30"})
+    monkeypatch.setenv("PATH", env["PATH"])
+    monkeypatch.setattr(pvi, "DEFAULT_TIMEOUT", 1)
+    started = time.time()
+    assert pvi.main([str(source), str(out / "vyos-clean")]) == 1
+    assert time.time() - started < 20
+    assert "did not finish within 1 s" in capsys.readouterr().err
+    assert _leftovers(out) == []
+    assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+
+
+@needs_tools
+def test_e2e_header_is_checked_before_qemu_img_is_asked(tmp_path):
+    qemu_img = pvi.find_tool("qemu-img")
+    base = tmp_path / "base.qcow2"
+    _sh([qemu_img, "create", "-q", "-f", "qcow2", str(base), "1M"])
+    overlay = tmp_path / "overlay.qcow2"
+    _sh([qemu_img, "create", "-q", "-f", "qcow2", "-b", str(base), "-F", "qcow2", str(overlay)])
+    data_file = tmp_path / "datafile.qcow2"
+    data = bytearray(base.read_bytes())
+    data[72:80] = struct.pack(">Q", struct.unpack(">Q", data[72:80])[0] | (1 << 2))
+    data_file.write_bytes(bytes(data))
+    out = tmp_path / "out"
+    _mkdir(out)
+    for image, message in ((overlay, "backing file"), (data_file, "external data file")):
+        image.chmod(0o644)
+        record = tmp_path / f"record-{image.name}"
+        env = _wrap_tools(tmp_path, {"qemu-img": f'echo "$*" >> {shlex.quote(str(record))}\nexec @REAL@ "$@"'})
+        proc = _run_script(image, out / "vyos-clean", env=env)
+        assert proc.returncode != 0
+        assert message in proc.stderr
+        assert not record.exists(), "qemu-img must not be run on a header that already fails"
+        assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_output_hides_a_private_source_from_the_callers_group(tmp_path, monkeypatch):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    source.chmod(0o640)
+    out = tmp_path / "out"
+    _mkdir(out)
+    group = source.stat().st_gid
+    assert pvi.main([str(source), str(out / "same-group")]) == 0
+    assert (out / "same-group" / "disk.qcow2").stat().st_mode & 0o777 == 0o640
+    monkeypatch.setattr(pvi.os, "getegid", lambda: group + 1)  # as if the source belonged to another group
+    assert pvi.main([str(source), str(out / "other-group")]) == 0
+    assert (out / "other-group" / "disk.qcow2").stat().st_mode & 0o777 == 0o600
+
+
+def _populate_symlinked_config(root: pathlib.Path) -> None:
+    config_dir = root / CONFIG_DIR
+    config_dir.mkdir(parents=True)
+    (config_dir / "real.boot").write_text(CONFIG_BOOT)
+    os.symlink("real.boot", config_dir / "config.boot")
+
+
+def _populate_symlinked_mapping(root: pathlib.Path) -> None:
+    _populate_vyos(root)
+    config_dir = root / CONFIG_DIR
+    (config_dir / "interface-mapping.json").unlink()
+    (config_dir / "real.json").write_text(MAPPING)
+    os.symlink("real.json", config_dir / "interface-mapping.json")
+
+
+@needs_tools
+@pytest.mark.parametrize("populate", [_populate_symlinked_config, _populate_symlinked_mapping])
+def test_e2e_symlinked_config_files_are_refused(tmp_path, populate):
+    source = _make_disk(tmp_path, label="gpt", populate=populate)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "is not a regular file" in proc.stderr
+    assert _leftovers(out) == []
+
+
+def _populate_hard_linked_config(root: pathlib.Path) -> None:
+    _populate_vyos(root)
+    (root / "config").mkdir()
+    os.link(root / CONFIG_DIR / "config.boot", root / "config" / "config.boot")
+
+
+def _populate_same_directory_twice(root: pathlib.Path) -> None:
+    config_dir = root / "boot" / "v1" / "rw" / "opt" / "vyatta" / "etc" / "config"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.boot").write_text(CONFIG_BOOT)
+    os.symlink("boot/v1/rw/opt", root / "opt")  # /opt/vyatta/etc/config is the same directory
+
+
+@needs_tools
+def test_e2e_hard_linked_config_boot_is_refused(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_hard_linked_config)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "hard link" in proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_a_directory_reached_by_two_paths_is_handled_once(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_same_directory_twice)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.count("partition at byte offset") == 1
+    _assert_cleaned(out / "vyos-clean" / "disk.qcow2", tmp_path, "/boot/v1/rw/opt/vyatta/etc/config")
