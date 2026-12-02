@@ -103,23 +103,20 @@ Juniper (`ge-0/0/0`), Nokia (`1/1/c1/1`), F5 (`1.1`), Fortinet (`port1`) and the
 
 **Cause.** An image installed on another machine carries that machine's interface naming state inside its root filesystem. `/boot/<version>/rw/opt/vyatta/etc/config/interface-mapping.json` reserves `eth0` for the MAC address of the NIC the installer ran with, and older releases also keep `hw-id <mac>` lines under `interfaces { ethernet ethX { ... } }` in `config.boot`. Neither matches your nodes' MAC addresses, so VyOS skips `eth0`. The template's `eth{n}` naming is right for a clean image, so the image is what needs fixing.
 
-**Fix.** Make a cleaned copy with `deploy/scripts/prepare-vyos-image.py`. It needs `qemu-img` (`qemu-utils`), `sfdisk` (`fdisk`) and `debugfs` (`e2fsprogs`):
+**Fix.** Make a cleaned copy with `deploy/scripts/prepare-vyos-image.py`. It needs Linux and `qemu-img` (`qemu-utils`), `sfdisk` (`fdisk`) and `debugfs` and `e2fsck` (`e2fsprogs`). Run it as the service user, the owner of the image directory, and never as root; root is refused. `-I` keeps Python from importing modules out of the checkout:
 
 ```sh
-cd /var/lib/nova-ve/nova-ve-git
-sudo python3 deploy/scripts/prepare-vyos-image.py --dry-run \
+sudo -u nova-ve python3 -I /var/lib/nova-ve/nova-ve-git/deploy/scripts/prepare-vyos-image.py --dry-run \
     /var/lib/nova-ve/images/qemu/vyos-<version> \
     /var/lib/nova-ve/images/qemu/vyos-<version>-clean      # show what would change
-sudo python3 deploy/scripts/prepare-vyos-image.py \
+sudo -u nova-ve python3 -I /var/lib/nova-ve/nova-ve-git/deploy/scripts/prepare-vyos-image.py \
     /var/lib/nova-ve/images/qemu/vyos-<version> \
     /var/lib/nova-ve/images/qemu/vyos-<version>-clean
 ```
 
-The first argument is a qcow2 file or an image directory holding one `*.qcow2`. The second is a new directory and must not exist; its name becomes the image name, so start it with `vyos-` for the built-in template to match it.
+The first argument is a qcow2 file or an image directory holding one `*.qcow2`. The second is a new directory and must not exist; its name becomes the image name, so start it with `vyos-` for the built-in template to match it. Its parent must be owned by the user running the script and must not be group- or world-writable. The new files belong to that user.
 
-The script never modifies the source. Node disks are qcow2 overlays that point at the base image by path, so editing it in place would corrupt every node already built from it. It refuses a source that has a backing file or an external data file, works on a scratch copy outside the image directory, re-reads and `e2fsck`-checks the result before writing it, and removes anything it created if a step fails. A pending ext4 journal is replayed in the copy only.
-
-Run with `sudo`, the script drops to the owner of the destination's parent directory (the image directory's owner, normally the service user) before it touches any file, so that user cannot steer root into writing elsewhere. The parent must not be group- or world-writable, the source must be readable by that user, and the new files belong to it. `--owner USER[:GROUP]` is accepted only when it names that same user and group. A root-owned parent keeps root, and `--owner` then sets the owner.
+The script never modifies the source. Node disks are qcow2 overlays that point at the base image by path, so editing it in place would corrupt every node already built from it. It reads the source through a single open file, so the checks and the copy see the same image, and refuses a source that has a backing file or an external data file. It works on a scratch copy outside the image directory, replays a pending ext4 journal in that copy only, re-reads the result and checks it with `e2fsck` before writing it, and removes anything it created if a step fails or it is interrupted.
 
 Existing nodes keep their own interface names until you wipe them. Add new nodes from the cleaned image. A VyOS installed from the ISO inside a nova-ve node is not affected, because it first booted with that node's own NICs.
 

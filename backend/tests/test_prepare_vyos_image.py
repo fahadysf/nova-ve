@@ -16,11 +16,13 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
-import tempfile
+import time
 
 import pytest
 
@@ -231,28 +233,6 @@ def test_scratch_candidates(tmp_path):
     assert pvi.scratch_candidates(str(odd), str(tmp_path / "t?")) == []
 
 
-def test_plan_privileges(tmp_path, monkeypatch):
-    parent = tmp_path / "qemu"
-    parent.mkdir()
-    st = parent.stat()
-    parent.chmod(0o755)
-    monkeypatch.setattr(pvi.os, "geteuid", lambda: 1000)
-    assert pvi.plan_privileges(str(parent)) is None  # only root drops
-    monkeypatch.setattr(pvi.os, "geteuid", lambda: 0)
-    expected = None if st.st_uid == 0 else (st.st_uid, st.st_gid)
-    assert pvi.plan_privileges(str(parent)) == expected
-    parent.chmod(0o775)
-    with pytest.raises(pvi.PrepareError, match="writable"):
-        pvi.plan_privileges(str(parent))
-    parent.chmod(0o757)
-    with pytest.raises(pvi.PrepareError, match="writable"):
-        pvi.plan_privileges(str(parent))
-    with pytest.raises(pvi.PrepareError, match="not a directory"):
-        pvi.plan_privileges(__file__)
-    with pytest.raises(pvi.PrepareError, match="cannot stat"):
-        pvi.plan_privileges(str(tmp_path / "missing"))
-
-
 def test_resolve_source_needs_exactly_one_qcow2(tmp_path):
     (tmp_path / "a.qcow2").write_bytes(b"x")
     assert pvi.resolve_source(str(tmp_path)).endswith("a.qcow2")
@@ -261,6 +241,88 @@ def test_resolve_source_needs_exactly_one_qcow2(tmp_path):
         pvi.resolve_source(str(tmp_path))
     with pytest.raises(pvi.PrepareError, match="not found"):
         pvi.resolve_source(str(tmp_path / "nope"))
+
+
+def test_check_parent(tmp_path, monkeypatch):
+    parent = tmp_path / "qemu"
+    parent.mkdir()
+    parent.chmod(0o755)
+    pvi.check_parent(str(parent))
+    parent.chmod(0o775)
+    with pytest.raises(pvi.PrepareError, match="group- or world-writable"):
+        pvi.check_parent(str(parent))
+    parent.chmod(0o757)
+    with pytest.raises(pvi.PrepareError, match="group- or world-writable"):
+        pvi.check_parent(str(parent))
+    parent.chmod(0o755)
+    monkeypatch.setattr(pvi.os, "geteuid", lambda: os.stat(parent).st_uid + 1)
+    with pytest.raises(pvi.PrepareError, match="not owned"):
+        pvi.check_parent(str(parent))
+    with pytest.raises(pvi.PrepareError, match="not a directory"):
+        pvi.check_parent(__file__)
+    with pytest.raises(pvi.PrepareError, match="cannot stat"):
+        pvi.check_parent(str(tmp_path / "missing"))
+
+
+def test_root_is_refused_before_anything_is_touched(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "src.qcow2"
+    source.write_bytes(b"x")
+    parent = tmp_path / "images"
+    _mkdir(parent)
+    monkeypatch.setattr(pvi.os, "geteuid", lambda: 0)
+    assert pvi.main([str(source), str(parent / "vyos-clean")]) == 1
+    err = capsys.readouterr().err
+    assert "root is refused" in err and "sudo -u nova-ve python3 -I" in err
+    assert _leftovers(parent) == []
+    assert _leftovers(tmp_path) == ["images", "src.qcow2"]
+
+
+def test_no_owner_option():
+    with pytest.raises(SystemExit):
+        pvi.main(["a", "b", "--owner", "x"])
+
+
+def _supports_holes(directory: pathlib.Path) -> bool:
+    probe = directory / "probe"
+    with open(probe, "wb") as handle:
+        handle.truncate(4 * pvi.CHUNK)
+        handle.seek(2 * pvi.CHUNK)
+        handle.write(b"x")
+    return probe.stat().st_blocks * 512 < pvi.CHUNK
+
+
+def test_copy_out_is_sparse_and_exact(tmp_path):
+    src = tmp_path / "src"
+    chunk = pvi.CHUNK
+    payload = b"abc" * 100
+    with open(src, "wb") as handle:
+        handle.truncate(6 * chunk)
+        handle.seek(chunk + 17)
+        handle.write(payload)
+    dst = tmp_path / "dst"
+    pvi._copy_out(str(src), chunk, str(dst), 4 * chunk + 123)
+    expected = src.read_bytes()[chunk : chunk + 4 * chunk + 123]
+    assert dst.read_bytes() == expected
+    if _supports_holes(tmp_path):
+        assert dst.stat().st_blocks * 512 < 2 * chunk
+
+
+def test_copy_back_writes_only_differing_chunks(tmp_path):
+    chunk = pvi.CHUNK
+    dst = tmp_path / "dst"
+    with open(dst, "wb") as handle:
+        handle.truncate(5 * chunk)  # all holes
+    src = tmp_path / "src"
+    data = bytearray(3 * chunk)
+    data[chunk + 5 : chunk + 9] = b"data"
+    src.write_bytes(bytes(data))
+    pvi._copy_back(str(src), str(dst), chunk, 3 * chunk)
+    result = dst.read_bytes()
+    assert result[chunk : 4 * chunk] == bytes(data)
+    assert result[:chunk] == bytes(chunk) and result[4 * chunk :] == bytes(chunk)
+    # Equal (zero) chunks were not written, so only one chunk is allocated.
+    if _supports_holes(tmp_path):
+        assert dst.stat().st_blocks * 512 < 2 * chunk
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +379,7 @@ def _sha256(path: pathlib.Path) -> str:
 
 
 def _make_disk(
-    tmp: pathlib.Path, *, label: str, populate, needs_recovery: bool = False
+    tmp: pathlib.Path, *, label: str, populate, mkfs_args=(), fs_hook=None
 ) -> pathlib.Path:
     """Build ``<tmp>/disk.qcow2``.
 
@@ -328,9 +390,12 @@ def _make_disk(
     root.mkdir()
     populate(root)
     fs_img = tmp / "fs.img"
-    _sh([pvi.find_tool("mkfs.ext4"), "-F", "-q", "-d", str(root), str(fs_img), f"{FS_SECTORS * SECTOR // 1024}k"])
-    if needs_recovery:
-        _sh([pvi.find_tool("debugfs"), "-w", "-R", "feature needs_recovery", str(fs_img)])
+    _sh(
+        [pvi.find_tool("mkfs.ext4"), "-F", "-q", *mkfs_args, "-d", str(root), str(fs_img)]
+        + [f"{FS_SECTORS * SECTOR // 1024}k"]
+    )
+    if fs_hook:
+        fs_hook(fs_img)
 
     qcow = tmp / "disk.qcow2"
     if label == "bare":
@@ -398,16 +463,13 @@ def _run_script(*args, env=None) -> subprocess.CompletedProcess:
     )
 
 
-def _owner_arg() -> str:
-    return f"{os.getuid()}:{os.getgid()}"
-
-
 @needs_tools
 @pytest.mark.parametrize("label", ["gpt", "dos"])
 def test_e2e_cleans_copy_and_leaves_source_untouched(tmp_path, label):
     qcow = _make_disk(tmp_path, label=label, populate=_populate_vyos)
     image_dir = tmp_path / "images" / "vyos-src"
     image_dir.mkdir(parents=True)
+    _mkdir(image_dir.parent)
     source = image_dir / "virtioa.qcow2"
     shutil.move(qcow, source)
     before = _sha256(source)
@@ -418,7 +480,7 @@ def test_e2e_cleans_copy_and_leaves_source_untouched(tmp_path, label):
     before_raw.unlink()
 
     dest = tmp_path / "images" / "vyos-clean"
-    proc = _run_script(image_dir, dest, "--owner", _owner_arg())
+    proc = _run_script(image_dir, dest)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert "interface-mapping.json" in proc.stdout
     assert "existing nodes keep their own interface names" in proc.stdout
@@ -452,8 +514,8 @@ def test_e2e_already_clean_image_is_copied(tmp_path):
 
     source = _make_disk(tmp_path, label="gpt", populate=populate)
     dest = tmp_path / "out" / "vyos-clean"
-    dest.parent.mkdir()
-    proc = _run_script(source, dest, "--owner", _owner_arg())
+    _mkdir(dest.parent)
+    proc = _run_script(source, dest)
     assert proc.returncode == 0, proc.stderr
     assert "already clean" in proc.stdout
     assert (dest / "disk.qcow2").is_file()
@@ -464,7 +526,7 @@ def test_e2e_refuses_existing_destination(tmp_path):
     source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
     dest = tmp_path / "taken"
     dest.mkdir()
-    proc = _run_script(source, dest, "--owner", _owner_arg())
+    proc = _run_script(source, dest)
     assert proc.returncode != 0
     assert "already exists" in proc.stderr
     assert list(dest.iterdir()) == []
@@ -474,7 +536,7 @@ def test_e2e_refuses_existing_destination(tmp_path):
 def test_e2e_dry_run_creates_nothing(tmp_path):
     source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
     out = tmp_path / "out"
-    out.mkdir()
+    _mkdir(out)
     dest = out / "vyos-clean"
     proc = _run_script(source, dest, "--dry-run")
     assert proc.returncode == 0, proc.stderr
@@ -488,8 +550,8 @@ def test_e2e_dry_run_creates_nothing(tmp_path):
 def test_e2e_no_vyos_config_fails_and_creates_nothing(tmp_path):
     source = _make_disk(tmp_path, label="gpt", populate=_populate_other)
     out = tmp_path / "out"
-    out.mkdir()
-    proc = _run_script(source, out / "vyos-clean", "--owner", _owner_arg())
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
     assert proc.returncode != 0
     assert "no VyOS configuration found" in proc.stderr
     assert list(out.iterdir()) == []
@@ -528,6 +590,12 @@ def _assert_cleaned(out_qcow: pathlib.Path, tmp: pathlib.Path, config_dir: str, 
     out_raw.unlink()
 
 
+def _mkdir(path: pathlib.Path) -> None:
+    """Create a destination parent the tool will accept whatever the umask is."""
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o755)
+
+
 def _leftovers(path: pathlib.Path) -> list[str]:
     return sorted(p.name for p in path.iterdir())
 
@@ -541,8 +609,8 @@ def test_e2e_hw_id_only_image(tmp_path):
 
     source = _make_disk(tmp_path, label="gpt", populate=populate)
     out = tmp_path / "out"
-    out.mkdir()
-    proc = _run_script(source, out / "vyos-clean", "--owner", _owner_arg())
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
     assert proc.returncode == 0, proc.stderr
     assert "interface-mapping.json" not in proc.stdout
     assert "2 hw-id line(s)" in proc.stdout
@@ -558,8 +626,8 @@ def test_e2e_flat_config_layout(tmp_path):
 
     source = _make_disk(tmp_path, label="gpt", populate=populate)
     out = tmp_path / "out"
-    out.mkdir()
-    proc = _run_script(source, out / "vyos-clean", "--owner", _owner_arg())
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
     assert proc.returncode == 0, proc.stderr
     _assert_cleaned(out / "vyos-clean" / "disk.qcow2", tmp_path, "/config")
 
@@ -568,8 +636,8 @@ def test_e2e_flat_config_layout(tmp_path):
 def test_e2e_bare_disk_without_partition_table(tmp_path):
     source = _make_disk(tmp_path, label="bare", populate=_populate_vyos)
     out = tmp_path / "out"
-    out.mkdir()
-    proc = _run_script(source, out / "vyos-clean", "--owner", _owner_arg())
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
     assert proc.returncode == 0, proc.stderr
     assert "byte offset 0" in proc.stdout
     _assert_cleaned(out / "vyos-clean" / "disk.qcow2", tmp_path, f"/{CONFIG_DIR}", offset=0)
@@ -580,8 +648,8 @@ def test_e2e_bare_disk_without_partition_table(tmp_path):
 def test_e2e_unusual_parent_paths(tmp_path, dirname):
     source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
     qemu = tmp_path / dirname / "images" / "qemu"
-    qemu.mkdir(parents=True)
-    proc = _run_script(source, qemu / "vyos-clean", "--owner", _owner_arg())
+    _mkdir(qemu)
+    proc = _run_script(source, qemu / "vyos-clean")
     assert proc.returncode == 0, proc.stderr
     assert _leftovers(qemu) == ["vyos-clean"]
     assert _leftovers(qemu.parent) == ["qemu"]  # scratch removed from the images directory
@@ -592,10 +660,10 @@ def test_e2e_unusual_parent_paths(tmp_path, dirname):
 def test_e2e_scratch_lives_outside_the_image_directory(tmp_path):
     source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
     qemu = tmp_path / "images" / "qemu"
-    qemu.mkdir(parents=True)
+    _mkdir(qemu)
     record = tmp_path / "record"
     env = _wrap_tools(tmp_path, {"qemu-img": f'echo "$*" >> {shlex.quote(str(record))}\nexec @REAL@ "$@"'})
-    proc = _run_script(source, qemu / "vyos-clean", "--owner", _owner_arg(), env=env)
+    proc = _run_script(source, qemu / "vyos-clean", env=env)
     assert proc.returncode == 0, proc.stderr
     lines = record.read_text().splitlines()
     assert any(f"{tmp_path / 'images' / '.prepare-vyos-'}" in line for line in lines)
@@ -612,11 +680,11 @@ def test_e2e_backing_file_and_non_qcow2_sources_are_refused(tmp_path):
     not_qcow = tmp_path / "plain.qcow2"
     not_qcow.write_bytes(b"\0" * 4096)
     out = tmp_path / "out"
-    out.mkdir()
-    proc = _run_script(overlay, out / "vyos-clean", "--owner", _owner_arg())
+    _mkdir(out)
+    proc = _run_script(overlay, out / "vyos-clean")
     assert proc.returncode != 0
     assert "backing file" in proc.stderr
-    proc = _run_script(not_qcow, out / "vyos-clean", "--owner", _owner_arg())
+    proc = _run_script(not_qcow, out / "vyos-clean")
     assert proc.returncode != 0
     assert _leftovers(out) == []
 
@@ -640,9 +708,9 @@ _NOOP_WRITES = 'if [ "$1" = "-w" ] && [ "$2" = "-f" ]; then exit 0; fi\nexec @RE
 def test_e2e_failed_verification_creates_nothing(tmp_path, tool, body, message):
     source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
     out = tmp_path / "out"
-    out.mkdir()
+    _mkdir(out)
     env = _wrap_tools(tmp_path, {tool: body})
-    proc = _run_script(source, out / "vyos-clean", "--owner", _owner_arg(), env=env)
+    proc = _run_script(source, out / "vyos-clean", env=env)
     assert proc.returncode != 0
     assert "verification failed" in proc.stderr and message in proc.stderr
     assert _leftovers(out) == []
@@ -651,14 +719,14 @@ def test_e2e_failed_verification_creates_nothing(tmp_path, tool, body, message):
 
 @needs_tools
 def test_e2e_journal_recovery_runs_on_the_copy_only(tmp_path):
-    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos, needs_recovery=True)
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos, fs_hook=_set_needs_recovery)
     before = _sha256(source)
     source_raw = _to_raw(source, tmp_path / "source.raw")
     assert pvi.fs_needs_recovery(_debugfs(source_raw, "stats"))
     source_raw.unlink()
     out = tmp_path / "out"
-    out.mkdir()
-    proc = _run_script(source, out / "vyos-clean", "--owner", _owner_arg())
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert "needs journal recovery" in proc.stdout
     assert _sha256(source) == before
@@ -669,103 +737,27 @@ def test_e2e_journal_recovery_runs_on_the_copy_only(tmp_path):
 
 @needs_tools
 def test_e2e_unrecoverable_journal_is_refused(tmp_path):
-    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos, needs_recovery=True)
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos, fs_hook=_set_needs_recovery)
     out = tmp_path / "out"
-    out.mkdir()
-    env = _wrap_tools(tmp_path, {"e2fsck": 'if [ "$2" = "-fy" ] || [ "$1" = "-fy" ]; then exit 0; fi\nexec @REAL@ "$@"'})
-    proc = _run_script(source, out / "vyos-clean", "--owner", _owner_arg(), env=env)
+    _mkdir(out)
+    env = _wrap_tools(tmp_path, {"e2fsck": 'if [ "$1" = "-y" ]; then exit 0; fi\nexec @REAL@ "$@"'})
+    proc = _run_script(source, out / "vyos-clean", env=env)
     assert proc.returncode != 0
     assert "still needs journal recovery" in proc.stderr
     assert _leftovers(out) == []
 
 
 @needs_tools
-def test_e2e_privileges(tmp_path):
-    """Root drops to the owner of DEST's parent; non-root refuses an --owner it cannot apply."""
-    if os.geteuid() != 0:
-        source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
-        out = tmp_path / "out"
-        out.mkdir()
-        proc = _run_script(source, out / "vyos-clean", "--owner", f"{os.getuid() + 1}:{os.getgid()}")
-        assert proc.returncode != 0
-        assert "needs root" in proc.stderr
-        assert _leftovers(out) == []
-        return
-
-    uid = 12345
-    base = pathlib.Path(tempfile.mkdtemp(prefix="pvi-root-"))
-    try:
-        base.chmod(0o755)
-        build = base / "build"
-        build.mkdir()
-        qcow = _make_disk(build, label="gpt", populate=_populate_vyos)
-        src_dir = base / "src"
-        src_dir.mkdir()
-        src_dir.chmod(0o755)
-        source = src_dir / "hda.qcow2"
-        shutil.move(qcow, source)
-        source.chmod(0o644)
-
-        images = base / "images"
-        qemu = images / "qemu"
-        qemu.mkdir(parents=True)
-        for directory in (images, qemu):
-            os.chown(directory, uid, uid)
-            directory.chmod(0o755)
-        record = base / "record"
-        record.write_text("")
-        record.chmod(0o666)
-        prologue = f'echo "$(id -u) $0 $*" >> {shlex.quote(str(record))}\nexec @REAL@ "$@"'
-        env = _wrap_tools(base, {name: prologue for name in ("qemu-img", "sfdisk", "debugfs", "e2fsck")})
-
-        dest = qemu / "vyos-clean"
-        proc = _run_script(src_dir, dest, env=env)
-        assert proc.returncode == 0, proc.stderr + proc.stdout
-        for path in (dest, dest / "hda.qcow2"):
-            st = path.stat()
-            assert (st.st_uid, st.st_gid) == (uid, uid), path
-        calls = [line.split(" ", 1) for line in record.read_text().splitlines()]
-        assert calls and {uid_text for uid_text, _ in calls} == {str(uid)}
-        assert any(str(images / ".prepare-vyos-") in rest for _, rest in calls)
-        _assert_cleaned(dest / "hda.qcow2", base, f"/{CONFIG_DIR}")
-
-        # An --owner that would need root once privileges are dropped is refused.
-        proc = _run_script(src_dir, qemu / "other", "--owner", "0:0", env=env)
-        assert proc.returncode != 0 and "would need root" in proc.stderr
-        assert not (qemu / "other").exists()
-
-        # A parent the image owner shares with others is not trusted.
-        qemu.chmod(0o775)
-        proc = _run_script(src_dir, qemu / "other", env=env)
-        assert proc.returncode != 0 and "writable" in proc.stderr
-        assert not (qemu / "other").exists()
-        qemu.chmod(0o755)
-
-        # A root-owned parent keeps root and honours --owner.
-        rootdir = base / "rootimages"
-        rootdir.mkdir()
-        rootdir.chmod(0o755)
-        proc = _run_script(src_dir, rootdir / "vyos-clean", "--owner", f"{uid}:{uid}")
-        assert proc.returncode == 0, proc.stderr
-        assert (rootdir / "vyos-clean").stat().st_uid == uid
-        assert (rootdir / "vyos-clean" / "hda.qcow2").stat().st_uid == uid
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
-
-
-@needs_tools
-def test_e2e_sigterm_cleans_up_what_it_created(tmp_path):
-    import signal
-    import time
-
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+def test_e2e_signal_cleans_up_what_it_created(tmp_path, signum):
     source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
     images = tmp_path / "images"
     qemu = images / "qemu"
-    qemu.mkdir(parents=True)
+    _mkdir(qemu)
     started = tmp_path / "started"
     env = _wrap_tools(tmp_path, {"sfdisk": f"touch {shlex.quote(str(started))}\nexec sleep 60"})
     proc = subprocess.Popen(
-        [sys.executable, str(SCRIPT), str(source), str(qemu / "vyos-clean"), "--owner", _owner_arg()],
+        [sys.executable, str(SCRIPT), str(source), str(qemu / "vyos-clean")],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -776,10 +768,116 @@ def test_e2e_sigterm_cleans_up_what_it_created(tmp_path):
             time.sleep(0.05)
         assert started.exists()
         assert (qemu / "vyos-clean").is_dir()  # claimed up front
-        proc.send_signal(signal.SIGTERM)
-        assert proc.wait(timeout=30) == 128 + signal.SIGTERM
+        proc.send_signal(signum)
+        assert proc.wait(timeout=30) == 128 + signum
     finally:
         proc.kill()
         proc.communicate()
     assert _leftovers(qemu) == []
     assert _leftovers(images) == ["qemu"]
+
+
+# ---------------------------------------------------------------------------
+# End to end: journal recovery and root
+# ---------------------------------------------------------------------------
+
+BLOCK = 4096
+JOURNAL_MKFS = ("-b", str(BLOCK))
+
+
+def _set_needs_recovery(fs_img: pathlib.Path) -> None:
+    _sh([pvi.find_tool("debugfs"), "-w", "-R", "feature needs_recovery", str(fs_img)])
+
+
+def _fs_block(fs_img: pathlib.Path, block: int) -> bytes:
+    with open(fs_img, "rb") as handle:
+        handle.seek(block * BLOCK)
+        return handle.read(BLOCK)
+
+
+def _journal_write(fs_img: pathlib.Path, block: int, data: bytes) -> None:
+    """Commit one transaction rewriting ``block``; it stays unreplayed in the journal."""
+    assert len(data) == BLOCK
+    payload = fs_img.with_suffix(".blk")
+    payload.write_bytes(data)
+    commands = fs_img.with_suffix(".cmd")
+    commands.write_text(f"jo\njw -b {block} {payload}\njc\n")
+    _sh([pvi.find_tool("debugfs"), "-w", "-f", str(commands), str(fs_img)])
+    payload.unlink()
+    commands.unlink()
+
+
+def _journal_rewrites_config(fs_img: pathlib.Path) -> None:
+    out = _sh([pvi.find_tool("debugfs"), "-R", f"bmap /{CONFIG_DIR}/config.boot 0", str(fs_img)]).stdout
+    block = int(out.decode().split()[-1])
+    old = _fs_block(fs_img, block)
+    new = old.replace(b"host-name vyos", b"host-name vyoz")
+    assert new != old
+    _journal_write(fs_img, block, new)
+
+
+def _journal_marks_a_free_block_used(fs_img: pathlib.Path) -> None:
+    debugfs = pvi.find_tool("debugfs")
+    stats = _sh([debugfs, "-R", "stats", str(fs_img)]).stdout.decode()
+    bitmap_block = int(re.search(r"block bitmap at (\d+)", stats).group(1))
+    free = int(re.search(r"\d+", _sh([debugfs, "-R", "ffb 1 1500", str(fs_img)]).stdout.decode().split(":")[-1]).group())
+    bitmap = bytearray(_fs_block(fs_img, bitmap_block))
+    bitmap[free // 8] |= 1 << (free % 8)
+    _journal_write(fs_img, bitmap_block, bytes(bitmap))
+
+
+@needs_tools
+def test_e2e_journal_transaction_is_replayed_into_the_output_only(tmp_path):
+    source = _make_disk(
+        tmp_path, label="gpt", populate=_populate_vyos, mkfs_args=JOURNAL_MKFS, fs_hook=_journal_rewrites_config
+    )
+    before = _sha256(source)
+    source_raw = _to_raw(source, tmp_path / "source.raw")
+    assert pvi.fs_needs_recovery(_debugfs(source_raw, "stats"))
+    assert "host-name vyos\n" in _debugfs(source_raw, f"cat /{CONFIG_DIR}/config.boot")
+    source_raw.unlink()
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "needs journal recovery" in proc.stdout
+    assert _sha256(source) == before
+    out_raw = _to_raw(out / "vyos-clean" / "disk.qcow2", tmp_path / "out.raw")
+    assert not pvi.fs_needs_recovery(_debugfs(out_raw, "stats"))
+    # The transaction's data reached the output, and the cleaning was applied on top.
+    assert _debugfs(out_raw, f"cat /{CONFIG_DIR}/config.boot") == CLEAN_CONFIG_BOOT.replace("vyos", "vyoz")
+
+
+@needs_tools
+def test_e2e_damage_found_after_replay_is_refused(tmp_path):
+    source = _make_disk(
+        tmp_path,
+        label="gpt",
+        populate=_populate_vyos,
+        mkfs_args=(*JOURNAL_MKFS, "-O", "^metadata_csum"),
+        fs_hook=_journal_marks_a_free_block_used,
+    )
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "needs journal recovery" in proc.stdout
+    assert "e2fsck reports problems" in proc.stderr
+    assert _leftovers(out) == []
+    assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+
+
+@needs_tools
+def test_e2e_root_is_refused_and_others_are_not(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    if os.geteuid() == 0:
+        assert proc.returncode != 0
+        assert "root is refused" in proc.stderr
+        assert _leftovers(out) == []
+        assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+    else:
+        assert proc.returncode == 0, proc.stderr
+        assert _leftovers(out) == ["vyos-clean"]

@@ -17,10 +17,14 @@ This tool copies SOURCE to a NEW image directory with both removed.  It never
 modifies SOURCE: nova-ve node disks are qcow2 overlays backed by the base image
 by path, so editing a base image in place would corrupt every node built from it.
 
-When started as root it first drops to the owner of DEST_DIR's parent directory
-(the image directory's owner), so a user who controls that directory cannot use
-the tool to make root write elsewhere.  The parent must not be group- or
-world-writable.  A root-owned parent keeps root.
+Run it as the owner of the image directory (for example
+``sudo -u nova-ve python3 -I deploy/scripts/prepare-vyos-image.py SOURCE DEST_DIR``);
+root is refused, because a script that reads and writes user-controlled paths
+as root can be steered elsewhere.  DEST_DIR's parent must be owned by the user
+running the tool and must not be group- or world-writable.  Linux only: SOURCE
+is opened once and both ``qemu-img info`` and ``qemu-img convert`` read that
+open file through ``/proc/self/fd``, so it cannot be swapped between the checks
+and the copy.
 
 Python 3 standard library only; needs ``qemu-img`` (qemu-utils), ``sfdisk``
 (fdisk; util-linux on older releases) and ``debugfs`` (e2fsprogs).
@@ -30,10 +34,8 @@ from __future__ import annotations
 
 import argparse
 import glob
-import grp
 import json
 import os
-import pwd
 import re
 import shutil
 import signal
@@ -242,8 +244,10 @@ def _tool(name: str) -> str:
     return find_tool(name) or name
 
 
-def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+def run(cmd: list[str], *, check: bool = True, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, pass_fds=pass_fds
+    )
     if check and proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", "replace").strip()
         raise PrepareError(f"{os.path.basename(cmd[0])} failed (exit {proc.returncode}): {detail}")
@@ -316,36 +320,61 @@ def apply_partition(raw: str, offset: int, infos: list[ConfigDirInfo], workdir: 
     run([_tool("debugfs"), "-w", "-f", cmdfile, f"{raw}?offset={offset}"], check=False)
 
 
-def _copy_range(src: str, src_offset: int, dst: str, dst_offset: int, length: int, *, create: bool) -> None:
-    with open(src, "rb") as reader, open(dst, "wb" if create else "r+b") as writer:
-        reader.seek(src_offset)
-        writer.seek(dst_offset)
-        remaining = length
-        while remaining > 0:
-            chunk = reader.read(min(remaining, 1 << 20))
+CHUNK = 1 << 20
+
+
+def _copy_out(src: str, offset: int, dst: str, length: int) -> None:
+    """Copy ``length`` bytes at ``offset`` to a new sparse file: all-zero chunks become holes."""
+    with open(src, "rb") as reader, open(dst, "wb") as writer:
+        reader.seek(offset)
+        done = 0
+        while done < length:
+            chunk = reader.read(min(CHUNK, length - done))
             if not chunk:
                 break
-            writer.write(chunk)
-            remaining -= len(chunk)
+            if chunk.count(0) == len(chunk):
+                writer.seek(len(chunk), os.SEEK_CUR)
+            else:
+                writer.write(chunk)
+            done += len(chunk)
+        writer.truncate(length)
+
+
+def _copy_back(src: str, dst: str, offset: int, length: int) -> None:
+    """Write ``src`` over ``dst`` at ``offset``, touching only the chunks that differ."""
+    with open(src, "rb") as reader, open(dst, "r+b") as writer:
+        done = 0
+        while done < length:
+            chunk = reader.read(min(CHUNK, length - done))
+            if not chunk:
+                break
+            writer.seek(offset + done)
+            if writer.read(len(chunk)) != chunk:
+                writer.seek(offset + done)
+                writer.write(chunk)
+            done += len(chunk)
 
 
 def ensure_recovered(raw: str, offset: int, size: int, scratch: str) -> None:
     """Replay a pending ext4 journal in the scratch copy (never the source).
 
-    e2fsck loses its ``?offset=`` option when it re-opens the filesystem after
-    replaying, so the partition is checked out to its own file and copied back.
+    Only the replay runs here (no ``-f``, so no full check and no auto-repair);
+    ``verify_partition`` runs a read-only ``e2fsck -fn`` afterwards and refuses
+    a damaged filesystem.  e2fsck loses its ``?offset=`` option when it
+    re-opens the filesystem after replaying, so the partition is checked out
+    to its own file and copied back.
     """
     stats = _debugfs(raw, offset, "stats").decode("utf-8", "replace")
     if not fs_needs_recovery(stats):
         return
     print(f"[prepare-vyos] filesystem at byte offset {offset} needs journal recovery; replaying it in the copy")
     part = os.path.join(scratch, f"part-{offset}.img")
-    _copy_range(raw, offset, part, 0, size, create=True)
-    proc = run([_tool("e2fsck"), "-fy", "-E", "journal_only", part], check=False)
+    _copy_out(raw, offset, part, size)
+    proc = run([_tool("e2fsck"), "-y", "-E", "journal_only", part], check=False)
     if proc.returncode not in (0, 1):
         detail = proc.stdout.decode("utf-8", "replace").strip().splitlines()[-3:]
         raise PrepareError(f"journal recovery failed at byte offset {offset} (exit {proc.returncode}): {' | '.join(detail)}")
-    _copy_range(part, 0, raw, offset, size, create=False)
+    _copy_back(part, raw, offset, size)
     os.unlink(part)
     stats = _debugfs(raw, offset, "stats").decode("utf-8", "replace")
     if fs_needs_recovery(stats):
@@ -382,8 +411,30 @@ def verify_partition(raw: str, offset: int, infos: list[ConfigDirInfo]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Source / owner / privilege handling
+# Safety checks and source handling
 # ---------------------------------------------------------------------------
+
+
+def check_not_root() -> None:
+    if os.geteuid() == 0:
+        raise PrepareError(
+            "root is refused. Run this as the owner of the image directory, e.g. "
+            "`sudo -u nova-ve python3 -I deploy/scripts/prepare-vyos-image.py SOURCE DEST_DIR`"
+        )
+
+
+def check_parent(parent: str) -> None:
+    """DEST's parent must be a directory we own that nobody else can write to."""
+    try:
+        st = os.stat(parent)
+    except OSError as exc:
+        raise PrepareError(f"cannot stat {parent}: {exc.strerror}") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise PrepareError(f"destination parent is not a directory: {parent}")
+    if st.st_uid != os.geteuid():
+        raise PrepareError(f"{parent} is not owned by the user running this tool (uid {os.geteuid()})")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise PrepareError(f"{parent} is group- or world-writable; run chmod go-w on it first")
 
 
 def resolve_source(source: str) -> str:
@@ -397,68 +448,13 @@ def resolve_source(source: str) -> str:
     raise PrepareError(f"source not found: {source}")
 
 
-def check_source_image(src: str) -> None:
-    proc = run([_tool("qemu-img"), "info", "-f", "qcow2", "--output=json", src])
+def check_source_image(path: str, fds: tuple[int, ...]) -> None:
+    proc = run([_tool("qemu-img"), "info", "-f", "qcow2", "--output=json", path], pass_fds=fds)
     try:
         info = json.loads(proc.stdout.decode("utf-8", "replace"))
     except ValueError:
-        raise PrepareError(f"could not read image info for {src}") from None
+        raise PrepareError("could not read the source image info") from None
     validate_image_info(info)
-
-
-def resolve_owner(spec: str) -> tuple[int, int]:
-    user, _, group = spec.partition(":")
-    try:
-        if user.isdigit():
-            uid = int(user)
-            try:
-                primary = pwd.getpwuid(uid).pw_gid
-            except KeyError:
-                primary = uid
-        else:
-            entry = pwd.getpwnam(user)
-            uid, primary = entry.pw_uid, entry.pw_gid
-        if not group:
-            gid = primary
-        elif group.isdigit():
-            gid = int(group)
-        else:
-            gid = grp.getgrnam(group).gr_gid
-    except KeyError as exc:
-        raise PrepareError(f"unknown user or group in --owner {spec!r}: {exc}") from None
-    return uid, gid
-
-
-def plan_privileges(parent: str) -> tuple[int, int] | None:
-    """Return the (uid, gid) to drop to, or None to keep the current identity.
-
-    Only root drops: to the owner of DEST's parent, which must not be group- or
-    world-writable.  A root-owned parent keeps root.
-    """
-    try:
-        st = os.stat(parent)
-    except OSError as exc:
-        raise PrepareError(f"cannot stat {parent}: {exc.strerror}") from None
-    if not stat.S_ISDIR(st.st_mode):
-        raise PrepareError(f"destination parent is not a directory: {parent}")
-    if os.geteuid() != 0:
-        return None
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise PrepareError(f"refusing to run as root: {parent} is group- or world-writable")
-    if st.st_uid == 0:
-        return None
-    return st.st_uid, st.st_gid
-
-
-def drop_privileges(uid: int, gid: int) -> None:
-    os.setgroups([])
-    os.setgid(gid)
-    os.setuid(uid)
-
-
-def apply_owner(paths: list[str], uid: int, gid: int) -> None:
-    for path in paths:
-        os.chown(path, uid, gid)
 
 
 # ---------------------------------------------------------------------------
@@ -504,42 +500,42 @@ def make_scratch(dest_parent: str) -> str:
     raise PrepareError("no usable scratch directory (debugfs cannot use paths containing '?')")
 
 
-def prepare(source: str, dest: str, *, dry_run: bool, owner: str | None) -> int:
+def open_source(source: str) -> tuple[str, int]:
+    """Open SOURCE once; return its path and a read-only fd for ``/proc/self/fd``."""
+    if not os.path.isdir("/proc/self/fd"):
+        raise PrepareError("this tool needs Linux (/proc/self/fd)")
+    src = resolve_source(source)
+    try:
+        fd = os.open(src, os.O_RDONLY)
+    except OSError as exc:
+        raise PrepareError(f"cannot read {src}: {exc.strerror}") from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise PrepareError(f"source is not a regular file: {src}")
+    return src, fd
+
+
+def prepare(source: str, dest: str, *, dry_run: bool) -> int:
+    check_not_root()
     dest = os.path.abspath(dest)
     parent = os.path.realpath(os.path.dirname(dest))
     name = os.path.basename(dest)
     if not name:
         raise PrepareError(f"invalid destination: {dest}")
     dest = os.path.join(parent, name)
-    drop = plan_privileges(parent)
-    explicit = resolve_owner(owner) if owner else None
+    check_parent(parent)
     check_tools()
-
-    # Everything below this point touches the filesystem, so shed root first.
-    if drop is not None:
-        if explicit is not None and explicit != drop:
-            raise PrepareError(
-                f"--owner {owner} would need root, but this run drops to the owner of {parent} "
-                f"({drop[0]}:{drop[1]}); use --owner {drop[0]}:{drop[1]} or omit it"
-            )
-        drop_privileges(*drop)
-    elif os.geteuid() != 0 and explicit is not None and explicit != (os.geteuid(), os.getegid()):
-        raise PrepareError(f"--owner {owner} needs root; run as root or omit --owner")
-
-    src = resolve_source(source)
-    check_source_image(src)
-    chown_to = None
-    if os.geteuid() == 0:  # root kept only for a root-owned parent: honour --owner or copy the source dir's
-        src_dir = os.stat(os.path.dirname(os.path.abspath(src)))
-        chown_to = explicit or (src_dir.st_uid, src_dir.st_gid)
-
     if os.path.lexists(dest):
         raise PrepareError(f"destination already exists: {dest}")
+
+    src, fd = open_source(source)
+    src_path = f"/proc/self/fd/{fd}"
     created = False
     partial = os.path.join(dest, f".{os.path.basename(src)}.partial")
     scratch = None
     done = False
     try:
+        check_source_image(src_path, (fd,))
         if not dry_run:
             try:
                 os.mkdir(dest, 0o755)
@@ -550,7 +546,7 @@ def prepare(source: str, dest: str, *, dry_run: bool, owner: str | None) -> int:
         scratch = make_scratch(parent)
         raw = os.path.join(scratch, "disk.raw")
         print(f"[prepare-vyos] reading {src}")
-        run([_tool("qemu-img"), "convert", "-f", "qcow2", "-O", "raw", src, raw])
+        run([_tool("qemu-img"), "convert", "-f", "qcow2", "-O", "raw", src_path, raw], pass_fds=(fd,))
 
         plans = []
         for offset, size in _partitions(raw):
@@ -576,11 +572,11 @@ def prepare(source: str, dest: str, *, dry_run: bool, owner: str | None) -> int:
         print("[prepare-vyos] writing qcow2")
         run([_tool("qemu-img"), "convert", "-f", "raw", "-O", "qcow2", raw, partial])
         os.chmod(partial, 0o644)
-        if chown_to is not None:
-            apply_owner([partial, dest], *chown_to)
         os.rename(partial, os.path.join(dest, os.path.basename(src)))
         done = True
     finally:
+        _ignore_signals()  # cleanup must not be interrupted
+        os.close(fd)
         if scratch:
             shutil.rmtree(scratch, ignore_errors=True)
         if created and not done:
@@ -609,40 +605,43 @@ def build_parser() -> argparse.ArgumentParser:
             "never modified."
         ),
         epilog=(
+            "Run as the owner of DEST_DIR's parent directory, e.g. "
+            "'sudo -u nova-ve python3 -I deploy/scripts/prepare-vyos-image.py SOURCE DEST_DIR'; "
+            "root is refused. The parent must not be group- or world-writable. "
             "The basename of DEST_DIR becomes the image name; start it with 'vyos-' "
             "(for example vyos-2026.01.01-clean) so the built-in VyOS template matches it. "
-            "Run as root, the tool drops to the owner of DEST_DIR's parent directory "
-            "(which must not be group- or world-writable) before touching any file, so "
-            "SOURCE must be readable by that user and the new files belong to it."
+            "The new files belong to the user running the tool."
         ),
     )
     parser.add_argument("source", metavar="SOURCE", help="a qcow2 file, or an image directory holding exactly one *.qcow2")
     parser.add_argument("dest_dir", metavar="DEST_DIR", help="new image directory; must not exist")
     parser.add_argument("--dry-run", action="store_true", help="report what would change; create nothing")
-    parser.add_argument(
-        "--owner",
-        metavar="USER[:GROUP]",
-        help=(
-            "owner of the new directory and file; only accepted when it is the identity the run "
-            "ends up with (the owner of DEST_DIR's parent when started as root, unless "
-            "that parent is root-owned). Default: that identity, or the owner of SOURCE's "
-            "directory when root is kept"
-        ),
-    )
     return parser
 
 
+HANDLED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+def _ignore_signals() -> None:
+    for signum in HANDLED_SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
+
+
 def _terminate(signum, _frame) -> None:
+    _ignore_signals()  # a second signal must not interrupt the cleanup
     raise SystemExit(128 + signum)  # unwinds through prepare()'s cleanup
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    signal.signal(signal.SIGTERM, _terminate)
-    signal.signal(signal.SIGINT, _terminate)
+    for signum in HANDLED_SIGNALS:
+        signal.signal(signum, _terminate)
     try:
-        return prepare(args.source, args.dest_dir, dry_run=args.dry_run, owner=args.owner)
+        return prepare(args.source, args.dest_dir, dry_run=args.dry_run)
     except PrepareError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
