@@ -414,6 +414,118 @@ def test_signals_are_held_inside_the_blocked_section():
         signal.signal(signal.SIGHUP, previous)
 
 
+def test_parse_stat_size_takes_the_inode_size_not_the_fragment_size():
+    text = (
+        "Inode: 13   Type: regular    Mode:  0644   Flags: 0x80000\n"
+        "User:     0   Group:     0   Project:     0   Size: 17179869184\n"
+        "Fragment:  Address: 0    Number: 0    Size: 0\n"
+    )
+    assert pvi.parse_stat_size(text) == 17179869184
+    assert pvi.parse_stat_size("nothing") is None
+
+
+def test_check_rewritable():
+    plain = "Inode: 13   Type: regular    Mode:  0644   Flags: 0x80000\nUser: 0 Group: 0 Project: 0 Size: 5\n"
+    pvi.check_rewritable(plain, "/c")
+    with pytest.raises(pvi.PrepareError, match="immutable"):
+        pvi.check_rewritable(plain.replace("0x80000", "0x80010"), "/c")
+    with pytest.raises(pvi.PrepareError, match="append-only"):
+        pvi.check_rewritable(plain.replace("0x80000", "0x80020"), "/c")
+    with pytest.raises(pvi.PrepareError, match="extended attributes"):
+        pvi.check_rewritable(plain + 'Extended attributes:\n  user.test (5) = "value"\n', "/c")
+
+
+def test_parse_fs_bytes():
+    assert pvi.parse_fs_bytes("Block count:              2048\nBlock size:               4096\n") == 2048 * 4096
+    assert pvi.parse_fs_bytes("Block size: 1024\n") is None
+
+
+def test_parse_size():
+    assert pvi.parse_size("123") == 123
+    assert pvi.parse_size("512m") == 512 << 20
+    assert pvi.parse_size("64G") == 64 << 30
+    assert pvi.parse_size("2T") == 2 << 40
+    with pytest.raises(Exception, match="not a size"):
+        pvi.parse_size("lots")
+
+
+def test_check_partitions():
+    assert pvi.check_partitions([(4096, 100), (0, 4096)]) == [(0, 4096), (4096, 100)]
+    with pytest.raises(pvi.PrepareError, match="overlapping"):
+        pvi.check_partitions([(0, 5000), (4096, 100)])
+    with pytest.raises(pvi.PrepareError, match="overlapping"):
+        pvi.check_partitions([(512, 100), (512, 100)])
+    with pytest.raises(pvi.PrepareError, match="at most 16"):
+        pvi.check_partitions([(i * 10, 10) for i in range(17)])
+    assert len(pvi.check_partitions([(i * 10, 10) for i in range(16)])) == 16
+
+
+GIB = 1 << 30
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        (dict(scratch_free=10 * GIB, dest_free=100 * GIB, same_fs=False, virtual=10 * GIB), "scratch copy"),
+        (dict(scratch_free=100 * GIB, dest_free=1 << 20, same_fs=False, virtual=GIB), "for the output"),
+        (dict(scratch_free=100 * GIB, dest_free=100 * GIB, same_fs=True, virtual=96 * GIB), "less than"),
+    ],
+)
+def test_check_space_refuses(kwargs, message):
+    with pytest.raises(pvi.PrepareError, match=message):
+        pvi.check_space(fs_total=100 * GIB, source_bytes=100 << 20, **kwargs)
+
+
+def test_check_space_accepts_with_margin():
+    pvi.check_space(
+        scratch_free=100 * GIB, dest_free=100 * GIB, fs_total=100 * GIB, same_fs=False, virtual=GIB, source_bytes=1 << 20
+    )
+    pvi.check_space(
+        scratch_free=100 * GIB, dest_free=100 * GIB, fs_total=100 * GIB, same_fs=True, virtual=GIB, source_bytes=1 << 20
+    )
+
+
+def test_run_caps_captured_output_and_kills_the_child():
+    code = "import sys; sys.stdout.write('x' * 100000); sys.stdout.flush()"
+    with pytest.raises(pvi.PrepareError, match="printed more than"):
+        pvi.run([sys.executable, "-c", code], max_output=1000)
+    code = "import sys; sys.stderr.write('x' * 100000); sys.stderr.flush()"
+    with pytest.raises(pvi.PrepareError, match="printed more than"):
+        pvi.run([sys.executable, "-c", code], max_output=1000)
+    proc = pvi.run([sys.executable, "-c", "print('ok')"], max_output=1000)
+    assert proc.stdout == b"ok\n" and proc.returncode == 0
+
+
+def test_run_raises_on_failure_when_checking_and_quotes_stderr():
+    code = "import sys; sys.stderr.write('bad \\x1b[31m'); sys.exit(3)"
+    with pytest.raises(pvi.PrepareError) as excinfo:
+        pvi.run([sys.executable, "-c", code])
+    message = str(excinfo.value)
+    assert "exit 3" in message and "\\x1b[31m" in message and "\x1b" not in message
+    assert pvi.run([sys.executable, "-c", code], check=False).returncode == 3
+
+
+def test_remove_scratch_deletes_the_big_file_first_and_warns_on_leftovers(tmp_path, monkeypatch, capsys):
+    scratch = tmp_path / ".prepare-vyos-x"
+    scratch.mkdir()
+    raw = scratch / "disk.raw"
+    raw.write_bytes(b"x")
+    calls = []
+
+    def failing_rmtree(path, *args, **kwargs):
+        calls.append(path)
+        raise OSError("busy")
+
+    monkeypatch.setattr(pvi.shutil, "rmtree", failing_rmtree)
+    pvi.remove_scratch(str(scratch), str(raw))
+    assert not raw.exists()  # removed explicitly before rmtree
+    assert len(calls) == 2  # retried once
+    assert "warning" in capsys.readouterr().err
+    monkeypatch.undo()
+    pvi.remove_scratch(str(scratch), None)
+    assert not scratch.exists()
+
+
 # ---------------------------------------------------------------------------
 # End to end
 # ---------------------------------------------------------------------------
@@ -1333,3 +1445,219 @@ def test_signal_during_cleanup_is_ignored(tmp_path, monkeypatch, capsys):
     assert "no VyOS configuration found" in capsys.readouterr().err
     assert _leftovers(out) == []
     assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+
+
+# ---------------------------------------------------------------------------
+# End to end: resource limits, rewrite safety, descriptor-relative output
+# ---------------------------------------------------------------------------
+
+
+def _debugfs_w(fs_img: pathlib.Path, *commands: str) -> None:
+    for command in commands:
+        _sh([pvi.find_tool("debugfs"), "-w", "-R", command, str(fs_img)])
+
+
+CONFIG_PATH = f"/{CONFIG_DIR}/config.boot"
+
+
+@needs_tools
+def test_e2e_declared_virtual_size_above_the_cap_is_refused_before_any_copy(tmp_path):
+    big = tmp_path / "big.qcow2"
+    _sh([pvi.find_tool("qemu-img"), "create", "-q", "-f", "qcow2", str(big), "1T"])
+    big.chmod(0o644)
+    out = tmp_path / "out"
+    _mkdir(out)
+    started = time.time()
+    proc = _run_script(big, out / "vyos-clean")
+    assert time.time() - started < 30
+    assert proc.returncode != 0
+    assert "virtual size" in proc.stderr and "--max-virtual-size" in proc.stderr
+    assert _leftovers(out) == []
+    assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+
+
+@needs_tools
+def test_e2e_max_virtual_size_flag(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean", "--max-virtual-size", "1M")
+    assert proc.returncode != 0 and "virtual size" in proc.stderr
+    assert _leftovers(out) == []
+    proc = _run_script(source, out / "vyos-clean", "--max-virtual-size", "1G")
+    assert proc.returncode == 0, proc.stderr
+
+
+@needs_tools
+def test_e2e_insufficient_free_space_is_refused(tmp_path, monkeypatch, capsys):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    tiny = types.SimpleNamespace(f_bavail=10, f_frsize=4096, f_blocks=1_000_000)
+    monkeypatch.setattr(pvi.os, "statvfs", lambda path: tiny)
+    assert pvi.main([str(source), str(out / "vyos-clean")]) == 1
+    assert "not enough free space" in capsys.readouterr().err
+    assert _leftovers(out) == []
+    assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+
+
+@needs_tools
+def test_e2e_huge_config_boot_is_refused_without_reading_it(tmp_path):
+    source = _make_disk(
+        tmp_path,
+        label="gpt",
+        populate=_populate_vyos,
+        fs_hook=lambda fs_img: _debugfs_w(fs_img, f"sif {CONFIG_PATH} size 17179869184"),
+    )
+    out = tmp_path / "out"
+    _mkdir(out)
+    started = time.time()
+    proc = _run_script(source, out / "vyos-clean")
+    assert time.time() - started < 30
+    assert proc.returncode != 0
+    assert "refusing files over 1 MiB" in proc.stderr
+    assert _leftovers(out) == []
+    assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+
+
+@needs_tools
+def test_e2e_runaway_tool_output_is_cut_off_and_nothing_is_left(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    body = "head -c 20000000 /dev/zero | tr '\\0' x"
+    proc = _run_script(source, out / "vyos-clean", env=_wrap_tools(tmp_path, {"debugfs": body}))
+    assert proc.returncode != 0
+    assert "printed more than" in proc.stderr
+    assert _leftovers(out) == []
+    assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]
+
+
+def _populate_many_boot_entries(root: pathlib.Path) -> None:
+    _populate_vyos(root)
+    for index in range(300):
+        (root / "boot" / f"d{index}").mkdir()
+
+
+def _populate_many_config_dirs(root: pathlib.Path) -> None:
+    for index in range(20):
+        config_dir = root / "boot" / f"v{index}" / "rw/opt/vyatta/etc/config"
+        config_dir.mkdir(parents=True)
+        (config_dir / "config.boot").write_text(CLEAN_CONFIG_BOOT)
+
+
+@needs_tools
+@pytest.mark.parametrize(
+    "populate, message",
+    [(_populate_many_boot_entries, "/boot lists"), (_populate_many_config_dirs, "more than 16 VyOS config")],
+)
+def test_e2e_listing_caps(tmp_path, populate, message):
+    source = _make_disk(tmp_path, label="gpt", populate=populate)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert message in proc.stderr
+    assert _leftovers(out) == []
+
+
+def _overlap_mbr_entries(raw: pathlib.Path) -> None:
+    with open(raw, "r+b") as handle:
+        handle.seek(446 + 16 * 1 + 8)  # second entry starts inside the first
+        handle.write(struct.pack("<I", DUMMY_START + 10))
+
+
+@needs_tools
+def test_e2e_overlapping_partitions_are_refused(tmp_path):
+    source = _make_disk(tmp_path, label="dos", populate=_populate_vyos, table_hook=_overlap_mbr_entries)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "overlapping" in proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_recovery_copies_only_the_filesystem(tmp_path):
+    source = _make_disk(
+        tmp_path, label="dos", populate=_populate_vyos, fs_hook=_set_needs_recovery, table_hook=_oversize_mbr_entry
+    )
+    out = tmp_path / "out"
+    _mkdir(out)
+    record = tmp_path / "sizes"
+    body = (
+        f'if [ "$1" = "-n" ]; then for a; do last=$a; done; stat -c %s "$last" >> {shlex.quote(str(record))}; fi\n'
+        'exec @REAL@ "$@"'
+    )
+    proc = _run_script(source, out / "vyos-clean", env=_wrap_tools(tmp_path, {"e2fsck": body}))
+    assert proc.returncode == 0, proc.stderr
+    # The partition is clamped to about 9 MiB, but the filesystem inside it is 8 MiB.
+    assert record.read_text().split() == [str(FS_SECTORS * SECTOR)]
+
+
+@needs_tools
+@pytest.mark.parametrize(
+    "hook, message",
+    [
+        (lambda fs_img: _debugfs_w(fs_img, f"ea_set {CONFIG_PATH} user.test value"), "extended attributes"),
+        (lambda fs_img: _debugfs_w(fs_img, f"sif {CONFIG_PATH} flags 0x80010"), "immutable"),
+        (lambda fs_img: _debugfs_w(fs_img, f"sif {CONFIG_PATH} flags 0x80020"), "append-only"),
+    ],
+)
+def test_e2e_config_boot_with_xattrs_or_flags_is_not_rewritten(tmp_path, hook, message):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos, fs_hook=hook)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert message in proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o644])
+def test_e2e_output_is_no_more_readable_than_the_source(tmp_path, mode):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    source.chmod(mode)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode == 0, proc.stderr
+    assert (out / "vyos-clean" / "disk.qcow2").stat().st_mode & 0o777 == mode
+
+
+@needs_tools
+def test_e2e_swapping_the_destination_parent_mid_run_does_not_redirect_output(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    images = tmp_path / "images"
+    qemu = images / "qemu"
+    _mkdir(qemu)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    moved = images / "qemu.moved"
+    body = (  # swap the directory at the very first qemu-img call, before anything is created
+        f'if [ ! -e {shlex.quote(str(moved))} ]; then mv {shlex.quote(str(qemu))} {shlex.quote(str(moved))} '
+        f'&& ln -s {shlex.quote(str(elsewhere))} {shlex.quote(str(qemu))}; fi\n'
+        'exec @REAL@ "$@"'
+    )
+    proc = _run_script(source, qemu / "vyos-clean", env=_wrap_tools(tmp_path, {"qemu-img": body}))
+    assert proc.returncode == 0, proc.stderr
+    assert (moved / "vyos-clean" / "disk.qcow2").is_file()
+    assert _leftovers(elsewhere) == []
+
+
+@needs_tools
+def test_e2e_paths_in_messages_cannot_carry_escape_sequences(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    taken = out / "taken\x1b[31m"
+    taken.mkdir()
+    proc = _run_script(source, taken)
+    assert proc.returncode != 0
+    assert "already exists" in proc.stderr
+    assert "\x1b" not in proc.stderr + proc.stdout
+    proc = _run_script(source, out / "vyos\x1b[31m-clean", "--dry-run")
+    assert proc.returncode == 0, proc.stderr
+    assert "\x1b" not in proc.stderr + proc.stdout
