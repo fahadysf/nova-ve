@@ -444,6 +444,7 @@ async def test_review_roles_are_validated_and_round_trip(admin_client, monkeypat
     assert (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]["assistant_review_roles"] == []
 
 
+@pytest.mark.asyncio
 async def test_autonomous_settings_are_validated_and_round_trip(admin_client, monkeypatch):
     """#563: Autonomous mode is off by default, for administrators only, with caps held to their ranges."""
     monkeypatch.setattr("app.routers.system.audit_service.record", AsyncMock())
@@ -479,3 +480,38 @@ async def test_autonomous_settings_are_validated_and_round_trip(admin_client, mo
     resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_autonomous_roles": ["x"]})
     assert "autonomous mode role" in resp.json()["message"]
     assert get_settings().LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES == 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["assistant_autonomous_enabled", "assistant_enabled", "assistant_tools_enabled"])
+async def test_turning_autonomous_mode_off_ends_live_sessions_at_once(admin_client, monkeypatch, field):
+    """#563: a switch turned off ends every live Autonomous session now, like Stop, not at its next change."""
+    from app.services import lab_assistant as service_module
+    from app.services import lab_assistant_autonomy as autonomy
+
+    record = AsyncMock()
+    monkeypatch.setattr("app.routers.system.audit_service.record", record)
+    service = LabAssistantService()
+    monkeypatch.setattr(service_module, "lab_assistant", service)
+    on = {"assistant_enabled": True, "assistant_tools_enabled": True, "assistant_autonomous_enabled": True}
+    assert (await admin_client.put("/api/system/settings/lab-automation", json=on)).status_code == 200
+
+    def live(name):
+        grant = autonomy.AutonomyGrant(
+            id=name * 32, user="alice", conversation_id="c" * 32, lab_path="team/x.json", lab_id="l",
+            created_at=service_module._now(), expires_at=service_module._now() + 600, duration_s=600, max_plans=5,
+            max_config_lines=0,
+        )
+        service._grants[grant.id] = grant
+        return grant
+
+    kept = live("a")
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_max_tool_calls": 10})
+    assert resp.status_code == 200 and kept.live
+
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={field: False})
+    assert resp.status_code == 200
+    assert (kept.state, kept.end_reason) == ("revoked", "autonomy_disabled")
+    await service.settle()
+    ended = [entry for entry in record.await_args_list if entry.args[0] == "assistant.autonomy.end"]
+    assert len(ended) == 1 and ended[0].kwargs["detail"]["end_reason"] == "autonomy_disabled"

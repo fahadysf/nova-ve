@@ -1315,7 +1315,8 @@ class AgentLoop:
         if console_run:
             return self._console_outcome(call)
         if call.autonomy_status == "applied":
-            return "Applied automatically"
+            # The label says "applied" and the panel adds its badge: the subtitle says what changed.
+            return call.plan_summary or "Done"
         if call.autonomy_status == "failed":
             body = call.body if isinstance(call.body, dict) else {}
             reason = str(((body.get("result") or {}).get("reason")) or "failed").replace("_", " ")
@@ -1488,6 +1489,7 @@ class AgentLoop:
         if outcome.get("halt") and self.autonomy_halt is None:
             self.autonomy_halt = (outcome["reason"], outcome["message"])
         call.autonomy_status = outcome["status"]
+        call.plan_summary = call.plan_summary or (plan.preview or {}).get("summary")
         call.autonomy_reason = outcome.get("reason") if outcome["status"] == "awaiting_approval" else None
         if outcome["status"] == "applied" and plan.applied_by == "autonomy":
             call.step["applied_by"] = "autonomy"

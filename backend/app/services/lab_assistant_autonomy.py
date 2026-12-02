@@ -36,6 +36,8 @@ SNAPSHOT_RETENTION_SECONDS = 3600.0
 HARD_MAX_MINUTES = 60
 MAX_PLANS_LIMIT = 50
 MAX_CONFIG_LINES_LIMIT = 1000
+#: Ended grants each user keeps for their summaries; older ones are dropped first.
+MAX_ENDED_GRANTS_PER_USER = 5
 
 #: Networks a node may join without the user: plain bridges on the host that lead nowhere else.
 INTERNAL_NETWORK_TYPES = frozenset({"linux_bridge", "ovs_bridge"})
@@ -181,17 +183,31 @@ def external_networks(data: dict, network_ids: list[Any]) -> list[dict]:
     return found
 
 
+def _same_id(value: Any) -> str:
+    """An id as stored in any form (``2``, ``"2"``), for comparison."""
+    return str(value).strip()
+
+
 def _node_networks(data: dict, node_ids: set[int]) -> list[Any]:
-    """The networks the links of ``node_ids`` reach."""
+    """The networks ``node_ids`` reach: through their links (whatever form their ids were stored in) and through
+    the ``network_id`` each interface record carries."""
+    wanted = {_same_id(node_id) for node_id in node_ids}
     found: list[Any] = []
     for link in data.get("links") or []:
         if not isinstance(link, dict):
             continue
         sides = [link.get("from"), link.get("to")]
         sides = [side for side in sides if isinstance(side, dict)]
-        if not any(side.get("node_id") in node_ids for side in sides):
+        if not any(side.get("node_id") is not None and _same_id(side["node_id"]) in wanted for side in sides):
             continue
         found += [side["network_id"] for side in sides if side.get("network_id") is not None]
+    nodes = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
+    for key, node in nodes.items():
+        if _same_id(key) not in wanted or not isinstance(node, dict):
+            continue
+        for interface in node.get("interfaces") or []:
+            if isinstance(interface, dict) and interface.get("network_id") not in (None, 0, "", "0"):
+                found.append(interface["network_id"])
     return found
 
 
@@ -287,6 +303,9 @@ def eligibility(plan: Any, data: dict | None) -> tuple[str | None, list[dict]]:
 
 def _outcome(plan: Any) -> str:
     status = plan.status
+    if status == "proposed" and getattr(plan, "recovery", False):
+        # An apply ended without an answer: it may or may not have been saved.
+        return "unknown"
     if status == "proposed":
         return "stale" if plan.stale else "awaiting_approval"
     if status == "superseded":
@@ -373,7 +392,7 @@ def summary(grant: AutonomyGrant, plans: dict, now: float) -> dict:
             "plan_id": plan.id,
             "kind": plan.kind,
             "summary": str((plan.preview or {}).get("summary") or f"{plan.kind} plan"),
-            "applied_by": plan.applied_by if plan.status != "proposed" else None,
+            "applied_by": plan.applied_by if plan.status != "proposed" or getattr(plan, "recovery", False) else None,
             "outcome": _outcome(plan),
             "reason": reason,
             "at": int(plan.created_at),

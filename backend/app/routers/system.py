@@ -761,6 +761,8 @@ async def put_lab_automation_settings(
     if hasattr(get_settings, "cache_clear"):
         get_settings.cache_clear()
     lab_assistant_service.lab_assistant.forget_tools_unsupported()
+    # Autonomous mode (#563): turning the assistant, its tools or Autonomous mode off ends every live session now.
+    lab_assistant_service.lab_assistant.end_disabled_grants()
 
     changes: dict[str, object] = {
         key: {"from": previous.get(key), "to": value}

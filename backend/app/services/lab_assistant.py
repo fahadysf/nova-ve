@@ -1354,7 +1354,8 @@ class LabAssistantService:
         open_conversations = {
             plan.conversation_id for plan in self._plans.values() if plan.status in (PLAN_PROPOSED, PLAN_APPLYING)
         }
-        with_grants = {grant.conversation_id for grant in self._grants.values()}
+        # Only a live grant keeps its conversation: ended ones must not crowd out other users' conversations.
+        with_grants = {grant.conversation_id for grant in self._grants.values() if grant.live}
         for conversation_id, conversation in list(self._conversations.items()):
             plan = self._plans.get(conversation.plan_id) if conversation.plan_id else None
             keep = conversation.active_turn_id in self._turns or plan is not None or conversation_id in open_conversations
@@ -1445,10 +1446,13 @@ class LabAssistantService:
     async def status(self, user: UserRead, lab: str | None, credential: Any = None) -> dict:
         """What the user needs to know before sending anything."""
         settings = self._settings()
+        # Autonomous mode (#563): the caller's live session wherever it is, so its banner and Stop are always reachable.
+        live = self._live_grant(user.username)
+        own_grant = autonomy.grant_view(live, _now()) if live is not None else None
         if not getattr(settings, "LAB_ASSISTANT_ENABLED", False):
             return {"enabled": False, "configured": False, "provider": None, "usage": None, "active_requests": 0,
                     "limits": self._limits_view(), "can_send": False, "blocked_reason": "assistant_disabled",
-                    "target": None, "tools": self._tools_view(settings, user)}
+                    "target": None, "tools": self._tools_view(settings, user), "autonomy_grant": own_grant}
         provider = self._provider(settings)
         usage = self._usage_view(user.username)
         blocked = None
@@ -1475,6 +1479,7 @@ class LabAssistantService:
             "blocked_reason": blocked,
             "target": target,
             "tools": self._tools_view(settings, user),
+            "autonomy_grant": own_grant,
         }
 
     # -- turns ---------------------------------------------------------------
@@ -2702,8 +2707,10 @@ class LabAssistantService:
         if problem is not None:
             plan.status = PLAN_PROPOSED
             return await self._stale_failure(user, plan, f"{problem} Check it again before applying.")
-        if self._autonomy_halted(plan):
-            return await self._autonomy_refused(user, plan)
+        # Autonomous mode: Stop, the switch, and an external network linked since the checks, on this very read.
+        held = self._autonomy_hold(plan, data)
+        if held is not None:
+            return await self._autonomy_refused(user, plan, held)
         response = await ops.run_lifecycle(
             operation, scoped, node_ids, "selected", user, db, LIFECYCLE_TIMEOUT_SECONDS, expected_lab_id=plan.lab_id,
         )
@@ -2773,8 +2780,15 @@ class LabAssistantService:
         body = link_router.LinkRuntimeRequest.model_validate({
             **plan.design["request"], "expected_revision": plan.revision, "mode": "apply",
         })
-        if self._autonomy_halted(plan):
-            return await self._autonomy_refused(user, plan)
+        if plan.applied_by == "autonomy":
+            # Read with no await before the write, so the check sees what the write will meet.
+            try:
+                data = self._read_lab(scoped)
+            except AssistantRefusal:
+                data = None
+            held = self._autonomy_hold(plan, data) if data is not None else "lab_changed"
+            if held is not None:
+                return await self._autonomy_refused(user, plan, held)
         response = await link_router.set_link_runtime(lab_path=scoped, link_id=str(plan.link_id), body=body, current_user=user)
         if isinstance(response, JSONResponse):
             status = int(response.status_code)
@@ -3206,7 +3220,7 @@ class LabAssistantService:
             "confirm_required": plan.destructive,
             "result": plan.result if plan.review and plan.status in (PLAN_APPLIED, PLAN_FAILED) else None,
             # Autonomous mode (#563).
-            "applied_by": plan.applied_by if plan.status != PLAN_PROPOSED else None,
+            "applied_by": plan.applied_by if plan.status != PLAN_PROPOSED or plan.recovery else None,
             "autonomy_reason": plan.autonomy_reason,
             "attaches_external": list(plan.attaches_external),
         }
@@ -3550,8 +3564,9 @@ class LabAssistantService:
                 f"The lab changed since this plan was reviewed (revision {plan.revision} → {current})."
                 " Check it again before applying.",
             )
-        if self._autonomy_halted(plan):
-            return await self._autonomy_refused(user, plan)
+        held = self._autonomy_hold(plan)
+        if held is not None:
+            return await self._autonomy_refused(user, plan, held)
         plan.status = PLAN_APPLYING
         try:
             result = await labs.put_layout(
@@ -3632,8 +3647,9 @@ class LabAssistantService:
                 f"The lab changed since this plan was reviewed (revision {plan.revision} → {current})."
                 " Check it again before applying.",
             )
-        if self._autonomy_halted(plan):
-            return await self._autonomy_refused(user, plan)
+        held = self._autonomy_hold(plan)
+        if held is not None:
+            return await self._autonomy_refused(user, plan, held)
         plan.status = PLAN_APPLYING
         interrupted = (
             "The save ended without an answer. Apply the same plan again to get its result; it cannot be saved twice."
@@ -3873,6 +3889,15 @@ class LabAssistantService:
             if not grant.live and grant.ended_at is not None \
                     and now - grant.ended_at > autonomy.SNAPSHOT_RETENTION_SECONDS:
                 del self._grants[grant_id]
+        # Each user keeps the summaries of their few latest ended sessions only.
+        ended: dict[str, list[autonomy.AutonomyGrant]] = {}
+        for grant in self._grants.values():
+            if not grant.live:
+                ended.setdefault(grant.user, []).append(grant)
+        for grants in ended.values():
+            grants.sort(key=lambda grant: grant.ended_at or grant.created_at, reverse=True)
+            for grant in grants[autonomy.MAX_ENDED_GRANTS_PER_USER:]:
+                del self._grants[grant.id]
 
     def _end_grant(self, grant: autonomy.AutonomyGrant, state: str, reason: str) -> None:
         """Move a live grant to a terminal state, once; it can never be used or extended again.
@@ -3933,30 +3958,78 @@ class LabAssistantService:
             raise refusal
         return grant
 
+    def _autonomy_switched_on(self) -> bool:
+        """The assistant, its tools and Autonomous mode are all on, read live."""
+        settings = self._settings()
+        return (
+            getattr(settings, "LAB_ASSISTANT_ENABLED", False) is True
+            and bool(getattr(settings, "LAB_ASSISTANT_TOOLS_ENABLED", True))
+            and getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_ENABLED", False) is True
+        )
+
+    def end_disabled_grants(self) -> int:
+        """End every live grant at once when the assistant, its tools or Autonomous mode was turned off.
+
+        Called when the settings change: like Stop, nothing more is dispatched or
+        written under those grants. Returns how many ended.
+        """
+        if self._autonomy_switched_on():
+            return 0
+        ended = 0
+        for grant in self._grants.values():
+            if grant.live:
+                self._end_grant(grant, autonomy.GRANT_REVOKED, "autonomy_disabled")
+                ended += 1
+        return ended
+
+    def _autonomy_off(self, grant: autonomy.AutonomyGrant) -> bool:
+        if not self._autonomy_switched_on():
+            self._end_grant(grant, autonomy.GRANT_REVOKED, "autonomy_disabled")
+            return True
+        return grant.state == autonomy.GRANT_REVOKED and grant.end_reason == "autonomy_disabled"
+
     def _autonomy_stopped(self, turn: Turn) -> tuple[str, str] | None:
-        """Why an autonomous turn may dispatch no more calls: its grant was stopped (or is gone)."""
+        """Why an autonomous turn may dispatch no more calls: its grant was stopped (or is gone), or an
+        administrator turned the assistant, its tools or Autonomous mode off."""
         grant = self._grants.get(turn.grant_id) if turn.grant_id else None
         if grant is None or grant.state == autonomy.GRANT_STOPPED:
             return "autonomy_stopped", "Autonomous mode was stopped: nothing more is done in this answer."
+        if self._autonomy_off(grant):
+            return "autonomy_disabled", "An administrator turned Autonomous mode off: nothing more is done in this answer."
         return None
 
-    def _autonomy_halted(self, plan: Plan) -> bool:
-        """Whether an automatic apply of ``plan`` must not write: the user stopped its grant since it began.
+    def _autonomy_hold(self, plan: Plan, data: dict | None = None) -> str | None:
+        """Why an automatic apply of ``plan`` must not write now, or ``None``.
 
         Checked by each apply body right before its write, with no await in
-        between; an approval by the user (``applied_by == "user"``) is never held.
+        between: the user stopped the grant, or the assistant, its tools or
+        Autonomous mode were turned off since the checks; with ``data`` (the lab
+        as the write will meet it), the plan now connects the lab to an external
+        network. An approval by the user (``applied_by == "user"``) is never held.
         """
         if plan.applied_by != "autonomy":
-            return False
+            return None
         grant = self._grants.get(plan.grant_id or "")
-        return grant is None or grant.state == autonomy.GRANT_STOPPED
+        if grant is None or grant.state == autonomy.GRANT_STOPPED:
+            return "autonomy_stopped"
+        if self._autonomy_off(grant):
+            return "autonomy_disabled"
+        if data is not None:
+            attached = autonomy.attaches_external(plan, data)
+            if attached:
+                plan.attaches_external = attached
+                return "external_attach"
+        return None
 
-    async def _autonomy_refused(self, user: UserRead, plan: Plan) -> tuple[int, dict]:
+    async def _autonomy_refused(self, user: UserRead, plan: Plan, reason: str) -> tuple[int, dict]:
         plan.status = PLAN_PROPOSED
-        return await self._retryable_failure(
-            user, plan, 409, "autonomy_stopped", "Autonomous mode was stopped before this change was made; nothing "
-            "was changed.",
-        )
+        message = {
+            "autonomy_stopped": "Autonomous mode was stopped before this change was made; nothing was changed.",
+            "autonomy_disabled": "Autonomous mode was turned off before this change was made; nothing was changed.",
+            "external_attach": "This change now connects the lab to a network outside it; nothing was changed. "
+                               "It waits for the user's confirmation.",
+        }.get(reason, "The lab changed before this change was made; nothing was changed.")
+        return await self._retryable_failure(user, plan, 409, reason, message)
 
     async def create_grant(
         self, user: UserRead, *, lab: str, conversation_id: str | None = None, minutes: int | None = None,
@@ -4054,10 +4127,7 @@ class LabAssistantService:
             return "grant_expired"
         if not grant.live:
             return "grant_ended"
-        settings = self._settings()
-        if getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_ENABLED", False) is not True or not getattr(
-            settings, "LAB_ASSISTANT_TOOLS_ENABLED", True,
-        ):
+        if not self._autonomy_switched_on():
             return "autonomy_disabled"
         return None
 

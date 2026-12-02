@@ -109,7 +109,7 @@ The assistant cannot delete or move a lab in any mode.
 
 **The banner.** While a session is active an amber banner stays above the conversation. It shows the time left, the changes and lines used, **Stop**, and **Changes so far**. Steps the server applied read, for example, "Change R1: applied" and carry an **applied automatically** badge.
 
-**Stop.** **Stop** ends the session at once and stops the answer in progress. Nothing the assistant asks for after that is applied; a start or stop of nodes that had already begun finishes, and its outcome is shown. Plans that were not applied stay as cards for you to approve or discard.
+**Stop.** **Stop** ends the session at once and stops the answer in progress. The banner and **Stop** stay on the panel for as long as your session is active, also in another tab or after you reload the page; **New conversation** is unavailable until you stop it. Nothing the assistant asks for after that is applied; a start or stop of nodes that had already begun finishes, and its outcome is shown. Plans that were not applied stay as cards for you to approve or discard.
 
 **When it ends by itself.** The session ends, and later requests stay cards, when:
 
@@ -117,11 +117,11 @@ The assistant cannot delete or move a lab in any mode.
 | --- | --- |
 | Expired | Its time ran out. |
 | Exhausted | Applying one more change would exceed its change budget. |
-| Revoked | An administrator turned Autonomous mode off or removed your role from it, your account changed (removed, or outside its validity dates), or the lab at that path was replaced or you lost access to it. |
+| Revoked | An administrator turned off the assistant, its tools or Autonomous mode (the session ends at once, like Stop), removed your role from Autonomous mode, your account changed (removed, or outside its validity dates), or the lab at that path was replaced or you lost access to it. |
 
 The assistant then answers from what it has done. A change that the server refused at the last moment, for example because the lab changed or was busy, stays a card and the assistant stops applying changes for the rest of that answer. A change that ran and failed, such as a start refused by your quota, is reported and counts against the budget.
 
-**Changes so far.** The summary lists every request of the session with its outcome (applied, failed, waiting for approval, stale, discarded or expired) and the reason a card waited, and every topology change that was applied with a hint for undoing it, for example "Set ram of R1 back to 1024". Configuration differences per node are not part of this release.
+**Changes so far.** The summary lists every request of the session with its outcome (applied, being applied, failed, waiting for approval, stale, discarded, expired, or unknown when an apply ended without an answer and may or may not have been saved) and the reason a card waited, and every topology change that was applied with a hint for undoing it, for example "Set ram of R1 back to 1024". It updates while it is open. Configuration differences per node are not part of this release.
 
 **Restarts.** Sessions are kept in the backend's memory. A backend restart ends every session: the panel shows that Autonomous mode ended, and nothing more is applied until you turn it on again. A deployment that runs more than one backend worker is not supported.
 
@@ -245,7 +245,7 @@ An administrator controls the assistant in **System → Settings → MCP & AI La
 | **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. |
 | **Let the assistant read node consoles** | Off by default, and available only while tools are on. Lets the assistant run read-only and diagnostic commands on running nodes and read consoles a user has open. Device output is sent to the model provider. Configuration commands are never sent. |
 | **Review mode roles** | Which roles (`admin`, `editor`, `user`) may use Review mode: roles that may let the assistant request changes for approval. All three by default. A role that is not ticked sees Observe only, and a request in Review mode from it is refused. |
-| **Autonomous mode** | Off by default. Lets users turn on [Autonomous mode](#autonomous-mode) for a conversation. Needs tools on. Turning it off ends every active session at its next change. |
+| **Autonomous mode** | Off by default. Lets users turn on [Autonomous mode](#autonomous-mode) for a conversation. Needs tools on. Turning it off, or turning off the assistant or its tools, ends every active session at once, like Stop. |
 | **Autonomous mode roles** | Which roles may use Autonomous mode. `admin` only by default. A role must also be a Review mode role. Removing a role ends its users' sessions at their next change. |
 | **Autonomous session limits** | The longest session, from 5 to 60 minutes (default 30); the most changes per session, from 1 to 50 (default 20); and the most console configuration lines per session, from 0 to 1000 (default 200, reserved: console configuration is not applied automatically in this release). Users may choose lower values. |
 | **Maximum tool calls per answer** | A whole number from 1 to 100. Default 24. Applies to each answer. |
@@ -258,7 +258,7 @@ Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.
 
 The [activity log](../operations/activity-log.md) records each tool call as an `assistant.tool` event, next to the existing `assistant.request` (one per answer) and `assistant.apply` (a confirmed plan) events. When the assistant stores a plan or a request for approval, an `assistant.plan` event records its kind, the lab and the plan ID. An `assistant.apply` event records the plan's kind, the outcome, whether it was a Review mode request, and that you confirmed it (`approval`). The change itself is also recorded by the usual event for it, as you: node and interface settings as a `lab.edit` event, which records only counts (nodes, fields and interfaces changed, nodes that need a restart) and never the values; starting, stopping, wiping or deleting a node by its node event; and link settings as a `link.control` event. A tool event holds the answer's turn ID, the tool name, the mode, the outcome (success, failed or denied), the duration, the size of the result in bytes, and the node ID when the call named one. It never holds the tool's arguments or output, or your message or the model's reply.
 
-Autonomous mode adds `assistant.autonomy.grant` (a session turned on, or refused with the reason: its ID, the conversation, the lab ID, its length and budgets), `assistant.autonomy.end` (once per session: how it ended, why, the changes and lines used and its length) and `assistant.autonomy.fallback` (a request that stayed a card: the session, the plan, its kind and the reason). Each change the server applied is an `assistant.apply` event with `approval` set to `autonomy_grant` and the session's `grant_id`, next to the change's own event as you. These events hold IDs and counts only.
+Autonomous mode adds `assistant.autonomy.grant` (a session turned on, or refused with the reason: its ID, the conversation, the lab ID, its length and budgets), `assistant.autonomy.end` (once per session: how it ended, why, the changes and lines used and its length; a session that a backend restart ends has no end event) and `assistant.autonomy.fallback` (a request that stayed a card: the session, the plan, its kind and the reason). Each change the server applied is an `assistant.apply` event with `approval` set to `autonomy_grant` and the session's `grant_id`, next to the change's own event as you. These events hold IDs and counts only.
 
 ### Data and risk
 
