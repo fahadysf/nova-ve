@@ -1206,8 +1206,8 @@ def _validate_interface_naming(payload: dict[str, Any], source: str) -> dict[str
 
     ``format`` may be either:
 
-    * a single string carrying a placeholder (``{n}``, ``{slot}``, or
-      ``{port}``), e.g. ``"eth{n}"`` — the historical shape; or
+    * a single string carrying a placeholder (``{n}``, ``{slot}``, ``{port}``,
+      ``{bay}``, or ``{unit}``), e.g. ``"eth{n}"`` — the historical shape; or
     * a non-empty ``list[str]`` of fixed names with a trailing placeholder
       entry (#179), e.g. ``["fxp0", "ge-0/0/{n}"]``. Earlier entries are
       fixed; only the last entry may carry a placeholder. The list is
@@ -2117,6 +2117,7 @@ class TemplateService:
         # its console profile keeps the builtin's: the profile describes the
         # platform's console, which the override does not change.
         builtin_profiles: dict[tuple[str, str], str | None] = {}
+        builtin_naming: dict[tuple[str, str], dict[str, Any] | None] = {}
 
         parsed_by_path = dict(parsed_templates) if parsed_templates is not None else {}
         templates: list[TemplateDefinition] = []
@@ -2161,8 +2162,14 @@ class TemplateService:
             if source == "builtin":
                 builtin_aliases[type_key] = template.image_aliases
                 builtin_profiles[type_key] = template.console_profile
-            elif "console_profile" not in payload and builtin_profiles.get(type_key):
-                template.console_profile = builtin_profiles[type_key]
+                builtin_naming[type_key] = template.interface_naming
+            else:
+                if "console_profile" not in payload and builtin_profiles.get(type_key):
+                    template.console_profile = builtin_profiles[type_key]
+                # An override that says nothing about naming keeps the builtin's,
+                # ``ports_per_bay`` included; an explicit value, even null, wins.
+                if "interface_naming" not in payload and builtin_naming.get(type_key):
+                    template.interface_naming = builtin_naming[type_key]
             templates.append(template)
         return templates
 

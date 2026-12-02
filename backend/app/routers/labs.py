@@ -375,7 +375,7 @@ def _default_interfaces(
     template_naming = template_interface_naming or {}
     explicit_names = template_naming.get("explicit")
     for index in range(ethernet_count):
-        if interface_naming_scheme is not None:
+        if interface_naming_scheme and interface_naming_scheme.strip():
             name = render_interface_name(interface_naming_scheme, index)
         elif "format" in template_naming:
             name = render_interface_name(
@@ -409,16 +409,21 @@ def _resize_interfaces(
     """Resize a node's interface list, keeping the stored names and links.
 
     Added interfaces are named like new ones (node scheme, then template
-    naming). A node whose kept interfaces are all the neutral ``eth{n}`` names
-    predates its template's naming; its added interfaces stay ``eth{n}``, so
-    the node keeps one scheme.
+    naming). A node whose kept interfaces are all the neutral ``eth{n}`` names,
+    while its naming would name them differently, predates that naming; its
+    added interfaces stay ``eth{n}``, so the node keeps one scheme.
     """
     kept = existing[:ethernet_count]
-    if kept and all(interface.get("name") == f"eth{index}" for index, interface in enumerate(kept)):
-        interface_naming_scheme, template_interface_naming = None, None
     resized = _default_interfaces(
         node_type, ethernet_count, interface_naming_scheme, template_interface_naming
     )
+    neutral = [f"eth{index}" for index in range(len(kept))]
+    if (
+        kept
+        and [interface.get("name") for interface in kept] == neutral
+        and [interface["name"] for interface in resized[: len(kept)]] != neutral
+    ):
+        resized = _default_interfaces(node_type, ethernet_count)
     for index, interface in enumerate(kept):
         resized[index]["name"] = interface.get("name", resized[index]["name"])
         resized[index]["network_id"] = interface.get("network_id", 0)

@@ -8,6 +8,11 @@ paths that name new nodes (create from template, lab build), and the resize
 that must name added interfaces like the node's existing ones.
 """
 
+import json
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
 from app.routers.labs import (
@@ -15,18 +20,21 @@ from app.routers.labs import (
     _default_interfaces,
     _resize_interfaces,
     _resize_node_interfaces,
+    update_node,
 )
-from app.schemas.node import NodeCreate
+from app.schemas.node import NodeCreate, NodeUpdate
 from app.services import lab_build_nodes
 from app.services.lab_build_nodes import BuildNode, build_nodes
 from app.services.lab_service import _empty_lab_json
 from app.services.template_service import (
     TemplateError,
+    TemplateService,
     _paired_child_iface_names,
     _validate_interface_naming,
     render_interface_name,
 )
-from tests.test_interface_label_convention import real_templates_service, template_settings  # noqa: F401
+from tests.test_interface_label_convention import REPO_ROOT, real_templates_service, template_settings  # noqa: F401
+from tests.test_lab_routes import patched_route_settings, route_settings  # noqa: F401
 
 IOL_NAMES = ["e0/0", "e0/1", "e0/2", "e0/3", "e1/0", "e1/1", "e1/2", "e1/3"]
 
@@ -213,3 +221,106 @@ class TestResize:
             "interfaces": [{"index": 0, "name": "e0/0", "network_id": 0}],
         }
         assert [i["name"] for i in _resize_node_interfaces(node)] == ["e0/0", "eth1", "eth2"]
+
+    def test_a_template_whose_own_first_names_are_eth_is_not_legacy(self):
+        # vtedge-style naming: ``eth0`` is a real template name, not a legacy one.
+        naming = {"format": "eth0,ge0/{n}"}
+        existing = _default_interfaces("qemu", 1, template_interface_naming=naming)
+        assert [i["name"] for i in existing] == ["eth0"]
+        grown = _resize_interfaces(existing, "qemu", 3, template_interface_naming=naming)
+        assert [i["name"] for i in grown] == ["eth0", "ge0/0", "ge0/1"]
+
+    def test_a_node_with_eth_names_the_template_would_change_is_legacy(self):
+        naming = {"format": "eth0,ge0/{n}"}
+        legacy = _default_interfaces("qemu", 2)
+        grown = _resize_interfaces(legacy, "qemu", 3, template_interface_naming=naming)
+        assert [i["name"] for i in grown] == ["eth0", "eth1", "eth2"]
+
+    def test_a_one_interface_legacy_iol_node_stays_eth(self, real_templates_service):
+        naming = real_templates_service.get_template("iol", "iol").interface_naming
+        grown = _resize_interfaces(_default_interfaces("iol", 1), "iol", 3, template_interface_naming=naming)
+        assert [i["name"] for i in grown] == ["eth0", "eth1", "eth2"]
+
+
+class TestBlankNodeScheme:
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_a_blank_scheme_falls_back_to_the_template_on_creation(self, blank):
+        names = _default_interfaces(
+            "iol", 3, interface_naming_scheme=blank, template_interface_naming={"format": "e{bay}/{unit}"}
+        )
+        assert [i["name"] for i in names] == ["e0/0", "e0/1", "e0/2"]
+
+    def test_a_blank_stored_scheme_falls_back_to_the_template_on_growth(self):
+        node = {
+            "type": "qemu", "template": "gone", "ethernet": 3, "interface_naming_scheme": "",
+            "interfaces": [{"index": 0, "name": "x0", "network_id": 0}],
+        }
+        assert [i["name"] for i in _resize_node_interfaces(node)] == ["x0", "eth1", "eth2"]
+        with_template = _resize_interfaces(
+            node["interfaces"], "qemu", 3, "", {"format": "Gi{port}"}
+        )
+        assert [i["name"] for i in with_template] == ["x0", "Gi2", "Gi3"]
+
+    @pytest.mark.parametrize("blank", ["", "  "])
+    def test_the_schemas_normalise_a_blank_scheme_to_none(self, blank):
+        assert NodeUpdate(interface_naming_scheme=blank).interface_naming_scheme is None
+        request = NodeCreate(name="r", type="iol", template="iol", image="x", interface_naming_scheme=blank)
+        assert request.interface_naming_scheme is None
+        assert NodeUpdate(interface_naming_scheme=" Gi{port} ").interface_naming_scheme == "Gi{port}"
+
+
+class TestShadowTemplates:
+    @pytest.fixture()
+    def shadow(self, template_settings, monkeypatch):
+        builtin = template_settings.TEMPLATES_DIR
+        shutil.copytree(REPO_ROOT / "backend" / "templates" / "iol", builtin / "iol")
+        template_settings.USER_TEMPLATES_DIR = template_settings.LABS_DIR.parent / "user-templates"
+        (template_settings.USER_TEMPLATES_DIR / "iol").mkdir(parents=True)
+        monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+        return template_settings.USER_TEMPLATES_DIR / "iol" / "iol.yml"
+
+    OVERRIDE = "type: iol\nname: IOL (mine)\nram: 2048\nethernet: 4\nconsole_type: telnet\n"
+
+    def test_an_override_without_naming_inherits_the_builtin_naming(self, shadow):
+        shadow.write_text(self.OVERRIDE)
+        template = TemplateService().get_template("iol", "iol")
+        assert template.name == "IOL (mine)"
+        assert template.interface_naming == {"format": "e{bay}/{unit}", "ports_per_bay": 4}
+        names = _default_interfaces("iol", 5, template_interface_naming=template.interface_naming)
+        assert [i["name"] for i in names] == IOL_NAMES[:5]
+
+    def test_an_explicit_naming_wins_over_the_builtin(self, shadow):
+        shadow.write_text(self.OVERRIDE + "interface_naming:\n  format: 'Gi{port}'\n")
+        assert TemplateService().get_template("iol", "iol").interface_naming == {"format": "Gi{port}"}
+
+    def test_an_explicit_null_naming_opts_out(self, shadow):
+        shadow.write_text(self.OVERRIDE + "interface_naming:\n")
+        assert TemplateService().get_template("iol", "iol").interface_naming is None
+
+
+class TestUpdateNodeGrowth:
+    @pytest.mark.asyncio
+    async def test_raising_ethernet_through_the_node_route_continues_the_device_names(
+        self, patched_route_settings
+    ):
+        shutil.copytree(REPO_ROOT / "backend" / "templates" / "iol", patched_route_settings.TEMPLATES_DIR / "iol")
+        lab = patched_route_settings.LABS_DIR / "iol-grow.json"
+        names = IOL_NAMES[:4]
+        lab.write_text(json.dumps({
+            "schema": 2, "id": "iolgrow", "meta": {"name": "iol-grow"},
+            "viewport": {"x": 0, "y": 0, "zoom": 1.0},
+            "nodes": {"1": {
+                "id": 1, "name": "r1", "type": "iol", "template": "iol", "image": "x.bin", "cpu": 1, "ram": 1024,
+                "ethernet": 4, "console": "telnet", "delay": 0, "extras": {}, "icon": "Router.png",
+                "left": 1, "top": 1, "status": 0,
+                "interfaces": [{"index": i, "name": n, "network_id": 0} for i, n in enumerate(names)],
+            }},
+            "networks": {}, "links": [], "defaults": {"link_style": "orthogonal"},
+        }))
+        response = await update_node(
+            "iol-grow.json", 1, request=NodeUpdate(ethernet=6),
+            current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+        )
+        assert response["code"] == 200, response
+        stored = json.loads(lab.read_text())["nodes"]["1"]["interfaces"]
+        assert [i["name"] for i in stored] == IOL_NAMES[:6]
