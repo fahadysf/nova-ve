@@ -27,6 +27,11 @@ else can rewrite it (for example to add a backing file) while it is read.
 Linux only: SOURCE is opened once and ``qemu-img`` reads that open file through
 ``/proc/self/fd``; its info is re-checked after the copy.
 
+The image's filesystem must have been shut down cleanly: a journal that needs
+recovery is refused rather than replayed (replaying means running e2fsck over
+data the image controls).  Every tool runs with a time limit and limits on its
+memory and on the size of the files it may write.
+
 Python 3 standard library only; needs ``qemu-img`` (qemu-utils), ``sfdisk``
 (fdisk; util-linux on older releases), and ``debugfs`` and ``e2fsck``
 (e2fsprogs).
@@ -40,6 +45,7 @@ import glob
 import json
 import os
 import re
+import resource
 import selectors
 import shutil
 import signal
@@ -78,7 +84,13 @@ MAX_BOOT_ENTRIES = 256
 MAX_CONFIG_DIRS = 16
 MAX_PARTITIONS = 16
 DEFAULT_MAX_VIRTUAL_SIZE = 64 << 30
+NOT_CLEAN_MESSAGE = (
+    "The image's filesystem was not shut down cleanly (its journal needs recovery). "
+    "Boot the image once and shut it down cleanly, then run this again."
+)
 DEFAULT_TIMEOUT = 120  # seconds for debugfs, e2fsck, sfdisk and qemu-img info
+MEMORY_LIMIT = 1 << 30  # address space for sfdisk, debugfs and e2fsck
+QEMU_MEMORY_LIMIT = 4 << 30  # address space for qemu-img
 CONVERT_MIN_TIMEOUT = 600  # seconds for a qemu-img convert; longer images get 1 s per 64 MiB
 FS_FEATURES_RE = re.compile(r"^Filesystem features:\s*(.*)$", re.MULTILINE)
 EXTERNAL_JOURNAL_RE = re.compile(r"^Journal (?:UUID|device):", re.MULTILINE)
@@ -341,12 +353,23 @@ def validate_image_info(info: dict) -> None:
         raise PrepareError("source uses an external data file, which is not supported")
 
 
+def _shared_tmp_is_safe(path: str) -> bool:
+    """A directory others can write to is only safe for scratch files if its sticky bit is set."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    return not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or bool(st.st_mode & stat.S_ISVTX)
+
+
 def scratch_candidates(dest_parent: str, tmpdir: str, euid: int | None = None) -> list[str]:
     """Where to put the large raw copy, best first.
 
     Prefer ``<DEST parent's parent>`` (same filesystem as the images) when we own
-    it, can write there and nobody else can, else the system temp dir.  Paths with ``?`` are
-    dropped because debugfs reads ``?`` as the start of its io options.
+    it, can write there and nobody else can, else the system temp dir, which
+    must be private or have its sticky bit set.
     """
     euid = os.geteuid() if euid is None else euid
     candidates: list[str] = []
@@ -359,8 +382,9 @@ def scratch_candidates(dest_parent: str, tmpdir: str, euid: int | None = None) -
             private = False
         if private and os.access(grand, os.W_OK | os.X_OK):
             candidates.append(grand)
-    candidates.append(tmpdir)
-    return [c for c in candidates if "?" not in c]
+    if _shared_tmp_is_safe(tmpdir):
+        candidates.append(tmpdir)
+    return candidates
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +401,9 @@ def _tool(name: str) -> str:
     return find_tool(name) or name
 
 
+INHERITED_FDS: set[int] = set()  # descriptors every tool run inherits (the scratch directory)
+
+
 def run(
     cmd: list[str],
     *,
@@ -384,19 +411,38 @@ def run(
     pass_fds: tuple[int, ...] = (),
     max_output: int | None = None,
     timeout: float | None = None,
+    file_limit: int | None = 0,
 ) -> subprocess.CompletedProcess:
     """Run a tool, keeping at most ``max_output`` bytes of each of stdout and stderr.
 
     The tools read untrusted images, so a crafted one must not be able to make
     them print without limit or run forever: past the output cap or the time
-    limit the child is killed and the run fails.
+    limit the child is killed and the run fails.  They also run with an address
+    space limit and a limit on the size of any file they write: ``file_limit`` is
+    that size in bytes (0: they write no files; None: unlimited).  A tool stopped
+    by a limit exits non-zero or dies on a signal, and the run fails.
     """
     limit = MAX_OUTPUT if max_output is None else max_output
     seconds = DEFAULT_TIMEOUT if timeout is None else timeout
     deadline = time.monotonic() + seconds
     timed_out = f"{os.path.basename(cmd[0])} did not finish within {int(seconds)} s; refusing to continue"
+    memory = QEMU_MEMORY_LIMIT if os.path.basename(cmd[0]) == "qemu-img" else MEMORY_LIMIT
+    size = resource.RLIM_INFINITY if file_limit is None else file_limit
+
+    def apply_limits() -> None:
+        for which, value in ((resource.RLIMIT_AS, memory), (resource.RLIMIT_FSIZE, size)):
+            try:
+                resource.setrlimit(which, (value, value))
+            except (ValueError, OSError):  # not supported here; the tools are Linux-only anyway
+                pass
+
     proc = subprocess.Popen(
-        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        pass_fds=tuple(set(pass_fds) | INHERITED_FDS),
+        preexec_fn=apply_limits,
     )
     out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
     chunks: dict[int, list[bytes]] = {out_fd: [], err_fd: []}
@@ -433,6 +479,10 @@ def run(
         proc.stdout.close()
         proc.stderr.close()
     stdout, stderr = b"".join(chunks[out_fd]), b"".join(chunks[err_fd])
+    if returncode < 0:
+        raise PrepareError(
+            f"{os.path.basename(cmd[0])} was stopped by signal {-returncode} (a resource limit?): {printable(stderr)}"
+        )
     if check and returncode != 0:
         raise PrepareError(f"{os.path.basename(cmd[0])} failed (exit {returncode}): {printable(stderr)}")
     return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
@@ -503,17 +553,19 @@ def inspect_partition(raw: str, offset: int) -> list[ConfigDirInfo]:
     candidates = [f"/boot/{entry.name}/{CONFIG_SUBPATH}" for entry in boot if entry.is_dir]
     candidates.extend(FLAT_CONFIG_DIRS)
     found: list[ConfigDirInfo] = []
-    seen_dirs: set[frozenset] = set()
+    seen_dirs: set[int] = set()
     seen_configs: set[int] = set()
     for path in candidates:
-        entries = list_dir(raw, offset, path)
+        entries = list_dir(raw, offset, path, keep_dots=True)
         files = {entry.name: entry for entry in entries if not entry.is_dir}
         if MAPPING_NAME not in files and CONFIG_NAME not in files:
             continue
-        signature = frozenset((entry.name, entry.inode) for entry in entries)
-        if signature in seen_dirs:
+        dot = next((entry.inode for entry in entries if entry.name == "."), None)
+        if dot is None:
+            continue  # not readable as a directory
+        if dot in seen_dirs:
             continue  # the same directory reached through another path
-        seen_dirs.add(signature)
+        seen_dirs.add(dot)
         for name in (MAPPING_NAME, CONFIG_NAME):
             entry = files.get(name)
             if entry is not None and entry.mode & S_IFMT != S_IFREG:
@@ -553,103 +605,31 @@ def apply_partition(raw: str, offset: int, infos: list[ConfigDirInfo], workdir: 
     cmdfile = os.path.join(workdir, f"debugfs-{tag}.cmd")
     with open(cmdfile, "w", encoding="utf-8") as handle:
         handle.write("\n".join(build_debugfs_commands(items)) + "\n")
-    run([_tool("debugfs"), "-w", "-f", cmdfile, f"{raw}?offset={offset}"], check=False)
-
-
-CHUNK = 1 << 20
-
-
-def _copy_out(src: str, offset: int, dst: str, length: int) -> int:
-    """Copy up to ``length`` bytes at ``offset`` to a new sparse file; all-zero chunks become holes.
-
-    Stops at the end of ``src`` and returns how many bytes were copied.
-    """
-    with open(src, "rb") as reader, open(dst, "wb") as writer:
-        reader.seek(offset)
-        done = 0
-        while done < length:
-            chunk = reader.read(min(CHUNK, length - done))
-            if not chunk:
-                break
-            if chunk.count(0) == len(chunk):
-                writer.seek(len(chunk), os.SEEK_CUR)
-            else:
-                writer.write(chunk)
-            done += len(chunk)
-        writer.truncate(done)
-    return done
-
-
-def _copy_back(src: str, dst: str, offset: int, length: int) -> None:
-    """Write ``src`` over ``dst`` at ``offset``, touching only the chunks that differ.
-
-    Never extends ``dst``: a chunk that does not fit inside it is an error.
-    """
-    with open(src, "rb") as reader, open(dst, "r+b") as writer:
-        done = 0
-        while done < length:
-            chunk = reader.read(min(CHUNK, length - done))
-            if not chunk:
-                break
-            writer.seek(offset + done)
-            current = writer.read(len(chunk))
-            if len(current) < len(chunk):
-                raise PrepareError("refusing to grow the disk image while copying a partition back")
-            if current != chunk:
-                writer.seek(offset + done)
-                writer.write(chunk)
-            done += len(chunk)
+    # debugfs -w may write only inside the raw copy: its file size limit is the copy's own size.
+    run(
+        [_tool("debugfs"), "-w", "-f", cmdfile, f"{raw}?offset={offset}"],
+        check=False,
+        file_limit=os.path.getsize(raw),
+    )
 
 
 def _e2fsck_text(proc: subprocess.CompletedProcess) -> str:
     return (proc.stdout + proc.stderr).decode("utf-8", "replace")
 
 
-def ensure_recovered(raw: str, offset: int, size: int, scratch: str) -> None:
-    """Replay a pending ext4 journal in the scratch copy (never the source).
+def check_fs_state(raw: str, offset: int) -> None:
+    """Refuse a filesystem that is not cleanly shut down or keeps its journal elsewhere.
 
-    ``e2fsck -y -E journal_only`` repairs more than the journal when the journal
-    is damaged (it clears it and runs the full passes), so a read-only
-    ``e2fsck -n -E journal_only`` must report a healthy journal first.  The
-    replay then runs without ``-f``, and ``verify_partition`` runs a read-only
-    ``e2fsck -fn`` afterwards, so a damaged filesystem is refused.  e2fsck loses
-    its ``?offset=`` option when it re-opens the filesystem after replaying, so
-    the partition is checked out to its own file and copied back.
+    Replaying a journal means running e2fsck over data the image controls, which can write
+    far outside the filesystem, so the image must be shut down cleanly instead.
     """
     stats = _debugfs(raw, offset, "stats").decode("utf-8", "replace")
     if fs_has_external_journal(stats):
         raise PrepareError(
             f"the filesystem at byte offset {offset} uses an external journal, which is not supported"
         )
-    if not fs_needs_recovery(stats):
-        return
-    print(f"[prepare-vyos] filesystem at byte offset {offset} needs journal recovery; replaying it in the copy")
-    fs_bytes = parse_fs_bytes(stats)
-    if fs_bytes is None:
-        raise PrepareError(f"cannot read the size of the filesystem at byte offset {offset}")
-    size = min(size, fs_bytes)  # copy only the filesystem, not the partition around it
-    check_free(scratch, size, "copy the partition for journal replay")  # the up-front check cannot see this copy
-    part = os.path.join(scratch, f"part-{offset}.img")
-    _copy_out(raw, offset, part, size)
-    limit = scaled_timeout(size, DEFAULT_TIMEOUT)
-    probe = run([_tool("e2fsck"), "-n", "-E", "journal_only", part], check=False, timeout=limit)
-    if probe.returncode != 0:
-        raise PrepareError(
-            f"the journal at byte offset {offset} is not healthy (e2fsck exit {probe.returncode}); refusing to repair it"
-        )
-    proc = run([_tool("e2fsck"), "-y", "-E", "journal_only", part], check=False, timeout=limit)
-    output = _e2fsck_text(proc)
-    if proc.returncode not in (0, 1) or any(word in output for word in ("Clear", "Fix?", "Pass 1")):
-        detail = " | ".join(output.strip().splitlines()[-3:])
-        raise PrepareError(
-            f"journal recovery at byte offset {offset} did more than replay "
-            f"(exit {proc.returncode}): {printable(detail)}"
-        )
-    _copy_back(part, raw, offset, size)
-    os.unlink(part)
-    stats = _debugfs(raw, offset, "stats").decode("utf-8", "replace")
     if fs_needs_recovery(stats):
-        raise PrepareError(f"filesystem at byte offset {offset} still needs journal recovery; refusing")
+        raise PrepareError(NOT_CLEAN_MESSAGE)
 
 
 def verify_partition(raw: str, offset: int, infos: list[ConfigDirInfo]) -> None:
@@ -728,19 +708,39 @@ def open_parent(parent: str) -> int:
     return fd
 
 
-def remove_scratch(scratch: str, raw: str | None) -> None:
-    """Delete the scratch directory; say so if something is left behind."""
-    if raw:
-        with contextlib.suppress(OSError):
-            os.unlink(raw)  # the big file first, so a failure below leaves little behind
-    for _attempt in range(2):
+def output_gid(name: str, dir_fd: int) -> int:
+    """Group of the file we created: a setgid parent may give it a group other than ours."""
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_gid
+
+
+def remove_scratch(scratch: str, scratch_fd: int | None) -> None:
+    """Delete the scratch directory through its descriptor; say so if something is left behind."""
+    opened = False
+    if scratch_fd is None:
         try:
-            shutil.rmtree(scratch)
-            return
-        except FileNotFoundError:
-            return
+            scratch_fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            opened = True
         except OSError:
-            continue
+            pass
+    try:
+        for _attempt in range(2):
+            if scratch_fd is not None:
+                with contextlib.suppress(OSError):
+                    names = os.listdir(scratch_fd)
+                    # the big raw copy first, so a failure below leaves little behind
+                    for name in sorted(names, key=lambda n: n != "disk.raw"):
+                        with contextlib.suppress(OSError):
+                            os.unlink(name, dir_fd=scratch_fd)
+            try:
+                os.rmdir(scratch)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                continue
+    finally:
+        if opened:
+            os.close(scratch_fd)
     if os.path.lexists(scratch):
         print(
             f"[prepare-vyos] warning: could not remove the scratch directory {printable(scratch)}; delete it by hand",
@@ -837,7 +837,7 @@ def make_scratch(dest_parent: str) -> str:
             return tempfile.mkdtemp(prefix=".prepare-vyos-", dir=candidate)
         except OSError:
             continue
-    raise PrepareError("no usable scratch directory (debugfs cannot use paths containing '?')")
+    raise PrepareError("no usable scratch directory (the images directory's parent and the system temp dir are both unsuitable)")
 
 
 def open_source(source: str) -> tuple[str, int]:
@@ -889,6 +889,7 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
     created = False
     dest_fd = None
     scratch = None
+    scratch_fd = None
     raw = None
     done = False
     try:
@@ -908,23 +909,27 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
             dest_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
         with _signals_blocked():
             scratch = make_scratch(parent)
+            scratch_fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        INHERITED_FDS.add(scratch_fd)  # every tool reaches the scratch files through this descriptor
+        scratch_dir = f"/proc/self/fd/{scratch_fd}"
         before = os.fstat(fd)
-        scratch_fs = os.statvfs(scratch)
+        scratch_fs = os.statvfs(scratch_fd)
         dest_fs = os.statvfs(parent_fd)
         check_space(
             scratch_free=scratch_fs.f_bavail * scratch_fs.f_frsize,
             dest_free=dest_fs.f_bavail * dest_fs.f_frsize,
             fs_total=scratch_fs.f_blocks * scratch_fs.f_frsize,
-            same_fs=os.stat(scratch).st_dev == os.fstat(parent_fd).st_dev,
+            same_fs=os.fstat(scratch_fd).st_dev == os.fstat(parent_fd).st_dev,
             virtual=source_info["virtual-size"],
             source_bytes=before.st_size,
         )
-        raw = os.path.join(scratch, "disk.raw")
+        raw = f"{scratch_dir}/disk.raw"
         print(f"[prepare-vyos] reading {printable(src)}")
         run(
             [_tool("qemu-img"), "convert", "-f", "qcow2", "-O", "raw", src_path, raw],
             pass_fds=(fd,),
             timeout=scaled_timeout(source_info["virtual-size"], CONVERT_MIN_TIMEOUT),
+            file_limit=None,  # bounded by the virtual-size cap and the free-space checks
         )
         check_source_image(src_path, (fd,))  # a backing file must not have appeared meanwhile
         after = os.fstat(fd)
@@ -936,7 +941,7 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
 
         plans = []
         for offset, size in _partitions(raw):
-            ensure_recovered(raw, offset, size, scratch)
+            check_fs_state(raw, offset)
             infos = inspect_partition(raw, offset)
             if infos:
                 check_fs_fits(raw, offset, size)  # before anything is edited
@@ -953,7 +958,7 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
         for offset, infos in plans:
             changed = [info for info in infos if info.changed]
             if changed:
-                apply_partition(raw, offset, changed, scratch, str(offset))
+                apply_partition(raw, offset, changed, scratch_dir, str(offset))
                 verify_partition(raw, offset, changed)
 
         if os.path.getsize(raw) != raw_size:
@@ -965,11 +970,12 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
             [_tool("qemu-img"), "convert", "-f", "raw", "-O", "qcow2", raw, partial_path],
             pass_fds=(dest_fd,),
             timeout=scaled_timeout(raw_size, CONVERT_MIN_TIMEOUT),
+            file_limit=None,
         )
         if qemu_info(partial_path, "qcow2", (dest_fd,))["virtual-size"] != source_info["virtual-size"]:
             raise PrepareError("the output's virtual size differs from the source's")
         # A private source stays private; a source in another group does not leak to our group.
-        file_mode = before.st_mode & (0o644 if before.st_gid == os.getegid() else 0o604)
+        file_mode = before.st_mode & (0o644 if output_gid(partial_name, dest_fd) == before.st_gid else 0o604)
         os.chmod(partial_name, file_mode, dir_fd=dest_fd)
         os.rename(partial_name, final_name, src_dir_fd=dest_fd, dst_dir_fd=dest_fd)
         os.fchmod(dest_fd, 0o755)  # only now may others look in
@@ -977,8 +983,12 @@ def _prepare(source, dest, parent, parent_fd, name, dry_run, max_virtual) -> int
     finally:
         _ignore_signals()  # cleanup must not be interrupted
         os.close(fd)
+        if scratch_fd is not None:
+            INHERITED_FDS.discard(scratch_fd)
         if scratch:
-            remove_scratch(scratch, raw)
+            remove_scratch(scratch, scratch_fd)
+        if scratch_fd is not None:
+            os.close(scratch_fd)
         if created and not done:
             if dest_fd is not None:
                 with contextlib.suppress(OSError):
