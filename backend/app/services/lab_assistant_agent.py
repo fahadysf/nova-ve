@@ -368,13 +368,13 @@ def build_agent_messages(
     return messages
 
 
-# A request id: "plan"/"request", an optional "id" ("_id", "-id") and "is"/"with id", a separator (space, ":", "#",
+# A request id: "plan"/"request", an optional "id" ("_id", "-id", "id is"), a separator (space, ":", "#",
 # "=", quotes, brackets, "_", an arrow, markdown marks), then either exactly 32 hex characters or a shorter prefix of 8 to 31 that ends in an ellipsis (the
 # short form a model writes: "Plan 28841a2f..."). A bare hex token anywhere else (an operation, a console run,
 # a recording) and a short number after "request" (an SNMP request 12345678) are not request ids.
 _REQUEST_ID = re.compile(
-    r"\b(?:plans?|requests?)(?:[ _-]?ids?)?(?:\s+(?:is|was|with\s+ids?|has\s+ids?))?"
-    r"[\s:#=`*(\[<\"'_\u2192-]+([0-9a-f]{32}(?![0-9a-z])|[0-9a-f]{8,31}(?=\u2026|\.\.\.))",
+    r"\b(?:plans?|requests?)(?:[ _-]?ids?(?:\s+is)?)?"
+    r"[\s:#=`*(\[<\"'\u201c\u201d_\u2192-]+([0-9a-f]{32}(?![0-9a-z])|[0-9a-f]{8,31}(?=\u2026|\.\.\.))",
     re.IGNORECASE,
 )
 _NOUN = r"(?:change\s+requests?|plans?|proposals?|requests?)"
@@ -400,15 +400,20 @@ _TRIGGER = re.compile(
         r"\bi(?:'ve|\s+have)?\s+made\b[^.\n]{0,40}?\b" + _NOUN + r"\b",
         # The panel's own words. "confirm" and "card" count only in the forms the panel uses: a ping confirms,
         # a line card or a network card does not.
-        r"\b(?:please|just|hit|click|press|tap)\s+confirm\b",
-        r"\b(?:for\s+you|ready|needs?\s+you|waiting\s+for\s+you)\s+to\s+confirm\b",
+        r"\b(?:please|just)\s+confirm\s+(?:it|this|that|the\s+(?:change|plan|request|proposal|edit|layout|stop|start|restart|wipe))\b",
+        r"\b(?:hit|click|press|tap)\s+[\"'\u201c*]*confirm\b",
+        # The panel's own button labels: "Confirm and move the objects", "Confirm and create the lab",
+        # "Confirm and save the changes", "Confirm removal and save changes".
+        r"\bconfirm\s+(?:and\s+(?:create|save|move)|removal\s+and\s+save)\b",
+        r"\b(?:for\s+you|ready|waiting\s+for\s+you)\s+to\s+confirm\b",
         r"\bconfirm\s+(?:(?:it|this|that|the\s+\w+)\s+(?:in|on|from)\s+the\s+(?:panel|card|timeline)|on\s+the\s+card)",
-        r"\b(?:your|awaiting|pending|needs?)\s+confirmation\b",
+        r"\b(?:awaiting|pending|needs|for)\s+(?:your\s+)?confirmation\b",
         r"\b(?:approval|proposal|confirmation|request|change)\s+card\b",
         r"\b(?:on|in)\s+the\s+card\b",
         r"\bthe\s+card\s+(?:is\s+ready|below|above)\b",
+        r"\b(?:check|see|open|use|look\s+at)\s+the\s+card\b",
         r"\bchange\s+requests?\b",
-        r"\b(?:start|stop|restart|reboot|wipe|removal|deletion|rename|update|link)\s+requests?\b",
+        r"\b(?:start|stop|restart|reboot|wipe|removal|deletion|rename)\s+requests?\b",
         r"\b" + _PLAN_NOUN + r"\b[^.\n]{0,40}?\b(?:ready|open)\b",
         r"\b" + _NOUN + r"\s+on\s*(?:[.!?,;]|$)",
         r"\bfor\s+your\s+review\b",
@@ -419,9 +424,12 @@ _TRIGGER = re.compile(
         r"\byour\s+(?:ok|okay|sign-?off|go-?ahead)\b",
         r"\byou\s+ok(?:ay)?\s+it\b",
         r"\b(?:give\s+(?:me\s+|us\s+)?(?:the\s+)?|your\s+)green\s+light\b",
-        r"\b(?:for\s+you\s+to|need\s+to|needs\s+to)\s+accept\b",
-        r"\baccept\s+(?:it|the\s+(?:change|plan|request|proposal|edit|layout))\b",
-        r"\bwaiting\s+for\s+you\b(?:\s+(?:to\b|below|above)|\s*(?:[.!?,;]|$))",
+        r"\bfor\s+you\s+to\s+accept\b",
+        r"\byou\s+(?:just\s+|only\s+)?need\s+to\s+accept\s+(?:it|the\s+(?:change|plan|request|proposal|edit|layout))\b",
+        r"\baccept\s+the\s+(?:change|plan|request|proposal|edit|layout)\b",
+        r"\bwaiting\s+for\s+you\s+to\s+(?:approve|confirm|accept|review|ok|okay)\b",
+        r"\bwaiting\s+for\s+you\s+(?:below|above)\b",
+        r"\b(?:stop|start|restart|reboot|wipe|change|plan|request|proposal)\b[^.\n]{0,40}?\bwaiting\s+for\s+you\s*(?:[.!?,;]|$)",
         _FIRST_PERSON + r"(?:placed|issued|lodged)\b[^.\n]{0,40}?\b(?:requests?|plans?|proposals?|changes?)\b",
         _FIRST_PERSON + r"(?:asked\s+for|scheduled|lined\s+up|staged|arranged|initiated|filed|raised|teed\s+up)\s+" + _OBJECT,
         _FIRST_PERSON + r"arranged\s+for\b[^.\n]{0,30}?\bto\s+be\s+(?:re)?(?:started|stopped|wiped|booted|removed|deleted|renamed|updated|changed)\b",

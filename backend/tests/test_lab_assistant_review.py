@@ -1185,6 +1185,14 @@ TALKS_ABOUT_REQUESTS = [
     "I've sketched the new layout; it's on the canvas for you to accept.",
     "The stop of R2 is ready and waiting for you below.",
     "**Stop R2** \u2192 \u23f3 waiting for you",
+    "I've prepared the stop of R2; check the card.",
+    "Click 'Confirm and save the changes' below.",
+    "Confirm and move the objects",
+    "Confirm and create the lab",
+    "Confirm removal and save changes",
+    "Click \u201cConfirm and create the lab\u201d when you are ready.",
+    "Press **Confirm** to apply it.",
+    "Open the card and use the buttons.",
     "I made a plan for the addressing.",
     "The plan was made last turn.",
 ]
@@ -1225,6 +1233,21 @@ PROTOCOL_ONLY = [
     "Replace the card in slot 2.",
     "I sent 5 ICMP echo requests from R1 and all were answered.",
     "I'm waiting for your reply about the interface.",
+    "Please confirm the interface name.",
+    "Just confirm which subnet you want.",
+    "I need you to confirm the interface before I continue.",
+    "Before I go on, I need your confirmation of the subnet.",
+    "The console is waiting for you to log in.",
+    "R1's console is waiting for you.",
+    "Waiting for you to answer the question above.",
+    "R1 needs to accept the route from R2.",
+    "The firewall has to accept it for the ping to work.",
+    "You need to accept the SSH host key on first login.",
+    "Please accept it if the certificate prompt appears on R1.",
+    "The update request from the DHCP client was dropped.",
+    "The BGP update request failed.",
+    "Link requests from R2 time out.",
+    "The client sends a link request every second.",
 ]
 # A number or hex word after "request" or "plan" is not a request id.
 NOT_REQUEST_IDS = [
@@ -1233,6 +1256,11 @@ NOT_REQUEST_IDS = [
     "ARP request: 005079666800 from PC1.",
     "The request deadbeef was dropped.",
     "Plan 28841a2f is awaiting your approval.",
+    f"The request was {OPERATION} bytes long.",
+    f"The HTTP request with id {OPERATION} returned 500.",
+    f"The plan is {OPERATION}, the MD5 of the image.",
+    "The plan is deadbeef\u2026",
+    f"the plan with id {OPERATION}",
 ]
 
 
@@ -1288,7 +1316,7 @@ async def test_curly_apostrophes_are_read_like_straight_ones():
     (f"Plan <<{'c' * 32}>>", "c" * 32),
     (f"Plan _{'c' * 32}_", "c" * 32),
     (f"plan id is {'c' * 32}", "c" * 32),
-    (f"the plan with id {'c' * 32}", "c" * 32),
+    (f"Plan \u201c{'c' * 32}\u201d", "c" * 32),
     (f"Plan \u2192 {'c' * 32}", "c" * 32),
     (f"See plan {'b' * 32}.", "b" * 32),
     (f"See plan {'B' * 32}.", "b" * 32),
