@@ -773,12 +773,13 @@ async def test_an_apply_whose_request_goes_away_still_finishes_once(client, revi
     assert busy.status_code == 409 and busy.json()["reason"] == "busy"
 
     lifecycle.state["gate"].set()
-    assert await until(lambda: service._plans[start["id"]].status == "applied"), "the detached apply never finished within 5 s"
+    # The outcome note is written last (after the status and the audit), so wait on it.
+    notes = service._conversations[snapshot["conversation_id"]].pending_outcomes
+    assert await until(lambda: notes), "the detached apply never noted its outcome within 5 s"
     assert service._plans[start["id"]].status == "applied"
     replay = await apply(client, start["id"])
     assert replay.status_code == 200 and replay.json()["data"]["replayed"] is True
     assert len(lifecycle.calls) == 1
-    notes = service._conversations[snapshot["conversation_id"]].pending_outcomes
     assert notes == [f"Plan {start['id']} applied: start R1 (1 nodes started.)"]
 
 
