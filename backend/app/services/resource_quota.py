@@ -37,6 +37,34 @@ class ResourceQuotaService:
         locks = self._locks.setdefault(loop, {})
         return locks.setdefault(owner, asyncio.Lock())
 
+    async def owner_limits(self, db: AsyncSession, filename: str) -> tuple[int, int] | None:
+        """The registered owner's ``(cpu, ram)`` limits, ``-1`` meaning unlimited.
+
+        ``None`` for a lab with no registered owner, as for :meth:`admission`.
+        Takes no lock and starts nothing: it is for checks made before a save.
+        """
+        result = await db.execute(
+            select(LabMeta)
+            .where(LabMeta.filename == _normalize_relative_lab_path(filename))
+            .options(load_only(LabMeta.owner))
+        )
+        lab = result.scalar_one_or_none()
+        owner = lab.owner if lab is not None else None
+        if lab is None:
+            await db.rollback()
+            return None
+        if not owner:
+            await db.rollback()
+            raise ResourceQuotaError("The registered lab owner could not be resolved.")
+        result = await db.execute(
+            select(User).where(User.username == owner).options(load_only(User.cpu, User.ram))
+        )
+        owner_user = result.scalar_one_or_none()
+        await db.rollback()
+        if owner_user is None:
+            raise ResourceQuotaError("The registered lab owner could not be resolved.")
+        return owner_user.cpu, owner_user.ram
+
     @asynccontextmanager
     async def admission(
         self,

@@ -37,9 +37,13 @@ export type AssistantTarget =
   | { kind: 'none' }
   | { kind: 'lab'; path: string; name?: string; revision?: number };
 
+/** What the assistant may do in one turn: read only, or also request changes for approval. */
+export type AssistantMode = 'observe' | 'review';
+
 export type AssistantToolsStatus = {
   enabled: boolean;
-  modes: string[];
+  /** The modes this user may pick (review only when allowed to this role). */
+  modes: AssistantMode[];
   max_tool_calls: number;
 };
 
@@ -79,6 +83,9 @@ export type AssistantStep = {
   summary: string | null;
   /** Absent on the compact steps stored with a reply; only live steps carry it. */
   detail?: { args: Record<string, unknown> | null; result_preview: string | null } | null;
+  /** The plan this step stored (a proposal or a request awaiting approval). */
+  plan_id?: string | null;
+  plan_kind?: AssistantPlanKind | null;
 };
 
 /** Something the user should know about how this answer is produced. */
@@ -98,6 +105,10 @@ export type AssistantTurn = {
   finished_at: string | null;
   /** The tool calls so far; absent on a server without tool calling. */
   steps?: AssistantStep[];
+  /** What the assistant could do in this turn. */
+  mode?: AssistantMode;
+  /** Every plan stored this turn, proposals included. */
+  plan_ids?: string[];
 };
 
 export type AssistantMessage = {
@@ -277,10 +288,35 @@ export type AssistantEditObjects = {
   links: AssistantEditLink[];
 };
 
+/** One node setting an edit changes. */
+export type AssistantSettingChange = { node_id: number; node: string; field: string; before: unknown; after: unknown };
+
+/** One interface setting an edit changes. */
+export type AssistantInterfaceChange = {
+  node_id: number;
+  node: string;
+  index: number;
+  field: string;
+  before: unknown;
+  after: unknown;
+};
+
+/** A running node whose change only takes effect after a restart. */
+export type AssistantRestartRequired = { node_id: number; node: string; fields: string[] };
+
 export interface AssistantEditPreview {
   kind: 'edit';
   target: { kind: 'lab'; path: string; name: string; lab_id: string; revision: number };
-  diff: { added: AssistantEditObjects; removed: AssistantEditObjects; renamed: AssistantEditRename[] };
+  diff: {
+    added: AssistantEditObjects;
+    removed: AssistantEditObjects;
+    renamed: AssistantEditRename[];
+    changed?: AssistantSettingChange[];
+    interfaces_changed?: AssistantInterfaceChange[];
+    restart_required?: AssistantRestartRequired[];
+  };
+  /** One line saying what the change does (review plans). */
+  summary?: string;
   /** True when the plan removes anything. */
   destructive: boolean;
   resources: { cpu: number; ram_mb: number };
@@ -288,6 +324,18 @@ export interface AssistantEditPreview {
   /** The server-written diff: the accessible form of the review. */
   text: string;
 }
+
+export type AssistantPlanKind = 'build' | 'layout' | 'edit' | 'lifecycle' | 'link' | 'node_remove';
+
+/** What a finished review plan stored: its message, or the reason it failed. */
+export type AssistantPlanResult = {
+  message?: string;
+  reason?: string;
+  status?: string;
+  revision?: number;
+  base_revision?: number;
+  [key: string]: unknown;
+};
 
 interface AssistantPlanBase {
   id: string;
@@ -301,6 +349,13 @@ interface AssistantPlanBase {
   created_at: string | null;
   expires_at: string | null;
   expires_in: number;
+  /** True for a change the assistant requested in review mode (approved inline). */
+  review?: boolean;
+  destructive?: boolean;
+  /** Applying needs `{"confirm": true}`: the plan deletes data. */
+  confirm_required?: boolean;
+  /** The stored outcome of a review plan once applied or failed. */
+  result?: AssistantPlanResult | null;
 }
 
 /** A complete new lab, exactly as the build operation accepted it. */
@@ -331,13 +386,94 @@ export interface AssistantEditPlan extends AssistantPlanBase {
   preview: AssistantEditPreview;
 }
 
+/** The proposals: a new lab, positions or additions and removals the user reviews on the canvas. */
 export type AssistantPlan = AssistantBuildPlan | AssistantLayoutPlan | AssistantEditPlan;
+
+export type AssistantLifecycleState = 'running' | 'stopped' | 'starting' | 'unknown';
+
+type AssistantReviewTarget = { kind: 'lab'; path: string; name: string; lab_id: string; revision: number };
+
+export interface AssistantLifecyclePreview {
+  kind: 'lifecycle';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  operation: 'start' | 'stop' | 'wipe';
+  diff: { node_id: number; node: string; from_state: AssistantLifecycleState; to_state: AssistantLifecycleState }[];
+}
+
+/** The impairment settings of one link endpoint. */
+export type AssistantLinkSettings = {
+  up: boolean | null;
+  delay_ms: number | null;
+  jitter_ms: number | null;
+  loss_pct: number | null;
+  bandwidth_kbps: number | null;
+};
+
+export interface AssistantLinkPreview {
+  kind: 'link';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  diff: {
+    link_id: string;
+    interface: { node_id: number; interface_index: number; label: string };
+    before: AssistantLinkSettings;
+    after: AssistantLinkSettings;
+  };
+}
+
+export interface AssistantNodeRemovePreview {
+  kind: 'node_remove';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  diff: {
+    node: AssistantEditNode;
+    links: { id: string; label: string }[];
+    disk_state_deleted: boolean;
+  };
+}
+
+interface AssistantReviewPlanBase extends AssistantPlanBase {
+  design: Record<string, unknown> | null;
+  positions: null;
+  lab: { path: string; name: string | null; lab_id: string; revision: number };
+  review: true;
+}
+
+export interface AssistantLifecyclePlan extends AssistantReviewPlanBase {
+  kind: 'lifecycle';
+  preview: AssistantLifecyclePreview;
+}
+
+export interface AssistantLinkPlan extends AssistantReviewPlanBase {
+  kind: 'link';
+  preview: AssistantLinkPreview;
+}
+
+export interface AssistantNodeRemovePlan extends AssistantReviewPlanBase {
+  kind: 'node_remove';
+  preview: AssistantNodeRemovePreview;
+}
+
+/** A plan the plan endpoints can return: a proposal or a request awaiting approval. */
+export type AssistantAnyPlan = AssistantPlan | AssistantLifecyclePlan | AssistantLinkPlan | AssistantNodeRemovePlan;
 
 export type AssistantConversation = {
   id: string;
   target: AssistantTarget;
   messages: AssistantMessage[];
+  /** The single pending proposal. */
   plan: AssistantPlan | null;
+  /** Every request awaiting (or past) approval, oldest first. */
+  plans?: AssistantAnyPlan[];
+  /** The mode of the last turn the server accepted. */
+  mode?: AssistantMode;
   active_turn_id: string | null;
   turns_used: number;
   max_turns: number;
@@ -386,6 +522,35 @@ export type AssistantApplyResult =
   | AssistantBuildApplyResult
   | AssistantLayoutApplyResult
   | AssistantEditApplyResult;
+
+export interface AssistantLifecycleApplyResult {
+  plan_id: string;
+  kind: 'lifecycle';
+  replayed: boolean;
+  lifecycle: AssistantPlanResult;
+}
+
+export interface AssistantLinkApplyResult {
+  plan_id: string;
+  kind: 'link';
+  replayed: boolean;
+  link: AssistantPlanResult;
+}
+
+export interface AssistantNodeRemoveApplyResult {
+  plan_id: string;
+  kind: 'node_remove';
+  replayed: boolean;
+  node_remove: AssistantPlanResult;
+}
+
+/** What applying any plan answers, requests awaiting approval included. */
+export type AssistantAnyApplyResult =
+  | AssistantApplyResult
+  | AssistantLifecycleApplyResult
+  | AssistantLinkApplyResult
+  | AssistantNodeRemoveApplyResult;
+
 export type AssistantTurnEventName =
   | 'accepted'
   | 'reset'
@@ -433,8 +598,8 @@ export async function startAssistantTurn(body: {
   message: string;
   conversation_id?: string | null;
   lab?: string | null;
-  /** What the assistant may do this turn; ``observe`` is the only mode so far. */
-  mode?: 'observe';
+  /** What the assistant may do this turn; defaults to ``observe`` on the server. */
+  mode?: AssistantMode;
 }): Promise<AssistantTurn> {
   const response = await apiRequest<AssistantTurn>(`${BASE}/turns`, {
     method: 'POST',
@@ -473,8 +638,11 @@ export async function loadAssistantConversation(
   return response.data;
 }
 
-export async function loadAssistantPlan(planId: string, signal?: AbortSignal): Promise<AssistantPlan> {
-  const response = await apiRequest<AssistantPlan>(`${BASE}/plans${idPath(planId)}`, {
+export async function loadAssistantPlan<T extends AssistantAnyPlan = AssistantPlan>(
+  planId: string,
+  signal?: AbortSignal
+): Promise<T> {
+  const response = await apiRequest<T>(`${BASE}/plans${idPath(planId)}`, {
     signal,
     retry: 0,
     suppressToast: true
@@ -482,18 +650,31 @@ export async function loadAssistantPlan(planId: string, signal?: AbortSignal): P
   return response.data;
 }
 
-export async function refreshAssistantPlan(planId: string): Promise<AssistantPlan> {
-  const response = await apiRequest<AssistantPlan>(`${BASE}/plans${idPath(planId)}/refresh`, {
+export async function refreshAssistantPlan<T extends AssistantAnyPlan = AssistantPlan>(planId: string): Promise<T> {
+  const response = await apiRequest<T>(`${BASE}/plans${idPath(planId)}/refresh`, {
     method: 'POST',
     suppressToast: true
   });
   return response.data;
 }
 
-/** Apply the server-stored plan. Nothing but its id is sent. */
-export async function applyAssistantPlan(planId: string): Promise<AssistantApplyResult> {
-  const response = await apiRequest<AssistantApplyResult>(`${BASE}/plans${idPath(planId)}/apply`, {
+/**
+ * Apply the server-stored plan. Nothing but its id is sent, with two guards a
+ * request awaiting approval adds: the second confirmation of a plan that
+ * deletes data (`confirm_required`), and the revision of the preview the user
+ * approved (the server answers `plan_changed` when the plan moved on).
+ */
+export async function applyAssistantPlan<T extends AssistantAnyApplyResult = AssistantApplyResult>(
+  planId: string,
+  options?: { confirm?: boolean; revision?: number }
+): Promise<T> {
+  const body = {
+    ...(options?.confirm ? { confirm: true } : {}),
+    ...(typeof options?.revision === 'number' ? { revision: options.revision } : {})
+  };
+  const response = await apiRequest<T>(`${BASE}/plans${idPath(planId)}/apply`, {
     method: 'POST',
+    ...(Object.keys(body).length ? { body } : {}),
     suppressToast: true
   });
   return response.data;
@@ -647,7 +828,10 @@ export function stepFromEvent(data: unknown): AssistantStep | null {
     summary: typeof step.summary === 'string' ? step.summary : null,
     detail: step.detail
       ? { args: step.detail.args ?? null, result_preview: step.detail.result_preview ?? null }
-      : null
+      : null,
+    ...(typeof step.plan_id === 'string' && step.plan_id
+      ? { plan_id: step.plan_id, plan_kind: (step.plan_kind as AssistantPlanKind | undefined) ?? null }
+      : {})
   };
 }
 
@@ -670,6 +854,67 @@ export const STEP_STATUS_TEXT: Record<AssistantStepStatus | 'interrupted', strin
 
 export const READ_ONLY_HINT =
   'The assistant can read this lab, its nodes and logs. It cannot change anything without your review.';
+
+export const MODE_LABELS: Record<AssistantMode, string> = { observe: 'Observe', review: 'Review' };
+
+export const MODE_HINTS: Record<AssistantMode, string> = {
+  observe: 'The assistant reads this lab, its nodes and logs. It changes nothing.',
+  review: 'Changes need your approval'
+};
+
+/** The mode a conversation starts in, and the one a stored mode falls back to when it is not allowed. */
+export function usableMode(wanted: AssistantMode | null | undefined, allowed: AssistantMode[]): AssistantMode {
+  return wanted && allowed.includes(wanted) ? wanted : 'observe';
+}
+
+/** A plan the user approves inline under the step that requested it. */
+export type AssistantReviewPlan =
+  | AssistantEditPlan
+  | AssistantLifecyclePlan
+  | AssistantLinkPlan
+  | AssistantNodeRemovePlan;
+
+/** A plan that has reached its end: nothing later may show it as waiting or running again. */
+export function isTerminalPlanStatus(status: AssistantPlanStatus): boolean {
+  return status === 'applied' || status === 'failed' || status === 'discarded' || status === 'expired' || status === 'superseded';
+}
+
+export function isReviewPlan(plan: AssistantAnyPlan | null | undefined): plan is AssistantReviewPlan {
+  return !!plan && plan.review === true;
+}
+
+/** `ram` is stored in MB; everything else is shown as the server stores it. */
+export function formatSettingValue(field: string, value: unknown): string {
+  if (value === null || value === undefined || value === '') return 'not set';
+  if (typeof value === 'boolean') return value ? 'on' : 'off';
+  if (field === 'ram' && typeof value === 'number') return `${value} MB`;
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+const LINK_FIELD_LABELS: Record<keyof AssistantLinkSettings, string> = {
+  up: 'state',
+  delay_ms: 'delay (ms)',
+  jitter_ms: 'jitter (ms)',
+  loss_pct: 'loss (%)',
+  bandwidth_kbps: 'bandwidth (kbps)'
+};
+
+/** The link settings a plan changes, as before and after in words. */
+export function linkSettingChanges(
+  diff: AssistantLinkPreview['diff']
+): { field: string; before: string; after: string }[] {
+  const changes: { field: string; before: string; after: string }[] = [];
+  for (const key of Object.keys(LINK_FIELD_LABELS) as (keyof AssistantLinkSettings)[]) {
+    const before = diff.before?.[key] ?? null;
+    const after = diff.after?.[key] ?? null;
+    if (before === after) continue;
+    const word = (value: boolean | number | null) =>
+      key === 'up' && typeof value === 'boolean' ? (value ? 'up' : 'down') : formatSettingValue(key, value);
+    changes.push({ field: LINK_FIELD_LABELS[key], before: word(before), after: word(after) });
+  }
+  return changes;
+}
 
 export function formatTokens(count: number): string {
   return count.toLocaleString('en-US');
@@ -770,12 +1015,12 @@ function count(amount: number, noun: string): string {
 }
 
 /** Whole seconds left, never negative. */
-export function planSecondsLeft(plan: AssistantPlan, now: number = Date.now()): number {
+export function planSecondsLeft(plan: AssistantAnyPlan, now: number = Date.now()): number {
   if (!plan.expires_at) return 0;
   return Math.max(0, Math.ceil((Date.parse(plan.expires_at) - now) / 1000));
 }
 
-export function planIsExpired(plan: AssistantPlan, now: number = Date.now()): boolean {
+export function planIsExpired(plan: AssistantAnyPlan, now: number = Date.now()): boolean {
   return planSecondsLeft(plan, now) === 0;
 }
 
@@ -1049,6 +1294,9 @@ export function storeConversation(storage: Storage | null | undefined, labId: st
 }
 
 const APPLY_REFUSALS: Record<string, string> = {
+  busy: 'This plan is already being applied.',
+  confirm_required: 'This plan deletes data. Confirm it a second time to apply it.',
+  plan_changed: 'This request changed since you reviewed it. Review it again.',
   plan_expired: 'This plan expired. Ask again to review a fresh one.',
   plan_stale: 'The server changed since this plan was reviewed.',
   plan_unavailable: 'This plan was already applied or discarded.'

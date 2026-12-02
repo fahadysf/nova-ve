@@ -13,7 +13,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 import psutil
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator, model_validator
 
 from app.config import get_settings
 from app.request_context import client_ip
@@ -33,11 +33,14 @@ from app.routers.lab_startup_config import (
 )
 from app.schemas.lab_operations import LAB_ID_HEADER, OperationDetail, OperationPage, OperationRequest
 from app.schemas.network import NetworkType
+from app.schemas.node import ConsoleMode
 from app.services import console_profiles
 from app.services.console_snippets import clean_console_text
 from app.services.lab_auto_layout import LayoutOptions
 from app.services.lab_authoring import CloneRequest
+from app.services.lab_build_nodes import BuildPortPosition
 from app.services.lab_edits import LabEditBatch
+from app.services.mac_address import is_unicast_mac
 from app.services.lab_paths import iter_lab_json_files, read_canonical_lab
 from app.services.lab_service import _labs_dir, _normalize_relative_lab_path
 from app.services.mcp_api_get import ApiGet, run_api_get
@@ -222,6 +225,75 @@ class Rename(SingleEdit):
 class RenameNetwork(SingleEdit):
     network_id: int = Field(ge=1)
     name: str = Field(min_length=1, max_length=255)
+
+
+class NodeChanges(Args):
+    """What ``update_node`` changes; give only the fields to change. ``second_console: null`` clears it."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=255, pattern=r"^[^\x00-\x1f\x7f]+$")
+    image: str | None = Field(default=None, min_length=1, max_length=255)
+    cpu: int | None = Field(default=None, ge=1)
+    ram: int | None = Field(default=None, ge=1, description="Megabytes.")
+    ethernet: int | None = Field(default=None, ge=0, le=256, description="Number of interfaces.")
+    console: Literal["telnet", "vnc", "rdp", "serial"] | None = None
+    second_console: ConsoleMode | None = None
+    icon: str | None = Field(default=None, max_length=255, pattern=r"^[^/\\\x00]*$")
+    delay: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def given(self):
+        fields = self.model_fields_set
+        nulls = sorted(f for f in fields if getattr(self, f) is None and f != "second_console")
+        if nulls:
+            raise ValueError(f"{', '.join(nulls)} cannot be null; omit the fields to leave unchanged")
+        if not fields:
+            raise ValueError("give at least one field to change")
+        return self
+
+
+class InterfaceChanges(Args):
+    """What ``update_interface`` changes; ``null`` clears the planned MAC or the port anchor."""
+
+    planned_mac: str | None = Field(default=None, pattern=r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+    port_position: BuildPortPosition | None = None
+
+    @field_validator("planned_mac")
+    @classmethod
+    def unicast(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not is_unicast_mac(value.lower()):
+            raise ValueError("planned_mac must be a nonzero unicast address")
+        return value.lower()
+
+    @model_validator(mode="after")
+    def given(self):
+        if not self.model_fields_set:
+            raise ValueError("give planned_mac or port_position")
+        return self
+
+
+class GuardedEdit(LabTarget):
+    """An edit pinned to what the caller read. Left out, the lab as it is now is used."""
+
+    expected_lab_id: str | None = Field(default=None, min_length=1, max_length=255)
+    expected_revision: int | None = Field(default=None, ge=0)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[!-~]+$")
+
+
+class UpdateNode(GuardedEdit):
+    node_id: int = Field(ge=1)
+    changes: NodeChanges
+
+
+class UpdateInterface(GuardedEdit):
+    node_id: int = Field(ge=1)
+    interface_index: int = Field(ge=0)
+    changes: InterfaceChanges
+
+
+class RemoveNode(GuardedEdit):
+    node_id: int = Field(ge=1)
 
 
 class NodeTarget(LabTarget):
@@ -659,12 +731,18 @@ async def _edit(request, principal, credential, args):
     return data
 
 
-async def _apply_single_edit(request, principal, credential, args, changes):
-    lab = quote(_filename(principal, args.lab))
+async def _apply_single_edit(request, principal, credential, args, changes, *, snapshot=None):
+    filename = _filename(principal, args.lab)
+    expected_lab_id, expected_revision = args.expected_lab_id, args.expected_revision
+    if expected_lab_id is None or expected_revision is None:
+        # Not pinned by the caller: the lab as it is now. The edit still refuses a lab that moved meanwhile.
+        current = snapshot if snapshot is not None else await asyncio.to_thread(_snapshot, filename)
+        expected_lab_id = str(current.get("id") or "") if expected_lab_id is None else expected_lab_id
+        expected_revision = labs._lab_revision(current) if expected_revision is None else expected_revision
     result = await _rest(
-        request, credential, "POST", f"/api/labs/{lab}/edits",
-        body={**changes, "expected_lab_id": args.expected_lab_id, "expected_revision": args.expected_revision},
-        headers={"Idempotency-Key": args.idempotency_key},
+        request, credential, "POST", f"/api/labs/{quote(filename)}/edits",
+        body={**changes, "expected_lab_id": expected_lab_id, "expected_revision": expected_revision},
+        headers={"Idempotency-Key": args.idempotency_key} if args.idempotency_key else None,
         params={"mode": "apply"},
     )
     return result["data"]
@@ -766,6 +844,101 @@ async def _connect(request, principal, credential, args):
 async def _rename(request, principal, credential, args):
     change = args.model_dump(include={"node_id", "network_id", "name"})
     return await _apply_single_edit(request, principal, credential, args, {"rename": [change]})
+
+
+def node_settings_batch(node: dict | int, changes: NodeChanges) -> dict:
+    """The edit-batch sections that apply ``changes`` to one node: ``rename`` and ``settings``.
+
+    ``node`` is the node's record or its id. Given the record (the
+    assistant's review plans), fields whose value equals the stored one are
+    left out, so the batch can be empty: nothing to change. Given the id
+    (``update_node``), the batch is the request as sent.
+    """
+    node_id = int(node["id"] if isinstance(node, dict) else node)
+    given = changes.model_dump(exclude_unset=True)
+    if isinstance(node, dict):
+        given = {field: value for field, value in given.items() if value != node.get(field)}
+    batch = {}
+    if "name" in given:
+        batch["rename"] = [{"node_id": node_id, "name": given.pop("name")}]
+    if given:
+        batch["settings"] = [{"node_id": node_id, **given}]
+    return batch
+
+
+def interface_settings_batch(node: dict | int, interface_index: int, changes: InterfaceChanges) -> dict:
+    """The ``settings`` section that applies ``changes`` to one interface of a node."""
+    node_id = int(node["id"] if isinstance(node, dict) else node)
+    given = changes.model_dump(exclude_unset=True)
+    if isinstance(node, dict):
+        interfaces = node.get("interfaces") or []
+        stored = interfaces[interface_index] if 0 <= interface_index < len(interfaces) else None
+        if isinstance(stored, dict):
+            given = {field: value for field, value in given.items() if value != stored.get(field)}
+            if not given:
+                return {}
+    return {"settings": [{"node_id": node_id, "interfaces": [{"index": interface_index, **given}]}]}
+
+
+def _wire_end(end) -> dict:
+    if not isinstance(end, dict):
+        return {}
+    if "node_id" in end:
+        return {"node_id": end["node_id"], "interface_index": end.get("interface_index")}
+    return {"network_id": end.get("network_id")}
+
+
+def node_removal_batch(lab: dict, node_id: int) -> dict:
+    """The ``remove`` section that deletes one node and every link it has, endpoints pinned.
+
+    The hidden bridge of a node-to-node link goes with its links: when removing
+    the node leaves a single link alone on one, that link is listed too, as
+    the edit requires.
+    """
+    node = (lab.get("nodes") or {}).get(str(node_id))
+    if not isinstance(node, dict):
+        raise ToolError(404, "Node not found.")
+    links = [link for link in lab.get("links") or [] if isinstance(link, dict)]
+    ends = {id(link): (_wire_end(link.get("from")), _wire_end(link.get("to"))) for link in links}
+    chosen = [link for link in links if any(end.get("node_id") == node_id for end in ends[id(link)])]
+    hidden = {
+        end["network_id"] for link in chosen for end in ends[id(link)]
+        if "network_id" in end and ((lab.get("networks") or {}).get(str(end["network_id"])) or {}).get("implicit") is True
+    }
+    for network_id in sorted(hidden):
+        attached = [link for link in links if any(end.get("network_id") == network_id for end in ends[id(link)])]
+        left = [link for link in attached if link not in chosen]
+        if len(left) == 1:
+            chosen.append(left[0])
+    return {"remove": {
+        "nodes": [{"node_id": node_id, "name": str(node.get("name") or "")}],
+        "links": [
+            {"link_id": str(link.get("id")), "from": ends[id(link)][0], "to": ends[id(link)][1]}
+            for link in chosen
+        ],
+    }}
+
+
+async def _update_node(request, principal, credential, args):
+    # The batch is exactly the request, so a retry under the same idempotency key replays it; the edit
+    # operation ignores values equal to the stored ones and refuses a batch that changes nothing.
+    return await _apply_single_edit(
+        request, principal, credential, args, node_settings_batch(args.node_id, args.changes),
+    )
+
+
+async def _update_interface(request, principal, credential, args):
+    return await _apply_single_edit(
+        request, principal, credential, args,
+        interface_settings_batch(args.node_id, args.interface_index, args.changes),
+    )
+
+
+async def _remove_node(request, principal, credential, args):
+    snapshot = await asyncio.to_thread(_snapshot, _filename(principal, args.lab))
+    return await _apply_single_edit(
+        request, principal, credential, args, node_removal_batch(snapshot, args.node_id), snapshot=snapshot,
+    )
 
 
 async def _interfaces(request, principal, credential, args):
@@ -1376,6 +1549,19 @@ TOOLS = {
     "connect": Tool("Connect one interface to another interface or an existing network.", "labs:write", Connect, _connect, False),
     "rename_node": Tool("Change one node's display name.", "labs:write", Rename, _rename,
                         False, destructive=True, output=EditResult),
+    "update_node": Tool(
+        "Change one node's name or settings (image, cpu, ram in MB, ethernet, console, second_console, icon, delay) "
+        "as one revision. A running node takes cpu, ram and delay for its next start (the result lists them under "
+        "restart_required); image, ethernet and the console modes need the node stopped. Reducing ethernet below a "
+        "connected interface is refused. The result's diff lists each change.",
+        "labs:write", UpdateNode, _update_node, False, destructive=True, output=EditResult),
+    "update_interface": Tool(
+        "Set or clear the planned MAC address or the port anchor of one node interface as one revision.",
+        "labs:write", UpdateInterface, _update_interface, False, destructive=True, output=EditResult),
+    "remove_node": Tool(
+        "Delete one stopped node and every link it has as one revision. Needs a signed-in session: a token "
+        "receives session_required.",
+        "labs:write", RemoveNode, _remove_node, False, False, True, output=EditResult),
     "rename_network": Tool("Change one network's display name.", "labs:write", RenameNetwork, _rename,
                            False, destructive=True, output=EditResult),
     "start_nodes": Tool("Start selected nodes, or all nodes in the named lab.", "nodes:run", Lifecycle, _start, False),

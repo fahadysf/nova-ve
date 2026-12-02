@@ -6,15 +6,36 @@
   order the calls began, in plain words. A row opens to the raw arguments and
   the beginning of the result; "Show raw details" opens every row at once.
 
+  A step that stored a review-mode request (#562) carries an approval card
+  under its row; the card is where the user approves, discards or rechecks it.
+
   The outcome is never colour alone: each state has its own icon and its own
   word, spoken to assistive technology and shown for the states that need
   attention.
 -->
 <script lang="ts">
   import { Ban, ChevronRight, CircleCheck, CircleX, LoaderCircle } from 'lucide-svelte';
-  import { STEP_STATUS_TEXT, type AssistantStep } from '$lib/services/labAssistant';
+  import {
+    STEP_STATUS_TEXT,
+    isReviewPlan,
+    type AssistantAnyApplyResult,
+    type AssistantAnyPlan,
+    type AssistantReviewPlan,
+    type AssistantStep
+  } from '$lib/services/labAssistant';
+  import AssistantApprovalCard from './AssistantApprovalCard.svelte';
 
   export let steps: AssistantStep[] = [];
+  /** The plans of this conversation by id: a step that requested one shows its approval card. */
+  export let plans: Record<string, AssistantAnyPlan> = {};
+  /** The parent owns what became of each request; the cards report to it. */
+  export let applyingIds: Record<string, true> = {};
+  export let onPlanUpdate: (plan: AssistantReviewPlan) => void = () => {};
+  export let onPlanApplied: (result: AssistantAnyApplyResult) => void = () => {};
+  export let onApplyStart: (planId: string) => void = () => {};
+  export let onApplyEnd: (planId: string) => void = () => {};
+  export let notes: Record<string, { error: string; rechecked: boolean }> = {};
+  export let onPlanNote: (planId: string, note: { error?: string; rechecked?: boolean }) => void = () => {};
   /** False once the turn ended: a step still "running" then was cut short. */
   export let turnRunning = false;
 
@@ -127,6 +148,23 @@
               <p class="text-[10px] text-gray-400">No further details.</p>
             {/if}
           </div>
+        {/if}
+        {#if step.plan_id}
+          {@const requested = plans[step.plan_id]}
+          {#if isReviewPlan(requested)}
+            <div class="ml-5 pb-1">
+              <AssistantApprovalCard
+                plan={requested}
+                inFlight={!!applyingIds[requested.id]}
+                onUpdate={onPlanUpdate}
+                onApplied={onPlanApplied}
+                {onApplyStart}
+                {onApplyEnd}
+                note={notes[requested.id] ?? { error: '', rechecked: false }}
+                onNote={onPlanNote}
+              />
+            </div>
+          {/if}
         {/if}
       </li>
     {/each}

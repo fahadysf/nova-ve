@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -60,6 +60,13 @@ from app.services.html5_service import Html5SessionError, Html5SessionService, t
 from app.services.lab_annotations import read_annotations
 from app.services.lab_paths import find_runtime_lab_path, publish_runtime_event
 from app.services.mac_address import is_unicast_mac
+from app.services.node_settings import (
+    NODE_FIELDS_EDITABLE_WHILE_RUNNING,
+    NODE_FIELDS_EDITABLE_WHILE_STOPPED,
+    NodeSettingsRefusal,
+    check_node_settings,
+    planned_mac_collision,
+)
 from app.services.lab_service import (
     HIGH_WATER_FIELDS,
     LEGACY_SCHEMA_ERROR,
@@ -133,9 +140,6 @@ def _id_exhausted_response(exc: LabIdExhaustedError) -> JSONResponse:
     return _json_error(exc.code, {"code": exc.code, "status": "fail", "message": exc.message})
 
 
-NODE_FIELDS_EDITABLE_WHILE_RUNNING = {"name", "icon", "left", "top", "interface_naming_scheme"}
-NODE_FIELDS_EDITABLE_WHILE_STOPPED = {"image", "cpu", "ram", "ethernet", "console", "second_console", "delay", "extras", "placement_host_id"}
-NODE_FIELDS_MUTABLE = NODE_FIELDS_EDITABLE_WHILE_RUNNING | NODE_FIELDS_EDITABLE_WHILE_STOPPED | {"config"}
 NODE_CREATE_FIELDS = [
     "template",
     "image",
@@ -476,66 +480,11 @@ def _node_is_running(lab_data: dict, node_id: int) -> bool:
 
 
 def _validate_node_update_request(node: dict, request: NodeUpdate, node_running: bool) -> str | None:
-    payload = request.model_dump(exclude_unset=True)
-    requested_fields = set(payload.keys())
-    invalid_fields = requested_fields - NODE_FIELDS_MUTABLE
-    if invalid_fields:
-        invalid_list = ", ".join(sorted(invalid_fields))
-        return f"Unsupported node field update: {invalid_list}."
-
-    # Treat a field as actually being changed only when the incoming value
-    # differs from the stored value. The edit modal always re-submits the full
-    # field set (so unchanged fields ride along on every save), and we must
-    # not refuse a rename of a running node just because the payload echoes
-    # back the same cpu/ram/ethernet/image/...
-    def _changed(field: str) -> bool:
-        return payload.get(field) != node.get(field)
-
-    if node_running:
-        blocked_fields = sorted(
-            field
-            for field in requested_fields
-            if field in NODE_FIELDS_EDITABLE_WHILE_STOPPED and _changed(field)
-        )
-        if blocked_fields:
-            blocked_list = ", ".join(blocked_fields)
-            return f"Stop the node before changing: {blocked_list}."
-
-    if "console" in requested_fields and _changed("console"):
-        try:
-            validate_console_mode_for_type(
-                str(node.get("type", "qemu")),
-                str(payload.get("console", "")),
-            )
-        except ValueError as exc:
-            return str(exc)
-
-    # The secondary must stay valid against the primary the node will end up
-    # with: the incoming value when both change together, the stored one when
-    # only the secondary changes.
-    if "second_console" in requested_fields and _changed("second_console"):
-        effective_primary = str(
-            payload.get("console") if "console" in requested_fields else node.get("console", "telnet")
-        )
-        try:
-            validate_second_console_mode_for_type(
-                str(node.get("type", "qemu")),
-                effective_primary,
-                payload.get("second_console"),
-            )
-        except ValueError as exc:
-            return str(exc)
-
-    if "image" in requested_fields and _changed("image"):
-        try:
-            TemplateService().validate_node_request(
-                str(node.get("type", "qemu")),
-                str(node.get("template", "")),
-                str(request.image or ""),
-            )
-        except TemplateError as exc:
-            return str(exc)
-
+    # The rules live in ``node_settings`` so an authored edit batch applies the same ones.
+    try:
+        check_node_settings(node, request.model_dump(exclude_unset=True), node_running=node_running)
+    except NodeSettingsRefusal as exc:
+        return str(exc)
     return None
 
 
@@ -2182,12 +2131,41 @@ async def _remove_runtime(data: dict, node_id: int, db: AsyncSession) -> dict | 
     return None
 
 
-@router.delete("/{lab_path:path}/nodes/{node_id}", dependencies=[LAB_ACCESS])
+def _stale_revision_response(current: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=412,
+        content={
+            "code": 412,
+            "status": "fail",
+            "reason": "stale_revision",
+            "message": "Lab changed elsewhere; reload and re-apply (stale revision).",
+            "revision": current,
+        },
+    )
+
+
+def _stale_if_match(if_match: str | None, data: dict) -> JSONResponse | None:
+    """The 412 for an ``If-Match`` that is not the lab's revision; absent means no precondition."""
+    if if_match is None:
+        return None
+    current = _lab_revision(data)
+    return _stale_revision_response(current) if if_match.strip().strip('"') != str(current) else None
+
+
+@router.delete(
+    "/{lab_path:path}/nodes/{node_id}", dependencies=[LAB_ACCESS],
+    description=(
+        "Remove a node and its links. An optional `If-Match` header carrying the lab's revision is "
+        "checked before anything is torn down and again under the lab lock; a different revision "
+        "answers `412` with reason `stale_revision` and the current revision, removing nothing."
+    ),
+)
 async def delete_node(
     lab_path: str,
     node_id: int,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    if_match: Annotated[str | None, Header()] = None,
 ):
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
@@ -2215,6 +2193,10 @@ async def delete_node(
             "message": "Node does not exist.",
         }
 
+    # Before the host is touched: a stale caller must not cost a running node its disks.
+    if (stale := _stale_if_match(if_match, data)) is not None:
+        return stale
+
     # #297: describe the node before it leaves the lab.
     audit_context = audit_service.node_context(data, node_id, scoped_path)
 
@@ -2236,6 +2218,9 @@ async def delete_node(
                 if error is not None:
                     return error
                 data = lab.data
+                # The host teardown above ran outside the lock, so an edit may have landed since the first check.
+                if (stale := _stale_if_match(if_match, data)) is not None:
+                    return stale
                 # Deleted meanwhile, or the id now belongs to a node created since.
                 current = data.get("nodes", {}).get(str(node_id))
                 if not isinstance(current, dict) or _node_identity(current) != _node_identity(nodes[str(node_id)]):
@@ -3619,24 +3604,14 @@ async def patch_node_interface(
         if "planned_mac" in body and new_mac:
             mac_lower = str(new_mac).strip().lower()
             network_id = _interface_network_id(data, node_id, interface_index) or 0
-            try:
-                from app.services.mac_registry import mac_registry  # type: ignore
-            except ImportError:
-                mac_registry = None  # type: ignore
-            if mac_registry is not None and network_id:
-                conflict = mac_registry.check_collision(
-                    network_id,
-                    mac_lower,
-                    owner_key=(normalized, int(node_id), int(interface_index)),
-                )
-                if conflict is not None:
-                    suggested = mac_registry.suggest_mac(network_id, base_mac=mac_lower)
-                    return {
-                        "code": 409,
-                        "status": "fail",
-                        "message": "mac collision",
-                        "suggested_mac": suggested,
-                    }
+            suggested = planned_mac_collision(normalized, node_id, interface_index, network_id, mac_lower)
+            if suggested is not None:
+                return {
+                    "code": 409,
+                    "status": "fail",
+                    "message": "mac collision",
+                    "suggested_mac": suggested,
+                }
             iface["planned_mac"] = mac_lower
         elif "planned_mac" in body and new_mac is None:
             iface["planned_mac"] = None
