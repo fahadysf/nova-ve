@@ -18,11 +18,14 @@ import os
 import pathlib
 import re
 import shlex
+import struct
 import shutil
 import signal
 import subprocess
 import sys
 import time
+import types
+import zlib
 
 import pytest
 
@@ -121,6 +124,16 @@ def test_parse_ls_p_handles_spaces_and_skips_dots():
     assert [e.name for e in entries] == ["lost+found", "my file name"]
     assert entries[0].is_dir and not entries[1].is_dir
     assert (entries[1].inode, entries[1].mode, entries[1].uid, entries[1].gid) == (12, 0o100644, 1000, 1001)
+
+
+def test_parse_ls_p_keep_dots():
+    text = "/2/40755/0/0/./1024/\n/2/40755/0/0/../1024/\n"
+    assert parse_names(text, keep_dots=True) == [".", ".."]
+    assert parse_names(text) == []
+
+
+def parse_names(text, keep_dots=False):
+    return [e.name for e in pvi.parse_ls_p(text, keep_dots)]
 
 
 def test_parse_ls_p_empty():
@@ -349,6 +362,58 @@ def test_copy_back_writes_only_differing_chunks(tmp_path):
         assert dst.stat().st_blocks * 512 < 2 * chunk
 
 
+def test_source_problem():
+    me = os.geteuid()
+    regular = stat_mode = 0o100644
+    fake = lambda mode, uid: types.SimpleNamespace(st_mode=mode, st_uid=uid)  # noqa: E731
+    assert pvi.source_problem(fake(regular, me)) is None
+    assert pvi.source_problem(fake(regular, 0)) is None  # root-owned is trusted
+    assert "owned by root or the user" in pvi.source_problem(fake(regular, me + 1000))
+    assert "group- or world-writable" in pvi.source_problem(fake(0o100664, me))
+    assert "group- or world-writable" in pvi.source_problem(fake(0o100646, me))
+    assert "not a regular file" in pvi.source_problem(fake(0o040755, me))  # directory
+    assert "not a regular file" in pvi.source_problem(fake(0o010644, me))  # fifo
+    del stat_mode
+
+
+def test_fs_has_external_journal():
+    internal = "Journal features:         (none)\nJournal inode:            8\nJournal backup:           inode blocks\n"
+    assert not pvi.fs_has_external_journal(internal)
+    assert pvi.fs_has_external_journal(internal + "Journal device:           0x0801\n")
+    assert pvi.fs_has_external_journal("Journal UUID:             6cb4a7a4-aaaa-bbbb-cccc-0123456789ab\n")
+
+
+def test_copy_out_reports_a_short_copy(tmp_path):
+    src = tmp_path / "src"
+    src.write_bytes(b"x" * 1000)
+    dst = tmp_path / "dst"
+    assert pvi._copy_out(str(src), 600, str(dst), 5000) == 400
+    assert dst.stat().st_size == 400
+
+
+def test_copy_back_never_extends_the_target(tmp_path):
+    src = tmp_path / "src"
+    src.write_bytes(b"y" * 3000)
+    dst = tmp_path / "dst"
+    dst.write_bytes(b"x" * 1000)
+    with pytest.raises(pvi.PrepareError, match="grow"):
+        pvi._copy_back(str(src), str(dst), 500, 3000)
+    assert dst.stat().st_size == 1000
+
+
+def test_signals_are_held_inside_the_blocked_section():
+    seen = []
+    previous = signal.signal(signal.SIGHUP, lambda signum, frame: seen.append(signum))
+    try:
+        with pvi._signals_blocked():
+            os.kill(os.getpid(), signal.SIGHUP)
+            time.sleep(0.05)
+            assert seen == []
+        assert seen == [signal.SIGHUP]
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+
 # ---------------------------------------------------------------------------
 # End to end
 # ---------------------------------------------------------------------------
@@ -403,7 +468,7 @@ def _sha256(path: pathlib.Path) -> str:
 
 
 def _make_disk(
-    tmp: pathlib.Path, *, label: str, populate, mkfs_args=(), fs_hook=None
+    tmp: pathlib.Path, *, label: str, populate, mkfs_args=(), fs_hook=None, table_hook=None
 ) -> pathlib.Path:
     """Build ``<tmp>/disk.qcow2``.
 
@@ -444,6 +509,8 @@ def _make_disk(
         with open(raw, "r+b") as disk, open(fs_img, "rb") as fs:
             disk.seek(FS_START * SECTOR)
             shutil.copyfileobj(fs, disk)
+        if table_hook:
+            table_hook(raw)
         _sh([pvi.find_tool("qemu-img"), "convert", "-f", "raw", "-O", "qcow2", str(raw), str(qcow)])
         raw.unlink()
     fs_img.unlink()
@@ -482,9 +549,13 @@ def _to_raw(qcow: pathlib.Path, raw: pathlib.Path) -> pathlib.Path:
     return raw
 
 
-def _run_script(*args, env=None) -> subprocess.CompletedProcess:
+def _run_script(*args, env=None, umask=None) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(SCRIPT), *map(str, args)], capture_output=True, text=True, env=env
+        [sys.executable, str(SCRIPT), *map(str, args)],
+        capture_output=True,
+        text=True,
+        env=env,
+        preexec_fn=(lambda: os.umask(umask)) if umask is not None else None,
     )
 
 
@@ -619,6 +690,7 @@ def _mkdir(path: pathlib.Path) -> None:
     """Create a destination parent the tool will accept whatever the umask is."""
     path.mkdir(parents=True, exist_ok=True)
     path.chmod(0o755)
+    path.parent.chmod(0o755)  # the scratch directory goes here, and must not look shared
 
 
 def _leftovers(path: pathlib.Path) -> list[str]:
@@ -694,7 +766,9 @@ def test_e2e_scratch_lives_outside_the_image_directory(tmp_path):
     assert any(f"{tmp_path / 'images' / '.prepare-vyos-'}" in line for line in lines)
     assert not any(str(qemu / ".prepare-vyos-") in line for line in lines)
     # Every read of the source goes through the open file, never its path.
-    source_reads = [line for line in lines if line.startswith(("info", "convert -f qcow2"))]
+    source_reads = [
+        line for line in lines if line.startswith(("info", "convert -f qcow2")) and ".partial" not in line
+    ]
     assert len(source_reads) == 3  # info, convert, info again
     assert all("/proc/self/fd/" in line for line in source_reads)
     assert not any(str(source) in line for line in lines)
@@ -972,7 +1046,7 @@ def test_e2e_backing_file_that_appears_during_the_copy_is_refused(tmp_path):
         'case "$1" in info)\n'
         f'  echo x >> {shlex.quote(str(counter))}\n'
         f'  if [ "$(wc -l < {shlex.quote(str(counter))})" -ge 2 ]; then\n'
-        '    echo \'{"format": "qcow2", "backing-filename": "/etc/secret"}\'; exit 0\n'
+        '    echo \'{"format": "qcow2", "virtual-size": 1, "backing-filename": "/etc/secret"}\'; exit 0\n'
         '  fi;;\nesac\nexec @REAL@ "$@"'
     )
     proc = _run_script(source, out / "vyos-clean", env=_wrap_tools(tmp_path, {"qemu-img": body}))
@@ -1007,3 +1081,255 @@ def test_e2e_corrupt_journal_is_refused_not_repaired(tmp_path):
     assert "journal" in proc.stderr and "not healthy" in proc.stderr
     assert _sha256(source) == before
     assert _leftovers(out) == []
+
+
+# ---------------------------------------------------------------------------
+# End to end: untrusted partition tables, terminal escapes, mutation guards
+# ---------------------------------------------------------------------------
+
+OVERSIZE_SECTORS = 600_000  # about 293 MiB claimed on a disk of about 12 MiB
+
+
+def _oversize_mbr_entry(raw: pathlib.Path) -> None:
+    with open(raw, "r+b") as handle:
+        handle.seek(446 + 16 * 1 + 12)  # second entry: sector count
+        handle.write(struct.pack("<I", OVERSIZE_SECTORS))
+
+
+def _oversize_gpt_entry(raw: pathlib.Path) -> None:
+    with open(raw, "r+b") as handle:
+        handle.seek(SECTOR)
+        header = bytearray(handle.read(92))
+        entries_lba, count, entry_size = struct.unpack_from("<QII", header, 72)
+        handle.seek(entries_lba * SECTOR)
+        entries = bytearray(handle.read(count * entry_size))
+        first_lba = struct.unpack_from("<Q", entries, entry_size + 32)[0]
+        struct.pack_into("<Q", entries, entry_size + 40, first_lba + OVERSIZE_SECTORS - 1)
+        struct.pack_into("<I", header, 88, zlib.crc32(bytes(entries)))
+        struct.pack_into("<I", header, 16, 0)
+        struct.pack_into("<I", header, 16, zlib.crc32(bytes(header)))
+        handle.seek(entries_lba * SECTOR)
+        handle.write(entries)
+        handle.seek(SECTOR)
+        handle.write(header)
+
+
+def _virtual_size(path: pathlib.Path) -> int:
+    out = _sh([pvi.find_tool("qemu-img"), "info", "-f", "qcow2", "--output=json", str(path)]).stdout
+    return json.loads(out)["virtual-size"]
+
+
+@needs_tools
+@pytest.mark.parametrize("label, patch", [("dos", _oversize_mbr_entry), ("gpt", _oversize_gpt_entry)])
+def test_e2e_oversized_partition_is_clamped_and_the_disk_never_grows(tmp_path, label, patch):
+    source = _make_disk(
+        tmp_path, label=label, populate=_populate_vyos, fs_hook=_set_needs_recovery, table_hook=patch
+    )
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "clamping it" in proc.stdout
+    result = out / "vyos-clean" / "disk.qcow2"
+    assert _virtual_size(result) == _virtual_size(source) == DISK_BYTES
+    assert result.stat().st_size < 8 * 1024 * 1024
+    _assert_cleaned(result, tmp_path, f"/{CONFIG_DIR}")
+
+
+@needs_tools
+@pytest.mark.parametrize(
+    "tool, body, message",
+    [
+        (
+            "qemu-img",
+            'case "$*" in *"-O raw"*) @REAL@ "$@"; rc=$?; for a; do last=$a; done; truncate -s +1M "$last"; exit $rc;; esac\n'
+            'exec @REAL@ "$@"',
+            "does not match the source's virtual size",
+        ),
+        (
+            "debugfs",
+            'if [ "$1" = "-w" ] && [ "$2" = "-f" ]; then @REAL@ "$@"; rc=$?; for a; do last=$a; done; '
+            'truncate -s +1M "${last%%\\?*}"; exit $rc; fi\nexec @REAL@ "$@"',
+            "changed size while it was being edited",
+        ),
+        (
+            "qemu-img",
+            'case "$*" in *"-f raw -O qcow2"*) @REAL@ "$@"; rc=$?; for a; do last=$a; done; '
+            '@REAL@ resize "$last" +1M; exit $rc;; esac\nexec @REAL@ "$@"',
+            "output's virtual size differs",
+        ),
+    ],
+)
+def test_e2e_size_changes_are_refused(tmp_path, tool, body, message):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean", env=_wrap_tools(tmp_path, {tool: body}))
+    assert proc.returncode != 0
+    assert message in proc.stderr, proc.stderr
+    assert _leftovers(out) == []
+
+
+def _evil_feature_qcow2(path: pathlib.Path) -> None:
+    """A qcow2 whose unknown incompatible feature is named with terminal escapes."""
+    _sh([pvi.find_tool("qemu-img"), "create", "-q", "-f", "qcow2", str(path), "1M"])
+    data = bytearray(path.read_bytes()[:65536])
+    offset = struct.unpack(">I", data[100:104])[0]
+    while True:
+        ext_type, length = struct.unpack(">II", data[offset : offset + 8])
+        if ext_type == 0:
+            raise AssertionError("no feature name table")
+        if ext_type == 0x6803F857:
+            break
+        offset += 8 + (length + 7) // 8 * 8
+    for entry in range(length // 48):
+        start = offset + 8 + entry * 48
+        if data[start] == 0 and data[start + 1] == 4:  # incompatible bit 4 becomes bit 5
+            data[start + 1] = 5
+            data[start + 2 : start + 48] = b"\x1b[31mEVIL\x1b[0m".ljust(46, b"\0")
+    incompatible = struct.unpack(">Q", data[72:80])[0]
+    data[72:80] = struct.pack(">Q", incompatible | (1 << 5))
+    path.write_bytes(bytes(data))
+    path.chmod(0o644)
+
+
+@needs_tools
+def test_e2e_tool_output_with_escape_sequences_is_neutralised(tmp_path):
+    evil = tmp_path / "evil.qcow2"
+    _evil_feature_qcow2(evil)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(evil, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "\x1b" not in proc.stderr + proc.stdout
+    assert "Unsupported qcow2 feature" in proc.stderr and "EVIL" in proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_volume_label_with_escape_sequences_is_neutralised(tmp_path):
+    source = _make_disk(
+        tmp_path,
+        label="gpt",
+        populate=_populate_vyos,
+        mkfs_args=(*JOURNAL_MKFS, "-O", "^metadata_csum", "-L", "\x1b[31mRED\x1b[0m"),
+        fs_hook=_journal_marks_a_free_block_used,
+    )
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "e2fsck reports problems" in proc.stderr
+    assert "\x1b" not in proc.stderr + proc.stdout
+    assert "\\x1b[31mRED" in proc.stderr  # the label reached the message, quoted
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_external_journal_is_refused(tmp_path):
+    def external(fs_img):
+        _sh([pvi.find_tool("debugfs"), "-w", "-R", "ssv journal_dev 0x801", str(fs_img)])
+
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos, fs_hook=external)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "external journal" in proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_config_dir_emptied_by_the_cleanup_still_verifies(tmp_path):
+    def populate(root):
+        config_dir = root / CONFIG_DIR
+        config_dir.mkdir(parents=True)
+        (config_dir / "interface-mapping.json").write_text(MAPPING)
+
+    source = _make_disk(tmp_path, label="gpt", populate=populate)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode == 0, proc.stderr
+    out_raw = _to_raw(out / "vyos-clean" / "disk.qcow2", tmp_path / "out.raw")
+    listing = _debugfs(out_raw, f"ls -p /{CONFIG_DIR}")
+    assert "interface-mapping.json" not in listing and "/./" in listing
+
+
+@needs_tools
+@pytest.mark.parametrize(
+    "tail",
+    [
+        'echo "Pass 1: Checking inodes, blocks, and sizes"; exit $rc',
+        'echo "Clear journal? yes"; exit $rc',
+        'echo "Fix? yes"; exit $rc',
+        "exit 4",
+    ],
+)
+def test_e2e_replay_that_does_more_than_replay_is_refused(tmp_path, tail):
+    source = _make_disk(
+        tmp_path, label="gpt", populate=_populate_vyos, mkfs_args=JOURNAL_MKFS, fs_hook=_journal_rewrites_config
+    )
+    out = tmp_path / "out"
+    _mkdir(out)
+    env = _wrap_tools(tmp_path, {"e2fsck": f'if [ "$1" = "-y" ]; then @REAL@ "$@"; rc=$?; {tail}; fi\nexec @REAL@ "$@"'})
+    proc = _run_script(source, out / "vyos-clean", env=env)
+    assert proc.returncode != 0
+    assert "did more than replay" in proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        (  # the replacement file reaches the filesystem with other content
+            'if [ "$1" = "-w" ] && [ "$2" = "-f" ]; then '
+            'p=$(sed -n \'s/^write "\\([^"]*\\)".*/\\1/p\' "$3"); [ -n "$p" ] && echo garbage >> "$p"; fi\n'
+            'exec @REAL@ "$@"',
+            "does not hold the cleaned content",
+        ),
+        (  # the mode/uid/gid restore is lost
+            'if [ "$1" = "-w" ] && [ "$2" = "-f" ]; then grep -v "^sif " "$3" > "$3.new"; mv "$3.new" "$3"; fi\n'
+            'exec @REAL@ "$@"',
+            "mode or owner of",
+        ),
+    ],
+)
+def test_e2e_config_rewrite_is_verified_byte_for_byte_and_by_metadata(tmp_path, body, message):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean", env=_wrap_tools(tmp_path, {"debugfs": body}))
+    assert proc.returncode != 0
+    assert message in proc.stderr, proc.stderr
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_output_modes_do_not_depend_on_the_umask(tmp_path):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_vyos)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean", umask=0o077)
+    assert proc.returncode == 0, proc.stderr
+    assert (out / "vyos-clean").stat().st_mode & 0o777 == 0o755
+    assert (out / "vyos-clean" / "disk.qcow2").stat().st_mode & 0o777 == 0o644
+
+
+@needs_tools
+def test_signal_during_cleanup_is_ignored(tmp_path, monkeypatch, capsys):
+    source = _make_disk(tmp_path, label="gpt", populate=_populate_other)
+    out = tmp_path / "out"
+    _mkdir(out)
+    real_rmtree = shutil.rmtree
+
+    def rmtree_with_signal(path, *args, **kwargs):
+        os.kill(os.getpid(), signal.SIGTERM)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(pvi.shutil, "rmtree", rmtree_with_signal)
+    assert pvi.main([str(source), str(out / "vyos-clean")]) == 1
+    assert "no VyOS configuration found" in capsys.readouterr().err
+    assert _leftovers(out) == []
+    assert not [n for n in _leftovers(tmp_path) if n.startswith(".prepare-vyos-")]

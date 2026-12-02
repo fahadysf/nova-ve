@@ -35,6 +35,7 @@ Python 3 standard library only; needs ``qemu-img`` (qemu-utils), ``sfdisk``
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -63,6 +64,7 @@ LS_P_RE = re.compile(r"^/(\d+)/(\d+)/(\d+)/(\d+)/(.*)/(\d*)/$")
 STAT_MODE_RE = re.compile(r"Mode:\s+([0-7]+)")
 STAT_OWNER_RE = re.compile(r"User:\s+(\d+)\s+Group:\s+(\d+)")
 FS_FEATURES_RE = re.compile(r"^Filesystem features:\s*(.*)$", re.MULTILINE)
+EXTERNAL_JOURNAL_RE = re.compile(r"^Journal (?:UUID|device):", re.MULTILINE)
 EXTENDED_DOS_TYPES = {"5", "f", "85"}
 S_IFMT = 0o170000
 S_IFDIR = 0o040000
@@ -127,7 +129,7 @@ def parse_sfdisk_json(text: str) -> list[tuple[int, int]]:
     return parts
 
 
-def parse_ls_p(text: str) -> list[DirEntry]:
+def parse_ls_p(text: str, keep_dots: bool = False) -> list[DirEntry]:
     """Parse ``debugfs ls -p`` output (``/inode/mode/uid/gid/name/size/``)."""
     entries: list[DirEntry] = []
     for line in text.splitlines():
@@ -135,7 +137,7 @@ def parse_ls_p(text: str) -> list[DirEntry]:
         if not match:
             continue
         inode, mode, uid, gid, name, _size = match.groups()
-        if name in (".", ".."):
+        if name in (".", "..") and not keep_dots:
             continue
         entries.append(DirEntry(name, int(inode), int(mode, 8), int(uid), int(gid)))
     return entries
@@ -191,7 +193,7 @@ def build_debugfs_commands(
             commands.append(f"rm {debugfs_quote(MAPPING_NAME)}")
         if info.config_new is not None:
             if local_config is None or info.meta is None:
-                raise PrepareError(f"missing replacement config.boot for {info.path}")
+                raise PrepareError(f"missing replacement config.boot for {printable(info.path)}")
             name = debugfs_quote(CONFIG_NAME)
             commands.append(f"rm {name}")
             commands.append(f"write {debugfs_quote(local_config)} {name}")
@@ -207,10 +209,15 @@ def fs_needs_recovery(stats_text: str) -> bool:
     return bool(match) and "needs_recovery" in match.group(1).split()
 
 
+def fs_has_external_journal(stats_text: str) -> bool:
+    """True when ``debugfs stats`` names a journal UUID or device (an external journal)."""
+    return bool(EXTERNAL_JOURNAL_RE.search(stats_text))
+
+
 def validate_image_info(info: dict) -> None:
     """Refuse qcow2 images that read data from files other than themselves."""
     if info.get("format") != "qcow2":
-        raise PrepareError(f"source is not a qcow2 image (format: {info.get('format')})")
+        raise PrepareError(f"source is not a qcow2 image (format: {printable(str(info.get('format')))})")
     specific = (info.get("format-specific") or {}).get("data") or {}
     if info.get("backing-filename") or info.get("full-backing-filename"):
         raise PrepareError("source has a backing file; flatten it first (qemu-img convert -O qcow2)")
@@ -259,8 +266,9 @@ def run(cmd: list[str], *, check: bool = True, pass_fds: tuple[int, ...] = ()) -
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, pass_fds=pass_fds
     )
     if check and proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", "replace").strip()
-        raise PrepareError(f"{os.path.basename(cmd[0])} failed (exit {proc.returncode}): {detail}")
+        raise PrepareError(
+            f"{os.path.basename(cmd[0])} failed (exit {proc.returncode}): {printable(proc.stderr)}"
+        )
     return proc
 
 
@@ -277,9 +285,9 @@ def _debugfs(raw: str, offset: int, command: str, *, write: bool = False) -> byt
     return run(cmd, check=False).stdout
 
 
-def list_dir(raw: str, offset: int, path: str) -> list[DirEntry]:
+def list_dir(raw: str, offset: int, path: str, keep_dots: bool = False) -> list[DirEntry]:
     out = _debugfs(raw, offset, f"ls -p {debugfs_quote(path)}")
-    return parse_ls_p(out.decode("utf-8", "replace"))
+    return parse_ls_p(out.decode("utf-8", "replace"), keep_dots)
 
 
 def read_file(raw: str, offset: int, path: str) -> bytes:
@@ -333,8 +341,11 @@ def apply_partition(raw: str, offset: int, infos: list[ConfigDirInfo], workdir: 
 CHUNK = 1 << 20
 
 
-def _copy_out(src: str, offset: int, dst: str, length: int) -> None:
-    """Copy ``length`` bytes at ``offset`` to a new sparse file: all-zero chunks become holes."""
+def _copy_out(src: str, offset: int, dst: str, length: int) -> int:
+    """Copy up to ``length`` bytes at ``offset`` to a new sparse file; all-zero chunks become holes.
+
+    Stops at the end of ``src`` and returns how many bytes were copied.
+    """
     with open(src, "rb") as reader, open(dst, "wb") as writer:
         reader.seek(offset)
         done = 0
@@ -347,11 +358,15 @@ def _copy_out(src: str, offset: int, dst: str, length: int) -> None:
             else:
                 writer.write(chunk)
             done += len(chunk)
-        writer.truncate(length)
+        writer.truncate(done)
+    return done
 
 
 def _copy_back(src: str, dst: str, offset: int, length: int) -> None:
-    """Write ``src`` over ``dst`` at ``offset``, touching only the chunks that differ."""
+    """Write ``src`` over ``dst`` at ``offset``, touching only the chunks that differ.
+
+    Never extends ``dst``: a chunk that does not fit inside it is an error.
+    """
     with open(src, "rb") as reader, open(dst, "r+b") as writer:
         done = 0
         while done < length:
@@ -359,7 +374,10 @@ def _copy_back(src: str, dst: str, offset: int, length: int) -> None:
             if not chunk:
                 break
             writer.seek(offset + done)
-            if writer.read(len(chunk)) != chunk:
+            current = writer.read(len(chunk))
+            if len(current) < len(chunk):
+                raise PrepareError("refusing to grow the disk image while copying a partition back")
+            if current != chunk:
                 writer.seek(offset + done)
                 writer.write(chunk)
             done += len(chunk)
@@ -381,6 +399,10 @@ def ensure_recovered(raw: str, offset: int, size: int, scratch: str) -> None:
     the partition is checked out to its own file and copied back.
     """
     stats = _debugfs(raw, offset, "stats").decode("utf-8", "replace")
+    if fs_has_external_journal(stats):
+        raise PrepareError(
+            f"the filesystem at byte offset {offset} uses an external journal, which is not supported"
+        )
     if not fs_needs_recovery(stats):
         return
     print(f"[prepare-vyos] filesystem at byte offset {offset} needs journal recovery; replaying it in the copy")
@@ -394,9 +416,10 @@ def ensure_recovered(raw: str, offset: int, size: int, scratch: str) -> None:
     proc = run([_tool("e2fsck"), "-y", "-E", "journal_only", part], check=False)
     output = _e2fsck_text(proc)
     if proc.returncode not in (0, 1) or any(word in output for word in ("Clear", "Fix?", "Pass 1")):
-        detail = output.strip().splitlines()[-3:]
+        detail = " | ".join(output.strip().splitlines()[-3:])
         raise PrepareError(
-            f"journal recovery at byte offset {offset} did more than replay (exit {proc.returncode}): {' | '.join(detail)}"
+            f"journal recovery at byte offset {offset} did more than replay "
+            f"(exit {proc.returncode}): {printable(detail)}"
         )
     _copy_back(part, raw, offset, size)
     os.unlink(part)
@@ -408,9 +431,9 @@ def ensure_recovered(raw: str, offset: int, size: int, scratch: str) -> None:
 def verify_partition(raw: str, offset: int, infos: list[ConfigDirInfo]) -> None:
     """Re-read what debugfs wrote; debugfs -f does not report per-command failures."""
     for info in infos:
-        entries = list_dir(raw, offset, info.path)
-        if not entries:
-            raise PrepareError(f"verification failed: {printable(info.path)} is empty or unreadable")
+        entries = list_dir(raw, offset, info.path, keep_dots=True)
+        if not any(entry.name == "." for entry in entries):  # an emptied directory still lists "."
+            raise PrepareError(f"verification failed: {printable(info.path)} is unreadable")
         names = {entry.name for entry in entries if not entry.is_dir}
         if MAPPING_NAME in names:
             raise PrepareError(f"verification failed: {printable(info.path)}/{MAPPING_NAME} is still present")
@@ -427,10 +450,10 @@ def verify_partition(raw: str, offset: int, infos: list[ConfigDirInfo]) -> None:
             raise PrepareError(f"verification failed: hw-id lines remain in {printable(config)}")
     check = run([_tool("e2fsck"), "-fn", f"{raw}?offset={offset}"], check=False)
     if check.returncode != 0:
-        tail = check.stdout.decode("utf-8", "replace").strip().splitlines()[-5:]
+        tail = " | ".join(_e2fsck_text(check).strip().splitlines()[-5:])
         raise PrepareError(
             f"verification failed: e2fsck reports problems at byte offset {offset} "
-            f"(exit {check.returncode}): {' | '.join(tail)}"
+            f"(exit {check.returncode}): {printable(tail)}"
         )
 
 
@@ -472,13 +495,31 @@ def resolve_source(source: str) -> str:
     raise PrepareError(f"source not found: {source}")
 
 
-def check_source_image(path: str, fds: tuple[int, ...]) -> None:
-    proc = run([_tool("qemu-img"), "info", "-f", "qcow2", "--output=json", path], pass_fds=fds)
+def qemu_info(path: str, fmt: str, fds: tuple[int, ...] = ()) -> dict:
+    proc = run([_tool("qemu-img"), "info", "-f", fmt, "--output=json", path], pass_fds=fds)
     try:
         info = json.loads(proc.stdout.decode("utf-8", "replace"))
-    except ValueError:
-        raise PrepareError("could not read the source image info") from None
+        info["virtual-size"] = int(info["virtual-size"])
+    except (ValueError, KeyError, TypeError):
+        raise PrepareError("could not read the image info") from None
+    return info
+
+
+def check_source_image(path: str, fds: tuple[int, ...]) -> dict:
+    info = qemu_info(path, "qcow2", fds)
     validate_image_info(info)
+    return info
+
+
+def source_problem(st) -> str | None:
+    """Why a source file cannot be trusted to stay unchanged while it is read, if so."""
+    if not stat.S_ISREG(st.st_mode):
+        return "is not a regular file"
+    if st.st_uid not in (0, os.geteuid()):
+        return "must be owned by root or the user running this tool"
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return "is group- or world-writable, so it could change while it is read"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -487,12 +528,23 @@ def check_source_image(path: str, fds: tuple[int, ...]) -> None:
 
 
 def _partitions(raw: str) -> list[tuple[int, int]]:
+    """Partitions as (offset, size), clamped to the disk: the table comes from the image."""
+    disk = os.path.getsize(raw)
     proc = run([_tool("sfdisk"), "-J", raw], check=False)
+    usable: list[tuple[int, int]] = []
     if proc.returncode == 0:
-        parts = parse_sfdisk_json(proc.stdout.decode("utf-8", "replace"))
-        if parts:
-            return parts
-    return [(0, os.path.getsize(raw))]  # no partition table: filesystem on the bare disk
+        for start, size in parse_sfdisk_json(proc.stdout.decode("utf-8", "replace")):
+            if start >= disk:
+                print(f"[prepare-vyos] ignoring a partition that starts at byte {start}, beyond the {disk}-byte disk")
+            elif start + size > disk:
+                print(
+                    f"[prepare-vyos] partition at byte offset {start} claims {size} bytes but only "
+                    f"{disk - start} remain on the disk; clamping it"
+                )
+                usable.append((start, disk - start))
+            else:
+                usable.append((start, size))
+    return usable or [(0, disk)]  # no usable table: filesystem on the bare disk
 
 
 def _report(plans: list[tuple[int, list[ConfigDirInfo]]], dry_run: bool) -> bool:
@@ -532,14 +584,7 @@ def open_source(source: str) -> tuple[str, int]:
         fd = os.open(src, os.O_RDONLY)
     except OSError as exc:
         raise PrepareError(f"cannot read {src}: {exc.strerror}") from None
-    st = os.fstat(fd)
-    problem = None
-    if not stat.S_ISREG(st.st_mode):
-        problem = "is not a regular file"
-    elif st.st_uid not in (0, os.geteuid()):
-        problem = "must be owned by root or the user running this tool"
-    elif st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        problem = "is group- or world-writable, so it could change while it is read"
+    problem = source_problem(os.fstat(fd))
     if problem:
         os.close(fd)
         raise PrepareError(f"source {src} {problem}")
@@ -566,15 +611,17 @@ def prepare(source: str, dest: str, *, dry_run: bool) -> int:
     scratch = None
     done = False
     try:
-        check_source_image(src_path, (fd,))
+        source_info = check_source_image(src_path, (fd,))
         if not dry_run:
-            try:
-                os.mkdir(dest, 0o755)
-            except FileExistsError:
-                raise PrepareError(f"destination already exists: {dest}") from None
-            created = True
+            with _signals_blocked():  # a signal must not land between mkdir and the flag
+                try:
+                    os.mkdir(dest, 0o755)
+                except FileExistsError:
+                    raise PrepareError(f"destination already exists: {dest}") from None
+                created = True
             os.chmod(dest, 0o755)
-        scratch = make_scratch(parent)
+        with _signals_blocked():
+            scratch = make_scratch(parent)
         raw = os.path.join(scratch, "disk.raw")
         print(f"[prepare-vyos] reading {src}")
         before = os.fstat(fd)
@@ -583,6 +630,9 @@ def prepare(source: str, dest: str, *, dry_run: bool) -> int:
         after = os.fstat(fd)
         if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
             raise PrepareError(f"source {src} changed while it was being copied")
+        raw_size = os.path.getsize(raw)
+        if raw_size != source_info["virtual-size"]:
+            raise PrepareError("the raw copy does not match the source's virtual size")
 
         plans = []
         for offset, size in _partitions(raw):
@@ -605,8 +655,12 @@ def prepare(source: str, dest: str, *, dry_run: bool) -> int:
                 apply_partition(raw, offset, changed, scratch, str(offset))
                 verify_partition(raw, offset, changed)
 
+        if os.path.getsize(raw) != raw_size:
+            raise PrepareError("the disk image changed size while it was being edited")
         print("[prepare-vyos] writing qcow2")
         run([_tool("qemu-img"), "convert", "-f", "raw", "-O", "qcow2", raw, partial])
+        if qemu_info(partial, "qcow2")["virtual-size"] != source_info["virtual-size"]:
+            raise PrepareError("the output's virtual size differs from the source's")
         os.chmod(partial, 0o644)
         os.rename(partial, os.path.join(dest, os.path.basename(src)))
         done = True
@@ -663,6 +717,16 @@ def _ignore_signals() -> None:
         signal.signal(signum, signal.SIG_IGN)
 
 
+@contextlib.contextmanager
+def _signals_blocked():
+    """Hold SIGTERM/SIGINT/SIGHUP until the block ends, then deliver them."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def _terminate(signum, _frame) -> None:
     _ignore_signals()  # a second signal must not interrupt the cleanup
     raise SystemExit(128 + signum)  # unwinds through prepare()'s cleanup
@@ -675,8 +739,11 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signum, _terminate)
     try:
         return prepare(args.source, args.dest_dir, dry_run=args.dry_run)
-    except (PrepareError, OSError) as exc:
+    except PrepareError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"error: {printable(str(exc))}", file=sys.stderr)
         return 1
     finally:
         for signum, handler in previous.items():
