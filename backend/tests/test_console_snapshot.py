@@ -927,6 +927,48 @@ async def test_stop_during_a_console_run_cancels_it_by_its_id(client, auto_conso
 
 
 @pytest.mark.asyncio
+async def test_switching_autonomous_mode_off_cancels_the_running_console_run(client, auto_console, monkeypatch):
+    service, engine_ = auto_console, auto_console.engine
+    engine_.gate = asyncio.Event()
+    engine_.status = "failed"
+    grant, conversation_id = await grant_on(client)
+    service.script.steps[:] = [configure_call(), say("x")]
+    response = await client.post(f"{BASE}/turns", json={
+        "message": "go", "lab": "team/existing.json", "mode": "autonomous", "conversation_id": conversation_id,
+    })
+    turn_ = service._turns[response.json()["data"]["id"]]
+    await until(lambda: engine_.calls)
+
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_AUTONOMOUS_ENABLED", False)
+    assert service.end_disabled_grants() == 1
+
+    assert engine_.cancelled == ["run-1"]
+    await asyncio.wait({turn_.task}, timeout=5)
+    await service.settle()
+    assert service._grants[grant["id"]].end_reason == "autonomy_disabled"
+
+
+@pytest.mark.asyncio
+async def test_the_users_own_approval_of_a_card_is_not_held_by_stop(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    engine_.snapshot_status, engine_.snapshot_reason = "failed", "export_failed"
+    grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id, configure_call())
+    card = data_of(results(service)[0])
+    assert card["autonomy"]["reason"] == "snapshot_failed"
+    await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+
+    applied = await client.post(f"{BASE}/plans/{card['plan_id']}/apply")
+
+    assert applied.status_code == 200, applied.text
+    assert len(engine_.calls) == 1 and engine_.calls[0]["lines"] == LINES
+    plan = service._plans[card["plan_id"]]
+    assert (plan.applied_by, plan.actor) == ("user", "user")
+    # A user's approval never counts against the session's budget.
+    assert service._grants[grant["id"]].lines_used == 0
+
+
+@pytest.mark.asyncio
 async def test_the_summary_lists_each_node_with_its_diff_and_restore(client, auto_console):
     service, engine_ = auto_console, auto_console.engine
     grant, conversation_id = await grant_on(client)
