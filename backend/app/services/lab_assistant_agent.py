@@ -685,7 +685,14 @@ def _local_specs() -> list[model.ToolSpec]:
 _PROPOSAL_LABELS = {
     "propose_lab_build": "Draft a new lab", "propose_lab_edit": "Change the lab", "propose_layout": "Move objects on the canvas",
 }
-_AUTONOMY_SUFFIX = {"applied": "applied", "failed": "failed", "awaiting_approval": "awaiting approval"}
+_AUTONOMY_SUFFIX = {
+    "applied": "applied", "failed": "failed", "awaiting_approval": "awaiting approval", "unknown": "outcome unknown",
+}
+# A plan tool of an autonomous turn that timed out or raised: its change may be half made, so automatic changes stop.
+APPLY_INTERRUPTED = (
+    "apply_interrupted",
+    "A change did not finish normally, so the assistant stopped applying changes for the rest of this answer.",
+)
 
 _APPROVAL = " Stored as a plan the user approves or discards; nothing changes until they approve. A refusal says why."
 
@@ -1317,6 +1324,8 @@ class AgentLoop:
         if call.autonomy_status == "applied":
             # The label says "applied" and the panel adds its badge: the subtitle says what changed.
             return call.plan_summary or "Done"
+        if call.autonomy_status == "unknown":
+            return "Outcome unknown: it may or may not have been made; check the lab"
         if call.autonomy_status == "failed":
             body = call.body if isinstance(call.body, dict) else {}
             reason = str(((body.get("result") or {}).get("reason")) or "failed").replace("_", " ")
@@ -1538,9 +1547,11 @@ class AgentLoop:
             await asyncio.wait_for(run(call), remaining)
         except (asyncio.TimeoutError, TimeoutError):
             call.ok, call.body = False, _error(504, "The tool did not finish in time.")
+            self._interrupted(call)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — a failing tool is a result for the model, not a failed turn
+            self._interrupted(call)
             # The type and traceback go to the server log and the type to the audit row; the arguments never do.
             call.error_type = type(exc).__name__
             logger.exception(
@@ -1548,6 +1559,11 @@ class AgentLoop:
                 self.turn.id, call.name, self.mode, call.error_type,
             )
             call.ok, call.body = False, _error(500, "The tool failed unexpectedly.", reason="internal_error")
+
+    def _interrupted(self, call: _Call) -> None:
+        """Autonomous mode: a plan tool that did not end normally halts automatic changes for this answer."""
+        if self.mode == MODE_AUTONOMOUS and call.name in PLAN_TOOLS and self.autonomy_halt is None:
+            self.autonomy_halt = APPLY_INTERRUPTED
 
     async def _execute(self, call: _Call) -> None:
         """Run one call. Never raises except on cancellation."""
@@ -1838,10 +1854,15 @@ class AgentLoop:
         """What became of this autonomous turn's plans, from their status on the server (never from the reply)."""
         from app.services.lab_assistant import PLAN_APPLIED, PLAN_FAILED, PLAN_PROPOSED
 
-        statuses = [plan.status for plan in (self.service._plans.get(plan_id) for plan_id in self.turn.plan_ids) if plan]
+        plans = [plan for plan in (self.service._plans.get(plan_id) for plan_id in self.turn.plan_ids) if plan]
+        statuses = [
+            "unknown" if plan.status == PLAN_PROPOSED and plan.recovery else plan.status for plan in plans
+        ]
         counts = [
             (statuses.count(PLAN_APPLIED), "was applied automatically", "were applied automatically"),
             (statuses.count(PLAN_FAILED), "failed", "failed"),
+            (statuses.count("unknown"), "has an unknown outcome (it may or may not have been made)",
+             "have an unknown outcome (they may or may not have been made)"),
             (statuses.count(PLAN_PROPOSED), "waits for your approval", "wait for your approval"),
         ]
         parts = [f"{_count(number, 'change')} {one if number == 1 else many}" for number, one, many in counts if number]

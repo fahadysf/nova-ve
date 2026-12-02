@@ -62,6 +62,8 @@ REASONS = {
     "console_disabled": "Console access for the assistant is off, or this account may not use the built-in consoles.",
     "budget_exhausted": "The change budget of this Autonomous session is used up.",
     "halted": "Automatic changes stopped earlier in this answer.",
+    "apply_uncertain": "The change ended without an answer: it may or may not have been made. Check the lab; "
+                       "applying the same plan again returns its result.",
 }
 
 # Reasons that only concern the plan's kind: the plan stays a card and the turn goes on applying others.
@@ -167,6 +169,11 @@ def external_networks(data: dict, network_ids: list[Any]) -> list[dict]:
     found: list[dict] = []
     seen: set[str] = set()
     for value in network_ids:
+        if value is UNREADABLE:
+            if "unreadable" not in seen:
+                seen.add("unreadable")
+                found.append({"network_id": None, "name": "a link whose node id cannot be read", "type": None})
+            continue
         key = str(value)
         if key in seen:
             continue
@@ -183,27 +190,43 @@ def external_networks(data: dict, network_ids: list[Any]) -> list[dict]:
     return found
 
 
-def _same_id(value: Any) -> str:
-    """An id as stored in any form (``2``, ``"2"``), for comparison."""
-    return str(value).strip()
+#: Stands for a link whose node id cannot be read: it may be any node's, so it counts as external.
+UNREADABLE = object()
+
+
+def _node_key(value: Any) -> int | None:
+    """A node id as the runtime reads it (``int()``: ``2``, ``"2"``, ``" 02"``, ``"+2"``, ``2.0``), or ``None``."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _node_networks(data: dict, node_ids: set[int]) -> list[Any]:
-    """The networks ``node_ids`` reach: through their links (whatever form their ids were stored in) and through
-    the ``network_id`` each interface record carries."""
-    wanted = {_same_id(node_id) for node_id in node_ids}
+    """The networks ``node_ids`` reach: through their links (with node ids read as the runtime reads them) and
+    through the ``network_id`` each interface record carries. A link whose node id cannot be read adds
+    :data:`UNREADABLE`."""
     found: list[Any] = []
     for link in data.get("links") or []:
         if not isinstance(link, dict):
             continue
         sides = [link.get("from"), link.get("to")]
         sides = [side for side in sides if isinstance(side, dict)]
-        if not any(side.get("node_id") is not None and _same_id(side["node_id"]) in wanted for side in sides):
+        named = [side["node_id"] for side in sides if side.get("node_id") is not None]
+        keys = [_node_key(value) for value in named]
+        if any(key is None for key in keys):
+            found.append(UNREADABLE)
+            continue
+        if not any(key in node_ids for key in keys):
             continue
         found += [side["network_id"] for side in sides if side.get("network_id") is not None]
     nodes = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
     for key, node in nodes.items():
-        if _same_id(key) not in wanted or not isinstance(node, dict):
+        if _node_key(key) not in node_ids or not isinstance(node, dict):
             continue
         for interface in node.get("interfaces") or []:
             if isinstance(interface, dict) and interface.get("network_id") not in (None, 0, "", "0"):
@@ -251,7 +274,7 @@ def attaches_external(plan: Any, data: dict | None) -> list[dict]:
     if plan.kind == "edit":
         return external_networks(data, _edit_networks(design))
     if plan.kind == "lifecycle" and design.get("operation") == "start":
-        node_ids = {int(value) for value in design.get("node_ids") or [] if isinstance(value, int)}
+        node_ids = {key for key in (_node_key(value) for value in design.get("node_ids") or []) if key is not None}
         return external_networks(data, _node_networks(data, node_ids))
     if plan.kind == "link":
         networks = _link_network_ids(data, plan.link_id)

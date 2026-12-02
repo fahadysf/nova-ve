@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -70,10 +70,11 @@ class AutonomyRequest(BaseModel):
 
     conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
     lab: str = Field(min_length=1, max_length=1024)
-    minutes: int | None = None
-    max_plans: int | None = None
-    max_config_lines: int | None = None
-    confirm: StrictBool = False
+    minutes: StrictInt | None = None
+    max_plans: StrictInt | None = None
+    max_config_lines: StrictInt | None = None
+    # Anything but JSON ``true`` is refused by the service as ``invalid_request``, never coerced.
+    confirm: Any = None
 
 
 def _credential(request: Request) -> Any:

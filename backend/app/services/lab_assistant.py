@@ -346,6 +346,9 @@ class Plan:
     # Autonomous mode (#563): who applied the plan ("autonomy" or "user"), the grant of the autonomous turn that
     # stored it, why it stayed a card, and the external networks applying it would connect the lab to.
     applied_by: str | None = None
+    # Who started the current apply attempt ("autonomy" or "user"): only Autonomous mode's own attempts are held
+    # by Stop or a switch turned off. ``applied_by`` is the credit, which a replay of a recovery keeps.
+    actor: str | None = None
     grant_id: str | None = None
     autonomy_reason: str | None = None
     attaches_external: list = field(default_factory=list)
@@ -1370,7 +1373,8 @@ class LabAssistantService:
             if oldest.active_turn_id in self._turns:
                 break
             for plan_id, plan in list(self._plans.items()):
-                if plan.conversation_id == oldest.id:
+                # A plan an ended session's summary still lists stays with that session, not its conversation.
+                if plan.conversation_id == oldest.id and plan_id not in granted:
                     del self._plans[plan_id]
             del self._conversations[oldest.id]
 
@@ -2780,7 +2784,7 @@ class LabAssistantService:
         body = link_router.LinkRuntimeRequest.model_validate({
             **plan.design["request"], "expected_revision": plan.revision, "mode": "apply",
         })
-        if plan.applied_by == "autonomy":
+        if plan.actor == "autonomy":
             # Read with no await before the write, so the check sees what the write will meet.
             try:
                 data = self._read_lab(scoped)
@@ -3416,7 +3420,10 @@ class LabAssistantService:
         """The user's approval: :meth:`_apply_unlocked` under the plan's lock."""
         async with plan.lock:
             if plan.status == PLAN_PROPOSED:
-                plan.applied_by = "user"
+                plan.actor = "user"
+                # A plan in recovery is the same apply again (same key): it stays credited to whoever began it.
+                if not plan.recovery:
+                    plan.applied_by = "user"
             return await self._apply_unlocked(user, plan, request, db, confirm, revision, binding_version)
 
     async def _apply_unlocked(
@@ -3975,12 +3982,24 @@ class LabAssistantService:
         """
         if self._autonomy_switched_on():
             return 0
-        ended = 0
-        for grant in self._grants.values():
-            if grant.live:
-                self._end_grant(grant, autonomy.GRANT_REVOKED, "autonomy_disabled")
-                ended += 1
-        return ended
+        ended = [grant for grant in self._grants.values() if grant.live]
+        # Every grant ends first, then the turns are cancelled: no await in between, as Stop does.
+        for grant in ended:
+            self._end_grant(grant, autonomy.GRANT_REVOKED, "autonomy_disabled")
+        for grant in ended:
+            self._cancel_grant_turn(grant)
+        return len(ended)
+
+    def _cancel_grant_turn(self, grant: autonomy.AutonomyGrant) -> asyncio.Task | None:
+        """Cancel the grant's running turn, if any; returns its task so a caller may wait for it."""
+        turn = self._turns.get(grant.turn_id) if grant.turn_id else None
+        if (
+            turn is None or turn.user != grant.user or turn.status != TURN_RUNNING
+            or turn.task is None or turn.task.done()
+        ):
+            return None
+        turn.task.cancel()
+        return turn.task
 
     def _autonomy_off(self, grant: autonomy.AutonomyGrant) -> bool:
         if not self._autonomy_switched_on():
@@ -4007,7 +4026,7 @@ class LabAssistantService:
         as the write will meet it), the plan now connects the lab to an external
         network. An approval by the user (``applied_by == "user"``) is never held.
         """
-        if plan.applied_by != "autonomy":
+        if plan.actor != "autonomy":
             return None
         grant = self._grants.get(plan.grant_id or "")
         if grant is None or grant.state == autonomy.GRANT_STOPPED:
@@ -4104,13 +4123,9 @@ class LabAssistantService:
         """Stop: the grant ends first, with no await before the running turn is cancelled. Safe to repeat."""
         grant = self._user_grant(user, grant_id)
         self._end_grant(grant, autonomy.GRANT_STOPPED, "stopped")
-        turn = self._turns.get(grant.turn_id) if grant.turn_id else None
-        if (
-            turn is not None and turn.user == user.username and turn.status == TURN_RUNNING
-            and turn.task is not None and not turn.task.done()
-        ):
-            turn.task.cancel()
-            await asyncio.wait({turn.task}, timeout=2.0)
+        task = self._cancel_grant_turn(grant)
+        if task is not None:
+            await asyncio.wait({task}, timeout=2.0)
         return autonomy.grant_view(grant, _now())
 
     def grant_summary(self, user: UserRead, grant_id: str) -> dict:
@@ -4301,7 +4316,7 @@ class LabAssistantService:
                 return self._autonomy_card(grant, plan, reason, halt=not eligible_kind)
             assert grant is not None and fresh is not None
             grant.plans_applied += 1
-            plan.applied_by, plan.grant_id, plan.autonomy_reason = "autonomy", grant.id, None
+            plan.applied_by, plan.actor, plan.grant_id, plan.autonomy_reason = "autonomy", "autonomy", grant.id, None
             if on_applying is not None:
                 on_applying()
             # Mirrors a session approval: no token, so the apply checks the user's own access.
@@ -4319,6 +4334,12 @@ class LabAssistantService:
                     grant.plans_applied = max(0, grant.plans_applied - 1)
             if plan.kind not in _TASK_KINDS:
                 self._track(plan, status_before, stale_before)
+            if plan.status == PLAN_PROPOSED and plan.recovery:
+                # The save ended without an answer: it may or may not have landed. Never report it as waiting.
+                outcome = self._autonomy_card(
+                    grant, plan, "apply_uncertain", halt=True, message=str(body.get("message") or "") or None,
+                )
+                return {**outcome, "status": "unknown"}
             if plan.status == PLAN_PROPOSED:
                 # The apply's own checks refused it (stale, busy, stopped): an approval card from now on.
                 return self._autonomy_card(

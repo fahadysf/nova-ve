@@ -1262,3 +1262,211 @@ async def test_an_apply_without_an_answer_is_reported_as_unknown(client, auto, l
     # The reservation is kept: a change that may have been saved counts against the budget.
     assert summary["counts"]["plans_applied"] == 1 and summary["grant"]["budgets"]["plans_applied"] == 1
     assert (await client.get(f"{BASE}/plans/{plan.id}")).json()["data"]["applied_by"] == "autonomy"
+
+
+# -- critic round 2 ------------------------------------------------------------------------------------------------
+
+
+async def test_evicting_an_ended_sessions_conversation_keeps_the_plans_its_summary_lists(client, auto, labs, monkeypatch):
+    grant, conversation_id = await grant_on(client)
+    await auto_turn(client, auto, conversation_id, use(call("update_node", node_id=1, changes={"ram": 2048})), say("ok"))
+    await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+    before = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+    monkeypatch.setattr(service_module, "MAX_CONVERSATIONS", 3)
+    for _ in range(4):
+        auto._new_conversation("carol", None)
+    auto._purge()
+    assert conversation_id not in auto._conversations
+    after = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+    assert after["plans"] == before["plans"] and len(after["plans"]) == 1
+    assert after["topology"] == before["topology"] and after["topology"]
+
+
+@pytest.mark.parametrize("how", ["switch_off", "stop"])
+async def test_switching_off_cancels_the_running_turn_like_stop(client, auto, labs, monkeypatch, how):
+    from app.routers import lab_edits as edit_router
+
+    grant, conversation_id = await grant_on(client)
+    original = edit_router.edit_lab
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def waits_for_the_lock(**kwargs):
+        entered.set()
+        await release.wait()
+        return await original(**kwargs)
+
+    monkeypatch.setattr(edit_router, "edit_lab", waits_for_the_lock)
+    auto.script.steps[:] = [use(call("update_node", node_id=1, changes={"ram": 2048})), say("x")]
+    response = await client.post(f"{BASE}/turns", json=start_turn_body(conversation_id))
+    record = auto._turns[response.json()["data"]["id"]]
+    await asyncio.wait_for(entered.wait(), 5)
+    if how == "switch_off":
+        monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_AUTONOMOUS_ENABLED", False)
+        assert auto.end_disabled_grants() == 1
+        assert auto.end_disabled_grants() == 0
+    else:
+        assert (await client.post(f"{BASE}/autonomy/{grant['id']}/stop")).status_code == 200
+    release.set()
+    await until(lambda: record.task.done())
+    assert record.status == "cancelled" and ram(labs) == 128
+    expected = ("revoked", "autonomy_disabled") if how == "switch_off" else ("stopped", "stopped")
+    assert (auto._grants[grant["id"]].state, auto._grants[grant["id"]].end_reason) == expected
+
+
+async def test_an_apply_that_saved_then_failed_is_reported_as_unknown_not_waiting(client, auto, labs, monkeypatch):
+    from app.routers import lab_edits as edit_router
+
+    grant, conversation_id = await grant_on(client)
+    original = edit_router.edit_lab
+
+    async def saved_then_raises(**kwargs):
+        await original(**kwargs)
+        raise RuntimeError("connection dropped after the save")
+
+    monkeypatch.setattr(edit_router, "edit_lab", saved_then_raises)
+    snapshot, events = await auto_turn(
+        client, auto, conversation_id,
+        use(call("update_node", node_id=1, changes={"ram": 2048}), call("update_node", node_id=2, changes={"ram": 512})),
+        say(""), say(""), say(""),
+    )
+    transcript = [info for info in auto.script.calls if tool_messages(info)][-1]
+    first, second = (data_of(payload(message)) for message in tool_messages(transcript))
+    assert first["status"] == "unknown" and first["autonomy"]["reason"] == "apply_uncertain"
+    # It halts: the next change is not applied.
+    assert second["autonomy"]["reason"] == "halted" and ram(labs, "2") == 128
+    step = snapshot["steps"][0]
+    assert step["label"] == "Change R1: outcome unknown" and step["summary"].startswith("Outcome unknown")
+    assert "applied_by" not in step
+    assert snapshot["reply"].endswith(
+        "1 change has an unknown outcome (it may or may not have been made); 1 change waits for your approval. "
+        "See the steps above."
+    )
+    summary = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+    assert [(entry["outcome"], entry["applied_by"]) for entry in summary["plans"]] == [
+        ("unknown", "autonomy"), ("awaiting_approval", None),
+    ]
+    assert event(events, "notice")[-1]["data"]["reason"] == "apply_uncertain"
+
+
+async def test_a_plan_tool_that_times_out_halts_automatic_changes(client, auto, labs, monkeypatch):
+    from app.routers import lab_edits as edit_router
+
+    grant, conversation_id = await grant_on(client)
+    monkeypatch.setattr(agent, "AUTONOMY_TOOL_TIMEOUT_SECONDS", 0.01)
+    original = edit_router.edit_lab
+    calls = []
+
+    async def slow_first(**kwargs):
+        calls.append(1)
+        result = await original(**kwargs)
+        if len(calls) == 1:
+            await asyncio.sleep(3)
+        return result
+
+    monkeypatch.setattr(edit_router, "edit_lab", slow_first)
+    _snapshot, events = await auto_turn(
+        client, auto, conversation_id,
+        use(call("update_node", node_id=1, changes={"ram": 2048}), call("update_node", node_id=2, changes={"cpu": 2})),
+        say("x"),
+    )
+    first, second = results(auto)
+    assert first["error"]["code"] == 504
+    assert data_of(second)["status"] == "awaiting_approval" and data_of(second)["autonomy"]["reason"] == "halted"
+    assert saved(labs)["nodes"]["2"]["cpu"] == 1 and len(calls) == 1
+    assert event(events, "notice")[-1]["data"]["reason"] == "apply_interrupted"
+    assert auto.script.calls[-1]["tool_choice"] == "none"
+
+
+async def test_a_plan_tool_that_raises_halts_automatic_changes(client, auto, labs, monkeypatch):
+    _grant, conversation_id = await grant_on(client)
+    original = auto._autonomy_apply
+    raised = []
+
+    async def fails_once(*args, **kwargs):
+        if not raised:
+            raised.append(True)
+            raise RuntimeError("unexpected")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(auto, "_autonomy_apply", fails_once)
+    await auto_turn(
+        client, auto, conversation_id,
+        use(call("update_node", node_id=1, changes={"ram": 2048}), call("update_node", node_id=2, changes={"cpu": 2})),
+        say("x"),
+    )
+    first, second = results(auto)
+    assert first["error"]["reason"] == "internal_error"
+    assert data_of(second)["autonomy"]["reason"] == "halted" and saved(labs)["nodes"]["2"]["cpu"] == 1
+
+
+@pytest.mark.parametrize("node_id", [2, "2", " 2", "02", 2.0, "+2"])
+async def test_node_ids_are_read_as_the_runtime_reads_them(node_id):
+    data = layout_lab()
+    data["networks"]["9"] = dict(CLOUD)
+    data["links"].append(cloud_link(node_id))
+    plan = SimpleNamespace(kind="lifecycle", design={"operation": "start", "node_ids": [2]}, link_id=None, preview={})
+    assert autonomy.eligibility(plan, data)[0] == "external_attach"
+    other = SimpleNamespace(kind="lifecycle", design={"operation": "start", "node_ids": [1]}, link_id=None, preview={})
+    assert autonomy.eligibility(other, data)[0] is None
+
+
+@pytest.mark.parametrize("node_id", ["x2", "2.0", 2.5, True, [], {}])
+async def test_a_node_id_that_cannot_be_read_counts_as_external(node_id):
+    data = layout_lab()
+    # Even on a plain bridge: the link may be any node's, so nothing is started without the user.
+    data["links"].append({**cloud_link(node_id), "to": {"network_id": 3}})
+    plan = SimpleNamespace(kind="lifecycle", design={"operation": "start", "node_ids": [1]}, link_id=None, preview={})
+    reason, attached = autonomy.eligibility(plan, data)
+    assert reason == "external_attach"
+    assert attached == [{"network_id": None, "name": "a link whose node id cannot be read", "type": None}]
+
+
+async def test_a_users_replay_of_an_unanswered_automatic_apply_stays_credited_to_autonomy(
+    client, auto, labs, monkeypatch, audit_events,
+):
+    from app.routers import lab_edits as edit_router
+
+    grant, conversation_id = await grant_on(client)
+    original = edit_router.edit_lab
+    saved_event, hold = asyncio.Event(), asyncio.Event()
+
+    async def slow_answer(**kwargs):
+        result = await original(**kwargs)
+        saved_event.set()
+        await hold.wait()
+        return result
+
+    monkeypatch.setattr(edit_router, "edit_lab", slow_answer)
+    auto.script.steps[:] = [use(call("update_node", node_id=1, changes={"ram": 2048})), say("x")]
+    response = await client.post(f"{BASE}/turns", json=start_turn_body(conversation_id))
+    record = auto._turns[response.json()["data"]["id"]]
+    await asyncio.wait_for(saved_event.wait(), 5)
+    await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+    hold.set()
+    monkeypatch.setattr(edit_router, "edit_lab", original)
+    plan = auto._plans[record.plan_ids[0]]
+    assert plan.recovery
+    replay = await apply(client, plan.id)
+    assert replay.status_code == 200 and replay.json()["data"]["replayed"] is True
+    assert plan.status == "applied" and plan.applied_by == "autonomy"
+    summary = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+    assert [(entry["outcome"], entry["applied_by"]) for entry in summary["plans"]] == [("applied", "autonomy")]
+    await auto.settle()
+    assert events_named(audit_events, "assistant.apply")[-1].detail["approval"] == "autonomy_grant"
+
+
+@pytest.mark.parametrize("body", [
+    {"confirm": "true"}, {"confirm": 1}, {"confirm": "yes"}, {"confirm": None}, {"confirm": [True]},
+])
+async def test_a_confirm_that_is_not_true_is_an_invalid_request(client, auto, body):
+    response = await client.post(f"{BASE}/autonomy", json={"lab": LAB, **body})
+    assert (response.status_code, response.json()["reason"]) == (422, "invalid_request")
+    assert not auto._grants
+
+
+@pytest.mark.parametrize("field", ["minutes", "max_plans", "max_config_lines"])
+async def test_limits_must_be_whole_numbers_not_booleans_or_text(client, auto, field):
+    for value in (True, "10", 1.5):
+        response = await opt_in(client, **{field: value})
+        assert response.status_code == 422, (field, value)
+    assert not auto._grants
