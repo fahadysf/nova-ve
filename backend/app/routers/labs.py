@@ -92,6 +92,7 @@ from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import StartView, cluster_service
 from app.services.resource_quota import ResourceQuotaError, resource_quota_service
 from app.services.template_service import (
+    DEFAULT_PORTS_PER_BAY,
     DYNAMIPS_ETHERNET_ONLY,
     TemplateError,
     TemplateService,
@@ -374,10 +375,12 @@ def _default_interfaces(
     template_naming = template_interface_naming or {}
     explicit_names = template_naming.get("explicit")
     for index in range(ethernet_count):
-        if interface_naming_scheme is not None:
+        if interface_naming_scheme and interface_naming_scheme.strip():
             name = render_interface_name(interface_naming_scheme, index)
         elif "format" in template_naming:
-            name = render_interface_name(template_naming["format"], index)
+            name = render_interface_name(
+                template_naming["format"], index, template_naming.get("ports_per_bay", DEFAULT_PORTS_PER_BAY)
+            )
         elif (
             isinstance(explicit_names, list)
             and index < len(explicit_names)
@@ -396,9 +399,32 @@ def _default_interfaces(
     return interfaces
 
 
-def _resize_interfaces(existing: list[dict], node_type: str, ethernet_count: int) -> list[dict]:
-    resized = _default_interfaces(node_type, ethernet_count)
-    for index, interface in enumerate(existing[:ethernet_count]):
+def _resize_interfaces(
+    existing: list[dict],
+    node_type: str,
+    ethernet_count: int,
+    interface_naming_scheme: str | None = None,
+    template_interface_naming: dict | None = None,
+) -> list[dict]:
+    """Resize a node's interface list, keeping the stored names and links.
+
+    Added interfaces are named like new ones (node scheme, then template
+    naming). A node whose kept interfaces are all the neutral ``eth{n}`` names,
+    while its naming would name them differently, predates that naming; its
+    added interfaces stay ``eth{n}``, so the node keeps one scheme.
+    """
+    kept = existing[:ethernet_count]
+    resized = _default_interfaces(
+        node_type, ethernet_count, interface_naming_scheme, template_interface_naming
+    )
+    neutral = [f"eth{index}" for index in range(len(kept))]
+    if (
+        kept
+        and [interface.get("name") for interface in kept] == neutral
+        and [interface["name"] for interface in resized[: len(kept)]] != neutral
+    ):
+        resized = _default_interfaces(node_type, ethernet_count)
+    for index, interface in enumerate(kept):
         resized[index]["name"] = interface.get("name", resized[index]["name"])
         resized[index]["network_id"] = interface.get("network_id", 0)
         if "planned_mac" in interface:
@@ -406,6 +432,25 @@ def _resize_interfaces(existing: list[dict], node_type: str, ethernet_count: int
         if "port_position" in interface:
             resized[index]["port_position"] = interface.get("port_position")
     return resized
+
+
+def _resize_node_interfaces(node: dict) -> list[dict]:
+    """:func:`_resize_interfaces` for a stored node, named by its own template."""
+    existing = node.get("interfaces") or []
+    count = int(node.get("ethernet", 0))
+    template_naming: dict = {}
+    if count > len(existing):  # only added interfaces need the template
+        try:
+            template_naming = TemplateService().interface_naming(node.get("type", "qemu"), node.get("template"))
+        except TemplateError:
+            pass  # the template was deleted; added interfaces are named eth{n}
+    return _resize_interfaces(
+        existing,
+        node.get("type", "qemu"),
+        count,
+        node.get("interface_naming_scheme"),
+        template_naming,
+    )
 
 
 def _first_mac_for_node(lab_id: str, node_id: int) -> str:
@@ -2078,11 +2123,7 @@ async def update_node(
                 node[field] = value
 
         if node.get("type") != "dynamips" or "ethernet" in updates:
-            node["interfaces"] = _resize_interfaces(
-                node.get("interfaces", []),
-                node.get("type", "qemu"),
-                int(node.get("ethernet", 0)),
-            )
+            node["interfaces"] = _resize_node_interfaces(node)
         _apply_first_mac_edit(before, node)
         lab.save()
 
