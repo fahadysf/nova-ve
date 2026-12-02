@@ -17,6 +17,8 @@
   import { Ban, ChevronRight, CircleCheck, CircleX, LoaderCircle } from 'lucide-svelte';
   import {
     STEP_STATUS_TEXT,
+    displayStepArgs,
+    displayStepResult,
     isReviewPlan,
     type AssistantAnyApplyResult,
     type AssistantAnyPlan,
@@ -85,7 +87,9 @@
   <ol class="mt-1 space-y-0.5">
     {#each steps as step (step.id)}
       {@const shown = shownStatus(step, turnRunning)}
-      {@const detail = step.detail}
+      {@const detail = step.detail
+        ? { args: displayStepArgs(step, step.detail.args), result_preview: displayStepResult(step, step.detail.result_preview) }
+        : null}
       {@const open = !!detail && (showRaw || !!expanded[step.id])}
       <li data-testid="assistant-step" data-step-id={step.id} data-status={shown}>
         <!-- A real button when there is something to open; the handler is inert otherwise. -->
@@ -162,6 +166,7 @@
                 {onApplyEnd}
                 note={notes[requested.id] ?? { error: '', rechecked: false }}
                 onNote={onPlanNote}
+                {turnRunning}
               />
             </div>
           {/if}

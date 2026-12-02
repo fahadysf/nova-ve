@@ -17,6 +17,7 @@ import type {
   AssistantLayoutPlan,
   AssistantLifecyclePlan,
   AssistantLinkPlan,
+  AssistantConsoleConfigPlan,
   AssistantNodeRemovePlan,
   AssistantPlan,
   AssistantStatus,
@@ -432,4 +433,63 @@ export function nodeRemovePlan(overrides: Record<string, unknown> = {}): Assista
     },
     ...overrides
   } as AssistantNodeRemovePlan;
+}
+
+
+export const CONFIG_PLAN_ID = '4d'.repeat(16);
+
+const IOS_LINES = ['interface Ethernet0/1', ' ip address 10.0.0.1 255.255.255.0', ' no shutdown'];
+
+/** Three configuration lines typed on R1 with a save; `lines: []` and `save: true` make it a save-only request. */
+export function consoleConfigPlan(overrides: Record<string, unknown> = {}, lines: string[] = IOS_LINES, save = true): AssistantConsoleConfigPlan {
+  const saveOnly = lines.length === 0;
+  return {
+    ...reviewBase(CONFIG_PLAN_ID),
+    kind: 'console_config',
+    design: { node_id: 1, lines, save },
+    preview: {
+      kind: 'console_config',
+      target: reviewTarget,
+      destructive: false,
+      changes_device: true,
+      summary: saveOnly ? "save R1's configuration" : `${lines.length} configuration lines on R1${save ? ' and save' : ''}`,
+      text: lines.map((line, index) => `+ ${index + 1}  ${line}`).join('\n'),
+      diff: {
+        node: { node_id: 1, name: 'R1' },
+        profile: { id: 'ios', name: 'Cisco IOS family' },
+        lines: lines.map((line, index) => ({ index, line })),
+        save,
+        apply_mode: 'line_by_line',
+        note: saveOnly
+          ? 'Saves the running configuration; nothing else is typed.'
+          : 'Typed on the device console in configuration mode, applied line by line as typed; on an error the run stops, and lines already typed stay applied (no rollback).',
+        prompt: 'R1#'
+      }
+    },
+    ...overrides
+  } as AssistantConsoleConfigPlan;
+}
+
+/** The plan once it ran: lines kept as their first word, the device's answers redacted. */
+export function consoleConfigRunResult(overrides: Record<string, unknown> = {}) {
+  return {
+    status: 'applied',
+    reason: null,
+    message: 'Typed 3 lines on R1 and saved.',
+    committed: null,
+    saved: true,
+    rolled_back: false,
+    discarded: null,
+    run_id: 'r1',
+    via: 'shared',
+    prompt: 'R1#',
+    unresolved_settings: [],
+    lines: [
+      { index: 0, line: 'interface [redacted]', status: 'ok', output: 'R1(config-if)#' },
+      { index: 1, line: 'ip [redacted]', status: 'ok', output: '' },
+      { index: 2, line: 'no [redacted]', status: 'ok', output: '*Dec  2 10:00:00: %LINK-3-UPDOWN: [redacted]' }
+    ],
+    counts: { lines: 3, ok: 3, error: 0, unknown: 0, not_sent: 0 },
+    ...overrides
+  };
 }
