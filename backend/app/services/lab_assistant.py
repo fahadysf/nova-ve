@@ -67,6 +67,7 @@ from app.config import get_settings
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services import lab_assistant_agent as agent
+from app.services import lab_assistant_autonomy as autonomy
 from app.services import lab_assistant_model as model
 from app.services import lab_assistant_providers as providers
 from app.services import lab_edits
@@ -342,6 +343,12 @@ class Plan:
     scrub_tails: tuple = ()
     link_id: str | None = None
     destructive: bool = False
+    # Autonomous mode (#563): who applied the plan ("autonomy" or "user"), the grant of the autonomous turn that
+    # stored it, why it stayed a card, and the external networks applying it would connect the lab to.
+    applied_by: str | None = None
+    grant_id: str | None = None
+    autonomy_reason: str | None = None
+    attaches_external: list = field(default_factory=list)
 
 
 @dataclass
@@ -375,6 +382,8 @@ class Turn:
     # The mode this turn runs in, and every plan it stored (#562).
     mode: str = agent.MODE_OBSERVE
     plan_ids: list = field(default_factory=list)
+    # The Autonomous grant this turn runs under (#563), set only by start_turn from the user's own grant.
+    grant_id: str | None = None
 
     @property
     def user(self) -> str:
@@ -1143,6 +1152,22 @@ def _stored_positions(plan: Plan) -> model.Moves:
     )
 
 
+def _autonomy_caps(settings: Any) -> dict:
+    """The administrator's caps of one Autonomous opt-in, held to their hard limits."""
+    def bounded(name: str, default: int, low: int, high: int) -> int:
+        try:
+            value = int(getattr(settings, name, default))
+        except (TypeError, ValueError):
+            value = default
+        return max(low, min(high, value))
+
+    return {
+        "max_minutes": bounded("LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES", 30, 1, autonomy.HARD_MAX_MINUTES),
+        "max_plans": bounded("LAB_ASSISTANT_AUTONOMOUS_MAX_PLANS", 20, 1, autonomy.MAX_PLANS_LIMIT),
+        "max_config_lines": bounded("LAB_ASSISTANT_AUTONOMOUS_MAX_CONFIG_LINES", 200, 0, autonomy.MAX_CONFIG_LINES_LIMIT),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
@@ -1172,6 +1197,8 @@ class LabAssistantService:
         self._audit_tasks: set[asyncio.Task] = set()
         # (endpoint, model) pairs known to refuse tool definitions, and until when (monotonic).
         self._tools_unsupported: dict[tuple[str, str], float] = {}
+        # Autonomous mode grants (#563), by id: in memory only, so a restart ends every one of them.
+        self._grants: dict[str, autonomy.AutonomyGrant] = {}
 
     # -- settings ----------------------------------------------------------
 
@@ -1239,6 +1266,13 @@ class LabAssistantService:
             "modes": agent.allowed_modes(settings, user),
             "max_tool_calls": agent.clamp_max_tool_calls(getattr(settings, "LAB_ASSISTANT_MAX_TOOL_CALLS", 24)),
             "console": bool(getattr(settings, "LAB_ASSISTANT_CONSOLE_ENABLED", False)),
+            # Autonomous mode (#563): the caps of one opt-in. Console configuration is never applied
+            # automatically in this release.
+            "autonomy": {
+                "enabled": bool(getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_ENABLED", False)),
+                **_autonomy_caps(settings),
+                "console_config": False,
+            },
         }
 
     @staticmethod
@@ -1299,6 +1333,9 @@ class LabAssistantService:
 
     def _purge(self) -> None:
         now = _now()
+        self._purge_grants(now)
+        # Plans an Autonomous grant lists stay as long as the grant, for its summary.
+        granted = {plan_id for grant in self._grants.values() for plan_id in grant.plan_ids}
         for turn_id, turn in list(self._turns.items()):
             if turn.status != TURN_RUNNING and turn.finished_at is not None and now - turn.finished_at > FINISHED_TURN_RETENTION_SECONDS:
                 del self._turns[turn_id]
@@ -1311,19 +1348,24 @@ class LabAssistantService:
             # a precise ``plan_expired`` instead of a bare ``not_found``.
             # Recovery extends ``expires_at``; a running apply is never dropped.
             retain_until = max(plan.created_at + PLAN_TTL_SECONDS, plan.expires_at) + FINISHED_TURN_RETENTION_SECONDS
-            if plan.status not in (PLAN_PROPOSED, PLAN_APPLYING) and now > retain_until:
+            if plan.status not in (PLAN_PROPOSED, PLAN_APPLYING) and now > retain_until and plan_id not in granted:
                 self._detach_plan(plan)
                 del self._plans[plan_id]
         open_conversations = {
             plan.conversation_id for plan in self._plans.values() if plan.status in (PLAN_PROPOSED, PLAN_APPLYING)
         }
+        with_grants = {grant.conversation_id for grant in self._grants.values()}
         for conversation_id, conversation in list(self._conversations.items()):
             plan = self._plans.get(conversation.plan_id) if conversation.plan_id else None
             keep = conversation.active_turn_id in self._turns or plan is not None or conversation_id in open_conversations
+            keep = keep or conversation_id in with_grants
             if not keep and now - conversation.updated_at > CONVERSATION_TTL_SECONDS:
                 del self._conversations[conversation_id]
         while len(self._conversations) > MAX_CONVERSATIONS:
-            oldest = min(self._conversations.values(), key=lambda entry: entry.updated_at)
+            evictable = [entry for entry in self._conversations.values() if entry.id not in with_grants]
+            if not evictable:
+                break
+            oldest = min(evictable, key=lambda entry: entry.updated_at)
             if oldest.active_turn_id in self._turns:
                 break
             for plan_id, plan in list(self._plans.items()):
@@ -1362,9 +1404,13 @@ class LabAssistantService:
                 data = None
         plan = self._plans.get(conversation.plan_id) if conversation.plan_id else None
         reviews = sorted(
-            (entry for entry in self._plans.values() if entry.conversation_id == conversation.id and entry.review),
+            (
+                entry for entry in self._plans.values()
+                if entry.conversation_id == conversation.id and (entry.review or entry.grant_id is not None)
+            ),
             key=lambda entry: entry.created_at,
         )
+        grant = self._conversation_grant(conversation)
         return {
             "id": conversation.id,
             "target": self._target_view(conversation.lab, data),
@@ -1373,6 +1419,8 @@ class LabAssistantService:
             # Review plans (#562), oldest first, whatever their status.
             "plans": [self._plan_view(entry) for entry in reviews],
             "mode": conversation.mode,
+            # Autonomous mode (#563): the conversation's latest grant, live or ended, or null.
+            "autonomy": autonomy.grant_view(grant, _now()) if grant is not None else None,
             "active_turn_id": conversation.active_turn_id if conversation.active_turn_id in self._turns else None,
             "turns_used": conversation.turns,
             "max_turns": MAX_TURNS_PER_CONVERSATION,
@@ -1454,6 +1502,8 @@ class LabAssistantService:
             raise AssistantRefusal(422, "invalid_request", f"Keep the request under {model.MAX_REQUEST_CHARS} characters.")
         target = self._scoped_target(user, lab, credential)
         self._purge()
+        # Autonomous mode (#563) runs only under the user's own live grant for this conversation and its lab.
+        grant = self._turn_grant(user, conversation_id, target) if mode == agent.MODE_AUTONOMOUS else None
         existing = self._conversations.get(conversation_id) if conversation_id else None
         # A conversation stays about the lab it started with.
         if existing is not None and existing.user == user.username and target is None:
@@ -1487,7 +1537,10 @@ class LabAssistantService:
         turn = Turn(
             id=secrets.token_hex(16), principal=user, conversation_id=conversation.id, lab=conversation.lab,
             credential=credential, created_at=now, request_chars=len(text), last_progress_at=now, app=app, mode=mode,
+            grant_id=grant.id if grant is not None else None,
         )
+        if grant is not None:
+            grant.turn_id = turn.id
         self._turns[turn.id] = turn
         conversation.active_turn_id = turn.id
         self._emit(turn, "accepted", {"turn_id": turn.id, "conversation_id": conversation.id})
@@ -1965,6 +2018,7 @@ class LabAssistantService:
             lab_id=preview["target"]["lab_id"],
             revision=preview["target"]["revision"],
         )
+        plan.attaches_external = autonomy.attaches_external(plan, data)
         self._plans[plan.id] = plan
         self._remember_plan(plan)
         self._schedule_plan_audit(turn.user, plan)
@@ -2204,6 +2258,7 @@ class LabAssistantService:
             turn_id=turn.id,
             scrub_tails=tuple(draft.get("scrub_tails") or ()),
         )
+        plan.attaches_external = autonomy.attaches_external(plan, data)
         self._plans[plan.id] = plan
         self._remember_plan(plan)
         self._schedule_plan_audit(turn.user, plan)
@@ -2573,6 +2628,7 @@ class LabAssistantService:
         plan.scrub_tails = tuple(sorted(set(plan.scrub_tails) | set(draft.get("scrub_tails") or ())))
         plan.binding_version += 1
         plan.revision = _revision(data)
+        plan.attaches_external = autonomy.attaches_external(plan, data)
         plan.stale, plan.errors = False, []
 
     async def _apply_review(self, user: UserRead, plan: Plan, request: Any) -> tuple[int, dict]:
@@ -2646,6 +2702,8 @@ class LabAssistantService:
         if problem is not None:
             plan.status = PLAN_PROPOSED
             return await self._stale_failure(user, plan, f"{problem} Check it again before applying.")
+        if self._autonomy_halted(plan):
+            return await self._autonomy_refused(user, plan)
         response = await ops.run_lifecycle(
             operation, scoped, node_ids, "selected", user, db, LIFECYCLE_TIMEOUT_SECONDS, expected_lab_id=plan.lab_id,
         )
@@ -2715,6 +2773,8 @@ class LabAssistantService:
         body = link_router.LinkRuntimeRequest.model_validate({
             **plan.design["request"], "expected_revision": plan.revision, "mode": "apply",
         })
+        if self._autonomy_halted(plan):
+            return await self._autonomy_refused(user, plan)
         response = await link_router.set_link_runtime(lab_path=scoped, link_id=str(plan.link_id), body=body, current_user=user)
         if isinstance(response, JSONResponse):
             status = int(response.status_code)
@@ -3145,6 +3205,10 @@ class LabAssistantService:
             "destructive": bool((plan.preview or {}).get("destructive")),
             "confirm_required": plan.destructive,
             "result": plan.result if plan.review and plan.status in (PLAN_APPLIED, PLAN_FAILED) else None,
+            # Autonomous mode (#563).
+            "applied_by": plan.applied_by if plan.status != PLAN_PROPOSED else None,
+            "autonomy_reason": plan.autonomy_reason,
+            "attaches_external": list(plan.attaches_external),
         }
 
     async def plan(self, user: UserRead, plan_id: str, credential: Any = None) -> dict:
@@ -3284,6 +3348,7 @@ class LabAssistantService:
         plan.design, plan.preview = stored, preview
         plan.binding_version += 1
         plan.revision = preview["target"]["revision"]
+        plan.attaches_external = autonomy.attaches_external(plan, data)
         plan.stale, plan.errors = False, []
 
     async def discard_plan(self, user: UserRead, plan_id: str) -> dict:
@@ -3334,45 +3399,60 @@ class LabAssistantService:
         self, user: UserRead, plan: Plan, request: Any, db: Any, confirm: bool, revision: int | None = None,
         binding_version: int | None = None,
     ) -> tuple[int, dict]:
+        """The user's approval: :meth:`_apply_unlocked` under the plan's lock."""
         async with plan.lock:
-            if plan.status == PLAN_APPLIED:
-                return self._success(plan, replayed=True)
-            if plan.status == PLAN_FAILED:
-                return int(plan.result_status or 503), {
-                    **(plan.result or {}), "plan_id": plan.id, "kind": plan.kind, "replayed": True,
-                }
-            if plan.status == PLAN_EXPIRED or _now() > plan.expires_at:
-                raise AssistantRefusal(410, "plan_expired", "This plan expired. Ask again to review a fresh one.")
-            if plan.status != PLAN_PROPOSED:
-                raise AssistantRefusal(409, "plan_unavailable", "This plan was already discarded or replaced.")
-            if (revision is not None and plan.revision is not None and revision != plan.revision) or (
-                binding_version is not None and binding_version != plan.binding_version
-            ):
-                raise AssistantRefusal(
-                    409, "plan_changed", "This request changed since you reviewed it; review it again.",
-                )
-            if plan.stale:
-                raise AssistantRefusal(409, "plan_stale", "The server changed since this plan was reviewed. Refresh it first.")
-            if plan.destructive and not confirm:
-                raise AssistantRefusal(
-                    409, "confirm_required", "This plan deletes data. Confirm it a second time to apply it.",
-                )
-            if plan.kind in _TASK_KINDS:
-                return await self._apply_review(user, plan, request)
-            if plan.review and not plan.recovery:
-                # Settings edits are bound to the reviewed nodes, too: a node replaced under its id is another node.
-                try:
-                    data = await asyncio.to_thread(self._read_lab, self._scoped_target(user, plan.target, _credential_of(request)))
-                except AssistantRefusal:
-                    data = None
-                problem = _binding_problem(plan, data) if data is not None else None
-                if problem is not None:
-                    return await self._stale_failure(user, plan, f"{problem} Check it again before applying.")
-            if plan.kind == KIND_LAYOUT:
-                return await self._apply_layout(user, plan, request)
-            if plan.kind == KIND_EDIT:
-                return await self._apply_edit(user, plan, request, db)
-            return await self._apply_build(user, plan, request, db)
+            if plan.status == PLAN_PROPOSED:
+                plan.applied_by = "user"
+            return await self._apply_unlocked(user, plan, request, db, confirm, revision, binding_version)
+
+    async def _apply_unlocked(
+        self, user: UserRead, plan: Plan, request: Any, db: Any, confirm: bool, revision: int | None = None,
+        binding_version: int | None = None,
+    ) -> tuple[int, dict]:
+        """Apply ``plan`` as ``user``, once; the caller holds ``plan.lock``.
+
+        The one apply body for an approval and for Autonomous mode (#563),
+        which calls it with the plan's own revision and binding and never
+        with ``confirm``.
+        """
+        if plan.status == PLAN_APPLIED:
+            return self._success(plan, replayed=True)
+        if plan.status == PLAN_FAILED:
+            return int(plan.result_status or 503), {
+                **(plan.result or {}), "plan_id": plan.id, "kind": plan.kind, "replayed": True,
+            }
+        if plan.status == PLAN_EXPIRED or _now() > plan.expires_at:
+            raise AssistantRefusal(410, "plan_expired", "This plan expired. Ask again to review a fresh one.")
+        if plan.status != PLAN_PROPOSED:
+            raise AssistantRefusal(409, "plan_unavailable", "This plan was already discarded or replaced.")
+        if (revision is not None and plan.revision is not None and revision != plan.revision) or (
+            binding_version is not None and binding_version != plan.binding_version
+        ):
+            raise AssistantRefusal(
+                409, "plan_changed", "This request changed since you reviewed it; review it again.",
+            )
+        if plan.stale:
+            raise AssistantRefusal(409, "plan_stale", "The server changed since this plan was reviewed. Refresh it first.")
+        if plan.destructive and not confirm:
+            raise AssistantRefusal(
+                409, "confirm_required", "This plan deletes data. Confirm it a second time to apply it.",
+            )
+        if plan.kind in _TASK_KINDS:
+            return await self._apply_review(user, plan, request)
+        if plan.review and not plan.recovery:
+            # Settings edits are bound to the reviewed nodes, too: a node replaced under its id is another node.
+            try:
+                data = await asyncio.to_thread(self._read_lab, self._scoped_target(user, plan.target, _credential_of(request)))
+            except AssistantRefusal:
+                data = None
+            problem = _binding_problem(plan, data) if data is not None else None
+            if problem is not None:
+                return await self._stale_failure(user, plan, f"{problem} Check it again before applying.")
+        if plan.kind == KIND_LAYOUT:
+            return await self._apply_layout(user, plan, request)
+        if plan.kind == KIND_EDIT:
+            return await self._apply_edit(user, plan, request, db)
+        return await self._apply_build(user, plan, request, db)
 
     async def _apply_build(self, user: UserRead, plan: Plan, request: Any, db: Any) -> tuple[int, dict]:
         """Create the reviewed lab through the #439 build operation, once.
@@ -3470,6 +3550,8 @@ class LabAssistantService:
                 f"The lab changed since this plan was reviewed (revision {plan.revision} → {current})."
                 " Check it again before applying.",
             )
+        if self._autonomy_halted(plan):
+            return await self._autonomy_refused(user, plan)
         plan.status = PLAN_APPLYING
         try:
             result = await labs.put_layout(
@@ -3550,6 +3632,8 @@ class LabAssistantService:
                 f"The lab changed since this plan was reviewed (revision {plan.revision} → {current})."
                 " Check it again before applying.",
             )
+        if self._autonomy_halted(plan):
+            return await self._autonomy_refused(user, plan)
         plan.status = PLAN_APPLYING
         interrupted = (
             "The save ended without an answer. Apply the same plan again to get its result; it cannot be saved twice."
@@ -3747,6 +3831,9 @@ class LabAssistantService:
                 "links": sum(len(link.get("ids") or [link["id"]]) for link in adds.get("links") or []),
             }
         name = target.get("name")
+        if plan.applied_by == "autonomy":
+            # Applied by Autonomous mode (#563), under this grant, as the user who opted in.
+            counts["grant_id"] = plan.grant_id
         try:
             await audit_service.record(
                 "assistant.apply",
@@ -3762,7 +3849,7 @@ class LabAssistantService:
                     "kind": plan.kind,
                     "outcome": outcome,
                     "review": plan.review,
-                    "approval": "plan_confirmed",
+                    "approval": "autonomy_grant" if plan.applied_by == "autonomy" else "plan_confirmed",
                     "status": status,
                     "replayed": replayed,
                     **counts,
@@ -3770,6 +3857,422 @@ class LabAssistantService:
             )
         except Exception:  # noqa: BLE001
             logger.exception("lab assistant plan %s: audit write failed", plan.id)
+
+    # -- Autonomous mode (#563) ------------------------------------------------
+
+    def _expire(self, grant: autonomy.AutonomyGrant, now: float | None = None) -> None:
+        if grant.live and (now if now is not None else _now()) >= grant.expires_at:
+            self._end_grant(grant, autonomy.GRANT_EXPIRED, "expired")
+
+    def _purge_grants(self, now: float) -> None:
+        """Expire live grants past their time, end those whose conversation is gone, drop old ended ones."""
+        for grant_id, grant in list(self._grants.items()):
+            self._expire(grant, now)
+            if grant.live and grant.conversation_id not in self._conversations:
+                self._end_grant(grant, autonomy.GRANT_REVOKED, "conversation_gone")
+            if not grant.live and grant.ended_at is not None \
+                    and now - grant.ended_at > autonomy.SNAPSHOT_RETENTION_SECONDS:
+                del self._grants[grant_id]
+
+    def _end_grant(self, grant: autonomy.AutonomyGrant, state: str, reason: str) -> None:
+        """Move a live grant to a terminal state, once; it can never be used or extended again.
+
+        Synchronous: Stop relies on the state being set before anything else runs.
+        """
+        if not grant.live:
+            return
+        grant.state, grant.end_reason, grant.ended_at = state, reason, _now()
+        self._schedule_autonomy_audit(
+            "assistant.autonomy.end", grant.user, {
+                "grant_id": grant.id, "state": grant.state, "end_reason": grant.end_reason,
+                "plans_applied": grant.plans_applied, "lines_used": grant.lines_used, "nodes_snapshotted": 0,
+                "duration_s": int(grant.ended_at - grant.created_at),
+            }, lab=grant.lab_path,
+        )
+
+    def _live_grant(self, username: str) -> autonomy.AutonomyGrant | None:
+        for grant in self._grants.values():
+            self._expire(grant)
+            if grant.live and grant.user == username:
+                return grant
+        return None
+
+    def _conversation_grant(self, conversation: Conversation) -> autonomy.AutonomyGrant | None:
+        """The conversation's latest grant, live or ended."""
+        grants = [
+            grant for grant in self._grants.values()
+            if grant.conversation_id == conversation.id and grant.user == conversation.user
+        ]
+        for grant in grants:
+            self._expire(grant)
+        return max(grants, key=lambda grant: grant.created_at) if grants else None
+
+    def _user_grant(self, user: UserRead, grant_id: str) -> autonomy.AutonomyGrant:
+        self._purge()
+        grant = self._grants.get(grant_id)
+        if grant is None or grant.user != user.username:
+            raise AssistantRefusal(404, "not_found", "That Autonomous session is no longer available.")
+        return grant
+
+    def _turn_grant(self, user: UserRead, conversation_id: str | None, target: str | None) -> autonomy.AutonomyGrant:
+        """The live grant an autonomous turn runs under: the user's own, for this conversation and its lab."""
+        refusal = AssistantRefusal(
+            409, "autonomy_grant_required", "Turn on Autonomous mode for this conversation first.",
+        )
+        if not conversation_id:
+            raise refusal
+        grant = next(
+            (grant for grant in self._grants.values() if grant.conversation_id == conversation_id and grant.live), None,
+        )
+        conversation = self._conversations.get(conversation_id)
+        if (
+            grant is None or grant.user != user.username or conversation is None
+            or conversation.user != user.username or conversation.lab != grant.lab_path
+            or (target is not None and target != grant.lab_path)
+        ):
+            raise refusal
+        return grant
+
+    def _autonomy_stopped(self, turn: Turn) -> tuple[str, str] | None:
+        """Why an autonomous turn may dispatch no more calls: its grant was stopped (or is gone)."""
+        grant = self._grants.get(turn.grant_id) if turn.grant_id else None
+        if grant is None or grant.state == autonomy.GRANT_STOPPED:
+            return "autonomy_stopped", "Autonomous mode was stopped: nothing more is done in this answer."
+        return None
+
+    def _autonomy_halted(self, plan: Plan) -> bool:
+        """Whether an automatic apply of ``plan`` must not write: the user stopped its grant since it began.
+
+        Checked by each apply body right before its write, with no await in
+        between; an approval by the user (``applied_by == "user"``) is never held.
+        """
+        if plan.applied_by != "autonomy":
+            return False
+        grant = self._grants.get(plan.grant_id or "")
+        return grant is None or grant.state == autonomy.GRANT_STOPPED
+
+    async def _autonomy_refused(self, user: UserRead, plan: Plan) -> tuple[int, dict]:
+        plan.status = PLAN_PROPOSED
+        return await self._retryable_failure(
+            user, plan, 409, "autonomy_stopped", "Autonomous mode was stopped before this change was made; nothing "
+            "was changed.",
+        )
+
+    async def create_grant(
+        self, user: UserRead, *, lab: str, conversation_id: str | None = None, minutes: int | None = None,
+        max_plans: int | None = None, max_config_lines: int | None = None, confirm: bool = False,
+    ) -> dict:
+        """Turn Autonomous mode on for one conversation and its lab: only the user, only with ``confirm``.
+
+        One live grant per user; it ends at its expiry and is never extended.
+        """
+        self._require_configured()
+        settings = self._settings()
+        try:
+            if agent.MODE_AUTONOMOUS not in agent.allowed_modes(settings, user):
+                raise AssistantRefusal(403, "mode_not_allowed", "The autonomous mode is not available to you.")
+            if confirm is not True:
+                raise AssistantRefusal(
+                    422, "invalid_request", "Confirm that changes are applied without asking (confirm: true).",
+                )
+            caps = _autonomy_caps(settings)
+            minutes = caps["max_minutes"] if minutes is None else minutes
+            max_plans = caps["max_plans"] if max_plans is None else max_plans
+            max_config_lines = caps["max_config_lines"] if max_config_lines is None else max_config_lines
+            for value, low, high, what in (
+                (minutes, 1, caps["max_minutes"], "minutes"), (max_plans, 1, caps["max_plans"], "max_plans"),
+                (max_config_lines, 0, caps["max_config_lines"], "max_config_lines"),
+            ):
+                if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                    raise AssistantRefusal(422, "invalid_request", f"{what} must be between {low} and {high}.")
+            scoped = self._scoped_target(user, lab, None)
+            if scoped is None:
+                raise AssistantRefusal(422, "invalid_request", "Open a lab first.")
+            self._purge()
+            conversation = self._conversation(conversation_id, user.username, scoped) if conversation_id else None
+            if self._live_grant(user.username) is not None:
+                raise AssistantRefusal(409, "grant_active", "Stop the current Autonomous session first.")
+            data = await asyncio.to_thread(self._read_lab, scoped)
+            lab_id = str(data.get("id") or "")
+            if not lab_id:
+                raise AssistantRefusal(422, "invalid_request", "This lab has no identity, so it cannot be bound.")
+            # Checked again after the read: two requests at once still make one grant.
+            if self._live_grant(user.username) is not None:
+                raise AssistantRefusal(409, "grant_active", "Stop the current Autonomous session first.")
+            if conversation is not None and (conversation_id not in self._conversations or conversation.lab != scoped):
+                raise AssistantRefusal(404, "not_found", "That conversation is no longer available.")
+        except AssistantRefusal as exc:
+            self._schedule_autonomy_audit(
+                "assistant.autonomy.grant", user.username,
+                {"conversation_id": conversation_id, "reason": exc.reason}, outcome="denied",
+            )
+            raise
+        if conversation is None:
+            conversation = self._new_conversation(user.username, scoped, agent.MODE_AUTONOMOUS)
+        now = _now()
+        grant = autonomy.AutonomyGrant(
+            id=secrets.token_hex(16), user=user.username, conversation_id=conversation.id, lab_path=scoped,
+            lab_id=lab_id, created_at=now, expires_at=now + minutes * 60, duration_s=minutes * 60,
+            max_plans=max_plans, max_config_lines=max_config_lines,
+        )
+        self._grants[grant.id] = grant
+        self._schedule_autonomy_audit(
+            "assistant.autonomy.grant", user.username, {
+                "grant_id": grant.id, "conversation_id": conversation.id, "lab_id": lab_id,
+                "duration_s": grant.duration_s, "max_plans": max_plans, "max_config_lines": max_config_lines,
+            }, lab=scoped,
+        )
+        return {"grant": autonomy.grant_view(grant, now), "conversation_id": conversation.id}
+
+    def grant(self, user: UserRead, grant_id: str) -> dict:
+        return autonomy.grant_view(self._user_grant(user, grant_id), _now())
+
+    async def stop_grant(self, user: UserRead, grant_id: str) -> dict:
+        """Stop: the grant ends first, with no await before the running turn is cancelled. Safe to repeat."""
+        grant = self._user_grant(user, grant_id)
+        self._end_grant(grant, autonomy.GRANT_STOPPED, "stopped")
+        turn = self._turns.get(grant.turn_id) if grant.turn_id else None
+        if (
+            turn is not None and turn.user == user.username and turn.status == TURN_RUNNING
+            and turn.task is not None and not turn.task.done()
+        ):
+            turn.task.cancel()
+            await asyncio.wait({turn.task}, timeout=2.0)
+        return autonomy.grant_view(grant, _now())
+
+    def grant_summary(self, user: UserRead, grant_id: str) -> dict:
+        return autonomy.summary(self._user_grant(user, grant_id), self._plans, _now())
+
+    def _grant_live_reason(self, grant: autonomy.AutonomyGrant | None) -> str | None:
+        """Checks 3 to 5 of an automatic apply, without awaiting: the grant is active, not expired, and allowed."""
+        if grant is None:
+            return "grant_missing"
+        self._expire(grant)
+        if grant.state == autonomy.GRANT_STOPPED:
+            return "grant_stopped"
+        if grant.state == autonomy.GRANT_EXPIRED:
+            return "grant_expired"
+        if not grant.live:
+            return "grant_ended"
+        settings = self._settings()
+        if getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_ENABLED", False) is not True or not getattr(
+            settings, "LAB_ASSISTANT_TOOLS_ENABLED", True,
+        ):
+            return "autonomy_disabled"
+        return None
+
+    async def _fresh_user(self, username: str) -> UserRead | None:
+        """The account as it is now, or ``None`` when it is gone, outside its lifecycle, or cannot be read."""
+        from sqlalchemy import select
+
+        from app.models.user import User
+        from app.services import api_tokens
+
+        try:
+            async with self._db() as db:
+                row = (await db.execute(select(User).where(User.username == username))).scalars().first()
+                if row is None or not api_tokens._account_allows_tokens(row, int(time.time())):
+                    return None
+                return UserRead.model_validate(row)
+        except Exception:  # noqa: BLE001 — an account that cannot be read is treated as changed (fail closed)
+            logger.exception("lab assistant: account %s could not be read for an automatic apply", username)
+            return None
+
+    async def _autonomy_gate(
+        self, turn: Turn, plan: Plan, grant: autonomy.AutonomyGrant | None,
+    ) -> tuple[str | None, UserRead | None]:
+        """The checks before an automatic apply, in order; ``(reason, None)`` at the first that fails, else
+        ``(None, the account as it is now)``, which applies the plan."""
+        data = None
+        if plan.kind != KIND_BUILD:
+            try:
+                data = await asyncio.to_thread(self._read_lab, plan.target)
+            except AssistantRefusal:
+                data = None
+        # 1. Eligible: the plan's kind, and nothing that leaves the lab.
+        reason, attached = autonomy.eligibility(plan, data)
+        if attached:
+            plan.attaches_external = attached
+        if reason is not None:
+            return reason, None
+        # 2. The turn's own grant, for this conversation and user.
+        if (
+            grant is None or grant.id != turn.grant_id or grant.conversation_id != plan.conversation_id
+            or not (grant.user == plan.user == turn.user)
+        ):
+            return "grant_missing", None
+        # 3-5. Active, not expired, the setting on.
+        reason = self._grant_live_reason(grant)
+        if reason is not None:
+            return reason, None
+        # 6. The account as it is now: it still exists, may still sign in, and its role may still use the mode.
+        fresh = await self._fresh_user(grant.user)
+        if fresh is None:
+            return "account_changed", None
+        settings = self._settings()
+        review_roles = getattr(settings, "LAB_ASSISTANT_REVIEW_ROLES", []) or []
+        autonomous_roles = getattr(settings, "LAB_ASSISTANT_AUTONOMOUS_ROLES", []) or []
+        if fresh.role not in review_roles or fresh.role not in autonomous_roles:
+            return "role_not_allowed", None
+        # 7. The same lab: the grant's path, identity and the account's access to it.
+        if (
+            plan.target != grant.lab_path or plan.lab_id != grant.lab_id or turn.lab != grant.lab_path
+            or data is None or str(data.get("id") or "") != grant.lab_id
+        ):
+            return "lab_changed", None
+        try:
+            self._scoped_target(fresh, grant.lab_path, None)
+        except AssistantRefusal:
+            return "lab_changed", None
+        # 8. Console configuration needs console access now.
+        if plan.kind == KIND_CONSOLE_CONFIG and not agent.console_available(settings, grant.lab_path, fresh):
+            return "console_disabled", None
+        # 9. Budgets.
+        lines = len(plan.design.get("lines") or []) if plan.kind == KIND_CONSOLE_CONFIG else 0
+        if autonomy.budget_problem(grant, lines):
+            return "budget_exhausted", None
+        return None, fresh
+
+    def _autonomy_view(self, grant: autonomy.AutonomyGrant | None, reason: str | None = None,
+                       message: str | None = None) -> dict:
+        now = _now()
+        view: dict[str, Any] = {"active": bool(grant is not None and grant.live)}
+        if reason is not None:
+            view["reason"] = reason
+            view["message"] = message or autonomy.REASONS.get(reason, "This change waits for the user's approval.")
+        elif grant is not None and not grant.live:
+            view["reason"] = grant.end_reason
+            view["message"] = autonomy.REASONS.get(str(grant.end_reason), "Autonomous mode has ended.")
+        view["budget"] = autonomy.budget_left(grant, now) if grant is not None else {
+            "plans_left": 0, "lines_left": 0, "seconds_left": 0,
+        }
+        return view
+
+    def _autonomy_card(
+        self, grant: autonomy.AutonomyGrant | None, plan: Plan, reason: str, *, halt: bool, message: str | None = None,
+    ) -> dict:
+        """The plan stays an approval card: record why, audit it, and tell the loop whether to stop applying."""
+        plan.autonomy_reason = reason
+        if grant is not None:
+            grant.fallbacks.append({"plan_id": plan.id, "kind": plan.kind, "reason": reason})
+        self._schedule_autonomy_audit(
+            "assistant.autonomy.fallback", plan.user,
+            {"grant_id": grant.id if grant is not None else None, "plan_id": plan.id, "kind": plan.kind,
+             "reason": reason},
+            lab=plan.target if plan.kind in _EXISTING_LAB_KINDS else None,
+        )
+        text = message or autonomy.REASONS.get(reason, "This change waits for the user's approval.")
+        return {
+            "status": "awaiting_approval", "reason": reason, "message": text, "halt": halt, "result": None,
+            "autonomy": self._autonomy_view(grant, reason, text),
+        }
+
+    @staticmethod
+    def _autonomy_result(plan: Plan) -> dict | None:
+        """What the model is told an apply did: ids, counts and the server's own messages, never device text."""
+        result = plan.result if isinstance(plan.result, dict) else {}
+        if plan.status == PLAN_FAILED:
+            return {"reason": result.get("reason"), "message": model.clip(str(result.get("message") or ""), 300)}
+        if plan.status != PLAN_APPLIED:
+            return None
+        if plan.kind in (KIND_EDIT, KIND_LAYOUT):
+            return {"revision": result.get("revision"), "summary": (plan.preview or {}).get("summary")}
+        if plan.kind == KIND_LIFECYCLE:
+            return {"status": result.get("status"), "outcome": result.get("outcome"),
+                    "message": model.clip(str(result.get("message") or ""), 300)}
+        if plan.kind == KIND_LINK:
+            return {"status": result.get("status"), "revision": result.get("revision"),
+                    "message": model.clip(str(result.get("message") or ""), 300)}
+        return {"status": result.get("status")}
+
+    def _autonomy_outcome(self, plan: Plan, grant: autonomy.AutonomyGrant | None) -> dict:
+        status = {PLAN_APPLIED: "applied", PLAN_FAILED: "failed", PLAN_PROPOSED: "awaiting_approval"}.get(
+            plan.status, plan.status,
+        )
+        return {
+            "status": status, "reason": None, "message": None, "halt": False,
+            "result": self._autonomy_result(plan), "autonomy": self._autonomy_view(grant),
+        }
+
+    async def _autonomy_apply(
+        self, turn: Turn, plan: Plan, *, halted: tuple[str, str] | None = None, on_applying: Any = None,
+    ) -> dict:
+        """Apply a plan an autonomous turn just stored, as the user, when every check passes; else keep it a card.
+
+        Returns ``{status: applied|failed|awaiting_approval, reason, message,
+        halt, result, autonomy}``. Every check runs under the plan's lock right
+        before the same apply body an approval uses. A failed check (other than
+        the plan's kind) halts automatic changes for the rest of the turn; a
+        failure that ends the grant ends it for good.
+        """
+        grant = self._grants.get(turn.grant_id) if turn.grant_id else None
+        if grant is not None and grant.user == turn.user == plan.user and grant.conversation_id == plan.conversation_id:
+            plan.grant_id = grant.id
+            if plan.id not in grant.plan_ids:
+                grant.plan_ids.append(plan.id)
+        async with plan.lock:
+            if plan.status != PLAN_PROPOSED:
+                # Applied (or ended) by someone else first: nothing is applied twice.
+                return self._autonomy_outcome(plan, grant)
+            status_before, stale_before = plan.status, plan.stale
+            fresh: UserRead | None = None
+            if halted is not None:
+                reason = "halted"
+            else:
+                reason, fresh = await self._autonomy_gate(turn, plan, grant)
+                if reason is None:
+                    # Stop, expiry or the setting may have changed during the checks' awaits.
+                    reason = self._grant_live_reason(grant)
+            if reason is not None:
+                terminal = autonomy.TERMINAL_STATES.get(reason)
+                if terminal is not None and grant is not None:
+                    self._end_grant(grant, terminal, reason)
+                eligible_kind = reason in autonomy.CARD_REASONS
+                return self._autonomy_card(grant, plan, reason, halt=not eligible_kind)
+            assert grant is not None and fresh is not None
+            grant.plans_applied += 1
+            plan.applied_by, plan.grant_id, plan.autonomy_reason = "autonomy", grant.id, None
+            if on_applying is not None:
+                on_applying()
+            # Mirrors a session approval: no token, so the apply checks the user's own access.
+            request = SimpleNamespace(app=turn.app, state=SimpleNamespace(api_token=None), headers={}, client=None)
+            try:
+                async with self._db() as db:
+                    _status, body = await self._apply_unlocked(
+                        fresh, plan, request, db, False, plan.revision, plan.binding_version,
+                    )
+            except AssistantRefusal as exc:
+                body = {"reason": exc.reason, "message": exc.message}
+            finally:
+                if plan.status == PLAN_PROPOSED and not plan.recovery:
+                    # Nothing was changed: the reservation is given back.
+                    grant.plans_applied = max(0, grant.plans_applied - 1)
+            if plan.kind not in _TASK_KINDS:
+                self._track(plan, status_before, stale_before)
+            if plan.status == PLAN_PROPOSED:
+                # The apply's own checks refused it (stale, busy, stopped): an approval card from now on.
+                return self._autonomy_card(
+                    grant, plan, str(body.get("reason") or "apply_refused"), halt=True,
+                    message=str(body.get("message") or "") or None,
+                )
+            return self._autonomy_outcome(plan, grant)
+
+    def _schedule_autonomy_audit(
+        self, action: str, actor: str, detail: dict, *, outcome: str = "success", lab: str | None = None,
+    ) -> None:
+        """Record an Autonomous mode event in the background: ids and counts only, never text."""
+        task = asyncio.create_task(self._audit_autonomy(action, actor, detail, outcome, lab))
+        self._audit_tasks.add(task)
+        task.add_done_callback(self._audit_tasks.discard)
+
+    async def _audit_autonomy(self, action: str, actor: str, detail: dict, outcome: str, lab: str | None) -> None:
+        try:
+            await audit_service.record(
+                action, actor=actor, outcome=outcome, target_type="lab",
+                target_id="/" + lab if lab else None, lab_path="/" + lab if lab else None, detail=detail,
+            )
+        except Exception:  # noqa: BLE001 — the audit writer must never fail a turn or a Stop
+            logger.exception("lab assistant: %s audit write failed", action)
 
     # -- helpers -------------------------------------------------------------
 

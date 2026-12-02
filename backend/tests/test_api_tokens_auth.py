@@ -510,6 +510,11 @@ class TestRestAllowlist:
             ("GET", "/api/lab-assistant/status"),
             ("POST", "/api/lab-assistant/turns"),
             ("DELETE", "/api/lab-assistant/plans/some-id"),
+            # #563: an Autonomous grant is the signed-in user's own opt-in; no token creates, reads or stops one.
+            ("POST", "/api/lab-assistant/autonomy"),
+            ("GET", "/api/lab-assistant/autonomy/abc123"),
+            ("POST", "/api/lab-assistant/autonomy/abc123/stop"),
+            ("GET", "/api/lab-assistant/autonomy/abc123/summary"),
         ],
     )
     async def test_session_only_routes_refuse_even_a_full_administrator_token(self, http, engine, method, path):
