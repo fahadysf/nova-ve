@@ -67,14 +67,14 @@ A running node accepts a change to CPU, RAM or start delay, and it takes effect 
 
 The assistant is told how each request ended, so its next answer can build on it. It is told not to claim that a change was made before you approve it.
 
-### When a reply claims a request that does not exist
+### When a reply says a request exists
 
-A model can say it asked for a change without having done so. The approval card is the proof that a request exists; the check below is a best-effort reading of the reply's wording, so it can miss a claim and, rarely, flag a reply that is correct. The nova-ve server checks each full answer that the assistant gives with its tools, in Observe mode (proposals) as well as in Review mode, and adds a notice under the reply in two cases:
+Only an approval card means a change request (or, in Observe mode, a proposal) exists. A model can still write as if one was made. The server therefore adds a line under a reply when the reply mentions requests, proposals or approval and that answer created no request or proposal:
 
-- **The answer says it made a request, and it made none.** For example "I've requested the start of R1" or "it is awaiting your approval". The notice reads **No change request was created in this answer; nothing is waiting for approval.** While an earlier request of the conversation waits, only a claim of making a new request is flagged, the notice reads **No change request was created in this answer.**, and a reply that reports the status of the waiting request ("still pending your approval") gets no notice, unless it names a node that no waiting request touches. A sentence that recalls an earlier request ("earlier I requested…") is not a claim of a new one. Sentences that deny, ask or explain how requests work are left alone.
-- **The answer names a request ID that is not one of this conversation's requests.** The notice reads **This answer names a request ID that is not one of this conversation's requests.** An ID you typed yourself is not flagged. This check also runs on an answer that did make a request.
+- **No change request was created by this reply.** When requests from earlier answers still wait, it reads **No new change request was created by this reply. N earlier requests still wait for your approval.** The line is a fact about the answer, taken from the server's own records. It appears whenever a reply talks about requests or approval without having created one, so it can also appear on an explanation, a design answer or a status update. The card is the proof: a request that was made has an approval card under its step.
+- **This answer names a request ID that is not one of this conversation's requests.** This is a warning. It appears when a reply gives an ID after "plan" or "request" that this conversation never made and that you did not write yourself. Other IDs, such as operation or console run IDs, are not checked. It appears even on an answer that did create a request.
 
-The notice stays with the reply when you reopen the conversation, and the assistant never reads it back as its own words. Ask again, or check the activity timeline: a request that was made has an approval card under its step. Answers that stopped early, and answers from a model without tool calling, are not checked.
+The lines stay with the reply when you reopen the conversation, and the assistant never reads them back as its own words. Answers that stopped early, and answers from a model without tool calling, get no line.
 
 Your administrator chooses which roles may use Review. If your role may not, the panel shows the **Read-only** label instead of the selector.
 

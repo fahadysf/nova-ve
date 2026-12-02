@@ -490,11 +490,13 @@ describe('assistant tool activity', () => {
     expect(noticeFromEvent(null)).toBeNull();
   });
 
-  it('takes the appended notice off the reply text', () => {
-    const notice = { reason: 'unverified_claim', message: 'No change request was created in this answer; nothing is waiting for approval.' };
-    expect(replyText({ text: `Done.\n\n${notice.message}`, notice })).toBe('Done.');
-    expect(replyText({ text: 'Done.', notice })).toBe('Done.');
-    expect(replyText({ text: `Done.\n\n${notice.message}` })).toBe(`Done.\n\n${notice.message}`);
+  it('takes the appended lines off the reply text', () => {
+    const line = { reason: 'no_request_created', message: 'No change request was created by this reply.' };
+    const warning = { reason: 'unverified_claim', message: 'This answer names a request ID that is not one of this conversation\'s requests.' };
+    expect(replyText({ text: `Done.\n\n${line.message}`, notices: [line] })).toBe('Done.');
+    expect(replyText({ text: `Done.\n\n${line.message}\n\n${warning.message}`, notices: [line, warning] })).toBe('Done.');
+    expect(replyText({ text: 'Done.', notices: [line] })).toBe('Done.');
+    expect(replyText({ text: `Done.\n\n${line.message}` })).toBe(`Done.\n\n${line.message}`);
   });
 });
 

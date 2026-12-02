@@ -48,6 +48,8 @@
     readStoredConversation,
     refreshAssistantPlan,
     replyText,
+    NO_REQUEST_REASON,
+    REPLY_NOTICE_REASONS,
     startAssistantTurn,
     stepFromEvent,
     storeConversation,
@@ -344,8 +346,8 @@
       }
       case 'notice': {
         const notice = noticeFromEvent(data);
-        // A claim notice belongs to its reply: the message event carries it, so each reply shows its own.
-        if (notice && notice.reason !== 'unverified_claim' && !notices.some((entry) => entry.reason === notice.reason && entry.message === notice.message)) {
+        // Lines about a reply belong to it: the message event carries them, so each reply shows its own.
+        if (notice && !REPLY_NOTICE_REASONS.includes(notice.reason) && !notices.some((entry) => entry.reason === notice.reason && entry.message === notice.message)) {
           notices = [...notices, notice];
         }
         break;
@@ -767,12 +769,17 @@
           {#if message.role === 'user' && index === lastUserIndex && steps.length && !messages[index + 1]}
             <AssistantActivity {steps} turnRunning={running} plans={reviewPlans} {applyingIds} notes={reviewNotes} onPlanNote={onCardNote} onPlanUpdate={onCardUpdate} onPlanApplied={onCardApplied} {onApplyStart} {onApplyEnd} />
           {/if}
-          {#if message.notice}
-            <div role="status" class="mt-1 flex max-w-[92%] items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-100" data-testid="assistant-notice" data-reason={message.notice.reason}>
-              <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span class="min-w-0 break-words">{message.notice.message}</span>
-            </div>
-          {/if}
+          {#each message.notices ?? [] as notice (notice.reason + notice.message)}
+            {#if notice.reason === NO_REQUEST_REASON}
+              <!-- A plain fact about the reply, not a warning: small secondary text. -->
+              <p class="mt-1 max-w-[92%] text-[10px] text-gray-400" data-testid="assistant-claim-note" data-reason={notice.reason}>{notice.message}</p>
+            {:else}
+              <div role="status" class="mt-1 flex max-w-[92%] items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-100" data-testid="assistant-notice" data-reason={notice.reason}>
+                <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span class="min-w-0 break-words">{notice.message}</span>
+              </div>
+            {/if}
+          {/each}
           {#if message.design_error}
             <div role="note" class="mt-1 max-w-[92%] rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-100" data-testid="assistant-design-error">
               <span class="font-medium">The proposed design was not valid:</span>

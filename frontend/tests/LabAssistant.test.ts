@@ -697,69 +697,100 @@ describe('LabAssistant tool activity', () => {
     expect(notices[0]).toHaveAttribute('data-reason', 'tools_unsupported');
   });
 
-  it('shows the unverified-claim notice apart from the reply, once', async () => {
+  it('shows the no-request line as plain secondary text apart from the reply, once', async () => {
     renderPanel();
     await send();
-    const message = 'No change request was created in this answer; nothing is waiting for approval.';
-    const notice = { reason: 'unverified_claim', message };
+    const line = 'No change request was created by this reply.';
+    const notice = { reason: 'no_request_created', message: line };
     await emit('notice', notice);
-    await emit('message', { message: { id: 'm9', role: 'assistant', text: `Plan abc is awaiting your approval.\n\n${message}`, at: null, notice } });
+    await emit('message', { message: { id: 'm9', role: 'assistant', text: `I requested it.\n\n${line}`, at: null, notices: [notice] } });
     await emit('done', { status: 'succeeded' });
-    const notices = screen.getAllByTestId('assistant-notice');
-    expect(notices).toHaveLength(1);
-    expect(notices[0]).toHaveAttribute('data-reason', 'unverified_claim');
-    expect(notices[0]).toHaveTextContent(message);
+    const note = screen.getByTestId('assistant-claim-note');
+    expect(note).toHaveTextContent(line);
+    expect(note).toHaveAttribute('data-reason', 'no_request_created');
+    // No warning look: no alert box, no warning colour, no icon.
+    expect(screen.queryByTestId('assistant-notice')).toBeNull();
+    expect(note.className).toContain('text-gray-400');
+    expect(note.className).not.toMatch(/amber|red|border/);
+    expect(note.querySelector('svg')).toBeNull();
     const reply = screen.getAllByTestId('assistant-message').find((entry) => entry.getAttribute('data-role') === 'assistant');
-    expect(reply).toHaveTextContent('Plan abc is awaiting your approval.');
-    // The reply bubble carries the model's words only: the notice shows once, as the box under it.
-    expect(reply?.textContent?.split(message).length).toBe(2);
-    expect(screen.getByTestId('assistant-log').textContent?.split(message).length).toBe(2);
+    expect(reply).toHaveTextContent('I requested it.');
+    // The bubble carries the model's words only: the line shows once, under it.
+    expect(screen.getByTestId('assistant-log').textContent?.split(line).length).toBe(2);
   });
 
-  it('keeps each reply\'s own notice across turns', async () => {
+  it('shows the unknown-id warning in the warning style, after the plain line', async () => {
     renderPanel();
     await send();
-    const first = 'No change request was created in this answer; nothing is waiting for approval.';
-    const second = 'No change request was created in this answer.';
+    const line = 'No change request was created by this reply.';
+    const warning = "This answer names a request ID that is not one of this conversation's requests.";
     await emit('message', {
-      message: { id: 'a1', role: 'assistant', text: `I requested it.\n\n${first}`, at: null, notice: { reason: 'unverified_claim', message: first } }
+      message: {
+        id: 'm9', role: 'assistant', text: `Plan abc is awaiting approval.\n\n${line}\n\n${warning}`, at: null,
+        notices: [{ reason: 'no_request_created', message: line }, { reason: 'unverified_claim', message: warning }]
+      }
+    });
+    const alert = screen.getByTestId('assistant-notice');
+    expect(alert).toHaveAttribute('data-reason', 'unverified_claim');
+    expect(alert).toHaveTextContent(warning);
+    expect(alert.className).toContain('amber');
+    expect(screen.getByTestId('assistant-claim-note')).toHaveTextContent(line);
+    const reply = screen.getAllByTestId('assistant-message').find((entry) => entry.getAttribute('data-role') === 'assistant');
+    expect(reply?.querySelector('.whitespace-pre-wrap')?.textContent).toBe('Plan abc is awaiting approval.');
+  });
+
+  it('keeps each reply\'s own line across turns', async () => {
+    renderPanel();
+    await send();
+    const first = 'No change request was created by this reply.';
+    const second = 'No new change request was created by this reply. 1 earlier request still waits for your approval.';
+    await emit('message', {
+      message: { id: 'a1', role: 'assistant', text: `I requested it.\n\n${first}`, at: null, notices: [{ reason: 'no_request_created', message: first }] }
     });
     await emit('done', { status: 'succeeded' });
     typeRequest('Again');
     startAssistantTurn.mockResolvedValue(turn({ id: 'cd'.repeat(16) }));
     await fireEvent.click(screen.getByTestId('assistant-send'));
-    await emit('notice', { reason: 'unverified_claim', message: second });
+    await emit('notice', { reason: 'no_request_created', message: second });
     await emit('message', {
-      message: { id: 'a2', role: 'assistant', text: `I created a change request.\n\n${second}`, at: null, notice: { reason: 'unverified_claim', message: second } }
+      message: { id: 'a2', role: 'assistant', text: `I created a change request.\n\n${second}`, at: null, notices: [{ reason: 'no_request_created', message: second }] }
     });
     await emit('done', { status: 'succeeded' });
-    const notices = screen.getAllByTestId('assistant-notice');
-    expect(notices.map((entry) => entry.textContent?.trim())).toEqual([first, second]);
-    const replies = screen.getAllByTestId('assistant-message').filter((entry) => entry.getAttribute('data-role') === 'assistant');
-    expect(replies[0]).toHaveTextContent(first);
-    expect(replies[1]).toHaveTextContent(second);
+    const notes = screen.getAllByTestId('assistant-claim-note');
+    expect(notes.map((entry) => entry.textContent?.trim())).toEqual([first, second]);
+    expect(screen.queryByTestId('assistant-notice')).toBeNull();
   });
 
-  it('shows a stored unverified-claim notice under the reply of a reloaded conversation', async () => {
-    const message = 'No change request was created in this answer; nothing is waiting for approval.';
+  it('escapes the text of a line instead of rendering it', async () => {
+    renderPanel();
+    await send();
+    const line = '<img src=x onerror=alert(1)>';
+    await emit('message', {
+      message: { id: 'a1', role: 'assistant', text: `Hi\n\n${line}`, at: null, notices: [{ reason: 'no_request_created', message: line }] }
+    });
+    const note = screen.getByTestId('assistant-claim-note');
+    expect(note.textContent).toBe(line);
+    expect(note.querySelector('img')).toBeNull();
+  });
+
+  it('shows stored lines under the reply of a reloaded conversation', async () => {
+    const line = 'No change request was created by this reply.';
     window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
     loadAssistantConversation.mockResolvedValue({
       id: CONVERSATION_ID, target: { kind: 'lab', path: '/' + LAB }, messages: [
         { id: 'm1', role: 'user', text: 'Start vyos-2', at: null },
         {
-          id: 'm2', role: 'assistant', text: `I requested it.\n\n${message}`, at: null,
-          notice: { reason: 'unverified_claim', message }
+          id: 'm2', role: 'assistant', text: `I requested it.\n\n${line}`, at: null,
+          notices: [{ reason: 'no_request_created', message: line }]
         }
       ],
       plan: null, active_turn_id: null, turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits
     });
     renderPanel();
     expect(await screen.findByText('I requested it.')).toBeTruthy();
-    const notices = screen.getAllByTestId('assistant-notice');
-    expect(notices).toHaveLength(1);
-    expect(notices[0]).toHaveAttribute('data-reason', 'unverified_claim');
-    expect(notices[0]).toHaveTextContent(message);
-    expect(screen.getByTestId('assistant-log').textContent?.split(message).length).toBe(2);
+    const note = screen.getByTestId('assistant-claim-note');
+    expect(note).toHaveTextContent(line);
+    expect(screen.getByTestId('assistant-log').textContent?.split(line).length).toBe(2);
   });
 
   it('keeps a visible Stop button while the turn runs and cancels through it', async () => {

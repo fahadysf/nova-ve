@@ -268,9 +268,9 @@ class Message:
     step_notes: list[str] | None = None
     # What happened to plans since the previous turn (#562), told to the model with this message.
     outcomes: list[str] | None = None
-    # A server-written notice about this reply (#581): ``{reason, message}``. It is shown after the
-    # text but kept out of it, so the model never reads it back as its own words.
-    notice: dict | None = None
+    # Server-written lines about this reply (#581), each ``{reason, message}``. They are shown after the
+    # text but kept out of it, so the model never reads them back as its own words.
+    notices: list[dict] | None = None
 
 
 @dataclass
@@ -1382,14 +1382,14 @@ class LabAssistantService:
 
     @staticmethod
     def _message_view(message: Message) -> dict:
-        text = message.text + ("\n\n" + message.notice["message"] if message.notice else "")
+        text = message.text + "".join("\n\n" + notice["message"] for notice in message.notices or [])
         view: dict[str, Any] = {"id": message.id, "role": message.role, "text": text, "at": _iso(message.at)}
         if message.design_error is not None:
             view["design_error"] = message.design_error
         if message.steps:
             view["steps"] = message.steps
-        if message.notice:
-            view["notice"] = message.notice
+        if message.notices:
+            view["notices"] = message.notices
         return view
 
     # -- status --------------------------------------------------------------
