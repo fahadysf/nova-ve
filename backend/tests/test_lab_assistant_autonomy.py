@@ -972,3 +972,66 @@ async def test_review_and_observe_plans_carry_the_new_fields_unset(client, revie
     response = await apply(client, plan["id"])
     assert response.status_code == 201
     assert (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]["applied_by"] == "user"
+
+
+# -- with the #581 claim check and the fallback reply -------------------------------------------------------------
+
+
+async def test_an_answer_that_auto_applied_a_plan_gets_no_claim_line(client, auto, labs):
+    _grant, conversation_id = await grant_on(client)
+    snapshot, events = await auto_turn(
+        client, auto, conversation_id, use(call("update_node", node_id=1, changes={"ram": 2048})),
+        say("I created a change request for R1's memory and it was applied."),
+    )
+    assert ram(labs) == 2048
+    reply = "I created a change request for R1's memory and it was applied."
+    # The same words from an answer that stored nothing would get the line.
+    assert agent.unverified_claim(reply, known_ids=set(), user_text="", stored=False) == (True, False)
+    reasons = [entry["data"]["reason"] for entry in event(events, "notice")]
+    assert agent.NO_REQUEST_REASON not in reasons and agent.UNKNOWN_ID_REASON not in reasons
+    message = (await client.get(f"{BASE}/conversations/{conversation_id}")).json()["data"]["messages"][-1]
+    assert "notices" not in message and agent.NO_REQUEST_NOTICE not in snapshot["reply"]
+
+
+async def test_auto_applied_plan_ids_are_known_to_the_claim_check(client, auto, labs):
+    _grant, conversation_id = await grant_on(client)
+    await auto_turn(client, auto, conversation_id, use(call("update_node", node_id=1, changes={"ram": 2048})), say("ok"))
+    plan_id = data_of(results(auto)[0])["plan_id"]
+    assert auto._plans[plan_id].applied_by == "autonomy"
+    # A later answer names the applied plan: it is one of this conversation's, so no warning.
+    _snapshot, events = await auto_turn(client, auto, conversation_id, say(f"Plan {plan_id} set R1 to 2048 MB."))
+    assert agent.UNKNOWN_ID_REASON not in [entry["data"]["reason"] for entry in event(events, "notice")]
+    # Still known once the plan itself is gone from memory.
+    del auto._plans[plan_id]
+    _snapshot, events = await auto_turn(client, auto, conversation_id, say(f"Plan {plan_id} set R1 to 2048 MB."))
+    assert agent.UNKNOWN_ID_REASON not in [entry["data"]["reason"] for entry in event(events, "notice")]
+    # An id nobody made is still flagged in this mode.
+    _snapshot, events = await auto_turn(client, auto, conversation_id, say(f"Plan {'9' * 32} set R1 to 2048 MB."))
+    assert agent.UNKNOWN_ID_REASON in [entry["data"]["reason"] for entry in event(events, "notice")]
+
+
+@pytest.mark.parametrize("calls,expected", [
+    ([call("update_node", node_id=1, changes={"ram": 2048})], "1 change was applied automatically. See the steps above."),
+    ([call("update_node", node_id=1, changes={"ram": 2048}), call("wipe_nodes", node_ids=[2])],
+     "1 change was applied automatically; 1 change waits for your approval. See the steps above."),
+    ([call("wipe_nodes", node_ids=[2]), call("remove_node", node_id=2)],
+     "2 changes wait for your approval. See the steps above."),
+])
+async def test_an_autonomous_answer_cut_short_says_what_was_applied(client, auto, labs, calls, expected):
+    _grant, conversation_id = await grant_on(client)
+    snapshot, _events = await auto_turn(client, auto, conversation_id, use(*calls), say(""), say(""), say(""))
+    assert snapshot["status"] == "failed" and snapshot["reason"] == "bad_output"
+    assert snapshot["reply"].endswith(expected)
+    assert "prepared changes for your approval" not in snapshot["reply"]
+    assert ("waiting for your approval" in snapshot["reply"]) is False
+
+
+async def test_the_account_of_an_autonomous_answer_comes_from_the_plans(client, auto, lifecycle):
+    _grant, conversation_id = await grant_on(client)
+    lifecycle.state["response"] = JSONResponse(status_code=400, content={
+        "code": 400, "status": "fail", "reason": "quota_exceeded", "message": "quota exceeded",
+    })
+    snapshot, _events = await auto_turn(
+        client, auto, conversation_id, use(call("start_nodes", node_ids=[2])), say(""), say(""), say(""),
+    )
+    assert snapshot["reply"].endswith("1 change failed. See the steps above.")

@@ -128,6 +128,10 @@ UNKNOWN_ID_REASON = "unverified_claim"
 UNKNOWN_ID_NOTICE = "This answer names a request ID that is not one of this conversation's requests."
 
 
+def _count(amount: int, noun: str) -> str:
+    return f"{amount} {noun}{'' if amount == 1 else 's'}"
+
+
 def no_request_notice(waiting: int) -> str:
     """The first line, with how many earlier requests still wait for approval (from server state, not from the reply)."""
     if not waiting:
@@ -1820,11 +1824,29 @@ class AgentLoop:
         text = f"I stopped early because {why}."
         if done:
             text += f" What I did: {done}."
-        if self.turn.plan_id:
+        if self.mode == MODE_AUTONOMOUS and self.turn.plan_ids:
+            text += " " + self._autonomy_account()
+        elif self.turn.plan_id:
             text += " A proposal is ready for you to review."
         elif self.turn.plan_ids:
             text += " Changes are waiting for your approval."
         return text
+
+    def _autonomy_account(self) -> str:
+        """What became of this autonomous turn's plans, from their status on the server (never from the reply)."""
+        from app.services.lab_assistant import PLAN_APPLIED, PLAN_FAILED, PLAN_PROPOSED
+
+        statuses = [plan.status for plan in (self.service._plans.get(plan_id) for plan_id in self.turn.plan_ids) if plan]
+        counts = [
+            (statuses.count(PLAN_APPLIED), "was applied automatically", "were applied automatically"),
+            (statuses.count(PLAN_FAILED), "failed", "failed"),
+            (statuses.count(PLAN_PROPOSED), "waits for your approval", "wait for your approval"),
+        ]
+        parts = [f"{_count(number, 'change')} {one if number == 1 else many}" for number, one, many in counts if number]
+        if not parts:
+            return "No change was made."
+        text = "; ".join(parts) + "."
+        return text[0].upper() + text[1:] + " See the steps above."
 
     def _notices(self, text: str) -> list[dict]:
         """The server's lines under a reply (#581), built from server state: what the turn stored, the plans and what the user wrote."""
@@ -1854,7 +1876,9 @@ class AgentLoop:
         if len(text) > MAX_REPLY_CHARS:
             text = text[:MAX_REPLY_CHARS].rstrip() + REPLY_TRUNCATED_NOTE
         if not text:
-            if turn.plan_id:
+            if self.mode == MODE_AUTONOMOUS and turn.plan_ids:
+                text = self._autonomy_account()
+            elif turn.plan_id:
                 text = "I drafted a proposal for you to review."
             elif turn.plan_ids:
                 text = "I prepared changes for your approval."
