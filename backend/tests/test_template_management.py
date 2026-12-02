@@ -681,3 +681,22 @@ cpulimit: 1
     assert "nova-ve/alpine-telnet:latest" in images_response["data"]
     assert images_response["data"]["nova-ve/alpine-telnet:latest"]["source"] == "docker"
     assert "postgres:16-alpine" not in images_response["data"]
+
+
+def test_builtin_fortinet_management_templates_default_to_vendor_minimum_ram(
+    monkeypatch, template_settings
+):
+    """FortiManager and FortiAnalyzer VMs need 8 GB per Fortinet sizing (#539)."""
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    definitions = {
+        template.key: template
+        for template in TemplateService()._load_templates()
+        if template.type == "qemu"
+    }
+
+    assert definitions["fortimanager"].ram == 8192
+    assert definitions["fortianalyzer"].ram == 8192
+    assert definitions["fortiadc"].ram == 4096
+    assert definitions["fortiweb"].ram == 4096
