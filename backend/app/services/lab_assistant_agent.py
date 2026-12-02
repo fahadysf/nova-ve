@@ -400,18 +400,19 @@ _TRIGGER = re.compile(
         r"\bi(?:'ve|\s+have)?\s+made\b[^.\n]{0,40}?\b" + _NOUN + r"\b",
         # The panel's own words. "confirm" and "card" count only in the forms the panel uses: a ping confirms,
         # a line card or a network card does not.
-        r"\b(?:please|just)\s+confirm\s+(?:it|this|that|the\s+(?:change|plan|request|proposal|edit|layout|stop|start|restart|wipe))\b",
+        r"\b(?:please|just)\s+confirm\s+(?:it|this|the\s+(?:change|plan|request|proposal|edit|layout|stop|start|restart|wipe))"
+        r"\s*(?:[.!,;]|$|\s+(?:in|on|below|above|from)\b)",
         r"\b(?:hit|click|press|tap)\s+[\"'\u201c*]*confirm\b",
         # The panel's own button labels: "Confirm and move the objects", "Confirm and create the lab",
         # "Confirm and save the changes", "Confirm removal and save changes".
-        r"\bconfirm\s+(?:and\s+(?:create|save|move)|removal\s+and\s+save)\b",
+        r"\bconfirm\s+(?:and\s+(?:create\s+the\s+lab|save\s+the\s+changes|move\s+the\s+objects)|removal\s+and\s+save\s+changes)\b",
         r"\b(?:for\s+you|ready|waiting\s+for\s+you)\s+to\s+confirm\b",
         r"\bconfirm\s+(?:(?:it|this|that|the\s+\w+)\s+(?:in|on|from)\s+the\s+(?:panel|card|timeline)|on\s+the\s+card)",
         r"\b(?:awaiting|pending|needs|for)\s+(?:your\s+)?confirmation\b",
         r"\b(?:approval|proposal|confirmation|request|change)\s+card\b",
         r"\b(?:on|in)\s+the\s+card\b",
         r"\bthe\s+card\s+(?:is\s+ready|below|above)\b",
-        r"\b(?:check|see|open|use|look\s+at)\s+the\s+card\b",
+        r"\b(?:check|see|open|use|look\s+at)\s+the\s+card\s*(?:[.!?,;]|$|\s+(?:below|above|in\s+the\s+panel)\b)",
         r"\bchange\s+requests?\b",
         r"\b(?:start|stop|restart|reboot|wipe|removal|deletion|rename)\s+requests?\b",
         r"\b" + _PLAN_NOUN + r"\b[^.\n]{0,40}?\b(?:ready|open)\b",
