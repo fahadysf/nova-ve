@@ -56,14 +56,15 @@ class ResourceQuotaService:
         if not owner:
             await db.rollback()
             raise ResourceQuotaError("The registered lab owner could not be resolved.")
-        result = await db.execute(
-            select(User).where(User.username == owner).options(load_only(User.cpu, User.ram))
-        )
-        owner_user = result.scalar_one_or_none()
+        # Plain columns, not an ORM row: the rollback below expires ORM state,
+        # and reading an expired attribute would lazy-load outside the
+        # async context (MissingGreenlet).
+        result = await db.execute(select(User.cpu, User.ram).where(User.username == owner))
+        limits = result.one_or_none()
         await db.rollback()
-        if owner_user is None:
+        if limits is None:
             raise ResourceQuotaError("The registered lab owner could not be resolved.")
-        return owner_user.cpu, owner_user.ram
+        return limits.cpu, limits.ram
 
     @asynccontextmanager
     async def admission(
