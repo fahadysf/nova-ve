@@ -60,13 +60,14 @@ EXISTING_TOOLS = {
 }
 
 #: The registry on origin/main before #562 (df4a916): scope, readonly, destructive, idempotent and the first
-#: 16 hex of the SHA-256 of the sorted, compact JSON input schema. Generated from that commit's definitions.
+#: 16 hex of the SHA-256 of the sorted, compact JSON input schema. Generated from that commit's definitions
+#: with the pydantic pinned in requirements.txt (schema output differs between pydantic releases).
 MAIN_REGISTRY = {
     "add_node": ("labs:write", False, False, True, "9fd746261231cda3"),
     "api_get": ("labs:read", True, False, True, "398bfcc80e215854"),
     "apply_console_config": ("console:config", False, True, True, "e0e2d74a6c03ef0d"),
-    "apply_lab_edit": ("labs:write", False, True, True, "421985308535db88"),
-    "build_lab": ("labs:write", False, False, True, "abd38b5f0a30ac54"),
+    "apply_lab_edit": ("labs:write", False, True, True, "089b014735c90177"),
+    "build_lab": ("labs:write", False, False, True, "03f696bd66b87a02"),
     "cancel_console_run": ("console:config", False, False, True, "f209ca2a4a9ec04d"),
     "cancel_lifecycle_operation": ("nodes:run", False, False, True, "a3a27726fa8e0491"),
     "capture_interface": ("console:config", True, False, False, "c12227c619e7d862"),
@@ -82,7 +83,7 @@ MAIN_REGISTRY = {
     "get_lab": ("labs:read", True, False, True, "a2185db5aaf7e658"),
     "get_lab_deletion_approval": ("labs:write", True, False, True, "910323892671134f"),
     "get_lab_events": ("labs:read", True, False, True, "4ee8cb7e6f37738e"),
-    "get_lifecycle_operation": ("labs:read", True, False, True, "af9137f099bcbbd7"),
+    "get_lifecycle_operation": ("labs:read", True, False, True, "e6082185101febe5"),
     "get_link_runtime": ("labs:read", True, False, True, "b94945bcba27cdad"),
     "get_node": ("labs:read", True, False, True, "35258d935e53366a"),
     "get_node_interfaces": ("labs:read", True, False, True, "35258d935e53366a"),
@@ -117,12 +118,12 @@ MAIN_REGISTRY = {
     "save_startup_config": ("console:config", False, True, True, "bf979949cd05d7dc"),
     "set_lab_instructions": ("labs:write", False, False, True, "b9bbb66bb82e7670"),
     "set_lab_layout": ("labs:write", False, True, True, "c5e83df07ab8a71b"),
-    "set_link_runtime": ("nodes:run", False, True, True, "26ec082de7c9716a"),
+    "set_link_runtime": ("nodes:run", False, True, True, "4b73bbc4a8ba14ae"),
     "start_nodes": ("nodes:run", False, False, True, "f772ed0f4fe54c74"),
     "stop_nodes": ("nodes:run", False, True, True, "f772ed0f4fe54c74"),
     "submit_lifecycle_operation": ("nodes:run", False, True, True, "23e645f6eb321511"),
-    "validate_lab_build": ("labs:write", True, False, True, "4f03f4a306bd866f"),
-    "validate_lab_edit": ("labs:write", True, False, True, "02990bdd85bb4fa8"),
+    "validate_lab_build": ("labs:write", True, False, True, "0c85348c09efa394"),
+    "validate_lab_edit": ("labs:write", True, False, True, "23d595be9420b3ad"),
     "wait_for_node": ("nodes:run", True, False, True, "1ced1c459bffb914"),
     "whoami": ("labs:read", True, False, True, "370fcb97a46fe7ac"),
     "wipe_nodes": ("nodes:run", False, True, True, "85e89add0c7dcfb1"),
