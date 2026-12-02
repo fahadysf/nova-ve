@@ -24,6 +24,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 import zlib
@@ -324,7 +325,9 @@ def test_signals_are_held_inside_the_blocked_section():
     previous = signal.signal(signal.SIGHUP, lambda signum, frame: seen.append(signum))
     try:
         with pvi._signals_blocked():
-            os.kill(os.getpid(), signal.SIGHUP)
+            # The mask is per thread: aim at this thread, as other tests in the
+            # suite can leave threads running that would accept a process signal.
+            signal.pthread_kill(threading.get_ident(), signal.SIGHUP)
             time.sleep(0.05)
             assert seen == []
         assert seen == [signal.SIGHUP]
