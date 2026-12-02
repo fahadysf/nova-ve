@@ -138,16 +138,17 @@ config:
     - '(?i)^end( .*)?$'
     # The boot image and configuration register: the node may not boot again.
     - '(?i)^((no|de[a-z]*) )?bo[a-z-]*( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?config-r[a-z-]*( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?config-[a-z-]*( .*)?$'
     # Free text up to a delimiter or `quit`, which would swallow the lines
-    # after it: banners (`ban` followed by a banner type is a banner;
-    # `bandwidth` stays allowed), macros, menus, certificates and key or
-    # certificate imports from the terminal.
-    - '(?i)^((no|de[a-z]*) )?bann[a-z]*( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?ban (mo|lo|ex|inc|sl|pr|co)[a-z-]*( .*)?$'
+    # after it: banners (`ban` with anything after it: write `bandwidth` in
+    # full),
+    # macros, menus, certificates (also `c <hex>` in a certificate chain) and
+    # key or certificate imports from the terminal.
+    - '(?i)^((no|de[a-z]*) )?ban(n(er?)?)?( .*)?$'
     - '(?i)^((no|de[a-z]*) )?macr[a-z]*( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?menu( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?men[a-z]*( .*)?$'
     - '(?i)^((no|de[a-z]*) )?cert[a-z]*( .*)?$'
+    - '(?i)^c(e(r(t[a-z]*)?)?)? [0-9a-f]+( .*)?$'
     - '(?i)^cr[a-z]* (pk[a-z]*|k[a-z]*) imp[a-z]*( .*)?$'
     # Interactive questions: key generation without a modulus, the config
     # key, and trustpoint authentication.
@@ -165,13 +166,17 @@ config:
     - '(?i)^((no|de[a-z]*) )?sh [a-z].*$'
     # Zeroizing removes the SSH and PKI keys.
     - '(?i)^cr[a-z]* k[a-z]* z[a-z]*( .*)?$'
+    # Copies off the device: configuration archives, the TFTP server, and any
+    # file transfer URL.
+    - '(?i)^((no|de[a-z]*) )?arc[a-z]*( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?tf[a-z-]*( .*)?$'
+    - '(?i)^.*\b(tftp|ftp|sftp|scp|rcp|https?):.*$'
   # Leave configuration mode after a failure (lines already typed stay).
   discard: [end]
-  # These replace the profile's errors for configuration steps: other `% `
-  # lines are information (`% Generating 1024 bit RSA keys`).
+  # These replace the profile's errors for configuration steps: every `% `
+  # line is an error, except these known information lines.
   errors:
-    - '(?m)^[ \t]*% ?(Invalid|Incomplete|Ambiguous|Unrecognized|Unknown|Bad|Error|Cannot|Can not|Not allowed|No such|Failed|Unable)\b.*$'
-    - '(?m)^[ \t]*% .* overlaps .*$'
+    - '(?m)^[ \t]*% (?!Generating |The key modulus |Key pair was generated|You already have RSA keys|Interface [^ ]+ IP address [^ ]+ removed due to enabling VRF ).*$'
   max_lines: 50
   max_line_chars: 240
 # A ping of 20 probes with a 5 second timeout takes 100 seconds. A run

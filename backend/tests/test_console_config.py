@@ -32,6 +32,7 @@ from app.services.console_profiles import (
 )
 from app.services.console_recording import lab_recordings_dir
 from app.services.ws_hub import ws_hub
+from app.services.node_runtime_service import NodeRuntimeService
 from tests.console_fakes import IOS_INVALID, FakeIol, FakeVyos
 from tests.test_console_snippets import LAB_ID, NODE_ID, until
 from tests.test_lab_console_commands import (  # noqa: F401 — fixtures used by name
@@ -69,7 +70,7 @@ def vyos():
         ("no shutdown", True),
         ("exit", True),
         ("bandwidth 1000", True),
-        ("ban 1000", True),
+        ("ban 1000", False),  # any `ban` abbreviation: write `bandwidth` in full
         ("line vty 0 4", True),
         ("crypto key generate rsa modulus 2048", True),
         ("username admin secret 0 Foo", True),
@@ -130,6 +131,28 @@ def vyos():
         ("shutdown", True),
         ("sh", True),
         ("no sh", True),
+        # Shorter abbreviations (security review).
+        ("ban #", False),
+        ("ban x", False),
+        ("men M title #", False),
+        ("c 01", False),
+        ("cer 01", False),
+        ("config- 0x2142", False),
+        ("arp 10.0.0.9 0000.1111.2222 arpa", True),
+        # Copies off the device.
+        ("archive", False),
+        ("arc path flash:x", False),
+        ("tftp-server flash:x.bin", False),
+        ("ip ftp username x", True),
+        ("logging host 10.0.0.9", True),
+        ("kron policy-list x", False),
+        ("ip http client source-interface Loopback0", True),
+        ("event x tftp://10.0.0.9/x", False),
+        ("snmp-server host 10.0.0.9 version 2c x", True),
+        ("description see https://example.test/x", False),
+        ("description tftp: x", False),
+        ("description scp:x", False),
+        ("description ftp://x", False),
     ],
 )
 def test_ios_config_lines(ios, line, allowed):
@@ -201,6 +224,28 @@ def test_ios_config_lines(ios, line, allowed):
         ('set interfaces ethernet eth1 description "a\tb"', False),
         ('set interfaces ethernet eth1 description "a b"', True),
         ("set interfaces   ethernet eth1  description 'x y'", True),
+        # Settings that run a program as root (security review).
+        ("set high-availability vrrp group G health-check script /config/x", False),
+        ("set high-availability vrrp group G transition-script master /config/x", False),
+        ('set interfaces openvpn vtun9 openvpn-option "--script-security 2"', False),
+        ('set interfaces openvpn vtun9 openvpn-option "--up /config/x"', False),
+        ("set load-balancing wan hook /config/x", False),
+        ("set service snmp script-extensions extension-name x script /config/x", False),
+        ("set service pppoe-server extended-scripts on-up /config/x", False),
+        ("set system sysctl parameter kernel.modprobe value /tmp/x", False),
+        ("set service salt-minion master 10.0.0.9", False),
+        ("set service https api keys id k key K", False),
+        ("set service ids ddos-protection alert-script /config/x", False),
+        ("set service https listen-address 10.0.0.1", True),
+        ("delete high-availability vrrp group G health-check", True),
+        # vbash removes quotes before the words reach VyOS.
+        ("delete system login 'user'", False),
+        ('delete system "login"', False),
+        ("set system 'task-scheduler'", False),
+        # Copies off the device.
+        ("set system config-management commit-archive location x", False),
+        ('set system config-management commit-archive location "scp://u@h/x"', False),
+        ('set service monitoring telegraf influxdb url "http://10.0.0.9"', False),
     ],
 )
 def test_vyos_config_lines(vyos, line, allowed):
@@ -462,7 +507,7 @@ async def test_ios_line_error_stops_discards_and_leaves_the_rest_unsent(config_e
     assert result.lines[2].output == ""
     assert result.discarded is True and result.saved is False and result.committed is None
     assert result.rolled_back is False  # IOS: the first line stays applied
-    assert "Line" not in (result.message or "") or "Invalid input" in result.message
+    assert "bad command" not in result.message and result.message.startswith("Line 2 reported an error")
     assert env.fake.submitted == ["terminal length 0", "configure terminal", "interface Ethernet0/1", "bad command",
                                   "end", "terminal length 24"]
     assert env.fake.mode == "privileged" and env.fake.terminal_length == 24 and env.fake.saved is None
@@ -502,7 +547,8 @@ async def test_vyos_commit_failure_discards(config_env):
 
     assert (result.status, result.reason) == ("failed", "commit_failed"), result
     assert statuses(result) == ["ok"]
-    assert (result.committed, result.saved, result.discarded, result.rolled_back) == (False, False, True, True)
+    # Parts of a failed commit may have been committed: unknown.
+    assert (result.committed, result.saved, result.discarded, result.rolled_back) == (False, False, True, None)
     assert "[[interfaces ethernet eth1]] failed" in result.message
     assert env.fake.submitted[-3:] == ["commit", "exit discard", "set terminal length 24"]
     assert env.fake.pending == [] and env.fake.committed == [] and env.fake.saved is None
@@ -922,18 +968,265 @@ async def test_a_definition_that_cannot_be_built_is_invalid_lines(config_env, mo
     assert (refused.value.reason, refused.value.code) == ("invalid_lines", 400)
     assert env.fake.received == []
 
+IOS_AMBIGUOUS = '% Ambiguous command:  "{line}"\r\n'
+
+
+class QuotingIol(FakeIol):
+    """Answers ``snmp-server c ...`` as real IOS does: quoting the line."""
+
+    async def answer(self, line, send):
+        if self.mode == "config" and line.startswith("snmp-server c "):
+            await send(IOS_AMBIGUOUS.format(line=line) + self.prompt())
+            return
+        await super().answer(line, send)
+
+
+class ScrollingIol(FakeIol):
+    """Echoes a long line as IOS does past the terminal width: ``$`` and the
+    line shifted, so the echo never matches the line."""
+
+    async def echo(self, char, send):
+        if len(self.typed) == 30:
+            await send("\x08" * 10 + "$" + self.typed[-19:])
+        await send(char)
+
+
+def _no_secret_anywhere(env, result, secret):
+    record = env.runner.get_run(lab_file=env.lab_file, lab_id=LAB_ID, run_id=result.run_id)
+    run_dir = cs.runs_root(env.lab_file, LAB_ID) / result.run_id
+    assert secret not in json.dumps(record)
+    assert secret not in (result.message or "")
+    assert all(secret not in path.read_text() for path in run_dir.iterdir() if path.is_file())
+    assert all(secret not in line.output for line in result.lines)
+    assert all(secret not in line.line for line in result.redacted().lines)
+
 
 @pytest.mark.asyncio
-async def test_a_run_still_ending_is_reported_pending(config_env, monkeypatch):
+async def test_device_output_quoting_a_line_is_scrubbed_everywhere(config_env):
+    env = await config_env(QuotingIol(setup=False, mode="privileged"))
+
+    result = await apply(env, ["snmp-server c Pub1ic-X9 RO", "interface Ethernet0/1"])
+
+    assert (result.status, result.reason) == ("failed", "line_error"), result
+    assert '% Ambiguous command:  "snmp-server [redacted]"' in result.lines[0].output
+    assert result.message == 'Line 1 reported an error: % Ambiguous command: "snmp-server [redacted]"'
+    _no_secret_anywhere(env, result, "Pub1ic-X9")
+    assert result.lines[0].line == "snmp-server c Pub1ic-X9 RO"  # the caller's own line
+    assert result.redacted().lines[0].line == "snmp-server [redacted]"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_garbled_echo_is_dropped_not_kept(config_env):
+    env = await config_env(ScrollingIol(setup=False, mode="privileged"))
+    line = "username ops privilege 15 sec 0 Hx7-lon$g-value-1234".replace("$", "S")
+
+    result = await apply(env, [line])
+
+    assert (result.status, result.reason) == ("applied", None), result
+    assert "Hx7-lonSg-value-1234" in env.fake.submitted[-3]
+    _no_secret_anywhere(env, result, "Hx7-lonSg-value-1234")
+    _no_secret_anywhere(env, result, "value-1234")
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_the_result_names_the_prompt_and_a_hostname_line_may_change_it(config_env):
     env = await config_env(FakeIol(setup=False, mode="privileged"))
-    get_run = cs.SnippetRunService.get_run
 
-    def running(self, **kwargs):
-        return {**get_run(self, **kwargs), "status": "running"}
+    result = await apply(env, ["hostname R9", "interface Ethernet0/1"])
 
-    monkeypatch.setattr(lcc._ConfigRunner, "get_run", running)
+    assert (result.status, result.reason, result.prompt) == ("applied", None, "Router#"), result
+    assert env.fake.hostname == "R9"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_another_devices_prompt_stops_the_run_and_types_nothing_more(config_env):
+    class Nested(FakeIol):
+        async def answer(self, line, send):
+            if self.mode == "config" and line == "jump":
+                self.hostname = "R2"
+                await send(self.prompt())
+                return
+            await super().answer(line, send)
+
+    env = await config_env(Nested(setup=False, mode="privileged"))
+
+    result = await apply(env, ["interface Ethernet0/1", "exit", "jump", "no shutdown"])
+
+    assert (result.status, result.reason, result.prompt) == ("failed", "prompt_changed", "Router#"), result
+    assert statuses(result) == ["ok", "ok", "error", "not_sent"]
+    assert result.discarded is False
+    assert env.fake.submitted[-1] == "jump"  # no discard, no paging restore on R2
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_vyos_commit_is_not_reported_rolled_back(config_env):
+    device = FakeVyos(banner=True)
+    device.commit_fails = True
+    env = await config_env(device, template="vyos", node_type="qemu")
+
+    result = await apply(env, ["set system host-name R1"])
+
+    assert (result.reason, result.committed, result.discarded, result.rolled_back) == (
+        "commit_failed", False, True, None,
+    )
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_headless_console_at_a_question_is_refused(config_env):
+    device = FakeIol(setup=False, mode="confirm")
+    env = await config_env(device)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await apply(env, ["interface Ethernet0/1"])
+
+    assert refused.value.reason == "console_needs_answer"
+    assert "Answer it in the console" in refused.value.message
+    assert device.mode == "confirm" and device.submitted == []
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_shared_console_at_a_question_is_refused_untouched(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+    session, viewer = await env.browser()
+    await viewer.type("configure terminal\r")
+    await viewer.wait_for("Router(config)#")
+    await viewer.type("no username bob\r")
+    await viewer.wait_for("[confirm]")
+    await asyncio.sleep(0.3)
+    received = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await apply(env, ["interface Ethernet0/1"])
+
+    assert refused.value.reason == "console_needs_answer"
+    assert env.fake.received == received and env.fake.mode == "confirm"
+
+
+@pytest.mark.asyncio
+async def test_a_failure_entering_configuration_mode(config_env):
+    class Locked(FakeIol):
+        async def answer(self, line, send):
+            if line == "configure terminal":
+                await send("% Configuration mode is locked by another session\r\n" + self.prompt())
+                return
+            await super().answer(line, send)
+
+    env = await config_env(Locked(setup=False, mode="privileged"))
 
     result = await apply(env, ["interface Ethernet0/1"])
 
-    assert (result.status, result.reason) == ("pending", None) and result.run_id
+    assert (result.status, result.reason, result.rolled_back) == ("failed", "config_enter_failed", None), result
+    assert statuses(result) == ["not_sent"]
+    assert env.fake.submitted[-1] == "terminal length 24" and env.fake.mode == "privileged"
     await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_console_that_closes_mid_run_stops_without_backing_out(config_env):
+    device = FakeIol(setup=False, mode="privileged")
+    device.pause["interface Ethernet0/2"] = 30
+    env = await config_env(device)
+    head = ws_hub.head_seq(EVENT_KEY)
+
+    task = asyncio.create_task(apply(env, ["interface Ethernet0/1", "interface Ethernet0/2", "no shutdown"]))
+    assert await until(lambda: "interface Ethernet0/2" in device.submitted, timeout=10)
+    (session,) = [item for item in env.recorder._sessions.values() if item.headless]
+    await session.close()
+    result = await task
+
+    assert (result.status, result.reason) == ("failed", "console_disconnected"), result
+    assert statuses(result) == ["ok", "unknown", "not_sent"]
+    assert "end" not in device.submitted
+    await released(head)
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_stops_mid_run_stops_without_backing_out(config_env, monkeypatch):
+    device = FakeIol(setup=False, mode="privileged")
+    device.pause["interface Ethernet0/2"] = 30
+    env = await config_env(device)
+
+    task = asyncio.create_task(apply(env, ["interface Ethernet0/1", "interface Ethernet0/2"]))
+    assert await until(lambda: "interface Ethernet0/2" in device.submitted, timeout=10)
+    monkeypatch.setattr(NodeRuntimeService, "runtime_generation", lambda self, lab_id, node_id: None)
+    result = await task
+
+    assert (result.status, result.reason) == ("failed", "node_stopped"), result
+    assert statuses(result) == ["ok", "unknown"]
+    assert "end" not in device.submitted and device.aborts == 0
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_second_cancel_stops_backing_out(config_env):
+    device = FakeIol(setup=False, mode="privileged")
+    device.ABORT_KEY = "\x00"  # the interrupt key does not stop the hung line
+    device.pause["interface Ethernet0/2"] = 30
+    env = await config_env(device)
+
+    task = asyncio.create_task(apply(env, ["interface Ethernet0/2"]))
+    assert await until(lambda: "interface Ethernet0/2" in device.submitted, timeout=10)
+    (run_id,) = list(env.runner._runs)
+    task.cancel()
+    assert await until(lambda: "\x1e" in device.received, timeout=10)  # backing out began
+    started = time.monotonic()
+    env.runner.cancel(lab_file=env.lab_file, lab_id=LAB_ID, run_id=run_id)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await env.settled()
+
+    assert time.monotonic() - started < 5
+    assert "end" not in device.submitted and "\x12" not in device.received
+    record = env.runner.get_run(lab_file=env.lab_file, lab_id=LAB_ID, run_id=run_id)
+    assert record["status"] == "cancelled" and record["unresolved_settings"] == ["paging"]
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_cleanup_budget_ends_the_run(config_env, monkeypatch):
+    device = FakeIol(setup=False, mode="privileged")
+    device.pause["interface Ethernet0/2"] = 30
+    env = await config_env(device)
+    monkeypatch.setattr(lcc._ConfigRunner, "cleanup_budget", property(lambda self: 0.3))
+
+    started = time.monotonic()
+    result = await apply(env, ["interface Ethernet0/2"])
+
+    assert (result.status, result.reason, result.discarded) == ("failed", "prompt_timeout", False), result
+    assert result.unresolved_settings == ("paging",)
+    assert time.monotonic() - started < 10
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_run_outliving_the_wait_is_reported_pending(config_env, monkeypatch):
+    device = FakeIol(setup=False, mode="privileged")
+    device.pause["interface Ethernet0/2"] = 1.0
+    env = await config_env(device)
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.3)
+    device.ABORT_KEY = "\x00"  # backing out then takes seconds
+    # The caller stops waiting at once, then gives the run a tenth of a second to end.
+    await_run = lcc.ConsoleCommandService._await_run
+
+    async def impatient(self, context, run_id, *, slack=0.0):
+        await asyncio.sleep(0.3)
+        await await_run(self, context, run_id, slack=-10_000)
+
+    monkeypatch.setattr(lcc.ConsoleCommandService, "_await_run", impatient)
+    monkeypatch.setattr(lcc, "CLOSE_TIMEOUT", 0.1)
+
+    result = await apply(env, ["interface Ethernet0/2"])
+
+    assert (result.status, result.via) == ("pending", "shared") and result.run_id, result
+    assert await until(lambda: not env.runner._runs, timeout=15)
+    record = env.runner.get_run(lab_file=env.lab_file, lab_id=LAB_ID, run_id=result.run_id)
+    assert record["status"] in ("cancelled", "failed", "succeeded")

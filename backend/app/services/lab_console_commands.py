@@ -229,6 +229,7 @@ _CODES = {
     "login_failed": 409,
     "privilege_required": 409,
     "unexpected_paging": 409,
+    "console_needs_answer": 409,
     "console_disconnected": 409,
     "console_unresponsive": 409,
 }
@@ -267,6 +268,10 @@ _MESSAGES = {
         "The console asks for an enable password and no enable secret is saved for this node."
     ),
     "unexpected_paging": "The console is paging output (--More--). Press q at the console, then try again.",
+    "console_needs_answer": (
+        "The console is waiting for an answer to a question ([confirm] or [yes/no]). Answer it in the console, "
+        "then try again."
+    ),
     "console_disconnected": "The console session closed while it was being prepared.",
     "console_unresponsive": "The console stopped accepting input.",
 }
@@ -357,7 +362,14 @@ class ConfigRunResult:
     ``rolled_back`` says whether the typed lines were undone: ``True`` when a
     profile that commits discarded uncommitted lines, ``False`` when lines
     stay applied (IOS applies each line as typed) or the discard failed,
-    ``None`` when nothing was typed, the run applied, or it is unknown.
+    ``None`` when nothing was typed, the run applied, or it is unknown (a
+    commit was sent and failed: parts of it may have been committed).
+    ``prompt`` is the device prompt the run started at: the lines went to the
+    device that showed it. A run stops (``prompt_changed``) when a later
+    prompt names another host than that one or a ``hostname`` line typed.
+
+    ``lines[].line`` holds the lines as sent; use :meth:`redacted` for
+    anything stored or shown later.
     """
 
     node_id: int
@@ -373,6 +385,28 @@ class ConfigRunResult:
     message: str | None = None
     unresolved_settings: tuple[str, ...] = ()
     refused: tuple[Mapping[str, Any], ...] = ()
+    prompt: str | None = None
+
+    def redacted(self) -> ConfigRunResult:
+        """This result with each line's text after its first word replaced by
+        ``[redacted]``: for anything stored or shown later."""
+        return dataclasses.replace(self, lines=tuple(
+            dataclasses.replace(line, line=_line_head(line.line)) for line in self.lines
+        ))
+
+
+def _line_head(line: str) -> str:
+    """``line``'s first word, with ``[redacted]`` for the rest."""
+    head, _space, tail = str(line).strip().partition(" ")
+    return f"{head} {console_profiles.REDACTED}" if tail.strip() else head
+
+
+def _prompt_host(prompt: str) -> str:
+    """The host a prompt names: ``R1`` of ``R1(config)#`` and of ``vyos@R1:~$``."""
+    line = prompt.strip()
+    if "@" in line:
+        line = line.split("@", 1)[1]
+    return re.split(r"[(:#$> ]", line, maxsplit=1)[0]
 
 
 def _redact_line(profile: Any, line: str) -> str:
@@ -605,8 +639,18 @@ class _ConfigRunner(_CommandRunner):
             step.index: _redact_line(profile, step.command) if item.phase == "line" else step.command
             for step, item in zip(definition.steps, self.layout, strict=True)
         }
+        # The text after each line's first word: replaced wherever device
+        # output repeats it (an IOS `% Ambiguous command: "<line>"`), on top
+        # of the profile's patterns. Longest first, so no part is left over.
+        self.tails = sorted({
+            tail.strip() for step, item in zip(definition.steps, self.layout, strict=True)
+            if item.phase == "line" for tail in [step.command.partition(" ")[2]] if tail.strip()
+        }, key=len, reverse=True)
         self.line_status: dict[int, str] = {}
         self.committed: bool | None = False if rules.commit else None
+        self.commit_sent = False
+        self.start_prompt: str | None = None
+        self.hosts: set[str] = set()
         self.saved: bool | None = False if "save" in self.last else None
         self.applied = False
         self.discarded: bool | None = None
@@ -698,16 +742,27 @@ class _ConfigRunner(_CommandRunner):
         await run.stream.wait_change(version, CLEANUP_KEY_WAIT)
         await super()._await_idle_prompt(run, timeout, what)
 
+    def _scrub(self, text: str) -> str:
+        """``text`` with every line's text after its first word replaced."""
+        for tail in self.tails:
+            text = text.replace(tail, console_profiles.REDACTED)
+        return text
+
     def _capture(self, run: Any, step: Any, response: str) -> str:
         try:
-            return super()._capture(run, step, response)
+            return self._scrub(super()._capture(run, step, response))
         except RunFailure as failure:
-            # IOS scrolls a line longer than the terminal sideways, so its
-            # echo cannot be cut off: keep the whole answer.
             if failure.reason != "echo_missing":
                 raise
-        body = response.strip("\n")
-        return body + "\n" if body else ""
+        # IOS scrolls a line longer than the terminal sideways (``$`` and
+        # backspaces), so its echo is not found: drop the first line, which is
+        # that garbled echo, and keep the answer after it.
+        body = response.strip("\n").partition("\n")[2].strip("\n")
+        return self._scrub(body) + "\n" if body else ""
+
+    def _finalize(self, run: Any, status: str, reason: str | None, message: str | None) -> None:
+        # A message may quote device output that repeats a line.
+        super()._finalize(run, status, reason, self._scrub(message) if message else message)
 
     def _persist(self, run: Any) -> None:
         # The plan lists the configuration lines: redacted as echoed at a
@@ -726,6 +781,10 @@ class _ConfigRunner(_CommandRunner):
         # restore keeps the engine's own check (_restore).
         self._matcher = run.matcher
         run.matcher = dataclasses.replace(run.matcher, errors=())
+        # The device the lines are meant for: the one at the prompt the run
+        # armed from.
+        self.start_prompt = (tail_line(run.session.console_tail) or "").strip() or None
+        self.hosts = {_prompt_host(self.start_prompt)} if self.start_prompt else set()
         limit = run.definition.limits.run_timeout
         run.deadline = run.started + max(limit - CLEANUP_RESERVE, limit / 2)
         status, reason, message = STATUS_FAILED, None, None
@@ -781,6 +840,7 @@ class _ConfigRunner(_CommandRunner):
         record["pending_capture"] = step.capture
         entry = self._dispatch(run, record["sent"], step.index)
         self.phase = item.phase
+        self.commit_sent = self.commit_sent or item.phase == "commit"
         try:
             if item.phase == "line":
                 # The recording gets the redacted line, the device the line.
@@ -802,6 +862,23 @@ class _ConfigRunner(_CommandRunner):
             self._unconfirmed(item)
             raise
         run.mode = expected
+        if item.phase == "line":
+            words = step.command.split()
+            self.hosts.update(
+                words[index + 1].strip("'\"") for index, word in enumerate(words[:-1])
+                if word.lower() in ("hostname", "host-name")
+            )
+        host = _prompt_host(self._current_line(run))
+        if self.hosts and host not in self.hosts:
+            entry["status"] = DISPATCH_FAILED
+            if item.phase == "line":
+                self.line_status[item.line] = LINE_ERROR
+                await self._keep_line(run, step, response)
+            self._persist(run)
+            raise RunFailure(
+                "prompt_changed",
+                f"{label}: the console now shows another device's prompt; nothing more was typed.",
+            )
         error = self._error_line(response, item.phase)
         entry["status"] = DISPATCH_FAILED if error else DISPATCH_DONE
         if item.phase == "line":
@@ -810,7 +887,9 @@ class _ConfigRunner(_CommandRunner):
         record["pending_capture"] = None
         self._persist(run)
         if error:
-            raise RunFailure(_CONFIG_ERRORS[item.phase], f"{label} reported an error: {_sanitize_line(error)}")
+            raise RunFailure(
+                _CONFIG_ERRORS[item.phase], f"{label} reported an error: {_sanitize_line(self._scrub(error))}",
+            )
         last = self.last.get(item.phase) == step.index
         if last and item.phase == "commit":
             self.committed = True
@@ -827,7 +906,10 @@ class _ConfigRunner(_CommandRunner):
     # -- backing out -----------------------------------------------------------
 
     async def _finish(self, run: Any, status: str, reason: str | None, message: str | None) -> None:
-        if (status != STATUS_SUCCEEDED and not run.finalized and run.record.get("sent")
+        if reason == "prompt_changed":
+            # Another device's console: nothing more is typed, not even discard.
+            self.discarded = False
+        elif (status != STATUS_SUCCEEDED and not run.finalized and run.record.get("sent")
                 and reason not in _NO_RECOVERY and run.session.ready):
             try:
                 await self._cleanup(run)
@@ -1207,7 +1289,9 @@ class _Prepare:
             if shared:
                 # Nothing is typed into the user's console to change its state:
                 # it would stay changed (privileged, signed in, past a dialog).
-                if kind is None or kind in ("config", _CONFIRM_MODE):
+                if kind == _CONFIRM_MODE:
+                    raise ConsoleCommandError("console_needs_answer")
+                if kind is None or kind == "config":
                     raise ConsoleCommandError("user_busy")
                 raise ConsoleCommandError("privilege_required", _SHARED_EXEC)
             if sends >= MAX_PREPARE_SENDS or loop.time() >= deadline:
@@ -1290,6 +1374,8 @@ class _Prepare:
                     )
                 if kind in ("login", "password"):
                     raise ConsoleCommandError("login_required")
+                if kind == _CONFIRM_MODE:
+                    raise ConsoleCommandError("console_needs_answer")
                 raise ConsoleCommandError("console_not_idle", f"The console is in {kind} mode.")
             flow, index, step = found
             if (flow, index) in sent:
@@ -1781,7 +1867,7 @@ class ConsoleCommandService:
             # Still backing out after the wait: report what is known so far.
             return ConfigRunResult(
                 node_id=context.node_id, status=CONFIG_PENDING, reason=None, lines=tuple(lines),
-                committed=runner.committed, saved=runner.saved, run_id=run_id, via=via,
+                committed=runner.committed, saved=runner.saved, run_id=run_id, via=via, prompt=runner.start_prompt,
                 message="The run is still ending. Read its record again by run id.",
             )
         succeeded = record.get("status") == STATUS_SUCCEEDED
@@ -1790,13 +1876,14 @@ class ConsoleCommandService:
         if typed and not runner.applied:
             if not context.profile.config.commit:
                 rolled_back = False  # each line took effect as it was typed
-            elif runner.committed is False:
+            elif runner.committed is False and not runner.commit_sent:
+                # A failed commit may have committed parts: unknown then.
                 rolled_back = runner.discarded is True
         return ConfigRunResult(
             node_id=context.node_id, status=CONFIG_APPLIED if runner.applied else CONFIG_FAILED,
             reason=None if succeeded else (record.get("reason") or "failed"), lines=tuple(lines),
             committed=runner.committed, saved=runner.saved, run_id=run_id, via=via, discarded=runner.discarded,
-            rolled_back=rolled_back, message=None if succeeded else record.get("message"),
+            rolled_back=rolled_back, message=None if succeeded else record.get("message"), prompt=runner.start_prompt,
             unresolved_settings=tuple(str(item) for item in record.get("unresolved_settings") or ()),
         )
 

@@ -104,7 +104,17 @@ config:
     - '^set service event-handler( .*)?$'
     - '^(set|delete) container( .*)?$'
     # Deleting the sign-in users locks the console out.
-    - '^delete system login( user [^ ]++)?$'
+    - '^delete system login( user( [^ ]++)?)?$'
+    # Settings that run a program as root: health-check, transition, alert
+    # and other scripts, hooks, OpenVPN options (`--up`, `--script-security`),
+    # PPPoE extended scripts, SNMP script extensions, kernel parameters
+    # (`kernel.modprobe`) and a Salt minion taking orders from a master.
+    - '^set (.* )?(script|scripts|[a-z-]+-scripts?|hook|hooks|openvpn-option|script-extensions|sysctl|salt-minion)( .*)?$'
+    # The HTTPS API takes configuration from anyone holding its key.
+    - '^set service https api( .*)?$'
+    # Copies off the device: the commit archive, and any URL.
+    - '^(set|delete|comment) (.* )?commit-archive( .*)?$'
+    - '^.*://.*$'
     # A word starting with `#` starts a shell comment that cuts the line.
     - '^[^#]* #.*$'
   forbidden_chars: '[$`\\;&|<>!*?~{}()\[\]]'

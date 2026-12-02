@@ -144,9 +144,9 @@ class _Console:
                     elif char == "\x12":
                         await self.redisplay(send)
                     elif char >= " ":
-                        self.typed += char
                         if self.mode not in self.SILENT_MODES:
-                            await send(char)
+                            await self.echo(char, send)
+                        self.typed += char
         except (ConnectionError, BrokenPipeError):
             pass
         finally:
@@ -189,6 +189,10 @@ class _Console:
 
     async def on_connect(self, send) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
+
+    async def echo(self, char, send) -> None:
+        """Echo one typed character (``typed`` holds the line before it)."""
+        await send(char)
 
     async def abort(self, send) -> None:
         """The abort key with no command running: nothing happens."""
@@ -240,6 +244,7 @@ class FakeIol(_Console):
         self.config_log = config_log
         self.config_lines: list[str] = []
         self.confirming = ""
+        self.hostname = "Router"
         self.saved: list[str] | None = None
         # A real IOL prints nothing for ^C at an idle prompt.
         self.silent_interrupt = silent_interrupt
@@ -256,7 +261,7 @@ class FakeIol(_Console):
             "odd": "Router(odd/mode)#", "confirm": "This removes all username related configuration. [confirm]",
             "remote_user": "Username: ", "remote_password": "Password: ", "remote_exec": "R2>",
             "remote_enable": "Password: ",
-        }.get(self.mode, "")
+        }.get(self.mode, "").replace("Router", self.hostname)
 
     async def on_connect(self, send) -> None:
         if self.mode == "setup":
@@ -338,6 +343,8 @@ class FakeIol(_Console):
                 self.mode = "confirm"
             elif line:
                 self.config_lines.append(line)
+                if line.startswith("hostname "):
+                    self.hostname = line.split()[1]
                 if line.startswith("interface "):
                     self.mode = "config-if"
                 elif line.startswith("ip dhcp pool "):

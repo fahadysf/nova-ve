@@ -928,7 +928,7 @@ def test_shipped_configuration_rules(ios, vyos):
     assert ios.flows.save == (FlowCommand("write memory", "ready"),)
     assert ios.config.allow is None and ios.config.commit == ()
     assert ios.config.discard == (FlowCommand("end", "ready"),)
-    assert ios.config.forbidden_chars == "[?]" and len(ios.config.errors) == 2
+    assert ios.config.forbidden_chars == "[?]" and len(ios.config.errors) == 1
     assert (ios.config.max_lines, ios.config.max_line_chars) == (50, 240)
     assert vyos.flows.config_enter == (FlowCommand("configure", "config"),)
     assert vyos.flows.config_exit == (FlowCommand("exit", "ready"),)
@@ -968,9 +968,12 @@ def test_ios_config_errors_match_errors_but_not_information(ios):
     failing = [
         "% Invalid input detected at '^' marker.", "% Incomplete command.", "% Ambiguous command:  \"in\"",
         "% 10.0.0.0 overlaps with Ethernet0/0", "% Bad mask /33 for address 10.0.0.1", "% Unrecognized command",
+        "% Duplicate sequence number", "% Command rejected: Bad VRF name",
     ]
     passing = [
         "% Generating 2048 bit RSA keys, keys will be non-exportable...",
+        "% The key modulus size is 2048 bits", "% Key pair was generated at: 10:00:00 UTC Dec 2 2026",
+        "% You already have RSA keys defined named R1.lab.",
         "% Interface Ethernet0/1 IP address 10.0.0.1 removed due to enabling VRF x",
         "%LINK-3-UPDOWN: Interface Ethernet0/1, changed state to up", "[OK]",
     ]

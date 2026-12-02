@@ -681,7 +681,8 @@ def _config_line(profile: ConsoleProfile, line: object) -> tuple[str | None, str
     Rules in order: one line of printable ASCII (control characters are
     always refused, whatever the profile says), at most ``max_line_chars``
     after normalising, no ``{{``/``}}`` (the engine's placeholders), no
-    character of ``forbidden_chars``, no ``deny`` match (deny beats allow),
+    character of ``forbidden_chars``, no ``deny`` match on the line or on the
+    line with its quotes removed (deny beats allow),
     and — when ``allow`` is set — an ``allow`` match.
     """
     rules = profile.config
@@ -707,7 +708,10 @@ def _config_line(profile: ConsoleProfile, line: object) -> tuple[str | None, str
         found = re.search(rules.forbidden_chars, normalized)
         if found is not None:
             return None, f"The line uses {found.group(0)!r}, a character this console would interpret."
-    if any(re.fullmatch(pattern, normalized) for pattern in rules.deny):
+    # A shell (vbash) removes quotes before the device sees the words, so
+    # `delete system login 'user'` is `delete system login user`.
+    unquoted = normalized.replace("'", "").replace('"', "")
+    if any(re.fullmatch(pattern, text) for pattern in rules.deny for text in {normalized, unquoted}):
         return None, "The console profile denies this line."
     if rules.allow is not None and not any(re.fullmatch(pattern, normalized) for pattern in rules.allow):
         return None, "The line matches none of the forms this console profile allows."
