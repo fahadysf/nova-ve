@@ -810,3 +810,41 @@ it('keeps paired name overrides and blocks submission if the selected pair disap
   await rerender({ catalog: fullCatalog });
   expect(screen.getByLabelText('Name · first')).toHaveValue('Custom guest');
 });
+
+it('sorts template dropdown options by display name regardless of catalog input order', async () => {
+  const base = makeTemplate();
+  const zebra: NodeCatalogTemplate = {
+    ...base,
+    key: 'a-zebra',
+    name: 'Zebra Router',
+    defaults: { ...base.defaults, template: 'a-zebra', image: 'img-z' },
+    images: [{ image: 'img-z' }],
+  };
+  const huawei: NodeCatalogTemplate = {
+    ...base,
+    key: 'z-huawei',
+    name: 'Huawei NE40E',
+    defaults: { ...base.defaults, template: 'z-huawei', image: 'img-h' },
+    images: [{ image: 'img-h' }],
+  };
+  const alpha: NodeCatalogTemplate = {
+    ...base,
+    key: 'm-alpha',
+    name: 'alpha Switch',
+    defaults: { ...base.defaults, template: 'm-alpha', image: 'img-a' },
+    images: [{ image: 'img-a' }],
+  };
+
+  render(NodeConfigModalHarness, {
+    props: { open: true, mode: 'create', catalog: makeCatalog(zebra, huawei, alpha) },
+  });
+  await tick();
+
+  const select = screen.getByLabelText('Template') as HTMLSelectElement;
+  expect([...select.options].map((option) => option.textContent?.trim())).toEqual([
+    'alpha Switch',
+    'Huawei NE40E',
+    'Zebra Router',
+  ]);
+  expect(select.value).toBe('qemu:m-alpha');
+});

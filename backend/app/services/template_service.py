@@ -1409,11 +1409,13 @@ class TemplateService:
 
     def list_templates(self, template_type: str) -> dict[str, dict[str, Any]]:
         template_type = self._normalize_type(template_type)
-        templates: dict[str, dict[str, Any]] = {}
-        for template in self._load_templates():
-            if template.type == template_type:
-                templates[template.key] = template.as_response()
-        return dict(sorted(templates.items()))
+        templates = [
+            template
+            for template in self._load_templates()
+            if template.type == template_type
+        ]
+        templates.sort(key=lambda t: (t.name.casefold(), t.key.casefold()))
+        return {template.key: template.as_response() for template in templates}
 
     def get_template(self, template_type: str, key: str) -> TemplateDefinition:
         template_type = self._normalize_type(template_type)
@@ -1835,6 +1837,7 @@ class TemplateService:
                     "invalid_reason": invalid_reason,
                 }
             )
+        result.sort(key=lambda entry: (entry["name"].casefold(), entry["key"].casefold()))
         return result
 
     def template_extras(self, template_type: str, template_key: str) -> dict[str, Any]:
@@ -2171,6 +2174,7 @@ class TemplateService:
                 if "interface_naming" not in payload and builtin_naming.get(type_key):
                     template.interface_naming = builtin_naming[type_key]
             templates.append(template)
+        templates.sort(key=lambda t: (t.type, t.name.casefold(), t.key.casefold()))
         return templates
 
     def _template_files_fingerprint(self) -> tuple:

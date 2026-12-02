@@ -430,3 +430,36 @@ def test_cached_templates_are_independent_copies(patched_split):
     second = TemplateService().get_template("qemu", "csr")
     assert second.capabilities.get("hotplug") != "mutated"
     assert second.raw["name"] == "CSR"
+
+
+def test_builtin_and_user_templates_sort_by_display_name(patched_split, monkeypatch):
+    """Builtin and user templates are interleaved in case-insensitive display-name order."""
+    settings = patched_split
+    (settings.TEMPLATES_DIR / "qemu").mkdir()
+    (settings.TEMPLATES_DIR / "qemu" / "zebra.yml").write_text(
+        "type: qemu\nname: Zebra Router\ncpu: 1\nram: 512\nethernet: 1\nconsole_type: telnet\nicon_type: router\ncpulimit: 1\n"
+    )
+    (settings.TEMPLATES_DIR / "qemu" / "alpha_key.yml").write_text(
+        "type: qemu\nname: Middle Router\ncpu: 1\nram: 512\nethernet: 1\nconsole_type: telnet\nicon_type: router\ncpulimit: 1\n"
+    )
+    (settings.USER_TEMPLATES_DIR / "qemu").mkdir()
+    (settings.USER_TEMPLATES_DIR / "qemu" / "z_user.yml").write_text(
+        "type: qemu\nname: alpha User Router\ncpu: 1\nram: 512\nethernet: 1\nconsole_type: telnet\nicon_type: router\ncpulimit: 1\n"
+    )
+    (settings.USER_TEMPLATES_DIR / "qemu" / "a_user.yml").write_text(
+        "type: qemu\nname: Huawei NE40E\ncpu: 1\nram: 512\nethernet: 1\nconsole_type: telnet\nicon_type: router\ncpulimit: 1\n"
+    )
+
+    service = TemplateService()
+    expected_order = ["alpha User Router", "Huawei NE40E", "Middle Router", "Zebra Router"]
+
+    listed = service.list_templates("qemu")
+    assert [entry["name"] for entry in listed.values()] == expected_order
+
+    catalog = service.build_node_catalog(discover_docker_images=False)
+    assert [entry["name"] for entry in catalog["templates"]] == expected_order
+
+    from app.services.image_library_service import ImageLibraryService
+    monkeypatch.setattr("app.services.image_library_service.get_settings", lambda: settings)
+    inventory = ImageLibraryService().inventory()
+    assert [entry["name"] for entry in inventory["templates"]] == expected_order
