@@ -21,7 +21,10 @@ import AssistantApprovalCard from '$lib/components/labs/AssistantApprovalCard.sv
 import AutonomyBanner from '$lib/components/labs/AutonomyBanner.svelte';
 import AutonomySummaryPanel from '$lib/components/labs/AutonomySummaryPanel.svelte';
 import LabAssistant from '$lib/components/labs/LabAssistant.svelte';
-import { conversationStorageKey } from '$lib/services/labAssistant';
+import AssistantActivity from '$lib/components/labs/AssistantActivity.svelte';
+import {
+  conversationStorageKey, describeAutonomyReason, isAutonomyHaltReason, stepFromEvent, type AssistantEventHandlers
+} from '$lib/services/labAssistant';
 import {
   GRANT_ID, LAB, REVIEW_PLAN_ID, autonomyStatus, autonomySummary, grant, nodeRemovePlan, reviewEditPlan, status, turn
 } from './labAssistantFixtures';
@@ -377,5 +380,108 @@ describe('Autonomous summary', () => {
     view.unmount();
     render(AutonomySummaryPanel, { props: { error: 'The summary is no longer available.' } });
     expect(screen.getByTestId('autonomy-summary-error')).toHaveTextContent('no longer available');
+  });
+});
+
+describe('Autonomous shapes from the server (#563 backend)', () => {
+  it.each([
+    ['busy', 'the lab was busy, so it was not applied automatically'],
+    ['plan_stale', 'the lab changed before it could be applied'],
+    ['autonomy_stopped', 'you stopped Autonomous mode before it was applied'],
+    ['halted', 'automatic changes stopped earlier in this answer'],
+    ['budget_exhausted', 'the change budget was used up'],
+    ['grant_stopped', 'you stopped Autonomous mode'],
+    ['role_not_allowed', 'your role may no longer use Autonomous mode'],
+    ['autonomy_disabled', 'an administrator turned Autonomous mode off']
+  ])('words an apply-time or halt reason: %s', (reason, text) => {
+    expect(describeAutonomyReason(reason)).toBe(`Needs your confirmation: ${text}`);
+    render(AssistantApprovalCard, { props: { plan: { ...nodeRemovePlan(), autonomy_reason: reason } as never } });
+    expect(screen.getByTestId('approval-autonomy-reason')).toHaveTextContent(text);
+  });
+
+  it('falls back to plain words for a reason it does not know, and to nothing without one', () => {
+    expect(describeAutonomyReason('something_new')).toBe('Needs your confirmation');
+    expect(describeAutonomyReason(null)).toBe('');
+  });
+
+  it('tells halt reasons from reasons about the kind of change', () => {
+    for (const reason of ['halted', 'budget_exhausted', 'busy', 'plan_stale', 'autonomy_stopped', 'lab_changed']) {
+      expect(isAutonomyHaltReason(reason)).toBe(true);
+    }
+    for (const reason of ['wipe', 'node_removal', 'other_lab', 'console_not_in_this_release', 'no_request_created']) {
+      expect(isAutonomyHaltReason(reason)).toBe(false);
+    }
+  });
+
+  it('keeps a step’s applied_by and badges it even without the plan at hand', () => {
+    const step = stepFromEvent({ step: {
+      id: 's1', tool: 'propose_lab_edit', label: 'Change the lab: applied', status: 'ok', summary: 'Applied automatically',
+      plan_id: 'a'.repeat(32), plan_kind: 'edit', applied_by: 'autonomy'
+    } });
+    expect(step?.applied_by).toBe('autonomy');
+    expect(stepFromEvent({ step: { id: 's2', label: 'x', status: 'ok', applied_by: 'someone' } })?.applied_by).toBeUndefined();
+    render(AssistantActivity, { props: { steps: [step!], plans: {} } });
+    expect(screen.getByTestId('assistant-step-auto')).toHaveTextContent('applied automatically');
+  });
+
+  it('shows an empty attaches_external on any kind without a reason line', () => {
+    render(AssistantApprovalCard, { props: { plan: { ...nodeRemovePlan(), attaches_external: [], autonomy_reason: null } as never } });
+    expect(screen.queryByTestId('approval-autonomy-reason')).toBeNull();
+  });
+
+  it('shows the applying outcome, a renamed network and a failure’s own reason in the summary', () => {
+    render(AutonomySummaryPanel, { props: { summary: autonomySummary({
+      plans: [
+        { plan_id: 'p3', kind: 'lifecycle', summary: 'start R2', applied_by: 'autonomy', outcome: 'applying', reason: null, at: 1 },
+        { plan_id: 'p4', kind: 'lifecycle', summary: 'start R4', applied_by: 'autonomy', outcome: 'failed', reason: 'quota_exceeded', at: 2 }
+      ],
+      topology: [
+        { change: 'network_renamed', subject: 'Core LAN', before: 'LAN', after: 'Core LAN', plan_id: 'p1', revert_hint: 'Rename Core LAN back to LAN' }
+      ]
+    }) } });
+    const plans = screen.getByTestId('autonomy-summary-plans');
+    expect(plans).toHaveTextContent('Being applied');
+    expect(plans).toHaveTextContent('Failed: quota exceeded');
+    expect(plans).not.toHaveTextContent('Needs your confirmation');
+    expect(screen.getByTestId('autonomy-summary-topology')).toHaveTextContent('network renamed: Core LAN');
+  });
+
+  it('shows the halt notice and reads the grant again', async () => {
+    let stream: AssistantEventHandlers | null = null;
+    subscribeAssistantTurn.mockImplementation((_id: string, handlers: AssistantEventHandlers) => {
+      stream = handlers;
+      return () => {};
+    });
+    renderPanel();
+    await turnOn();
+    await fireEvent.input(screen.getByTestId('assistant-input'), { target: { value: 'add a router' } });
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(stream).not.toBeNull());
+    loadAutonomyGrant.mockClear();
+    loadAutonomyGrant.mockResolvedValue(grant({ state: 'exhausted', end_reason: 'budget_exhausted' }));
+    await act(() => stream!.onEvent({ id: 5, event: 'notice', data: {
+      reason: 'budget_exhausted', message: 'The change budget of this Autonomous session is used up.'
+    } }));
+    const notice = await screen.findByText('The change budget of this Autonomous session is used up.');
+    expect(notice.closest('[data-testid="assistant-notice"]')).toHaveAttribute('data-reason', 'budget_exhausted');
+    await waitFor(() => expect(loadAutonomyGrant).toHaveBeenCalledWith(GRANT_ID));
+    expect(await screen.findByTestId('autonomy-ended-reason')).toHaveTextContent('change budget was used up');
+  });
+
+  it('keeps an automatically applied proposal out of the proposal section', async () => {
+    let stream: AssistantEventHandlers | null = null;
+    subscribeAssistantTurn.mockImplementation((_id: string, handlers: AssistantEventHandlers) => {
+      stream = handlers;
+      return () => {};
+    });
+    const onPlan = vi.fn();
+    renderPanel({ onPlan });
+    await turnOn();
+    await fireEvent.input(screen.getByTestId('assistant-input'), { target: { value: 'rename R1' } });
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(stream).not.toBeNull());
+    const applied = { ...reviewEditPlan(), review: false, status: 'applied', applied_by: 'autonomy' };
+    await act(() => stream!.onEvent({ id: 6, event: 'plan', data: { plan: applied } }));
+    expect(onPlan).not.toHaveBeenCalledWith(expect.objectContaining({ id: applied.id }));
   });
 });

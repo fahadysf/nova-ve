@@ -16,6 +16,7 @@
 
   const OUTCOME_TEXT: Record<string, string> = {
     applied: 'Applied',
+    applying: 'Being applied',
     failed: 'Failed',
     stale: 'Stale',
     awaiting_approval: 'Awaiting your approval',
@@ -59,7 +60,9 @@
               <span class="ml-1 text-[10px] text-amber-200">applied automatically</span>
             {/if}
             {#if entry.reason}
-              <span class="block break-words text-[10px] text-gray-400">{describeAutonomyReason(entry.reason)}</span>
+              <span class="block break-words text-[10px] text-gray-400" data-testid="autonomy-summary-reason">
+                {entry.outcome === 'failed' ? `Failed: ${entry.reason.replace(/_/g, ' ')}` : describeAutonomyReason(entry.reason)}
+              </span>
             {/if}
           </li>
         {/each}
@@ -73,8 +76,8 @@
       <ul class="mt-0.5 space-y-1" data-testid="autonomy-summary-topology">
         {#each summary.topology as change, index (index)}
           <li class="rounded border border-gray-800 px-1.5 py-1">
-            <span class="font-medium">{change.change.replace(/_/g, ' ')}</span>
-            <span class="break-words">: {change.subject}</span>
+            <span class="font-medium">{change.change.replace(/_/g, ' ')}:</span>
+            <span class="break-words">{change.subject}</span>
             {#if change.before !== null && change.before !== undefined || change.after !== null && change.after !== undefined}
               <span class="block break-words font-mono text-[10px] text-gray-300">{show(change.before)} → {show(change.after)}</span>
             {/if}

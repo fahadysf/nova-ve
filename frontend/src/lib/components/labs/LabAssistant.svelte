@@ -50,6 +50,7 @@
     loadAssistantTurn,
     loadLabAssistantStatus,
     noticeFromEvent,
+    isAutonomyHaltReason,
     planIsApplicable,
     planSecondsLeft,
     readStoredConversation,
@@ -497,7 +498,8 @@
         // A request for approval is decided under its step; only a proposal takes the plan section.
         // A plan event is the plan as created (the server replays them to a panel that reopens):
         // it must not undo what happened to the plan since.
-        if (isReviewPlan(stored)) {
+        // A proposal Autonomous mode already applied is a step's outcome, not a plan to review (#563).
+        if (isReviewPlan(stored) || stored.applied_by === 'autonomy') {
           if (!reviewPlans[stored.id]) keepReviewPlan(stored);
           if (grantLive) void syncGrant();
         } else {
@@ -528,6 +530,8 @@
         if (notice && !REPLY_NOTICE_REASONS.includes(notice.reason) && !notices.some((entry) => entry.reason === notice.reason && entry.message === notice.message)) {
           notices = [...notices, notice];
         }
+        // Autonomous mode stopped applying changes in this answer (#563): the session may have ended.
+        if (notice && grantLive && isAutonomyHaltReason(notice.reason)) void syncGrant();
         break;
       }
       case 'usage':

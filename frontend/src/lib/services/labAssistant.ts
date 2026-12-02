@@ -97,6 +97,8 @@ export type AssistantStep = {
   /** The plan this step stored (a proposal or a request awaiting approval). */
   plan_id?: string | null;
   plan_kind?: AssistantPlanKind | null;
+  /** Autonomous mode (#563): the server applied this step's plan without asking. */
+  applied_by?: 'autonomy' | null;
 };
 
 /** Something the user should know about how this answer is produced. */
@@ -368,7 +370,7 @@ interface AssistantPlanBase {
   applied_by?: 'autonomy' | 'user' | null;
   /** Why an Autonomous turn left this plan as a card for the user. */
   autonomy_reason?: string | null;
-  /** External networks the plan attaches to (edit, link and lifecycle plans). */
+  /** External networks applying the plan would connect the lab to; empty when none (every kind). */
   attaches_external?: { network_id: number | string; name: string; type: string }[];
   destructive?: boolean;
   /** Applying needs `{"confirm": true}`: the plan deletes data. */
@@ -678,7 +680,7 @@ export type AutonomySummaryPlan = {
   kind: string;
   summary: string;
   applied_by: 'autonomy' | 'user' | null;
-  outcome: 'applied' | 'failed' | 'stale' | 'awaiting_approval' | 'discarded' | 'expired';
+  outcome: 'applied' | 'applying' | 'failed' | 'stale' | 'awaiting_approval' | 'discarded' | 'expired';
   reason: string | null;
   at: number | string | null;
 };
@@ -1019,7 +1021,8 @@ export function stepFromEvent(data: unknown): AssistantStep | null {
       : null,
     ...(typeof step.plan_id === 'string' && step.plan_id
       ? { plan_id: step.plan_id, plan_kind: (step.plan_kind as AssistantPlanKind | undefined) ?? null }
-      : {})
+      : {}),
+    ...(step.applied_by === 'autonomy' ? { applied_by: 'autonomy' as const } : {})
   };
 }
 
@@ -1569,30 +1572,50 @@ export function describeApplyError(error: unknown): string {
 // Autonomous mode (#563)
 // ---------------------------------------------------------------------------
 
+/**
+ * Why a plan stayed a card, after "Needs your confirmation: ". The kind of change (removal, wipe, external
+ * network, new lab, console), a check before the automatic apply that failed, or the apply's own refusal.
+ */
+export const AUTONOMY_REASON_TEXT: Record<string, string> = {
+  node_removal: 'removes a node',
+  wipe: 'wipes disks',
+  other_lab: 'creates a new lab',
+  console_not_in_this_release: 'console configuration is not applied automatically in this release',
+  not_eligible: 'this kind of change is not applied automatically',
+  lab_changed: 'the lab changed since Autonomous mode was turned on',
+  grant_expired: 'Autonomous mode has ended',
+  grant_ended: 'Autonomous mode has ended',
+  grant_missing: 'Autonomous mode has ended',
+  grant_stopped: 'you stopped Autonomous mode',
+  autonomy_stopped: 'you stopped Autonomous mode before it was applied',
+  autonomy_disabled: 'an administrator turned Autonomous mode off',
+  account_changed: 'your account changed',
+  role_not_allowed: 'your role may no longer use Autonomous mode',
+  console_disabled: 'console access is off for the assistant',
+  budget_exhausted: 'the change budget was used up',
+  halted: 'automatic changes stopped earlier in this answer',
+  busy: 'the lab was busy, so it was not applied automatically',
+  plan_stale: 'the lab changed before it could be applied'
+};
+
 /** Why a plan stayed a card, in the words the card shows. */
 export function describeAutonomyReason(
   reason: string | null | undefined,
   external: { name: string }[] = []
 ): string {
-  const names = external.map((net) => net.name).filter(Boolean).join(', ');
-  switch (reason) {
-    case 'node_removal':
-      return 'Needs your confirmation: removes a node';
-    case 'wipe':
-      return 'Needs your confirmation: wipes disks';
-    case 'external_attach':
-      return `Needs your confirmation: connects to external network${names ? ` ${names}` : 's'}`;
-    case 'other_lab':
-      return 'Needs your confirmation: creates a new lab';
-    case 'console_not_in_this_release':
-      return 'Needs your confirmation: console configuration is not applied automatically in this release';
-    case 'lab_changed':
-      return 'Needs your confirmation: the lab changed since Autonomous mode was turned on';
-    case 'grant_expired':
-      return 'Needs your confirmation: Autonomous mode has ended';
-    default:
-      return reason ? 'Needs your confirmation' : '';
+  if (!reason) return '';
+  if (reason === 'external_attach') {
+    const names = external.map((net) => net.name).filter(Boolean).join(', ');
+    return `Needs your confirmation: connects to external network${names ? ` ${names}` : 's'}`;
   }
+  const text = AUTONOMY_REASON_TEXT[reason];
+  return text ? `Needs your confirmation: ${text}` : 'Needs your confirmation';
+}
+
+/** Halt notices of an autonomous answer: the grant may have ended, so the banner reads it again. */
+export function isAutonomyHaltReason(reason: string): boolean {
+  return reason in AUTONOMY_REASON_TEXT && reason !== 'node_removal' && reason !== 'wipe' &&
+    reason !== 'other_lab' && reason !== 'console_not_in_this_release' && reason !== 'not_eligible';
 }
 
 /** The mm:ss of a countdown from whole seconds (never negative). */
