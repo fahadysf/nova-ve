@@ -1152,6 +1152,15 @@ class _ConfigRunner(_CommandRunner):
                                             wanted=(PROMPT_MODE, config))
         else:
             mode = await self._settled_mode(run, RECOVERY_QUIET)
+            if keys and mode is not None and mode.startswith(console_profiles.SNAPSHOT_MODE_PREFIX):
+                # A snapshot step's own question (IOS `Destination filename [nova-….cfg]?`): typed text becomes
+                # the answer (`n` would name a file "n") and interrupt keys are ignored there, so the one way back
+                # is Enter, which only finishes the checkpoint file the run named. A question it asks next
+                # (overwrite? [confirm]) is declined below.
+                version = run.stream.version
+                await run.session.send_console(run.owner, "\r")
+                await run.stream.wait_change(version, max(min(CLEANUP_KEY_WAIT, run.deadline - loop.time()), 0.0))
+                mode = await self._settled_mode(run, CLEANUP_KEY_WAIT)
             if mode == _CONFIRM_MODE and keys:
                 # A question the failed line asked: answer no, so the console
                 # does not stay at it (`[yes/no]` takes a word, `[confirm]` a key).
@@ -1162,6 +1171,9 @@ class _ConfigRunner(_CommandRunner):
                 mode = await self._settled_mode(run, CLEANUP_KEY_WAIT)
             for key in (self.interrupt_key, self.redisplay_key or self.interrupt_key) if keys else ():
                 if mode in (PROMPT_MODE, config) or run.cancel_requested or not run.session.ready:
+                    break
+                if mode == _CONFIRM_MODE or (mode or "").startswith(console_profiles.SNAPSHOT_MODE_PREFIX):
+                    # Still at a question: an interrupt is ignored there and the next Enter would confirm it.
                     break
                 version = run.stream.version
                 await run.session.send_console(run.owner, key)

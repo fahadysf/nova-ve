@@ -613,14 +613,17 @@ class CheckpointIol(FakeIol):
 
     ``show running-config`` prints the host name and ``config_lines`` (with
     the header lines IOS adds and an ``enable secret``). ``copy
-    running-config unix:<f>`` asks ``Destination filename [<f>]?``; Enter
-    writes the file (``copy_fails``: ``%Error opening``), and a file that
-    exists asks ``Do you want to over write? [confirm]`` first (``n`` or the
-    abort key cancels; Enter or ``y`` overwrites, counted in ``overwrites``).
+    running-config unix:<f>`` asks ``Destination filename [<f>]?``. As on a
+    live IOL 15.7: Enter writes ``<f>``, and any text typed there becomes the
+    file name instead (``n`` writes a file named ``n``); ``^C`` and the abort
+    key are ignored. ``copy_fails`` answers ``%Error opening``. A file that
+    exists asks ``Do you want to over write? [confirm]``: ``n`` declines
+    (``%Error: copy aborted``), Enter or ``y`` overwrites (counted in
+    ``overwrites``), ``^C`` and the abort key are ignored.
     ``configure replace unix:<f> force`` puts the file's host name and lines
-    back and prints ``Rollback Done``; a missing file prints ``Could not open
-    file``, ``replace_aborts`` prints ``Rollback aborted after 5 passes``.
-    ``delete`` is never needed: files stay, as on a real device.
+    back and prints ``Rollback Done``; a missing file prints ``Error: Could
+    not open file unix:<f> for reading``; ``replace_aborts`` prints
+    ``Rollback aborted after 5 passes``. Files stay, as on a real device.
     """
 
     def __init__(self, **kwargs) -> None:
@@ -661,14 +664,19 @@ class CheckpointIol(FakeIol):
         return True
 
     async def abort(self, send) -> None:
-        if self.mode == "overwrite":
-            self.mode = "privileged"
-            await send("\r\n" + self.prompt())
-            return
+        if self.mode in ("copy_dest", "overwrite"):
+            return  # ignored at both questions
         await super().abort(send)
+
+    async def interrupt(self, send) -> None:
+        if self.mode in ("copy_dest", "overwrite"):
+            return  # ^C is ignored at both questions
+        await super().interrupt(send)
 
     async def answer(self, line: str, send) -> None:
         if self.mode == "copy_dest":
+            # Text typed at the question is the file name.
+            self.target = line or self.target
             if self.copy_fails:
                 self.mode = "privileged"
                 await send(f"%Error opening unix:{self.target} (Permission denied)\r\n" + self.prompt())
@@ -703,8 +711,7 @@ class CheckpointIol(FakeIol):
                 await self.paused(line)
                 name = replace.group(1)
                 if name not in self.files:
-                    await send(f"%Error opening unix:{name} (No such file or directory)\r\n"
-                               f"Could not open file unix:{name}\r\n" + self.prompt())
+                    await send(f"Error: Could not open file unix:{name} for reading\r\n" + self.prompt())
                     return
                 if self.replace_aborts:
                     await send("Rollback aborted after 5 passes\r\n" + self.prompt())
@@ -723,7 +730,8 @@ class CheckpointVyos(FakeVyos):
     readable by root only (``0600``); ``sudo -n chmod 0640 /config/<f>``
     makes it readable (``sudo_fails``: sudo asks for a password).
     ``load /config/<f>`` fails with a PermissionError while the file is
-    ``0600`` and says the file does not exist when it is missing; otherwise
+    ``0600`` and prints ``No such file /config/<f>`` when it is missing (as
+    on a live VyOS); otherwise
     the loaded lines wait for ``commit`` (``No configuration changes to
     commit`` when they equal the committed ones). ``show configuration
     commands`` prints the host name, the committed lines and an encrypted
@@ -780,7 +788,7 @@ class CheckpointVyos(FakeVyos):
             await self.paused(line)
             entry = self.files.get(load.group(1))
             if entry is None:
-                await send(f"Configuration file /config/{load.group(1)} does not exist\r\nLoad failed\r\n")
+                await send(f"No such file /config/{load.group(1)}\r\n")
             elif entry["mode"] == 0o600:
                 await send(f"PermissionError: [Errno 13] Permission denied: '/config/{load.group(1)}'\r\n")
             else:

@@ -3215,7 +3215,8 @@ class LabAssistantService:
         identity = list(_node_identity(node))
         earlier = [
             plan for plan in self._plans.values()
-            if plan.kind == KIND_CONSOLE_CONFIG and plan.status == PLAN_APPLIED and plan.user == user.username
+            if plan.kind == KIND_CONSOLE_CONFIG and plan.status in (PLAN_APPLIED, PLAN_FAILED)
+            and plan.user == user.username
             and plan.lab_id == str(data.get("id") or "")
             and plan.nodes and list(plan.nodes[0]["identity"]) == identity and (plan.binding or {}).get("final_host")
         ]
@@ -3277,11 +3278,13 @@ class LabAssistantService:
         # Only Autonomous mode's own attempt is tied to the grant (and held by Stop); an approval by the user is not.
         grant = self._grants.get(plan.grant_id or "") if plan.actor == "autonomy" else None
         extra: dict[str, Any] = {}
+        release = None
         if grant is not None:
-            # Autonomous mode: Stop cancels the run through its id.
-            def started(run_id: str) -> None:
-                grant.active_run = (str(lab_file), lab_id, run_id)
-
+            # Autonomous mode: Stop cancels the run through its id; one that came while the console was being
+            # prepared cancels it as it starts, before its first step.
+            started, release = self._grant_run(
+                grant, lab_file, lab_id, lambda: self._autonomy_hold(plan) is not None,
+            )
             extra["on_started"] = started
         # Autonomous mode: Stop, or the switch turned off, since the checks. No await from here to the write.
         held = self._autonomy_hold(plan)
@@ -3298,8 +3301,8 @@ class LabAssistantService:
             plan.status = PLAN_PROPOSED
             return await self._retryable_failure(user, plan, int(exc.code), exc.reason, exc.message)
         finally:
-            if grant is not None:
-                grant.active_run = None
+            if release is not None:
+                release()
         shown = result.redacted()
         # The engine redacts device answers; any that still repeat a line's text past its first word lose it here
         # too, so nothing typed (a secret among the lines) is kept beyond the run.
@@ -3317,6 +3320,11 @@ class LabAssistantService:
                 user, plan, "The node's console profile refused lines of this plan; nothing was typed. "
                             "Check it again before applying.",
             )
+        if shown.status == "failed" and not shown.changes_sent and grant is not None:
+            # Stopped (or switched off) while the console was being prepared: the run was cancelled before it typed.
+            held = self._autonomy_hold(plan)
+            if held is not None:
+                return await self._autonomy_refused(user, plan, held)
         if shown.status == "failed" and not shown.changes_sent:
             # The run stopped before any line, commit or save reached the device (a
             # session to another device, a console that never reached configuration
@@ -3341,14 +3349,17 @@ class LabAssistantService:
                 "lines": len(statuses), **{key: statuses.count(key) for key in ("ok", "error", "unknown", "not_sent")},
             },
         }
+        # The host the device shows from now on, for the next request's device check: the host name the last line
+        # that went through set (a failed run's lines that went through stay applied on IOS), else the prompt's.
+        hosts = [host for line in shown.lines if line.status == lcc.LINE_OK
+                 for host in sorted(lcc._hostname_set_by(str(plan.design["lines"][line.index])))]
+        plan.binding = {**(plan.binding or {}),
+                        "final_host": hosts[-1] if hosts else (lcc._prompt_host(shown.prompt) if shown.prompt
+                                                               else expected_host)}
         if shown.status == "applied":
-            # The host the device shows from now on, for the next request's device check.
-            hosts = [host for line in plan.design["lines"] for host in sorted(lcc._hostname_set_by(str(line)))]
-            plan.binding = {**(plan.binding or {}),
-                            "final_host": hosts[-1] if hosts else (lcc._prompt_host(shown.prompt) if shown.prompt
-                                                                   else expected_host)}
             plan.status, plan.errors = PLAN_APPLIED, []
             plan.result_status, plan.result = 200, view
+            self._credit(plan, False)
             self._detach_plan(plan)
             await self._audit_apply(user, plan, "success", 200, False)
             return self._success(plan, replayed=False)
@@ -3395,6 +3406,10 @@ class LabAssistantService:
         bound = _bound_node(node_id, node) if isinstance(node, dict) else None
         if bound is None or bound["identity"] != list(snapshot.identity):
             raise AssistantRefusal(409, "node_changed", "This node was replaced since the snapshot.")
+        if bound["name"] != snapshot.name:
+            raise AssistantRefusal(
+                409, "node_changed", f"{snapshot.name} was renamed to {bound['name']} since the snapshot.",
+            )
         profile = console_profiles.profile_for_node(node)
         if profile is None or profile.id != snapshot.profile_id or profile.snapshot is None \
                 or not profile.snapshot.restore:
@@ -3547,6 +3562,7 @@ class LabAssistantService:
         if result.status == lcc.RESTORE_DONE:
             plan.status, plan.errors = PLAN_APPLIED, []
             plan.result_status, plan.result = 200, view
+            self._credit(plan, False)
             self._detach_plan(plan)
             await self._audit_apply(user, plan, "success", 200, False)
             return self._success(plan, replayed=False)
@@ -4585,6 +4601,44 @@ class LabAssistantService:
         except Exception:  # noqa: BLE001 — ending the grant must still cancel its turn
             logger.exception("lab assistant: could not cancel console run %s of an ended grant", run_id)
 
+    def _grant_held(self, grant: autonomy.AutonomyGrant) -> bool:
+        """Whether a console run for the grant must not type now: it was stopped, or a switch was turned off."""
+        return grant.state == autonomy.GRANT_STOPPED or self._autonomy_off(grant)
+
+    def _grant_run(
+        self, grant: autonomy.AutonomyGrant, lab_file: Any, lab_id: str, held: Any,
+    ) -> tuple[Any, Any]:
+        """``(on_started, release)`` for one console run working for the grant.
+
+        ``on_started`` records the run as the grant's ``active_run`` (what Stop
+        cancels) and, when ``held()`` says the run must not type (Stop or a
+        switch-off landed while the console was being prepared), cancels it at
+        once: the engine stops before its first step. ``release`` clears
+        ``active_run`` only while it still names this caller's run.
+        """
+        mine: set[str] = set()
+
+        def started(run_id: str) -> None:
+            mine.add(run_id)
+            grant.active_run = (str(lab_file), lab_id, run_id)
+            if held():
+                self._cancel_grant_run(grant)
+
+        def release() -> None:
+            if grant.active_run is not None and grant.active_run[2] in mine:
+                grant.active_run = None
+
+        return started, release
+
+    @staticmethod
+    def _console_audit(user: UserRead, scoped: str, data: dict, node_id: int) -> Any:
+        """The engine's audit hook for a run on one node: its ``console.*`` event, as ``user``."""
+        async def record(action: str, detail: dict) -> None:
+            context = audit_service.node_context(data, node_id, scoped, detail=detail)
+            await audit_service.record(action, actor=user.username, **context)
+
+        return record
+
     def _cancel_grant_turn(self, grant: autonomy.AutonomyGrant) -> asyncio.Task | None:
         """Cancel the grant's running turn, if any; returns its task so a caller may wait for it.
 
@@ -4843,7 +4897,10 @@ class LabAssistantService:
         except AssistantRefusal:
             return "lab_changed", None
         # 8. Console configuration needs console access now.
-        if plan.kind == KIND_CONSOLE_CONFIG and not agent.console_available(settings, grant.lab_path, fresh):
+        # A session opted into while console configuration was off never types any (its opt-in said so).
+        if plan.kind == KIND_CONSOLE_CONFIG and (
+            not grant.console_config or not agent.console_available(settings, grant.lab_path, fresh)
+        ):
             return "console_disabled", None
         # 9. Budgets.
         if autonomy.budget_problem(grant, _budget_lines(plan)):
@@ -5081,8 +5138,7 @@ class LabAssistantService:
             return failed("nested_session")
         checkpoint = console_profiles.new_snapshot_name() if profile.snapshot.checkpoint else None
 
-        def started(run_id: str) -> None:
-            grant.active_run = (str(lab_file), lab_id, run_id)
+        started, release = self._grant_run(grant, lab_file, lab_id, lambda: self._grant_held(grant))
 
         # Stop since the checks: nothing is typed, not even the export. No await from here to the run.
         reason = self._grant_live_reason(grant)
@@ -5091,13 +5147,14 @@ class LabAssistantService:
         try:
             result = await lcc.get_console_command_service().snapshot(
                 user=fresh, lab_file=lab_file, lab_id=lab_id, lab_data=data, node_id=node_id,
-                checkpoint_name=checkpoint, on_started=started,
+                checkpoint_name=checkpoint, on_started=started, audit=self._console_audit(fresh, grant.lab_path, data,
+                                                                                        node_id),
                 expected_host=(plan.binding or {}).get("expected_host") or device["host"],
             )
         except lcc.ConsoleCommandError as exc:
             return failed(exc.reason)
         finally:
-            grant.active_run = None
+            release()
         snapshot.run_id = result.run_id
         if result.status != lcc.SNAPSHOT_TAKEN:
             return failed(result.reason or "snapshot_failed")
@@ -5174,13 +5231,12 @@ class LabAssistantService:
                 unavailable(snapshot, "node_not_running")
                 continue
 
-            def started(run_id: str) -> None:
-                grant.active_run = (str(lab_file), lab_id, run_id)
-
+            # An export only reads: it is cancelled by Stop when it runs, never refused for it.
+            started, release = self._grant_run(grant, lab_file, lab_id, lambda: False)
             try:
                 result = await asyncio.wait_for(lcc.get_console_command_service().export_config(
                     user=user, lab_file=lab_file, lab_id=lab_id, lab_data=data, node_id=snapshot.node_id,
-                    on_started=started,
+                    on_started=started, audit=self._console_audit(user, scoped, data, snapshot.node_id),
                 ), max(1.0, deadline - loop.time()))
             except TimeoutError:
                 unavailable(snapshot, "timeout")
@@ -5189,7 +5245,7 @@ class LabAssistantService:
                 unavailable(snapshot, exc.reason)
                 continue
             finally:
-                grant.active_run = None
+                release()
             if result.status != lcc.SNAPSHOT_TAKEN or result.export_text is None:
                 unavailable(snapshot, result.reason or "export_failed")
                 continue

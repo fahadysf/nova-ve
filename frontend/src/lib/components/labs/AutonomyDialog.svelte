@@ -118,7 +118,7 @@
       </div>
       {#if caps.console_config}
         <p data-testid="autonomy-dialog-console">
-          Console configuration is typed without asking, within the maximum lines. Before the first change to a
+          Console configuration is typed without asking, within the maximum lines (a save counts as one). Before the first change to a
           node, its configuration is exported (secrets redacted, kept in server memory only, until at most an hour
           after the session ends) and copied to a checkpoint file on the device, which stays there. If that snapshot fails,
           the change waits for you. Each node can later be restored to its snapshot, with your confirmation.

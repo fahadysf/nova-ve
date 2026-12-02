@@ -166,7 +166,7 @@ SNAPSHOT_MAX_CHARS = 200_000
 #: What a definition step carries for a step that sends Enter alone (it is never typed).
 ENTER_ONLY = "<Enter>"
 #: Definition modes named after a snapshot step's own ``expect`` pattern start with this.
-_SNAPSHOT_MODE_PREFIX = "snapshot-expect-"
+SNAPSHOT_MODE_PREFIX = "snapshot-expect-"
 _MAX_SNAPSHOT_STEPS = 8
 _SD_LOGIN = "login"
 _SD_PASSWORD = "password"
@@ -1343,7 +1343,7 @@ def _snapshot_run(
             if step.pattern is not None:
                 # The step's own answer pattern becomes a mode of this definition only, checked after the
                 # profile's modes (a question the profile knows stays that question).
-                expect = f"{_SNAPSHOT_MODE_PREFIX}{len(layout) + 1}"
+                expect = f"{SNAPSHOT_MODE_PREFIX}{len(layout) + 1}"
                 modes[expect] = step.pattern
             add(phase, step.render(name) if name is not None else step.send, expect, enter=not step.send)
 
