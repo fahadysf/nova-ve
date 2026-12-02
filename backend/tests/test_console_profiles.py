@@ -928,7 +928,7 @@ def test_shipped_configuration_rules(ios, vyos):
     assert ios.flows.save == (FlowCommand("write memory", "ready"),)
     assert ios.config.allow is None and ios.config.commit == ()
     assert ios.config.discard == (FlowCommand("end", "ready"),)
-    assert ios.config.forbidden_chars == "[?]" and ios.config.errors == ()
+    assert ios.config.forbidden_chars == "[?]" and len(ios.config.errors) == 2
     assert (ios.config.max_lines, ios.config.max_line_chars) == (50, 240)
     assert vyos.flows.config_enter == (FlowCommand("configure", "config"),)
     assert vyos.flows.config_exit == (FlowCommand("exit", "ready"),)
@@ -938,8 +938,44 @@ def test_shipped_configuration_rules(ios, vyos):
     )
     assert vyos.config.commit == (FlowCommand("commit", "config"),)
     assert vyos.config.discard == (FlowCommand("exit discard", "ready"),)
-    assert len(vyos.config.allow) == 3 and len(vyos.config.errors) == 3
+    assert len(vyos.config.allow) == 3 and len(vyos.config.errors) == 4
     assert (vyos.config.max_lines, vyos.config.max_line_chars) == (50, 240)
+
+
+@pytest.mark.parametrize("prompt", [
+    "R1(config)#", "R1(config-if)#", "R1(config-router)#", "R1(dhcp-config)#", "R1(ca-trustpoint)#",
+    "R1(cfg-crypto-trans)#", "R1(conf-isa-prof)#", "R1(conf-isa-pol)#", "R1(conf-keyring)#", "R1(ipsec-profile)#",
+    "R1(tcl)#", "R1(config-ext-nacl)# ",
+])
+def test_every_ios_configuration_sub_mode_prompt_is_configuration_mode(ios, prompt):
+    import re
+
+    assert re.fullmatch(ios.modes["config"], prompt)
+    assert not re.fullmatch(ios.prompt, prompt)
+
+
+@pytest.mark.parametrize("line", ["R1#", "R1>", "R1(config)>", "R1()#", "R1(config)# show", "Username: "])
+def test_other_ios_lines_are_not_configuration_mode(ios, line):
+    import re
+
+    assert not re.fullmatch(ios.modes["config"], line)
+
+
+def test_ios_config_errors_match_errors_but_not_information(ios):
+    import re
+
+    errors = [re.compile(pattern) for pattern in ios.config.errors]
+    failing = [
+        "% Invalid input detected at '^' marker.", "% Incomplete command.", "% Ambiguous command:  \"in\"",
+        "% 10.0.0.0 overlaps with Ethernet0/0", "% Bad mask /33 for address 10.0.0.1", "% Unrecognized command",
+    ]
+    passing = [
+        "% Generating 2048 bit RSA keys, keys will be non-exportable...",
+        "% Interface Ethernet0/1 IP address 10.0.0.1 removed due to enabling VRF x",
+        "%LINK-3-UPDOWN: Interface Ethernet0/1, changed state to up", "[OK]",
+    ]
+    assert all(any(pattern.fullmatch(line) for pattern in errors) for line in failing)
+    assert not any(pattern.fullmatch(line) for pattern in errors for line in passing)
 
 
 def test_vyos_config_errors_match_vyos_failure_lines(vyos):

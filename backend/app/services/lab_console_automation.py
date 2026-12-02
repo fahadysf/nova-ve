@@ -567,6 +567,10 @@ class LabConsoleAutomationService:
     """Headless attachments on the existing relay and snippet engine, and
     the reviewed approvals that configuration writes need."""
 
+    #: Extra seconds a run may take beyond its own limits before its
+    #: attachment gives up on it (a view whose runs back out after a failure).
+    finish_slack = 0.0
+
     def __init__(self, *, runner: SnippetRunService | None = None, recorder: ConsoleRecordingService | None = None) -> None:
         # Injected once by tests; production resolves the process singletons
         # on every call so the router's own lookups stay overridable.
@@ -939,7 +943,8 @@ class LabConsoleAutomationService:
                 runner = self._runner()
                 task = runner.run_task(lab_file=attached.target.lab_file, lab_id=attached.target.lab_id, run_id=run_id)
                 if task is not None:
-                    limit = attached.definition.limits.run_timeout + RESTORE_TIMEOUT + FINISH_SLACK
+                    limit = (attached.definition.limits.run_timeout + RESTORE_TIMEOUT + FINISH_SLACK
+                             + self.finish_slack)
                     with suppress(TimeoutError):
                         await asyncio.wait_for(asyncio.shield(task), limit)
                     if not task.done():

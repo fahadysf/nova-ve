@@ -139,6 +139,8 @@ class _Console:
                     elif char == "\x03":
                         self.typed = ""
                         await self.interrupt(send)
+                    elif char == self.ABORT_KEY:
+                        await self.abort(send)
                     elif char == "\x12":
                         await self.redisplay(send)
                     elif char >= " ":
@@ -188,6 +190,9 @@ class _Console:
     async def on_connect(self, send) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
+    async def abort(self, send) -> None:
+        """The abort key with no command running: nothing happens."""
+
     async def redisplay(self, send) -> None:
         """Ctrl-R: redraw the current line, as IOS does (nothing else changes)."""
         await send("\r\n" + self.prompt() + self.typed)
@@ -215,7 +220,12 @@ class FakeIol(_Console):
     Configuration mode (#562): ``interface <x>`` enters ``Router(config-if)#``,
     ``exit`` leaves a sub-mode (and configuration mode from the top), ``end``
     returns to ``Router#``; a line starting with ``bad`` is invalid input and
-    every other line is accepted into ``config_lines``. ``config_log`` prints
+    every other line is accepted into ``config_lines``. ``ip dhcp pool <x>``
+    enters ``Router(dhcp-config)#``, ``odd-mode`` a sub-mode whose prompt
+    ``Router(odd/mode)#`` no profile pattern knows. ``no username <x>`` asks
+    ``[confirm]``: RETURN applies it, the abort key cancels it.
+    ``crypto key generate rsa modulus <n>`` prints ``% Generating`` information.
+    ``config_log`` prints
     the ``%SYS-5-CONFIG_I`` message after the prompt on ``end``, without
     reprinting the prompt, as IOS without ``logging synchronous`` does.
     ``write memory`` saves ``config_lines`` into ``saved``.
@@ -229,6 +239,7 @@ class FakeIol(_Console):
         super().__init__()
         self.config_log = config_log
         self.config_lines: list[str] = []
+        self.confirming = ""
         self.saved: list[str] | None = None
         # A real IOL prints nothing for ^C at an idle prompt.
         self.silent_interrupt = silent_interrupt
@@ -241,7 +252,8 @@ class FakeIol(_Console):
     def prompt(self) -> str:
         return {
             "exec": "Router>", "privileged": "Router#", "enable_password": "Password: ", "config": "Router(config)#",
-            "config-if": "Router(config-if)#",
+            "config-if": "Router(config-if)#", "dhcp-config": "Router(dhcp-config)#",
+            "odd": "Router(odd/mode)#", "confirm": "This removes all username related configuration. [confirm]",
             "remote_user": "Username: ", "remote_password": "Password: ", "remote_exec": "R2>",
             "remote_enable": "Password: ",
         }.get(self.mode, "")
@@ -262,6 +274,11 @@ class FakeIol(_Console):
             return
         else:
             await send("^C\r\n" + self.prompt())
+
+    async def abort(self, send) -> None:
+        if self.mode == "confirm":
+            self.mode = "config"
+            await send("\r\n" + self.prompt())
 
     async def redisplay(self, send) -> None:
         # An ended session (the banner state) has no line to redraw: IOS stays silent.
@@ -302,18 +319,34 @@ class FakeIol(_Console):
                 await send("% Access denied\r\n\r\n")
             await send(self.prompt())
             return
-        if mode in ("config", "config-if"):
+        if mode == "confirm":
+            self.mode = "config"
+            if line in ("", "y"):
+                self.config_lines.append(self.confirming)
+            await send(self.prompt())
+            return
+        if mode in ("config", "config-if", "dhcp-config", "odd"):
             await self.paused(line)
             if line == "end":
                 self.mode = "privileged"
             elif line == "exit":
-                self.mode = "config" if mode == "config-if" else "privileged"
+                self.mode = "privileged" if mode == "config" else "config"
             elif line.startswith("bad"):
                 await send(IOS_INVALID)
+            elif line.startswith("no username "):
+                self.confirming = line
+                self.mode = "confirm"
             elif line:
                 self.config_lines.append(line)
                 if line.startswith("interface "):
                     self.mode = "config-if"
+                elif line.startswith("ip dhcp pool "):
+                    self.mode = "dhcp-config"
+                elif line == "odd-mode":
+                    self.mode = "odd"
+                elif line.startswith("crypto key generate rsa"):
+                    await send("% Generating 2048 bit RSA keys, keys will be non-exportable...\r\n"
+                               "[OK] (elapsed time was 1 seconds)\r\n")
             await send(self.prompt())
             if self.mode == "privileged" and self.config_log:
                 await asyncio.sleep(0.05)

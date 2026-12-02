@@ -14,13 +14,18 @@ console: primary
 prompt: '(?m)^[A-Za-z0-9_.-]+#[ \t]*$'
 modes:
   exec: '(?m)^[A-Za-z0-9_.-]+>[ \t]*$'
-  config: '(?m)^[A-Za-z0-9_.-]+\(config[^)\n]*\)#[ \t]*$'
+  # Any parenthesised mode: (config), (config-if), (dhcp-config),
+  # (ca-trustpoint), (cfg-crypto-trans), (conf-isa-prof), (ipsec-profile)...
+  config: '(?m)^[A-Za-z0-9_.-]+\([A-Za-z0-9_+.-]+\)#[ \t]*$'
   login: '(?im)^[ \t]*(username|user name|login)[ \t]*:[ \t]*$'
   password: '(?im)^[ \t]*password[ \t]*:[ \t]*$'
   # First boot without a saved configuration.
   setup: '(?m)^[ \t]*Would you like to enter the initial configuration dialog\? \[yes/no\]:[ \t]*$'
   autoinstall: '(?m)^[ \t]*Would you like to terminate autoinstall\? \[yes\]:[ \t]*$'
   press-return: '(?m)^[ \t]*Press RETURN to get started!?[ \t]*$'
+  # A question a command asks before it goes on. Nothing answers it: a
+  # configuration line that asks one fails (needs_confirmation).
+  confirm: '(?m)^.*(\[confirm\]|\[yes/no\]:?)[ \t]*$'
 pager: '(?im)^[ \t]*--more.*$'
 errors:
   - '(?m)^[ \t]*% .*$'
@@ -115,7 +120,7 @@ redact:
   # same for the `|` column of `show archive log config`, the `CMD: '...'`
   # lines of `show history all` and CFGLOG `logged command:` messages.
   # Anchored and possessive, so each costs one linear pass per line.
-  - '^([ \t]*+[A-Za-z0-9_.-]++\(config[^)]*+\)#[ \t]*+\S++[ \t]++)\S.*$'
+  - '^([ \t]*+[A-Za-z0-9_.-]++\([A-Za-z0-9_+.-]++\)#[ \t]*+\S++[ \t]++)\S.*$'
   - '^([ \t]*+[0-9]++[ \t]++[0-9]++[ \t]++[^ \t@]++@\S++[ \t]++\|[ \t]*+\S++[ \t]++)\S.*$'
   - '^([ \t]*+CMD:[ \t]*+''[ \t]*+[^ \t'']++[ \t]++)\S.*$'
   - '^(.*logged command:[ \t]*+\S++[ \t]++)\S.*$'
@@ -134,20 +139,39 @@ config:
     # The boot image and configuration register: the node may not boot again.
     - '(?i)^((no|de[a-z]*) )?bo[a-z-]*( .*)?$'
     - '(?i)^((no|de[a-z]*) )?config-r[a-z-]*( .*)?$'
-    # Banners and macros read text up to a delimiter and would swallow the
-    # lines after them. `ban` followed by a banner type is a banner;
-    # `bandwidth` stays allowed.
+    # Free text up to a delimiter or `quit`, which would swallow the lines
+    # after it: banners (`ban` followed by a banner type is a banner;
+    # `bandwidth` stays allowed), macros, menus, certificates and key or
+    # certificate imports from the terminal.
     - '(?i)^((no|de[a-z]*) )?bann[a-z]*( .*)?$'
     - '(?i)^((no|de[a-z]*) )?ban (mo|lo|ex|inc|sl|pr|co)[a-z-]*( .*)?$'
     - '(?i)^((no|de[a-z]*) )?macr[a-z]*( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?menu( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?cert[a-z]*( .*)?$'
+    - '(?i)^cr[a-z]* (pk[a-z]*|k[a-z]*) imp[a-z]*( .*)?$'
+    # Interactive questions: key generation without a modulus, the config
+    # key, and trustpoint authentication.
+    - '(?i)^cr[a-z]* k[a-z]* g[a-z]* r[a-z]*(?!.* mod[a-z]* [0-9]).*$'
+    - '(?i)^cr[a-z]* pk[a-z]* au[a-z]*( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?key con[a-z-]*( .*)?$'
+    # Prompt changes would hide the prompts the run waits for.
+    - '(?i)^((no|de[a-z]*) )?prom[a-z]*( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?serv[a-z]* prom[a-z]*( .*)?$'
     # The console line: a wrong setting locks this console out.
-    - '(?i)^lin[a-z]* (c[a-z]*|0)( .*)?$'
+    - '(?i)^li[a-z]* (c[a-z]*|0)( .*)?$'
     # Tcl, shells, command aliases, and commands run on a schedule or event.
+    # `sh` with words after it is `shell` (`shutdown` takes none).
     - '(?i)^((no|de[a-z]*) )?(tc[a-z]*|she[a-z]*|ali[a-z]*|kr[a-z]*|ev[a-z-]*)( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?sh [a-z].*$'
     # Zeroizing removes the SSH and PKI keys.
     - '(?i)^cr[a-z]* k[a-z]* z[a-z]*( .*)?$'
   # Leave configuration mode after a failure (lines already typed stay).
   discard: [end]
+  # These replace the profile's errors for configuration steps: other `% `
+  # lines are information (`% Generating 1024 bit RSA keys`).
+  errors:
+    - '(?m)^[ \t]*% ?(Invalid|Incomplete|Ambiguous|Unrecognized|Unknown|Bad|Error|Cannot|Can not|Not allowed|No such|Failed|Unable)\b.*$'
+    - '(?m)^[ \t]*% .* overlaps .*$'
   max_lines: 50
   max_line_chars: 240
 # A ping of 20 probes with a 5 second timeout takes 100 seconds. A run

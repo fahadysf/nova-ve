@@ -49,6 +49,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+# The parser behind ``re`` (Python 3.11+): one pattern can be checked to be a
+# single character class without hand-parsing it.
 import re._parser as _sre_parser
 import threading
 from dataclasses import dataclass
@@ -95,6 +97,7 @@ SAFE_CHARACTERS = frozenset(
 )
 _FIRST_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*$")
 _WHITESPACE_RE = re.compile(r"[ \t]+")
+_QUOTED_RE = re.compile(r'"[^"]*+"|\'[^\']*+\'')
 _BLOCKED_WORD_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 
 #: Placeholders a flow step may send, and those that are credentials.
@@ -193,7 +196,10 @@ class ConfigRules:
     allowed. ``commit`` runs in configuration mode after the lines; an empty
     ``commit`` means the platform applies each line as it is typed.
     ``discard`` leaves configuration mode without keeping uncommitted
-    changes after a failure. ``errors`` add to the profile's ``errors``.
+    changes after a failure. ``errors``, when set, replace the profile's
+    ``errors`` for every step that runs in or around configuration mode
+    (entering, lines, commit, leaving, save, discard); paging keeps the
+    profile's ``errors``.
     """
 
     allow: tuple[str, ...] | None
@@ -684,9 +690,12 @@ def _config_line(profile: ConsoleProfile, line: object) -> tuple[str | None, str
     if not isinstance(line, str):
         return None, "The line must be text."
     if len(line) > RAW_COMMAND_MAX:
-        return None, f"The line is longer than {rules.max_line_chars} characters."
+        return None, f"The line is longer than {RAW_COMMAND_MAX} characters."
     if any(char != "\t" and not 0x20 <= ord(char) <= 0x7E for char in line):
         return None, "The line must be one line of printable ASCII without control characters."
+    if any("\t" in value or "  " in value for value in _QUOTED_RE.findall(line)):
+        # Normalising would change the value: the line is never altered silently.
+        return None, "A quoted value in the line has tabs or repeated spaces."
     normalized = _WHITESPACE_RE.sub(" ", line).strip(" ")
     if not normalized:
         return None, "The line is empty."

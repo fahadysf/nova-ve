@@ -91,13 +91,20 @@ redact:
 # quoted value may only end the line, quoted once.
 config:
   allow:
-    - '^set( [^ "'']++){1,120}( "[^"]*+"| ''[^'']*+'')?$'
+    # Path words never start with `-` (no shell options).
+    - '^set( (?!-)[^ "'']++){1,120}( "[^"]*+"| ''[^'']*+'')?$'
     # A delete names at least two path words: never a whole top-level tree.
-    - '^delete( [^ "'']++){2,120}( "[^"]*+"| ''[^'']*+'')?$'
-    - '^comment( [^ "'']++){1,120}( "[^"]*+"| ''[^'']*+'')$'
+    - '^delete( (?!-)[^ "'']++){2,120}( "[^"]*+"| ''[^'']*+'')?$'
+    - '^comment( (?!-)[^ "'']++){1,120}( "[^"]*+"| ''[^'']*+'')$'
   deny:
     # The installed images and the serial console this run uses.
     - '^(set|delete) system (image|console)( .*)?$'
+    # Commands run as root: scheduled tasks, event handlers and containers.
+    - '^(set|delete) system task-scheduler( .*)?$'
+    - '^set service event-handler( .*)?$'
+    - '^(set|delete) container( .*)?$'
+    # Deleting the sign-in users locks the console out.
+    - '^delete system login( user [^ ]++)?$'
     # A word starting with `#` starts a shell comment that cuts the line.
     - '^[^#]* #.*$'
   forbidden_chars: '[$`\\;&|<>!*?~{}()\[\]]'
@@ -105,8 +112,10 @@ config:
   # Leave configuration mode without keeping uncommitted changes.
   discard: [exit discard]
   # VyOS ends a failed set, delete or commit with `<Verb> failed`; a failed
-  # commit names each failing node as `[[path]] failed`.
+  # commit names each failing node as `[[path]] failed`. These replace the
+  # profile's errors for configuration steps.
   errors:
+    - '(?m)^[ \t]*(Invalid|Incomplete|Ambiguous) command.*$'
     - '(?m)^[ \t]*(Set|Delete|Comment|Commit|Save) failed[ \t]*$'
     - '(?m)^[ \t]*Configuration path: \[[^\]\n]*\] is not valid[ \t]*$'
     - '(?m)^[ \t]*\[\[[^\]\n]*\]\] failed[ \t]*$'

@@ -94,6 +94,7 @@ from app.services.console_snippets import (
     STATUS_CANCELLED,
     STATUS_FAILED,
     STATUS_INTERRUPTED,
+    STATUS_RUNNING,
     STATUS_SUCCEEDED,
     UNCONFIRMED_REASONS,
     ConsoleMatcher,
@@ -159,13 +160,24 @@ COMMAND_TIMEOUT = "command_timeout"
 CONFIG_APPLIED = "applied"
 CONFIG_FAILED = "failed"
 CONFIG_NOT_RUN = "not_run"
+CONFIG_PENDING = "pending"   # the run outlived the wait; ask again with its run id
 LINE_OK = "ok"
 LINE_ERROR = "error"
 LINE_NOT_SENT = "not_sent"
+LINE_UNKNOWN = "unknown"     # sent, but the run ended before the device confirmed it
+# Requests longer than this are refused before any line is checked.
+MAX_CONFIG_REQUEST = 100
 # The share of a configuration run's time limit kept back for backing out
 # (interrupt, discard, paging restore), so the whole run stays near the limit.
 CLEANUP_RESERVE = 15.0
 CLEANUP_KEY_WAIT = 3.0      # for a prompt after one cleanup keystroke
+# A commit or save still running when the run fails is never interrupted:
+# backing out waits up to this long for its prompt instead.
+COMMIT_WAIT = 60.0
+#: Lines from which the prompt that :func:`_redact_line` puts in front is
+#: chosen: the first one the profile's ``config`` mode recognizes.
+_CONFIG_PROMPTS = ("x(config)#", "u@h# ")
+_CONFIRM_MODE = "confirm"
 # A console that stays quiet this long without a recognized last line (an
 # asynchronous log message printed after the prompt) gets the profile's
 # redisplay key, which redraws the prompt; at most MAX_NUDGES per run.
@@ -177,6 +189,10 @@ _CONFIG_ERRORS = {
     "commit": "commit_failed", "config_exit": "config_exit_failed", "save": "save_failed",
 }
 _WITHHELD = "[line withheld: it could not be redacted]"
+_PHASE_LABELS = {
+    "paging_off": "Turning paging off", "config_enter": "Entering configuration mode", "commit": "The commit",
+    "config_exit": "Leaving configuration mode", "save": "The save",
+}
 # After a failure the console is beyond help: recovery would only fail again.
 _NO_RECOVERY = frozenset({"console_disconnected", "console_unresponsive", "node_stopped", "runtime_changed"})
 # Commands at the node's own prompt that end its session; any other command
@@ -220,7 +236,7 @@ _MESSAGES = {
     "feature_disabled": "Console automation is disabled on this instance.",
     "html5_disabled": "This account may not use the built-in consoles.",
     "invalid_commands": f"Send between 1 and {MAX_COMMANDS} commands as text.",
-    "invalid_lines": "Send at least one configuration line, as a list of text.",
+    "invalid_lines": f"Send 1 to {MAX_CONFIG_REQUEST} configuration lines, as a list of text.",
     "config_unsupported": "This node's console profile does not allow configuration through the console.",
     "save_unsupported": "This node's console profile has no way to save the configuration.",
     "node_missing": "Node does not exist.",
@@ -313,7 +329,8 @@ class CommandRunResult:
 @dataclass(frozen=True)
 class ConfigLine:
     """One configuration line: ``ok`` (typed, no error), ``error`` (typed and
-    reported an error, or the run stopped at it) or ``not_sent``. ``output``
+    reported an error, or left configuration mode), ``unknown`` (typed, but
+    the run ended before the device confirmed it) or ``not_sent``. ``output``
     is the device's redacted answer to it."""
 
     index: int
@@ -327,14 +344,20 @@ class ConfigRunResult:
     """How one configuration run went.
 
     ``status``: ``applied`` (every line typed without error and committed
-    where the profile commits), ``failed`` or ``not_run`` (refused lines,
-    nothing typed; ``refused`` lists ``{index, reason}``). ``reason`` names
+    where the profile commits), ``failed``, ``not_run`` (refused lines,
+    nothing typed; ``refused`` lists ``{index, reason}``) or ``pending`` (the
+    run outlived the wait; read it again by ``run_id``). ``reason`` names
     why a run failed — or, for an applied run, why it did not finish
     (``save_failed``). ``committed`` is ``None`` for profiles without a
     commit flow (IOS applies each line as it is typed, so lines with status
     ``ok`` took effect even in a failed run); ``saved`` is ``None`` unless a
-    save was asked for. ``discarded`` says whether the discard flow left
+    save was asked for; either is ``None`` too when a commit or save was
+    sent but never confirmed. ``discarded`` says whether the discard flow left
     configuration mode after a failure (``None``: it was not needed).
+    ``rolled_back`` says whether the typed lines were undone: ``True`` when a
+    profile that commits discarded uncommitted lines, ``False`` when lines
+    stay applied (IOS applies each line as typed) or the discard failed,
+    ``None`` when nothing was typed, the run applied, or it is unknown.
     """
 
     node_id: int
@@ -346,9 +369,24 @@ class ConfigRunResult:
     run_id: str | None
     via: str | None = None
     discarded: bool | None = None
+    rolled_back: bool | None = None
     message: str | None = None
     unresolved_settings: tuple[str, ...] = ()
     refused: tuple[Mapping[str, Any], ...] = ()
+
+
+def _redact_line(profile: Any, line: str) -> str:
+    """A configuration line redacted as its echo at a configuration prompt.
+
+    The prompt in front lets the profiles' patterns for commands echoed at a
+    configuration prompt apply, so abbreviated keywords (``enable sec 0 X``)
+    are redacted too. Raises :class:`console_profiles.ConsoleProfileError`
+    when the shipped profiles do not load.
+    """
+    pattern = (getattr(profile, "modes", None) or {}).get(console_profiles.CONFIG_MODE)
+    prefix = next((item for item in _CONFIG_PROMPTS if pattern and re.fullmatch(pattern, item)), "")
+    redacted = _redact(profile, prefix + line)
+    return redacted[len(prefix):] if redacted.startswith(prefix) else _WITHHELD
 
 
 def _redact(profile: Any, text: str) -> str:
@@ -540,12 +578,14 @@ class _ConfigRunner(_CommandRunner):
 
     ``layout`` says what each plan step is for
     (:class:`console_profiles.ConfigStep`). Each step must end at the prompt
-    it expects; its answer is checked against the profile's errors and the
-    ``config`` errors once the prompt is back, so a failing line's whole
-    answer is kept. A line answer is published as capture ``l<N>``
-    (redacted). A failure after anything was sent backs out
-    (:meth:`_cleanup`): interrupt, the ``discard`` flow if the console is in
-    configuration mode, then paging is restored.
+    it expects; its answer is checked for errors once the prompt is back (the
+    ``config`` errors where the profile sets them, else the profile's), so a
+    failing line's whole answer is kept. A line answer is published as
+    capture ``l<N>`` (redacted). Lines are sent unrecorded; the recording
+    gets their redacted copy. A failure after anything was sent backs out
+    (:meth:`_cleanup`): a commit or save is waited for, anything else is
+    interrupted; the ``discard`` flow leaves configuration mode; then paging
+    is restored.
     """
 
     def __init__(self, base: SnippetRunService, definition: SnippetDefinition, *, profile: Any,
@@ -554,22 +594,48 @@ class _ConfigRunner(_CommandRunner):
         rules = profile.config
         self.layout = tuple(layout)
         self.redisplay_key = redisplay_key
-        self.errors = tuple(re.compile(pattern) for pattern in (*profile.errors, *rules.errors))
+        self.profile_errors = tuple(re.compile(pattern) for pattern in profile.errors)
+        self.config_errors = (
+            tuple(re.compile(pattern) for pattern in rules.errors) if rules.errors else self.profile_errors
+        )
         self.discard_flow = tuple(rules.discard)
         self.last = {item.phase: index for index, item in enumerate(self.layout)}
+        # What the record and the recording show of each step: lines redacted.
+        self.shown = {
+            step.index: _redact_line(profile, step.command) if item.phase == "line" else step.command
+            for step, item in zip(definition.steps, self.layout, strict=True)
+        }
         self.line_status: dict[int, str] = {}
         self.committed: bool | None = False if rules.commit else None
         self.saved: bool | None = False if "save" in self.last else None
         self.applied = False
         self.discarded: bool | None = None
+        self.phase: str | None = None  # of the last step sent
         self.nudges = 0
+        self._matcher: Any = None
         self._plan_redacted = False
+
+    @property
+    def cleanup_budget(self) -> float:
+        """The longest :meth:`_cleanup` may take, in seconds."""
+        limits = self.definition.limits
+        waits = min(COMMIT_WAIT, limits.step_timeout) if {"commit", "save"} & set(self.last) else 0.0
+        steps = len(self.discard_flow) + max(len(self.definition.restore), 1)
+        return RECOVERY_QUIET + 2 * CLEANUP_KEY_WAIT + waits + RESTORE_TIMEOUT * steps + 4 * limits.settle_seconds
 
     # -- reading ---------------------------------------------------------------
 
-    def _error_line(self, response: str) -> str | None:
+    def _label(self, step: Any) -> str:  # type: ignore[override]
+        # Never the command: a line may hold a secret.
+        if step is None:
+            return "The restore step"
+        item = self.layout[step.index]
+        return f"Line {item.line + 1}" if item.phase == "line" else _PHASE_LABELS[item.phase]
+
+    def _error_line(self, response: str, phase: str) -> str | None:
+        patterns = self.profile_errors if phase == "paging_off" else self.config_errors
         for line in response.split("\n"):
-            if len(line) <= MAX_LINE_FOR_PATTERN and any(pattern.fullmatch(line) for pattern in self.errors):
+            if len(line) <= MAX_LINE_FOR_PATTERN and any(pattern.fullmatch(line) for pattern in patterns):
                 return line
         return None
 
@@ -579,6 +645,8 @@ class _ConfigRunner(_CommandRunner):
         # prompt in its place means the console left configuration mode.
         if kind == PROMPT_MODE:
             return RunFailure("left_config_mode", f"{what}: the console left configuration mode.")
+        if kind == _CONFIRM_MODE:
+            return RunFailure("needs_confirmation", f"{what}: the console asks for a confirmation; nothing answered it.")
         return SnippetRunService._prompt_failure(kind, what)
 
     async def _nudge(self, run: Any) -> None:
@@ -642,24 +710,21 @@ class _ConfigRunner(_CommandRunner):
         return body + "\n" if body else ""
 
     def _persist(self, run: Any) -> None:
-        # The plan lists the configuration lines: redacted once, before the
-        # record is first written, so no reader of the record sees a secret
-        # typed in a line (``username admin secret 0 ...``).
+        # The plan lists the configuration lines: redacted as echoed at a
+        # configuration prompt, before the record is first written.
         if not self._plan_redacted:
             self._plan_redacted = True
             for entry in run.record.get("plan") or ():
-                command = entry.get("command")
-                if isinstance(command, str):
-                    try:
-                        entry["command"] = _redact(self.profile, command)
-                    except console_profiles.ConsoleProfileError:
-                        entry["command"] = _WITHHELD
+                if entry.get("index") in self.shown:
+                    entry["command"] = self.shown[entry["index"]]
         super()._persist(run)
 
     # -- running ---------------------------------------------------------------
 
     async def _execute(self, run: Any) -> None:
-        # Errors are judged per step once its prompt is back (_step).
+        # Errors are judged per step once its prompt is back (_step); paging
+        # restore keeps the engine's own check (_restore).
+        self._matcher = run.matcher
         run.matcher = dataclasses.replace(run.matcher, errors=())
         limit = run.definition.limits.run_timeout
         run.deadline = run.started + max(limit - CLEANUP_RESERVE, limit / 2)
@@ -689,6 +754,21 @@ class _ConfigRunner(_CommandRunner):
             if not run.finalized:
                 await self._finish(run, status, reason, message)
 
+    async def _restore(self, run: Any) -> list[str]:
+        if self._matcher is not None:
+            run.matcher = self._matcher
+        return await super()._restore(run)
+
+    def _unconfirmed(self, item: Any, failure: str | None = None) -> None:
+        """A step was sent and the run ended before it was confirmed."""
+        if item.phase == "line":
+            confirmed = failure in ("left_config_mode", "needs_confirmation")
+            self.line_status[item.line] = LINE_ERROR if confirmed else LINE_UNKNOWN
+        elif item.phase == "commit":
+            self.committed = None
+        elif item.phase == "save":
+            self.saved = None
+
     async def _step(self, run: Any, step: Any, item: Any) -> None:
         """Send one step from its verified prompt and check how it ended."""
         limits = run.definition.limits
@@ -700,26 +780,33 @@ class _ConfigRunner(_CommandRunner):
         run.scanned = 0
         record["pending_capture"] = step.capture
         entry = self._dispatch(run, record["sent"], step.index)
+        self.phase = item.phase
         try:
-            await run.session.send_console(run.owner, step.command + "\r")
+            if item.phase == "line":
+                # The recording gets the redacted line, the device the line.
+                run.session.record_input(run.owner, self.shown[step.index] + "\r")
+                await run.session.send_console(run.owner, step.command + "\r", record=False)
+            else:
+                await run.session.send_console(run.owner, step.command + "\r")
             response = await self._read_until_prompt(run, step, limits.step_timeout, expected=expected)
         except RunFailure as failure:
             entry["status"] = DISPATCH_UNKNOWN if failure.reason in UNCONFIRMED_REASONS else DISPATCH_FAILED
+            self._unconfirmed(item, failure.reason)
             if item.phase == "line":
-                await self._keep_line(run, step, item, run.stream.text, LINE_ERROR)
+                await self._keep_line(run, step, run.stream.text)
             if item.phase == "config_enter" and failure.reason == "left_config_mode":
                 raise RunFailure("config_enter_failed", f"{label}: the console did not enter configuration mode.") from None
             raise
         except (RunCancelled, ConsoleUnavailable, ConsoleStalled):
             entry["status"] = DISPATCH_UNKNOWN  # dispatched, never confirmed
-            if item.phase == "line":
-                self.line_status[item.line] = LINE_ERROR
+            self._unconfirmed(item)
             raise
         run.mode = expected
-        error = self._error_line(response)
+        error = self._error_line(response, item.phase)
         entry["status"] = DISPATCH_FAILED if error else DISPATCH_DONE
         if item.phase == "line":
-            await self._keep_line(run, step, item, response, LINE_ERROR if error else LINE_OK)
+            self.line_status[item.line] = LINE_ERROR if error else LINE_OK
+            await self._keep_line(run, step, response)
         record["pending_capture"] = None
         self._persist(run)
         if error:
@@ -732,9 +819,8 @@ class _ConfigRunner(_CommandRunner):
         if last and item.phase == "save":
             self.saved = True
 
-    async def _keep_line(self, run: Any, step: Any, item: Any, response: str, status: str) -> None:
-        """Publish a line's (redacted) answer as its capture, with its status."""
-        self.line_status[item.line] = status
+    async def _keep_line(self, run: Any, step: Any, response: str) -> None:
+        """Publish a line's (redacted) answer as its capture."""
         text = await self._captured(run, step, response)
         self._publish(run, step.capture, text)
 
@@ -754,66 +840,88 @@ class _ConfigRunner(_CommandRunner):
         # Not _CommandRunner._finish: its recovery would not leave configuration mode.
         await SnippetRunService._finish(self, run, status, reason, message)
 
-    async def _settled_mode(self, run: Any, timeout: float) -> str | None:
-        """The console's mode once it has been quiet for the settle window
-        (``None``: not recognized, or still printing at ``timeout``).
+    def _current_line(self, run: Any) -> str:
+        """The console's current line, from the run's output since its last send."""
+        return run.stream.text.rsplit("\n", 1)[-1]
 
-        Judged from the run's own output since its last command was sent, after
-        one settle window, so an answer still on its way (the echo of a line
-        sent just before a cancel) is never mistaken for the prompt before it.
+    async def _settled_mode(self, run: Any, timeout: float, *, wanted: tuple[str, ...] = ()) -> str | None:
+        """The console's mode once it has been quiet for the settle window
+        (``None``: not recognized, or still printing at ``timeout``). With
+        ``wanted``, keep waiting until the mode is one of them.
+
+        Judged from the run's own output since its last command was sent,
+        after one settle window, so an answer still on its way (the echo of a
+        line sent just before a cancel) is never mistaken for the prompt
+        before it. Never waits past the run's deadline.
         """
         session = run.session
         settle = run.definition.limits.settle_seconds
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        await asyncio.sleep(min(settle, timeout))
+        deadline = min(loop.time() + timeout, run.deadline)
+        await asyncio.sleep(max(min(settle, deadline - loop.time()), 0.0))
+        mode = None
         while session.ready and not run.cancel_requested:
             age = session.console_output_age
             if age is not None and age >= settle:
-                return run.matcher.classify(run.stream.text.rsplit("\n", 1)[-1])
+                mode = run.matcher.classify(self._current_line(run))
+                if not wanted or mode in wanted:
+                    return mode
             if loop.time() >= deadline:
-                return None
+                return mode if not wanted else None
             await asyncio.sleep(0.02)
         return None
 
     async def _cleanup(self, run: Any) -> None:
-        """After a failure or cancel: stop whatever runs (the interrupt key,
-        then the redisplay key), leave configuration mode through the
-        ``discard`` flow, then restore paging from the idle prompt. A second
-        cancel stops it; what stayed changed shows in the result."""
+        """After a failure or cancel: bring the console back to its prompt and
+        out of configuration mode, then restore paging. A commit or save that
+        may still run is waited for, never interrupted; anything else gets the
+        interrupt key, then the redisplay key. A second cancel stops it."""
         loop = asyncio.get_running_loop()
+        config = console_profiles.CONFIG_MODE
         run.cancel_requested = False
-        steps = len(self.discard_flow) + max(len(run.definition.restore), 1)
-        run.deadline = loop.time() + RECOVERY_QUIET + 2 * CLEANUP_KEY_WAIT + RESTORE_TIMEOUT * steps
-        mode = await self._settled_mode(run, RECOVERY_QUIET)
-        for key in (self.interrupt_key, self.redisplay_key or self.interrupt_key):
-            if mode in (PROMPT_MODE, console_profiles.CONFIG_MODE) or run.cancel_requested or not run.session.ready:
-                break
-            version = run.stream.version
-            await run.session.send_console(run.owner, key)
-            await run.stream.wait_change(version, CLEANUP_KEY_WAIT)
-            mode = await self._settled_mode(run, CLEANUP_KEY_WAIT)
-        if mode == console_profiles.CONFIG_MODE:
+        run.deadline = loop.time() + self.cleanup_budget
+        if self.phase in ("commit", "save"):
+            mode = await self._settled_mode(run, min(COMMIT_WAIT, run.definition.limits.step_timeout),
+                                            wanted=(PROMPT_MODE, config))
+        else:
+            mode = await self._settled_mode(run, RECOVERY_QUIET)
+            for key in (self.interrupt_key, self.redisplay_key or self.interrupt_key):
+                if mode in (PROMPT_MODE, config) or run.cancel_requested or not run.session.ready:
+                    break
+                version = run.stream.version
+                await run.session.send_console(run.owner, key)
+                await run.stream.wait_change(version, max(min(CLEANUP_KEY_WAIT, run.deadline - loop.time()), 0.0))
+                mode = await self._settled_mode(run, CLEANUP_KEY_WAIT)
+        if mode == config:
             run.mode = mode
-            self.discarded = await self._discard(run)
+            self.discarded = await self._discard(run, verified=True)
             mode = run.mode
+        elif mode != PROMPT_MODE and self._current_line(run).rstrip().endswith(")#"):
+            # A configuration sub-mode the profile does not know: back out anyway.
+            self.discarded = await self._discard(run, verified=False)
+            mode = run.mode if self.discarded else None
         if mode != PROMPT_MODE:
+            if self.discarded is None:
+                self.discarded = False  # not known to be out of configuration mode
             _logger.info("assistant configuration run %s: the console did not return to its prompt", run.id)
             return
         run.mode = PROMPT_MODE
         with suppress(RunCancelled):
             await self._restore(run)
 
-    async def _discard(self, run: Any) -> bool:
+    async def _discard(self, run: Any, *, verified: bool) -> bool:
         """Type the ``discard`` flow; whether it ended at the idle prompt
-        without an error. Each step is recorded under ``discard``."""
+        without an error. ``verified``: the console sits at a recognized
+        configuration prompt (else the first step is sent without that check).
+        Each step is recorded under ``discard``."""
         entries = run.record.setdefault("discard", [])
-        for flow in self.discard_flow:
+        for index, flow in enumerate(self.discard_flow):
             expected = PROMPT_MODE if flow.expect == console_profiles.EXPECT_READY else console_profiles.CONFIG_MODE
             entry = {"command": flow.send, "status": DISPATCH_PENDING}
             dispatched = False
             try:
-                await self._await_idle_prompt(run, RESTORE_TIMEOUT, f"Discard step ({flow.send})")
+                if verified or index:
+                    await self._await_idle_prompt(run, RESTORE_TIMEOUT, f"Discard step {index + 1}")
                 run.stream.mark()
                 run.scanned = 0
                 entries.append(entry)
@@ -829,7 +937,7 @@ class _ConfigRunner(_CommandRunner):
                              getattr(exc, "reason", type(exc).__name__))
                 return False
             run.mode = expected
-            entry["status"] = DISPATCH_FAILED if self._error_line(response) else DISPATCH_DONE
+            entry["status"] = DISPATCH_FAILED if self._error_line(response, "discard") else DISPATCH_DONE
             self._persist(run)
             if entry["status"] != DISPATCH_DONE:
                 return False
@@ -1099,7 +1207,7 @@ class _Prepare:
             if shared:
                 # Nothing is typed into the user's console to change its state:
                 # it would stay changed (privileged, signed in, past a dialog).
-                if kind is None or kind == "config":
+                if kind is None or kind in ("config", _CONFIRM_MODE):
                     raise ConsoleCommandError("user_busy")
                 raise ConsoleCommandError("privilege_required", _SHARED_EXEC)
             if sends >= MAX_PREPARE_SENDS or loop.time() >= deadline:
@@ -1426,7 +1534,8 @@ class ConsoleCommandService:
         node, profile = self._node_profile(user, lab_data, node_id)
         if profile.config is None:
             raise ConsoleCommandError("config_unsupported")
-        if isinstance(lines, (str, bytes)) or not isinstance(lines, Sequence) or not lines:
+        if (isinstance(lines, (str, bytes)) or not isinstance(lines, Sequence) or not lines
+                or len(lines) > max(MAX_CONFIG_REQUEST, 2 * profile.config.max_lines)):
             raise ConsoleCommandError("invalid_lines")
         if save and not profile.flows.save:
             raise ConsoleCommandError("save_unsupported")
@@ -1449,19 +1558,26 @@ class ConsoleCommandService:
         except console_profiles.ConsoleProfileError:
             raise ConsoleCommandError("redaction_unavailable") from None
         normalized = [str(item["line"]) for item in explained]
-        definition, layout = console_profiles.build_config_definition(
-            profile, normalized, definition_id=CONFIG_DEFINITION_ID, save=save,
-        )
+        try:
+            definition, layout = console_profiles.build_config_definition(
+                profile, normalized, definition_id=CONFIG_DEFINITION_ID, save=save,
+            )
+        except console_profiles.ConsoleProfileError as exc:
+            raise ConsoleCommandError("invalid_lines", str(exc)) from None
         profile_id = getattr(profile, "id", "")
-        runner = _ConfigRunner(
-            self._automation()._runner(), definition, profile=profile, layout=layout,
-            interrupt_key=INTERRUPT_KEYS.get(profile_id, INTERRUPT_KEY), redisplay_key=REDISPLAY_KEYS.get(profile_id),
-        )
+        try:
+            runner = _ConfigRunner(
+                self._automation()._runner(), definition, profile=profile, layout=layout,
+                interrupt_key=INTERRUPT_KEYS.get(profile_id, INTERRUPT_KEY),
+                redisplay_key=REDISPLAY_KEYS.get(profile_id),
+            )
+        except console_profiles.ConsoleProfileError:
+            raise ConsoleCommandError("redaction_unavailable") from None
         context, target = self._bind(
             user=user, credential_id=credential_id, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data,
             node_id=node_id, node=node, profile=profile, commands=normalized, runner=runner,
         )
-        via, run_id, _session = await self._run(context, target, slack=2 * CLEANUP_KEY_WAIT + RESTORE_TIMEOUT * len(runner.discard_flow))
+        via, run_id, _session = await self._run(context, target, slack=runner.cleanup_budget)
         result = self._config_result(context, via, run_id)
         await self._audit(audit, "console.config", {
             "node_id": node_id, "via": via, "run_id": run_id, "status": result.status, "reason": result.reason,
@@ -1551,6 +1667,8 @@ class ConsoleCommandService:
     async def _run_headless(self, context: _Context, *, slack: float = 0.0) -> tuple[str, str, RecordingSession]:
         """Attach headlessly (as the console automation does) and run there."""
         automation = context.automation
+        # The attachment waits for the run's backing out too.
+        automation.finish_slack = slack
 
         async def arm(attached: AttachedConsole) -> None:
             context.lease.take()
@@ -1659,12 +1777,26 @@ class ConsoleCommandService:
                     output = ""
             lines.append(ConfigLine(index=index, line=line, status=runner.line_status.get(index, LINE_NOT_SENT),
                                     output=output))
+        if record.get("status") == STATUS_RUNNING:
+            # Still backing out after the wait: report what is known so far.
+            return ConfigRunResult(
+                node_id=context.node_id, status=CONFIG_PENDING, reason=None, lines=tuple(lines),
+                committed=runner.committed, saved=runner.saved, run_id=run_id, via=via,
+                message="The run is still ending. Read its record again by run id.",
+            )
         succeeded = record.get("status") == STATUS_SUCCEEDED
+        typed = any(line.status != LINE_NOT_SENT for line in lines)
+        rolled_back: bool | None = None
+        if typed and not runner.applied:
+            if not context.profile.config.commit:
+                rolled_back = False  # each line took effect as it was typed
+            elif runner.committed is False:
+                rolled_back = runner.discarded is True
         return ConfigRunResult(
             node_id=context.node_id, status=CONFIG_APPLIED if runner.applied else CONFIG_FAILED,
             reason=None if succeeded else (record.get("reason") or "failed"), lines=tuple(lines),
             committed=runner.committed, saved=runner.saved, run_id=run_id, via=via, discarded=runner.discarded,
-            message=None if succeeded else record.get("message"),
+            rolled_back=rolled_back, message=None if succeeded else record.get("message"),
             unresolved_settings=tuple(str(item) for item in record.get("unresolved_settings") or ()),
         )
 

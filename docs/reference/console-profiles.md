@@ -114,7 +114,7 @@ The `config` section decides which lines may be typed in configuration mode. The
 | `forbidden_chars` | no | One character class, such as `'[;&\|]'`. A line that contains any of its characters is refused. |
 | `commit` | no | Commands that make the typed lines take effect, run in configuration mode after the last line. Every command must expect `config`. Leave it out for a platform that applies each line as it is typed. |
 | `discard` | yes | Commands that leave configuration mode without keeping uncommitted changes, ending at `ready`. A failed run types them. |
-| `errors` | no | Up to 32 patterns for lines that report a configuration error. They add to the profile's `errors`. |
+| `errors` | no | Up to 32 patterns for lines that report a configuration error. When set, they replace the profile's `errors` for every step in or around configuration mode: entering and leaving it, the lines, `commit`, `save` and `discard`. Turning paging off and back on keeps the profile's `errors`. Use them to tell real errors from information that looks alike. |
 | `max_lines` | no | The most lines one request may hold, 1 to 50 (default 50). |
 | `max_line_chars` | no | The longest line after normalizing, 16 to 256 characters (default 240). |
 
@@ -123,17 +123,20 @@ A profile with `config` must declare a `config` mode and both `config_enter` and
 Each line is normalized like a command, then checked in this order:
 
 1. A line with control characters or non-ASCII text, an empty line, or one longer than `max_line_chars` is refused. Control characters are always refused, whatever the profile says.
-2. A line that contains `{{` or `}}` is refused.
-3. A line that contains a character of `forbidden_chars` is refused.
-4. A line that fully matches a `deny` pattern is refused.
-5. When `allow` is set, a line that fully matches no `allow` pattern is refused.
+2. A line with a quoted value that holds a tab or repeated spaces is refused, because normalizing would change the value. A line is never changed in any other way than collapsing whitespace between words.
+3. A line that contains `{{` or `}}` is refused.
+4. A line that contains a character of `forbidden_chars` is refused.
+5. A line that fully matches a `deny` pattern is refused.
+6. When `allow` is set, a line that fully matches no `allow` pattern is refused.
+
+A request may hold at most 100 lines, or twice `max_lines` if that is more; a longer request is refused before any line is checked.
 
 The shipped profiles use these rules:
 
 | Profile | Rules |
 | --- | --- |
-| `ios` | Any line except: `do`, `end`, `boot …` and `config-register …` (also after `no` or `default`), banners (`banner …`, and `ban` followed by a banner type), `macro …`, `line con …` and `line 0`, `tclsh`, `shell …`, `alias …`, `kron …`, `event …` and `crypto key zeroize …`, in any abbreviation IOS accepts. `?` is forbidden, because it prints help and leaves the line pending. No commit; `discard` is `end`. |
-| `vyos` | Only `set` with at least one path word, `delete` with at least two, and `comment` with a path and a quoted text. A quoted value may only end the line. Lines that touch `system image` or `system console` are refused, as is a word starting with `#`, which starts a shell comment. The characters `` $ ` \ ; & \| < > ! * ? ~ { } ( ) [ ] `` are forbidden, because the VyOS shell would expand or interpret them. `commit` is `commit`; `discard` is `exit discard`. Errors: `Set failed`, `Delete failed`, `Comment failed`, `Commit failed`, `Save failed`, `Configuration path: […] is not valid` and `[[…]] failed`. |
+| `ios` | Any line except, in any abbreviation IOS accepts: `do`, `end`, `boot …` and `config-register …` (also after `no` or `default`); commands that read free text up to a delimiter or `quit`: banners (`banner …`, and `ban` followed by a banner type), `macro …`, `menu …`, `certificate …`, and `crypto pki import …` and `crypto key import …`; commands that ask a question: `crypto key generate rsa` without `modulus`, `crypto pki authenticate …` and `key config-key …`; prompt changes: `prompt …` and `service prompt …`; `line con …` and `line 0`; `tclsh`, `shell …` (also `sh` followed by words), `alias …`, `kron …`, `event …`; and `crypto key zeroize …`. `?` is forbidden, because it prints help and leaves the line pending. No commit; `discard` is `end`. Errors are `% Invalid …`, `% Incomplete …`, `% Ambiguous …`, `% Unrecognized …`, `% Unknown …`, `% Bad …` and similar, and `% … overlaps …`; other `% ` lines, such as `% Generating 2048 bit RSA keys`, are information. Any parenthesised prompt, such as `R1(config-if)#` or `R1(dhcp-config)#`, is configuration mode. |
+| `vyos` | Only `set` with at least one path word, `delete` with at least two, and `comment` with a path and a quoted text. A quoted value may only end the line. Path words must not start with `-`. Lines that touch `system image`, `system console`, `system task-scheduler` or `container`, `set service event-handler …` (these run commands as root), and `delete system login` with or without `user X` (which locks the console out) are refused, as is a word starting with `#`, which starts a shell comment. Creating users and setting their passwords stays allowed; the run record redacts the passwords. The characters `` $ ` \ ; & \| < > ! * ? ~ { } ( ) [ ] `` are forbidden, because the VyOS shell would expand or interpret them. `commit` is `commit`; `discard` is `exit discard`. Errors: `Invalid command`, `Incomplete command` and `Ambiguous command`, `Set failed`, `Delete failed`, `Comment failed`, `Commit failed`, `Save failed`, `Configuration path: […] is not valid` and `[[…]] failed`. |
 
 ### How a configuration run works
 
@@ -145,11 +148,11 @@ A configuration run follows the same rules as a command run: the same console ch
 4. if a save was requested, runs `save` from the idle prompt;
 5. restores paging.
 
-A line error, a commit error or a line that leaves configuration mode stops the run. The remaining lines are not sent, `discard` runs and paging is restored. A step that outlives `limits.step_timeout`, or a run that outlives `limits.run_timeout`, is stopped with the profile's interrupt key first. A run cancelled by its caller backs out the same way.
+A line error, a commit error, a line that leaves configuration mode, or a line that asks a question stops the run. A question is a line in the profile's `confirm` mode, such as `[confirm]` or `[yes/no]`: nothing answers it, and the line fails with `needs_confirmation`. The remaining lines are not sent, `discard` runs and paging is restored. A step that outlives `limits.step_timeout`, or a run that outlives `limits.run_timeout`, is stopped with the profile's interrupt key first, except a commit or save: the run never interrupts one, and waits for its prompt instead. A run cancelled by its caller backs out the same way. If the console shows an unknown prompt that ends in `)#`, `discard` still runs.
 
-On IOS each line takes effect as it is typed. After a failure, lines reported as `ok` stay applied; `discard` only leaves configuration mode.
+The result reports each line as `ok`, `error`, `unknown` (typed, but the run ended before the device confirmed it) or `not_sent`. `committed` and `saved` are unknown when a commit or save was typed but never confirmed. `rolled_back` says whether the typed lines were undone. A profile with a commit flow rolls back uncommitted lines through `discard`. On IOS each line takes effect as it is typed, so after a failure lines reported as `ok` stay applied and `rolled_back` is false; `discard` only leaves configuration mode.
 
-The run record lists the lines with secrets redacted, as described below.
+The run record lists each line with everything after its first word redacted, as the line would be redacted when echoed at a configuration prompt. Step labels and failure messages name a line by its number, never by its text. A console recording made during the run records the redacted lines as keystrokes. The device's echo of each line is kept in the recording as the console showed it: the assistant's recording tools redact it when they read it, but the recording download and viewer in the web UI show it unredacted, as they show anything typed on a console.
 
 ## Redaction
 

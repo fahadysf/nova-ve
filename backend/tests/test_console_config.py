@@ -18,7 +18,9 @@ from pathlib import Path
 
 import pytest
 
-from app.services import console_profiles
+from types import SimpleNamespace
+
+from app.services import console_profiles, mcp_tools
 from app.services import console_snippets as cs
 from app.services import lab_console_commands as lcc
 from app.services.console_profiles import (
@@ -28,8 +30,9 @@ from app.services.console_profiles import (
     explain_config_lines,
     load_profiles,
 )
+from app.services.console_recording import lab_recordings_dir
 from app.services.ws_hub import ws_hub
-from tests.console_fakes import FakeIol, FakeVyos
+from tests.console_fakes import IOS_INVALID, FakeIol, FakeVyos
 from tests.test_console_snippets import LAB_ID, NODE_ID, until
 from tests.test_lab_console_commands import (  # noqa: F401 — fixtures used by name
     ADMIN,
@@ -102,6 +105,31 @@ def vyos():
         ("crypto key zeroize rsa", False),
         ("cry k zer", False),
         ("description what?", False),
+        # Free text, interactive questions and prompt changes (#562 review).
+        ("certificate ca 01", False),
+        ("cert ca 01", False),
+        ("crypto pki import TP pem terminal", False),
+        ("crypto key import rsa K pem terminal", False),
+        ("cry k imp rsa K terminal", False),
+        ("menu M title ^x^", False),
+        ("menu M command 1 show ver", False),
+        ("crypto key generate rsa", False),
+        ("crypto key generate rsa general-keys", False),
+        ("crypto key generate rsa modulus 2048", True),
+        ("crypto key generate rsa general-keys modulus 2048", True),
+        ("crypto pki authenticate TP", False),
+        ("key config-key password-encrypt", False),
+        ("key chain K1", True),
+        ("prompt R1-%p", False),
+        ("no service prompt config", False),
+        ("service password-encryption", True),
+        # The shortest abbreviations IOS accepts.
+        ("sh processing full", False),
+        ("li c 0", False),
+        ("li con 0", False),
+        ("shutdown", True),
+        ("sh", True),
+        ("no sh", True),
     ],
 )
 def test_ios_config_lines(ios, line, allowed):
@@ -154,6 +182,25 @@ def test_ios_config_lines(ios, line, allowed):
         ('set interfaces ethernet eth1 description "a" b', False),
         ('set interfaces ethernet eth1 description "unterminated', False),
         ("set interfaces ethernet eth1 description 'a' 'b'", False),
+        # Commands run as root, and sign-in lockout (#562 review).
+        ("set system task-scheduler task t executable path /bin/sh", False),
+        ("delete system task-scheduler task t", False),
+        ("set service event-handler event e script path /config/x", False),
+        ("set container name c image alpine", False),
+        ("delete container name c", False),
+        ("delete system login", False),
+        ("delete system login user vyos", False),
+        ("delete system login user vyos authentication public-keys k", True),
+        ("set system login user ops authentication plaintext-password Pw-2", True),
+        ("set service ssh port 22", True),
+        # No shell options; quoted values are never altered by normalising.
+        ("set -o vi", False),
+        ("set x -e", False),
+        ("delete interfaces -x", False),
+        ('set interfaces ethernet eth1 description "a  b"', False),
+        ('set interfaces ethernet eth1 description "a\tb"', False),
+        ('set interfaces ethernet eth1 description "a b"', True),
+        ("set interfaces   ethernet eth1  description 'x y'", True),
     ],
 )
 def test_vyos_config_lines(vyos, line, allowed):
@@ -172,7 +219,7 @@ def test_vyos_config_lines(vyos, line, allowed):
         ("   ", "empty"),
         ("", "empty"),
         ("set " + "a" * 237, "longer than 240"),
-        ("set " + "a " * 3000, "longer than 240"),
+        ("set " + "a " * 3000, "longer than 4096"),
         ("set a {{b}}", "{{ or }}"),
         (42, "must be text"),
     ],
@@ -414,6 +461,7 @@ async def test_ios_line_error_stops_discards_and_leaves_the_rest_unsent(config_e
     assert "% Invalid input detected" in result.lines[1].output
     assert result.lines[2].output == ""
     assert result.discarded is True and result.saved is False and result.committed is None
+    assert result.rolled_back is False  # IOS: the first line stays applied
     assert "Line" not in (result.message or "") or "Invalid input" in result.message
     assert env.fake.submitted == ["terminal length 0", "configure terminal", "interface Ethernet0/1", "bad command",
                                   "end", "terminal length 24"]
@@ -435,7 +483,7 @@ async def test_vyos_line_error_discards_uncommitted_lines(config_env):
     assert (result.status, result.reason, result.committed) == ("failed", "line_error", False), result
     assert statuses(result) == ["ok", "error", "not_sent"]
     assert "Set failed" in result.lines[1].output
-    assert result.discarded is True
+    assert result.discarded is True and result.rolled_back is True
     assert env.fake.submitted[-2:] == ["exit discard", "set terminal length 24"]
     assert "commit" not in env.fake.submitted
     assert env.fake.pending == [] and env.fake.committed == [] and env.fake.mode == "op"
@@ -454,7 +502,7 @@ async def test_vyos_commit_failure_discards(config_env):
 
     assert (result.status, result.reason) == ("failed", "commit_failed"), result
     assert statuses(result) == ["ok"]
-    assert (result.committed, result.saved, result.discarded) == (False, False, True)
+    assert (result.committed, result.saved, result.discarded, result.rolled_back) == (False, False, True, True)
     assert "[[interfaces ethernet eth1]] failed" in result.message
     assert env.fake.submitted[-3:] == ["commit", "exit discard", "set terminal length 24"]
     assert env.fake.pending == [] and env.fake.committed == [] and env.fake.saved is None
@@ -471,7 +519,7 @@ async def test_vyos_save_failure_keeps_the_applied_commit(config_env):
     result = await apply(env, ["set system host-name R1"], save=True)
 
     assert (result.status, result.reason) == ("applied", "save_failed"), result
-    assert (result.committed, result.saved) == (True, False)
+    assert (result.committed, result.saved, result.rolled_back) == (True, False, None)
     assert env.fake.committed == ["set system host-name R1"] and env.fake.saved is None
     # Configuration mode left again (nothing uncommitted to lose), paging restored.
     assert env.fake.submitted[-3:] == ["save", "exit discard", "set terminal length 24"]
@@ -598,7 +646,8 @@ async def test_a_hung_line_is_interrupted_then_discarded(config_env):
     result = await apply(env, ["interface Ethernet0/1", "interface Ethernet0/2", "no shutdown"], save=True)
 
     assert (result.status, result.reason) == ("failed", "prompt_timeout"), result
-    assert statuses(result) == ["ok", "error", "not_sent"]
+    assert statuses(result) == ["ok", "unknown", "not_sent"]
+    assert result.rolled_back is False  # IOS: the first line stays applied
     assert device.aborts == 1  # the profile's interrupt key (Ctrl-^) stopped it
     assert result.discarded is True and result.saved is False
     assert env.fake.submitted[-2:] == ["end", "terminal length 24"]
@@ -637,25 +686,66 @@ async def test_a_log_message_after_the_prompt_is_answered_with_the_redisplay_key
     await env.settled()
 
 
+ABBREVIATED_SECRETS = [
+    ("username admin secret 0 Foo-Secr3t-9", "Foo-Secr3t-9"),
+    ("username admin pass 0 hunter2", "hunter2"),
+    ("username ops sec 0 Hunt3r-sec", "Hunt3r-sec"),
+    ("enable sec 0 Topsecret", "Topsecret"),
+    ("enable pass Enpass-77", "Enpass-77"),
+    ("snmp-server comm PUBLIC-RO RO", "PUBLIC-RO"),
+    ("tacacs-server ke Tac-K3y", "Tac-K3y"),
+]
+
+
 @pytest.mark.asyncio
-async def test_lines_are_redacted_in_the_run_record_and_captures(config_env):
+async def test_lines_are_redacted_in_the_record_captures_and_recording(config_env, monkeypatch):
     env = await config_env(FakeIol(setup=False, mode="privileged"))
-    secret = "Foo-Secr3t-9"
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.3)
+    session.start_recording()
+    lines = [line for line, _secret in ABBREVIATED_SECRETS]
+    secrets = [secret for _line, secret in ABBREVIATED_SECRETS]
 
-    result = await apply(env, [f"username admin secret 0 {secret}", f"enable secret {secret}"])
+    result = await apply(env, [*lines, "bad line"])
 
-    assert result.status == "applied", result
-    assert f"username admin secret 0 {secret}" in env.fake.submitted  # the device got the real line
+    session.stop_recording()
+    assert (result.status, result.reason, result.via) == ("failed", "line_error", "shared"), result
+    start = env.fake.submitted.index("configure terminal") + 1
+    assert env.fake.submitted[start:start + len(lines)] == lines  # the device got the real lines
     record = env.runner.get_run(lab_file=env.lab_file, lab_id=LAB_ID, run_id=result.run_id)
     commands = [step["command"] for step in record["plan"]]
-    assert "username admin secret [redacted]" in commands and "enable secret [redacted]" in commands
-    assert secret not in json.dumps(record)
+    assert commands[2:2 + len(lines)] == [line.split()[0] + " [redacted]" for line in lines]
+    # Step labels and messages name the line by number, never by its text.
+    assert record["message"].startswith("Line 8 reported an error: % Invalid input")
     run_dir = cs.runs_root(env.lab_file, LAB_ID) / result.run_id
     files = [path for path in run_dir.iterdir() if path.is_file()]
-    assert files and all(secret not in path.read_text() for path in files)
-    assert all(secret not in line.output for line in result.lines)
-    assert secret not in repr(env.reports)
-    await env.settled()
+    for secret in secrets:
+        assert secret not in json.dumps(record)
+        assert all(secret not in path.read_text() for path in files)
+        assert all(secret not in line.output for line in result.lines)
+        assert secret not in repr(env.reports)
+    # The recording's keystrokes hold the redacted lines; the device's echo is
+    # kept as the console showed it, and redacted when the assistant reads it.
+    recordings = list((lab_recordings_dir(env.lab_file, LAB_ID) / str(NODE_ID)).iterdir())
+    cast = next(path for path in recordings if path.suffix == ".cast")
+    inputs = "".join(json.loads(line)[2] for line in cast.read_text().splitlines()[1:] if json.loads(line)[1] == "i")
+    assert "username [redacted]\r" in inputs
+    assert not any(secret in inputs for secret in secrets)
+    log = next(path for path in recordings if path.suffix == ".log")
+    assert "hunter2" in log.read_text()
+
+    async def rest(request, credential, method, path, **kwargs):
+        return {"data": {"text": log.read_text(), "truncated": False}}
+
+    monkeypatch.setattr(mcp_tools, "_rest", rest)
+    monkeypatch.setattr(mcp_tools, "_filename", lambda principal, lab: EVENT_KEY)
+    read = await mcp_tools._read_recording(None, None, None, SimpleNamespace(
+        lab=EVENT_KEY, recording_id=f"{NODE_ID}--{cast.name}", offset=0, limit=20000,
+    ))
+    assert "Router(config)#username [redacted]" in read["text"]
+    assert not any(secret in read["text"] for secret in secrets)
 
 
 @pytest.mark.asyncio
@@ -674,6 +764,8 @@ async def test_cancelling_the_caller_discards_and_releases(config_env):
     await env.settled()
     assert device.aborts == 1
     assert device.pending == [] and device.committed == [] and device.mode == "op"
+    record = env.runner.list_runs(lab_file=env.lab_file, lab_id=LAB_ID)[0]
+    assert [entry["status"] for entry in record["sent"]][-1] == "unknown"
     assert device.submitted[-2:] == ["exit discard", "set terminal length 24"]
     await released(head)
     (record,) = env.runner.list_runs(lab_file=env.lab_file, lab_id=LAB_ID)
@@ -694,4 +786,154 @@ async def test_a_second_run_of_the_same_user_is_refused(config_env):
     device.release.set()
     result = await task
     assert result.status == "applied", result
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_an_ios_sub_mode_outside_config_is_configuration_mode(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    result = await apply(env, ["ip dhcp pool LAN", "network 10.0.0.0 255.255.255.0", "exit", "interface Ethernet0/1"])
+
+    assert (result.status, result.reason) == ("applied", None), result
+    assert env.fake.config_lines == ["ip dhcp pool LAN", "network 10.0.0.0 255.255.255.0", "interface Ethernet0/1"]
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_configuration_prompt_is_still_backed_out(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    result = await apply(env, ["interface Ethernet0/1", "odd-mode", "no shutdown"])
+
+    assert (result.status, result.reason) == ("failed", "prompt_timeout"), result
+    assert statuses(result) == ["ok", "unknown", "not_sent"]
+    # Its prompt ends in ")#": discard ran without a recognized prompt.
+    assert result.discarded is True and result.rolled_back is False
+    assert env.fake.submitted[-2:] == ["end", "terminal length 24"]
+    assert env.fake.mode == "privileged" and env.fake.terminal_length == 24
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_prompt_reports_discarded_false(config_env):
+    class Stuck(FakeIol):
+        async def abort(self, send):
+            return None
+
+        async def redisplay(self, send):
+            return None
+
+    device = Stuck(setup=False, mode="privileged")
+    device.pause["interface Ethernet0/2"] = 30
+    device.ABORT_KEY = "\x00"  # nothing stops the hung line
+    env = await config_env(device)
+
+    result = await apply(env, ["interface Ethernet0/2"])
+
+    assert (result.status, result.reason, result.discarded) == ("failed", "prompt_timeout", False), result
+    assert result.unresolved_settings == ("paging",)
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_information_lines_starting_with_percent_are_not_errors(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    result = await apply(env, ["crypto key generate rsa modulus 2048", "ip http secure-server"])
+
+    assert (result.status, result.reason) == ("applied", None), result
+    assert "% Generating 2048 bit RSA keys" in result.lines[0].output
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_confirmation_question_fails_the_line_unanswered(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    result = await apply(env, ["interface Ethernet0/1", "no username bob", "no shutdown"])
+
+    assert (result.status, result.reason) == ("failed", "needs_confirmation"), result
+    assert statuses(result) == ["ok", "error", "not_sent"]
+    assert "[confirm]" in result.lines[1].output
+    assert "no username bob" not in env.fake.config_lines  # nothing confirmed it
+    assert env.fake.submitted[-2:] == ["end", "terminal length 24"] and env.fake.mode == "privileged"
+    assert result.discarded is True
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_commit_is_waited_for_not_interrupted(config_env):
+    device = FakeVyos(banner=True)
+    device.pause["commit"] = 3.0  # longer than the 2 s step timeout
+    env = await config_env(device, template="vyos", node_type="qemu")
+
+    result = await apply(env, ["set system host-name R1"], save=True)
+
+    assert (result.status, result.reason) == ("failed", "prompt_timeout"), result
+    assert result.committed is None and result.saved is False and result.rolled_back is None
+    assert device.aborts == 0 and "\x03" not in "".join(device.received)
+    # The commit finished on its own; nothing was left uncommitted to discard.
+    assert device.committed == ["set system host-name R1"] and device.pending == []
+    assert device.submitted[-2:] == ["exit discard", "set terminal length 24"] and device.mode == "op"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_paging_restore_is_reported(config_env):
+    class NoRestore(FakeIol):
+        async def answer(self, line, send):
+            if line == "terminal length 24":
+                await send(IOS_INVALID + self.prompt())
+                return
+            await super().answer(line, send)
+
+    env = await config_env(NoRestore(setup=False, mode="privileged"))
+
+    result = await apply(env, ["interface Ethernet0/1"])
+
+    assert (result.status, result.unresolved_settings) == ("applied", ("paging",)), result
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_request_far_over_the_line_limit_is_refused_unread(config_env, monkeypatch):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+    checked = []
+    monkeypatch.setattr(console_profiles, "explain_config_lines", lambda *args: checked.append(args))
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await apply(env, ["interface Ethernet0/1"] * 101)
+
+    assert refused.value.reason == "invalid_lines" and checked == []
+
+
+@pytest.mark.asyncio
+async def test_a_definition_that_cannot_be_built_is_invalid_lines(config_env, monkeypatch):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    def broken(*args, **kwargs):
+        raise ConsoleProfileError("steps must have between 1 and 64 entries.")
+
+    monkeypatch.setattr(console_profiles, "build_config_definition", broken)
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await apply(env, ["interface Ethernet0/1"])
+
+    assert (refused.value.reason, refused.value.code) == ("invalid_lines", 400)
+    assert env.fake.received == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_still_ending_is_reported_pending(config_env, monkeypatch):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+    get_run = cs.SnippetRunService.get_run
+
+    def running(self, **kwargs):
+        return {**get_run(self, **kwargs), "status": "running"}
+
+    monkeypatch.setattr(lcc._ConfigRunner, "get_run", running)
+
+    result = await apply(env, ["interface Ethernet0/1"])
+
+    assert (result.status, result.reason) == ("pending", None) and result.run_id
     await env.settled()
