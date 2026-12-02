@@ -500,3 +500,839 @@ async def test_a_profile_without_a_snapshot_section_is_refused_untouched(config_
 
     assert refused.value.reason == "snapshot_unsupported" and device.submitted == []
     await env.settled()
+
+
+# ---------------------------------------------------------------------------
+# Autonomous mode: console changes after a snapshot, diffs and restores
+# ---------------------------------------------------------------------------
+
+from app.config import get_settings  # noqa: E402
+from app.routers import lab_operations  # noqa: E402
+from app.services import lab_assistant as service_module  # noqa: E402
+from app.services import lab_assistant_agent as agent  # noqa: E402
+from app.services import lab_assistant_autonomy as autonomy  # noqa: E402
+from tests.test_lab_assistant import BASE, event  # noqa: E402
+from tests.test_lab_assistant_agent import (  # noqa: E402,F401 - fixtures
+    ALICE,
+    call,
+    client,
+    engine,
+    make_service,
+    payload,
+    say,
+    tool_messages,
+    use,
+    who,
+)
+from tests.test_lab_assistant_autonomy import (  # noqa: E402,F401 - fixtures
+    auto_turn,
+    autonomous_on,
+    data_of,
+    events_named,
+    grant_on,
+    results,
+)
+from tests.test_lab_assistant_console_config import FakeEngine, console, profiles  # noqa: E402,F401
+from tests.test_lab_assistant_review import rewrite  # noqa: E402
+from tests.test_lab_build_api import labs  # noqa: E402,F401 - fixture
+
+MARK = "SNAPSHOT-ONLY-7f3c"
+BEFORE = f"hostname R1\n!\ndescription {MARK}\n!\ninterface Loopback1\n!\nend\n"
+LINES = ["interface Loopback9", "ip address 10.9.9.9 255.255.255.255"]
+
+
+class SnapEngine(FakeEngine):
+    """The recording console engine of the review tests, with snapshots, exports and restores (#563).
+
+    ``config`` is what the device would export now: applied lines are added to
+    it and a restore puts the snapshot's text back. ``order`` records every
+    call in sequence.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.config = BEFORE
+        self.order: list[str] = []
+        self.snapshots: list[dict] = []
+        self.exports: list[dict] = []
+        self.restores: list[dict] = []
+        self.cancelled: list[str] = []
+        self.snapshot_status, self.snapshot_reason, self.checkpoint_ok = "taken", None, True
+        self.snapshot_refusal = None
+        self.snapshot_gate: asyncio.Event | None = None
+        self.export_reason = None
+        self.restore_status = "restored"
+        self.busy_users: set[str] = set()
+        self.saved_text: dict[str, str] = {}
+
+    async def apply_config(self, *, on_started=None, **kwargs):
+        self.order.append("apply")
+        if on_started is not None:
+            on_started(f"run-{len(self.calls) + 1}")
+        result = await super().apply_config(**kwargs)
+        if result.status == "applied":
+            self.config = self.config.replace("end\n", "".join(f"{line}\n" for line in kwargs["lines"]) + "end\n")
+        return result
+
+    async def snapshot(self, *, user, lab_file, lab_id, lab_data, node_id, checkpoint_name, audit=None,
+                       on_started=None, expected_host=None):
+        self.order.append("snapshot")
+        self.snapshots.append({"user": user.username, "node_id": node_id, "checkpoint": checkpoint_name,
+                               "expected_host": expected_host})
+        if on_started is not None:
+            on_started(f"snap-{len(self.snapshots)}")
+        if self.snapshot_gate is not None:
+            await self.snapshot_gate.wait()
+        if self.snapshot_refusal is not None:
+            raise lcc.ConsoleCommandError(self.snapshot_refusal)
+        taken = self.snapshot_status == "taken" and checkpoint_name not in self.cancelled
+        if taken and checkpoint_name:
+            self.saved_text[checkpoint_name] = self.config
+        return lcc.SnapshotResult(
+            node_id=node_id, status="taken" if taken else "failed",
+            reason=None if taken else (self.snapshot_reason or "cancelled"), message=None,
+            export_text=self.config if taken else None, truncated=self.snapshot_reason == "export_truncated",
+            checkpoint_ok=(self.checkpoint_ok if taken else False) if checkpoint_name else None,
+            run_id=f"snap-{len(self.snapshots)}", via="headless", prompt="R1#",
+        )
+
+    async def export_config(self, *, user, lab_file, lab_id, lab_data, node_id, audit=None, on_started=None,
+                            expected_host=None):
+        self.order.append("export")
+        self.exports.append({"user": user.username, "node_id": node_id})
+        if self.export_reason is not None:
+            return lcc.SnapshotResult(node_id=node_id, status="failed", reason=self.export_reason, message=None,
+                                      export_text=None, truncated=False, checkpoint_ok=None, run_id="export",
+                                      via="headless", prompt="R1#")
+        return lcc.SnapshotResult(node_id=node_id, status="taken", reason=None, message=None, export_text=self.config,
+                                  truncated=False, checkpoint_ok=None, run_id="export", via="headless", prompt="R1#")
+
+    async def restore_snapshot(self, *, user, lab_file, lab_id, lab_data, node_id, checkpoint_name, expected_host,
+                               snapshot_host, audit=None, on_started=None):
+        self.order.append("restore")
+        self.restores.append({"user": user.username, "node_id": node_id, "checkpoint": checkpoint_name,
+                              "expected_host": expected_host, "snapshot_host": snapshot_host})
+        done = self.restore_status == "restored"
+        if done:
+            self.config = self.saved_text.get(checkpoint_name, self.config)
+        return lcc.RestoreResult(
+            node_id=node_id, status=self.restore_status, reason=None if done else "restore_failed",
+            message=None if done else "The restore reported an error.", export_text=self.config if done else None,
+            truncated=False, run_id="restore-1", via="headless", prompt="R1#", changes_sent=True,
+        )
+
+    def cancel_run(self, *, lab_file, lab_id, run_id):
+        self.cancelled.append(run_id)
+        if self.gate is not None:
+            self.gate.set()
+        if self.snapshot_gate is not None:
+            self.snapshot_gate.set()
+        return True
+
+    def busy(self, username):
+        return username in self.busy_users
+
+
+@pytest.fixture
+def auto_console(console, autonomous_on, monkeypatch):
+    """Autonomous mode with console access on, R1 and R2 running IOS consoles, and the snapshot-aware engine."""
+    engine_ = SnapEngine()
+    monkeypatch.setattr(lcc, "get_console_command_service", lambda: engine_)
+    console.engine = engine_
+    return console
+
+
+def cfg(node_id=1, lines=None, **extra):
+    return call("apply_console_config", node_id=node_id, lines=list(lines or LINES), **extra)
+
+
+def configure_call(node_id=1, lines=None, **extra):
+    return use(cfg(node_id, lines, **extra))
+
+
+async def console_turn(client, service, conversation_id, *calls, reply="Done."):
+    return await auto_turn(client, service, conversation_id, *calls, say(reply))
+
+
+@pytest.mark.asyncio
+async def test_a_console_change_is_applied_after_the_nodes_snapshot(client, auto_console, audit_events):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await grant_on(client)
+    assert grant["console_config"] is True
+
+    _turn, events = await console_turn(client, service, conversation_id, configure_call())
+
+    result = data_of(results(service)[0])
+    assert (result["status"], result["snapshot"]) == ("applied", "taken"), result
+    assert engine_.order[:2] == ["snapshot", "apply"]
+    (taken,) = engine_.snapshots
+    assert NAME_RE.fullmatch(taken["checkpoint"]) and taken["user"] == "alice"
+    assert engine_.calls[0]["lines"] == LINES
+    record = service._grants[grant["id"]]
+    assert (record.plans_applied, record.lines_used) == (1, len(LINES))
+    snapshot_ = record.snapshots[1]
+    assert snapshot_.status == "taken" and snapshot_.checkpoint == taken["checkpoint"] and MARK in snapshot_.export_text
+    assert [entry["status"] for entry in result["result"]["lines"]] == ["ok", "ok"]
+    assert [entry["line"] for entry in result["result"]["lines"]] == ["interface [redacted]", "ip [redacted]"]
+    await service.settle()
+    (audit,) = events_named(audit_events, "assistant.snapshot")
+    assert set(audit.detail) == {"grant_id", "node_id", "outcome", "reason", "chars", "checkpoint", "run_id"}
+    assert audit.detail["outcome"] == "taken" and audit.detail["checkpoint"] is True
+    assert audit.detail["chars"] == len(BEFORE)
+    applied = [entry for entry in events_named(audit_events, "assistant.apply") if entry.detail["kind"] == "console_config"]
+    assert applied[0].detail["approval"] == "autonomy_grant" and applied[0].detail["grant_id"] == grant["id"]
+    assert MARK not in json.dumps([entry.detail for entry in audit_events])
+    assert taken["checkpoint"] not in json.dumps([entry.detail for entry in audit_events])
+
+
+@pytest.mark.asyncio
+async def test_the_model_and_the_events_never_carry_snapshot_text_or_names(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await grant_on(client)
+
+    turn_, events = await console_turn(client, service, conversation_id, configure_call())
+
+    checkpoint = engine_.snapshots[0]["checkpoint"]
+    seen = json.dumps(service.script.calls)
+    assert MARK not in seen
+    assert not NAME_RE.search(seen)
+    everything = json.dumps(events) + json.dumps(turn_)
+    assert MARK not in everything and checkpoint not in everything
+    conversation = (await client.get(f"{BASE}/conversations/{conversation_id}")).json()["data"]
+    assert MARK not in json.dumps(conversation) and checkpoint not in json.dumps(conversation)
+    # The wrap-up announces what is ready, never the diff.
+    (summary_event,) = event(events, "autonomy_summary")
+    assert summary_event["data"] == {
+        "grant_id": grant["id"], "counts": {"plans_applied": 1, "lines_used": 2, "fallbacks": 0},
+        "nodes": [{"node_id": 1, "diff_available": True}],
+    }
+    assert engine_.order == ["snapshot", "apply", "export"]
+
+
+@pytest.mark.asyncio
+async def test_one_snapshot_per_node_per_grant(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await grant_on(client)
+
+    await console_turn(client, service, conversation_id, configure_call(lines=["interface Loopback9"]),
+                       configure_call(lines=["interface Loopback10"]))
+    await console_turn(client, service, conversation_id, configure_call(lines=["interface Loopback11"]),
+                       configure_call(node_id=2, lines=["interface Loopback12"]))
+
+    assert [entry["node_id"] for entry in engine_.snapshots] == [1, 2]
+    assert len(engine_.calls) == 4
+    assert service._grants[grant["id"]].lines_used == 4
+
+
+@pytest.mark.asyncio
+async def test_a_node_replaced_under_its_id_gets_a_new_snapshot(client, auto_console, labs):
+    service, engine_ = auto_console, auto_console.engine
+    _grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id, configure_call())
+
+    def replace(document):
+        document["nodes"]["1"]["extras"]["uuid"] = "u-new"
+
+    rewrite(labs, replace)
+    await console_turn(client, service, conversation_id, configure_call(lines=["interface Loopback20"]))
+
+    assert [entry["node_id"] for entry in engine_.snapshots] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_profile_without_a_snapshot_lets_the_change_go_ahead_with_none(client, auto_console, monkeypatch):
+    service, engine_ = auto_console, auto_console.engine
+    text = (SHIPPED / "ios.yml").read_text()
+    bare = load_profile_text(re.sub(r"(?ms)^snapshot:.*?(?=^# A ping)", "", text), source="ios.yml")
+    monkeypatch.setattr(console_profiles, "profile_for_node", lambda node: bare)
+    grant, conversation_id = await grant_on(client)
+
+    await console_turn(client, service, conversation_id, configure_call())
+
+    result = data_of(results(service)[0])
+    assert (result["status"], result["snapshot"]) == ("applied", "none")
+    assert engine_.snapshots == [] and len(engine_.calls) == 1
+    summary = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+    (node,) = summary["nodes"]
+    assert node["snapshot"] == "none" and node["diff"]["status"] == "unavailable"
+    assert node["diff"]["reason"] == "no_snapshot" and node["restore"] == {"available": False, "reason": "no_snapshot"}
+
+
+@pytest.mark.parametrize("failure", ["export_failed", "export_truncated", "checkpoint_failed", "refused"])
+@pytest.mark.asyncio
+async def test_a_failed_snapshot_refuses_the_change_and_types_nothing(client, auto_console, audit_events, failure):
+    service, engine_ = auto_console, auto_console.engine
+    if failure == "refused":
+        engine_.snapshot_refusal = "console_in_use"
+    elif failure == "checkpoint_failed":
+        engine_.checkpoint_ok = False
+    else:
+        engine_.snapshot_status, engine_.snapshot_reason = "failed", failure
+    grant, conversation_id = await grant_on(client)
+
+    _turn, events = await console_turn(client, service, conversation_id, use(cfg(), cfg(node_id=2)))
+
+    first = data_of(results(service)[0])
+    assert (first["status"], first["autonomy"]["reason"]) == ("awaiting_approval", "snapshot_failed")
+    assert first["snapshot"] == "failed"
+    assert engine_.calls == []  # nothing typed, on either node
+    record = service._grants[grant["id"]]
+    assert record.live and (record.plans_applied, record.lines_used) == (0, 0)
+    # The turn stops applying: the second request stays a card without a snapshot attempt.
+    assert data_of(results(service)[1])["autonomy"]["reason"] == "halted"
+    assert [entry["node_id"] for entry in engine_.snapshots] == [1]
+    assert any(entry["data"]["reason"] == "snapshot_failed" for entry in event(events, "notice"))
+    plan = service._plans[first["plan_id"]]
+    assert plan.status == "proposed" and plan.autonomy_reason == "snapshot_failed"
+    await service.settle()
+    (audit,) = events_named(audit_events, "assistant.snapshot")
+    assert audit.detail["outcome"] == "failed" and audit.outcome == "failed"
+    expected = {"refused": "console_in_use", "checkpoint_failed": "checkpoint_failed"}.get(failure, failure)
+    assert record.snapshots[1].reason == expected
+
+
+@pytest.mark.asyncio
+async def test_a_failed_snapshot_is_tried_again_on_the_next_change(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    engine_.snapshot_status, engine_.snapshot_reason = "failed", "export_failed"
+    grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id, configure_call())
+    engine_.snapshot_status, engine_.snapshot_reason = "taken", None
+
+    await console_turn(client, service, conversation_id, configure_call())
+
+    assert len(engine_.snapshots) == 2 and len(engine_.calls) == 1
+    assert service._grants[grant["id"]].snapshots[1].status == "taken"
+
+
+@pytest.mark.asyncio
+async def test_the_line_budget_is_counted_before_anything_is_typed(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await grant_on(client, max_config_lines=3)
+
+    await console_turn(client, service, conversation_id, use(cfg(lines=["interface Loopback9", "shutdown"]),
+                                                             cfg(lines=["interface Loopback10", "shutdown"])))
+
+    first, second = (data_of(result) for result in results(service))
+    assert first["status"] == "applied" and first["autonomy"]["budget"]["lines_left"] == 1
+    assert (second["status"], second["autonomy"]["reason"]) == ("awaiting_approval", "budget_exhausted")
+    assert len(engine_.calls) == 1 and len(engine_.snapshots) == 1
+    record = service._grants[grant["id"]]
+    assert record.state == "exhausted" and record.lines_used == 2
+
+
+@pytest.mark.asyncio
+async def test_lines_are_given_back_when_nothing_was_typed(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    engine_.refusal = "console_in_use"
+    grant, conversation_id = await grant_on(client, max_config_lines=5)
+
+    await console_turn(client, service, conversation_id, configure_call())
+
+    result = data_of(results(service)[0])
+    assert (result["status"], result["autonomy"]["reason"]) == ("awaiting_approval", "console_in_use")
+    record = service._grants[grant["id"]]
+    assert (record.plans_applied, record.lines_used) == (0, 0)
+    assert service._plans[result["plan_id"]].status == "proposed"
+
+
+@pytest.mark.asyncio
+async def test_console_access_turned_off_after_the_request_keeps_a_card(client, auto_console, monkeypatch):
+    service, engine_ = auto_console, auto_console.engine
+    original = engine_.read_console
+
+    def switch_off(**kwargs):
+        # The request reads the device's console once: the switch goes off right after.
+        monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", False)
+        return original(**kwargs)
+
+    engine_.read_console = switch_off
+    _grant, conversation_id = await grant_on(client)
+
+    await console_turn(client, service, conversation_id, configure_call())
+
+    result = data_of(results(service)[0])
+    assert (result["status"], result["autonomy"]["reason"]) == ("awaiting_approval", "console_disabled")
+    assert engine_.snapshots == [] and engine_.calls == []
+
+
+@pytest.mark.asyncio
+async def test_stop_right_before_the_console_write_types_nothing(client, auto_console, monkeypatch):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await grant_on(client)
+    record = service._grants[grant["id"]]
+    original = service_module._binding_problem
+
+    def stop_inside_the_apply(plan, data):
+        # The apply's own binding check runs after the snapshot and every gate check: Stop lands here.
+        if plan.kind == "console_config":
+            service._end_grant(record, "stopped", "stopped")
+        return original(plan, data)
+
+    monkeypatch.setattr(service_module, "_binding_problem", stop_inside_the_apply)
+
+    await console_turn(client, service, conversation_id, configure_call())
+
+    result = data_of(results(service)[0])
+    assert (result["status"], result["autonomy"]["reason"]) == ("awaiting_approval", "autonomy_stopped")
+    assert engine_.order == ["snapshot"] and engine_.calls == []
+    assert (record.plans_applied, record.lines_used) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_stop_during_the_snapshot_cancels_it_and_types_nothing(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    engine_.snapshot_gate = asyncio.Event()
+    grant, conversation_id = await grant_on(client)
+    service.script.steps[:] = [configure_call(), say("x")]
+    response = await client.post(f"{BASE}/turns", json={
+        "message": "go", "lab": "team/existing.json", "mode": "autonomous", "conversation_id": conversation_id,
+    })
+    turn_ = service._turns[response.json()["data"]["id"]]
+    await until(lambda: engine_.snapshots)
+    assert service._grants[grant["id"]].active_run[2] == "snap-1"
+
+    stopped = await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+
+    assert stopped.status_code == 200 and engine_.cancelled == ["snap-1"]
+    await asyncio.wait({turn_.task}, timeout=5)
+    await service.settle()
+    assert engine_.calls == [] and turn_.status == "cancelled"
+    assert service._grants[grant["id"]].active_run is None
+
+
+@pytest.mark.asyncio
+async def test_stop_during_a_console_run_cancels_it_by_its_id(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    engine_.gate = asyncio.Event()
+    engine_.status = "failed"  # the engine discards and reports the cancelled run as failed
+    grant, conversation_id = await grant_on(client)
+    service.script.steps[:] = [configure_call(), say("x")]
+    response = await client.post(f"{BASE}/turns", json={
+        "message": "go", "lab": "team/existing.json", "mode": "autonomous", "conversation_id": conversation_id,
+    })
+    turn_ = service._turns[response.json()["data"]["id"]]
+    await until(lambda: engine_.calls)
+    record = service._grants[grant["id"]]
+    assert record.active_run[2] == "run-1"
+
+    await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+
+    assert engine_.cancelled == ["run-1"]
+    await asyncio.wait({turn_.task}, timeout=5)
+    await service.settle()
+    assert record.active_run is None and record.state == "stopped"
+    # No wrap-up export after Stop.
+    assert "export" not in engine_.order
+
+
+@pytest.mark.asyncio
+async def test_the_summary_lists_each_node_with_its_diff_and_restore(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id, configure_call(save=True))
+
+    summary = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+
+    (node,) = summary["nodes"]
+    assert set(node) == {"node_id", "name", "profile_id", "snapshot", "reason", "taken_at", "checkpoint",
+                         "checkpoint_file", "saved_during_run", "diff", "restore"}
+    assert (node["node_id"], node["name"], node["profile_id"], node["snapshot"]) == (1, "R1", "ios", "taken")
+    assert node["checkpoint"] is True and NAME_RE.fullmatch(node["checkpoint_file"])
+    assert node["saved_during_run"] is True
+    assert node["diff"]["status"] == "ok" and (node["diff"]["added"], node["diff"]["removed"]) == (2, 0)
+    assert "+interface Loopback9" in node["diff"]["unified"] and node["diff"]["truncated"] is False
+    assert node["restore"] == {"available": True, "reason": None}
+    assert summary["counts"]["lines_used"] == 2
+
+
+@pytest.mark.asyncio
+async def test_refresh_exports_again_and_reports_each_nodes_problem(client, auto_console, monkeypatch):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id, configure_call())
+    engine_.config = engine_.config.replace("end\n", "interface Loopback99\nend\n")
+
+    refreshed = await client.post(f"{BASE}/autonomy/{grant['id']}/summary/refresh")
+
+    assert refreshed.status_code == 200
+    (node,) = refreshed.json()["data"]["nodes"]
+    assert "+interface Loopback99" in node["diff"]["unified"] and node["diff"]["added"] == 3
+    engine_.export_reason = "console_in_use"
+    (node,) = (await client.post(f"{BASE}/autonomy/{grant['id']}/summary/refresh")).json()["data"]["nodes"]
+    assert (node["diff"]["status"], node["diff"]["reason"]) == ("unavailable", "console_in_use")
+
+    async def stopped(runtime, lab_id, node_ids):
+        return {node_id: {"state": "stopped"} for node_id in node_ids}
+
+    monkeypatch.setattr(lab_operations, "_snapshot", stopped)
+    (node,) = (await client.post(f"{BASE}/autonomy/{grant['id']}/summary/refresh")).json()["data"]["nodes"]
+    assert (node["diff"]["status"], node["diff"]["reason"]) == ("unavailable", "node_not_running")
+    engine_.busy_users.add("alice")
+    busy = await client.post(f"{BASE}/autonomy/{grant['id']}/summary/refresh")
+    assert (busy.status_code, busy.json()["reason"]) == (409, "run_in_progress")
+
+
+@pytest.mark.asyncio
+async def test_a_diff_of_a_long_change_is_truncated():
+    before = "\n".join(f"line {index}" for index in range(10)) + "\n"
+    after = before + "\n".join(f"added {index} " + "x" * 40 for index in range(900)) + "\n"
+    diff = autonomy.config_diff(before, after)
+    assert diff["truncated"] is True and diff["added"] == 900 and diff["removed"] == 0
+    assert len(diff["unified"].split("\n")) <= autonomy.DIFF_MAX_LINES
+    assert len(diff["unified"]) <= autonomy.DIFF_MAX_CHARS
+    ignored = autonomy.config_diff("! Last configuration change at 1\nx\n", "! Last configuration change at 2\nx\n",
+                                   ("^! Last configuration change.*$",))
+    assert ignored == {"unified": "", "added": 0, "removed": 0, "truncated": False}
+
+
+# -- restore ------------------------------------------------------------------------------------------
+
+
+async def taken_grant(client, service):
+    grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id, configure_call())
+    return grant, conversation_id
+
+
+async def ask_restore(client, grant_id, node_id=1):
+    return await client.post(f"{BASE}/autonomy/{grant_id}/nodes/{node_id}/restore")
+
+
+@pytest.mark.asyncio
+async def test_a_restore_is_a_plan_that_needs_a_second_confirmation(client, auto_console, audit_events):
+    service, engine_ = auto_console, auto_console.engine
+    grant, _conversation_id = await taken_grant(client, service)
+    checkpoint = engine_.snapshots[0]["checkpoint"]
+
+    created = await ask_restore(client, grant["id"])
+
+    assert created.status_code == 201, created.text
+    plan = created.json()["data"]["plan"]
+    assert (plan["kind"], plan["status"], plan["confirm_required"], plan["review"]) == (
+        "console_restore", "proposed", True, True)
+    assert plan["applied_by"] is None and plan["id"] not in service._grants[grant["id"]].plan_ids
+    assert plan["design"] == {"node_id": 1} and checkpoint in plan["preview"]["text"]
+    refused = await client.post(f"{BASE}/plans/{plan['id']}/apply")
+    assert (refused.status_code, refused.json()["reason"]) == (409, "confirm_required")
+    assert engine_.restores == []
+
+    applied = await client.post(f"{BASE}/plans/{plan['id']}/apply", json={
+        "confirm": True, "revision": plan["lab"]["revision"], "binding_version": plan["binding_version"],
+    })
+
+    assert applied.status_code == 200, applied.text
+    result = applied.json()["data"]["console_restore"]
+    assert result["status"] == "restored" and result["saved"] is False
+    assert result["remaining_diff"] == {"unified": "", "added": 0, "removed": 0, "truncated": False}
+    (restored,) = engine_.restores
+    assert restored["checkpoint"] == checkpoint and restored["user"] == "alice"
+    assert restored["snapshot_host"] == "R1"
+    view = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+    assert view["status"] == "applied" and view["applied_by"] == "user"
+    replay = await client.post(f"{BASE}/plans/{plan['id']}/apply", json={"confirm": True})
+    assert replay.json()["data"]["replayed"] is True and len(engine_.restores) == 1
+    await service.settle()
+    (audit,) = [entry for entry in events_named(audit_events, "assistant.apply")
+                if entry.detail["kind"] == "console_restore"]
+    assert audit.detail["approval"] == "plan_confirmed" and checkpoint not in json.dumps(audit.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_restore_left_with_differences_reports_them(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    grant, _conversation_id = await taken_grant(client, service)
+    engine_.saved_text.clear()  # the device no longer has what was saved: the restore leaves the lines
+    plan = (await ask_restore(client, grant["id"])).json()["data"]["plan"]
+
+    applied = await client.post(f"{BASE}/plans/{plan['id']}/apply", json={"confirm": True})
+
+    remaining = applied.json()["data"]["console_restore"]["remaining_diff"]
+    assert remaining["added"] == 2 and "+interface Loopback9" in remaining["unified"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_restore_is_stored_failed(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    grant, _conversation_id = await taken_grant(client, service)
+    engine_.restore_status = "failed"
+    plan = (await ask_restore(client, grant["id"])).json()["data"]["plan"]
+
+    applied = await client.post(f"{BASE}/plans/{plan['id']}/apply", json={"confirm": True})
+
+    assert (applied.status_code, applied.json()["reason"]) == (409, "restore_failed")
+    assert service._plans[plan["id"]].status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_restore_refusals(client, auto_console, monkeypatch, who):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await taken_grant(client, service)
+
+    missing = await ask_restore(client, grant["id"], node_id=2)
+    assert (missing.status_code, missing.json()["reason"]) == (404, "no_snapshot")
+    assert (await ask_restore(client, "f" * 32)).status_code == 404
+
+    record = service._grants[grant["id"]]
+    checkpoint, record.snapshots[1].checkpoint = record.snapshots[1].checkpoint, None
+    unrestorable = await ask_restore(client, grant["id"])
+    assert (unrestorable.status_code, unrestorable.json()["reason"]) == (409, "snapshot_unrestorable")
+    record.snapshots[1].checkpoint = checkpoint
+
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", False)
+    disabled = await ask_restore(client, grant["id"])
+    assert (disabled.status_code, disabled.json()["reason"]) == (403, "console_disabled")
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", True)
+
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_REVIEW_ROLES", ["admin"])
+    not_allowed = await ask_restore(client, grant["id"])
+    assert (not_allowed.status_code, not_allowed.json()["reason"]) == (403, "mode_not_allowed")
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_REVIEW_ROLES", ["admin", "user"])
+    # The Autonomous setting is not needed to restore: only the Review role.
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_AUTONOMOUS_ENABLED", False)
+
+    async def stopped(runtime, lab_id, node_ids):
+        return {node_id: {"state": "stopped"} for node_id in node_ids}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab_operations, "_snapshot", stopped)
+        not_running = await ask_restore(client, grant["id"])
+        assert (not_running.status_code, not_running.json()["reason"]) == (409, "node_not_running")
+
+    created = [await ask_restore(client, grant["id"]) for _ in range(service_module.MAX_OPEN_PLANS + 1)]
+    assert [response.status_code for response in created].count(201) == service_module.MAX_OPEN_PLANS
+    assert (created[-1].status_code, created[-1].json()["reason"]) == (409, "too_many_plans")
+
+    who["user"] = ALICE.model_copy(update={"username": "bob"})
+    assert (await ask_restore(client, grant["id"])).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_restore_goes_stale_when_its_binding_changes(client, auto_console, labs):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await taken_grant(client, service)
+    renamed = (await ask_restore(client, grant["id"])).json()["data"]["plan"]
+    replaced = (await ask_restore(client, grant["id"])).json()["data"]["plan"]
+
+    def rename(document):
+        document["nodes"]["1"]["name"] = "R1-new"
+
+    rewrite(labs, rename)
+    stale = await client.post(f"{BASE}/plans/{renamed['id']}/apply", json={"confirm": True})
+    assert (stale.status_code, stale.json()["reason"]) == (409, "plan_stale")
+    rewrite(labs, lambda document: document["nodes"]["1"].update(name="R1"))
+    # A new snapshot of the node (another time, another file) is another snapshot.
+    service._grants[grant["id"]].snapshots[1].taken_at += 1
+    stale = await client.post(f"{BASE}/plans/{replaced['id']}/apply", json={"confirm": True})
+    assert (stale.status_code, stale.json()["reason"]) == (409, "plan_stale")
+    assert engine_.restores == []
+
+
+@pytest.mark.asyncio
+async def test_a_restore_after_the_session_ended_still_works_and_a_restart_forgets_it(
+    client, auto_console, make_service,
+):
+    service = auto_console
+    grant, _conversation_id = await taken_grant(client, service)
+    await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+
+    assert (await ask_restore(client, grant["id"])).status_code == 201
+
+    # A restart: a new service instance serves the routes, with no grant and no snapshot.
+    fresh = make_service()
+    gone = await ask_restore(client, grant["id"])
+    assert (gone.status_code, gone.json()["reason"]) == (404, "not_found")
+    assert fresh._grants == {}
+
+
+@pytest.mark.asyncio
+async def test_an_ended_grant_audits_how_many_nodes_it_snapshotted(client, auto_console, audit_events):
+    service = auto_console
+    grant, _conversation_id = await taken_grant(client, service)
+
+    await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+
+    await service.settle()
+    (end,) = events_named(audit_events, "assistant.autonomy.end")
+    assert end.detail["nodes_snapshotted"] == 1 and end.detail["lines_used"] == 2
+
+
+@pytest.mark.asyncio
+async def test_status_and_prompt_say_console_changes_apply_after_a_snapshot(client, auto_console):
+    service = auto_console
+    tools = (await client.get(f"{BASE}/status")).json()["data"]["tools"]
+    assert tools["autonomy"]["console_config"] is True
+    _grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id)
+    system = service.script.calls[-1]["messages"][0]["content"]
+    assert "Console configuration (autonomous mode)" in system
+    assert "first saved the node's configuration" in system
+    assert "only if the user approves" not in system
+    assert "Console configuration requests are applied too" in system
+    review = agent._system_prompt(True, agent.MODE_REVIEW, True)
+    assert "Console configuration (review mode)" in review and "only if the user approves" in review
+
+
+# -- through the real engine ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def real_auto(config_env, monkeypatch):
+    """The assistant service over the real console engine and a console stand-in, with an Autonomous grant for
+    the stand-in's lab (the account check reads no database here: it answers with the administrator)."""
+    from app.services.lab_assistant import Conversation, LabAssistantService, Turn
+
+    settings = get_settings()
+    for name, value in (
+        ("LAB_ASSISTANT_ENABLED", True), ("LAB_ASSISTANT_BASE_URL", "http://model.test/v1"),
+        ("LAB_ASSISTANT_MODEL", "m"), ("LAB_ASSISTANT_CONSOLE_ENABLED", True), ("LAB_ASSISTANT_TOOLS_ENABLED", True),
+        ("LAB_ASSISTANT_AUTONOMOUS_ENABLED", True), ("LAB_ASSISTANT_AUTONOMOUS_ROLES", ["admin"]),
+        ("LAB_ASSISTANT_REVIEW_ROLES", ["admin"]),
+    ):
+        monkeypatch.setattr(settings, name, value)
+
+    async def make(fake, **kwargs):
+        import time
+
+        env = await config_env(fake, **kwargs)
+        monkeypatch.setattr(lcc, "get_console_command_service", lambda: env.service)
+        data = json.loads(Path(env.lab_file).read_text())
+        data.update(networks={}, links=[], schema_version=2)
+        Path(env.lab_file).write_text(json.dumps(data))
+
+        async def no_db():
+            yield None
+
+        service = LabAssistantService(open_db=no_db)
+
+        async def fresh(username):
+            return ADMIN
+
+        service._fresh_user = fresh
+        now = time.time()
+        lab = Path(env.lab_file).name
+        conversation = Conversation(id="c" * 32, user=ADMIN.username, lab=lab, created_at=now, updated_at=now)
+        service._conversations[conversation.id] = conversation
+        grant = autonomy.AutonomyGrant(
+            id="g" * 32, user=ADMIN.username, conversation_id=conversation.id, lab_path=lab, lab_id=LAB_ID,
+            created_at=now, expires_at=now + 600, duration_s=600, max_plans=10, max_config_lines=50,
+            console_config=True,
+        )
+        service._grants[grant.id] = grant
+        turn_ = Turn(id="t" * 32, principal=ADMIN, conversation_id=conversation.id, lab=lab, credential=None,
+                     created_at=now, mode=agent.MODE_AUTONOMOUS, grant_id=grant.id)
+        service._turns[turn_.id] = turn_
+        grant.turn_id = turn_.id
+        return env, service, conversation, turn_, grant
+
+    return make
+
+
+async def auto_plan(service, conversation, turn_, lines):
+    plan = await service._create_review_plan(turn_, conversation, "apply_console_config",
+                                             {"node_id": NODE_ID, "lines": lines})
+    turn_.plan_ids.append(plan.id)
+    return plan
+
+
+@pytest.mark.asyncio
+async def test_real_engine_snapshot_then_change_then_diff_then_restore_on_ios(real_auto):
+    device = CheckpointIol()
+    device.config_lines = ["interface Loopback1"]
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["hostname R9", "interface Loopback77"])
+
+    outcome = await service._autonomy_apply(turn_, plan)
+
+    assert (outcome["status"], outcome["snapshot"]) == ("applied", "taken"), outcome
+    snapshot_ = grant.snapshots[NODE_ID]
+    assert NAME_RE.fullmatch(snapshot_.checkpoint) and device.files[snapshot_.checkpoint] == ("Router", ["interface Loopback1"])
+    assert snapshot_.host == "Router" and "$9$" not in snapshot_.export_text
+    copy = device.submitted.index(f"copy running-config unix:{snapshot_.checkpoint}")
+    assert copy < device.submitted.index("hostname R9")  # the snapshot came first
+    assert device.hostname == "R9" and "interface Loopback77" in device.config_lines
+
+    await service.autonomy_wrap_up(turn_)
+
+    (node,) = autonomy.summary(grant, service._plans, 0)["nodes"]
+    assert node["diff"]["status"] == "ok" and "+interface Loopback77" in node["diff"]["unified"]
+    assert "-hostname Router" in node["diff"]["unified"] and "+hostname R9" in node["diff"]["unified"]
+    assert "$9$" not in node["diff"]["unified"] and "Current configuration" not in node["diff"]["unified"]
+
+    created = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+    restore_plan = service._plans[created["plan"]["id"]]
+    with pytest.raises(service_module.AssistantRefusal) as refused:
+        await service.apply_plan(ADMIN, restore_plan.id, request=None, db=None)
+    assert (refused.value.status, refused.value.reason) == (409, "confirm_required")
+    assert not any(line.startswith("configure replace") for line in device.submitted)
+    status, body = await service.apply_plan(ADMIN, restore_plan.id, request=None, db=None, confirm=True)
+
+    assert status == 200, body
+    result = body["console_restore"]
+    assert result["status"] == "restored" and result["remaining_diff"]["added"] == 0
+    assert result["remaining_diff"]["removed"] == 0
+    assert device.hostname == "Router" and device.config_lines == ["interface Loopback1"]
+    assert "write memory" not in device.submitted
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_vyos_snapshot_change_and_restore(real_auto):
+    device = CheckpointVyos()
+    device.committed = ["set interfaces dummy dum1"]
+    env, service, conversation, turn_, grant = await real_auto(device, template="vyos", node_type="qemu")
+    plan = await auto_plan(service, conversation, turn_, ["set interfaces dummy dum77"])
+
+    outcome = await service._autonomy_apply(turn_, plan)
+
+    assert outcome["status"] == "applied", outcome
+    checkpoint = grant.snapshots[NODE_ID].checkpoint
+    assert device.files[checkpoint]["mode"] == 0o640 and "set interfaces dummy dum77" in device.committed
+    created = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+    status, body = await service.apply_plan(ADMIN, created["plan"]["id"], request=None, db=None, confirm=True)
+    assert status == 200 and body["console_restore"]["status"] == "restored", body
+    assert device.committed == ["set interfaces dummy dum1"]
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_a_failed_checkpoint_types_no_configuration_line(real_auto):
+    device = CheckpointIol()
+    device.copy_fails = True
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["interface Loopback77"])
+
+    outcome = await service._autonomy_apply(turn_, plan)
+
+    assert (outcome["status"], outcome["reason"], outcome["snapshot"]) == ("awaiting_approval", "snapshot_failed",
+                                                                          "failed")
+    assert "configure terminal" not in device.submitted and device.config_lines == []
+    assert grant.snapshots[NODE_ID].reason == "checkpoint_failed" and grant.lines_used == 0
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_stop_during_a_console_run_discards_and_releases_the_console(real_auto):
+    device = CheckpointVyos()
+    device.pause["set interfaces dummy dum2"] = 30
+    env, service, conversation, turn_, grant = await real_auto(device, template="vyos", node_type="qemu")
+    head = ws_hub.head_seq(EVENT_KEY)
+    plan = await auto_plan(service, conversation, turn_, ["set interfaces dummy dum1", "set interfaces dummy dum2"])
+
+    task = asyncio.create_task(service._autonomy_apply(turn_, plan))
+    assert await until(lambda: "set interfaces dummy dum2" in device.submitted, timeout=10)
+    assert grant.active_run is not None
+
+    await service.stop_grant(ADMIN, grant.id)
+    outcome = await asyncio.wait_for(task, 20)
+
+    assert outcome["status"] == "failed" and plan.result["reason"] == "cancelled"
+    assert plan.result["rolled_back"] is True and plan.result["discarded"] is True
+    assert device.pending == [] and device.committed == [] and "exit discard" in device.submitted
+    assert grant.active_run is None and not env.service.busy(ADMIN.username)
+    await env.settled()
+    events = lease_events(head)
+    assert [entry["active"] for entry in events][-2:] == [True, False]
+    # Stop ended the grant: nothing more is applied, and no wrap-up runs.
+    await service.autonomy_wrap_up(turn_)
+    assert not [seq for seq, name, _data in turn_.journal if name == "autonomy_summary"]

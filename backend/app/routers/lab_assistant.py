@@ -309,7 +309,7 @@ async def create_autonomy(
     body: AutonomyRequest,
     current_user: UserRead = Depends(get_current_user),
 ):
-    """Opt in to Autonomous mode (#563) for one conversation and its lab, for a limited time and number of changes: the plans the assistant's review tools store are then applied without asking, as you, except removals, wipes, external networks, new labs and console configuration. Needs `{"confirm": true}`; a new conversation is started when none is named. One live session per user (`409 grant_active`); it is never extended. Refusals: `422 invalid_request`, `403 mode_not_allowed`, `404 not_found`, `403 access_denied`, `404 lab_not_found`."""
+    """Opt in to Autonomous mode (#563) for one conversation and its lab, for a limited time and number of changes: the plans the assistant's review tools store are then applied without asking, as you, except removals, wipes, external networks and new labs. Console configuration is applied too when console access is on, within the line budget and only after a snapshot of the node's configuration. Needs `{"confirm": true}`; a new conversation is started when none is named. One live session per user (`409 grant_active`); it is never extended. Refusals: `422 invalid_request`, `403 mode_not_allowed`, `404 not_found`, `403 access_denied`, `404 lab_not_found`."""
     try:
         data = await lab_assistant.create_grant(
             current_user, lab=body.lab, conversation_id=body.conversation_id or None, minutes=body.minutes,
@@ -357,3 +357,31 @@ async def autonomy_summary(
     except AssistantRefusal as exc:
         return _refusal(exc)
     return _ok(200, data, "Autonomous session summary.")
+
+
+@router.post("/autonomy/{grant_id}/summary/refresh", summary="Export the changed nodes again")
+async def refresh_autonomy_summary(
+    grant_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Exports the configuration of each node the session changed through its console once more and returns the summary with fresh diffs. A node that cannot be exported says why in its `diff`. `409 run_in_progress` while one of your console runs is going on."""
+    try:
+        data = await lab_assistant.refresh_grant_summary(current_user, grant_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Autonomous session summary refreshed.")
+
+
+@router.post("/autonomy/{grant_id}/nodes/{node_id}/restore", status_code=201,
+             summary="Ask to restore a node to its snapshot")
+async def restore_autonomy_node(
+    grant_id: Annotated[str, _ID],
+    node_id: Annotated[int, Path(ge=1, le=100_000)],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Creates a `console_restore` plan that puts the node's running configuration back to the session's snapshot, from the checkpoint file on the device. Nothing runs until you apply the plan with `{"confirm": true}` (`POST /plans/{id}/apply`); it is never applied automatically and saves nothing. Refusals: `404 no_snapshot`, `409 snapshot_unrestorable`, `409 node_not_running`, `403 console_disabled`, `403 mode_not_allowed`, `409 too_many_plans`."""
+    try:
+        data = await lab_assistant.create_restore_plan(current_user, grant_id, node_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(201, data, "Restore plan ready for your confirmation.")

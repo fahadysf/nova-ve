@@ -232,8 +232,7 @@ def plan_of_kind(kind, design=None, *, link_id=None, preview=None):
 @pytest.mark.parametrize("plan,data,reason", [
     (plan_of_kind("build"), None, "other_lab"),
     (plan_of_kind("node_remove", {"node_id": 1}), layout_lab(), "node_removal"),
-    (plan_of_kind("console_config", {"node_id": 1, "lines": ["x"], "save": False}), layout_lab(),
-     "console_not_in_this_release"),
+    (plan_of_kind("console_config", {"node_id": 1, "lines": ["x"], "save": False}), layout_lab(), None),
     (plan_of_kind("tasks", {"tasks": []}), layout_lab(), "tasks_need_review"),
     (plan_of_kind("layout"), layout_lab(), None),
     (plan_of_kind("lifecycle", {"operation": "wipe", "node_ids": [2]}), layout_lab(), "wipe"),
@@ -511,18 +510,6 @@ async def test_wipe_removal_external_networks_and_new_labs_stay_cards(client, au
     response = await apply(client, plans["lifecyclestart"]["id"])
     assert response.status_code == 200
     assert (await client.get(f"{BASE}/plans/{plans['lifecyclestart']['id']}")).json()["data"]["applied_by"] == "user"
-
-
-async def test_console_configuration_stays_a_card_in_this_release(client, auto):
-    turn_record = SimpleNamespace(grant_id=None, user="alice", lab=LAB)
-    plan = service_module.Plan(
-        id="p" * 32, user="alice", conversation_id="c" * 32, design={"node_id": 1, "lines": ["hostname R1"], "save": False},
-        target=LAB, preview={}, created_at=0, expires_at=10 ** 12, kind="console_config", review=True,
-        lab_id=layout_lab()["id"], revision=4,
-    )
-    outcome = await auto._autonomy_apply(turn_record, plan)
-    assert outcome["status"] == "awaiting_approval" and outcome["reason"] == "console_not_in_this_release"
-    assert outcome["halt"] is False and plan.status == "proposed"
 
 
 # -- fail closed ----------------------------------------------------------------------------------------------
