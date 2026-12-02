@@ -648,6 +648,39 @@ async def test_auth_validate_session_conditional_update_guards_against_concurren
 
 
 @pytest.mark.asyncio
+async def test_auth_validate_session_renewal_leaves_orm_user_clean(monkeypatch):
+    """The guarded UPDATE already persisted the renewal; the loaded ORM user
+    must not be left dirty, or a later commit in the same request would flush
+    a second, unguarded UPDATE (#541)."""
+    from sqlalchemy import inspect as sa_inspect
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    from app.models.user import User
+
+    monkeypatch.setattr("app.services.auth_service.settings", SimpleNamespace(SESSION_MAX_AGE=14400))
+    now = int(__import__("time").time())
+    monkeypatch.setattr("app.services.auth_service.time.time", lambda: now)
+    user = User()
+    for key, value in {
+        "username": "admin",
+        "session_token": "token-1",
+        "session_expires": now + 30,
+        "online": False,
+    }.items():
+        set_committed_value(user, key, value)
+    assert not sa_inspect(user).modified
+
+    db = FakeDB(execute_results=[FakeResult(scalar=user), FakeResult()])
+    validated = await AuthService(db).validate_session("token-1", "admin")
+
+    assert validated is user
+    assert user.session_expires == now + 14400
+    assert user.online is True
+    assert db.commit_count == 1
+    assert not sa_inspect(user).modified
+
+
+@pytest.mark.asyncio
 async def test_auth_validate_session_skips_write_for_none_user(monkeypatch):
     monkeypatch.setattr("app.services.auth_service.settings", SimpleNamespace(SESSION_MAX_AGE=14400))
     db = FakeDB(execute_results=[FakeResult(scalar=None)])

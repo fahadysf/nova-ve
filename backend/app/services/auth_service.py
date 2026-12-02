@@ -4,16 +4,33 @@
 import uuid
 import time
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import or_, select, update
+from sqlalchemy import inspect as sa_inspect, or_, select, update
+from sqlalchemy.orm.attributes import set_committed_value
 from app.models.user import User
 from app.config import get_settings
 from app.core.security import hash_password, verify_password
 
 settings = get_settings()
 MIN_SESSION_MAX_AGE = 14400
-#: Renew ``session_expires`` at most once per interval so concurrent requests
-#: do not serialize on a single ``users`` row lock and WAL fsync.
+#: Renew ``session_expires`` at most once per interval, so a burst of
+#: requests takes the ``users`` row lock and WAL fsync once per minute
+#: instead of on every request.
 SESSION_EXTEND_INTERVAL = 60
+
+
+def _set_committed(obj, key: str, value) -> None:
+    """Mirror a value the database already holds onto ``obj``.
+
+    The session uses ``expire_on_commit=False``, so a plain assignment would
+    mark the instance dirty and a later commit in the same request would
+    flush a second, unguarded ``UPDATE``. ``set_committed_value`` records the
+    value as already persisted. Non-mapped stand-ins (tests) get a plain
+    assignment.
+    """
+    if sa_inspect(obj, raiseerr=False) is None:
+        setattr(obj, key, value)
+    else:
+        set_committed_value(obj, key, value)
 
 
 def session_max_age_seconds() -> int:
@@ -104,9 +121,9 @@ class AuthService:
                     .execution_options(synchronize_session=False)
                 )
                 await self.db.commit()
-                user.session_expires = new_expires
+                _set_committed(user, "session_expires", new_expires)
                 if needs_online:
-                    user.online = True
+                    _set_committed(user, "online", True)
         return user
 
     async def destroy_session(self, user: User) -> None:
