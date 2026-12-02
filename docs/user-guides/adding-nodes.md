@@ -97,6 +97,32 @@ A port label carries at most four letters before its first digit, slash or dot, 
 
 Juniper (`ge-0/0/0`), Nokia (`1/1/c1/1`), F5 (`1.1`), Fortinet (`port1`) and the Linux family (`eth0`, `swp1`) are already short and are used unchanged.
 
+## VyOS disk images: interface names start at eth1
+
+**Symptom.** A VyOS node booted from a pre-installed qcow2 image names its first NIC `eth1` and its second `eth2`, while the canvas and API label them `eth0` and `eth1`. Configuration written against the canvas names does not apply.
+
+**Cause.** An image installed on another machine carries that machine's interface naming state inside its root filesystem. `/boot/<version>/rw/opt/vyatta/etc/config/interface-mapping.json` reserves `eth0` for the MAC address of the NIC the installer ran with, and older releases also keep `hw-id <mac>` lines under `interfaces { ethernet ethX { ... } }` in `config.boot`. Neither matches your nodes' MAC addresses, so VyOS skips `eth0`. The template's `eth{n}` naming is right for a clean image, so the image is what needs fixing.
+
+**Fix.** Make a cleaned copy with `deploy/scripts/prepare-vyos-image.py`. It needs `qemu-img` (`qemu-utils`), `sfdisk` (`fdisk`) and `debugfs` (`e2fsprogs`):
+
+```sh
+cd /var/lib/nova-ve/nova-ve-git
+sudo python3 deploy/scripts/prepare-vyos-image.py --dry-run \
+    /var/lib/nova-ve/images/qemu/vyos-<version> \
+    /var/lib/nova-ve/images/qemu/vyos-<version>-clean      # show what would change
+sudo python3 deploy/scripts/prepare-vyos-image.py \
+    /var/lib/nova-ve/images/qemu/vyos-<version> \
+    /var/lib/nova-ve/images/qemu/vyos-<version>-clean
+```
+
+The first argument is a qcow2 file or an image directory holding one `*.qcow2`. The second is a new directory and must not exist; its name becomes the image name, so start it with `vyos-` for the built-in template to match it. The new directory is owned like the source's directory unless you pass `--owner USER[:GROUP]`.
+
+The script never modifies the source. Node disks are qcow2 overlays that point at the base image by path, so editing it in place would corrupt every node already built from it.
+
+Existing nodes keep their own interface names until you wipe them. Add new nodes from the cleaned image. A VyOS installed from the ISO inside a nova-ve node is not affected, because it first booted with that node's own NICs.
+
+See also [Importing images](../importing-eveng/images.md) for how image directories are laid out and [Filesystem layout](../reference/filesystem.md).
+
 ## Where node state lives
 
 | Path | Holds |
