@@ -1065,6 +1065,34 @@ def test_template_rejects_a_malformed_console_profile(settings, value):
         TemplateService().get_template("qemu", "bad")
 
 
+def test_a_user_template_shadowing_a_builtin_keeps_its_console_profile(settings):
+    """#569: an operator-imported template that overrides a builtin of the same key
+    and says nothing about its console keeps the builtin's profile; one that names
+    its own profile keeps that."""
+    _seed(settings, "vyos", "console_profile: vyos\n")
+    _seed(settings, "csrx", "console_profile: ios\n")
+    user = settings.USER_TEMPLATES_DIR
+    (user / "vyos.yml").write_text("type: qemu\nname: VyOS (imported)\nram: 2048\nethernet: 4\nconsole_type: telnet\n")
+    (user / "csrx.yml").write_text(
+        "type: qemu\nname: CSR (imported)\nram: 4096\nethernet: 4\nconsole_type: telnet\nconsole_profile: vyos\n"
+    )
+
+    vyos = TemplateService().get_template("qemu", "vyos")
+    assert vyos.name == "VyOS (imported)" and vyos.console_profile == "vyos"
+    assert profile_for_node({"type": "qemu", "template": "vyos"}).id == "vyos"
+    assert TemplateService().get_template("qemu", "csrx").console_profile == "vyos"
+
+
+def test_an_explicitly_empty_console_profile_opts_out_of_inheritance(settings):
+    _seed(settings, "vyos", "console_profile: vyos\n")
+    (settings.USER_TEMPLATES_DIR / "vyos.yml").write_text(
+        "type: qemu\nname: VyOS (no console automation)\nram: 2048\nethernet: 4\nconsole_type: telnet\n"
+        "console_profile:\n"
+    )
+    assert TemplateService().get_template("qemu", "vyos").console_profile is None
+    assert profile_for_node({"type": "qemu", "template": "vyos"}) is None
+
+
 def test_template_naming_an_unknown_profile_loads_with_a_warning(settings, caplog):
     _seed(settings, "future", "console_profile: junos\n")
     with caplog.at_level("WARNING"):

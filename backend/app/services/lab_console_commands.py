@@ -124,6 +124,12 @@ WAKE_RETURN = "\r"
 # Linux-based consoles, the escape sequence (Ctrl-Shift-6) on Cisco IOS.
 INTERRUPT_KEY = "\x03"
 INTERRUPT_KEYS = {"ios": "\x1e"}
+# Waking a headless console that shows nothing: after ^C, a key that only
+# redraws the current line, where the platform has one. At an idle IOS prompt
+# ^C prints nothing, while Ctrl-R redraws ``Router#`` and changes nothing.
+# (Not for Linux shells, where Ctrl-R starts a history search.)
+REDISPLAY_KEYS = {"ios": "\x12"}
+SILENT_WAKE_WAIT = 2.0      # how long the wake ^C may go unanswered before the redisplay key
 INTERRUPT_WAIT = 10.0       # for the prompt after one interrupt keystroke
 INTERRUPT_ATTEMPTS = 2
 RECOVERY_QUIET = 1.0        # after a failure: how long to wait for an idle prompt before interrupting
@@ -509,6 +515,7 @@ class _Prepare:
         )
         self.settle = max(float(definition.limits.settle_seconds), PREPARE_SETTLE)
         self.flows = [("ready", _flow(profile.flows.ready)), ("login", _flow(profile.flows.login))]
+        self.redisplay_key = REDISPLAY_KEYS.get(getattr(profile, "id", ""))
 
     def classify(self, session: RecordingSession) -> tuple[str, str | None]:
         """The console's current line and its mode (``None``: not recognized)."""
@@ -643,7 +650,11 @@ class _Prepare:
             await asyncio.sleep(0.02)
 
     async def _send(self, session: RecordingSession, owner: object, text: str, *, record: bool,
-                    answered: asyncio.Event, deadline: float) -> None:
+                    answered: asyncio.Event, deadline: float, required: bool = True) -> bool:
+        """Type ``text`` and wait for the device to answer. ``required=False``
+        (the wake ^C): silence is an answer too — an idle IOS prompt prints
+        nothing for ^C — so the wait is short and its timeout is not an error.
+        Returns whether the device printed anything."""
         loop = asyncio.get_running_loop()
         answered.clear()
         try:
@@ -652,13 +663,16 @@ class _Prepare:
             raise ConsoleCommandError("console_unresponsive") from None
         except ConsoleUnavailable:
             raise ConsoleCommandError("console_disconnected") from None
-        wait = max(min(PREPARE_STEP_TIMEOUT, deadline - loop.time()), 0.0)
+        wait = max(min(PREPARE_STEP_TIMEOUT if required else SILENT_WAKE_WAIT, deadline - loop.time()), 0.0)
         try:
             await asyncio.wait_for(answered.wait(), wait)
         except TimeoutError:
+            if not required:
+                return False
             raise ConsoleCommandError(
                 "console_not_idle", "The console did not answer while it was being prepared."
             ) from None
+        return True
 
     async def run(self, session: RecordingSession, owner: object, *, shared: bool) -> None:
         """Bring the console to the idle prompt; ``owner`` holds its input."""
@@ -677,7 +691,7 @@ class _Prepare:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + PREPARE_TIMEOUT
         wakes = sends = 0
-        interrupted = False
+        interrupted = redisplayed = wake_silent = False
         last: tuple[str, int] | None = None
         sent: set[tuple[str, int]] = set()
         secret_sent = False
@@ -710,13 +724,22 @@ class _Prepare:
                 elif not interrupted:
                     key = WAKE_INTERRUPT
                     interrupted = True
+                elif self.redisplay_key and not redisplayed and wake_silent:
+                    # Only when ^C drew nothing: an idle IOS prompt. Output after ^C
+                    # that the profile does not know (e.g. a session to another
+                    # system) is not redrawn — Ctrl-R means something else there.
+                    key = self.redisplay_key
+                    redisplayed = True
                 else:
                     raise ConsoleCommandError(
                         "console_not_idle", "The console did not show a prompt it recognizes after an interrupt."
                     )
                 wakes += 1
                 sends += 1
-                await self._send(session, owner, key, record=True, answered=answered, deadline=deadline)
+                printed = await self._send(session, owner, key, record=True, answered=answered, deadline=deadline,
+                                           required=key != WAKE_INTERRUPT)
+                if key == WAKE_INTERRUPT:
+                    wake_silent = not printed
                 continue
             found = self.next_step(kind, last)
             if found is not None and found[2].secret and last != (found[0], found[1] - 1):

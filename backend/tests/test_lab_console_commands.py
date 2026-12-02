@@ -408,6 +408,51 @@ async def test_a_secret_keystroke_reaches_the_device_but_not_the_recording(make_
 
 
 @pytest.mark.asyncio
+async def test_an_idle_ios_console_that_ignores_ctrl_c_is_woken_with_ctrl_r(make_env):
+    """A real IOL prints nothing for ^C at an idle prompt; Ctrl-R redraws it without side effects."""
+    device = FakeIol(setup=False, mode="privileged", silent_interrupt=True)
+    env = await make_env(device)
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.via, result.status) == ("headless", "succeeded"), result
+    keys = "".join(device.received)
+    first_command = keys.index("terminal length 0")
+    assert keys[:first_command] == "\x03\x12"  # ^C, then Ctrl-R; no RETURN before a prompt was seen
+
+
+@pytest.mark.asyncio
+async def test_ctrl_r_is_not_sent_after_ctrl_c_printed_something_unknown(make_env):
+    """Output after ^C that the profile does not know (another system's shell)
+    is not redrawn with Ctrl-R: that key means something else there."""
+    class OtherShell(FakeIol):
+        async def interrupt(self, send):
+            await send("^C\r\nuser@linux-host:~$ ")
+
+    env = await make_env(OtherShell(setup=False, mode="privileged"))
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "console_not_idle"
+    assert env.fake.received == ["\x03"]
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_silent_vyos_console_never_gets_ctrl_r(make_env):
+    class Silent(FakeVyos):
+        async def interrupt(self, send):
+            return
+
+    env = await make_env(Silent(banner=False), template="vyos", node_type="qemu")
+    with pytest.raises(lcc.ConsoleCommandError):
+        await env.run(["show vrrp"])
+    assert "\x12" not in env.fake.received and "\r" not in env.fake.received
+    await env.settled()
+
+
+@pytest.mark.asyncio
 async def test_a_shared_run_while_recording_reads_back_redacted_through_read_recording(make_env, monkeypatch):
     env = await make_env(FakeIol(setup=False, mode="privileged"))
     session, viewer = await env.browser()
@@ -706,7 +751,8 @@ async def test_an_unknown_line_after_one_interrupt_is_refused_without_return(mak
         await env.run(["show vrrp"])
 
     assert refused.value.reason == "console_not_idle"
-    assert env.fake.received == ["\x03"] and "\r" not in env.fake.received
+    # ^C printed something unknown: no redisplay key and never RETURN.
+    assert env.fake.received == ["\x03"]
     await env.settled()
 
 
