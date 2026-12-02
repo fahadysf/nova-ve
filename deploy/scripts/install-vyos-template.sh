@@ -21,6 +21,9 @@ else
   OWNER_GROUP="$(id -gn "${OWNER_USER}")"
 fi
 
+# The image directory must belong to the owner user: prepare-vyos-image.py
+# refuses to run on a directory it does not own.
+install -d -m 0755 -o "${OWNER_USER}" -g "${OWNER_GROUP}" "${IMAGES_ROOT}/qemu"
 install -d -m 0755 "${TEMPLATE_DIR}"
 
 ISO_PATH="${TEMPLATE_DIR}/${ISO_NAME}"

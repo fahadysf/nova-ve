@@ -36,6 +36,8 @@
     describeUsage,
     discardAssistantPlan,
     formatCountdown,
+    isReviewPlan,
+    isTerminalPlanStatus,
     loadAssistantConversation,
     loadAssistantPlan,
     loadAssistantTurn,
@@ -50,10 +52,16 @@
     storeConversation,
     subscribeAssistantTurn,
     upsertStep,
+    usableMode,
+    MODE_HINTS,
+    MODE_LABELS,
     READ_ONLY_HINT,
+    type AssistantAnyApplyResult,
+    type AssistantAnyPlan,
     type AssistantApplyResult,
     type AssistantConversation,
     type AssistantMessage,
+    type AssistantMode,
     type AssistantNotice,
     type AssistantPlan,
     type AssistantProgress,
@@ -76,7 +84,7 @@
   /** The plan on review (null once discarded or applied), for the canvas overlay. */
   export let onPlan: (plan: AssistantPlan | null) => void = () => {};
   /** The user finished reviewing the outcome of an apply. */
-  export let onApplied: (result: AssistantApplyResult) => void = () => {};
+  export let onApplied: (result: AssistantAnyApplyResult) => void = () => {};
   /** The user asked the canvas to bring the proposed topology into view. */
   export let onShowPlan: () => void = () => {};
 
@@ -119,6 +127,14 @@
   // What the tool-using assistant did this turn, and what it wants the user to know.
   let steps: AssistantStep[] = [];
   let notices: AssistantNotice[] = [];
+  // What the assistant may do in the next turn, and the requests it made for approval (#562).
+  let mode: AssistantMode = 'observe';
+  let reviewPlans: Record<string, AssistantAnyPlan> = {};
+  // Applies in flight, and the plans whose outcome the page was already told about.
+  let applyingIds: Record<string, true> = {};
+  const toldApplied = new Set<string>();
+  // What each card told the user last, for the card that is on screen when the answer comes.
+  let reviewNotes: Record<string, { error: string; rechecked: boolean }> = {};
 
   let expiryTimer: ReturnType<typeof setInterval> | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -135,7 +151,15 @@
   $: planUsable = planIsApplicable(plan, now) && !revisionStale && !applying && !applied;
   // The activity sits under the request it answers, not under the reply.
   $: lastUserIndex = messages.map((message) => message.role).lastIndexOf('user');
+  // Every review tool needs an open lab: the labs index is read-only.
+  $: allowedModes = labId ? modesFor(status) : (['observe'] as AssistantMode[]);
+  $: if (!allowedModes.includes(mode)) mode = 'observe';
   $: blockedText = status && !status.can_send ? describeBlockedReason(status.blocked_reason) : '';
+
+  /** The modes this user may pick: read-only unless the server lists more. */
+  function modesFor(current: AssistantStatus | null): AssistantMode[] {
+    return current?.tools?.enabled && current.tools.modes?.length ? current.tools.modes : ['observe'];
+  }
 
   function messageOf(failure: unknown, fallback: string): string {
     return failure instanceof Error && failure.message ? failure.message : fallback;
@@ -181,10 +205,37 @@
     else stopExpiryTicker();
   }
 
+  /**
+   * A plan as the server reported it. While an apply of it is in flight the
+   * parent's own view wins: a snapshot taken before the server saw the apply
+   * must not put "waiting for approval" back.
+   */
+  function keepReviewPlan(next: AssistantAnyPlan, fromCard = false) {
+    if (!fromCard && applyingIds[next.id]) return;
+    // An answer that predates the plan's end must not make it wait or run again.
+    const known = reviewPlans[next.id];
+    if (known && isTerminalPlanStatus(known.status) && !isTerminalPlanStatus(next.status)) return;
+    reviewPlans = { ...reviewPlans, [next.id]: next };
+  }
+
+  /** A plan a turn stored that no event delivered (the stream dropped): read it back. */
+  async function fetchMissingPlans(ids: string[]) {
+    for (const id of ids) {
+      if (reviewPlans[id] || plan?.id === id) continue;
+      try {
+        const found = await loadAssistantPlan<AssistantAnyPlan>(id);
+        if (!destroyed && isReviewPlan(found)) keepReviewPlan(found);
+      } catch {
+        // The plan is gone (expired or discarded); its step shows no card.
+      }
+    }
+  }
+
   function adoptConversation(data: AssistantConversation) {
     conversation = data;
     messages = data.messages;
     usage = data.usage ?? usage;
+    for (const entry of data.plans ?? []) keepReviewPlan(entry);
     if (data.plan && (!plan || plan.id !== data.plan.id || plan.status !== data.plan.status)) {
       adoptPlan(data.plan);
     } else if (!data.plan && plan && plan.status === 'proposed') {
@@ -203,6 +254,7 @@
       progress = null;
       stopFollowing();
       if (snapshot.status === 'failed') error = describeTurnFailure(snapshot);
+      if (snapshot.plan_ids?.length) void fetchMissingPlans(snapshot.plan_ids);
     }
   }
 
@@ -217,6 +269,7 @@
       const data = await loadAssistantConversation(stored, request.signal);
       if (request.signal.aborted || destroyed) return;
       adoptConversation(data);
+      mode = usableMode(data.mode, modesFor(status));
       if (data.active_turn_id) follow(data.active_turn_id);
     } catch {
       if (!request.signal.aborted) storeConversation(window.sessionStorage, labId, null);
@@ -259,10 +312,19 @@
         void scrollLog();
         break;
       }
-      case 'plan':
-        adoptPlan((data as { plan: AssistantPlan }).plan);
-        void focusPlan();
+      case 'plan': {
+        const stored = (data as { plan: AssistantAnyPlan }).plan;
+        // A request for approval is decided under its step; only a proposal takes the plan section.
+        // A plan event is the plan as created (the server replays them to a panel that reopens):
+        // it must not undo what happened to the plan since.
+        if (isReviewPlan(stored)) {
+          if (!reviewPlans[stored.id]) keepReviewPlan(stored);
+        } else {
+          adoptPlan(stored as AssistantPlan);
+          void focusPlan();
+        }
         break;
+      }
       case 'design_error': {
         const failure = data as { errors: AssistantMessage['design_error'] };
         messages = messages.map((message, index) =>
@@ -359,7 +421,7 @@
         message: text,
         conversation_id: conversation?.id ?? readStoredConversation(window.sessionStorage, labId),
         lab: labId,
-        mode: 'observe'
+        mode
       });
       if (destroyed) return;
       draft = '';
@@ -378,6 +440,11 @@
     } catch (failure) {
       if (destroyed) return;
       error = messageOf(failure, 'The request could not be sent.');
+      if ((failure as { reason?: string }).reason === 'mode_not_allowed') {
+        // The role list changed under us: fall back to read-only and show what is allowed now.
+        mode = 'observe';
+        void loadStatus();
+      }
     } finally {
       if (!destroyed) sending = false;
     }
@@ -478,7 +545,7 @@
   async function reloadPlan() {
     if (!plan) return;
     try {
-      adoptPlan(await loadAssistantPlan(plan.id));
+      adoptPlan(await loadAssistantPlan<AssistantPlan>(plan.id));
     } catch {
       adoptPlan(null);
     }
@@ -488,7 +555,7 @@
     if (!plan || refreshing || applying) return;
     refreshing = true;
     try {
-      adoptPlan(await refreshAssistantPlan(plan.id));
+      adoptPlan(await refreshAssistantPlan<AssistantPlan>(plan.id));
     } catch (failure) {
       if (!destroyed) applyError = messageOf(failure, 'Could not check the plan again.');
     } finally {
@@ -512,12 +579,42 @@
     inputElement?.focus();
   }
 
+  function onCardUpdate(next: AssistantAnyPlan) {
+    keepReviewPlan(next, true);
+  }
+
+  function onCardNote(planId: string, patch: { error?: string; rechecked?: boolean }) {
+    const known = reviewNotes[planId] ?? { error: '', rechecked: false };
+    reviewNotes = { ...reviewNotes, [planId]: { ...known, ...patch } };
+  }
+
+  function onApplyStart(planId: string) {
+    applyingIds = { ...applyingIds, [planId]: true };
+  }
+
+  function onApplyEnd(planId: string) {
+    const { [planId]: _ended, ...rest } = applyingIds;
+    applyingIds = rest;
+  }
+
+  /** The assistant's own approved change: let the page pick it up where the lab is open, once. */
+  function onCardApplied(result: AssistantAnyApplyResult) {
+    if (toldApplied.has(result.plan_id)) return;
+    toldApplied.add(result.plan_id);
+    onApplied(result);
+  }
+
   function finishApplied() {
     if (applied) onApplied(applied);
   }
 
   function startOver() {
     conversation = null;
+    mode = 'observe';
+    reviewPlans = {};
+    applyingIds = {};
+    reviewNotes = {};
+    toldApplied.clear();
     messages = [];
     steps = [];
     notices = [];
@@ -571,18 +668,39 @@
         {#if labId}{labName || labId}{:else}Labs index{/if}
       </p>
       {#if status?.tools?.enabled}
-        <!-- Focusable so the explanation is reachable without a pointer. -->
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <span
-          tabindex="0"
-          role="note"
-          title={READ_ONLY_HINT}
-          aria-label={`Read-only mode. ${READ_ONLY_HINT}`}
-          class="mt-1 inline-flex items-center gap-1 rounded-full border border-gray-700 bg-gray-950 px-2 py-0.5 text-[10px] font-medium text-gray-300 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
-          data-testid="assistant-mode-chip"
-        >
-          <Eye class="h-3 w-3" aria-hidden="true" />Read-only
-        </span>
+        {#if allowedModes.length > 1}
+          <div role="group" aria-label="Assistant mode" class="mt-1 inline-flex rounded-full border border-gray-700 bg-gray-950 p-0.5" data-testid="assistant-mode-selector">
+            {#each allowedModes as option (option)}
+              <button
+                type="button"
+                aria-pressed={mode === option}
+                title={MODE_HINTS[option]}
+                disabled={running || sending}
+                class={`rounded-full px-2.5 py-0.5 text-[10px] font-medium focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400 disabled:cursor-not-allowed disabled:opacity-60 ${
+                  mode === option ? 'bg-[var(--primary-action)] text-white' : 'text-gray-300 hover:text-white'
+                }`}
+                on:click={() => (mode = option)}
+                data-testid={`assistant-mode-${option}`}
+              >{MODE_LABELS[option]}</button>
+            {/each}
+          </div>
+          {#if mode === 'review'}
+            <p class="mt-1 text-[10px] text-gray-400" data-testid="assistant-review-hint">{MODE_HINTS.review}</p>
+          {/if}
+        {:else}
+          <!-- Focusable so the explanation is reachable without a pointer. -->
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          <span
+            tabindex="0"
+            role="note"
+            title={READ_ONLY_HINT}
+            aria-label={`Read-only mode. ${READ_ONLY_HINT}`}
+            class="mt-1 inline-flex items-center gap-1 rounded-full border border-gray-700 bg-gray-950 px-2 py-0.5 text-[10px] font-medium text-gray-300 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+            data-testid="assistant-mode-chip"
+          >
+            <Eye class="h-3 w-3" aria-hidden="true" />Read-only
+          </span>
+        {/if}
       {/if}
     </div>
     <button type="button" class={buttonClass} aria-label="Close the lab assistant" title="Close" on:click={requestClose} data-testid="assistant-close">
@@ -634,7 +752,7 @@
             {@const shown = current && steps.length ? steps : (message.steps ?? [])}
             {#if shown.length}
               <div class="mb-1 flex w-full">
-                <AssistantActivity steps={shown} turnRunning={current && running} />
+                <AssistantActivity steps={shown} turnRunning={current && running} plans={reviewPlans} {applyingIds} notes={reviewNotes} onPlanNote={onCardNote} onPlanUpdate={onCardUpdate} onPlanApplied={onCardApplied} {onApplyStart} {onApplyEnd} />
               </div>
             {/if}
           {/if}
@@ -645,7 +763,7 @@
             <span class="mt-0.5 text-[10px] text-gray-500">{formatTime(message.at)}</span>
           {/if}
           {#if message.role === 'user' && index === lastUserIndex && steps.length && !messages[index + 1]}
-            <AssistantActivity {steps} turnRunning={running} />
+            <AssistantActivity {steps} turnRunning={running} plans={reviewPlans} {applyingIds} notes={reviewNotes} onPlanNote={onCardNote} onPlanUpdate={onCardUpdate} onPlanApplied={onCardApplied} {onApplyStart} {onApplyEnd} />
           {/if}
           {#if message.design_error}
             <div role="note" class="mt-1 max-w-[92%] rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-100" data-testid="assistant-design-error">
@@ -657,7 +775,7 @@
       {/each}
 
       {#if lastUserIndex === -1 && steps.length}
-        <AssistantActivity {steps} turnRunning={running} />
+        <AssistantActivity {steps} turnRunning={running} plans={reviewPlans} {applyingIds} notes={reviewNotes} onPlanNote={onCardNote} onPlanUpdate={onCardUpdate} onPlanApplied={onCardApplied} {onApplyStart} {onApplyEnd} />
       {/if}
 
       {#each notices as notice (notice.reason + notice.message)}

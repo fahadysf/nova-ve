@@ -17,7 +17,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api';
-import { editPlan, layoutPlan, plan, status, turn, usage } from './labAssistantFixtures';
+import { consoleConfigPlan, consoleConfigRunResult, REVIEW_PLAN_ID, editPlan, layoutPlan, linkPlan, plan, reviewEditPlan, status, turn, usage } from './labAssistantFixtures';
 
 const apiRequest = vi.fn();
 
@@ -40,6 +40,14 @@ import {
   describeUsage,
   discardAssistantPlan,
   formatCountdown,
+  consoleConfigRun,
+  formatSettingValue,
+  redactedConfigLine,
+  displayStepArgs,
+  displayStepResult,
+  configLineParts,
+  isReviewPlan,
+  linkSettingChanges,
   loadAssistantConversation,
   loadLabAssistantStatus,
   loadAssistantPlan,
@@ -57,6 +65,7 @@ import {
   noticeFromEvent,
   stepFromEvent,
   STEP_STATUS_TEXT,
+  usableMode,
   storeConversation,
   subscribeAssistantTurn,
   upsertStep,
@@ -478,5 +487,127 @@ describe('assistant tool activity', () => {
     });
     expect(noticeFromEvent({ reason: 'x' })).toBeNull();
     expect(noticeFromEvent(null)).toBeNull();
+  });
+});
+
+
+describe('review mode client (#562)', () => {
+  it('sends the chosen mode with a turn', async () => {
+    apiRequest.mockResolvedValue(reply(turn()));
+    await startAssistantTurn({ message: 'Give R1 2 GB', conversation_id: null, lab: 'a.json', mode: 'review' });
+    expect(apiRequest.mock.calls[0][1].body).toMatchObject({ mode: 'review' });
+  });
+
+  it('sends the second confirmation only when asked, and nothing else', async () => {
+    apiRequest.mockResolvedValue(reply({ plan_id: REVIEW_PLAN_ID, kind: 'node_remove', replayed: false, node_remove: {} }));
+    await applyAssistantPlan(REVIEW_PLAN_ID, { confirm: true });
+    expect(apiRequest).toHaveBeenLastCalledWith(`/api/lab-assistant/plans/${REVIEW_PLAN_ID}/apply`, {
+      method: 'POST', body: { confirm: true }, suppressToast: true
+    });
+    await applyAssistantPlan(REVIEW_PLAN_ID, { confirm: false });
+    await applyAssistantPlan(REVIEW_PLAN_ID);
+    expect(apiRequest.mock.calls[1][1]).toEqual({ method: 'POST', suppressToast: true });
+    expect(apiRequest.mock.calls[2][1]).toEqual({ method: 'POST', suppressToast: true });
+  });
+
+  it('sends the reviewed revision, with the confirmation when there is one', async () => {
+    apiRequest.mockResolvedValue(reply({ plan_id: REVIEW_PLAN_ID, kind: 'edit', replayed: false, edit: {} }));
+    await applyAssistantPlan(REVIEW_PLAN_ID, { revision: 4 });
+    await applyAssistantPlan(REVIEW_PLAN_ID, { confirm: true, revision: 0 });
+    expect(apiRequest.mock.calls[0][1].body).toEqual({ revision: 4 });
+    expect(apiRequest.mock.calls[1][1].body).toEqual({ confirm: true, revision: 0 });
+  });
+
+  it('keeps the plan id and kind a step stored, and nothing when it stored none', () => {
+    const step = { id: 's1', tool: 'update_node', label: 'Change R1: awaiting approval', status: 'ok', summary: 'Waiting for your approval' };
+    expect(stepFromEvent({ step: { ...step, plan_id: REVIEW_PLAN_ID, plan_kind: 'edit' } })).toMatchObject({
+      plan_id: REVIEW_PLAN_ID, plan_kind: 'edit'
+    });
+    expect('plan_id' in (stepFromEvent({ step }) ?? {})).toBe(false);
+  });
+
+  it('tells a request awaiting approval from a proposal', () => {
+    expect(isReviewPlan(reviewEditPlan())).toBe(true);
+    expect(isReviewPlan(linkPlan())).toBe(true);
+    expect(isReviewPlan(editPlan())).toBe(false);
+    expect(isReviewPlan(plan())).toBe(false);
+    expect(isReviewPlan(null)).toBe(false);
+  });
+
+  it('falls back to observe when the wanted mode is not allowed', () => {
+    expect(usableMode('review', ['observe', 'review'])).toBe('review');
+    expect(usableMode('review', ['observe'])).toBe('observe');
+    expect(usableMode(undefined, ['observe', 'review'])).toBe('observe');
+  });
+
+  it('words setting values and lists only the link settings that change', () => {
+    expect(formatSettingValue('ram', 2048)).toBe('2048 MB');
+    expect(formatSettingValue('cpu', 2)).toBe('2');
+    expect(formatSettingValue('planned_mac', null)).toBe('not set');
+    expect(linkSettingChanges(linkPlan().preview.diff)).toEqual([
+      { field: 'state', before: 'up', after: 'down' },
+      { field: 'delay (ms)', before: '0', after: '80' }
+    ]);
+  });
+
+  it('explains a busy apply in words', () => {
+    expect(describeApplyError(new ApiError('', { statusCode: 409, reason: 'busy' }))).toBe('This plan is already being applied.');
+  });
+});
+
+
+describe('console configuration helpers (#562)', () => {
+  it('keeps only the first word of a line', () => {
+    expect(redactedConfigLine('interface Ethernet0/1')).toBe('interface [redacted]');
+    expect(redactedConfigLine('  ip address 10.0.0.1 255.255.255.0')).toBe('ip [redacted]');
+    expect(redactedConfigLine('interface [redacted]')).toBe('interface [redacted]');
+    // A one-word line holds nothing to hide and stays as it is, as on the server.
+    expect(redactedConfigLine('exit')).toBe('exit');
+    expect(redactedConfigLine('  shutdown ')).toBe('shutdown');
+    expect(redactedConfigLine('')).toBe('');
+  });
+
+  it('reads the stored run only once one ran', () => {
+    expect(consoleConfigRun(consoleConfigPlan())).toBeNull();
+    const ran = consoleConfigPlan({ status: 'applied', result: consoleConfigRunResult() });
+    expect(consoleConfigRun(ran)?.lines).toHaveLength(3);
+    expect(consoleConfigRun(consoleConfigPlan({ status: 'failed', result: { status: 'failed', message: 'x' } }))).toBeNull();
+  });
+
+  it('splits a line at every space, so each can be marked, and shows a tab as an arrow', () => {
+    expect(configLineParts('ip route 0.0.0.0/0')).toEqual(['ip', 'route', '0.0.0.0/0']);
+    expect(configLineParts(' a  b ')).toEqual(['', 'a', '', 'b', '']);
+    expect(configLineParts('a\tb')).toEqual(['a→b']);
+    expect(configLineParts('exit')).toEqual(['exit']);
+  });
+
+  it('shows a console configuration step by its line count and save choice, never its lines', () => {
+    const args = { node_id: 1, lines: ['username admin secret hunter2', 'exit'], save: true };
+    const step = { tool: 'apply_console_config', plan_kind: 'console_config' as const };
+    expect(displayStepArgs(step, args)).toEqual({ node_id: 1, save: true, line_count: 2 });
+    expect(displayStepArgs(step, { node_id: 1, line_count: 2, save: true })).toEqual({ node_id: 1, line_count: 2, save: true });
+    expect(displayStepArgs({ tool: 'x', plan_kind: 'console_config' }, args)).toEqual({ node_id: 1, save: true, line_count: 2 });
+    expect(displayStepArgs({ tool: 'get_node', plan_kind: null }, { node_id: 1 })).toEqual({ node_id: 1 });
+    // The server's own shape: the lines are already a count in words, so the arguments stay as sent.
+    const served = { node_id: 1, lines: '3 lines', save: true };
+    expect(displayStepArgs(step, served)).toEqual(served);
+    expect(displayStepArgs(step, { node_id: 1, lines: 'not a list' })).toEqual({ node_id: 1, lines: 'not a list' });
+    expect(displayStepArgs(step, null)).toBeNull();
+    expect(displayStepResult(step, '+ 1 hunter2')).toBeNull();
+    expect(displayStepResult({ tool: 'get_node' }, 'R1')).toBe('R1');
+  });
+
+  it('sends the binding version only when the plan has one', async () => {
+    apiRequest.mockResolvedValue(reply({ plan_id: REVIEW_PLAN_ID, kind: 'console_config', replayed: false, console_config: {} }));
+    await applyAssistantPlan(REVIEW_PLAN_ID, { revision: 4, binding_version: 7 });
+    await applyAssistantPlan(REVIEW_PLAN_ID, { revision: 4, binding_version: 1 });
+    await applyAssistantPlan(REVIEW_PLAN_ID, { revision: 4 });
+    expect(apiRequest.mock.calls[0][1].body).toEqual({ revision: 4, binding_version: 7 });
+    expect(apiRequest.mock.calls[1][1].body).toEqual({ revision: 4, binding_version: 1 });
+    expect(apiRequest.mock.calls[2][1].body).toEqual({ revision: 4 });
+  });
+
+  it('tells a console request from a proposal', () => {
+    expect(isReviewPlan(consoleConfigPlan())).toBe(true);
   });
 });
