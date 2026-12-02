@@ -17,7 +17,7 @@ import { ApiError } from '$lib/api';
 import AssistantApprovalCard from '$lib/components/labs/AssistantApprovalCard.svelte';
 import type { AssistantReviewPlan } from '$lib/services/labAssistant';
 import {
-  REMOVE_PLAN_ID, REVIEW_PLAN_ID, lifecyclePlan, linkPlan, nodeRemovePlan, reviewEditPlan
+  CONFIG_PLAN_ID, REMOVE_PLAN_ID, REVIEW_PLAN_ID, consoleConfigPlan, consoleConfigRunResult, lifecyclePlan, linkPlan, nodeRemovePlan, reviewEditPlan
 } from './labAssistantFixtures';
 
 const applyAssistantPlan = vi.fn();
@@ -39,6 +39,9 @@ vi.mock('$lib/services/labAssistant', async (importOriginal) => {
 function renderCard(plan: AssistantReviewPlan, props: Record<string, unknown> = {}) {
   return render(AssistantApprovalCard, { props: { plan, ...props } });
 }
+
+/** A configuration line row as the user reads it: the space markers drawn as spaces again. */
+const readLine = (row: HTMLElement) => row.textContent?.replace(/·/g, ' ').replace(/\s+/g, ' ').trim();
 
 /** Wait past the moment after which a confirmation counts as a fresh press. */
 const pastConfirmGuard = () => new Promise((resolve) => setTimeout(resolve, 450));
@@ -516,5 +519,394 @@ describe('what the card does not undo or steal', () => {
     await view.rerender({ plan: nodeRemovePlan({ lab: { ...nodeRemovePlan().lab, revision: 5 } }) });
     expect(screen.queryByTestId('approval-confirm')).toBeNull();
     expect(applyAssistantPlan).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('a console configuration request', () => {
+  it('cannot be approved while the turn that proposed it is still running, and says why', async () => {
+    const plan = consoleConfigPlan();
+    const { rerender } = renderCard(plan, { turnRunning: true });
+    const approve = screen.getByTestId('approval-approve') as HTMLButtonElement;
+    expect(approve.disabled).toBe(true);
+    expect(screen.getByTestId('approval-wait-turn')).toHaveTextContent('Approve once the assistant has finished its reply.');
+    await fireEvent.click(approve);
+    expect(applyAssistantPlan).not.toHaveBeenCalled();
+
+    await rerender({ plan, turnRunning: false });
+    expect((screen.getByTestId('approval-approve') as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByTestId('approval-wait-turn')).toBeNull();
+  });
+
+  it('leaves other requests approvable while the turn runs', () => {
+    renderCard(reviewEditPlan(), { turnRunning: true });
+    expect((screen.getByTestId('approval-approve') as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByTestId('approval-wait-turn')).toBeNull();
+  });
+
+  it('shows the node and profile, a warning, how lines are applied, every line numbered, and the save choice', () => {
+    renderCard(consoleConfigPlan());
+    expect(screen.getByTestId('approval-title')).toHaveTextContent('Type on R1 console (Cisco IOS family)');
+    expect(screen.getByTestId('approval-device-warning')).toHaveTextContent('Changes the device configuration.');
+    expect(screen.getByTestId('approval-config-note')).toHaveTextContent('applied line by line as typed');
+    expect(screen.getByTestId('approval-config-note')).toHaveTextContent('no rollback');
+    // Every space between words is drawn as a marker, so none is lost at a wrap.
+    const rows = screen.getAllByTestId('approval-config-line');
+    expect(rows.map((row) => row.textContent?.replace(/\s+/g, ' ').trim())).toEqual([
+      '1 interface·Ethernet0/1', '2 ·ip·address·10.0.0.1·255.255.255.0', '3 ·no·shutdown'
+    ]);
+    expect(rows.map(readLine)).toEqual(['1 interface Ethernet0/1', '2 ip address 10.0.0.1 255.255.255.0', '3 no shutdown']);
+    expect(screen.getByTestId('approval-config-save')).toHaveTextContent('Save to startup: requested');
+    expect(screen.getByTestId('approval-config-prompt')).toHaveTextContent('R1#');
+    expect(screen.queryByTestId('approval-redacted-note')).toBeNull();
+    expect(screen.queryByTestId('approval-confirm')).toBeNull();
+    expect(screen.getByTestId('approval-approve')).toBeTruthy();
+  });
+
+  it('says no to saving and shows the commit behaviour of a platform that commits', () => {
+    const plan = consoleConfigPlan({}, ['set interfaces ethernet eth1 address 10.0.0.1/24'], false);
+    plan.preview.diff.apply_mode = 'commit';
+    plan.preview.diff.profile = { id: 'vyos', name: 'VyOS' };
+    plan.preview.diff.note = 'Typed in configuration mode and committed together at the end; on an error nothing is committed and the changes are discarded.';
+    plan.preview.diff.prompt = null;
+    renderCard(plan);
+    expect(screen.getByTestId('approval-title')).toHaveTextContent('Type on R1 console (VyOS)');
+    expect(screen.getByTestId('approval-config-note')).toHaveTextContent('nothing is committed');
+    expect(screen.getByTestId('approval-config-save')).toHaveTextContent('Save to startup: no');
+    expect(screen.queryByTestId('approval-config-prompt')).toBeNull();
+  });
+
+  it('shows a save-only request as saving the running configuration, with no lines', () => {
+    renderCard(consoleConfigPlan({}, [], true));
+    expect(screen.getByTestId('approval-title')).toHaveTextContent('Save the running configuration on R1');
+    expect(screen.queryByTestId('approval-config-lines')).toBeNull();
+    expect(screen.getByTestId('approval-config-note')).toHaveTextContent('Saves the running configuration; nothing else is typed.');
+    expect(screen.getByTestId('approval-config-save')).toHaveTextContent('Save to startup: requested');
+  });
+
+  it('renders every value as plain text, never as markup', () => {
+    renderCard(consoleConfigPlan({}, ['banner motd <img src=x onerror=alert(1)>']));
+    expect(readLine(screen.getByTestId('approval-config-line'))).toBe('1 banner motd <img src=x onerror=alert(1)>');
+    expect(document.querySelector('[data-testid=approval-card] img')).toBeNull();
+  });
+
+  it('keeps long lines inside the card: they wrap anywhere without hiding a space or splitting a word silently', () => {
+    renderCard(consoleConfigPlan({}, ['x'.repeat(240), 'ip route 0.0.0.0/0 10.0.0.254 name uplink-to-the-core']));
+    const block = screen.getByTestId('approval-config-lines');
+    const long = within(block).getByText('x'.repeat(240));
+    // `break-all` would split a word wherever the row ends; `overflow-wrap:anywhere` only when it cannot fit.
+    expect(long.className).toContain('[overflow-wrap:anywhere]');
+    expect(long.className).not.toContain('break-all');
+    expect(long.className).toContain('whitespace-pre-wrap');
+    expect(long.className).toContain('min-w-0');
+    expect(block.className).not.toMatch(/overflow-x|whitespace-nowrap|break-all/);
+    expect(screen.getByTestId('approval-card').className).toContain('min-w-0');
+    // The text stays whole in the page, so a wrap never changes what is copied or read.
+    const route = screen.getAllByTestId('approval-config-line')[1];
+    expect(readLine(route)).toBe('2 ip route 0.0.0.0/0 10.0.0.254 name uplink-to-the-core');
+  });
+
+  it('draws a marker for every space, so a space at a wrap or beside a hyphen is never invisible', () => {
+    const long = 'description uplink-to-core-switch-through-a-very-long-unbroken-description-ENDOFLINE';
+    renderCard(consoleConfigPlan({}, [long, ' ip address  10.0.0.1 ', 'exit']));
+    const [hyphenated, odd, plain] = screen.getAllByTestId('approval-config-line');
+    // One marker per space, in the DOM, not only in a class name.
+    const markers = within(hyphenated).getAllByTestId('approval-space');
+    expect(markers).toHaveLength(long.split(' ').length - 1);
+    expect(markers.every((marker) => marker.textContent === '·' && marker.getAttribute('aria-hidden') === 'true')).toBe(true);
+    expect(markers[0].className).toContain('text-gray-400');
+    // A hyphen break and a space break can no longer look alike: the first has a marker, the second none.
+    expect(hyphenated.textContent).toContain('description·uplink-to-core-switch-through');
+    expect(hyphenated.textContent).not.toMatch(/core-·switch/);
+    // Leading, trailing and doubled spaces each get theirs, too (an empty word on either side).
+    expect(within(odd).getAllByTestId('approval-space')).toHaveLength(5);
+    expect(readLine(odd)).toBe('2 ip address 10.0.0.1');
+    // The whole line is what a screen reader hears; the markers are silent.
+    expect(within(hyphenated).getByRole('img')).toHaveAttribute('aria-label', long);
+    expect(within(odd).getByRole('img')).toHaveAttribute('aria-label', ' ip address  10.0.0.1 ');
+    // A one-word line has no space to mark.
+    expect(within(plain).queryAllByTestId('approval-space')).toHaveLength(0);
+    expect(within(plain).queryByRole('img')).toBeNull();
+    expect(plain).toHaveTextContent('3 exit');
+  });
+
+  it('shows a tab as an arrow', () => {
+    renderCard(consoleConfigPlan({}, ['description\tuplink']));
+    const [tab] = screen.getAllByTestId('approval-config-line');
+    expect(tab).toHaveTextContent('description→uplink');
+    expect(within(tab).getByRole('img')).toHaveAttribute('aria-label', 'description\tuplink');
+  });
+
+  it('gives the line numbers a fixed column and announces them with the list', () => {
+    renderCard(consoleConfigPlan());
+    const list = screen.getByRole('list', { name: 'Lines to type, in order' });
+    const first = within(list).getAllByRole('listitem')[0];
+    const number = first.firstElementChild as HTMLElement;
+    expect(number).toHaveTextContent('1');
+    expect(number.className).toContain('w-[2ch]');
+    expect(number.className).toContain('text-right');
+    expect(number.className).toContain('tabular-nums');
+    expect(number).not.toHaveAttribute('aria-hidden');
+  });
+
+  it('approves like the other requests: by id, with the revision on screen, no second confirm', async () => {
+    applyAssistantPlan.mockResolvedValue({
+      plan_id: CONFIG_PLAN_ID, kind: 'console_config', replayed: false, console_config: consoleConfigRunResult()
+    });
+    renderCard(consoleConfigPlan());
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applied'));
+    expect(applyAssistantPlan).toHaveBeenCalledTimes(1);
+    expect(applyAssistantPlan).toHaveBeenCalledWith(CONFIG_PLAN_ID, { revision: 4 });
+    expect(screen.getByTestId('approval-outcome')).toHaveTextContent('Applied: Typed 3 lines on R1 and saved.');
+  });
+
+  it('after the run shows each line with its status, the redacted lines, and what the run did', async () => {
+    applyAssistantPlan.mockResolvedValue({
+      plan_id: CONFIG_PLAN_ID, kind: 'console_config', replayed: false, console_config: consoleConfigRunResult()
+    });
+    renderCard(consoleConfigPlan());
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-run-lines')).toBeTruthy());
+    const rows = screen.getAllByTestId('approval-run-line');
+    expect(rows.map((row) => row.getAttribute('data-line-status'))).toEqual(['ok', 'ok', 'ok']);
+    expect(readLine(rows[0])).toBe('1 interface [redacted] ok');
+    // The lines the plan held while open are gone from the screen: the card shows the redacted ones.
+    expect(screen.queryByText(/10\.0\.0\.1/)).toBeNull();
+    expect(screen.queryByTestId('approval-config-lines')).toBeNull();
+    expect(screen.getByTestId('approval-redacted-note')).toHaveTextContent('Lines are stored redacted.');
+    const badges = screen.getByTestId('approval-run-badges');
+    expect(badges).toHaveTextContent('Saved');
+    expect(screen.getByTestId('approval-config-save')).toHaveTextContent('Save to startup: yes');
+    expect(badges).not.toHaveTextContent('Rolled back');
+    expect(screen.queryByTestId('approval-approve')).toBeNull();
+  });
+
+  it('keeps the device answer of a line collapsed until it is opened, and only offers it when there is one', async () => {
+    renderCard(consoleConfigPlan({ status: 'applied', valid: false, result: consoleConfigRunResult() }));
+    expect(screen.queryByTestId('approval-run-output')).toBeNull();
+    const [first, second, third] = screen.getAllByTestId('approval-run-line');
+    // A line with no answer is not a button.
+    expect(within(second).queryByRole('button')).toBeNull();
+    const toggle = within(first).getByRole('button');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('approval-run-output')).toHaveTextContent('R1(config-if)#');
+    await fireEvent.click(within(third).getByRole('button'));
+    expect(screen.getAllByTestId('approval-run-output')).toHaveLength(2);
+    await fireEvent.click(toggle);
+    expect(screen.getAllByTestId('approval-run-output')).toHaveLength(1);
+  });
+
+  it('shows a failed run: the failing line, the reason, the lines not sent, and no rollback on IOS', () => {
+    const run = consoleConfigRunResult({
+      status: 'failed', reason: 'line_failed', message: 'R1 refused line 2: % Invalid input detected.', saved: false,
+      rolled_back: false,
+      lines: [
+        { index: 0, line: 'interface [redacted]', status: 'ok', output: 'R1(config-if)#' },
+        { index: 1, line: 'ip [redacted]', status: 'error', output: '% Invalid input detected at the marker.' },
+        { index: 2, line: 'no [redacted]', status: 'not_sent', output: '' }
+      ],
+      counts: { lines: 3, ok: 1, error: 1, unknown: 0, not_sent: 1 }
+    });
+    renderCard(consoleConfigPlan({ status: 'failed', valid: false, result: run }));
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'failed');
+    expect(screen.getByTestId('approval-outcome')).toHaveTextContent('Failed: R1 refused line 2: % Invalid input detected.');
+    expect(screen.getByTestId('approval-failed-line')).toHaveTextContent('Stopped at line 2 (ip [redacted]): line failed.');
+    expect(screen.getAllByTestId('approval-run-line').map((row) => row.getAttribute('data-line-status'))).toEqual([
+      'ok', 'error', 'not_sent'
+    ]);
+    const badges = screen.getByTestId('approval-run-badges');
+    expect(badges).toHaveTextContent('Not saved');
+    expect(screen.getByTestId('approval-config-save')).toHaveTextContent('Save to startup: requested');
+    expect(screen.getByTestId('approval-config-save')).not.toHaveTextContent('yes');
+    // Badges and per-line statuses never wrap, so "not sent" stays on one line on a narrow screen.
+    for (const badge of [...badges.querySelectorAll('li'), ...screen.getAllByTestId('approval-run-line').map((row) => row.querySelector('span.font-sans')!)]) {
+      expect(badge).toHaveClass('whitespace-nowrap', 'shrink-0');
+    }
+    expect(screen.queryByTestId('approval-approve')).toBeNull();
+  });
+
+  it('shows a rolled back and discarded run on a platform that commits', () => {
+    const run = consoleConfigRunResult({
+      status: 'failed', reason: 'commit_failed', message: 'The commit failed.', committed: false, saved: false, rolled_back: true, discarded: true
+    });
+    renderCard(consoleConfigPlan({ status: 'failed', valid: false, result: run }));
+    const badges = screen.getByTestId('approval-run-badges');
+    expect(badges).toHaveTextContent('Not committed');
+    expect(badges).toHaveTextContent('Rolled back');
+    expect(badges).toHaveTextContent('Changes discarded');
+  });
+
+  it('says each line status in words as well as by icon, and shows an unknown result as unknown', () => {
+    const run = consoleConfigRunResult({
+      lines: [
+        { index: 0, line: 'interface [redacted]', status: 'unknown', output: '' },
+        { index: 1, line: 'ip [redacted]', status: 'not_sent', output: '' }
+      ]
+    });
+    renderCard(consoleConfigPlan({ status: 'applied', valid: false, result: run }));
+    const [unknown, notSent] = screen.getAllByTestId('approval-run-line');
+    expect(unknown).toHaveTextContent('unknown');
+    expect(notSent).toHaveTextContent('not sent');
+  });
+
+  it('redacts the lines of a finished plan even when the card still holds the full ones', () => {
+    // A plan that ended but whose preview is the one read while it was open (no run stored).
+    renderCard(consoleConfigPlan({ status: 'failed', valid: false, result: { status: 'failed', message: 'The node is stopped.', reason: 'node_stopped' } }));
+    expect(screen.getByTestId('approval-outcome')).toHaveTextContent('Failed: The node is stopped.');
+    const lines = screen.getAllByTestId('approval-config-line').map(readLine);
+    expect(lines).toEqual(['1 interface [redacted]', '2 ip [redacted]', '3 no [redacted]']);
+    expect(screen.queryByText(/Ethernet0\/1/)).toBeNull();
+    expect(screen.getByTestId('approval-redacted-note')).toBeTruthy();
+  });
+
+  it('goes stale and is checked again like the other requests', async () => {
+    const fresh = consoleConfigPlan();
+    refreshAssistantPlan.mockResolvedValue(fresh);
+    renderCard(consoleConfigPlan({ stale: true, errors: [{ message: 'The node was renamed.' }] }));
+    expect(screen.getByTestId('approval-stale')).toBeTruthy();
+    expect(screen.getByTestId('approval-approve')).toBeDisabled();
+    await fireEvent.click(screen.getByTestId('approval-refresh'));
+    await waitFor(() => expect(screen.getByTestId('approval-rechecked')).toBeTruthy());
+    expect(screen.getByTestId('approval-approve')).not.toBeDisabled();
+  });
+
+  it('stays on the card for another try when the console was busy and nothing was typed', async () => {
+    applyAssistantPlan.mockRejectedValue(refusal('console_in_use', 'Another user has this console open.'));
+    loadAssistantPlan.mockResolvedValue(consoleConfigPlan());
+    renderCard(consoleConfigPlan());
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-error')).toHaveTextContent('Another user has this console open.'));
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'proposed');
+    expect(screen.getByTestId('approval-approve')).not.toBeDisabled();
+  });
+});
+
+
+describe('console configuration details', () => {
+  it('says lines are stored redacted only when there are lines', () => {
+    const { unmount } = renderCard(consoleConfigPlan({ status: 'applied', valid: false, result: { status: 'applied', message: 'Saved.', saved: true, lines: [] } }, [], true));
+    expect(screen.queryByTestId('approval-redacted-note')).toBeNull();
+    unmount();
+    renderCard(consoleConfigPlan({ status: 'applied', valid: false, result: consoleConfigRunResult() }));
+    expect(screen.getByTestId('approval-redacted-note')).toBeTruthy();
+  });
+
+  it('shows a run whose outcome is not known as not known, not as failed', () => {
+    const run = consoleConfigRunResult({
+      status: 'pending', reason: 'outcome_pending', message: 'The run ended without an answer.', saved: null,
+      lines: [{ index: 0, line: 'interface [redacted]', status: 'unknown', output: '' }]
+    });
+    renderCard(consoleConfigPlan({ status: 'failed', valid: false, result: run }));
+    const outcome = screen.getByTestId('approval-outcome');
+    expect(outcome).toHaveTextContent('Outcome not known yet.');
+    expect(outcome).not.toHaveTextContent('Failed');
+    expect(screen.getByTestId('approval-pending-hint')).toHaveTextContent('Check its configuration before asking again.');
+  });
+
+  it('names the line a refusal is about', () => {
+    renderCard(consoleConfigPlan({
+      errors: [
+        { loc: ['lines', 2], message: 'This line is not allowed.' },
+        { message: 'The node is stopped.' }
+      ]
+    }));
+    const items = within(screen.getByTestId('approval-errors')).getAllByRole('listitem').map((item) => item.textContent);
+    expect(items).toEqual(['Line 3: This line is not allowed.', 'The node is stopped.']);
+  });
+
+  it('warns when the device on the console was not confirmed', () => {
+    const plan = consoleConfigPlan();
+    plan.preview.diff.device_confirmed = false;
+    plan.preview.diff.prompt = null;
+    renderCard(plan);
+    expect(screen.getByTestId('approval-device-unconfirmed')).toHaveTextContent(
+      'The device on this console was not confirmed; check it before approving.'
+    );
+    expect(screen.queryByTestId('approval-config-prompt')).toBeNull();
+    // A confirmed device (or a server that does not say) gets no warning.
+    renderCard(consoleConfigPlan());
+    expect(screen.getAllByTestId('approval-device-unconfirmed')).toHaveLength(1);
+  });
+
+  it('shows the prompt it was checked against, and after the run the prompt the device is at', () => {
+    const { unmount } = renderCard(consoleConfigPlan());
+    expect(screen.getByTestId('approval-config-prompt')).toHaveTextContent('Checked against the prompt R1#');
+    unmount();
+    renderCard(consoleConfigPlan({ status: 'applied', valid: false, result: consoleConfigRunResult({ prompt: 'R1(config)#' }) }));
+    expect(screen.getByTestId('approval-run-prompt')).toHaveTextContent('Prompt after the run R1(config)#');
+    expect(screen.queryByTestId('approval-config-prompt')).toBeNull();
+  });
+
+  it('hides the lines of a plan that expired in the browser', () => {
+    renderCard(consoleConfigPlan({ expires_at: new Date(Date.now() - 1000).toISOString() }));
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'expired');
+    const lines = screen.getAllByTestId('approval-config-line').map(readLine);
+    expect(lines).toEqual(['1 interface [redacted]', '2 ip [redacted]', '3 no [redacted]']);
+    expect(screen.queryByText(/10\.0\.0\.1/)).toBeNull();
+    expect(screen.getByTestId('approval-redacted-note')).toBeTruthy();
+  });
+
+  it('sends the binding version of the plan with the revision, when it has one', async () => {
+    applyAssistantPlan.mockResolvedValue({
+      plan_id: CONFIG_PLAN_ID, kind: 'console_config', replayed: false, console_config: consoleConfigRunResult()
+    });
+    renderCard(consoleConfigPlan({ binding_version: 9 }));
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(applyAssistantPlan).toHaveBeenCalledTimes(1));
+    expect(applyAssistantPlan).toHaveBeenCalledWith(CONFIG_PLAN_ID, { revision: 4, binding_version: 9 });
+  });
+});
+
+
+describe('console configuration: device and warnings', () => {
+  it('shows the device the console showed and how it was learned, with the prompt as a secondary line', () => {
+    const plan = consoleConfigPlan();
+    plan.preview.diff.host = 'R1';
+    plan.preview.diff.device_source = 'console_prompt';
+    plan.preview.diff.device_confirmed = true;
+    renderCard(plan);
+    expect(screen.getByTestId('approval-config-device')).toHaveTextContent('Device: R1 (console_prompt)');
+    expect(screen.getByTestId('approval-config-prompt')).toHaveTextContent('Checked against the prompt R1#');
+    expect(screen.getByTestId('approval-config-prompt').className).toContain('text-[10px]');
+    expect(screen.queryByTestId('approval-device-unconfirmed')).toBeNull();
+  });
+
+  it('shows no device line when the server names none', () => {
+    renderCard(consoleConfigPlan());
+    expect(screen.queryByTestId('approval-config-device')).toBeNull();
+  });
+
+  it('shows the warnings only while the request is open', () => {
+    const open = consoleConfigPlan();
+    open.preview.diff.device_confirmed = false;
+    const { unmount } = renderCard(open);
+    expect(screen.getByTestId('approval-device-warning')).toBeTruthy();
+    expect(screen.getByTestId('approval-device-unconfirmed')).toBeTruthy();
+    unmount();
+    for (const status of ['applied', 'failed', 'discarded', 'expired'] as const) {
+      const ended = consoleConfigPlan({ status, valid: false, result: status === 'applied' ? consoleConfigRunResult() : null });
+      ended.preview.diff.device_confirmed = false;
+      const view = renderCard(ended);
+      expect(screen.queryByTestId('approval-device-warning')).toBeNull();
+      expect(screen.queryByTestId('approval-device-unconfirmed')).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it.each([
+    ['nested_session', 'The console is inside another session (ssh or telnet). Leave it first.'],
+    ['wrong_device', 'The device on this console is not R1.']
+  ])('shows the refusal %s as the server wrote it, and leaves the request open to approve again', async (reason, message) => {
+    applyAssistantPlan.mockRejectedValue(refusal(reason, message));
+    loadAssistantPlan.mockResolvedValue(consoleConfigPlan());
+    renderCard(consoleConfigPlan());
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-error')).toHaveTextContent(message));
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'proposed');
+    expect(screen.getByTestId('approval-approve')).not.toBeDisabled();
+    expect(screen.getByTestId('approval-config-lines')).toBeTruthy();
   });
 });
