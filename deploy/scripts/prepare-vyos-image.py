@@ -9,9 +9,10 @@ interface naming state inside the root filesystem:
 * ``/boot/<version>/rw/opt/vyatta/etc/config/interface-mapping.json`` reserves
   ``eth0`` for the MAC address of the NIC the installer ran with, so every node
   booted from the image names its first NIC ``eth1``.
-* Older releases also persist ``hw-id <mac>`` lines under
-  ``interfaces { ethernet ethX { ... } }`` in ``config.boot``, which pins names
-  the same way.
+* Older releases also persist ``hw-id <mac>`` lines (typically inside
+  ``interfaces { ethernet ethX { ... } }``) in ``config.boot``, which pin names
+  the same way.  Every ``hw-id`` line in the file is removed, and each removal
+  is printed.
 
 This tool copies SOURCE to a NEW image directory with both removed.  It never
 modifies SOURCE: nova-ve node disks are qcow2 overlays backed by the base image
@@ -73,6 +74,7 @@ LS_P_RE = re.compile(r"^/(\d+)/(\d+)/(\d+)/(\d+)/(.*)/(\d*)/$")
 STAT_MODE_RE = re.compile(r"Mode:\s+([0-7]+)")
 STAT_OWNER_RE = re.compile(r"User:\s+(\d+)\s+Group:\s+(\d+)")
 STAT_SIZE_RE = re.compile(r"User:.*?Size:\s+(\d+)")
+STAT_LINKS_RE = re.compile(r"Links:\s+(\d+)")
 STAT_FLAGS_RE = re.compile(r"Flags:\s+0x([0-9a-fA-F]+)")
 FS_BLOCK_COUNT_RE = re.compile(r"^Block count:\s*(\d+)", re.MULTILINE)
 FS_BLOCK_SIZE_RE = re.compile(r"^Block size:\s*(\d+)", re.MULTILINE)
@@ -186,6 +188,26 @@ def parse_stat_size(text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def parse_stat_links(text: str) -> int | None:
+    match = STAT_LINKS_RE.search(text)
+    return int(match.group(1)) if match else None
+
+
+def journal_is_empty(logdump_text: str) -> bool:
+    """True when ``debugfs logdump`` shows a journal with no transactions in it."""
+    lines = [line for line in logdump_text.splitlines() if line.strip()]
+    return (
+        bool(lines)
+        and re.match(r"Journal starts at block 0\b", lines[0]) is not None
+        and "Found expected sequence" not in logdump_text
+    )
+
+
+def fs_has_journal(stats_text: str) -> bool:
+    match = FS_FEATURES_RE.search(stats_text)
+    return bool(match) and "has_journal" in match.group(1).split()
+
+
 def check_rewritable(stat_text: str, path: str) -> None:
     """Refuse to rewrite a file whose xattrs or immutable/append flags the rewrite would lose or hit."""
     flags = STAT_FLAGS_RE.search(stat_text)
@@ -281,7 +303,7 @@ def check_space(
 
 
 def strip_hw_ids(data: bytes) -> tuple[bytes, list[str]]:
-    """Drop ``hw-id <mac>`` lines; every other byte is kept as is."""
+    """Drop every ``hw-id <mac>`` line, wherever it is; every other byte is kept as is."""
     kept: list[bytes] = []
     removed: list[str] = []
     for line in data.splitlines(keepends=True):
@@ -511,12 +533,18 @@ def stat_file(raw: str, offset: int, path: str) -> str:
 
 
 def read_file(raw: str, offset: int, path: str) -> bytes:
-    """``debugfs cat`` of a small file; the size is checked first because the image sets it."""
-    size = parse_stat_size(stat_file(raw, offset, path))
+    """``debugfs cat`` of a small file; its size and link count are checked first because the image sets them."""
+    text = stat_file(raw, offset, path)
+    size = parse_stat_size(text)
     if size is None:
         raise PrepareError(f"cannot read {printable(path)} in the image")
     if size > MAX_FILE_BYTES:
         raise PrepareError(f"{printable(path)} is {size} bytes; refusing files over {MAX_FILE_BYTES >> 20} MiB")
+    links = parse_stat_links(text)
+    if links is None or links > 1:
+        raise PrepareError(
+            f"{printable(path)} has other hard links (Links: {links}); refusing, a cleaned copy would split them"
+        )
     return _debugfs(raw, offset, f"cat {debugfs_quote(path)}")
 
 
@@ -554,7 +582,6 @@ def inspect_partition(raw: str, offset: int) -> list[ConfigDirInfo]:
     candidates.extend(FLAT_CONFIG_DIRS)
     found: list[ConfigDirInfo] = []
     seen_dirs: set[int] = set()
-    seen_configs: set[int] = set()
     for path in candidates:
         entries = list_dir(raw, offset, path, keep_dots=True)
         files = {entry.name: entry for entry in entries if not entry.is_dir}
@@ -570,10 +597,6 @@ def inspect_partition(raw: str, offset: int) -> list[ConfigDirInfo]:
             entry = files.get(name)
             if entry is not None and entry.mode & S_IFMT != S_IFREG:
                 raise PrepareError(f"{printable(path)}/{name} is not a regular file; refusing")
-        if CONFIG_NAME in files:
-            if files[CONFIG_NAME].inode in seen_configs:
-                raise PrepareError(f"{printable(path)}/{CONFIG_NAME} is a hard link to another config.boot; refusing")
-            seen_configs.add(files[CONFIG_NAME].inode)
         info = ConfigDirInfo(path)
         if MAPPING_NAME in files:
             info.mapping = read_file(raw, offset, f"{path}/{MAPPING_NAME}")
@@ -630,6 +653,11 @@ def check_fs_state(raw: str, offset: int) -> None:
         )
     if fs_needs_recovery(stats):
         raise PrepareError(NOT_CLEAN_MESSAGE)
+    if fs_has_journal(stats):
+        # The flag can be cleared while transactions are still in the journal.
+        logdump = _debugfs(raw, offset, "logdump").decode("utf-8", "replace")
+        if not journal_is_empty(logdump):
+            raise PrepareError(NOT_CLEAN_MESSAGE)
 
 
 def verify_partition(raw: str, offset: int, infos: list[ConfigDirInfo]) -> None:
@@ -656,6 +684,9 @@ def verify_partition(raw: str, offset: int, infos: list[ConfigDirInfo]) -> None:
         check=False,
         timeout=scaled_timeout(os.path.getsize(raw), DEFAULT_TIMEOUT),
     )
+    text = _e2fsck_text(check).lower()
+    if check.returncode == 0 and ("journal has data" in text or "skipping journal recovery" in text):
+        raise PrepareError("verification failed: e2fsck reports that the journal still holds data")
     if check.returncode != 0:
         tail = " | ".join(_e2fsck_text(check).strip().splitlines()[-5:])
         raise PrepareError(

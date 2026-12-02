@@ -571,6 +571,25 @@ def test_output_gid_reads_the_partial_files_own_group(tmp_path):
         os.close(fd)
 
 
+def test_parse_stat_links():
+    assert pvi.parse_stat_links("File ACL: 0\nLinks: 2   Blockcount: 2\n") == 2
+    assert pvi.parse_stat_links("nothing") is None
+
+
+def test_journal_is_empty():
+    assert pvi.journal_is_empty("Journal starts at block 0, transaction 1\n")
+    assert not pvi.journal_is_empty("Journal starts at block 1, transaction 1\nFound expected sequence 1, type 1 (descriptor block) at block 1\n")
+    assert not pvi.journal_is_empty("Journal starts at block 0, transaction 1\nFound expected sequence 1, type 2 (commit block) at block 3\n")
+    assert not pvi.journal_is_empty("Journal superblock magic number invalid!\n")  # unreadable is not empty
+    assert not pvi.journal_is_empty("")
+
+
+def test_fs_has_journal():
+    assert pvi.fs_has_journal("Filesystem features:      has_journal ext_attr extent\n")
+    assert not pvi.fs_has_journal("Filesystem features:      ext_attr extent\n")
+    assert not pvi.fs_has_journal("Journal features: has_journal\n")
+
+
 # ---------------------------------------------------------------------------
 # End to end
 # ---------------------------------------------------------------------------
@@ -1895,3 +1914,79 @@ def test_e2e_output_hides_a_private_source_from_a_group_the_output_did_not_get(t
     monkeypatch.setattr(pvi, "output_gid", lambda name, dir_fd: source.stat().st_gid + 1)
     assert pvi.main([str(source), str(out / "other-group")]) == 0
     assert (out / "other-group" / "disk.qcow2").stat().st_mode & 0o777 == 0o600
+
+
+# ---------------------------------------------------------------------------
+# End to end: links anywhere, journal data without the flag
+# ---------------------------------------------------------------------------
+
+
+def _populate_config_linked_elsewhere(root: pathlib.Path) -> None:
+    _populate_vyos(root)
+    (root / "home").mkdir()
+    os.link(root / CONFIG_DIR / "config.boot", root / "home" / "config.boot.keep")
+
+
+def _populate_mapping_linked_elsewhere(root: pathlib.Path) -> None:
+    _populate_vyos(root)
+    (root / "home").mkdir()
+    os.link(root / CONFIG_DIR / "interface-mapping.json", root / "home" / "mapping.keep")
+
+
+@needs_tools
+@pytest.mark.parametrize("populate", [_populate_config_linked_elsewhere, _populate_mapping_linked_elsewhere])
+def test_e2e_a_file_hard_linked_anywhere_is_refused(tmp_path, populate):
+    source = _make_disk(tmp_path, label="gpt", populate=populate)
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert "other hard links" in proc.stderr
+    assert _leftovers(out) == []
+
+
+def _journal_data_with_the_flag_cleared(fs_img: pathlib.Path) -> None:
+    _journal_rewrites_config(fs_img)  # a committed transaction, not replayed
+    _debugfs_w(fs_img, "feature -needs_recovery")
+
+
+@needs_tools
+def test_e2e_journal_holding_data_is_refused_even_without_the_needs_recovery_flag(tmp_path):
+    source = _make_disk(
+        tmp_path,
+        label="gpt",
+        populate=_populate_vyos,
+        mkfs_args=JOURNAL_MKFS,
+        fs_hook=_journal_data_with_the_flag_cleared,
+    )
+    before = _sha256(source)
+    source_raw = _to_raw(source, tmp_path / "source.raw")
+    assert not pvi.fs_needs_recovery(_debugfs(source_raw, "stats"))  # the flag really is clear
+    assert not pvi.journal_is_empty(_debugfs(source_raw, "logdump"))
+    source_raw.unlink()
+    out = tmp_path / "out"
+    _mkdir(out)
+    proc = _run_script(source, out / "vyos-clean")
+    assert proc.returncode != 0
+    assert NOT_CLEAN in proc.stderr
+    assert _sha256(source) == before
+    assert _leftovers(out) == []
+
+
+@needs_tools
+def test_e2e_verification_refuses_when_e2fsck_reports_journal_data(tmp_path):
+    source = _make_disk(
+        tmp_path,
+        label="gpt",
+        populate=_populate_vyos,
+        mkfs_args=JOURNAL_MKFS,
+        fs_hook=_journal_data_with_the_flag_cleared,
+    )
+    out = tmp_path / "out"
+    _mkdir(out)
+    # Make the earlier logdump check pass so the e2fsck output is what is under test.
+    body = 'case "$2" in logdump) echo "Journal starts at block 0, transaction 1"; exit 0;; esac\nexec @REAL@ "$@"'
+    proc = _run_script(source, out / "vyos-clean", env=_wrap_tools(tmp_path, {"debugfs": body}))
+    assert proc.returncode != 0
+    assert "journal still holds data" in proc.stderr
+    assert _leftovers(out) == []
