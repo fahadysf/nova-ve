@@ -230,6 +230,7 @@ _CODES = {
     "privilege_required": 409,
     "unexpected_paging": 409,
     "console_needs_answer": 409,
+    "wrong_device": 409,
     "console_disconnected": 409,
     "console_unresponsive": 409,
 }
@@ -268,6 +269,10 @@ _MESSAGES = {
         "The console asks for an enable password and no enable secret is saved for this node."
     ),
     "unexpected_paging": "The console is paging output (--More--). Press q at the console, then try again.",
+    "wrong_device": (
+        "The console shows another device's prompt than the one expected, so nothing was typed. Close any "
+        "session opened from this console, then try again."
+    ),
     "console_needs_answer": (
         "The console is waiting for an answer to a question ([confirm] or [yes/no]). Answer it in the console, "
         "then try again."
@@ -399,6 +404,31 @@ def _line_head(line: str) -> str:
     """``line``'s first word, with ``[redacted]`` for the rest."""
     head, _space, tail = str(line).strip().partition(" ")
     return f"{head} {console_profiles.REDACTED}" if tail.strip() else head
+
+
+def _fragments(line: str) -> set[str]:
+    """What device output may repeat of a configuration line: every
+    word-suffix from the second word on (at least 6 characters) and every
+    quoted value (at least 3)."""
+    words = line.split()
+    found = {" ".join(words[index:]) for index in range(1, len(words))}
+    found = {fragment for fragment in found if len(fragment) >= 6}
+    for match in re.finditer(r'"([^"]*)"|\'([^\']*)\'', line):
+        value = (match.group(1) if match.group(1) is not None else match.group(2)).strip()
+        if len(value) >= 3:
+            found.add(value)
+    return found
+
+
+def _hostname_set_by(line: str) -> set[str]:
+    """The host name a line sets: IOS ``hostname X`` (or an abbreviation
+    such as ``hostn X``) and VyOS ``set system host-name X``."""
+    words = [word.strip("'\"") for word in line.split()]
+    if len(words) == 2 and re.fullmatch(r"(?i)ho[a-z]*", words[0]):
+        return {words[1]}
+    if len(words) == 4 and words[:3] == ["set", "system", "host-name"]:
+        return {words[3]}
+    return set()
 
 
 def _prompt_host(prompt: str) -> str:
@@ -643,8 +673,8 @@ class _ConfigRunner(_CommandRunner):
         # output repeats it (an IOS `% Ambiguous command: "<line>"`), on top
         # of the profile's patterns. Longest first, so no part is left over.
         self.tails = sorted({
-            tail.strip() for step, item in zip(definition.steps, self.layout, strict=True)
-            if item.phase == "line" for tail in [step.command.partition(" ")[2]] if tail.strip()
+            fragment for step, item in zip(definition.steps, self.layout, strict=True)
+            if item.phase == "line" for fragment in _fragments(step.command)
         }, key=len, reverse=True)
         self.line_status: dict[int, str] = {}
         self.committed: bool | None = False if rules.commit else None
@@ -723,6 +753,9 @@ class _ConfigRunner(_CommandRunner):
                 if failure.reason != "prompt_timeout":
                     raise
                 if loop.time() >= deadline:
+                    # The node may have stopped or the run been cancelled
+                    # meanwhile: that, not the timeout, is the reason then.
+                    self._check(run)
                     raise RunFailure(
                         "prompt_timeout",
                         f"{self._label(step)} did not return to the prompt within {timeout:g} seconds.",
@@ -863,11 +896,7 @@ class _ConfigRunner(_CommandRunner):
             raise
         run.mode = expected
         if item.phase == "line":
-            words = step.command.split()
-            self.hosts.update(
-                words[index + 1].strip("'\"") for index, word in enumerate(words[:-1])
-                if word.lower() in ("hostname", "host-name")
-            )
+            self.hosts.update(_hostname_set_by(step.command))
         host = _prompt_host(self._current_line(run))
         if self.hosts and host not in self.hosts:
             entry["status"] = DISPATCH_FAILED
@@ -906,13 +935,12 @@ class _ConfigRunner(_CommandRunner):
     # -- backing out -----------------------------------------------------------
 
     async def _finish(self, run: Any, status: str, reason: str | None, message: str | None) -> None:
-        if reason == "prompt_changed":
-            # Another device's console: nothing more is typed, not even discard.
-            self.discarded = False
-        elif (status != STATUS_SUCCEEDED and not run.finalized and run.record.get("sent")
+        if (status != STATUS_SUCCEEDED and not run.finalized and run.record.get("sent")
                 and reason not in _NO_RECOVERY and run.session.ready):
             try:
-                await self._cleanup(run)
+                # Another device's prompt: back out only from a prompt the
+                # profile recognizes, without any interrupt or redisplay key.
+                await self._cleanup(run, keys=reason != "prompt_changed")
             except asyncio.CancelledError:
                 self._finalize(run, STATUS_INTERRUPTED, "backend_restarted",
                                "The backend stopped while this run was running.")
@@ -953,7 +981,7 @@ class _ConfigRunner(_CommandRunner):
             await asyncio.sleep(0.02)
         return None
 
-    async def _cleanup(self, run: Any) -> None:
+    async def _cleanup(self, run: Any, *, keys: bool = True) -> None:
         """After a failure or cancel: bring the console back to its prompt and
         out of configuration mode, then restore paging. A commit or save that
         may still run is waited for, never interrupted; anything else gets the
@@ -967,7 +995,15 @@ class _ConfigRunner(_CommandRunner):
                                             wanted=(PROMPT_MODE, config))
         else:
             mode = await self._settled_mode(run, RECOVERY_QUIET)
-            for key in (self.interrupt_key, self.redisplay_key or self.interrupt_key):
+            if mode == _CONFIRM_MODE and keys:
+                # A question the failed line asked: answer no, so the console
+                # does not stay at it (`[yes/no]` takes a word, `[confirm]` a key).
+                answer = "no\r" if "[yes/no]" in self._current_line(run) else "n"
+                version = run.stream.version
+                await run.session.send_console(run.owner, answer)
+                await run.stream.wait_change(version, max(min(CLEANUP_KEY_WAIT, run.deadline - loop.time()), 0.0))
+                mode = await self._settled_mode(run, CLEANUP_KEY_WAIT)
+            for key in (self.interrupt_key, self.redisplay_key or self.interrupt_key) if keys else ():
                 if mode in (PROMPT_MODE, config) or run.cancel_requested or not run.session.ready:
                     break
                 version = run.stream.version
@@ -978,7 +1014,7 @@ class _ConfigRunner(_CommandRunner):
             run.mode = mode
             self.discarded = await self._discard(run, verified=True)
             mode = run.mode
-        elif mode != PROMPT_MODE and self._current_line(run).rstrip().endswith(")#"):
+        elif keys and mode != PROMPT_MODE and self._current_line(run).rstrip().endswith(")#"):
             # A configuration sub-mode the profile does not know: back out anyway.
             self.discarded = await self._discard(run, verified=False)
             mode = run.mode if self.discarded else None
@@ -1437,6 +1473,17 @@ class _Context:
     audit: dict[str, Any]
     lease: _Lease
     task: asyncio.Task | None = None  # the engine's run, once it started
+    expected_host: str | None = None  # the host the ready prompt must name
+
+    def check_host(self, session: RecordingSession) -> None:
+        """Refuse (``wrong_device``) when the ready prompt names another host
+        than the expected one: a session opened from this console to another
+        device. Called before the run sends anything of its own."""
+        if self.expected_host is None:
+            return
+        host = _prompt_host(tail_line(session.console_tail) or "")
+        if host.casefold() != self.expected_host.strip().casefold():
+            raise ConsoleCommandError("wrong_device")
 
 
 class ConsoleCommandService:
@@ -1603,6 +1650,7 @@ class ConsoleCommandService:
         lines: Sequence[str],
         save: bool,
         audit: Callable[[str, dict[str, Any]], Any] | None = None,
+        expected_host: str | None = None,
     ) -> ConfigRunResult:
         """Type ``lines`` in the node's configuration mode (#562).
 
@@ -1613,7 +1661,10 @@ class ConsoleCommandService:
         :meth:`run_commands` (the same relay rules, prepare phase, one run per
         user and lease events). A run that started returns how each line went,
         whether it was committed and saved, and the run id; its record's plan
-        keeps the lines redacted. ``audit``, when given, is called once with
+        keeps the lines redacted. ``expected_host``, when given, must be the
+        host the console's ready prompt names (``R1`` of ``R1#``), else the run
+        is refused (``wrong_device``) before any command of the run is typed.
+        ``audit``, when given, is called once with
         ``("console.config", detail)`` — ids, counts and outcome only.
         """
         lab_file = Path(lab_file)
@@ -1663,6 +1714,7 @@ class ConsoleCommandService:
             user=user, credential_id=credential_id, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data,
             node_id=node_id, node=node, profile=profile, commands=normalized, runner=runner,
         )
+        context.expected_host = expected_host
         via, run_id, _session = await self._run(context, target, slack=runner.cleanup_budget)
         result = self._config_result(context, via, run_id)
         await self._audit(audit, "console.config", {
@@ -1729,6 +1781,7 @@ class ConsoleCommandService:
         context.lease.take()
         try:
             await context.prepare.run(session, owner, shared=True)
+            context.check_host(session)
             generation = NodeRuntimeService().runtime_generation(target.runtime_lab_id, context.node_id)
             if generation is None:
                 raise ConsoleCommandError("node_stopped")
@@ -1759,6 +1812,7 @@ class ConsoleCommandService:
         async def arm(attached: AttachedConsole) -> None:
             context.lease.take()
             await context.prepare.run(attached.session, attached.owner, shared=False)
+            context.check_host(attached.session)
 
         automation.arm = arm
         try:

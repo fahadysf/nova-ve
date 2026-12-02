@@ -153,6 +153,17 @@ def vyos():
         ("description tftp: x", False),
         ("description scp:x", False),
         ("description ftp://x", False),
+        # Sign-in lockout (re-review).
+        ("aaa new-model", False),
+        ("aaa authentication login default group tacacs+", False),
+        ("aa new-model", False),
+        ("no aaa new-model", False),
+        ("no username bob", False),
+        ("no user bob", False),
+        ("username bob privilege 15 secret 0 x", True),
+        ("ba 1000", False),
+        ("bandwidth 1000", True),
+        ("hostn R9", True),
     ],
 )
 def test_ios_config_lines(ios, line, allowed):
@@ -213,7 +224,7 @@ def test_ios_config_lines(ios, line, allowed):
         ("delete container name c", False),
         ("delete system login", False),
         ("delete system login user vyos", False),
-        ("delete system login user vyos authentication public-keys k", True),
+        ("delete system login user vyos authentication public-keys k", False),
         ("set system login user ops authentication plaintext-password Pw-2", True),
         ("set service ssh port 22", True),
         # No shell options; quoted values are never altered by normalising.
@@ -246,6 +257,13 @@ def test_ios_config_lines(ios, line, allowed):
         ("set system config-management commit-archive location x", False),
         ('set system config-management commit-archive location "scp://u@h/x"', False),
         ('set service monitoring telegraf influxdb url "http://10.0.0.9"', False),
+        # Sign-in lockout and copies off the device (re-review).
+        ("delete system login user vyos authentication", False),
+        ("delete system login user vyos authentication plaintext-password", False),
+        ("set system login user vyos authentication otp key K", False),
+        ("set system login user vyos authentication plaintext-password Pw-3", True),
+        ("set service tftp-server directory /config", False),
+        ("set service config-sync secondary address 10.0.0.2", False),
     ],
 )
 def test_vyos_config_lines(vyos, line, allowed):
@@ -414,10 +432,10 @@ def config_env(shipped_profiles, make_env):
     return make_env
 
 
-async def apply(env, lines, *, save=False, user=ADMIN):
+async def apply(env, lines, *, save=False, user=ADMIN, expected_host=None):
     return await env.service.apply_config(
         user=user, credential_id=None, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data,
-        node_id=NODE_ID, lines=lines, save=save, audit=env.audit,
+        node_id=NODE_ID, lines=lines, save=save, audit=env.audit, expected_host=expected_host,
     )
 
 
@@ -894,16 +912,20 @@ async def test_information_lines_starting_with_percent_are_not_errors(config_env
 
 
 @pytest.mark.asyncio
-async def test_a_confirmation_question_fails_the_line_unanswered(config_env):
-    env = await config_env(FakeIol(setup=False, mode="privileged"))
+async def test_a_question_fails_the_line_then_is_answered_no(config_env):
+    device = FakeIol(setup=False, mode="privileged")
+    device.rsa_keys = 1  # keys exist: generating asks whether to replace them
+    env = await config_env(device)
 
-    result = await apply(env, ["interface Ethernet0/1", "no username bob", "no shutdown"])
+    result = await apply(env, ["interface Ethernet0/1", "crypto key generate rsa modulus 2048", "no shutdown"])
 
     assert (result.status, result.reason) == ("failed", "needs_confirmation"), result
     assert statuses(result) == ["ok", "error", "not_sent"]
-    assert "[confirm]" in result.lines[1].output
-    assert "no username bob" not in env.fake.config_lines  # nothing confirmed it
-    assert env.fake.submitted[-2:] == ["end", "terminal length 24"] and env.fake.mode == "privileged"
+    assert "[yes/no]" in result.lines[1].output
+    # Answered no, then backed out: the keys were not replaced.
+    crypto = env.fake.submitted.index("crypto key generate rsa modulus 2048")
+    assert env.fake.submitted[crypto + 1:] == ["no", "end", "terminal length 24"]
+    assert device.rsa_keys == 1 and env.fake.mode == "privileged"
     assert result.discarded is True
     await env.settled()
 
@@ -1057,8 +1079,10 @@ async def test_another_devices_prompt_stops_the_run_and_types_nothing_more(confi
 
     assert (result.status, result.reason, result.prompt) == ("failed", "prompt_changed", "Router#"), result
     assert statuses(result) == ["ok", "ok", "error", "not_sent"]
-    assert result.discarded is False
-    assert env.fake.submitted[-1] == "jump"  # no discard, no paging restore on R2
+    # Backed out from the recognized prompt only, with no interrupt keys.
+    assert result.discarded is True
+    assert env.fake.submitted[-3:] == ["jump", "end", "terminal length 24"]
+    assert "\x1e" not in env.fake.received and "\x12" not in env.fake.received
     await env.settled()
 
 
@@ -1230,3 +1254,87 @@ async def test_a_run_outliving_the_wait_is_reported_pending(config_env, monkeypa
     assert await until(lambda: not env.runner._runs, timeout=15)
     record = env.runner.get_run(lab_file=env.lab_file, lab_id=LAB_ID, run_id=result.run_id)
     assert record["status"] in ("cancelled", "failed", "succeeded")
+
+
+def test_fragments_of_a_line_cover_word_suffixes_and_quoted_values():
+    assert lcc._fragments("snmp-server community Pub1ic-X9 RO") == {"community Pub1ic-X9 RO", "Pub1ic-X9 RO"}
+    assert "x" not in lcc._fragments("set a b x")
+    assert "My Secret" in lcc._fragments('set interfaces ethernet eth1 description "My Secret"')
+
+
+@pytest.mark.asyncio
+async def test_device_output_quoting_part_of_a_line_is_scrubbed(config_env):
+    class Fragment(FakeIol):
+        async def answer(self, line, send):
+            if self.mode == "config" and line.startswith("snmp-server community "):
+                await send(f'% Invalid value "{line.split(" ", 2)[2]}"\r\n' + self.prompt())
+                return
+            await super().answer(line, send)
+
+    env = await config_env(Fragment(setup=False, mode="privileged"))
+
+    result = await apply(env, ["snmp-server community Pub1ic-X9 RO"])
+
+    assert (result.status, result.reason) == ("failed", "line_error"), result
+    assert result.lines[0].output.strip() == '% Invalid value "[redacted]"'
+    _no_secret_anywhere(env, result, "Pub1ic-X9")
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_expected_host_is_checked_before_anything_of_the_run_is_typed(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await apply(env, ["interface Ethernet0/1"], expected_host="R2")
+
+    assert refused.value.reason == "wrong_device"
+    assert "terminal length 0" not in env.fake.submitted and "configure terminal" not in env.fake.submitted
+    await env.settled()
+    result = await apply(env, ["interface Ethernet0/1"], expected_host="router")
+    assert result.status == "applied", result
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_an_abbreviated_hostname_line_may_change_the_prompt(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    result = await apply(env, ["hostn R9", "interface Ethernet0/1"])
+
+    assert (result.status, result.reason, result.prompt) == ("applied", None, "Router#"), result
+    assert env.fake.hostname == "R9"
+    await env.settled()
+
+
+def test_command_runs_do_not_treat_confirm_as_a_mode(shipped_profiles):
+    ios = shipped_profiles["ios"]
+    commands = console_profiles.build_command_definition(ios, ["show version"], definition_id="x")
+    config, _layout = build_config_definition(ios, ["interface Ethernet0/1"], definition_id="y", save=False)
+    assert "confirm" not in commands.modes and "confirm" in config.modes
+
+
+def test_configuration_definitions_carry_a_per_run_nonce(ios):
+    first, _ = build_config_definition(ios, ["enable secret 0 x"], definition_id="z", save=False)
+    second, _ = build_config_definition(ios, ["enable secret 0 x"], definition_id="z", save=False)
+    assert first.revision != second.revision
+
+
+@pytest.mark.asyncio
+async def test_a_show_line_ending_in_confirm_does_not_end_a_command_run(config_env):
+    class Description(FakeIol):
+        async def answer(self, line, send):
+            if line == "show interfaces description":
+                await send("Interface  Status  Protocol Description\r\nEt0/0  up  up  ask [confirm]")
+                await asyncio.sleep(0.4)
+                await send("\r\nEt0/1  up  up  uplink\r\n" + self.prompt())
+                return
+            await super().answer(line, send)
+
+    env = await config_env(Description(setup=False, mode="privileged"))
+
+    result = await env.run(["show interfaces description"])
+
+    assert (result.status, result.reason) == ("succeeded", None), result
+    assert "Et0/1  up  up  uplink" in result.outputs[0].output
+    await env.settled()

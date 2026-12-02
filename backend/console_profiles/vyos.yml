@@ -103,15 +103,21 @@ config:
     - '^(set|delete) system task-scheduler( .*)?$'
     - '^set service event-handler( .*)?$'
     - '^(set|delete) container( .*)?$'
-    # Deleting the sign-in users locks the console out.
+    # Deleting the sign-in users, or their authentication, or requiring a
+    # one-time password locks the console out.
     - '^delete system login( user( [^ ]++)?)?$'
+    - '^delete system login user [^ ]++ authentication( .*)?$'
+    - '^set system login user [^ ]++ authentication otp( .*)?$'
     # Settings that run a program as root: health-check, transition, alert
     # and other scripts, hooks, OpenVPN options (`--up`, `--script-security`),
     # PPPoE extended scripts, SNMP script extensions, kernel parameters
     # (`kernel.modprobe`) and a Salt minion taking orders from a master.
     - '^set (.* )?(script|scripts|[a-z-]+-scripts?|hook|hooks|openvpn-option|script-extensions|sysctl|salt-minion)( .*)?$'
-    # The HTTPS API takes configuration from anyone holding its key.
+    # The HTTPS API takes configuration from anyone holding its key; a TFTP
+    # server serves files off the device; config-sync pushes configuration
+    # to another router.
     - '^set service https api( .*)?$'
+    - '^set service (tftp-server|config-sync)( .*)?$'
     # Copies off the device: the commit archive, and any URL.
     - '^(set|delete|comment) (.* )?commit-archive( .*)?$'
     - '^.*://.*$'

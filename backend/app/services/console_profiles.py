@@ -49,6 +49,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 # The parser behind ``re`` (Python 3.11+): one pattern can be checked to be a
 # single character class without hand-parsing it.
 import re._parser as _sre_parser
@@ -878,7 +879,12 @@ def _scoped(pattern: str) -> str:
     return f"(?{flags}:{pattern[match.end():]})"
 
 
-def _definition_modes(profile: ConsoleProfile) -> dict[str, str]:
+#: A question a configuration line may ask. Command runs leave it out: an
+#: output line that happens to end in ``[confirm]`` must not end a ``show``.
+CONFIRM_MODE = "confirm"
+
+
+def _definition_modes(profile: ConsoleProfile, *, exclude: tuple[str, ...] = ()) -> dict[str, str]:
     """Profile modes in snippet terms.
 
     Snippet definitions reserve ``login`` for "waiting for credentials" and
@@ -889,6 +895,8 @@ def _definition_modes(profile: ConsoleProfile) -> dict[str, str]:
     credentials = [profile.modes[name] for name in (_SD_LOGIN, _SD_PASSWORD) if name in profile.modes]
     modes: dict[str, str] = {}
     for name, pattern in profile.modes.items():
+        if name in exclude:
+            continue
         if name in (_SD_LOGIN, _SD_PASSWORD):
             if _SD_LOGIN not in modes:
                 modes[_SD_LOGIN] = (
@@ -924,7 +932,7 @@ def build_command_definition(
         "description": f"Ad hoc commands (console profile {profile.id} revision {profile.revision}).",
         "console": profile.console,
         "prompt": profile.prompt,
-        "modes": _definition_modes(profile),
+        "modes": _definition_modes(profile, exclude=(CONFIRM_MODE,)),
         "errors": list(profile.errors),
         "limits": {
             "step_timeout": profile.limits.step_timeout,
@@ -994,7 +1002,12 @@ def build_config_definition(
         "version": 1,
         "id": definition_id,
         "name": profile.name,
-        "description": f"Configuration lines (console profile {profile.id} revision {profile.revision}).",
+        # A random part per run: the revision (stored in run records and the
+        # audit log) hashes the lines and must not let anyone test guesses.
+        "description": (
+            f"Configuration lines (console profile {profile.id} revision {profile.revision}, "
+            f"run {secrets.token_hex(16)})."
+        ),
         "console": profile.console,
         "prompt": profile.prompt,
         "modes": _definition_modes(profile),

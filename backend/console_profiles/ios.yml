@@ -140,11 +140,11 @@ config:
     - '(?i)^((no|de[a-z]*) )?bo[a-z-]*( .*)?$'
     - '(?i)^((no|de[a-z]*) )?config-[a-z-]*( .*)?$'
     # Free text up to a delimiter or `quit`, which would swallow the lines
-    # after it: banners (`ban` with anything after it: write `bandwidth` in
-    # full),
+    # after it: banners (`ba`, `ban` and every `banner` form: write
+    # `bandwidth` in full),
     # macros, menus, certificates (also `c <hex>` in a certificate chain) and
     # key or certificate imports from the terminal.
-    - '(?i)^((no|de[a-z]*) )?ban(n(er?)?)?( .*)?$'
+    - '(?i)^((no|de[a-z]*) )?ba(n(n(er?)?)?)?( .*)?$'
     - '(?i)^((no|de[a-z]*) )?macr[a-z]*( .*)?$'
     - '(?i)^((no|de[a-z]*) )?men[a-z]*( .*)?$'
     - '(?i)^((no|de[a-z]*) )?cert[a-z]*( .*)?$'
@@ -158,6 +158,10 @@ config:
     # Prompt changes would hide the prompts the run waits for.
     - '(?i)^((no|de[a-z]*) )?prom[a-z]*( .*)?$'
     - '(?i)^((no|de[a-z]*) )?serv[a-z]* prom[a-z]*( .*)?$'
+    # Sign-in changes that can lock this console out: AAA (`aaa new-model`,
+    # an authentication list without a local fallback) and removing users.
+    - '(?i)^((no|de[a-z]*) )?aa[a-z]*( .*)?$'
+    - '(?i)^no us[a-z]* .*$'
     # The console line: a wrong setting locks this console out.
     - '(?i)^li[a-z]* (c[a-z]*|0)( .*)?$'
     # Tcl, shells, command aliases, and commands run on a schedule or event.

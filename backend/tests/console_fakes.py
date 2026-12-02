@@ -13,6 +13,7 @@ a host or a device.
 from __future__ import annotations
 
 import asyncio
+import re
 
 import telnetlib3
 
@@ -143,6 +144,8 @@ class _Console:
                         await self.abort(send)
                     elif char == "\x12":
                         await self.redisplay(send)
+                    elif char >= " " and await self.key(char, send):
+                        continue
                     elif char >= " ":
                         if self.mode not in self.SILENT_MODES:
                             await self.echo(char, send)
@@ -190,6 +193,10 @@ class _Console:
     async def on_connect(self, send) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
+    async def key(self, char, send) -> bool:
+        """A key a single-key question takes on its own; ``True`` when used."""
+        return False
+
     async def echo(self, char, send) -> None:
         """Echo one typed character (``typed`` holds the line before it)."""
         await send(char)
@@ -227,8 +234,9 @@ class FakeIol(_Console):
     every other line is accepted into ``config_lines``. ``ip dhcp pool <x>``
     enters ``Router(dhcp-config)#``, ``odd-mode`` a sub-mode whose prompt
     ``Router(odd/mode)#`` no profile pattern knows. ``no username <x>`` asks
-    ``[confirm]``: RETURN applies it, the abort key cancels it.
-    ``crypto key generate rsa modulus <n>`` prints ``% Generating`` information.
+    ``[confirm]``: RETURN or ``y`` applies it, ``n`` or the abort key cancels
+    it. ``crypto key generate rsa modulus <n>`` prints ``% Generating``
+    information; once keys exist (``rsa_keys``) it asks ``[yes/no]`` first.
     ``config_log`` prints
     the ``%SYS-5-CONFIG_I`` message after the prompt on ``end``, without
     reprinting the prompt, as IOS without ``logging synchronous`` does.
@@ -245,6 +253,7 @@ class FakeIol(_Console):
         self.config_lines: list[str] = []
         self.confirming = ""
         self.hostname = "Router"
+        self.rsa_keys = 0
         self.saved: list[str] | None = None
         # A real IOL prints nothing for ^C at an idle prompt.
         self.silent_interrupt = silent_interrupt
@@ -259,6 +268,7 @@ class FakeIol(_Console):
             "exec": "Router>", "privileged": "Router#", "enable_password": "Password: ", "config": "Router(config)#",
             "config-if": "Router(config-if)#", "dhcp-config": "Router(dhcp-config)#",
             "odd": "Router(odd/mode)#", "confirm": "This removes all username related configuration. [confirm]",
+            "yesno": "% Do you really want to replace them? [yes/no]: ",
             "remote_user": "Username: ", "remote_password": "Password: ", "remote_exec": "R2>",
             "remote_enable": "Password: ",
         }.get(self.mode, "").replace("Router", self.hostname)
@@ -279,6 +289,15 @@ class FakeIol(_Console):
             return
         else:
             await send("^C\r\n" + self.prompt())
+
+    async def key(self, char, send) -> bool:
+        if self.mode != "confirm":
+            return False
+        self.mode = "config"
+        if char in "yY":
+            self.config_lines.append(self.confirming)
+        await send(char + "\r\n" + self.prompt())
+        return True
 
     async def abort(self, send) -> None:
         if self.mode == "confirm":
@@ -324,10 +343,12 @@ class FakeIol(_Console):
                 await send("% Access denied\r\n\r\n")
             await send(self.prompt())
             return
-        if mode == "confirm":
+        if mode in ("confirm", "yesno"):
             self.mode = "config"
-            if line in ("", "y"):
+            if line in ("", "y", "yes"):
                 self.config_lines.append(self.confirming)
+                if mode == "yesno":
+                    self.rsa_keys += 1
             await send(self.prompt())
             return
         if mode in ("config", "config-if", "dhcp-config", "odd"):
@@ -343,7 +364,7 @@ class FakeIol(_Console):
                 self.mode = "confirm"
             elif line:
                 self.config_lines.append(line)
-                if line.startswith("hostname "):
+                if re.fullmatch(r"ho[a-z]* \S+", line):
                     self.hostname = line.split()[1]
                 if line.startswith("interface "):
                     self.mode = "config-if"
@@ -352,8 +373,15 @@ class FakeIol(_Console):
                 elif line == "odd-mode":
                     self.mode = "odd"
                 elif line.startswith("crypto key generate rsa"):
-                    await send("% Generating 2048 bit RSA keys, keys will be non-exportable...\r\n"
-                               "[OK] (elapsed time was 1 seconds)\r\n")
+                    if self.rsa_keys:
+                        self.config_lines.pop()
+                        self.confirming = line
+                        self.mode = "yesno"
+                        await send("% You already have RSA keys defined named Router.lab.\r\n")
+                    else:
+                        self.rsa_keys += 1
+                        await send("% Generating 2048 bit RSA keys, keys will be non-exportable...\r\n"
+                                   "[OK] (elapsed time was 1 seconds)\r\n")
             await send(self.prompt())
             if self.mode == "privileged" and self.config_log:
                 await asyncio.sleep(0.05)
