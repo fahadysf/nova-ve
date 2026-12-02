@@ -16,7 +16,8 @@ modes:
   exec: '(?m)^[A-Za-z0-9_.-]+>[ \t]*$'
   # Any parenthesised mode: (config), (config-if), (dhcp-config),
   # (ca-trustpoint), (cfg-crypto-trans), (conf-isa-prof), (ipsec-profile)...
-  config: '(?m)^[A-Za-z0-9_.-]+\([A-Za-z0-9_+.-]+\)#[ \t]*$'
+  # except the Tcl shell, which is a mode of its own (below).
+  config: '(?m)^[A-Za-z0-9_.-]+\((?!tcl\))[A-Za-z0-9_+.-]+\)#[ \t]*$'
   login: '(?im)^[ \t]*(username|user name|login)[ \t]*:[ \t]*$'
   password: '(?im)^[ \t]*password[ \t]*:[ \t]*$'
   # First boot without a saved configuration.
@@ -26,6 +27,8 @@ modes:
   # A question a command asks before it goes on. Nothing answers it: a
   # configuration line that asks one fails (needs_confirmation).
   confirm: '(?m)^.*(\[confirm\]|\[yes/no\]:?)[ \t]*$'
+  # The Tcl shell (`tclsh`): not configuration mode.
+  tcl: '(?m)^[A-Za-z0-9_.-]+\(tcl\)#[ \t]*$'
 pager: '(?im)^[ \t]*--more.*$'
 errors:
   - '(?m)^[ \t]*% .*$'
@@ -130,51 +133,75 @@ redact:
 config:
   # `?` prints help and leaves the typed line pending.
   forbidden_chars: '[?]'
-  # Word prefixes cover the abbreviations IOS accepts (`boo`, `ban`, `conf`).
+  # Each denied command is matched by its first word being a prefix of the
+  # command's own keyword, down to the shortest abbreviation IOS could accept
+  # (`ena s`, `li con0`, `al`, `confi`, `u`), so a different command that only
+  # shares its first letters (`encapsulation`, `conform-action`,
+  # `capability`, `evaluate`, `crypto keyring`) stays allowed. Each is also
+  # denied after `no` and `default`.
   deny:
-    # An EXEC command from configuration mode, and leaving configuration
-    # mode: the run does that itself.
-    - '(?i)^do( .*)?$'
-    - '(?i)^end( .*)?$'
+    # An EXEC command from configuration mode (`do`, IOS XE `do-exec`), and
+    # leaving configuration mode: the run does that itself.
+    - '(?i)^((no|def[a-z]*) )?do(-(e(x(ec?)?)?)?)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?end( .*)?$'
     # The boot image and configuration register: the node may not boot again.
-    - '(?i)^((no|de[a-z]*) )?bo[a-z-]*( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?config-[a-z-]*( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?bo(o(t(-[a-z-]*)?)?)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?conf(i[a-z-]*)?( .*)?$'
     # Free text up to a delimiter or `quit`, which would swallow the lines
     # after it: banners (`ba`, `ban` and every `banner` form: write
-    # `bandwidth` in full),
-    # macros, menus, certificates (also `c <hex>` in a certificate chain) and
-    # key or certificate imports from the terminal.
-    - '(?i)^((no|de[a-z]*) )?ba(n(n(er?)?)?)?( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?macr[a-z]*( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?men[a-z]*( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?cert[a-z]*( .*)?$'
-    - '(?i)^c(e(r(t[a-z]*)?)?)? [0-9a-f]+( .*)?$'
-    - '(?i)^cr[a-z]* (pk[a-z]*|k[a-z]*) imp[a-z]*( .*)?$'
+    # `bandwidth` in full), macros, menus, certificates (down to `c`) and key
+    # or certificate imports from the terminal.
+    - '(?i)^((no|def[a-z]*) )?ba(n(n(er?)?)?)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?macr(o)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?men(u)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?c(e(r(t[a-z]*)?)?)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?cr(y(p(to?)?)?)? (p(ki?)?|k(ey?)?) i[a-z]*( .*)?$'
     # Interactive questions: key generation without a modulus, the config
     # key, and trustpoint authentication.
-    - '(?i)^cr[a-z]* k[a-z]* g[a-z]* r[a-z]*(?!.* mod[a-z]* [0-9]).*$'
-    - '(?i)^cr[a-z]* pk[a-z]* au[a-z]*( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?key con[a-z-]*( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?cr(y(p(to?)?)?)? k(ey?)? g[a-z]* r[a-z]*(?!.* m[a-z]* [0-9]).*$'
+    - '(?i)^((no|def[a-z]*) )?cr(y(p(to?)?)?)? p(ki?)? a[a-z]*( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?ke(y)? co(n(f(i(g(-(k(ey?)?)?)?)?)?)?)?( .*)?$'
     # Prompt changes would hide the prompts the run waits for.
-    - '(?i)^((no|de[a-z]*) )?prom[a-z]*( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?serv[a-z]* prom[a-z]*( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?prom(pt?)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?ser(v(i(ce?)?)?)? pro(m(pt?)?)?( .*)?$'
     # Sign-in changes that can lock this console out: AAA (`aaa new-model`,
-    # an authentication list without a local fallback) and removing users.
-    - '(?i)^((no|de[a-z]*) )?aa[a-z]*( .*)?$'
-    - '(?i)^no us[a-z]* .*$'
-    # The console line: a wrong setting locks this console out.
-    - '(?i)^li[a-z]* (c[a-z]*|0)( .*)?$'
+    # an authentication list without a local fallback), users in any form
+    # (`username X secret 9 ...`, `autocommand exit`, down to `u`), and enable
+    # credentials in any form (a hash or a value the console sign-in does not
+    # hold breaks the way to the privileged prompt). The user changes them.
+    - '(?i)^((no|def[a-z]*) )?aaa?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?u(s(e(r(n(a(me?)?)?)?)?)?)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?en(a(b(le?)?)?)? (s|p|a)[a-z-]*( .*)?$'
+    # The console line: a wrong setting locks this console out. (After
+    # `line`, `con`, `console`, `con0` and `c` all name it.)
+    - '(?i)^((no|def[a-z]*) )?li(ne?)? (c[a-z]*[0-9]*|0+)( .*)?$'
+    # Command privilege levels change what a sign-in may do.
+    - '(?i)^((no|def[a-z]*) )?pri(v(i(l(e(ge?)?)?)?)?)?( .*)?$'
     # Tcl, shells, command aliases, and commands run on a schedule or event.
     # `sh` with words after it is `shell` (`shutdown` takes none).
-    - '(?i)^((no|de[a-z]*) )?(tc[a-z]*|she[a-z]*|ali[a-z]*|kr[a-z]*|ev[a-z-]*)( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?sh [a-z].*$'
+    - '(?i)^((no|def[a-z]*) )?(tc(l[a-z]*)?|she(ll?)?|al(i(as?)?)?|kr(on?)?|ev(e(nt?)?)?)( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?sh [a-z].*$'
+    # Tcl scripts run at start-up, and applications hosted on the device.
+    - '(?i)^((no|def[a-z]*) )?scr(i(p(t(i(ng?)?)?)?)?)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?io(x)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?ap(p(-(h(o(s(t(i(ng?)?)?)?)?)?)?)?)?( .*)?$'
+    # Call Home sends device data off the device; CNS agents take exec and
+    # configuration from a server; `service config` loads configuration
+    # from the network at start-up.
+    - '(?i)^((no|def[a-z]*) )?ca(l(l(-(h(o(me?)?)?)?)?)?)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?cn(s)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?ser(v(i(ce?)?)?)? con(f(ig?)?)?( .*)?$'
     # Zeroizing removes the SSH and PKI keys.
-    - '(?i)^cr[a-z]* k[a-z]* z[a-z]*( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?cr(y(p(to?)?)?)? k(ey?)? z[a-z]*( .*)?$'
     # Copies off the device: configuration archives, the TFTP server, and any
     # file transfer URL.
-    - '(?i)^((no|de[a-z]*) )?arc[a-z]*( .*)?$'
-    - '(?i)^((no|de[a-z]*) )?tf[a-z-]*( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?arc(h(i(ve?)?)?)?( .*)?$'
+    - '(?i)^((no|def[a-z]*) )?tf(t(p(-(s(e(r(v(er?)?)?)?)?)?)?)?)?( .*)?$'
     - '(?i)^.*\b(tftp|ftp|sftp|scp|rcp|https?):.*$'
+  # Before anything else: the session marked `*` must be the console line,
+  # not a vty of a session opened from this console to another device. Only
+  # the marked line is printed, so a long user list cannot page.
+  session_check: {send: 'show users | include ^\*', pass: '^\*[ \t]++([0-9]++[ \t]++)?(con|CTY)( .*)?$'}
   # Leave configuration mode after a failure (lines already typed stay).
   discard: [end]
   # These replace the profile's errors for configuration steps: every `% `

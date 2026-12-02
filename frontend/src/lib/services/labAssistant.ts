@@ -61,7 +61,7 @@ export type AssistantStatus = {
   tools?: AssistantToolsStatus;
 };
 
-export type AssistantDesignError = { loc?: string[]; message: string };
+export type AssistantDesignError = { loc?: (string | number)[]; message: string };
 
 export type AssistantTurnStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
 
@@ -325,7 +325,7 @@ export interface AssistantEditPreview {
   text: string;
 }
 
-export type AssistantPlanKind = 'build' | 'layout' | 'edit' | 'lifecycle' | 'link' | 'node_remove';
+export type AssistantPlanKind = 'build' | 'layout' | 'edit' | 'lifecycle' | 'link' | 'node_remove' | 'console_config';
 
 /** What a finished review plan stored: its message, or the reason it failed. */
 export type AssistantPlanResult = {
@@ -356,6 +356,8 @@ interface AssistantPlanBase {
   confirm_required?: boolean;
   /** The stored outcome of a review plan once applied or failed. */
   result?: AssistantPlanResult | null;
+  /** What the server binds the approval to besides the revision; sent back on apply when present. */
+  binding_version?: number | null;
 }
 
 /** A complete new lab, exactly as the build operation accepted it. */
@@ -439,6 +441,52 @@ export interface AssistantNodeRemovePreview {
   };
 }
 
+/** Configuration lines typed on a node's console, or a save of its configuration (no lines). */
+export interface AssistantConsoleConfigPreview {
+  kind: 'console_config';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  changes_device: boolean;
+  diff: {
+    node: { node_id: number; name: string };
+    profile: { id: string; name: string };
+    /** Exactly as they will be typed; `first-word [redacted]` once the plan has ended. */
+    lines: { index: number; line: string }[];
+    save: boolean;
+    apply_mode: 'line_by_line' | 'commit';
+    /** How this platform applies the lines, in words. */
+    note: string;
+    /** The device prompt the lines were checked against, when known. */
+    prompt: string | null;
+    /** False when the device on the console was not confirmed to be this node. */
+    device_confirmed?: boolean;
+    /** The device name the console showed, and how it was learned. */
+    host?: string | null;
+    device_source?: string | null;
+  };
+}
+
+export type AssistantConsoleLineStatus = 'ok' | 'error' | 'unknown' | 'not_sent';
+
+/** What a console configuration run did, with the device's answers redacted. */
+export type AssistantConsoleConfigResult = {
+  status: 'applied' | 'failed' | 'pending';
+  reason?: string | null;
+  message?: string;
+  committed?: boolean | null;
+  saved?: boolean | null;
+  rolled_back?: boolean | null;
+  discarded?: boolean | null;
+  run_id?: string | null;
+  via?: 'shared' | 'headless' | null;
+  prompt?: string | null;
+  unresolved_settings?: string[];
+  lines: { index: number; line: string; status: AssistantConsoleLineStatus; output?: string }[];
+  counts?: { lines: number; ok: number; error: number; unknown: number; not_sent: number };
+};
+
 interface AssistantReviewPlanBase extends AssistantPlanBase {
   design: Record<string, unknown> | null;
   positions: null;
@@ -461,8 +509,18 @@ export interface AssistantNodeRemovePlan extends AssistantReviewPlanBase {
   preview: AssistantNodeRemovePreview;
 }
 
+export interface AssistantConsoleConfigPlan extends AssistantReviewPlanBase {
+  kind: 'console_config';
+  preview: AssistantConsoleConfigPreview;
+}
+
 /** A plan the plan endpoints can return: a proposal or a request awaiting approval. */
-export type AssistantAnyPlan = AssistantPlan | AssistantLifecyclePlan | AssistantLinkPlan | AssistantNodeRemovePlan;
+export type AssistantAnyPlan =
+  | AssistantPlan
+  | AssistantLifecyclePlan
+  | AssistantLinkPlan
+  | AssistantNodeRemovePlan
+  | AssistantConsoleConfigPlan;
 
 export type AssistantConversation = {
   id: string;
@@ -544,12 +602,20 @@ export interface AssistantNodeRemoveApplyResult {
   node_remove: AssistantPlanResult;
 }
 
+export interface AssistantConsoleConfigApplyResult {
+  plan_id: string;
+  kind: 'console_config';
+  replayed: boolean;
+  console_config: AssistantPlanResult;
+}
+
 /** What applying any plan answers, requests awaiting approval included. */
 export type AssistantAnyApplyResult =
   | AssistantApplyResult
   | AssistantLifecycleApplyResult
   | AssistantLinkApplyResult
-  | AssistantNodeRemoveApplyResult;
+  | AssistantNodeRemoveApplyResult
+  | AssistantConsoleConfigApplyResult;
 
 export type AssistantTurnEventName =
   | 'accepted'
@@ -666,11 +732,12 @@ export async function refreshAssistantPlan<T extends AssistantAnyPlan = Assistan
  */
 export async function applyAssistantPlan<T extends AssistantAnyApplyResult = AssistantApplyResult>(
   planId: string,
-  options?: { confirm?: boolean; revision?: number }
+  options?: { confirm?: boolean; revision?: number; binding_version?: number }
 ): Promise<T> {
   const body = {
     ...(options?.confirm ? { confirm: true } : {}),
-    ...(typeof options?.revision === 'number' ? { revision: options.revision } : {})
+    ...(typeof options?.revision === 'number' ? { revision: options.revision } : {}),
+    ...(typeof options?.binding_version === 'number' ? { binding_version: options.binding_version } : {})
   };
   const response = await apiRequest<T>(`${BASE}/plans${idPath(planId)}/apply`, {
     method: 'POST',
@@ -872,11 +939,57 @@ export type AssistantReviewPlan =
   | AssistantEditPlan
   | AssistantLifecyclePlan
   | AssistantLinkPlan
-  | AssistantNodeRemovePlan;
+  | AssistantNodeRemovePlan
+  | AssistantConsoleConfigPlan;
 
 /** A plan that has reached its end: nothing later may show it as waiting or running again. */
 export function isTerminalPlanStatus(status: AssistantPlanStatus): boolean {
   return status === 'applied' || status === 'failed' || status === 'discarded' || status === 'expired' || status === 'superseded';
+}
+
+/** The run a finished console configuration plan stored, or null before one ran. */
+export function consoleConfigRun(plan: AssistantConsoleConfigPlan): AssistantConsoleConfigResult | null {
+  const result = plan.result as Partial<AssistantConsoleConfigResult> | null | undefined;
+  return result && Array.isArray(result.lines) ? (result as AssistantConsoleConfigResult) : null;
+}
+
+/** A configuration line as a finished plan shows it: its first word, the rest redacted. */
+export function redactedConfigLine(line: string): string {
+  const words = line.trim().split(/\s+/);
+  // A one-word line holds nothing to hide: it stays as it is, as on the server.
+  return words.length <= 1 ? words[0] ?? '' : `${words[0]} [redacted]`;
+}
+
+/**
+ * A configuration line as the words it is made of. The card puts a marker between them, so every
+ * space is seen (a wrap can hide one, and a hyphen or a forced break looks the same with or
+ * without it). A tab, which a profile never lets through, is shown as an arrow.
+ */
+export function configLineParts(line: string): string[] {
+  return line.replace(/\t/g, '→').split(' ');
+}
+
+/** The words that name the console configuration tools, whose arguments hold the lines to type. */
+export const CONSOLE_CONFIG_TOOLS = ['apply_console_config', 'save_node_config'];
+
+/**
+ * A step's arguments as shown: for a console configuration step only the line count and
+ * the save choice, never the lines (the approval card shows those, and redacts them later).
+ */
+export function displayStepArgs(
+  step: Pick<AssistantStep, 'tool' | 'plan_kind'>,
+  args: Record<string, unknown> | null | undefined
+): Record<string, unknown> | null {
+  if (!args) return null;
+  if (!CONSOLE_CONFIG_TOOLS.includes(step.tool) && step.plan_kind !== 'console_config') return args;
+  const { lines, ...rest } = args;
+  // The server already sends a count ("3 lines"); only a raw array of lines is replaced by one.
+  return Array.isArray(lines) ? { ...rest, line_count: lines.length } : args;
+}
+
+/** A step's result preview as shown: withheld for a console configuration step, whose text holds the lines. */
+export function displayStepResult(step: Pick<AssistantStep, 'tool' | 'plan_kind'>, preview: string | null): string | null {
+  return CONSOLE_CONFIG_TOOLS.includes(step.tool) || step.plan_kind === 'console_config' ? null : preview;
 }
 
 export function isReviewPlan(plan: AssistantAnyPlan | null | undefined): plan is AssistantReviewPlan {

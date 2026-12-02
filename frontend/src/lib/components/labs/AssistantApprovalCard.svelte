@@ -15,9 +15,10 @@
 -->
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
-  import { CircleCheck, CircleX, Clock, RefreshCw, Trash2, TriangleAlert } from 'lucide-svelte';
+  import { Ban, ChevronRight, CircleCheck, CircleHelp, CircleMinus, CircleX, Clock, RefreshCw, Trash2, TriangleAlert } from 'lucide-svelte';
   import {
     applyAssistantPlan,
+    consoleConfigRun,
     describeApplyError,
     discardAssistantPlan,
     formatCountdown,
@@ -26,8 +27,11 @@
     linkSettingChanges,
     loadAssistantPlan,
     planSecondsLeft,
+    redactedConfigLine,
+    configLineParts,
     refreshAssistantPlan,
     type AssistantAnyApplyResult,
+    type AssistantConsoleLineStatus,
     type AssistantReviewPlan
   } from '$lib/services/labAssistant';
 
@@ -49,6 +53,11 @@
    */
   export let note: { error: string; rechecked: boolean } = { error: '', rechecked: false };
   export let onNote: (planId: string, note: { error?: string; rechecked?: boolean }) => void = () => {};
+  /**
+   * The assistant's turn that proposed the plan is still running. The server
+   * refuses a console configuration apply until it ends (409 turn_running).
+   */
+  export let turnRunning = false;
 
   const TICK_MS = 1000;
   const POLL_MS = 1500;
@@ -71,6 +80,8 @@
   let confirmShownAt = 0;
   let confirmRevision = 0;
   let sectionElement: HTMLElement | undefined;
+  // Which lines of a finished console run show the device's answer.
+  let openOutputs: Record<number, boolean> = {};
   let rechecked = false;
   let pollsExhausted = false;
   let error = '';
@@ -91,6 +102,9 @@
   $: shown = expired ? 'expired' : plan.status;
   $: idle = !working && !discarding && !refreshing;
   $: destructive = !!plan.preview.destructive;
+  $: waitTurn = plan.kind === 'console_config' && turnRunning;
+  // A console run whose outcome the server could not learn: neither done nor failed.
+  $: pending = plan.kind === 'console_config' && plan.result?.status === 'pending';
   $: restart = plan.kind === 'edit' ? (plan.preview.diff.restart_required ?? []) : [];
   // The clock only matters while the request waits for approval.
   $: syncTick(plan.status === 'proposed');
@@ -205,7 +219,7 @@
   }
 
   async function askApprove() {
-    if (!open || stale || !idle || inFlight) return;
+    if (!open || stale || !idle || inFlight || waitTurn) return;
     say({ error: '' });
     if (!plan.confirm_required) {
       await approve(false);
@@ -253,6 +267,9 @@
       // The revision of the preview on screen rides along: a plan that moved on is refused, not applied.
       const result = await applyAssistantPlan<AssistantAnyApplyResult>(target.id, {
         revision: target.lab.revision,
+        ...(target.binding_version !== undefined && target.binding_version !== null
+          ? { binding_version: target.binding_version }
+          : {}),
         ...(confirm ? { confirm: true } : {})
       });
       const stored = (result as unknown as Record<string, unknown>)[target.kind] as AssistantReviewPlan['result'];
@@ -338,6 +355,10 @@
   }
 
   function title(current: AssistantReviewPlan): string {
+    if (current.kind === 'console_config') {
+      const { node, profile, lines } = current.preview.diff;
+      return lines.length ? `Type on ${node.name} console (${profile.name})` : `Save the running configuration on ${node.name}`;
+    }
     if (current.kind === 'lifecycle') {
       return { start: 'Start nodes', stop: 'Stop nodes', wipe: 'Wipe nodes' }[current.preview.operation];
     }
@@ -368,6 +389,37 @@
   function failedText(current: AssistantReviewPlan): string {
     const message = current.result && typeof current.result.message === 'string' ? current.result.message : '';
     return `Failed: ${message || 'The change could not be applied.'}`;
+  }
+
+  /** A refused configuration line names its number: errors carry `loc: ["lines", i]`. */
+  function errorText(entry: { message: string; loc?: (string | number)[] }): string {
+    const [field, index] = entry.loc ?? [];
+    return field === 'lines' && typeof index === 'number' ? `Line ${index + 1}: ${entry.message}` : entry.message;
+  }
+
+  /** A line as its words (a marker is drawn between them) and what to say aloud for it: the line itself. */
+  function lineView(text: string): { parts: string[]; raw: string | null } {
+    const parts = configLineParts(text);
+    return { parts, raw: parts.length > 1 || text.includes('\t') ? text : null };
+  }
+
+  // Every space between words of a configuration line, so none is lost at a wrap or mistaken for a hyphen break.
+  const spaceMarker = 'mx-px select-none rounded-sm bg-gray-800/60 px-px text-gray-400';
+
+  const LINE_STATUS_TEXT: Record<AssistantConsoleLineStatus, string> = {
+    ok: 'ok',
+    error: 'error',
+    unknown: 'unknown',
+    not_sent: 'not sent'
+  };
+
+  /** A finished plan keeps only each line's first word, whatever this card still holds in memory. */
+  function lineText(line: string, finished: boolean): string {
+    return finished ? redactedConfigLine(line) : line;
+  }
+
+  function toggleOutput(index: number) {
+    openOutputs = { ...openOutputs, [index]: !openOutputs[index] };
   }
 
   function nodeFacts(node: { type: string; template: string; image: string; cpu: number; ram: number; interface_count: number }): string {
@@ -491,7 +543,7 @@
         </tbody>
       </table>
     {/if}
-  {:else}
+  {:else if plan.kind === 'node_remove'}
     {@const removal = plan.preview.diff}
     <p class="break-words [overflow-wrap:anywhere]" data-testid="approval-node-facts">
       <span class="font-medium text-gray-100">{removal.node.name}</span> · {nodeFacts(removal.node)}
@@ -514,6 +566,129 @@
     {/if}
   {/if}
 
+  {#if plan.kind === 'console_config'}
+    {@const config = plan.preview.diff}
+    {@const run = consoleConfigRun(plan)}
+    {@const finished = !open && !busy}
+    {#if open && plan.preview.changes_device}
+      <p role="note" class="flex items-start gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-1 text-amber-100" data-testid="approval-device-warning">
+        <TriangleAlert class="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+        <span class="min-w-0 break-words">Changes the device configuration.</span>
+      </p>
+    {/if}
+    <p class="break-words text-gray-300" data-testid="approval-config-note">{config.note}</p>
+    {#if run && run.lines.length}
+      <ol role="list" class="min-w-0 space-y-0.5" aria-label="Result of each configuration line" data-testid="approval-run-lines">
+        {#each run.lines as entry (entry.index)}
+          {@const view = lineView(lineText(entry.line, true))}
+          {@const hasOutput = !!entry.output}
+          {@const opened = hasOutput && !!openOutputs[entry.index]}
+          <li class="min-w-0" data-testid="approval-run-line" data-line-status={entry.status}>
+            <!-- A real button when there is an answer to open; inert otherwise. -->
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <svelte:element
+              this={hasOutput ? 'button' : 'div'}
+              type={hasOutput ? 'button' : undefined}
+              class={`flex w-full min-w-0 items-start gap-1.5 rounded px-1 py-0.5 text-left ${hasOutput ? 'hover:bg-gray-800/60 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400' : ''}`}
+              aria-expanded={hasOutput ? opened : undefined}
+              aria-controls={opened ? `approval-output-${plan.id}-${entry.index}` : undefined}
+              on:click={() => hasOutput && toggleOutput(entry.index)}
+            >
+              {#if hasOutput}
+                <ChevronRight class={`mt-0.5 h-3 w-3 shrink-0 text-gray-400 transition-transform ${opened ? 'rotate-90' : ''}`} aria-hidden="true" />
+              {:else}
+                <span class="h-3 w-3 shrink-0" aria-hidden="true"></span>
+              {/if}
+              {#if entry.status === 'ok'}
+                <CircleCheck class="mt-0.5 h-3 w-3 shrink-0 text-emerald-300" aria-hidden="true" />
+              {:else if entry.status === 'error'}
+                <CircleX class="mt-0.5 h-3 w-3 shrink-0 text-red-300" aria-hidden="true" />
+              {:else if entry.status === 'unknown'}
+                <CircleHelp class="mt-0.5 h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
+              {:else}
+                <CircleMinus class="mt-0.5 h-3 w-3 shrink-0 text-gray-400" aria-hidden="true" />
+              {/if}
+              <span class="min-w-0 flex-1 whitespace-pre-wrap font-mono text-[10px] leading-relaxed [overflow-wrap:anywhere]">
+                <span class="inline-block w-[2ch] text-right tabular-nums text-gray-400">{entry.index + 1}</span>
+                {#if view.raw !== null}<span role="img" aria-label={view.raw}>{#each view.parts as part, i}{#if i > 0}<span class={spaceMarker} aria-hidden="true" data-testid="approval-space">·</span><wbr />{/if}{part}{/each}</span>{:else}{view.parts[0]}{/if}
+                <span class="ml-1 shrink-0 whitespace-nowrap rounded border border-gray-700 px-1 font-sans text-[10px] text-gray-300">{LINE_STATUS_TEXT[entry.status]}</span>
+              </span>
+            </svelte:element>
+            {#if opened}
+              <!-- A scrollable region must be focusable so keyboard users can scroll it. -->
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+              <pre
+                id={`approval-output-${plan.id}-${entry.index}`}
+                tabindex="0"
+                aria-label={`Device answer to line ${entry.index + 1}`}
+                class="ml-8 mt-0.5 max-h-28 overflow-auto whitespace-pre-wrap break-words rounded border border-gray-800 bg-gray-950 p-1.5 font-mono text-[10px] leading-relaxed text-gray-200 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+                data-testid="approval-run-output">{entry.output}</pre>
+            {/if}
+          </li>
+        {/each}
+      </ol>
+    {:else if config.lines.length}
+      <ol role="list" class="min-w-0 space-y-0.5 rounded border border-gray-800 bg-gray-950 p-1.5" aria-label="Lines to type, in order" data-testid="approval-config-lines">
+        {#each config.lines as entry (entry.index)}
+          {@const view = lineView(lineText(entry.line, finished))}
+          <li class="flex min-w-0 gap-1.5 font-mono text-[10px] leading-relaxed text-gray-200" data-testid="approval-config-line">
+            <span class="w-[2ch] shrink-0 text-right tabular-nums text-gray-400">{entry.index + 1}</span>
+            <span class="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{#if view.raw !== null}<span role="img" aria-label={view.raw}>{#each view.parts as part, i}{#if i > 0}<span class={spaceMarker} aria-hidden="true" data-testid="approval-space">·</span><wbr />{/if}{part}{/each}</span>{:else}{view.parts[0]}{/if}</span>
+          </li>
+        {/each}
+      </ol>
+    {/if}
+    {#if finished && (config.lines.length || run?.lines.length)}
+      <p class="text-[10px] text-gray-400" data-testid="approval-redacted-note">Lines are stored redacted.</p>
+    {/if}
+    <p class="text-gray-300" data-testid="approval-config-save">Save to startup: {config.save ? (run?.saved === true ? 'yes' : 'requested') : 'no'}</p>
+    {#if open && config.device_confirmed === false}
+      <p role="note" class="flex items-start gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-1 text-amber-100" data-testid="approval-device-unconfirmed">
+        <TriangleAlert class="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+        <span class="min-w-0 break-words">The device on this console was not confirmed; check it before approving.</span>
+      </p>
+    {/if}
+    {#if config.host}
+      <p class="break-words text-gray-300" data-testid="approval-config-device">
+        Device: <span class="font-mono text-gray-100">{config.host}</span>{#if config.device_source}{' '}({config.device_source}){/if}
+      </p>
+    {/if}
+    {#if run && run.prompt}
+      <p class="break-words text-[10px] text-gray-400" data-testid="approval-run-prompt">
+        Prompt after the run <span class="font-mono text-gray-300">{run.prompt}</span>
+      </p>
+    {:else if config.prompt}
+      <p class="break-words text-[10px] text-gray-400" data-testid="approval-config-prompt">
+        Checked against the prompt <span class="font-mono text-gray-300">{config.prompt}</span>
+      </p>
+    {/if}
+    {#if run}
+      <ul class="flex flex-wrap gap-1" aria-label="What the run did" data-testid="approval-run-badges">
+        {#if run.committed !== null && run.committed !== undefined}
+          <li class="shrink-0 whitespace-nowrap rounded border border-gray-700 px-1.5 py-0.5 text-[10px] text-gray-200">{run.committed ? 'Committed' : 'Not committed'}</li>
+        {/if}
+        {#if run.saved !== null && run.saved !== undefined}
+          <li class="shrink-0 whitespace-nowrap rounded border border-gray-700 px-1.5 py-0.5 text-[10px] text-gray-200">{run.saved ? 'Saved' : 'Not saved'}</li>
+        {/if}
+        {#if run.rolled_back}
+          <li class="shrink-0 whitespace-nowrap rounded border border-amber-500/50 px-1.5 py-0.5 text-[10px] text-amber-200">Rolled back</li>
+        {/if}
+        {#if run.discarded}
+          <li class="shrink-0 whitespace-nowrap rounded border border-amber-500/50 px-1.5 py-0.5 text-[10px] text-amber-200">Changes discarded</li>
+        {/if}
+      </ul>
+      {@const failing = run.lines.find((entry) => entry.status === 'error')}
+      {#if run.status !== 'applied' && failing}
+        <p role="note" class="flex items-start gap-1.5 text-red-300" data-testid="approval-failed-line">
+          <Ban class="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+          <span class="min-w-0 break-words">
+            Stopped at line {failing.index + 1} ({redactedConfigLine(failing.line)}){run.reason ? `: ${run.reason.replace(/_/g, ' ')}` : ''}.
+          </span>
+        </p>
+      {/if}
+    {/if}
+  {/if}
+
   {#if plan.kind === 'lifecycle' && destructive}
     <p role="note" class="flex items-start gap-1.5 rounded border border-red-500/40 bg-red-500/10 px-1.5 py-1 text-red-200" data-testid="approval-disk-warning">
       <TriangleAlert class="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
@@ -522,6 +697,7 @@
   {/if}
 
   <!-- A scrollable region must be focusable so keyboard users can scroll it. -->
+  {#if plan.kind !== 'console_config'}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     role="group"
@@ -529,11 +705,12 @@
     tabindex="0"
     class="max-h-28 overflow-auto rounded border border-gray-800 bg-gray-950 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
   ><pre class="whitespace-pre-wrap break-words p-1.5 font-mono text-[10px] leading-relaxed text-gray-200" data-testid="approval-text">{plan.preview.text}</pre></div>
+  {/if}
 
   {#if plan.errors.length && open}
     <ul class="list-disc pl-4 text-amber-200" data-testid="approval-errors">
       {#each plan.errors as entry, index (index)}
-        <li class="break-words">{entry.message}</li>
+        <li class="break-words">{errorText(entry)}</li>
       {/each}
     </ul>
   {/if}
@@ -554,6 +731,16 @@
       <CircleCheck class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
       <span class="min-w-0 break-words">{appliedText(plan)}</span>
     </p>
+  {:else if plan.status === 'failed' && pending}
+    <div role="alert" class="space-y-0.5 text-amber-200" data-testid="approval-outcome" data-pending="true">
+      <p class="flex items-start gap-1.5">
+        <Clock class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span class="min-w-0 break-words">Outcome not known yet.</span>
+      </p>
+      <p class="break-words pl-5 text-[10px] text-gray-300" data-testid="approval-pending-hint">
+        The device may have received some of the lines. Check its configuration before asking again.
+      </p>
+    </div>
   {:else if plan.status === 'failed'}
     <p role="alert" class="flex items-start gap-1.5 text-red-300" data-testid="approval-outcome">
       <CircleX class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -599,6 +786,9 @@
         </div>
       </div>
     {:else}
+      {#if waitTurn}
+        <p class="text-right text-[11px] text-gray-400" data-testid="approval-wait-turn">Approve once the assistant has finished its reply.</p>
+      {/if}
       <div class="flex flex-wrap justify-end gap-1.5">
         {#if stale}
           <button type="button" class={buttonClass} on:click={checkAgain} disabled={!idle} data-testid="approval-refresh">
@@ -608,7 +798,7 @@
         <button type="button" class={buttonClass} aria-label={`Discard: ${plan.preview.summary}`} on:click={discard} disabled={!idle} data-testid="approval-discard">
           <Trash2 class="h-3 w-3" aria-hidden="true" />Discard
         </button>
-        <button type="button" bind:this={approveButton} class={primaryClass} aria-label={`Approve: ${plan.preview.summary}`} on:click={askApprove} disabled={!idle || stale || inFlight} data-testid="approval-approve">
+        <button type="button" bind:this={approveButton} class={primaryClass} aria-label={`Approve: ${plan.preview.summary}`} on:click={askApprove} disabled={!idle || stale || inFlight || waitTurn} data-testid="approval-approve">
           {working ? 'Applying…' : 'Approve'}
         </button>
       </div>

@@ -185,12 +185,14 @@ NUDGE_QUIET = 2.0
 MAX_NUDGES = 6
 # Why a configuration step's own error output fails the run, by phase.
 _CONFIG_ERRORS = {
-    "paging_off": "command_error", "config_enter": "config_enter_failed", "line": "line_error",
+    "paging_off": "command_error", "session_check": "nested_session",
+    "config_enter": "config_enter_failed", "line": "line_error",
     "commit": "commit_failed", "config_exit": "config_exit_failed", "save": "save_failed",
 }
 _WITHHELD = "[line withheld: it could not be redacted]"
 _PHASE_LABELS = {
-    "paging_off": "Turning paging off", "config_enter": "Entering configuration mode", "commit": "The commit",
+    "paging_off": "Turning paging off", "session_check": "The session check",
+    "config_enter": "Entering configuration mode", "commit": "The commit",
     "config_exit": "Leaving configuration mode", "save": "The save",
 }
 # After a failure the console is beyond help: recovery would only fail again.
@@ -231,6 +233,7 @@ _CODES = {
     "unexpected_paging": 409,
     "console_needs_answer": 409,
     "wrong_device": 409,
+    "nested_session": 409,
     "console_disconnected": 409,
     "console_unresponsive": 409,
 }
@@ -273,6 +276,7 @@ _MESSAGES = {
         "The console shows another device's prompt than the one expected, so nothing was typed. Close any "
         "session opened from this console, then try again."
     ),
+    "nested_session": "This console is inside a session to another device; close it first.",
     "console_needs_answer": (
         "The console is waiting for an answer to a question ([confirm] or [yes/no]). Answer it in the console, "
         "then try again."
@@ -391,6 +395,11 @@ class ConfigRunResult:
     unresolved_settings: tuple[str, ...] = ()
     refused: tuple[Mapping[str, Any], ...] = ()
     prompt: str | None = None
+    #: Whether a line, commit or save was sent. ``False`` on a failed run means
+    #: the device's configuration was not touched (only the session check,
+    #: paging, or entering configuration mode were), so the same request may
+    #: be run again.
+    changes_sent: bool = False
 
     def redacted(self) -> ConfigRunResult:
         """This result with each line's text after its first word replaced by
@@ -426,7 +435,9 @@ def _hostname_set_by(line: str) -> set[str]:
     words = [word.strip("'\"") for word in line.split()]
     if len(words) == 2 and re.fullmatch(r"(?i)ho[a-z]*", words[0]):
         return {words[1]}
-    if len(words) == 4 and words[:3] == ["set", "system", "host-name"]:
+    # VyOS expands abbreviated path words: `set system host X` sets the host name too.
+    if (len(words) == 4 and words[0] == "set" and words[1] and "system".startswith(words[1])
+            and words[2] and "host-name".startswith(words[2])):
         return {words[3]}
     return set()
 
@@ -663,6 +674,8 @@ class _ConfigRunner(_CommandRunner):
             tuple(re.compile(pattern) for pattern in rules.errors) if rules.errors else self.profile_errors
         )
         self.discard_flow = tuple(rules.discard)
+        self.session_pass = re.compile(rules.session_check.passes) if rules.session_check else None
+        self.want: str = PROMPT_MODE  # the mode the console should show now
         self.last = {item.phase: index for index, item in enumerate(self.layout)}
         # What the record and the recording show of each step: lines redacted.
         self.shown = {
@@ -677,8 +690,10 @@ class _ConfigRunner(_CommandRunner):
             if item.phase == "line" for fragment in _fragments(step.command)
         }, key=len, reverse=True)
         self.line_status: dict[int, str] = {}
-        self.committed: bool | None = False if rules.commit else None
+        self.committed: bool | None = False if "commit" in self.last else None
         self.commit_sent = False
+        self.changes_sent = False
+        self.paging_sent = False  # paging was turned off, so it is restored
         self.start_prompt: str | None = None
         self.hosts: set[str] = set()
         self.saved: bool | None = False if "save" in self.last else None
@@ -707,20 +722,20 @@ class _ConfigRunner(_CommandRunner):
         return f"Line {item.line + 1}" if item.phase == "line" else _PHASE_LABELS[item.phase]
 
     def _error_line(self, response: str, phase: str) -> str | None:
-        patterns = self.profile_errors if phase == "paging_off" else self.config_errors
+        patterns = self.profile_errors if phase in ("paging_off", "session_check") else self.config_errors
         for line in response.split("\n"):
             if len(line) <= MAX_LINE_FOR_PATTERN and any(pattern.fullmatch(line) for pattern in patterns):
                 return line
         return None
 
-    @staticmethod
-    def _prompt_failure(kind: str | None, what: str) -> RunFailure:
-        # Only a configuration step expects configuration mode, so the idle
-        # prompt in its place means the console left configuration mode.
-        if kind == PROMPT_MODE:
-            return RunFailure("left_config_mode", f"{what}: the console left configuration mode.")
+    def _prompt_failure(self, kind: str | None, what: str) -> RunFailure:  # type: ignore[override]
         if kind == _CONFIRM_MODE:
             return RunFailure("needs_confirmation", f"{what}: the console asks for a confirmation; nothing answered it.")
+        # While configuration mode is expected, any other recognized prompt
+        # (the idle prompt, user EXEC, the IOS Tcl shell, a sign-in) means
+        # the console left configuration mode.
+        if self.want == console_profiles.CONFIG_MODE and kind not in (None, "pager", console_profiles.CONFIG_MODE):
+            return RunFailure("left_config_mode", f"{what}: the console left configuration mode.")
         return SnippetRunService._prompt_failure(kind, what)
 
     async def _nudge(self, run: Any) -> None:
@@ -794,6 +809,9 @@ class _ConfigRunner(_CommandRunner):
         return self._scrub(body) + "\n" if body else ""
 
     def _finalize(self, run: Any, status: str, reason: str | None, message: str | None) -> None:
+        if not self.paging_sent:
+            # Paging was never turned off: there is nothing to restore or to report unresolved.
+            run.record["restore"] = []
         # A message may quote device output that repeats a line.
         super()._finalize(run, status, reason, self._scrub(message) if message else message)
 
@@ -847,6 +865,7 @@ class _ConfigRunner(_CommandRunner):
                 await self._finish(run, status, reason, message)
 
     async def _restore(self, run: Any) -> list[str]:
+        self.want = PROMPT_MODE
         if self._matcher is not None:
             run.matcher = self._matcher
         return await super()._restore(run)
@@ -867,13 +886,17 @@ class _ConfigRunner(_CommandRunner):
         record = run.record
         expected = PROMPT_MODE if item.expect == console_profiles.EXPECT_READY else console_profiles.CONFIG_MODE
         label = self._label(step)
+        self.want = run.mode
         await self._await_idle_prompt(run, limits.step_timeout, label)
+        self.want = expected
         run.stream.mark()
         run.scanned = 0
         record["pending_capture"] = step.capture
         entry = self._dispatch(run, record["sent"], step.index)
         self.phase = item.phase
         self.commit_sent = self.commit_sent or item.phase == "commit"
+        self.changes_sent = self.changes_sent or item.phase in ("line", "commit", "save")
+        self.paging_sent = self.paging_sent or item.phase == "paging_off"
         try:
             if item.phase == "line":
                 # The recording gets the redacted line, the device the line.
@@ -908,6 +931,13 @@ class _ConfigRunner(_CommandRunner):
                 "prompt_changed",
                 f"{label}: the console now shows another device's prompt; nothing more was typed.",
             )
+        if item.phase == "session_check" and not any(
+            len(line) <= MAX_LINE_FOR_PATTERN and self.session_pass.fullmatch(line.strip())
+            for line in response.split("\n")
+        ):
+            entry["status"] = DISPATCH_FAILED
+            self._persist(run)
+            raise RunFailure("nested_session", _MESSAGES["nested_session"])
         error = self._error_line(response, item.phase)
         entry["status"] = DISPATCH_FAILED if error else DISPATCH_DONE
         if item.phase == "line":
@@ -922,7 +952,9 @@ class _ConfigRunner(_CommandRunner):
         last = self.last.get(item.phase) == step.index
         if last and item.phase == "commit":
             self.committed = True
-        if last and item.phase == ("commit" if "commit" in self.last else "line"):
+        # Applied once the last line (or its commit) went through; a save-only run once it saved.
+        applied_by = "commit" if "commit" in self.last else "line" if "line" in self.last else "save"
+        if last and item.phase == applied_by:
             self.applied = True
         if last and item.phase == "save":
             self.saved = True
@@ -936,7 +968,7 @@ class _ConfigRunner(_CommandRunner):
 
     async def _finish(self, run: Any, status: str, reason: str | None, message: str | None) -> None:
         if (status != STATUS_SUCCEEDED and not run.finalized and run.record.get("sent")
-                and reason not in _NO_RECOVERY and run.session.ready):
+                and reason not in _NO_RECOVERY and reason != "nested_session" and run.session.ready):
             try:
                 # Another device's prompt: back out only from a prompt the
                 # profile recognizes, without any interrupt or redisplay key.
@@ -1024,6 +1056,8 @@ class _ConfigRunner(_CommandRunner):
             _logger.info("assistant configuration run %s: the console did not return to its prompt", run.id)
             return
         run.mode = PROMPT_MODE
+        if not self.paging_sent:
+            return  # paging was never turned off (the run stopped at its session check): nothing to restore
         with suppress(RunCancelled):
             await self._restore(run)
 
@@ -1038,8 +1072,10 @@ class _ConfigRunner(_CommandRunner):
             entry = {"command": flow.send, "status": DISPATCH_PENDING}
             dispatched = False
             try:
+                self.want = run.mode
                 if verified or index:
                     await self._await_idle_prompt(run, RESTORE_TIMEOUT, f"Discard step {index + 1}")
+                self.want = expected
                 run.stream.mark()
                 run.scanned = 0
                 entries.append(entry)
@@ -1327,7 +1363,7 @@ class _Prepare:
                 # it would stay changed (privileged, signed in, past a dialog).
                 if kind == _CONFIRM_MODE:
                     raise ConsoleCommandError("console_needs_answer")
-                if kind is None or kind == "config":
+                if kind is None or kind in ("config", "tcl"):
                     raise ConsoleCommandError("user_busy")
                 raise ConsoleCommandError("privilege_required", _SHARED_EXEC)
             if sends >= MAX_PREPARE_SENDS or loop.time() >= deadline:
@@ -1654,6 +1690,9 @@ class ConsoleCommandService:
     ) -> ConfigRunResult:
         """Type ``lines`` in the node's configuration mode (#562).
 
+        With no ``lines`` and ``save``, the run only saves the running
+        configuration (the profile's ``save`` flow from the idle prompt).
+
         Every line is checked against the node's console profile first: if
         any is refused, nothing attaches or is typed and the result is
         ``not_run`` with ``refused`` naming each refused line. Other refusals
@@ -1671,7 +1710,8 @@ class ConsoleCommandService:
         node, profile = self._node_profile(user, lab_data, node_id)
         if profile.config is None:
             raise ConsoleCommandError("config_unsupported")
-        if (isinstance(lines, (str, bytes)) or not isinstance(lines, Sequence) or not lines
+        # No lines: a save of the running configuration only (``save`` must be asked for).
+        if (isinstance(lines, (str, bytes)) or not isinstance(lines, Sequence) or (not lines and not save)
                 or len(lines) > max(MAX_CONFIG_REQUEST, 2 * profile.config.max_lines)):
             raise ConsoleCommandError("invalid_lines")
         if save and not profile.flows.save:
@@ -1922,7 +1962,7 @@ class ConsoleCommandService:
             return ConfigRunResult(
                 node_id=context.node_id, status=CONFIG_PENDING, reason=None, lines=tuple(lines),
                 committed=runner.committed, saved=runner.saved, run_id=run_id, via=via, prompt=runner.start_prompt,
-                message="The run is still ending. Read its record again by run id.",
+                message="The run is still ending. Read its record again by run id.", changes_sent=runner.changes_sent,
             )
         succeeded = record.get("status") == STATUS_SUCCEEDED
         typed = any(line.status != LINE_NOT_SENT for line in lines)
@@ -1938,6 +1978,7 @@ class ConsoleCommandService:
             reason=None if succeeded else (record.get("reason") or "failed"), lines=tuple(lines),
             committed=runner.committed, saved=runner.saved, run_id=run_id, via=via, discarded=runner.discarded,
             rolled_back=rolled_back, message=None if succeeded else record.get("message"), prompt=runner.start_prompt,
+            changes_sent=runner.changes_sent,
             unresolved_settings=tuple(str(item) for item in record.get("unresolved_settings") or ()),
         )
 

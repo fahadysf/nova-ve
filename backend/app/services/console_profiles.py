@@ -130,7 +130,15 @@ CONFIG_MODE = "config"
 
 CONFIG_MAX_LINES = 50
 CONFIG_MAX_LINE_CHARS = 240
-_CONFIG_KEYS = ("allow", "deny", "forbidden_chars", "commit", "discard", "errors", "max_lines", "max_line_chars")
+_CONFIG_KEYS = (
+    "allow", "deny", "forbidden_chars", "commit", "discard", "errors", "max_lines", "max_line_chars",
+    "session_check", "deny_paths",
+)
+#: A keyword of a ``deny_paths`` entry.
+_KEYWORD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+#: The words of a line as a shell hands them over: a quoted value is one word
+#: without its quotes (vbash removes them before the device sees the words).
+_SHELL_WORD_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'|(\S+)')
 #: A synthesized snippet definition holds at most this many steps.
 _MAX_DEFINITION_STEPS = 64
 _LIMIT_KEYS = ("step_timeout", "run_timeout", "max_output_bytes", "per_command_chars")
@@ -190,6 +198,16 @@ class ProfileFlows:
 
 
 @dataclass(frozen=True)
+class SessionCheck:
+    """A command run at the idle prompt before configuration, and a pattern
+    one line of its answer must fully match for the session to be the
+    device's own console (not a session opened from it to another device)."""
+
+    send: str
+    passes: str
+
+
+@dataclass(frozen=True)
 class ConfigRules:
     """Which configuration lines may be typed, and how a run commits or backs out.
 
@@ -211,13 +229,18 @@ class ConfigRules:
     errors: tuple[str, ...]
     max_lines: int
     max_line_chars: int
+    session_check: SessionCheck | None = None
+    #: Paths of keywords: a line whose words match one from its start is
+    #: denied. A line word matches a keyword when it is a non-empty prefix of
+    #: it (the device expands abbreviations); ``None`` matches any one word.
+    deny_paths: tuple[tuple[tuple[str, ...] | None, ...], ...] = ()
 
 
 @dataclass(frozen=True)
 class ConfigStep:
     """What one step of a synthesized configuration run is for.
 
-    ``phase`` is ``paging_off``, ``config_enter``, ``line``, ``commit``,
+    ``phase`` is ``paging_off``, ``session_check``, ``config_enter``, ``line``, ``commit``,
     ``config_exit`` or ``save``; ``expect`` the prompt it must end at; ``line``
     the index of the configuration line a ``line`` step types.
     """
@@ -332,6 +355,33 @@ def _parse_config(body: object, modes: Mapping[str, str], flows: ProfileFlows) -
     if not discard:
         raise SnippetDefinitionError("config.discard must have between 1 and 8 entries.")
     _ends(discard, EXPECT_READY, "config.discard")
+    deny_paths = []
+    for index, entry in enumerate(_sequence(body.get("deny_paths") or [], "config.deny_paths", low=0, high=64)):
+        where = f"config.deny_paths[{index}]"
+        tokens = _text(entry, where, max_length=256).split()
+        if not 1 <= len(tokens) <= 16:
+            raise SnippetDefinitionError(f"{where} must have 1 to 16 words.")
+        path: list[tuple[str, ...] | None] = []
+        for token in tokens:
+            if token == "*":
+                path.append(None)
+                continue
+            keywords = tuple(token.split("|"))
+            if not all(_KEYWORD_RE.fullmatch(keyword) for keyword in keywords):
+                raise SnippetDefinitionError(
+                    f"{where} must use lowercase keywords (a|b alternatives) or * for any word."
+                )
+            path.append(keywords)
+        deny_paths.append(tuple(path))
+    check = None
+    if body.get("session_check") is not None:
+        _mapping(body["session_check"], "config.session_check", allowed=("send", "pass"), required=("send", "pass"))
+        send = _command(body["session_check"]["send"], "config.session_check.send")
+        if "{" in send or "}" in send:
+            raise SnippetDefinitionError("config.session_check.send must not use placeholders.")
+        check = SessionCheck(
+            send=send, passes=_compile_pattern(body["session_check"]["pass"], "config.session_check.pass").pattern,
+        )
     rules = ConfigRules(
         allow=allow,
         deny=_patterns(body.get("deny") or [], "config.deny", low=0, high=32),
@@ -343,9 +393,11 @@ def _parse_config(body: object, modes: Mapping[str, str], flows: ProfileFlows) -
         max_line_chars=_integer(
             body.get("max_line_chars", CONFIG_MAX_LINE_CHARS), "config.max_line_chars", low=16, high=COMMAND_MAX,
         ),
+        session_check=check,
+        deny_paths=tuple(deny_paths),
     )
     steps = (
-        len(flows.paging_off) + len(flows.config_enter) + rules.max_lines + len(rules.commit)
+        len(flows.paging_off) + (1 if check else 0) + len(flows.config_enter) + rules.max_lines + len(rules.commit)
         + len(flows.config_exit) + len(flows.save)
     )
     if steps > _MAX_DEFINITION_STEPS:
@@ -512,6 +564,8 @@ def _profile_from_mapping(document: object, source: str) -> ConsoleProfile:
             "allow": None if config.allow is None else list(config.allow),
             "deny": list(config.deny), "errors": list(config.errors),
             "commit": [vars(step) for step in config.commit], "discard": [vars(step) for step in config.discard],
+            "session_check": vars(config.session_check) if config.session_check else None,
+            "deny_paths": [[list(token) if token else None for token in path] for path in config.deny_paths],
         }
     revision = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -714,9 +768,35 @@ def _config_line(profile: ConsoleProfile, line: object) -> tuple[str | None, str
     unquoted = normalized.replace("'", "").replace('"', "")
     if any(re.fullmatch(pattern, text) for pattern in rules.deny for text in {normalized, unquoted}):
         return None, "The console profile denies this line."
+    if _denied_by_keywords(rules, normalized):
+        return None, "The console profile denies this line."
     if rules.allow is not None and not any(re.fullmatch(pattern, normalized) for pattern in rules.allow):
         return None, "The line matches none of the forms this console profile allows."
     return normalized, ""
+
+
+def _denied_by_keywords(rules: ConfigRules, line: str) -> bool:
+    """Whether ``line`` reaches a ``deny_paths`` path from its start.
+
+    Each word counts as any keyword it is a prefix of, as the device would
+    expand it, so an abbreviation of a denied path is denied even where it
+    might resolve to an allowed one. Checked twice: on the words the shell
+    hands over (a quoted value is one word without its quotes), and on the
+    line with its quotes removed and split on spaces, so a quoted chunk that
+    would complete a denied path is refused too. Linear in the line.
+    """
+    if not rules.deny_paths:
+        return False
+    shell_words = [next(part for part in match.groups() if part is not None).casefold()
+                   for match in _SHELL_WORD_RE.finditer(line)]
+    split_words = line.replace("'", " ").replace('"', " ").casefold().split()
+    return any(
+        len(words) >= len(path) and all(
+            keywords is None or (word != "" and any(keyword.startswith(word) for keyword in keywords))
+            for word, keywords in zip(words, path)
+        )
+        for path in rules.deny_paths for words in (shell_words, split_words)
+    )
 
 
 def classify_config_line(profile: ConsoleProfile, line: object) -> tuple[bool, str]:
@@ -956,9 +1036,12 @@ def build_config_definition(
 ) -> tuple[SnippetDefinition, tuple[ConfigStep, ...]]:
     """The snippet definition that applies ``lines``, and what each step is for.
 
-    Steps: ``paging_off``; ``config_enter``; each line with capture ``l1`` …
+    Steps: the ``session_check`` command, if any; ``paging_off``; ``config_enter``; each line with capture ``l1`` …
     ``lN``; the ``commit`` flow; ``config_exit``; and, with ``save``, the
-    ``save`` flow. Paging is restored afterwards. The definition passes the
+    ``save`` flow. Without lines (only with ``save``) the run saves the
+    running configuration: ``paging_off`` then the ``save`` flow, never
+    entering configuration mode for lines or committing. Paging is restored
+    afterwards. The definition passes the
     same validation as a YAML definition. Every line must pass
     :func:`classify_config_line`; a refused line raises
     :class:`ConsoleProfileError` naming its index.
@@ -966,7 +1049,7 @@ def build_config_definition(
     rules = profile.config
     if rules is None:
         raise ConsoleProfileError("This console profile does not allow configuration.")
-    if isinstance(lines, str) or not lines:
+    if isinstance(lines, str) or (not lines and not save):
         raise ConsoleProfileError("At least one configuration line is required.")
     if save and not profile.flows.save:
         raise ConsoleProfileError("This console profile has no save flow.")
@@ -985,16 +1068,21 @@ def build_config_definition(
         steps.append(step)
         layout.append(ConfigStep(phase=phase, expect=expect, line=line))
 
+    if rules.session_check is not None:
+        # Every run, first: on a session to another device nothing but the
+        # check itself is typed.
+        add("session_check", rules.session_check.send, EXPECT_READY)
     for command in profile.flows.paging_off:
         add("paging_off", command, EXPECT_READY)
-    for flow in profile.flows.config_enter:
-        add("config_enter", flow.send, flow.expect)
-    for index, line in enumerate(normalized):
-        add("line", line, EXPECT_CONFIG, index)
-    for flow in rules.commit:
-        add("commit", flow.send, flow.expect)
-    for flow in profile.flows.config_exit:
-        add("config_exit", flow.send, flow.expect)
+    if normalized:
+        for flow in profile.flows.config_enter:
+            add("config_enter", flow.send, flow.expect)
+        for index, line in enumerate(normalized):
+            add("line", line, EXPECT_CONFIG, index)
+        for flow in rules.commit:
+            add("commit", flow.send, flow.expect)
+        for flow in profile.flows.config_exit:
+            add("config_exit", flow.send, flow.expect)
     if save:
         for flow in profile.flows.save:
             add("save", flow.send, flow.expect)

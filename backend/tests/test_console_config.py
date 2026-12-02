@@ -73,7 +73,7 @@ def vyos():
         ("ban 1000", False),  # any `ban` abbreviation: write `bandwidth` in full
         ("line vty 0 4", True),
         ("crypto key generate rsa modulus 2048", True),
-        ("username admin secret 0 Foo", True),
+        ("username admin secret 0 Foo", False),  # users are the user's to change
         ("router ospf 1", True),
         ("description uplink to R2", True),
         ("!", True),
@@ -131,6 +131,13 @@ def vyos():
         ("shutdown", True),
         ("sh", True),
         ("no sh", True),
+        # `pri` may be `privilege` (IOS-XE); `ke` may be `key`.
+        ("pri exec level 0 reload", False),
+        ("pri", False),
+        ("priority-queue out", True),
+        ("ke config-key password-encrypt x", False),
+        ("ke co x", False),
+        ("keepalive 10", True),
         # Shorter abbreviations (security review).
         ("ban #", False),
         ("ban x", False),
@@ -160,10 +167,110 @@ def vyos():
         ("no aaa new-model", False),
         ("no username bob", False),
         ("no user bob", False),
-        ("username bob privilege 15 secret 0 x", True),
+        ("username bob privilege 15 secret 0 x", False),
         ("ba 1000", False),
         ("bandwidth 1000", True),
         ("hostn R9", True),
+        # Enable credentials: a hash or a value the console sign-in does not
+        # hold locks out privileged mode, so the user changes them.
+        ("enable secret 9 $9$abcdefghijklmn$opqrstuvwxyz", False),
+        ("enable secret 5 $1$abcd$efghijklmnop", False),
+        ("enable secret 8 $8$abcd$efghijklmnop", False),
+        ("enable secret level 15 9 $9$x", False),
+        ("enable password 7 0822455D0A16", False),
+        ("enable secret 0 Plain", False),
+        ("enable secret Plain", False),
+        ("enable password Plain", False),
+        ("en sec 0 x", False),
+        ("ena pas x", False),
+        ("enab secr lev 15 5 $1$x", False),
+        ("no enable secret", False),
+        ("default enable password", False),
+        ("encapsulation dot1q 10", True),
+        # Start-up Tcl scripts, hosted applications and Call Home.
+        ("scripting tcl init flash:x.tcl", False),
+        ("scr tcl init flash:x.tcl", False),
+        ("iox", False),
+        ("no iox", False),
+        ("app-hosting appid x", False),
+        ("app appid x", False),
+        ("call-home", False),
+        ("cal profile x", False),
+        ("no call-home", False),
+        # Every deny also after `no` and `default` (consistency).
+        ("no line con 0", False),
+        ("default line console 0", False),
+        ("def line 0", False),
+        ("no do show run", False),
+        ("default end", False),
+        ("no crypto key zeroize rsa", False),
+        ("no c 01", False),
+        ("default crypto pki authenticate TP", False),
+        # `description` is not `default`: its text may start with any word.
+        ("description boot server", True),
+        ("description do not use", True),
+        ("description end of link", True),
+        ("description aaa servers", True),
+        ("description line console", True),
+        # `do-exec` (IOS XE) is `do`.
+        ("do-exec tclsh", False),
+        ("do-ex reload", False),
+        ("do-exec delete flash:x", False),
+        # Every user and enable credential change is the user's.
+        ("username ops privilege 15 secret 9 $9$x", False),
+        ("username ops autocommand exit", False),
+        ("us ops secret 0 x", False),
+        ("default username ops", False),
+        ("enable algorithm-type scrypt secret Plain", False),
+        ("en alg sha256 secret Plain", False),
+        # The console line by any number, CNS agents, privilege levels, network
+        # configuration at start-up.
+        ("line 00", False),
+        ("no line 000", False),
+        ("cns exec 80", False),
+        ("cns config initial 10.0.0.9", False),
+        ("no cns id hostname", False),
+        ("privilege exec level 1 reload", False),
+        ("priv exec level 1 reload", False),
+        ("default privilege exec level 1 reload", False),
+        ("private-vlan primary", True),
+        ("priority 1000", True),
+        ("service config", False),
+        ("serv con", False),
+        ("no service config", False),
+        ("service timestamps log datetime msec", True),
+        # The shortest abbreviations IOS could accept (deny audit).
+        ("enable s 0 x", False),
+        ("enable se 0 x", False),
+        ("enable p x", False),
+        ("enable pa x", False),
+        ("enab s 9 $9$abc", False),
+        ("ena a sha256 s x", False),
+        ("line con0", False),
+        ("li c0", False),
+        ("al exec x reload", False),
+        ("no al exec x", False),
+        ("confi 0x2142", False),
+        ("conf 0x2142", False),
+        ("c self-signed 01", False),
+        ("cer ca 01", False),
+        ("cry p i TP terminal", False),
+        ("cry k i rsa K terminal", False),
+        ("crypto pki a TP", False),
+        ("key co password-encrypt", False),
+        ("ser pro config", False),
+        ("ser con", False),
+        ("ap appid x", False),
+        ("ca profile x", False),
+        # ... while these stay allowed.
+        ("control-plane", True),
+        ("controller E1 0/0", True),
+        ("clock timezone UTC 0", True),
+        ("class-map match-any X", True),
+        ("access-list 10 permit any", True),
+        ("crypto isakmp key K address 0.0.0.0", True),
+        ("line vty 0 4", True),
+        ("ntp server 10.0.0.9", True),
     ],
 )
 def test_ios_config_lines(ios, line, allowed):
@@ -182,7 +289,7 @@ def test_ios_config_lines(ios, line, allowed):
         ("delete interfaces ethernet eth1 address 10.0.0.1/24", True),
         ("delete interfaces ethernet", True),
         ('comment interfaces ethernet eth1 "uplink"', True),
-        ("set system login user ops authentication plaintext-password Pw-1", True),
+        ("set system login user ops authentication plaintext-password Pw-1", False),
         ("delete interfaces", False),
         ("delete", False),
         ("set", False),
@@ -225,7 +332,7 @@ def test_ios_config_lines(ios, line, allowed):
         ("delete system login", False),
         ("delete system login user vyos", False),
         ("delete system login user vyos authentication public-keys k", False),
-        ("set system login user ops authentication plaintext-password Pw-2", True),
+        ("set system login user ops authentication plaintext-password Pw-2", False),
         ("set service ssh port 22", True),
         # No shell options; quoted values are never altered by normalising.
         ("set -o vi", False),
@@ -261,9 +368,20 @@ def test_ios_config_lines(ios, line, allowed):
         ("delete system login user vyos authentication", False),
         ("delete system login user vyos authentication plaintext-password", False),
         ("set system login user vyos authentication otp key K", False),
-        ("set system login user vyos authentication plaintext-password Pw-3", True),
+        ("set system login user vyos authentication plaintext-password Pw-3", False),
         ("set service tftp-server directory /config", False),
         ("set service config-sync secondary address 10.0.0.2", False),
+        # Sign-in changes that can lock the console out (any user's
+        # authentication: a new user cannot be told from an existing one).
+        ("set system login user vyos authentication encrypted-password $6$abc$def", False),
+        ("set system login user ops authentication encrypted-password '$6$abc'", False),
+        ("set system login user vyos disable", False),
+        ("set system login user ops authentication public-keys k key AAAAB3Nza", False),
+        ("set system login user ops full-name 'Ops Team'", True),
+        ("set system login radius server 10.0.0.9 key K", False),
+        ("set system login tacacs server 10.0.0.9 key K", False),
+        ("set system login user ops level admin", False),  # the console user must not be demoted
+        ("set service console-server device ttyS0 speed 9600", False),
     ],
 )
 def test_vyos_config_lines(vyos, line, allowed):
@@ -379,11 +497,13 @@ def test_build_config_definition_ios(ios):
         ios, ["interface Ethernet0/1", " no  shutdown"], definition_id="assistant-config", save=True,
     )
     assert [step.command for step in definition.steps] == [
-        "terminal length 0", "configure terminal", "interface Ethernet0/1", "no shutdown", "end", "write memory",
+        "show users | include ^\\*", "terminal length 0", "configure terminal", "interface Ethernet0/1", "no shutdown", "end",
+        "write memory",
     ]
     assert definition.captures == ("l1", "l2")
     assert [(item.phase, item.expect, item.line) for item in layout] == [
-        ("paging_off", "ready", None), ("config_enter", "config", None), ("line", "config", 0),
+        ("session_check", "ready", None), ("paging_off", "ready", None), ("config_enter", "config", None),
+        ("line", "config", 0),
         ("line", "config", 1), ("config_exit", "ready", None), ("save", "ready", None),
     ]
     assert [step.command for step in definition.restore] == ["terminal length 24"]
@@ -394,11 +514,11 @@ def test_build_config_definition_vyos(vyos):
         vyos, ["set system host-name R1"], definition_id="assistant-config", save=True,
     )
     assert [step.command for step in definition.steps] == [
-        "set terminal length 0", "configure", "set system host-name R1", "commit", "exit",
+        "tty", "set terminal length 0", "configure", "set system host-name R1", "commit", "exit",
         "configure", "save", "exit",
     ]
     assert [item.expect for item in layout] == [
-        "ready", "config", "config", "config", "ready", "config", "config", "ready",
+        "ready", "ready", "config", "config", "config", "ready", "config", "config", "ready",
     ]
     unsaved, _ = build_config_definition(vyos, ["set system host-name R1"], definition_id="assistant-config", save=False)
     assert [step.command for step in unsaved.steps][-2:] == ["commit", "exit"]
@@ -406,7 +526,7 @@ def test_build_config_definition_vyos(vyos):
 
 def test_build_config_definition_refuses(ios, vyos):
     with pytest.raises(ConsoleProfileError, match="Line 2 is not allowed"):
-        build_config_definition(vyos, ["set a b", "commit"], definition_id="x", save=False)
+        build_config_definition(vyos, ["set interfaces ethernet eth1 mtu 1500", "commit"], definition_id="x", save=False)
     with pytest.raises(ConsoleProfileError, match="At least one"):
         build_config_definition(ios, [], definition_id="x", save=False)
 
@@ -462,7 +582,7 @@ async def test_ios_lines_are_applied_and_saved(config_env):
     assert (result.committed, result.saved, result.discarded) == (None, True, None)
     assert statuses(result) == ["ok"] * 5
     assert [line.line for line in result.lines] == lines
-    assert env.fake.submitted == ["terminal length 0", "configure terminal", *lines, "end", "write memory",
+    assert env.fake.submitted == ["show users | include ^\\*", "terminal length 0", "configure terminal", *lines, "end", "write memory",
                                   "terminal length 24"]
     assert env.fake.config_lines == ["interface Ethernet0/1", "ip address 10.0.0.1 255.255.255.0", "no shutdown",
                                      "router ospf 1"]
@@ -491,7 +611,7 @@ async def test_vyos_signs_in_then_commits_and_saves(config_env):
     assert (result.committed, result.saved) == (True, True)
     assert statuses(result) == ["ok"] * 3
     assert env.fake.submitted == [
-        "vyos", "set terminal length 0", "configure", *lines, "commit", "exit",
+        "vyos", "tty", "set terminal length 0", "configure", *lines, "commit", "exit",
         "configure", "save", "exit", "set terminal length 24",
     ]
     assert env.fake.secrets == ["vyos"]  # the sign-in password, typed unrecorded
@@ -520,13 +640,13 @@ async def test_ios_line_error_stops_discards_and_leaves_the_rest_unsent(config_e
     result = await apply(env, ["interface Ethernet0/1", "bad command", "no shutdown"], save=True)
 
     assert (result.status, result.reason) == ("failed", "line_error"), result
-    assert statuses(result) == ["ok", "error", "not_sent"]
+    assert statuses(result) == ["ok", "error", "not_sent"] and result.changes_sent is True
     assert "% Invalid input detected" in result.lines[1].output
     assert result.lines[2].output == ""
     assert result.discarded is True and result.saved is False and result.committed is None
     assert result.rolled_back is False  # IOS: the first line stays applied
     assert "bad command" not in result.message and result.message.startswith("Line 2 reported an error")
-    assert env.fake.submitted == ["terminal length 0", "configure terminal", "interface Ethernet0/1", "bad command",
+    assert env.fake.submitted == ["show users | include ^\\*", "terminal length 0", "configure terminal", "interface Ethernet0/1", "bad command",
                                   "end", "terminal length 24"]
     assert env.fake.mode == "privileged" and env.fake.terminal_length == 24 and env.fake.saved is None
     await released(head)
@@ -601,7 +721,7 @@ async def test_a_line_that_leaves_configuration_mode_aborts(config_env):
     assert (result.status, result.reason) == ("failed", "left_config_mode"), result
     assert statuses(result) == ["error", "not_sent"]
     assert result.discarded is None  # already out of configuration mode: nothing to discard
-    assert env.fake.submitted == ["terminal length 0", "configure terminal", "exit", "terminal length 24"]
+    assert env.fake.submitted == ["show users | include ^\\*", "terminal length 0", "configure terminal", "exit", "terminal length 24"]
     assert env.fake.mode == "privileged" and env.fake.config_lines == []
     await released(head)
     await env.settled()
@@ -751,11 +871,11 @@ async def test_a_log_message_after_the_prompt_is_answered_with_the_redisplay_key
 
 
 ABBREVIATED_SECRETS = [
-    ("username admin secret 0 Foo-Secr3t-9", "Foo-Secr3t-9"),
-    ("username admin pass 0 hunter2", "hunter2"),
-    ("username ops sec 0 Hunt3r-sec", "Hunt3r-sec"),
-    ("enable sec 0 Topsecret", "Topsecret"),
-    ("enable pass Enpass-77", "Enpass-77"),
+    ("key-string Foo-Secr3t-9", "Foo-Secr3t-9"),
+    ("ip ospf authentication-key hunter2", "hunter2"),
+    ("crypto isakmp key Hunt3r-sec address 0.0.0.0", "Hunt3r-sec"),
+    ("ntp auth 1 md5 Topsecret", "Topsecret"),
+    ("ip ospf message-digest-key 1 md5 Enpass-77", "Enpass-77"),
     ("snmp-server comm PUBLIC-RO RO", "PUBLIC-RO"),
     ("tacacs-server ke Tac-K3y", "Tac-K3y"),
 ]
@@ -780,7 +900,7 @@ async def test_lines_are_redacted_in_the_record_captures_and_recording(config_en
     assert env.fake.submitted[start:start + len(lines)] == lines  # the device got the real lines
     record = env.runner.get_run(lab_file=env.lab_file, lab_id=LAB_ID, run_id=result.run_id)
     commands = [step["command"] for step in record["plan"]]
-    assert commands[2:2 + len(lines)] == [line.split()[0] + " [redacted]" for line in lines]
+    assert commands[3:3 + len(lines)] == [line.split()[0] + " [redacted]" for line in lines]
     # Step labels and messages name the line by number, never by its text.
     assert record["message"].startswith("Line 8 reported an error: % Invalid input")
     run_dir = cs.runs_root(env.lab_file, LAB_ID) / result.run_id
@@ -795,7 +915,7 @@ async def test_lines_are_redacted_in_the_record_captures_and_recording(config_en
     recordings = list((lab_recordings_dir(env.lab_file, LAB_ID) / str(NODE_ID)).iterdir())
     cast = next(path for path in recordings if path.suffix == ".cast")
     inputs = "".join(json.loads(line)[2] for line in cast.read_text().splitlines()[1:] if json.loads(line)[1] == "i")
-    assert "username [redacted]\r" in inputs
+    assert "key-string [redacted]\r" in inputs
     assert not any(secret in inputs for secret in secrets)
     log = next(path for path in recordings if path.suffix == ".log")
     assert "hunter2" in log.read_text()
@@ -808,7 +928,7 @@ async def test_lines_are_redacted_in_the_record_captures_and_recording(config_en
     read = await mcp_tools._read_recording(None, None, None, SimpleNamespace(
         lab=EVENT_KEY, recording_id=f"{NODE_ID}--{cast.name}", offset=0, limit=20000,
     ))
-    assert "Router(config)#username [redacted]" in read["text"]
+    assert "Router(config)#key-string [redacted]" in read["text"]
     assert not any(secret in read["text"] for secret in secrets)
 
 
@@ -1041,7 +1161,7 @@ async def test_device_output_quoting_a_line_is_scrubbed_everywhere(config_env):
 @pytest.mark.asyncio
 async def test_a_garbled_echo_is_dropped_not_kept(config_env):
     env = await config_env(ScrollingIol(setup=False, mode="privileged"))
-    line = "username ops privilege 15 sec 0 Hx7-lon$g-value-1234".replace("$", "S")
+    line = "ip ospf message-digest-key 1 md5 Hx7-lonSg-value-1234"
 
     result = await apply(env, [line])
 
@@ -1146,6 +1266,7 @@ async def test_a_failure_entering_configuration_mode(config_env):
     result = await apply(env, ["interface Ethernet0/1"])
 
     assert (result.status, result.reason, result.rolled_back) == ("failed", "config_enter_failed", None), result
+    assert result.changes_sent is False
     assert statuses(result) == ["not_sent"]
     assert env.fake.submitted[-1] == "terminal length 24" and env.fake.mode == "privileged"
     await env.settled()
@@ -1315,8 +1436,8 @@ def test_command_runs_do_not_treat_confirm_as_a_mode(shipped_profiles):
 
 
 def test_configuration_definitions_carry_a_per_run_nonce(ios):
-    first, _ = build_config_definition(ios, ["enable secret 0 x"], definition_id="z", save=False)
-    second, _ = build_config_definition(ios, ["enable secret 0 x"], definition_id="z", save=False)
+    first, _ = build_config_definition(ios, ["ntp authentication-key 1 md5 x"], definition_id="z", save=False)
+    second, _ = build_config_definition(ios, ["ntp authentication-key 1 md5 x"], definition_id="z", save=False)
     assert first.revision != second.revision
 
 
@@ -1337,4 +1458,405 @@ async def test_a_show_line_ending_in_confirm_does_not_end_a_command_run(config_e
 
     assert (result.status, result.reason) == ("succeeded", None), result
     assert "Et0/1  up  up  uplink" in result.outputs[0].output
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_ios_save_only_runs_the_save_flow_without_entering_configuration(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    result = await apply(env, [], save=True)
+
+    assert (result.status, result.reason, result.lines) == ("applied", None, ()), result
+    assert (result.committed, result.saved) == (None, True)
+    assert env.fake.submitted == ["show users | include ^\\*", "terminal length 0", "write memory", "terminal length 24"]
+    assert env.fake.saved == env.fake.config_lines
+    await env.settled()
+    (event, detail), = env.reports
+    assert detail["lines"] == 0 and detail["saved"] is True and detail["status"] == "applied"
+
+
+@pytest.mark.asyncio
+async def test_vyos_save_only_saves_the_committed_configuration(config_env):
+    env = await config_env(FakeVyos(banner=True), template="vyos", node_type="qemu")
+
+    result = await apply(env, [], save=True)
+
+    assert (result.status, result.committed, result.saved) == ("applied", None, True), result
+    assert env.fake.submitted == ["vyos", "tty", "set terminal length 0", "configure", "save", "exit", "set terminal length 24"]
+    assert env.fake.saved == env.fake.committed
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_save_only_run_reports_it(config_env):
+    fake = FakeVyos(banner=True)
+    fake.save_fails = True
+    env = await config_env(fake, template="vyos", node_type="qemu")
+
+    result = await apply(env, [], save=True)
+
+    assert result.status == "failed" and result.saved is False and env.fake.saved is None
+    assert env.fake.mode == "op"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_no_lines_without_save_is_refused_before_anything_attaches(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await apply(env, [], save=False)
+
+    assert refused.value.reason == "invalid_lines" and env.fake.submitted == []
+
+
+def test_a_save_only_definition_never_enters_configuration_mode(ios):
+    definition, layout = build_config_definition(ios, [], definition_id="save-only", save=True)
+    assert [item.phase for item in layout] == ["session_check", "paging_off", "save"]
+    with pytest.raises(ConsoleProfileError):
+        build_config_definition(ios, [], definition_id="nothing", save=False)
+
+
+def test_session_check_patterns(ios, vyos):
+    ios_pass, vyos_pass = re.compile(ios.config.session_check.passes), re.compile(vyos.config.session_check.passes)
+    assert ios.config.session_check.send == "show users | include ^\\*" and vyos.config.session_check.send == "tty"
+    for line in ("*  0 con 0                idle                 00:00:00", "* 0 CTY", "*  0 con 0",
+                 "*  0 con 0                idle                 00:00:00   "):  # as a real IOL prints it
+        assert ios_pass.fullmatch(line), line
+    for line in ("*  2 vty 0     admin      idle", "   0 con 0", "*  1 aux 0", "show users | include ^\\*"):
+        assert not ios_pass.fullmatch(line), line
+    for line in ("/dev/ttyS0", "/dev/ttyS1 ", "/dev/console"):
+        assert vyos_pass.fullmatch(line), line
+    for line in ("/dev/pts/0", "/dev/tty1", "not a tty", "tty"):
+        assert not vyos_pass.fullmatch(line), line
+
+
+@pytest.mark.asyncio
+async def test_a_console_inside_a_session_to_another_ios_device_is_refused(config_env):
+    device = FakeIol(setup=False, mode="privileged")
+    device.users_line = "vty"
+    env = await config_env(device)
+    head = ws_hub.head_seq(EVENT_KEY)
+
+    result = await apply(env, ["interface Ethernet0/1"], save=True)
+
+    assert (result.status, result.reason) == ("failed", "nested_session"), result
+    assert result.message == "This console is inside a session to another device; close it first."
+    assert statuses(result) == ["not_sent"] and result.discarded is None and result.rolled_back is None
+    assert env.fake.submitted == ["show users | include ^\\*"]  # nothing but the check itself
+    assert result.changes_sent is False
+    await released(head)
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_vyos_shell_on_a_pseudo_terminal_is_refused(config_env):
+    device = FakeVyos(banner=True)
+    device.tty = "/dev/pts/0"
+    env = await config_env(device, template="vyos", node_type="qemu")
+
+    result = await apply(env, ["set system host-name R1"])
+
+    assert (result.status, result.reason) == ("failed", "nested_session"), result
+    assert env.fake.submitted[-1] == "tty" and "set terminal length 0" not in env.fake.submitted
+    assert env.fake.pending == []
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_the_session_check_runs_on_a_shared_console_too(config_env):
+    device = FakeIol(setup=False, mode="privileged")
+    device.users_line = "vty"
+    env = await config_env(device)
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.3)
+
+    result = await apply(env, ["interface Ethernet0/1"])
+
+    assert (result.status, result.reason, result.via) == ("failed", "nested_session", "shared"), result
+    assert env.fake.submitted[-1] == "show users | include ^\\*" and "terminal length 0" not in env.fake.submitted
+    assert not session.console_busy
+
+
+@pytest.mark.asyncio
+async def test_the_ios_tcl_shell_is_leaving_configuration_mode(config_env):
+    env = await config_env(FakeIol(setup=False, mode="privileged"))
+
+    result = await apply(env, ["interface Ethernet0/1", "tcl-mode", "no shutdown"])
+
+    assert (result.status, result.reason) == ("failed", "left_config_mode"), result
+    assert statuses(result) == ["ok", "error", "not_sent"]
+    assert env.fake.submitted[-2:] == ["end", "terminal length 24"] and env.fake.mode == "privileged"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_paging_session_check_never_types_a_paging_restore(config_env, shipped_profiles, cmd_env):
+    """With an unfiltered `show users`, 30 sessions page at the default length:
+    the run stops before turning paging off, so it never restores it."""
+    text = (cmd_env / "profiles" / "ios.yml").read_text().replace(
+        "session_check: {send: 'show users | include ^\\*'", "session_check: {send: show users"
+    )
+    (cmd_env / "profiles" / "ios.yml").write_text(text)
+    device = FakeIol(setup=False, mode="privileged")
+    device.users_rows = 30
+    env = await config_env(device)
+
+    result = await apply(env, ["interface Ethernet0/1"])
+
+    assert (result.status, result.reason) == ("failed", "unexpected_paging"), result
+    assert "terminal length 24" not in device.submitted and "terminal length 0" not in device.submitted
+    assert result.unresolved_settings == () and result.changes_sent is False
+    assert device.terminal_length == 24 and device.mode == "privileged"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_the_filtered_session_check_passes_with_many_sessions(config_env):
+    device = FakeIol(setup=False, mode="privileged")
+    device.users_rows = 30
+    env = await config_env(device)
+
+    result = await apply(env, ["interface Ethernet0/1"])
+
+    assert (result.status, result.reason) == ("applied", None), result
+    assert device.submitted[0] == "show users | include ^\\*"
+    await env.settled()
+
+
+#: Ordinary lab configuration the IOS denies must never refuse: each denied
+#: command's first word must be a prefix of its own keyword, not any word that
+#: shares its first letters (`encapsulation`, `conform-action`, `capability`,
+#: `evaluate`, `crypto keyring`).
+IOS_ORDINARY = [
+    'router ospf 1', 'network 10.0.0.0 0.0.0.255 area 0', 'passive-interface default',
+    'no passive-interface Ethernet0/0', 'redistribute connected subnets', 'area 1 stub', 'capability vrf-lite',
+    'capability opaque', 'router eigrp 10', 'network 10.0.0.0', 'router bgp 65000',
+    'neighbor 10.0.0.2 remote-as 65001', 'router rip', 'version 2', 'no auto-summary', 'interface Ethernet0/1',
+    'ip address 10.0.0.1 255.255.255.0', 'encapsulation dot1q 10', 'encapsulation ppp', 'no encapsulation ppp',
+    'encapsulation frame-relay', 'ppp authentication chap', 'switchport mode access', 'switchport access vlan 10',
+    'switchport trunk encapsulation dot1q', 'channel-group 1 mode active', 'standby 1 ip 10.0.0.254',
+    'standby 1 priority 110', 'shutdown', 'no shutdown', 'speed 100', 'duplex full', 'description uplink to R2',
+    'bandwidth 1000', 'carrier-delay msec 0', 'keepalive 10', 'clock rate 64000', 'cablelength short 133',
+    'vlan 10', 'name USERS', 'vtp mode transparent', 'spanning-tree mode rapid-pvst',
+    'spanning-tree vlan 10 priority 4096', 'ip access-list extended OUT', 'permit tcp any any eq 22',
+    'deny ip any any log', 'evaluate REFL', 'access-list 10 permit any', 'ip access-list extended IN',
+    'ip nat inside source list 10 interface Ethernet0/0 overload', 'ip nat inside', 'ip nat outside',
+    'ip dhcp pool LAN', 'network 10.0.0.0 255.255.255.0', 'default-router 10.0.0.1', 'dns-server 8.8.8.8',
+    'ip dhcp excluded-address 10.0.0.1 10.0.0.10', 'crypto isakmp policy 10', 'encryption aes',
+    'encryption aes 256', 'encr aes', 'hash sha256', 'authentication pre-share', 'group 14', 'lifetime 86400',
+    'crypto isakmp key K address 0.0.0.0', 'crypto ipsec transform-set TS esp-aes esp-sha-hmac', 'mode tunnel',
+    'crypto map CM 10 ipsec-isakmp', 'set peer 10.0.0.2', 'set transform-set TS', 'match address 101',
+    'crypto keyring isp', 'pre-shared-key address 0.0.0.0 key K', 'enrollment selfsigned',
+    'enrollment terminal', 'crypto pki trustpoint TP', 'subject-name CN=R1', 'class-map match-any VOICE',
+    'match dscp ef', 'policy-map QOS', 'class VOICE', 'priority 1000',
+    'police 8000 conform-action transmit exceed-action drop', 'conform-action transmit', 'exceed-action drop',
+    'service-policy output QOS', 'ntp server 10.0.0.9', 'logging host 10.0.0.9', 'logging buffered 16384',
+    'snmp-server community public RO', 'snmp-server location lab', 'ip route 0.0.0.0 0.0.0.0 10.0.0.254',
+    'ipv6 unicast-routing', 'mpls ip', 'ip vrf CUST', 'rd 65000:1', 'vrf definition CUST', 'address-family ipv4',
+    'track 1 ip sla 1 reachability', 'ip sla 1', 'icmp-echo 10.0.0.2',
+    'ip sla schedule 1 life forever start-time now', 'key chain K1', 'key 1', 'key-string K', 'hostname R1',
+    'cdp run', 'lldp run', 'control-plane', 'controller E1 0/0', 'clock timezone UTC 0', 'private-vlan primary',
+    'line vty 0 4', 'transport input ssh', 'login local', 'exec-timeout 0 0', 'service password-encryption',
+    'service timestamps log datetime msec', 'arp 10.0.0.9 0000.1111.2222 arpa', 'ip ftp username x',
+    'ip http server', 'default interface Ethernet0/1', 'exit',
+]
+
+#: Every short form of a denied IOS command, down to the shortest abbreviation.
+IOS_DENIED_SHORT_FORMS = [
+    'do show run', 'do-exec tclsh', 'do-ex reload', 'do-exec delete flash:x', 'no do x', 'end', 'default end',
+    'boot system flash:x', 'bo system x', 'no boot system', 'conf 0x2142', 'confi 0x2142',
+    'config-register 0x2142', 'configuration mode exclusive', 'ba', 'ban motd #x#', 'ban #', 'ban x', 'bann x',
+    'banner motd ^x^', 'ba 1000', 'macr name x', 'macro name x', 'men M title #', 'menu M command 1 x', 'c 01',
+    'ce 01', 'cer 01', 'cert ca 01', 'certificate self-signed 01', 'c self-signed 01',
+    'crypto pki import TP pem terminal', 'cry p i TP terminal', 'cry k i rsa K terminal',
+    'crypto key import rsa K pem terminal', 'crypto key generate rsa', 'crypto key generate rsa general-keys',
+    'cr k g r', 'crypto pki authenticate TP', 'crypto pki a TP', 'key config-key password-encrypt',
+    'key co password-encrypt', 'prompt R1-%p', 'prom x', 'no service prompt config', 'ser pro config',
+    'aaa new-model', 'aa new-model', 'no aaa new-model', 'aaa authentication login default group tacacs+',
+    'u admin secret 0 x', 'us ops secret 0 x', 'user ops x', 'usern x', 'username admin secret 0 Foo',
+    'username ops autocommand exit', 'no username bob', 'default username ops', 'en s 0 x', 'ena s 0 x',
+    'enable s 0 x', 'enable se 0 x', 'enable p x', 'enable pa x', 'enab s 9 $9$abc', 'ena a sha256 s x',
+    'enable secret 9 $9$x', 'enable password 7 0822', 'enable algorithm-type scrypt secret P', 'no enable secret',
+    'line con 0', 'line console 0', 'line con0', 'li c0', 'lin c 0', 'line 0', 'line 00', 'no line con 0',
+    'default line console 0', 'priv exec level 1 reload', 'privilege exec level 1 reload', 'tclsh', 'tcl x',
+    'shell processing full', 'she x', 'sh processing full', 'al exec x reload', 'ali x', 'alias exec x',
+    'kr policy-list x', 'kron x', 'ev x', 'eve manager applet x', 'event manager applet x',
+    'scripting tcl init flash:x', 'scr tcl init x', 'iox', 'io', 'no iox', 'ap appid x', 'app appid x',
+    'app-hosting appid x', 'ca profile x', 'cal x', 'call-home', 'no call-home', 'cns exec 80', 'cn x', 'ser con',
+    'service config', 'no service config', 'crypto key zeroize rsa', 'cry k z', 'archive', 'arc path x',
+    'tftp-server flash:x', 'tf x', 'description see https://x/y', 'event x tftp://10.0.0.9/x',
+]
+
+
+@pytest.mark.parametrize("line", IOS_ORDINARY)
+def test_ordinary_ios_lab_configuration_is_allowed(ios, line):
+    ok, reason = classify_config_line(ios, line)
+    assert ok, (line, reason)
+
+
+@pytest.mark.parametrize("line", IOS_DENIED_SHORT_FORMS)
+def test_every_short_form_of_a_denied_ios_command_stays_denied(ios, line):
+    assert classify_config_line(ios, line) == (False, "The console profile denies this line."), line
+
+
+#: Ordinary VyOS lab configuration that must stay allowed.
+VYOS_ORDINARY = [
+    'set interfaces ethernet eth1 address 10.0.0.1/24', "set interfaces ethernet eth1 description 'Link to R2'",
+    'set interfaces ethernet eth1 vif 10 address 10.10.0.1/24', 'set interfaces dummy dum0 address 192.0.2.1/32',
+    'set interfaces loopback lo address 192.0.2.2/32', 'set interfaces bridge br0 member interface eth2',
+    'set interfaces bridge br0 address 10.20.0.1/24', 'delete interfaces ethernet eth1 address 10.0.0.1/24',
+    'set interfaces ethernet eth1 mtu 1500', 'set protocols static route 0.0.0.0/0 next-hop 10.0.0.254',
+    'set protocols ospf area 0 network 10.0.0.0/24', 'set protocols ospf parameters router-id 1.1.1.1',
+    'set protocols ospf interface eth1 passive', 'set protocols bgp system-as 65000',
+    'set protocols bgp neighbor 10.0.0.2 remote-as 65001',
+    'set protocols bgp neighbor 10.0.0.2 address-family ipv4-unicast', 'set protocols rip network 10.0.0.0/8',
+    'set protocols rip interface eth1', 'set nat source rule 10 outbound-interface name eth0',
+    'set nat source rule 10 source address 10.0.0.0/24', 'set nat source rule 10 translation address masquerade',
+    'set nat destination rule 10 destination port 2222', 'set nat destination rule 10 inbound-interface name eth0',
+    'set nat destination rule 10 translation address 10.0.0.5', 'set firewall ipv4 name OUT rule 10 action accept',
+    'set firewall ipv4 name OUT rule 10 protocol tcp', 'set firewall ipv4 name OUT rule 10 destination port 22',
+    'set firewall ipv4 name OUT default-action drop', 'set firewall group address-group SERVERS address 10.0.0.5',
+    'set service dhcp-server shared-network-name LAN subnet 10.0.0.0/24 range 0 start 10.0.0.100',
+    'set service dhcp-server shared-network-name LAN subnet 10.0.0.0/24 default-router 10.0.0.1',
+    'set service ssh port 22', 'set service ssh listen-address 10.0.0.1', 'set service lldp interface all',
+    'set service ntp server 10.0.0.9', 'set service https listen-address 10.0.0.1',
+    'set service snmp community public authorization ro', 'set system host-name R1',
+    'set system name-server 10.0.0.9', 'set system time-zone UTC', 'set system domain-name lab.test',
+    "set system login user ops full-name 'Ops Team'", 'set system syslog host 10.0.0.9 facility all level info',
+    'set system ntp server 10.0.0.9', 'set policy route-map RM rule 10 action permit',
+    'set policy prefix-list PL rule 10 prefix 10.0.0.0/8', 'set policy prefix-list PL rule 10 action permit',
+    'set vrf name CUST table 100', 'set interfaces ethernet eth2 vrf CUST',
+    'set high-availability vrrp group LAN vrid 1', 'set high-availability vrrp group LAN interface eth1',
+    'set high-availability vrrp group LAN address 10.0.0.254/24',
+    'set high-availability vrrp group LAN priority 200',
+    'set high-availability vrrp group LAN track interface eth0', "comment interfaces ethernet eth1 'uplink'",
+    'set interfaces ethernet eth1 description "hook it up"',
+    'set system static-host-mapping host-name srv inet 10.0.0.5',
+    'set interfaces wireguard wg0 address 10.9.0.1/24', 'set interfaces ethernet eth1 speed auto',
+    'set interfaces ethernet eth1 duplex auto',
+    # Values never match a denied path (pass 4): names, descriptions, levels.
+    'set sys host-name zz', 'set policy route-map TRANSIT rule 10 action permit',
+    'set policy prefix-list transit rule 10 action permit',
+    'set protocols bgp neighbor 10.0.0.2 address-family ipv4-unicast route-map import transit',
+    'set interfaces ethernet eth1 description transit', 'set interfaces openvpn vtun0 mode site-to-site',
+    'set interfaces openvpn vtun0 remote-host 10.0.0.2', 'set interfaces openvpn vtun0 local-address 10.10.0.1',
+    'set system syslog global facility all level alert', 'set interfaces ethernet eth1 description commit',
+    'set interfaces ethernet eth1 description event', 'set interfaces ethernet eth1 description task',
+    'set interfaces ethernet eth1 description hook', 'set interfaces ethernet eth1 description scripts',
+    'set policy route-map al rule 10 action permit', 'set firewall ipv4 name ex default-action drop',
+    'set system host-name sa', 'set service snmp community sa authorization ro',
+    'set firewall group network-group sa network 10.0.0.0/8',
+    "set interfaces ethernet eth1 description 'uplink to system login host'",
+    'set interfaces ethernet eth1 description my-script', 'set policy route-map my-script rule 10 action permit',
+    'set high-availability vrrp group LAN rfc3768-compatibility',
+    'set load-balancing wan interface-health eth0 nexthop 10.0.0.1',
+    'set load-balancing wan interface-health eth0 test 10 type ping', 'set load-balancing wan interface-health eth0 test 10 target 10.0.0.1',
+    'set service snmp location lab', 'set system config-management commit-revisions 50',
+    'set system login user ops full-name Ops',
+    # Pass 5: ping health checks and the other accel-ppp servers.
+    'set high-availability vrrp group LAN health-check ping 10.0.0.1', 'set high-availability vrrp group LAN health-check interval 5',
+    'set high-availability vrrp group LAN health-check failure-count 3',
+    'set high-availability virtual-server web real-server 10.0.0.5 health-check port 80',
+    'set service l2tp-server authentication mode local', 'set service sstp-server authentication mode local',
+    'set service pptp-server authentication mode local',
+]
+
+#: VyOS expands abbreviated path words (checked on a 2026.11 rolling node with
+#: `compare`: the first three lines changed the host name, created a user and
+#: changed the vyos user's password). Every abbreviation of a denied path or
+#: keyword is refused, and every verb but `set`, `delete` and `comment`.
+VYOS_DENIED_SHORT_FORMS = [
+    'set sys login us zzu auth plaintext-password x',
+    'set system login user vyos authen plaintext-password x', 'se system host-name R1',
+    'del interfaces ethernet eth1 address', 'edit system login', 'run show version', 'rename interfaces x to y',
+    'copy interfaces x to y', 'load /config/x', 'merge /config/x', 'save', 'rollback 1', 'commit-confirm 5',
+    'commit', 'discard', 'exit', 'top', 'up', 'compare', 'show', 'loadkey x', 'set', 'delete interfaces',
+    'set system image default-boot x', 'set sy i x', 'set system im x', 'delete system con',
+    'set system console device ttyS0', 'set sy c x', 'set system task-scheduler task t executable path /bin/sh',
+    'set sy t task t', 'set system task t', 'delete system ta x', 'set service event-handler event e',
+    'set ser ev event e', 'set service e x', 'set container name c image x', 'set cont name c', 'set c x',
+    'delete container name c', 'delete co name c', 'delete system login', 'delete system lo', 'delete sys l u x',
+    'delete system login user vyos authentication', "delete system login 'user'",
+    'set system login user vyos authentication encrypted-password x',
+    'set system login user vyos auth plaintext-password x', 'set system login user ops a plaintext-password x',
+    'set system login user vyos disable', 'set system login user vyos d', 'set system login u x a otp key K',
+    'set system l u x a p y', 'set system login radius server 10.0.0.9 key K', 'set system login r server x',
+    'set system login tacacs server x', 'set system login t server x', 'set service console-server device ttyS0',
+    'set service cons x', 'set service tftp-server directory /config', 'set service tf x',
+    'set service config-sync secondary address x', 'set service conf x', 'set service https api keys id k key K',
+    'set service h a keys', 'set service https a', 'set service c x',
+    'set high-availability vrrp group G health-check script /config/x',
+    'set high-availability vrrp group G health-check scr /x',
+    'set high-availability vrrp group G transition-script master /config/x',
+    'set high-availability vrrp group G tr master /x', "set interfaces openvpn vtun9 openvpn-option 'x'",
+    "set interfaces openvpn vtun9 o 'x'", 'set load-balancing wan hook /x', 'set load-balancing wan ho /x',
+    'set service snmp script-extensions extension-name x script /x',
+    'set service pppoe-server extended-scripts on-up /x', 'set service pppoe-server ex on-up /x',
+    'set system sysctl parameter kernel.modprobe value /tmp/x', 'set system sysc parameter x',
+    'set service salt-minion master x', 'set service sa master x',
+    'set system config-management commit-archive location x', 'set system config-management commit-a location x',
+    'set service ids ddos-protection alert-script /x', 'set service ids ddos-protection al /x',
+    'set x y-script /z', 'set service monitoring telegraf influxdb url "http://10.0.0.9"', 'set a b #c',
+    # Pass 4: programs run as root through a test script, at its last word.
+    'set load-balancing wan interface-health eth0 test 10 te /sbin/reboot',
+    'set load-balancing wan interface-health eth0 test 10 test-script /sbin/reboot',
+    'set load-balancing wan interface-health eth0 test 10 test-s /sbin/reboot',
+    'set lo w i eth0 te 10 te /sbin/reboot', 'set load-balancing wan h /x',
+    # Abbreviations of every anchored path.
+    'set int o vtun0 openvpn-o x', 'set i openvpn vtun0 o x', 'set h v g x tr master /x', 'set h v sync-group x h s x',
+    'set high-availability vrrp g LAN health-check script /x', 'set h vi x r y h s x', 'set high-availability virtual-server s real-server r health-check script /x',
+    'set ser pppoe-server ext on-up /x', 'set service ipoe-server ex on-up /x', 'set ser snmp sc extension-name x',
+    'set sys sysc parameter x', 'set system sys x', 'set ser sa master x', 'set service s x',
+    'set system config-m commit-a location x', 'set sy co c x', 'set ser i d a /x', 'delete service event-handler event e',
+    'del service event-handler x', 'delete ser e event e',
+    # Pass 4: a quoted chunk must not complete a denied path.
+    "set system 'login user vyos authentication plaintext-password x'",
+    'set system login user vyos "authentication plaintext-password x"',
+    'set system "task-scheduler task t executable path /sbin/reboot"',
+    "set 'system login user vyos auth plaintext-password x'",
+    # Pass 4: the console user must not be demoted.
+    'set system login user vyos operator-group g', 'set system login user vyos level operator',
+    'set system login user vyos o g', 'set system login user vyos l operator', 'set s l u vyos le operator',
+    # Pass 5: script leaves only, by any prefix; the other accel-ppp servers.
+    'set high-availability vrrp group LAN health-check script /x', 'set high-availability vrrp group LAN he sc /x',
+    'set high-availability vrrp group LAN he s /x', 'set high-availability vrrp sync-group S health-check sc /x',
+    'set high-availability virtual-server web real-server 10.0.0.5 health-check script /x',
+    'set h vi web r 10.0.0.5 he s /x', 'set high-availability vrrp group LAN transition-script master /x',
+    'set service l2tp-server ext on-up /bin/true', 'set service sstp-server ext on-up /bin/true',
+    'set service pptp-server ext on-up /bin/true',
+]
+
+
+@pytest.mark.parametrize("line", VYOS_ORDINARY)
+def test_ordinary_vyos_lab_configuration_is_allowed(vyos, line):
+    ok, reason = classify_config_line(vyos, line)
+    assert ok, (line, reason)
+
+
+@pytest.mark.parametrize("line", VYOS_DENIED_SHORT_FORMS)
+def test_every_abbreviation_of_a_denied_vyos_path_is_refused(vyos, line):
+    assert classify_config_line(vyos, line)[0] is False, line
+
+
+def test_vyos_host_name_lines_are_tracked_abbreviated_too():
+    assert lcc._hostname_set_by("set system host-name R2") == {"R2"}
+    assert lcc._hostname_set_by("set system host R2") == {"R2"}
+    assert lcc._hostname_set_by("set system name-server 10.0.0.9") == set()
+
+
+@pytest.mark.asyncio
+async def test_a_real_vyos_console_with_bracketed_paste_and_erase_sequences(config_env):
+    device = FakeVyos(banner=True, host="vyos", escapes=True)
+    env = await config_env(device, template="vyos", node_type="qemu")
+
+    result = await apply(env, ["set interfaces ethernet eth1 address 10.0.0.1/24"], save=True)
+
+    assert (result.status, result.reason, result.prompt) == ("applied", None, "vyos@vyos:~$"), result
+    assert (result.committed, result.saved) == (True, True)
+    assert device.submitted[1:3] == ["tty", "set terminal length 0"]
+    assert device.submitted[-3:] == ["save", "exit", "set terminal length 24"]
     await env.settled()

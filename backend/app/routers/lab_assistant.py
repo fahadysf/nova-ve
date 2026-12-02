@@ -54,6 +54,8 @@ class ApplyRequest(BaseModel):
 
     confirm: bool = False
     revision: int | None = Field(default=None, ge=0)
+    # The plan's ``binding_version`` the user approved: "Check again" may re-bind a plan without a new revision.
+    binding_version: int | None = Field(default=None, ge=1)
 
 
 def _credential(request: Request) -> Any:
@@ -207,11 +209,12 @@ async def apply_plan(
 ):
     """Applies the stored plan once, exactly as reviewed. The body is empty: the content comes from the plan. A build creates the lab through the same operation as `POST /api/labs/build?mode=apply`, nodes stopped; a layout moves existing objects through the same operation as `PUT /api/labs/{lab}/layout`, with the reviewed revision as `If-Match`, so a concurrent edit refuses it (`plan_stale`); an edit sends the stored batch through the same operation as `POST /api/labs/{lab}/edits?mode=apply`, bound to the reviewed lab and revision and keyed by the plan. A repeated call returns the stored outcome. An edit that failed without saving, or ended without an answer (`apply_uncertain`), stays confirmable.
 
-Review-mode plans (#562) start, stop or wipe nodes, set a link endpoint, or remove a node, as the signed-in user, once: a second call while one runs answers `busy`. A plan that removes a node or wipes nodes needs the body `{"confirm": true}` (otherwise `confirm_required`). An optional `revision` names the lab revision of the review being approved; when the plan was checked again since (another revision), the call answers `plan_changed` and applies nothing. A plan whose lab or nodes changed since the review answers `plan_stale` and changes nothing; check it again, then approve again."""
+Review-mode plans (#562) start, stop or wipe nodes, set a link endpoint, or remove a node, as the signed-in user, once: a second call while one runs answers `busy`. A plan that removes a node or wipes nodes needs the body `{"confirm": true}` (otherwise `confirm_required`). An optional `revision` names the lab revision of the review being approved, and `binding_version` the plan's `binding_version` it showed; when the plan was checked again since (another revision or binding), the call answers `plan_changed` and applies nothing. A plan whose lab or nodes changed since the review answers `plan_stale` and changes nothing; check it again, then approve again."""
     try:
         status, payload = await lab_assistant.apply_plan(
             current_user, plan_id, request=request, db=db, confirm=bool(body and body.confirm),
             revision=body.revision if body is not None else None,
+            binding_version=body.binding_version if body is not None else None,
         )
     except AssistantRefusal as exc:
         return _refusal(exc)

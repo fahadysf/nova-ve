@@ -131,7 +131,7 @@ class _Console:
                         line, self.typed = self.typed, ""
                         silent = self.mode in self.SILENT_MODES
                         (self.secrets if silent else self.submitted).append(line)
-                        await send("\r\n")
+                        await send(self.newline())
                         if not silent and line in self.pause:
                             # A slow command runs on its own, so its abort key is read meanwhile.
                             self.running = asyncio.create_task(self.answer(line, send))
@@ -192,6 +192,10 @@ class _Console:
 
     async def on_connect(self, send) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
+
+    def newline(self) -> str:
+        """What the console prints when Enter submits a line."""
+        return "\r\n"
 
     async def key(self, char, send) -> bool:
         """A key a single-key question takes on its own; ``True`` when used."""
@@ -254,6 +258,8 @@ class FakeIol(_Console):
         self.confirming = ""
         self.hostname = "Router"
         self.rsa_keys = 0
+        self.users_rows = 1  # vty sessions `show users` lists besides the current one
+        self.users_line = "con"  # `show users`: the current session's line (`vty` inside a nested session)
         self.saved: list[str] | None = None
         # A real IOL prints nothing for ^C at an idle prompt.
         self.silent_interrupt = silent_interrupt
@@ -267,7 +273,7 @@ class FakeIol(_Console):
         return {
             "exec": "Router>", "privileged": "Router#", "enable_password": "Password: ", "config": "Router(config)#",
             "config-if": "Router(config-if)#", "dhcp-config": "Router(dhcp-config)#",
-            "odd": "Router(odd/mode)#", "confirm": "This removes all username related configuration. [confirm]",
+            "odd": "Router(odd/mode)#", "tcl": "Router(tcl)#", "confirm": "This removes all username related configuration. [confirm]",
             "yesno": "% Do you really want to replace them? [yes/no]: ",
             "remote_user": "Username: ", "remote_password": "Password: ", "remote_exec": "R2>",
             "remote_enable": "Password: ",
@@ -290,7 +296,15 @@ class FakeIol(_Console):
         else:
             await send("^C\r\n" + self.prompt())
 
+    async def _leave_pager(self, send) -> None:
+        """Any key at ``--More--`` ends the listing at the privileged prompt."""
+        self.mode = "privileged"
+        await send("\r\n" + self.prompt())
+
     async def key(self, char, send) -> bool:
+        if self.mode == "pager":
+            await self._leave_pager(send)
+            return True
         if self.mode != "confirm":
             return False
         self.mode = "config"
@@ -300,6 +314,9 @@ class FakeIol(_Console):
         return True
 
     async def abort(self, send) -> None:
+        if self.mode == "pager":
+            await self._leave_pager(send)
+            return
         if self.mode == "confirm":
             self.mode = "config"
             await send("\r\n" + self.prompt())
@@ -307,6 +324,9 @@ class FakeIol(_Console):
     async def redisplay(self, send) -> None:
         # An ended session (the banner state) has no line to redraw: IOS stays silent.
         if self.mode == "banner":
+            return
+        if self.mode == "pager":
+            await self._leave_pager(send)
             return
         await super().redisplay(send)
 
@@ -351,7 +371,7 @@ class FakeIol(_Console):
                     self.rsa_keys += 1
             await send(self.prompt())
             return
-        if mode in ("config", "config-if", "dhcp-config", "odd"):
+        if mode in ("config", "config-if", "dhcp-config", "odd", "tcl"):
             await self.paused(line)
             if line == "end":
                 self.mode = "privileged"
@@ -372,6 +392,8 @@ class FakeIol(_Console):
                     self.mode = "dhcp-config"
                 elif line == "odd-mode":
                     self.mode = "odd"
+                elif line == "tcl-mode":
+                    self.mode = "tcl"
                 elif line.startswith("crypto key generate rsa"):
                     if self.rsa_keys:
                         self.config_lines.pop()
@@ -402,6 +424,21 @@ class FakeIol(_Console):
         elif line == "configure terminal" and mode == "privileged":
             self.mode = "config"
             await send("Enter configuration commands, one per line.  End with CNTL/Z.\r\n")
+        elif line in ("show users", "show users | include ^\\*") and mode == "privileged":
+            current = "*  0 con 0" if self.users_line == "con" else "*  2 vty 0     admin"
+            rows = [
+                "    Line       User       Host(s)              Idle       Location",
+                f"{current:<25}  idle                 00:00:00",
+                *(f"  {3 + n:>2} vty {1 + n:<3}  ops        idle                 00:01:00 10.0.0.9"
+                  for n in range(self.users_rows)),
+                "",
+                "  Interface    User               Mode         Idle     Peer Address",
+            ]
+            if line != "show users":
+                rows = [row for row in rows if row.startswith("*")]  # `| include ^\*`
+            if not await self.emit(send, rows):
+                self.mode = "pager"
+                return
         elif line == "write memory" and mode == "privileged":
             self.saved = list(self.config_lines)
             await send("Building configuration...\r\n[OK]\r\n")
@@ -440,8 +477,13 @@ class FakeVyos(_Console):
 
     SILENT_MODES = frozenset({"password"})
 
-    def __init__(self, *, banner: bool = True, username: str = "vyos", password: str = "vyos") -> None:
+    def __init__(self, *, banner: bool = True, username: str = "vyos", password: str = "vyos",
+                 host: str = "R1", escapes: bool = False) -> None:
         super().__init__()
+        self.host = host
+        # As a real VyOS 2026.11 console: bracketed-paste switches around each
+        # prompt (ESC[?2004h, ESC[?2004l on Enter) and ESC[m / ESC[K in output.
+        self.escapes = escapes
         self.banner = banner
         self.username = username
         self.password = password
@@ -453,11 +495,21 @@ class FakeVyos(_Console):
         self.saved: list[str] | None = None
         self.commit_fails = False
         self.save_fails = False
+        self.tty = "/dev/ttyS0"  # `tty`: a pseudo-terminal inside an SSH session
 
     def prompt(self) -> str:
-        return {
-            "login": "vyos login: ", "password": "Password: ", "op": "vyos@R1:~$ ", "config": "vyos@R1# ",
+        text = {
+            "login": "vyos login: ", "password": "Password: ", "op": f"vyos@{self.host}:~$ ",
+            "config": f"vyos@{self.host}# ",
         }[self.mode]
+        return "\x1b[?2004h" + text if self.escapes and self.mode in ("op", "config") else text
+
+    def newline(self) -> str:
+        return "\x1b[?2004l\r\n" if self.escapes and self.mode in ("op", "config") else "\r\n"
+
+    def _end(self) -> str:
+        """The end of an output line: erase-to-end and attribute reset on a real console."""
+        return "\x1b[K\x1b[m\r\n" if self.escapes else "\r\n"
 
     async def on_connect(self, send) -> None:
         if self.banner:
@@ -491,7 +543,9 @@ class FakeVyos(_Console):
             pass
         elif line == "configure":
             self.mode = "config"
-            await send("[edit]\r\n")
+            await send("[edit]" + self._end())
+        elif line == "tty":
+            await send(self.tty + self._end())
         elif line.startswith("set terminal length "):
             self.terminal_length = int(line.rsplit(" ", 1)[1])
         elif line == "show vrrp":
@@ -547,4 +601,4 @@ class FakeVyos(_Console):
                 return
         else:
             await send(f"\r\n  Invalid command: [{word}]\r\n\r\n")
-        await send("[edit]\r\n" + self.prompt())
+        await send("[edit]" + self._end() + self.prompt())

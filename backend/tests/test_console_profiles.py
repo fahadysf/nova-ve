@@ -945,7 +945,7 @@ def test_shipped_configuration_rules(ios, vyos):
 @pytest.mark.parametrize("prompt", [
     "R1(config)#", "R1(config-if)#", "R1(config-router)#", "R1(dhcp-config)#", "R1(ca-trustpoint)#",
     "R1(cfg-crypto-trans)#", "R1(conf-isa-prof)#", "R1(conf-isa-pol)#", "R1(conf-keyring)#", "R1(ipsec-profile)#",
-    "R1(tcl)#", "R1(config-ext-nacl)# ",
+    "R1(config-ext-nacl)# ",
 ])
 def test_every_ios_configuration_sub_mode_prompt_is_configuration_mode(ios, prompt):
     import re
@@ -954,7 +954,7 @@ def test_every_ios_configuration_sub_mode_prompt_is_configuration_mode(ios, prom
     assert not re.fullmatch(ios.prompt, prompt)
 
 
-@pytest.mark.parametrize("line", ["R1#", "R1>", "R1(config)>", "R1()#", "R1(config)# show", "Username: "])
+@pytest.mark.parametrize("line", ["R1#", "R1>", "R1(config)>", "R1()#", "R1(config)# show", "Username: ", "R1(tcl)#"])
 def test_other_ios_lines_are_not_configuration_mode(ios, line):
     import re
 
@@ -1022,6 +1022,15 @@ def test_revision_tracks_configuration_rules(ios):
         (_mutated(config__max_lines=0), "between 1 and 50"),
         (_mutated(config__max_line_chars=257), "between 16 and 256"),
         (_mutated(config__max_lines=True), "must be an integer"),
+        (_mutated(config__session_check={"send": "show users"}), "is missing pass"),
+        (_mutated(config__deny_paths=["set System login"]), "lowercase keywords"),
+        (_mutated(config__deny_paths=["set a||b"]), "lowercase keywords"),
+        (_mutated(config__deny_paths=[" ".join(["a"] * 17)]), "1 to 16 words"),
+        (_mutated(config__deny_paths=["x"] * 65), "between 0 and 64"),
+        (_mutated(config__deny_words=["script"]), "unknown key 'deny_words'"),
+        (_mutated(config__session_check={"send": "show users", "pass": "(a+)+"}), "must not nest"),
+        (_mutated(config__session_check={"send": "show {{x}}", "pass": "x"}), "placeholders"),
+        (_mutated(config__session_check={"send": "show users", "pass": "x", "when": "y"}), "unknown key 'when'"),
         (_mutated(flows__config_enter=["configure terminal"]), "config_enter must end with a step that expects config"),
         (_mutated(flows__config_enter=[]), "needs flows.config_enter"),
         (_mutated(flows__config_exit=[{"send": "end", "expect": "config"}]), "config_exit must end"),
