@@ -21,7 +21,8 @@
     stale: 'Stale',
     awaiting_approval: 'Awaiting your approval',
     discarded: 'Discarded',
-    expired: 'Expired'
+    expired: 'Expired',
+    unknown: 'Outcome unknown'
   };
 
   function show(value: unknown): string {

@@ -70,6 +70,8 @@ export type AssistantStatus = {
   target: AssistantTarget | null;
   /** Absent on a server without tool calling. */
   tools?: AssistantToolsStatus;
+  /** Autonomous mode (#563): the caller's live session, wherever it is, so its banner and Stop are always shown. */
+  autonomy_grant?: AutonomyGrant | null;
 };
 
 export type AssistantDesignError = { loc?: (string | number)[]; message: string };
@@ -680,7 +682,7 @@ export type AutonomySummaryPlan = {
   kind: string;
   summary: string;
   applied_by: 'autonomy' | 'user' | null;
-  outcome: 'applied' | 'applying' | 'failed' | 'stale' | 'awaiting_approval' | 'discarded' | 'expired';
+  outcome: 'applied' | 'applying' | 'failed' | 'stale' | 'awaiting_approval' | 'discarded' | 'expired' | 'unknown';
   reason: string | null;
   at: number | string | null;
 };

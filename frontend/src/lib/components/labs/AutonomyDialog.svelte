@@ -121,18 +121,21 @@
       </p>
       <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <label class="block text-[11px] text-gray-300" for="autonomy-minutes">
-          Duration (minutes, 1–{caps.max_minutes})
+          <span class="block">Duration</span>
+          <span class="block whitespace-nowrap text-gray-400" data-testid="autonomy-minutes-limits">1–{caps.max_minutes} minutes</span>
           <input id="autonomy-minutes" type="number" min="1" max={caps.max_minutes} step="1" bind:value={minutes}
             aria-invalid={!minutesOk} class={`${inputClass} ${minutesOk ? 'border-gray-700' : 'border-red-500/60'}`} data-testid="autonomy-minutes" />
         </label>
         <label class="block text-[11px] text-gray-300" for="autonomy-plans">
-          Maximum changes (1–{caps.max_plans})
+          <span class="block">Maximum changes</span>
+          <span class="block whitespace-nowrap text-gray-400" data-testid="autonomy-plans-limits">1–{caps.max_plans}</span>
           <input id="autonomy-plans" type="number" min="1" max={caps.max_plans} step="1" bind:value={maxPlans}
             aria-invalid={!plansOk} class={`${inputClass} ${plansOk ? 'border-gray-700' : 'border-red-500/60'}`} data-testid="autonomy-plans" />
         </label>
         {#if caps.console_config}
           <label class="block text-[11px] text-gray-300" for="autonomy-lines">
-            Maximum lines (0–{caps.max_config_lines})
+            <span class="block">Maximum lines</span>
+            <span class="block whitespace-nowrap text-gray-400" data-testid="autonomy-lines-limits">0–{caps.max_config_lines}</span>
             <input id="autonomy-lines" type="number" min="0" max={caps.max_config_lines} step="1" bind:value={maxLines}
               aria-invalid={!linesOk} class={`${inputClass} ${linesOk ? 'border-gray-700' : 'border-red-500/60'}`} data-testid="autonomy-lines" />
           </label>

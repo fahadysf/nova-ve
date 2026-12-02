@@ -217,9 +217,36 @@
     }
   }
 
+  /**
+   * The user's live session as the status reports it (#563): its banner and Stop are shown whatever this
+   * panel holds, also in another tab or after a reload. A session for this lab brings its conversation back
+   * when the page has none.
+   */
+  function adoptOwnGrant(own: AutonomyGrant | null) {
+    if (!own || own.state !== 'active' || (grantLive && grant?.id === own.id)) return;
+    adoptGrant(own);
+    const forThisLab = !!labId && own.lab.path.replace(/^\/+/, '') === labId.replace(/^\/+/, '');
+    if (forThisLab && !readStoredConversation(window.sessionStorage, labId)) {
+      storeConversation(window.sessionStorage, labId, own.conversation_id);
+    }
+  }
+
+  /** Read the open summary again (a plan changed, or the session ended), without a loading state. */
+  async function refreshSummary() {
+    const id = grant?.id ?? lastGrantId;
+    if (!summaryOpen || !id || summaryLoading) return;
+    try {
+      const loaded = await loadAutonomySummary(id);
+      if (!destroyed && summaryOpen) summary = loaded;
+    } catch {
+      // The open summary keeps what it showed; "Changes so far" loads it again.
+    }
+  }
+
   function endAutonomy() {
     grantEnded = true;
     stopGrantSync();
+    void refreshSummary();
     if (mode === 'autonomous') mode = fallbackMode();
   }
 
@@ -364,6 +391,7 @@
       status = await loadLabAssistantStatus(labId);
       usage = status.usage;
       statusError = '';
+      adoptOwnGrant(status.autonomy_grant ?? null);
     } catch (failure) {
       if (destroyed) return;
       statusError = messageOf(failure, 'Could not reach the lab assistant.');
@@ -408,7 +436,9 @@
     messages = data.messages;
     usage = data.usage ?? usage;
     for (const entry of data.plans ?? []) keepReviewPlan(entry);
-    if (data.autonomy) adoptGrant(data.autonomy);
+    // An ended session of this conversation never hides another live one (its banner holds the Stop).
+    const otherLive = grantLive && !!grant && grant.id !== data.autonomy?.id;
+    if (data.autonomy && !(otherLive && data.autonomy.state !== 'active')) adoptGrant(data.autonomy);
     if (data.plan && (!plan || plan.id !== data.plan.id || plan.status !== data.plan.status)) {
       adoptPlan(data.plan);
     } else if (!data.plan && plan && plan.status === 'proposed') {
@@ -445,6 +475,7 @@
       mode = usableMode(data.mode, modesFor(status));
       if (mode === 'autonomous') {
         if (data.autonomy?.state === 'active') grantEnded = false;
+        else if (grantLive && grant && grant.conversation_id !== data.id) mode = fallbackMode();
         else {
           // No live grant (ended, or lost with a restart): show it and fall back to Review.
           if (!data.autonomy) grant = null;
@@ -506,6 +537,7 @@
           adoptPlan(stored as AssistantPlan);
           void focusPlan();
         }
+        void refreshSummary();
         break;
       }
       case 'design_error': {
@@ -807,6 +839,8 @@
   }
 
   function startOver() {
+    // A live Autonomous session belongs to this conversation: leaving it would hide its banner and Stop.
+    if (grantLive) return;
     conversation = null;
     mode = 'observe';
     grant = null;
@@ -956,9 +990,15 @@
       data-testid="assistant-log"
     >
       {#if !messages.length}
-        <p class="text-xs text-gray-400" data-testid="assistant-intro">
-          Describe the lab you need. The assistant proposes a design; you review every node, network and link before anything is created.
-        </p>
+        {#if mode === 'autonomous' && grantLive}
+          <p class="text-xs text-gray-400" data-testid="assistant-intro">
+            Ask for changes to this lab. In Autonomous mode they are applied without asking, within this session's time and change limits. Removing or wiping nodes, external networks, new labs and console configuration still wait for your confirmation.
+          </p>
+        {:else}
+          <p class="text-xs text-gray-400" data-testid="assistant-intro">
+            Describe the lab you need. The assistant proposes a design; you review every node, network and link before anything is created.
+          </p>
+        {/if}
       {/if}
       {#each messages as message, index (message.id)}
         <div class={`flex flex-col ${message.role === 'user' ? 'items-end' : 'items-start'}`} data-testid="assistant-message" data-role={message.role}>
@@ -1147,7 +1187,9 @@
         bind:value={draft}
         rows="3"
         maxlength={status.limits.max_request_chars}
-        placeholder={status.can_send || running ? 'Describe the lab you need…' : describeBlockedReason(status.blocked_reason)}
+        placeholder={status.can_send || running
+          ? (mode === 'autonomous' && grantLive ? 'Ask for a change to this lab…' : 'Describe the lab you need…')
+          : describeBlockedReason(status.blocked_reason)}
         disabled={!status.can_send && !running}
         class="w-full resize-none rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5 text-xs text-gray-100 outline-none focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
         data-testid="assistant-input"
@@ -1156,7 +1198,11 @@
         <span class="text-[10px] text-gray-500" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
         <div class="flex gap-2">
           {#if conversation && !running && !applied}
-            <button type="button" class={buttonClass} on:click={startOver} data-testid="assistant-new">New conversation</button>
+            {#if grantLive}
+              <span class="self-center text-[10px] text-amber-200" id="assistant-new-blocked" data-testid="assistant-new-blocked">Stop Autonomous mode first</span>
+            {/if}
+            <button type="button" class={buttonClass} on:click={startOver} disabled={grantLive}
+              aria-describedby={grantLive ? 'assistant-new-blocked' : undefined} data-testid="assistant-new">New conversation</button>
           {/if}
           {#if running}
             <button type="button" class="inline-flex items-center gap-1.5 rounded-md border border-red-500/60 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-100 hover:bg-red-500/25 disabled:opacity-40"

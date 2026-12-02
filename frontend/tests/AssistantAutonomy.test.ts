@@ -26,7 +26,7 @@ import {
   conversationStorageKey, describeAutonomyReason, isAutonomyHaltReason, stepFromEvent, type AssistantEventHandlers
 } from '$lib/services/labAssistant';
 import {
-  GRANT_ID, LAB, REVIEW_PLAN_ID, autonomyStatus, autonomySummary, grant, nodeRemovePlan, reviewEditPlan, status, turn
+  CONVERSATION_ID, GRANT_ID, LAB, REVIEW_PLAN_ID, autonomyStatus, autonomySummary, grant, nodeRemovePlan, reviewEditPlan, status, turn
 } from './labAssistantFixtures';
 
 const loadLabAssistantStatus = vi.fn();
@@ -483,5 +483,145 @@ describe('Autonomous shapes from the server (#563 backend)', () => {
     const applied = { ...reviewEditPlan(), review: false, status: 'applied', applied_by: 'autonomy' };
     await act(() => stream!.onEvent({ id: 6, event: 'plan', data: { plan: applied } }));
     expect(onPlan).not.toHaveBeenCalledWith(expect.objectContaining({ id: applied.id }));
+  });
+});
+
+describe('Autonomous critic round 1', () => {
+  function liveStatus(own = grant()) {
+    return { ...autonomyStatus(), autonomy_grant: own };
+  }
+
+  function conversationWith(autonomy: unknown) {
+    return {
+      id: CONVERSATION_ID, target: { kind: 'none' }, messages: [], plan: null, mode: 'autonomous', autonomy,
+      active_turn_id: null, turns_used: 0, max_turns: 20,
+      usage: { limit: 1, used: 0, reserved: 0, remaining: 1, unlimited: false }, limits: status().limits
+    };
+  }
+
+  it('keeps New conversation unavailable while a session is live, and says why', async () => {
+    renderPanel();
+    await turnOn();
+    const button = screen.getByTestId('assistant-new');
+    expect(button).toBeDisabled();
+    expect(screen.getByTestId('assistant-new-blocked')).toHaveTextContent('Stop Autonomous mode first');
+    expect(button).toHaveAttribute('aria-describedby', 'assistant-new-blocked');
+    await fireEvent.click(button);
+    expect(screen.getByTestId('autonomy-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('autonomy-stop')).toBeVisible();
+    await fireEvent.click(screen.getByTestId('autonomy-stop'));
+    await screen.findByTestId('autonomy-ended');
+    expect(screen.getByTestId('assistant-new')).not.toBeDisabled();
+    expect(screen.queryByTestId('assistant-new-blocked')).toBeNull();
+  });
+
+  it('shows the banner and Stop for the live session status reports, with nothing stored in this tab', async () => {
+    loadLabAssistantStatus.mockResolvedValue(liveStatus());
+    loadAssistantConversation.mockResolvedValue(conversationWith(grant()));
+    renderPanel();
+    expect(await screen.findByTestId('autonomy-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('autonomy-stop')).toBeVisible();
+    // A session for this lab brings its conversation back.
+    await waitFor(() => expect(loadAssistantConversation).toHaveBeenCalledWith(CONVERSATION_ID, expect.anything()));
+    expect(window.sessionStorage.getItem(conversationStorageKey(LAB))).toBe(CONVERSATION_ID);
+    await fireEvent.click(screen.getByTestId('autonomy-stop'));
+    await waitFor(() => expect(stopAutonomy).toHaveBeenCalledWith(GRANT_ID));
+  });
+
+  it('shows Stop for a live session of another lab without taking over this lab’s conversation', async () => {
+    loadLabAssistantStatus.mockResolvedValue(liveStatus(grant({ lab: { path: '/team/other.json', lab_id: 'x' } })));
+    renderPanel();
+    expect(await screen.findByTestId('autonomy-stop')).toBeVisible();
+    expect(loadAssistantConversation).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(conversationStorageKey(LAB))).toBeNull();
+  });
+
+  it('does not let an ended session of the restored conversation hide another live one', async () => {
+    loadLabAssistantStatus.mockResolvedValue(liveStatus(grant({ id: 'e'.repeat(32), conversation_id: 'd'.repeat(32) })));
+    window.sessionStorage.setItem(conversationStorageKey(LAB), CONVERSATION_ID);
+    loadAssistantConversation.mockResolvedValue(conversationWith(grant({ state: 'expired', end_reason: 'expired' })));
+    renderPanel();
+    await waitFor(() => expect(loadAssistantConversation).toHaveBeenCalled());
+    expect(await screen.findByTestId('autonomy-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('autonomy-ended')).toBeNull();
+  });
+
+  it('uses Autonomous words for the empty conversation and the input', async () => {
+    renderPanel();
+    await screen.findByTestId('assistant-provider');
+    expect(screen.getByTestId('assistant-intro')).toHaveTextContent('you review every node');
+    await turnOn();
+    const intro = screen.getByTestId('assistant-intro');
+    expect(intro).toHaveTextContent('applied without asking');
+    expect(intro).toHaveTextContent('still wait for your confirmation');
+    expect(intro).not.toHaveTextContent('before anything is created');
+    expect(screen.getByTestId('assistant-input')).toHaveAttribute('placeholder', 'Ask for a change to this lab…');
+  });
+
+  it('refreshes an open summary on each plan event and when the session ends', async () => {
+    let stream: AssistantEventHandlers | null = null;
+    subscribeAssistantTurn.mockImplementation((_id: string, handlers: AssistantEventHandlers) => {
+      stream = handlers;
+      return () => {};
+    });
+    renderPanel();
+    await turnOn();
+    await fireEvent.click(screen.getByTestId('autonomy-summary-open'));
+    await screen.findByTestId('autonomy-summary-counts');
+    expect(loadAutonomySummary).toHaveBeenCalledTimes(1);
+    await fireEvent.input(screen.getByTestId('assistant-input'), { target: { value: 'go' } });
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(stream).not.toBeNull());
+    loadAutonomySummary.mockResolvedValue(autonomySummary({ counts: { plans_applied: 3, lines_used: 0, fallbacks: 1 } }));
+    await act(() => stream!.onEvent({ id: 7, event: 'plan', data: { plan: { ...reviewEditPlan(), status: 'applied', applied_by: 'autonomy' } } }));
+    await waitFor(() => expect(screen.getByTestId('autonomy-summary-counts')).toHaveTextContent('3 applied'));
+    loadAutonomySummary.mockResolvedValue(autonomySummary({ counts: { plans_applied: 4, lines_used: 0, fallbacks: 1 } }));
+    stopAutonomy.mockResolvedValue(grant({ state: 'stopped', end_reason: 'stopped' }));
+    await fireEvent.click(screen.getByTestId('autonomy-stop'));
+    await waitFor(() => expect(screen.getByTestId('autonomy-summary-counts')).toHaveTextContent('4 applied'));
+  });
+
+  it('gives Stop a proper touch target', () => {
+    render(AutonomyBanner, { props: { grant: grant() } });
+    const stop = screen.getByTestId('autonomy-stop');
+    expect(stop.className).toContain('min-h-8');
+    expect(stop.className).toContain('px-4');
+    expect(stop.className).toContain('text-red-100');
+  });
+
+  it('keeps each field’s limits on one line in the opt-in dialog', async () => {
+    renderPanel();
+    await openDialog();
+    for (const id of ['autonomy-minutes-limits', 'autonomy-plans-limits']) {
+      expect(screen.getByTestId(id).className).toContain('whitespace-nowrap');
+    }
+    expect(screen.getByTestId('autonomy-minutes-limits')).toHaveTextContent('1–30 minutes');
+    expect(screen.getByLabelText(/Duration/)).toBe(screen.getByTestId('autonomy-minutes'));
+  });
+
+  it('reports an apply that ended without an answer as unknown', () => {
+    render(AutonomySummaryPanel, { props: { summary: autonomySummary({ plans: [
+      { plan_id: 'p9', kind: 'edit', summary: 'R1 ram', applied_by: 'autonomy', outcome: 'unknown', reason: null, at: 1 }
+    ] }) } });
+    expect(screen.getByTestId('autonomy-summary-plans')).toHaveTextContent('Outcome unknown');
+  });
+
+  it('shows why a card waits under its step in the timeline', () => {
+    const card = { ...nodeRemovePlan(), autonomy_reason: 'node_removal' };
+    const step = { id: 's1', tool: 'remove_node', label: 'Remove R2: awaiting approval', status: 'ok' as const,
+      summary: 'Waiting for your approval (node removal)', plan_id: card.id, plan_kind: 'node_remove' as const };
+    render(AssistantActivity, { props: { steps: [step], plans: { [card.id]: card as never } } });
+    expect(screen.getByTestId('approval-autonomy-reason')).toHaveTextContent('Needs your confirmation: removes a node');
+    expect(screen.queryByTestId('assistant-step-auto')).toBeNull();
+  });
+
+  it('shows the applied chip once and the card line, with no duplicate subtitle from the server', () => {
+    const applied = { ...reviewEditPlan(), status: 'applied', applied_by: 'autonomy', result: { message: 'ok' } };
+    const step = { id: 's1', tool: 'update_node', label: 'Change R1: applied', status: 'ok' as const,
+      summary: 'R1 ram 128->2048', plan_id: applied.id, plan_kind: 'edit' as const, applied_by: 'autonomy' as const };
+    const view = render(AssistantActivity, { props: { steps: [step], plans: { [applied.id]: applied as never } } });
+    expect(screen.getAllByTestId('assistant-step-auto')).toHaveLength(1);
+    expect(screen.getAllByTestId('approval-auto-badge')).toHaveLength(1);
+    expect(view.container.textContent?.match(/Applied automatically/gi)?.length).toBe(2);
   });
 });

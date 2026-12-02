@@ -85,7 +85,7 @@
       <button type="button" class={linkClass} on:click={onSummary} data-testid="autonomy-summary-open">Changes so far</button>
       <button
         type="button"
-        class="rounded-md border border-red-500/70 bg-red-500/20 px-2.5 py-0.5 text-[11px] font-medium text-red-100 hover:bg-red-500/30 disabled:opacity-50 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+        class="inline-flex min-h-8 items-center rounded-md border border-red-500/70 bg-red-500/20 px-4 py-1.5 text-xs font-medium text-red-100 hover:bg-red-500/30 disabled:opacity-50 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
         aria-label="Stop Autonomous mode"
         disabled={stopping}
         on:click={onStop}
