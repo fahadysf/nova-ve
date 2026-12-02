@@ -285,6 +285,8 @@ async def test_an_export_longer_than_max_chars_is_truncated_and_fails(config_env
 
     assert (result.status, result.reason, result.truncated) == ("failed", "export_truncated", True)
     assert len(result.export_text) == 1024
+    # Nothing runs after an export the snapshot cannot hold: no checkpoint file is written.
+    assert not any(line.startswith("copy") for line in device.submitted) and device.files == {}
     await env.settled()
 
 
