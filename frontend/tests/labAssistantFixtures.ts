@@ -18,6 +18,8 @@ import type {
   AssistantLifecyclePlan,
   AssistantLinkPlan,
   AssistantConsoleConfigPlan,
+  AssistantConsoleRestorePlan,
+  AutonomySummaryNode,
   AssistantNodeRemovePlan,
   AssistantPlan,
   AssistantTasksPlan,
@@ -573,4 +575,56 @@ export function tasksPlan(overrides: Partial<AssistantTasksPlan> = {}): Assistan
     },
     ...overrides
   } as AssistantTasksPlan;
+}
+
+export const RESTORE_PLAN_ID = '5e'.repeat(16);
+export const CHECKPOINT_FILE = 'nova-0123456789ab.cfg';
+
+/** One node of an Autonomous summary (#563): R1, snapshot taken with a checkpoint, a diff of two added lines. */
+export function summaryNode(overrides: Partial<AutonomySummaryNode> = {}): AutonomySummaryNode {
+  return {
+    node_id: 1,
+    name: 'R1',
+    profile_id: 'ios',
+    snapshot: 'taken',
+    reason: null,
+    taken_at: 1_700_000_010,
+    checkpoint: true,
+    checkpoint_file: CHECKPOINT_FILE,
+    saved_during_run: false,
+    diff: {
+      status: 'ok', reason: null, as_of: 1_700_000_090,
+      unified: '--- snapshot\n+++ now\n@@ -1,3 +1,5 @@\n hostname R1\n-description old\n+interface Loopback9\n+ ip address 10.9.9.9 255.255.255.255\n end',
+      added: 2, removed: 1, truncated: false
+    },
+    restore: { available: true, reason: null },
+    ...overrides
+  };
+}
+
+/** "Restore R1's configuration": a restore plan from the summary, waiting for its second confirmation. */
+export function consoleRestorePlan(overrides: Record<string, unknown> = {}): AssistantConsoleRestorePlan {
+  return {
+    ...reviewBase(RESTORE_PLAN_ID),
+    kind: 'console_restore',
+    design: { node_id: 1 },
+    destructive: true,
+    confirm_required: true,
+    preview: {
+      kind: 'console_restore',
+      target: reviewTarget,
+      destructive: true,
+      changes_device: true,
+      summary: "restore R1's configuration to its snapshot",
+      diff: {
+        node: { node_id: 1, name: 'R1' },
+        profile: { id: 'ios', name: 'Cisco IOS family' },
+        taken_at: 1_700_000_010,
+        checkpoint_file: CHECKPOINT_FILE,
+        save: false
+      },
+      text: `  restore the configuration of R1 to its snapshot, from the checkpoint file ${CHECKPOINT_FILE} on the device`
+    },
+    ...overrides
+  } as AssistantConsoleRestorePlan;
 }

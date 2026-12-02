@@ -113,9 +113,17 @@
           <li>wiping nodes</li>
           <li>connecting to an external network</li>
           <li>creating new labs</li>
-          {#if !caps.console_config}<li>console configuration (not applied automatically in this release)</li>{/if}
+          {#if !caps.console_config}<li>console configuration (console access for the assistant is off)</li>{/if}
         </ul>
       </div>
+      {#if caps.console_config}
+        <p data-testid="autonomy-dialog-console">
+          Console configuration is typed without asking, within the maximum lines. Before the first change to a
+          node, its configuration is exported (secrets redacted, kept in server memory only, until at most an hour
+          after the session ends) and copied to a checkpoint file on the device, which stays there. If that snapshot fails,
+          the change waits for you. Each node can later be restored to its snapshot, with your confirmation.
+        </p>
+      {/if}
       <p data-testid="autonomy-dialog-provider">
         Device output the assistant reads is sent to the model provider.
       </p>

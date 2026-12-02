@@ -35,7 +35,8 @@
     type AssistantAnyApplyResult,
     type AssistantConsoleLineStatus,
     type AssistantReviewPlan,
-    type AssistantTasksPlan
+    type AssistantTasksPlan,
+    type AutonomyConfigDiff
   } from '$lib/services/labAssistant';
 
   export let plan: AssistantReviewPlan;
@@ -365,11 +366,15 @@
     if (current.kind === 'lifecycle') {
       return { start: 'Start nodes', stop: 'Stop nodes', wipe: 'Wipe nodes' }[current.preview.operation];
     }
+    if (current.kind === 'console_restore') return `Restore ${current.preview.diff.node.name}'s configuration`;
     return { edit: 'Change a node', link: 'Change a link', node_remove: 'Remove a node', tasks: 'Change the lab’s tasks' }[current.kind];
   }
 
   function confirmQuestion(current: AssistantReviewPlan): string {
     if (current.kind === 'node_remove') return `Remove ${current.preview.diff.node.name} and delete its disk?`;
+    if (current.kind === 'console_restore') {
+      return `Replace ${current.preview.diff.node.name}'s running configuration with its snapshot?`;
+    }
     if (current.kind === 'lifecycle') {
       const names = current.preview.diff.map((entry) => entry.node).join(', ');
       return `Wipe ${names} and delete ${current.preview.diff.length === 1 ? 'its' : 'their'} disk state?`;
@@ -379,11 +384,19 @@
 
   function confirmLabel(current: AssistantReviewPlan): string {
     if (current.kind === 'node_remove') return `Remove ${current.preview.diff.node.name}`;
+    if (current.kind === 'console_restore') return 'Restore';
     return current.kind === 'lifecycle' ? 'Wipe' : 'Apply';
   }
 
   function appliedText(current: AssistantReviewPlan): string {
     const result = current.result;
+    if (current.kind === 'console_restore') {
+      const remaining = restoreRemaining(current);
+      if (!remaining) return 'Restored. The configuration could not be exported afterwards to compare it.';
+      return remaining.added || remaining.removed
+        ? `Restored. ${remaining.added + remaining.removed} lines still differ from the snapshot.`
+        : 'Restored: the configuration matches the snapshot.';
+    }
     if (result && typeof result.message === 'string' && result.message) return `Applied: ${result.message}`;
     if (result && typeof result.revision === 'number') return `Applied: lab is now at revision ${result.revision}.`;
     return 'Applied.';
@@ -392,6 +405,12 @@
   function failedText(current: AssistantReviewPlan): string {
     const message = current.result && typeof current.result.message === 'string' ? current.result.message : '';
     return `Failed: ${message || 'The change could not be applied.'}`;
+  }
+
+  /** What still differs from the snapshot after a restore, when the device could be exported again. */
+  function restoreRemaining(current: AssistantReviewPlan): AutonomyConfigDiff | null {
+    const remaining = current.result?.remaining_diff;
+    return remaining && typeof remaining === 'object' ? (remaining as AutonomyConfigDiff) : null;
   }
 
   /** A refused configuration line names its number: errors carry `loc: ["lines", i]`. */
@@ -632,6 +651,24 @@
         <TriangleAlert class="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
         <span class="min-w-0 break-words">Deletes the node’s disk state.</span>
       </p>
+    {/if}
+  {/if}
+
+  {#if plan.kind === 'console_restore'}
+    {@const restore = plan.preview.diff}
+    <p class="break-words [overflow-wrap:anywhere]" data-testid="approval-restore-facts">
+      <span class="font-medium text-gray-100">{restore.node.name}</span> · {restore.profile.name} · checkpoint file
+      <span class="font-mono">{restore.checkpoint_file}</span>
+    </p>
+    <p role="note" class="flex items-start gap-1.5 rounded border border-red-500/40 bg-red-500/10 px-1.5 py-1 text-red-200" data-testid="approval-restore-warning">
+      <TriangleAlert class="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+      <span class="min-w-0 break-words">Replaces the running configuration. Nothing is saved, and lab changes are not reverted.</span>
+    </p>
+    {#if plan.status === 'applied' && restoreRemaining(plan)?.unified}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div role="group" tabindex="0" aria-label="What still differs from the snapshot"
+        class="max-h-28 overflow-auto rounded border border-gray-800 bg-gray-950 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+      ><pre class="w-max min-w-full p-1.5 font-mono text-[10px] leading-relaxed text-gray-200" data-testid="approval-restore-remaining">{restoreRemaining(plan)?.unified}</pre></div>
     {/if}
   {/if}
 

@@ -648,6 +648,33 @@ describe('Autonomous mode service (#563)', () => {
     await expect(stopAutonomy('../x')).rejects.toThrow('Invalid assistant identifier.');
   });
 
+  it('refreshes a summary and asks for a restore plan by grant and node, refusing malformed ids (#563)', async () => {
+    const { refreshAutonomySummary, requestNodeRestore } = await import('$lib/services/labAssistant');
+    apiRequest.mockResolvedValue({ data: { plan: { id: 'p1', kind: 'console_restore' } } });
+    await refreshAutonomySummary('ab12');
+    expect(apiRequest.mock.calls.at(-1)?.[0]).toBe('/api/lab-assistant/autonomy/ab12/summary/refresh');
+    expect(apiRequest.mock.calls.at(-1)?.[1]).toMatchObject({ method: 'POST' });
+    expect(await requestNodeRestore('ab12', 3)).toEqual({ id: 'p1', kind: 'console_restore' });
+    expect(apiRequest.mock.calls.at(-1)?.[0]).toBe('/api/lab-assistant/autonomy/ab12/nodes/3/restore');
+    expect(apiRequest.mock.calls.at(-1)?.[1]).toMatchObject({ method: 'POST' });
+    const calls = apiRequest.mock.calls.length;
+    await expect(requestNodeRestore('ab12', 0)).rejects.toThrow('Invalid node.');
+    await expect(requestNodeRestore('ab12', 1.5)).rejects.toThrow('Invalid node.');
+    await expect(refreshAutonomySummary('../x')).rejects.toThrow('Invalid assistant identifier.');
+    expect(apiRequest.mock.calls.length).toBe(calls);
+  });
+
+  it('hands the autonomy_summary event to the panel (#563)', () => {
+    const sources: FakeEventSource[] = [];
+    const onEvent = vi.fn();
+    subscribeAssistantTurn('abc', { onEvent, onClosed: vi.fn() }, (url) => {
+      sources.push(new FakeEventSource(url));
+      return sources[0];
+    });
+    sources[0].emit('autonomy_summary', { grant_id: 'g', counts: {}, nodes: [{ node_id: 1, diff_available: true }] }, '9');
+    expect(onEvent.mock.calls.map((call) => call[0].event)).toEqual(['autonomy_summary']);
+  });
+
   it('words why a plan stayed a card and why a grant ended', async () => {
     const { describeAutonomyReason, describeAutonomyEnd, formatMmSs, MODE_LABELS } = await import('$lib/services/labAssistant');
     expect(MODE_LABELS.autonomous).toBe('Autonomous');

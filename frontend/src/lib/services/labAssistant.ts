@@ -358,7 +358,8 @@ export type AssistantPlanKind =
   | 'link'
   | 'node_remove'
   | 'console_config'
-  | 'tasks';
+  | 'tasks'
+  | 'console_restore';
 
 /** What a finished review plan stored: its message, or the reason it failed. */
 export type AssistantPlanResult = {
@@ -507,6 +508,30 @@ export interface AssistantConsoleConfigPreview {
   };
 }
 
+/**
+ * Put a node's configuration back to its Autonomous snapshot (#563): asked for by the user from the change
+ * summary, applied only with their second confirmation.
+ */
+export interface AssistantConsoleRestorePreview {
+  kind: 'console_restore';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  changes_device: boolean;
+  diff: {
+    node: { node_id: number; name: string };
+    profile: { id: string; name: string };
+    /** When the snapshot was taken (epoch seconds), and the checkpoint file on the device it restores. */
+    taken_at: number;
+    checkpoint_file: string;
+    save: false;
+  };
+}
+
+/** A configuration diff of two redacted exports: unified text, line counts, and whether it was cut. */
+export type AutonomyConfigDiff = { unified: string; added: number; removed: number; truncated: boolean };
+
 export type AssistantConsoleLineStatus = 'ok' | 'error' | 'unknown' | 'not_sent';
 
 /** What a console configuration run did, with the device's answers redacted. */
@@ -568,6 +593,11 @@ export interface AssistantTasksPlan extends AssistantReviewPlanBase {
   preview: AssistantTasksPreview;
 }
 
+export interface AssistantConsoleRestorePlan extends AssistantReviewPlanBase {
+  kind: 'console_restore';
+  preview: AssistantConsoleRestorePreview;
+}
+
 /** A plan the plan endpoints can return: a proposal or a request awaiting approval. */
 export type AssistantAnyPlan =
   | AssistantPlan
@@ -575,7 +605,8 @@ export type AssistantAnyPlan =
   | AssistantLinkPlan
   | AssistantNodeRemovePlan
   | AssistantConsoleConfigPlan
-  | AssistantTasksPlan;
+  | AssistantTasksPlan
+  | AssistantConsoleRestorePlan;
 
 export type AssistantConversation = {
   id: string;
@@ -673,6 +704,13 @@ export interface AssistantTasksApplyResult {
   tasks: { revision: number; tasks: number; steps: number };
 }
 
+export interface AssistantConsoleRestoreApplyResult {
+  plan_id: string;
+  kind: 'console_restore';
+  replayed: boolean;
+  console_restore: AssistantPlanResult;
+}
+
 /** What applying any plan answers, requests awaiting approval included. */
 export type AssistantAnyApplyResult =
   | AssistantApplyResult
@@ -680,7 +718,8 @@ export type AssistantAnyApplyResult =
   | AssistantLinkApplyResult
   | AssistantNodeRemoveApplyResult
   | AssistantConsoleConfigApplyResult
-  | AssistantTasksApplyResult;
+  | AssistantTasksApplyResult
+  | AssistantConsoleRestoreApplyResult;
 
 export type AssistantTurnEventName =
   | 'accepted'
@@ -736,16 +775,27 @@ export type AutonomyTopologyChange = {
   revert_hint: string | null;
 };
 
-/** Per-node snapshot and diff: 4b; always empty in the first release. */
+/**
+ * One node a console change was attempted on (#563): its snapshot, the diff between the snapshot and its latest
+ * export (both redacted), and whether it can be restored from the checkpoint file on the device.
+ */
 export type AutonomySummaryNode = {
   node_id: number;
   name: string;
   profile_id: string;
   snapshot: 'taken' | 'none' | 'failed';
+  /** Why there is no snapshot (failed or none). */
+  reason: string | null;
   taken_at: number | null;
   checkpoint: boolean;
+  /** The checkpoint file left on the device, when there is one. */
+  checkpoint_file: string | null;
   saved_during_run: boolean;
-  diff: { status: 'ok' | 'not_refreshed' | 'unavailable'; as_of: number | null; unified: string; added: number; removed: number; truncated: boolean };
+  diff: AutonomyConfigDiff & {
+    status: 'ok' | 'not_refreshed' | 'unavailable';
+    reason: string | null;
+    as_of: number | null;
+  };
   restore: { available: boolean; reason: string | null };
 };
 
@@ -958,6 +1008,25 @@ export async function loadAutonomySummary(grantId: string, signal?: AbortSignal)
   return response.data;
 }
 
+/** Export the nodes the session changed once more and read the summary with fresh diffs (#563). */
+export async function refreshAutonomySummary(grantId: string): Promise<AutonomySummary> {
+  const response = await apiRequest<AutonomySummary>(`${BASE}/autonomy${idPath(grantId)}/summary/refresh`, {
+    method: 'POST',
+    suppressToast: true
+  });
+  return response.data;
+}
+
+/** Ask to restore a node to its snapshot: the server answers with a plan that still needs a second confirmation. */
+export async function requestNodeRestore(grantId: string, nodeId: number): Promise<AssistantConsoleRestorePlan> {
+  if (!Number.isInteger(nodeId) || nodeId < 1) throw new Error('Invalid node.');
+  const response = await apiRequest<{ plan: AssistantConsoleRestorePlan }>(
+    `${BASE}/autonomy${idPath(grantId)}/nodes/${nodeId}/restore`,
+    { method: 'POST', suppressToast: true }
+  );
+  return response.data.plan;
+}
+
 export async function discardAssistantPlan(planId: string): Promise<void> {
   await apiRequest(`${BASE}/plans${idPath(planId)}`, { method: 'DELETE', suppressToast: true });
 }
@@ -990,6 +1059,7 @@ const EVENT_NAMES: AssistantTurnEventName[] = [
   'usage',
   'step',
   'notice',
+  'autonomy_summary',
   'done'
 ];
 
@@ -1175,7 +1245,8 @@ export type AssistantReviewPlan =
   | AssistantLinkPlan
   | AssistantNodeRemovePlan
   | AssistantConsoleConfigPlan
-  | AssistantTasksPlan;
+  | AssistantTasksPlan
+  | AssistantConsoleRestorePlan;
 
 /** A plan that has reached its end: nothing later may show it as waiting or running again. */
 export function isTerminalPlanStatus(status: AssistantPlanStatus): boolean {
@@ -1675,7 +1746,7 @@ export const AUTONOMY_REASON_TEXT: Record<string, string> = {
   node_removal: 'removes a node',
   wipe: 'wipes disks',
   other_lab: 'creates a new lab',
-  console_not_in_this_release: 'console configuration is not applied automatically in this release',
+  snapshot_failed: 'the configuration snapshot of the node could not be taken, so nothing was typed',
   not_eligible: 'this kind of change is not applied automatically',
   tasks_need_review: 'a new task list is never applied automatically',
   lab_changed: 'the lab changed since Autonomous mode was turned on',
@@ -1718,8 +1789,7 @@ export function autoApplied(plan: { applied_by?: string | null; status?: string 
 /** Halt notices of an autonomous answer: the grant may have ended, so the banner reads it again. */
 export function isAutonomyHaltReason(reason: string): boolean {
   return reason in AUTONOMY_REASON_TEXT && reason !== 'node_removal' && reason !== 'wipe' &&
-    reason !== 'other_lab' && reason !== 'console_not_in_this_release' && reason !== 'not_eligible' &&
-    reason !== 'tasks_need_review';
+    reason !== 'other_lab' && reason !== 'not_eligible' && reason !== 'tasks_need_review';
 }
 
 /** The mm:ss of a countdown from whole seconds (never negative). */

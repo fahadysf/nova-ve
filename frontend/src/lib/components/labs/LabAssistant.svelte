@@ -35,6 +35,8 @@
     createAutonomyGrant,
     loadAutonomyGrant,
     loadAutonomySummary,
+    refreshAutonomySummary,
+    requestNodeRestore,
     stopAutonomy,
     describeApplyError,
     describeBlockedReason,
@@ -74,6 +76,7 @@
     type AssistantAutonomyStatus,
     type AutonomyGrant,
     type AutonomySummary,
+    type AssistantConsoleRestorePlan,
     type AssistantAnyApplyResult,
     type AssistantAnyPlan,
     type AssistantAttachment,
@@ -193,6 +196,10 @@
   let summaryLoading = false;
   let summaryError = '';
   let summary: AutonomySummary | null = null;
+  // Fresh diffs, and a restore plan being asked for (by node id) with why the last request failed.
+  let summaryRefreshing = false;
+  let restoring: number | null = null;
+  let restoreError = '';
   let lastGrantId: string | null = null;
   let grantTimer: ReturnType<typeof setInterval> | null = null;
   let dialogReturnFocus: HTMLElement | null = null;
@@ -224,6 +231,11 @@
   $: if (mode === 'autonomous' && !grantHere && !dialogOpen) mode = fallbackMode();
   $: autonomyCaps = status?.tools?.autonomy ?? DEFAULT_AUTONOMY_CAPS;
   $: if (!tasksAvailable && tab === 'tasks') tab = 'chat';
+  // Restore requests of the summary's session (#563): approval cards with a second confirmation.
+  $: restorePlans = Object.values(reviewPlans).filter(
+    (entry): entry is AssistantConsoleRestorePlan =>
+      entry.kind === 'console_restore' && (!summary || entry.conversation_id === summary.grant.conversation_id)
+  );
   $: blockedText = status && !status.can_send ? describeBlockedReason(status.blocked_reason) : '';
 
   /** The modes this user may pick: read-only unless the server lists more. */
@@ -399,6 +411,40 @@
         : messageOf(failure, 'Could not load the summary.');
     } finally {
       if (!destroyed) summaryLoading = false;
+    }
+  }
+
+  /** Export the session's changed nodes again and show the fresh diffs. */
+  async function refreshDiffs() {
+    const id = summary?.grant.id ?? grant?.id ?? lastGrantId;
+    if (!id || summaryRefreshing) return;
+    summaryRefreshing = true;
+    summaryError = '';
+    try {
+      const loaded = await refreshAutonomySummary(id);
+      if (!destroyed) summary = loaded;
+    } catch (failure) {
+      if (!destroyed) summaryError = (failure as { reason?: string }).reason === 'run_in_progress'
+        ? 'A console run is in progress. Refresh again when it ends.'
+        : messageOf(failure, 'Could not refresh the diffs.');
+    } finally {
+      if (!destroyed) summaryRefreshing = false;
+    }
+  }
+
+  /** Ask for a restore plan of one node: it appears as an approval card that needs a second confirmation. */
+  async function askRestore(nodeId: number) {
+    const id = summary?.grant.id ?? grant?.id ?? lastGrantId;
+    if (!id || restoring !== null) return;
+    restoring = nodeId;
+    restoreError = '';
+    try {
+      const requested = await requestNodeRestore(id, nodeId);
+      if (!destroyed) keepReviewPlan(requested);
+    } catch (failure) {
+      if (!destroyed) restoreError = messageOf(failure, 'Could not prepare the restore.');
+    } finally {
+      if (!destroyed) restoring = null;
     }
   }
 
@@ -612,7 +658,9 @@
         if (data && typeof data === 'object' && 'today' in data) usage = (data as { today: AssistantUsage }).today;
         break;
       case 'autonomy_summary':
+        // The answer's wrap-up exported the changed nodes: an open summary shows the new diffs.
         void syncGrant();
+        void refreshSummary();
         break;
       case 'done':
         if (grantLive) void syncGrant();
@@ -895,6 +943,8 @@
 
   function onCardUpdate(next: AssistantAnyPlan) {
     keepReviewPlan(next, true);
+    // A restore changed the device: the summary's diffs are read again.
+    if (next.kind === 'console_restore' && isTerminalPlanStatus(next.status)) void refreshSummary();
   }
 
   function onCardNote(planId: string, patch: { error?: string; rechecked?: boolean }) {
@@ -1115,7 +1165,7 @@
       {#if !messages.length}
         {#if mode === 'autonomous' && grantHere}
           <p class="text-xs text-gray-400" data-testid="assistant-intro">
-            Ask for changes to this lab. In Autonomous mode they are applied without asking, within this session's time and change limits. Removing or wiping nodes, external networks, new labs and console configuration still wait for your confirmation.
+            Ask for changes to this lab. In Autonomous mode they are applied without asking, within this session's time and change limits. Removing or wiping nodes, external networks and new labs still wait for your confirmation.{#if grant?.console_config} Console configuration is applied too, after a snapshot of each node's configuration.{:else} Console configuration still waits for your confirmation.{/if}
           </p>
         {:else}
           <p class="text-xs text-gray-400" data-testid="assistant-intro">
@@ -1195,7 +1245,10 @@
     </div>
 
     {#if summaryOpen}
-      <AutonomySummaryPanel {summary} loading={summaryLoading} error={summaryError} onClose={() => (summaryOpen = false)} />
+      <AutonomySummaryPanel {summary} loading={summaryLoading} error={summaryError} onClose={() => (summaryOpen = false)}
+        onRefresh={refreshDiffs} refreshing={summaryRefreshing} onRestore={askRestore} {restoring} {restoreError}
+        {restorePlans} {applyingIds} notes={reviewNotes} onPlanUpdate={onCardUpdate} onPlanApplied={onCardApplied}
+        onPlanNote={onCardNote} {onApplyStart} {onApplyEnd} />
     {/if}
 
     {#if plan}
