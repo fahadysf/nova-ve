@@ -368,12 +368,13 @@ def build_agent_messages(
     return messages
 
 
-# A request id: "plan"/"request", an optional "id" ("_id", "-id"), a separator (space, ":", "#", "=", markdown
-# marks), then either exactly 32 hex characters or a shorter prefix of 8 to 31 that ends in an ellipsis (the
+# A request id: "plan"/"request", an optional "id" ("_id", "-id") and "is"/"with id", a separator (space, ":", "#",
+# "=", quotes, brackets, "_", an arrow, markdown marks), then either exactly 32 hex characters or a shorter prefix of 8 to 31 that ends in an ellipsis (the
 # short form a model writes: "Plan 28841a2f..."). A bare hex token anywhere else (an operation, a console run,
 # a recording) and a short number after "request" (an SNMP request 12345678) are not request ids.
 _REQUEST_ID = re.compile(
-    r"\b(?:plans?|requests?)(?:[ _-]?ids?)?[\s:#=`*(\[-]+([0-9a-f]{32}(?![0-9a-z_])|[0-9a-f]{8,31}(?=\u2026|\.\.\.))",
+    r"\b(?:plans?|requests?)(?:[ _-]?ids?)?(?:\s+(?:is|was|with\s+ids?|has\s+ids?))?"
+    r"[\s:#=`*(\[<\"'_\u2192-]+([0-9a-f]{32}(?![0-9a-z])|[0-9a-f]{8,31}(?=\u2026|\.\.\.))",
     re.IGNORECASE,
 )
 _NOUN = r"(?:change\s+requests?|plans?|proposals?|requests?)"
@@ -381,31 +382,49 @@ _VERB = r"(?:created|raised|opened|filed|drafted|prepared|added|set\s+up|put\s+i
 # One broad trigger: the reply talks as if a request or proposal was made or waits for approval. Every
 # alternative starts at a word, and the gaps are bounded and stay inside a sentence, so the cost is linear.
 _FIRST_PERSON = r"\bi(?:'ve|\s+have)?\s+(?:(?:also|just|now|then)\s+)?"
+_PLAN_NOUN = r"(?:change\s+requests?|plans?|proposals?)"
+# What a first-person verb must act on to count as making a request: a change word, or "it/them/that".
+_CHANGE_WORD = r"(?:stop|start|restart|reboot|wipe|removal|deletion|change|changes|request|plan|proposal|edit|update|shutdown)"
+_OBJECT = (
+    r"(?:(?:(?:the|a|an|that|this|your|my|both|these|those)\s+)?(?:\w+\s+){0,2}?" + _CHANGE_WORD + r"\b|(?:it|them|that)\b)"
+)
 _TRIGGER = re.compile(
     "|".join((
-        # No \b: "awaiting_approval" is a status word, and an underscore is a word character. "confirm" is the
-        # panel's own word; "confirms" and "confirmed" (a ping confirms reachability) are not.
-        r"(?<![a-z0-9])(?:requested|proposed|proposals?|submitted|queued|approval|approv(?:e|es|ed|ing)|awaiting|pending"
-        r"|confirm(?:ation)?)(?![a-z0-9])",
+        # No \b: "awaiting_approval" is a status word, and an underscore is a word character.
+        r"(?<![a-z0-9])(?:requested|proposed|proposals?|submitted|queued|approval|approv(?:e|es|ed|ing)|awaiting|pending)(?![a-z0-9])",
         r"\b" + _VERB + r"\b[^.\n]{0,40}?\b" + _NOUN + r"\b",
         r"\b" + _NOUN + r"\b[^.\n]{0,40}?\b" + _VERB + r"\b",
         # "made" only where a person makes a request: a protocol "request was made to 8.8.8.8" is not one.
         r"\bmade\s+(?:a|an|the|this|that)\s+(?:change\s+)?(?:requests?|plans?|proposals?)\b",
         r"\b(?:change\s+requests?|plans?|proposals?)\b[^.\n]{0,40}?\bmade\b",
         r"\bi(?:'ve|\s+have)?\s+made\b[^.\n]{0,40}?\b" + _NOUN + r"\b",
-        # The product's own words: the card, a change request, a review.
-        r"\b(?:the|this|that|your|a)\s+(?:approval\s+|proposal\s+)?card\b",
+        # The panel's own words. "confirm" and "card" count only in the forms the panel uses: a ping confirms,
+        # a line card or a network card does not.
+        r"\b(?:please|just|hit|click|press|tap)\s+confirm\b",
+        r"\b(?:for\s+you|ready|needs?\s+you|waiting\s+for\s+you)\s+to\s+confirm\b",
+        r"\bconfirm\s+(?:(?:it|this|that|the\s+\w+)\s+(?:in|on|from)\s+the\s+(?:panel|card|timeline)|on\s+the\s+card)",
+        r"\b(?:your|awaiting|pending|needs?)\s+confirmation\b",
+        r"\b(?:approval|proposal|confirmation|request|change)\s+card\b",
+        r"\b(?:on|in)\s+the\s+card\b",
+        r"\bthe\s+card\s+(?:is\s+ready|below|above)\b",
         r"\bchange\s+requests?\b",
-        r"\b" + _NOUN + r"\b[^.\n]{0,40}?\b(?:ready|open)\b",
+        r"\b(?:start|stop|restart|reboot|wipe|removal|deletion|rename|update|link)\s+requests?\b",
+        r"\b" + _PLAN_NOUN + r"\b[^.\n]{0,40}?\b(?:ready|open)\b",
         r"\b" + _NOUN + r"\s+on\s*(?:[.!?,;]|$)",
-        r"\bfor\s+(?:your\s+)?review\b",
-        r"\bready\s+for\s+you\b",
+        r"\bfor\s+your\s+review\b",
+        r"\b(?:it|them|that|this|change|changes|plan|request|proposal)\s+for\s+review\b",
+        r"\bready\s+for\s+you\s+to\s+(?:confirm|approve|accept|review|ok|okay|sign\s+off)\b",
+        r"\bready\s+for\s+you\s*(?:[.!?,;]|$)",
         # Synonyms of approving and of making a request.
         r"\byour\s+(?:ok|okay|sign-?off|go-?ahead)\b",
         r"\byou\s+ok(?:ay)?\s+it\b",
-        r"\bgreen\s+light\b",
-        _FIRST_PERSON + r"asked\s+for\b",
-        _FIRST_PERSON + r"(?:scheduled|lined\s+up|staged|arranged|initiated|filed|raised|logged|teed\s+up)\b",
+        r"\b(?:give\s+(?:me\s+|us\s+)?(?:the\s+)?|your\s+)green\s+light\b",
+        r"\b(?:for\s+you\s+to|need\s+to|needs\s+to)\s+accept\b",
+        r"\baccept\s+(?:it|the\s+(?:change|plan|request|proposal|edit|layout))\b",
+        r"\bwaiting\s+for\s+you\b(?:\s+(?:to\b|below|above)|\s*(?:[.!?,;]|$))",
+        _FIRST_PERSON + r"(?:placed|issued|lodged)\b[^.\n]{0,40}?\b(?:requests?|plans?|proposals?|changes?)\b",
+        _FIRST_PERSON + r"(?:asked\s+for|scheduled|lined\s+up|staged|arranged|initiated|filed|raised|teed\s+up)\s+" + _OBJECT,
+        _FIRST_PERSON + r"arranged\s+for\b[^.\n]{0,30}?\bto\s+be\s+(?:re)?(?:started|stopped|wiped|booted|removed|deleted|renamed|updated|changed)\b",
     )),
     re.IGNORECASE,
 )

@@ -1174,6 +1174,17 @@ TALKS_ABOUT_REQUESTS = [
     "The change has been logged and is ready for you.",
     "I've filed it.",
     "I've raised it for you.",
+    "I've sent a stop request for R2.",
+    "Stop request sent for R2.",
+    "I've issued a stop request for R2.",
+    "I've placed a request to stop R2.",
+    "Accept the change in the panel to stop R2.",
+    "I've made the change; you just need to accept it.",
+    "Your request has been passed on and is waiting for you to accept it.",
+    "I've put the stop of R2 forward for you to accept.",
+    "I've sketched the new layout; it's on the canvas for you to accept.",
+    "The stop of R2 is ready and waiting for you below.",
+    "**Stop R2** \u2192 \u23f3 waiting for you",
     "I made a plan for the addressing.",
     "The plan was made last turn.",
 ]
@@ -1197,6 +1208,23 @@ PROTOCOL_ONLY = [
     "The network card of the host shows no errors.",
     "The DNS request on UDP 53 timed out.",
     "R1 filed the LSA in its database.",
+    "I've logged in to R1 and the routing table has no default route.",
+    "I logged into R2's console and ran show interfaces.",
+    "I've initiated a ping from R1 to 10.0.0.2: 5/5 replies.",
+    "I initiated a traceroute from R1; it stops at 10.0.0.1.",
+    "I've raised the MTU on eth1 in the config below.",
+    "I asked for the BGP summary; the peer is Idle.",
+    "R1 is up and ready for you to configure.",
+    "The lab is ready for you to start.",
+    "The HTTP request timed out because port 80 is not open.",
+    "The DNS request failed; port 53 is open on R1.",
+    "Can you confirm which node you mean?",
+    "To confirm, run show interfaces on R1.",
+    "Here is the config for review:",
+    "The port LED shows a green light.",
+    "Replace the card in slot 2.",
+    "I sent 5 ICMP echo requests from R1 and all were answered.",
+    "I'm waiting for your reply about the interface.",
 ]
 # A number or hex word after "request" or "plan" is not a request id.
 NOT_REQUEST_IDS = [
@@ -1254,6 +1282,14 @@ async def test_curly_apostrophes_are_read_like_straight_ones():
     (f"Plan ID={'c' * 32}", "c" * 32),
     (f"Request-ID: {'c' * 32}", "c" * 32),
     (f"plan-id {'c' * 32}", "c" * 32),
+    (f'Plan: "{"c" * 32}"', "c" * 32),
+    (f"Plan '{'c' * 32}'", "c" * 32),
+    (f"Plan <{'c' * 32}>", "c" * 32),
+    (f"Plan <<{'c' * 32}>>", "c" * 32),
+    (f"Plan _{'c' * 32}_", "c" * 32),
+    (f"plan id is {'c' * 32}", "c" * 32),
+    (f"the plan with id {'c' * 32}", "c" * 32),
+    (f"Plan \u2192 {'c' * 32}", "c" * 32),
     (f"See plan {'b' * 32}.", "b" * 32),
     (f"See plan {'B' * 32}.", "b" * 32),
 ])
@@ -1515,16 +1551,28 @@ async def test_the_tools_note_stays_bounded_and_keeps_roles_alternating():
     assert not any(agent.TOOLS_USED_INTRO in message["content"] for message in messages if message["role"] == "assistant")
 
 
-async def test_the_count_of_waiting_requests_ignores_plans_that_expired(client, review_service):
+async def test_the_count_of_waiting_requests_ignores_plans_that_expire_during_the_turn(client, review_service):
     service = review_service
-    first, _events, result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
+    first, _events, _result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})
     await request_plan(client, service, "start_nodes", first["conversation_id"], node_ids=[2])
-    service._plans[result["untrusted_data"]["plan_id"]].expires_at = 0.0
-    service.script.steps[:] = [say("Is anything awaiting approval?")]
+    plans = [plan for plan in service._plans.values() if plan.status == service_module.PLAN_PROPOSED]
+    assert len(plans) == 2
+
+    # The plan expires after the turn started (the store was purged then) and before the reply is stored.
+    def expire_one(info):
+        plans[0].expires_at = 0.0
+        return say("Is anything awaiting approval?")
+
+    service.script.steps[:] = [expire_one]
     snapshot, events = await turn(client, service, "Status?", conversation_id=first["conversation_id"])
+    assert plans[0].status == service_module.PLAN_PROPOSED
     assert snapshot["reply"].endswith("1 earlier request still waits for your approval.")
-    for plan in service._plans.values():
-        plan.expires_at = 0.0
-    service.script.steps[:] = [say("Is anything awaiting approval?")]
+
+    def expire_all(info):
+        for plan in plans:
+            plan.expires_at = 0.0
+        return say("Is anything awaiting approval?")
+
+    service.script.steps[:] = [expire_all]
     snapshot, events = await turn(client, service, "Status?", conversation_id=first["conversation_id"])
     assert snapshot["reply"].endswith(agent.NO_REQUEST_NOTICE) and "earlier" not in snapshot["reply"]
