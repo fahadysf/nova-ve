@@ -20,6 +20,8 @@ console_profile: vyos
 
 The value must match `^[a-z0-9][a-z0-9-]{0,63}$`. A malformed value rejects the template. An id that names no shipped profile is logged and kept, and the node is treated as having no profile. A node without a profile, or whose console is not telnet, supports no console commands. The profile comes from the server-side template, never from the node's own data or the caller.
 
+An imported or edited template that overrides a shipped template of the same type and name keeps the shipped template's `console_profile` unless it sets the key itself. Set `console_profile:` with no value to turn console commands off for the override.
+
 ## Profile fields
 
 A profile is a strict, versioned document: unknown keys are errors, and lists and patterns are bounded. Patterns are regular expressions matched on the server against device output, so they must compile and stay simple. A prompt or mode pattern matches one whole console line. A verb pattern matches one whole normalized command, with outer whitespace removed and inner whitespace collapsed.

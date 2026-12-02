@@ -2069,6 +2069,10 @@ class TemplateService:
         # Track keys we've already loaded so we can detect shadowing.
         seen_keys_by_type: dict[tuple[str, str], str] = {}  # (type, key) -> source
         builtin_aliases: dict[tuple[str, str], list[str]] = {}
+        # #569 — a user template that shadows a builtin and says nothing about
+        # its console profile keeps the builtin's: the profile describes the
+        # platform's console, which the override does not change.
+        builtin_profiles: dict[tuple[str, str], str | None] = {}
 
         parsed_by_path = dict(parsed_templates) if parsed_templates is not None else {}
         templates: list[TemplateDefinition] = []
@@ -2112,6 +2116,9 @@ class TemplateService:
             )
             if source == "builtin":
                 builtin_aliases[type_key] = template.image_aliases
+                builtin_profiles[type_key] = template.console_profile
+            elif "console_profile" not in payload and builtin_profiles.get(type_key):
+                template.console_profile = builtin_profiles[type_key]
             templates.append(template)
         return templates
 

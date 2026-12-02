@@ -137,6 +137,8 @@ class _Console:
                     elif char == "\x03":
                         self.typed = ""
                         await self.interrupt(send)
+                    elif char == "\x12":
+                        await self.redisplay(send)
                     elif char >= " ":
                         self.typed += char
                         if self.mode not in self.SILENT_MODES:
@@ -184,6 +186,10 @@ class _Console:
     async def on_connect(self, send) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
+    async def redisplay(self, send) -> None:
+        """Ctrl-R: redraw the current line, as IOS does (nothing else changes)."""
+        await send("\r\n" + self.prompt() + self.typed)
+
     async def interrupt(self, send) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
@@ -209,8 +215,10 @@ class FakeIol(_Console):
     ABORT_KEY = "\x1e"  # Ctrl-Shift-6
 
     def __init__(self, *, setup: bool = True, enable_secret: str | None = None, mode: str = "exec",
-                 remote_login: bool = False) -> None:
+                 remote_login: bool = False, silent_interrupt: bool = False) -> None:
         super().__init__()
+        # A real IOL prints nothing for ^C at an idle prompt.
+        self.silent_interrupt = silent_interrupt
         self.setup = setup
         self.enable_secret = enable_secret
         self.mode = "setup" if setup else mode
@@ -236,6 +244,8 @@ class FakeIol(_Console):
         elif self.mode == "enable_password":
             self.mode = "exec"
             await send("\r\n" + self.prompt())
+        elif self.silent_interrupt and self.mode in ("exec", "privileged"):
+            return
         else:
             await send("^C\r\n" + self.prompt())
 

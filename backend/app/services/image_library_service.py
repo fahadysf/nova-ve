@@ -844,7 +844,13 @@ class ImageLibraryService:
                 _write_template_atomically(target, payload)
             except (OSError, ValueError, yaml.YAMLError) as exc:
                 raise ImageLibraryError(f"Failed to write template: {exc}") from exc
-            return validated.as_response()
+            # Answer with what the loader now serves, so values a shadowing
+            # override inherits from the shipped template (#569: its console
+            # profile) read the same here as on the next GET.
+            try:
+                return TemplateService().get_template(template.type, template.key).as_response()
+            except TemplateError:
+                return validated.as_response()
 
     def delete_template(self, template_type: str, key: str) -> dict[str, Any]:
         with _template_edit_lock:
