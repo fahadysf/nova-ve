@@ -61,7 +61,7 @@ export type AssistantAutonomyStatus = {
   max_minutes: number;
   max_plans: number;
   max_config_lines: number;
-  /** Console configuration is available in Autonomous mode (never in the first release). */
+  /** Console configuration is available in Autonomous mode. */
   console_config: boolean;
 };
 

@@ -226,7 +226,7 @@ describe('LabAutomationSettings', () => {
       const consoleToggle = screen.getByLabelText('Let the assistant read node consoles') as HTMLInputElement;
       expect(consoleToggle.checked).toBe(false);
       expect(consoleToggle.disabled).toBe(false);
-      expect(screen.getByText(/Configuration commands are never sent\./)).toBeTruthy();
+      expect(screen.getByText(/enables console configuration in Review and Autonomous modes/)).toBeTruthy();
       expect(consoleToggle.getAttribute('aria-describedby')).toBe('assistant-console-help');
 
       await fireEvent.click(consoleToggle);
@@ -246,7 +246,17 @@ describe('LabAutomationSettings', () => {
       expect(toggle.checked).toBe(false);
       expect((screen.getByTestId('assistant-autonomous-role-admin') as HTMLInputElement).checked).toBe(true);
       expect((screen.getByTestId('assistant-autonomous-role-editor') as HTMLInputElement).checked).toBe(false);
-      expect(screen.getByText(/also needs Console access/)).toBeTruthy();
+      expect(toggle.getAttribute('aria-describedby')).toBe('assistant-autonomous-help');
+      expect(screen.getByText(
+        'In Autonomous mode the assistant applies lab changes without asking, within the session limits. ' +
+        'Automatic console changes require console access to be on and permission to use HTML5 consoles, ' +
+        'both at session start and when the change is made. The assistant types configuration lines and ' +
+        'saves up to the Maximum console lines limit. A save counts as one line. If the console profile ' +
+        'defines a snapshot, the assistant takes it before the first console change to that node. ' +
+        'If the snapshot fails, the change waits for approval and automatic changes stop for the rest of ' +
+        'that answer. Removing or wiping nodes, connecting to external networks, creating labs, restoring ' +
+        'configurations and replacing task lists still require approval.'
+      ).id).toBe('assistant-autonomous-help');
       await fireEvent.click(toggle);
       await fireEvent.click(screen.getByTestId('assistant-autonomous-role-editor'));
       await fireEvent.input(screen.getByTestId('assistant-autonomous-minutes'), { target: { value: '45' } });
