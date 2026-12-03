@@ -734,3 +734,37 @@ async def test_the_summary_hides_nothing_without_a_fault_on_the_node(client, fau
         checkpoint="nova-0123456789ab.cfg", snapshot_taken_at=0, snapshot_host=None, profile_id="ios", created_by="alice",
         plan_id="p"))
     assert (await summary_node(client, grant["id"], refresh=True))["diff"]["status"] == "ok"
+
+
+# -- nodes that share an identity (IOL: no uuid) ---------------------------------------------------------------------
+
+
+async def test_faults_key_by_node_id_when_nodes_share_an_identity(client, faults, labs, autonomous_on):
+    service = faults
+    lab = json.loads((labs / LAB).read_text())
+    for node in lab["nodes"].values():
+        node["extras"].pop("uuid", None)
+    write_lab(labs, LAB, lab)
+    grant, conversation_id = await grant_on(client)
+    # A console change on R1, then a fault on R2: both nodes have the same identity (type, template, no uuid).
+    await auto_turn(client, service, conversation_id,
+                    use(call("apply_console_config", node_id=1, lines=["interface Loopback9"])),
+                    use(call("inject_fault", **fault_args(node_id=2, checks=[{**CHECKS[0], "node_id": 2}]))),
+                    say("Done."))
+    (record,) = stored_records()
+    assert (record["node_id"], record["node_name"]) == (2, "R2")
+
+    nodes = {node["node_id"]: node for node in (await client.get(f"{BASE}/autonomy/{grant['id']}/summary"))
+             .json()["data"]["nodes"]}
+    assert nodes[2]["diff"]["status"] == "hidden" and nodes[1]["diff"]["status"] != "hidden"
+    tasks = (await client.get(TASKS)).json()["data"]["tasks"]
+    assert [task["fault"]["node_id"] for task in tasks] == [2]
+
+    plan = (await restore(client, record["fault_id"])).json()["data"]["plan"]
+    assert plan["preview"]["diff"]["node"] == {"node_id": 2, "name": "R2"}
+    assert (await apply(client, plan["id"], {"confirm": True})).status_code == 200
+    (restored,) = service.engine.restores
+    assert restored["node_id"] == 2 and restored["checkpoint"] == record["checkpoint"]
+    # The host the restore left is remembered for R2 alone.
+    keys = [key for key in service._node_hosts if key[0] == "alice"]
+    assert {key[2] for key in keys} == {1, 2}
