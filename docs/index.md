@@ -37,6 +37,8 @@ Join the official Telegram channel for Nova-VE updates and discussion:
 
 nova-ve emulates a network of virtual devices (routers, switches, firewalls, hosts) on a single Linux host or across a small cluster of hosts. Devices run as QEMU/KVM VMs, Docker containers, Cisco IOL instances or Dynamips routers. Networks between devices are Linux bridges, optionally with their own subnet and DHCP, NAT-Cloud networks with outbound access, host bridges, or networks shared between labs. The web UI gives you a topology editor that wires devices together, plus HTML5 consoles for each running device.
 
+The in-app AI Lab Assistant can inspect a lab, help you troubleshoot devices and prepare changes for review. External clients can use the Model Context Protocol (MCP) endpoint with scoped personal access tokens. See [MCP & AI Lab Assistant](lab-assistant/index.md).
+
 | Layer | Technology |
 |-------|-----------|
 | Frontend | Svelte 5 + SvelteKit + Svelte Flow + Tailwind CSS |

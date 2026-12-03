@@ -4,11 +4,9 @@ nova-ve exposes a Streamable HTTP MCP endpoint at `/mcp`. A client can inspect l
 
 ## Enable access
 
-In **System → Settings**, turn on **Enable remote MCP access**, save, and restart the backend. Installations can also set `MCP_ENABLED=true` in the backend environment. The feature is disabled by default. A reverse proxy must route the exact `/mcp` path to the backend. The nova-ve Caddy configuration includes that route.
+Enable remote MCP access in [Setting up](../lab-assistant/setup.md#mcp-server). You can also set `MCP_ENABLED=true` in the backend environment. A reverse proxy must route the exact `/mcp` path to the backend. The nova-ve Caddy configuration includes that route.
 
 CLI clients generally send no `Origin` header. For a browser-based client, set `MCP_ALLOWED_ORIGINS` to a JSON array of exact origins, for example `["https://client.example.test"]`. Requests from other browser origins get 403. Set `MCP_ALLOWED_ROLES` to restrict access to a JSON array of account roles. Use HTTPS for access across a network.
-
-Administrators can check the effective roles, token policy, active MCP requests, active subscriptions and failed requests in **System → Settings**. The counters are local to the backend process and reset on restart. The feature switches take effect after a backend restart.
 
 ## Create a personal access token
 
@@ -16,13 +14,13 @@ Open **Account → Profile → MCP tab**. Under **Personal access tokens**, choo
 
 | Scope | MCP capabilities |
 | --- | --- |
-| `labs:read` | Identity, accessible labs, topology, observed node state, interfaces, catalog and lab event cursors. |
-| `labs:write` | Read access plus validated full-lab creation and individual name or layout changes. |
-| `nodes:run` | Read access plus start, stop and bounded state waits. |
-| `console:config` | Read access plus authorized console-related REST routes, including [console commands](#run-commands-on-a-console). |
+| `labs:read` | Identity, accessible labs, topology, annotations, observed node and link state, lifecycle history, layout previews, interfaces, catalog, event cursors and allowlisted API reads. |
+| `labs:write` | Read access plus lab builds and edits, wiring, moving or cloning a lab, instructions and the workflow for approved lab deletion. |
+| `nodes:run` | Read access plus start, stop, durable lifecycle operations, bounded state waits, link controls and the workflow for approved wipes. |
+| `console:config` | Read access plus logs, recordings, snippet runs and captures, [console commands](#run-commands-on-a-console), approved console and startup configuration, and interface packet capture. |
 | `admin` | Controller capacity for an administrator. Lab capabilities require an explicit lab scope. |
 
-Token expiry is between one and 365 days. A personal token cannot manage other tokens. For scripted bootstrap, a signed-in session or the short-lived login bearer can call `POST /api/account/api-tokens` with `name`, `scopes`, `expires_in_days` and optional `lab_prefix`. Read the one-time secret from `data.token`. In Profile, **Test connection** checks a newly issued or pasted token's identity and grants through `GET /api/account/api-tokens/connection`. Initialize the client's Streamable HTTP connection to check the complete proxy and protocol path.
+Each account can hold up to 20 active tokens. Expiry defaults to 30 days and can be set from one to 365 days. A personal token cannot manage other tokens. For scripted bootstrap, a signed-in session or the short-lived login bearer can call `POST /api/account/api-tokens` with `name`, `scopes`, `expires_in_days` and optional `lab_prefix`. Read the one-time secret from `data.token`. In Profile, **Test connection** checks a newly issued or pasted token's identity and grants through `GET /api/account/api-tokens/connection`. Initialize the client's Streamable HTTP connection to check the complete proxy and protocol path.
 
 Revoke a retired or exposed token in Profile. Its next HTTP call is rejected. Its WebSocket event stream closes when the next event checks the grant or at the periodic recheck.
 
@@ -51,7 +49,7 @@ curl --fail-with-body -sS "$NOVA_URL/mcp" \
   --data '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 ```
 
-For a first read, use `tools/call` with `{"name":"whoami","arguments":{}}`. The result contains effective scopes, identity and account quotas. Call `list_labs` for authorized paths and `get_lab` with an explicit `lab` path to read the topology. Use `fields` to choose among `nodes`, `networks` and `links`. Set `detail` to `full` for positions, image names and link settings. Retrieve adjacent pages using `next_offset`. A three-node summary fixture has a 1 KiB text limit in the tests.
+For a first read, use `tools/call` with `{"name":"whoami","arguments":{}}`. The result contains effective scopes, identity and account quotas. Call `list_labs` for authorized paths and `get_lab` with an explicit `lab` path to read the topology. Use `fields` to choose among `nodes`, `networks` and `links`. Set `detail` to `full` for positions, image names and link settings. Retrieve adjacent pages using `next_offset`.
 
 ## Validate and build a lab
 
@@ -60,7 +58,7 @@ For a first read, use `tools/call` with `{"name":"whoami","arguments":{}}`. The 
 3. Review the design, then call `build_lab` with the same design, the returned `plan_id`, and a fresh `idempotency_key`. The plan is bound to the token and exact submitted design for 30 minutes.
 4. Open the returned path. The result includes the lab ID, revision and node, network and link reference maps. A direct node-to-node connection returns two persisted link IDs. Nodes remain stopped. Provisioning is deferred.
 
-A retry with identical arguments and the original key returns the same lab ID and marks the result `replayed`. For a targeted change, `set_lab_layout`, `add_node`, `rename_node` and `rename_network` take the expected lab ID, revision and idempotency key. `update_node`, `update_interface` and `remove_node` take them too, and use the lab as it is now for any that are left out. Read the lab again before retrying a changed design.
+A retry with identical arguments and the original key returns the same lab ID and marks the result `replayed`. For a targeted change, `set_lab_layout`, `add_node`, `rename_node` and `rename_network` take the expected lab ID, revision and idempotency key. `update_node` and `update_interface` use the current lab identity and revision when omitted. They send an idempotency key only when you supply one. Read the lab again before retrying a changed design.
 
 Use `clone_lab` to copy an existing design to a new destination. Provide the source and destination paths and an idempotency key. A clone gets a new identity with the original topology and canvas layout, a fresh revision and stopped nodes. The result identifies stripped fields. Both paths must be covered by the token grant. Review copied configuration and configsets before sharing the clone, since these may contain secrets.
 
@@ -76,7 +74,7 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | `get_lab_events` | Read bounded event cursors. On an event gap, retrieve a fresh snapshot. |
 | `validate_lab_build`, `build_lab` | Validate and create a complete lab through the same operation as `POST /api/labs/build`. |
 | `set_lab_layout`, `rename_node`, `add_node`, `connect`, `disconnect` | Edit positions, rename a node, place a template node or change wiring. |
-| `update_node`, `update_interface`, `remove_node` | Change a node's settings, set a planned MAC address or port anchor on one interface, or delete a stopped node with its links. Need `labs:write`. See [Change node settings](#change-node-settings). |
+| `update_node`, `update_interface` | Change a node's settings, planned MAC address or port anchor. Need `labs:write`. The registered `remove_node` tool requires a signed-in session, so token calls are refused. See [Change node settings](#change-node-settings). |
 | `move_lab`, `clone_lab`, `set_lab_instructions` | Move or copy an authorized lab or update exercise instructions. |
 | `request_lab_deletion`, `get_lab_deletion_approval`, `delete_lab` | Request, check and apply a human-approved lab deletion. |
 | `start_nodes`, `stop_nodes`, `wait_for_node` | Operate and observe the selected lab. |
@@ -91,50 +89,37 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 
 ## Inspect a node, its consoles and run history
 
-These read-only tools return bounded pages of structured data. Lists are newest first and take `offset` and `limit` (default 30, at most 100). A result with a `next_offset` has more.
+These read-only tools return bounded pages of structured data. The recording and run lists are newest first and take `offset` and `limit` (default 30, at most 100). A result with a `next_offset` has more.
 
 | Tool | Scope | Input | Result |
 | --- | --- | --- | --- |
 | `get_node` | `labs:read` | `lab`, `node_id` | `id`, `name`, `type`, `template`, `image`, `cpu`, `ram`, `ethernet`, `console`, `second_console`, `delay`, `icon`, `startup_config` (whether one is saved, not its text), `status`, `runtime_state`, optional `resources` (CPU, RAM and disk use), and `interfaces`. Each interface has `index`, `name`, `link_id` and `peer`: the node (`node_id`, `node`, `interface_index`) or network (`network_id`, `network`) at the other end, or `null` if unwired. |
 | `list_recordings` | `console:config` | `lab`, optional `node_id`, `offset`, `limit` | `recordings`, each with `id`, `node_id`, `node_name`, `console`, `started_at`, `stopped_at`, `duration`, `log_size` and `in_progress`; and `next_offset`. |
 | `read_recording` | `console:config` | `lab`, `recording_id` from `list_recordings`, `offset` (default 0), `limit` (default 8000, at most 20000) | `text` with ANSI sequences and control characters removed, `offset`, `next_offset`, `total_chars` and `truncated`. It reads the most recent 512 KiB of the recording's log. |
-| `list_console_runs` | `console:config` | `lab`, optional `node_id`, `offset`, `limit` | `runs`, each with `id`, `node_id`, `node_name`, `snippet_id`, `status`, `reason`, `started_at`, `finished_at` and `captures` (capture names for `read_console_capture`); and `next_offset`. |
+| `list_console_runs` | `console:config` | `lab`, optional `node_id`, `offset`, `limit` | `runs`, each with `id`, `node_id`, `node_name`, `snippet_id`, `status`, `reason`, `started_at`, `finished_at`, `captures` (capture names for `read_console_capture`), and `unresolved_settings` and `headless` when present; and `next_offset`. |
 
 A read of a lab or node outside the token's grant fails the same way as the REST route it uses.
 
 ## Run commands on a console
 
-These tools need `console:config`, lab access and the HTML5 console right on the account behind the token. In the lab assistant, an administrator must also turn on **Let the assistant read node consoles**. Console snippets must be enabled to read a screen or run a command. Running commands requires a node running on this host with a telnet console and a template that names a [console profile](console-profiles.md). A command is classified by the node's profile before anything is typed, and only `read_only` and `diagnostic` commands run. Configuration commands are refused, and one refused command refuses the whole request.
+These tools need `console:config`, lab access and the HTML5 console right on the account behind the token. In the lab assistant, an administrator must also turn on **Let the assistant read node consoles**. Console snippets must be enabled to read a screen or run a command. Running commands requires a node running on this host with a telnet console and a template that names a [console profile](console-profiles.md). A command is classified by the node's profile before anything is typed, and only `read_only` and `diagnostic` commands run. Configuration commands are refused. One refused command prevents the command list from running on that node.
 
 | Tool | Input | Result |
 | --- | --- | --- |
 | `get_console_profile` | `lab`, `node_id` | `supported`, the profile `id` and `name`, `read_only_examples`, `diagnostic_examples`, `never_allowed_first_words` and `login` (`username`, `password`, `enable_secret`: whether each is saved, never the values). With no profile, `supported` is false for commands and `note` explains that you can still read your open console. |
 | `run_console_command` | `lab`, `node_id`, `command` (1 to 256 characters) | One run: `node_id`, `via` (`shared` when your open console was used, `headless` otherwise), `status`, optional `reason` and `run_id`, `outputs` (each with `command`, `output` with secret-looking values replaced by `[redacted]`, `truncated` and, for a command interrupted at its time limit, `reason`), `prompt`, `not_run` (the commands that did not run because the run stopped first, empty after a successful run) and `unresolved_settings` (console settings the run could not restore, such as paging). |
-| `run_console_commands` | `lab`, `node_ids` (1 to 8, distinct), `commands` (1 to 10, run in order on every node) | `results`: one run as above per node, or `{ node_id, error }` with `code`, `message` and `reason` when that node was refused. The nodes run one after another. |
-| `read_console` | `lab`, `node_id` | The tail of the caller's own open console, without typing or attaching: `node_id`, `open` (false when none is open), `text`, `output_age_s`, `input_pending`, `leased` and `profile`. With no console profile, `profile` is null and a `note` explains that console access is read-only with best-effort generic redaction. |
+| `run_console_commands` | `lab`, `node_ids` (1 to 8, distinct), `commands` (1 to 10, run in order on every node) | `results`: one run as above per node, or `{ node_id, error }` with `code`, `message` and `reason` when that node was refused. The nodes run one after another within a five-minute batch budget. A refusal on one node leaves the others eligible to run. |
+| `read_console` | `lab`, `node_id` | The tail of the caller's own open primary console, without typing or attaching: `node_id`, `open` (false when none is open), `text`, `output_age_s`, `input_pending`, `leased` and `profile`. With no console profile, `profile` is null and a `note` explains that console access is read-only with best-effort generic redaction. |
 
 A run that did not finish reports a `status` other than `success` with a `reason`, and lists the commands that did not run in `not_run`. A failed run interrupts the running command and restores console paging; a setting it could not restore is listed in `unresolved_settings`. While the assistant runs a command on a console the user has open, the user's tab shows a banner and the keys they type are ignored (dropped, not held) until the run ends.
 
-A run can also be refused before any command runs. Except where noted, nothing was typed. Refusal reasons:
-
-| Reason | Status | Meaning |
-| --- | --- | --- |
-| `command_not_allowed` | 403 | A command is not read-only or diagnostic on the node's profile. Nothing was sent. |
-| `no_profile` | 422 | The node's template has no supported console profile. |
-| `user_typing` | 409 | The user has unsent input on the shared console. |
-| `user_busy` | 409 | The user is typing or in configuration mode on the console; the assistant does not interrupt. |
-| `run_in_progress` | 409 | Another console run of the same user is still in progress. Runs go one at a time. |
-| `console_in_use` | 409 | Another user's console session holds the console. |
-| `login_required` | 409 | The console asks for a sign-in and none is saved for the node. |
-| `login_failed` | 409 | The sign-in or the enable secret was typed once and the device rejected it (the saved values, or the template's defaults). Nothing more was typed. |
-
-Secret-looking values are redacted in everything the assistant or an MCP client reads through nova-ve's console tools: command output, saved captures (`read_console_capture`), recordings (`read_recording`), run messages (`get_console_run`, `cancel_console_run`), node logs (`get_node_logs`) and console screens (`read_console`). Redaction uses the node's console profile when available. For every node, it applies generic patterns and the patterns of all shipped profiles and withholds private-key blocks. This is best effort. Device-specific secrets in unfamiliar formats can still appear. If the screen cannot be redacted, the read returns `503 redaction_unavailable` without its text. `get_console_run` and `cancel_console_run` return only `id`, `node_id`, `node_name`, `snippet_id`, `status`, `reason`, `message`, `started_at`, `finished_at`, `captures`, `unresolved_settings` and `headless`: never a run's commands or variables. Stored recordings and captures on the server keep the original text. The inline capture text that `export_running_config`, `run_readonly_snippet` and the startup-configuration tools return is not redacted. `read_console` and `GET {node}/console/screen` need console snippets enabled, like the commands route, and each read is recorded in the activity log by lab and node only, never the text.
+See [Console runs and screen reads](../lab-assistant/troubleshooting.md#console-runs-and-screen-reads) for refusal and failure reasons, and [Redaction and untrusted output](../lab-assistant/security.md#redaction-and-untrusted-output) for what the server filters. `get_console_run` and `cancel_console_run` return `id`, `node_id`, `node_name`, `snippet_id`, `status`, `reason`, `message`, `started_at`, `finished_at`, `captures`, `unresolved_settings` and `headless` when present. The run's commands and variables stay on the server. Screen reads through the console API are audited by lab and node, without screen text.
 
 `api_get` refuses the console screen, console profile and console sign-in routes. Use the tools above for those.
 
 ### Console sign-in routes
 
-An account saves a node's console sign-in with a signed-in session. A personal access token cannot change it. Values are write-only: reads report which fields are saved.
+A signed-in session can save or clear a node's console sign-in. A token with `console:config` can check which fields are saved. The values are write-only.
 
 | Route | Use |
 | --- | --- |
@@ -171,7 +156,7 @@ Before a result is returned, the value under every key whose words name a creden
 
 ## Review edits to an existing lab
 
-Call `get_lab` for the current `lab_id` and `revision`. Use `validate_lab_edit` with the lab path and a `batch` containing `expected_lab_id`, `expected_revision` and up to 200 authored edits. A batch can rename nodes or networks, change the settings of existing nodes, move them, change layout defaults, add template nodes and isolated networks, and add or remove links on eligible stopped endpoints. New objects use batch-local aliases. A removal includes the saved ID and the current endpoint identities. The signed-in canvas assistant can also propose removing eligible stopped nodes and isolated networks before they acquire runtime files or host resources.
+Call `get_lab` for the current `lab_id` and `revision`. Use `validate_lab_edit` with the lab path and a `batch` containing `expected_lab_id`, `expected_revision` and up to 200 authored edits. A batch can rename nodes or networks, change the settings of existing nodes, move them, change layout defaults, add template nodes and isolated networks, and add or remove links on eligible stopped endpoints. New objects use batch-local aliases. A removal includes the saved ID and the current endpoint identities. Removing a node or network through an edit batch requires a signed-in session, including for validation. The signed-in canvas assistant can also propose removing eligible stopped nodes and isolated networks before they acquire runtime files or host resources.
 
 Review the returned diff, then send the original batch and `plan_id` to `apply_lab_edit` with an idempotency key. The backend rechecks the identity and revision and commits the batch as one revision. After a conflict, read the lab again and revalidate. Structural edits on running endpoints can be refused before a save.
 
@@ -220,7 +205,7 @@ For synchronous lifecycle, move, instructions and wiring, send the expected iden
 
 ## Headless console and configuration
 
-Use a `console:config` token. On a locally hosted Telnet node with console snippets enabled, call `get_headless_console` to check support and see the snippets that match its image. `export_running_config` uses the packaged running-config snippet when it matches the image. `run_readonly_snippet` takes an allowed snippet ID, its revision and validated variables. Use the run ID with `get_console_run` to check progress or `cancel_console_run` to stop a pending run. Use the run ID and capture name to read an output artifact when available.
+Use a `console:config` token. On a locally hosted Telnet node with console snippets enabled, call `get_headless_console` to check support and see the snippets that match its image. `export_running_config` uses the packaged running-config snippet when it matches the image. `run_readonly_snippet` takes an allowed snippet ID, its revision and validated variables. Use the run ID with `get_console_run` to check progress or `cancel_console_run` to stop a pending run. Use the run ID and capture name to read an output artifact when available. Inline configuration and capture text returned by `export_running_config`, `run_readonly_snippet` and startup-configuration tools can contain unredacted secrets.
 
 A configuration change requires `request_console_config`, followed by signed-in approval in **Account → Profile → MCP tab → Console configuration approvals**. The reviewer sees the lab, node, exact snippet effects, and expiry. Use `apply_console_config` with the approval ID after the reviewer approves it. Changes to the lab, node, or snippet invalidate the approval. Operations send only image-matched snippets over a locally owned relay.
 
@@ -240,17 +225,20 @@ A `labs:read` token can receive lab change cursors over `/ws/labs/{lab_path}?las
 
 ## Canvas assistant
 
-The assistant is an independent opt-in in **System → Settings** under **MCP & AI Lab Assistant**. Choose a built-in provider preset (OpenRouter, Anthropic/Claude, OpenAI, Google Gemini, Meta Muse, Ollama) or a custom endpoint, supply an API key, and optionally customize the base URL, model, protocol, temperature, max output tokens, and per-user daily token budget (default 100,000). API keys saved from the UI are encrypted at rest in an account-bound secret vault (`0700`/`0600`, owned by the `nova-ve` service user) and never written to settings files or logs. Environment variables (`LAB_ASSISTANT_BASE_URL`, `LAB_ASSISTANT_MODEL`, `LAB_ASSISTANT_API_KEY`, `LAB_ASSISTANT_DAILY_LIMIT`) remain supported as fallbacks. Changes saved in the MCP & AI Lab Assistant section take effect immediately without restarting the backend. The same section holds **Let the assistant use tools**, **Let the assistant read node consoles** (off by default, and needs tools) and **Maximum tool calls per answer** (1 to 100, default 24). When a second request confirms the tool-call refusal and the answer without tools succeeds, `GET /api/lab-assistant/status` reports `tools.provider_rejects_tools: true` with a plain `tools.provider_rejects_tools_message`, and the panel shows it as a banner; saving or testing the settings clears it.
+The in-app assistant uses some of the same read tools and has its own session-only REST API. See [Setting up](../lab-assistant/setup.md), [Using the assistant](../user-guides/lab-assistant.md) and [Security and privacy](../lab-assistant/security.md).
 
-To update an existing model, select its provider preset again or choose a model from the suggestions, then use **Test connection** and save. The test also reports whether the model accepts tool calls. Selecting a preset fills in its current endpoint and default model. When the provider origin changes, enter its API key or clear the stored key before saving. Set an environment API key together with its base URL so the key can be used only for that origin. The Meta Muse preset uses the Meta Model API and requires a key for that API. For Ollama, install the selected model on the Ollama server first (for example, `ollama pull qwen3.5:9b`). The temperature field is disabled for models that use provider-managed sampling.
+All paths below start with `/api/lab-assistant`.
 
-Open **Assistant** beside the canvas. The assistant reads the lab through the read-only tools in this reference, using short-lived credentials that act as the signed-in user and end with the answer, and shows one activity step for each tool call. It can read nodes, logs, console recordings and snippet run history, and draft proposals. Observe mode reads the lab. Review mode asks you to approve changes in an inline card, including [console configuration and saves](../user-guides/lab-assistant.md#console-configuration) when console access is on. [Autonomous mode](../user-guides/lab-assistant.md#autonomous-mode) can apply changes without asking, including console configuration and saves when console access was on at session start and is still on. With **Let the assistant read node consoles** on, it can run read-only and diagnostic console commands and read an open console; see [Run commands on a console](#run-commands-on-a-console). See [The lab assistant](../user-guides/lab-assistant.md) for what it can do, what is sent to the model provider, limits and the Stop button. A request can include your message, recent conversation context, installed template information, a bounded summary of the selected lab and the results of its tool calls. Inspect a validated new-lab proposal or a position change for the current lab as text and on the canvas. Revise the proposal through the conversation, discard it, or apply it. Apply uses the stored plan without another model request.
+| Workflow | Routes |
+| --- | --- |
+| Check status and available modes | `GET /status` with optional `lab` query parameter. |
+| Start and follow a turn | `POST /turns` with a message and optional lab, conversation ID, mode and [context](../user-guides/lab-assistant.md#turn-context). Follow `GET /turns/{turn_id}/events` for server-sent events or poll `GET /turns/{turn_id}`. Stop it with `POST /turns/{turn_id}/cancel`. |
+| Reopen a conversation | `GET /conversations/{conversation_id}` |
+| Review, refresh, apply or discard a plan | `GET /plans/{plan_id}`, `POST /plans/{plan_id}/refresh`, `POST /plans/{plan_id}/apply`, `DELETE /plans/{plan_id}`. Apply accepts the reviewed `revision` and `binding_version`, and `confirm: true` for a request that needs the second confirmation. If the response is lost, confirm the same plan to recover its recorded outcome when available. If the outcome remains unknown, check the lab before asking again. |
+| Start, inspect or stop Autonomous mode | `POST /autonomy` with the lab and `confirm: true`, plus an optional conversation ID and lower limits. Use `GET /autonomy/{grant_id}` for state or `POST /autonomy/{grant_id}/stop` to end it. |
+| Inspect changes or request a console restore | `GET /autonomy/{grant_id}/summary`, `POST /autonomy/{grant_id}/summary/refresh`, `POST /autonomy/{grant_id}/nodes/{node_id}/restore`. The restore route creates a plan for approval. |
 
-Plans carry the existing lab's identity and revision. For structural proposals, the canvas overlay and text review show affected additions, removals and connections. If the lab changes during review, revise the proposal against the latest revision and inspect its diff before applying. The review reports when a running device or an existing host resource requires a separate step.
-
-If a save ends without a response, confirm the same plan to recover its recorded result. If the assistant reports an unknown outcome, inspect the lab before preparing another plan.
-
-A backend restart ends in-flight turns and clears the in-memory conversation, proposal and usage state. Configure a budget at the model provider for an independent persistent limit.
+For guided tasks and practice faults, see the [assistant API notes](../user-guides/lab-assistant.md#assistant-api).
 
 ## REST equivalents
 
@@ -271,13 +259,13 @@ Here `{node}` means `/api/labs/{lab}/nodes/{node_id}` and `{lab}` means the save
 | Startup configuration | `{node}/startup-config` and its `read`, `reads`, `approvals` and `apply` routes |
 | Interface capture | `POST {node}/interfaces/{interface_index}/capture` |
 
-While an assistant run holds a console, the console banner identifies the AI agent and offers **Stop assistant**. The relay drops user keystrokes during the lease. It forwards only new keystrokes after control returns. The stop route requests the same cancellation and settings restoration as the button.
+See [the console lease and Stop button](../user-guides/lab-assistant.md#if-you-already-have-the-console-open) for browser behavior.
 
 ## Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
-| 404 on `/mcp` | Enable MCP, restart the backend and verify the exact proxy route. |
+| 404 on `/mcp` | Check that MCP is enabled and the proxy forwards the exact path. |
 | 401 from the endpoint | Use an unexpired, unrevoked personal access token. |
 | A tool is missing or its call is denied | Check the token's effective scopes and lab restriction. |
 | 403 when connecting in a browser | Check the allowed origin. |

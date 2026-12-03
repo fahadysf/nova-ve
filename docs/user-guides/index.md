@@ -14,4 +14,5 @@ Hands-on workflows for the things you will do most often as an operator.
 10. [Shared networks](shared-networks.md) — one network for nodes in several labs
 11. [Lab lifecycle](lab-lifecycle.md) — start, stop, save, delete
 12. [Appearance themes](appearance.md) — Dark/Light presets and saved themes (per browser)
-13. [The lab assistant](lab-assistant.md) — ask about a lab and review proposed changes
+
+See [MCP & AI Lab Assistant](../lab-assistant/index.md) for the in-app assistant, guided tasks and external MCP clients.
