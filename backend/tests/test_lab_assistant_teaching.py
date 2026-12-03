@@ -188,7 +188,7 @@ async def test_a_recording_note_names_it_and_the_scope_is_enforced(client, who, 
 
 
 async def test_draft_snippet_is_local_to_every_mode_and_saves_nothing(client, who, labs, console, store, make_service):
-    for mode in ("observe", "review"):
+    for mode in ("observe", "review", "autonomous"):
         for console_on in (False, True):
             assert "draft_snippet" in agent.allowed_tools(mode, console_on)
             assert "draft_snippet" in {spec.name for spec in agent.tool_specs(mode, console_on)}

@@ -1129,7 +1129,7 @@
             message.role === 'user' ? 'bg-blue-500/15 text-gray-100' : 'bg-gray-800 text-gray-100'
           }`}>{replyText(message)}</div>
           {#if message.role === 'user' && message.at}
-            <span class="mt-0.5 text-[10px] text-gray-500">{formatTime(message.at)}</span>
+            <span class="mt-0.5 text-[10px] text-gray-400">{formatTime(message.at)}</span>
           {/if}
           {#if message.role === 'user' && index === lastUserIndex && steps.length && !messages[index + 1]}
             <AssistantActivity {steps} turnRunning={running} plans={reviewPlans} {applyingIds} notes={reviewNotes} onPlanNote={onCardNote} onPlanUpdate={onCardUpdate} onPlanApplied={onCardApplied} {onApplyStart} {onApplyEnd} />
@@ -1343,7 +1343,7 @@
         data-testid="assistant-input"
       ></textarea>
       <div class="mt-1.5 flex items-center justify-between gap-2">
-        <span class="text-[10px] text-gray-500" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
+        <span class="text-[10px] text-gray-400" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
         <div class="flex gap-2">
           {#if conversation && !running && !applied}
             {#if grantHere}
