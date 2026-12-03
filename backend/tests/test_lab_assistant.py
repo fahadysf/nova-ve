@@ -617,6 +617,39 @@ async def test_active_request_limit_and_cancellation(client, service, audit_even
     assert audit_events[-1].event == "assistant.request" and audit_events[-1].detail["outcome"] == "cancelled"
 
 
+async def test_stop_wins_a_same_step_timeout_and_repeats_do_not_interrupt_cleanup(client, service, monkeypatch):
+    cleanup_started = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+
+    async def execute(turn, _conversation, _text):
+        try:
+            # A positive wait_for uses this same timeout context on Python 3.12+.
+            # Schedule both callbacks in the same loop step, timeout first.
+            async with asyncio.timeout(0):
+                asyncio.get_running_loop().call_soon(service._request_turn_cancel, turn)
+                await asyncio.Event().wait()
+        except TimeoutError:
+            service._succeed(turn)
+        finally:
+            cleanup_started.set()
+            await finish_cleanup.wait()
+            cleanup_finished.set()
+
+    monkeypatch.setattr(service, "_execute_turn", execute)
+    response = await client.post(f"{BASE}/turns", json={"message": "hello"})
+    assert response.status_code == 202
+    turn = service._turns[response.json()["data"]["id"]]
+    await asyncio.wait_for(cleanup_started.wait(), 2)
+    service._request_turn_cancel(turn)
+    finish_cleanup.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await turn.task
+    assert turn.status == "cancelled"
+    assert cleanup_finished.is_set()
+
+
 async def test_turn_limit_starts_a_new_conversation(client, service, monkeypatch):
     monkeypatch.setattr(service_module, "MAX_TURNS_PER_CONVERSATION", 1)
     service.fake.reply = {"reply": "ok", "design": None}

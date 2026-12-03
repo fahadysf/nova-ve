@@ -1226,6 +1226,8 @@ REST_SESSION_ONLY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         # A node's console sign-in is written by a person, never by a token.
         ("PUT", f"{_NODE}/console-login"),
         ("DELETE", f"{_NODE}/console-login"),
+        # Stop on a console (#611) is a person's answer to the banner over their console, never a credential's.
+        ("POST", f"{_NODE}/console/stop"),
         # Guided tasks (#564) are a student's own: progress is per person, a check types into the person's
         # consoles and a hint is theirs to ask for. A token neither checks, reads progress nor edits tasks.
         ("GET", f"{_LAB}/tasks"),

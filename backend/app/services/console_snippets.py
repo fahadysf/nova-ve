@@ -155,13 +155,14 @@ def lab_event_key(lab_file: Path) -> str | None:
     return None
 
 
-def publish_console_lease(lab_file: Path, node_id: int, console: str, owner: str, active: bool) -> None:
+def publish_console_lease(
+    lab_file: Path, node_id: int, console: str, owner: str, active: bool, *, lease_id: str | None = None,
+) -> None:
     """Announce on the lab's event stream that console input was taken or
     returned (#561), so an open console tab can show who holds it.
 
-    Carries the node, the console role, the kind of holder and the state —
-    never a command or console output. Best-effort: scheduled on the running
-    loop and never raises.
+    Carries the node, console role, kind of holder, state, and the lease
+    id when supplied. Best-effort: scheduled on the running loop.
     """
     key = lab_event_key(lab_file)
     if key is None:
@@ -173,6 +174,8 @@ def publish_console_lease(lab_file: Path, node_id: int, console: str, owner: str
     from app.services.ws_hub import ws_hub
 
     payload = {"node_id": int(node_id), "console": console, "owner": owner, "active": bool(active)}
+    if lease_id is not None:
+        payload["lease_id"] = lease_id
     task = loop.create_task(ws_hub.publish(key, CONSOLE_LEASE_EVENT, payload))
     _lease_tasks.add(task)
     task.add_done_callback(_lease_tasks.discard)
@@ -450,6 +453,7 @@ class _Run:
     record: dict[str, Any] = field(default_factory=dict)
     stream: _Stream = field(default_factory=_Stream)
     cancel_requested: bool = False
+    restoring_console: bool = False
     started: float = 0.0
     deadline: float = 0.0
     mode: str = PROMPT_MODE
@@ -891,17 +895,20 @@ class SnippetRunService:
             return None
         return run
 
-    def cancel(self, *, lab_file: Path, lab_id: str, run_id: str) -> tuple[dict[str, Any], bool]:
+    def cancel(self, *, lab_file: Path, lab_id: str, run_id: str,
+               preserve_cleanup: bool = False) -> tuple[dict[str, Any], bool]:
         """Ask a running snippet of this lab to stop.
 
         Returns the run and whether it was running. A run of another lab is
-        not found here, whatever its id.
+        not found here, whatever its id. Assistant stops can leave ongoing
+        console recovery undisturbed with ``preserve_cleanup``.
         """
         run = self._active_run(lab_file, lab_id, run_id)
         if run is None:
             return self.get_run(lab_file=lab_file, lab_id=lab_id, run_id=run_id), False
-        run.cancel_requested = True
-        run.stream.wake()
+        if not preserve_cleanup or not run.restoring_console:
+            run.cancel_requested = True
+            run.stream.wake()
         return _public(run.record), True
 
     def is_active(self, run_id: str, *, lab_file: Path | None = None, lab_id: str | None = None) -> bool:
