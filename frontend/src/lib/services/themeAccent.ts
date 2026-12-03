@@ -170,6 +170,57 @@ export function accentStyle(accent: string | null | undefined, appearance: Theme
   return entries.map(([name, value]) => `${name}: ${value}`).join('; ');
 }
 
+/** Validate a user-supplied canvas background; returns a lowercase ``#rrggbb`` or null. */
+export function normalizeCanvasBackground(value: unknown): string | null {
+  return normalizeAccentHex(value);
+}
+
+/** Grid-dot color derived from a canvas background so dots stay subtle on any backdrop. */
+export function canvasGridColor(canvasBackground: string): string {
+  const normalized = normalizeCanvasBackground(canvasBackground);
+  if (!normalized) throw new Error(`invalid canvas background: ${canvasBackground}`);
+  const bg = hexToRgb(normalized);
+  const target = luminance(bg) > 0.35 ? BLACK : WHITE;
+  let amount = 0.22;
+  let result = mix(bg, target, amount);
+  while (contrastRatio(result, bg) < 1.3 && amount < 0.55) {
+    amount = Math.min(0.55, amount + 0.05);
+    result = mix(bg, target, amount);
+  }
+  return `rgb(${channels(result)})`;
+}
+
+/** Inline CSS variables that apply a custom canvas background; empty to follow the base appearance. */
+export function canvasBackgroundVariables(
+  canvasBackground: string | null | undefined
+): Record<string, string> {
+  const normalized = canvasBackground ? normalizeCanvasBackground(canvasBackground) : null;
+  if (!normalized) return {};
+  return {
+    '--bg-canvas': normalized,
+    '--xy-background-color': normalized,
+    '--canvas-grid': canvasGridColor(normalized)
+  };
+}
+
+/** ``style`` attribute value for an element-scoped canvas background (preview panels). */
+export function canvasBackgroundStyle(canvasBackground: string | null | undefined): string | undefined {
+  const variables = canvasBackgroundVariables(canvasBackground);
+  const entries = Object.entries(variables);
+  if (entries.length === 0) return undefined;
+  return entries.map(([name, value]) => `${name}: ${value}`).join('; ');
+}
+
+/** Canvas background presets offered by the editor (after Follow appearance). */
+export const CANVAS_BACKGROUND_SWATCHES: readonly { label: string; value: string }[] = [
+  { label: 'Pure black', value: '#000000' },
+  { label: 'Slate', value: '#0f172a' },
+  { label: 'Charcoal', value: '#374151' },
+  { label: 'Deep teal', value: '#042f2e' },
+  { label: 'Paper', value: '#f8fafc' },
+  { label: 'Warm paper', value: '#f5efe6' }
+];
+
 /** Accent swatches offered by the editor (base palette first). */
 export const ACCENT_SWATCHES: readonly { label: string; value: string }[] = [
   { label: 'Indigo', value: '#6366f1' },

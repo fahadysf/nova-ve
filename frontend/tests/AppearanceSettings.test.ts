@@ -250,6 +250,103 @@ describe('AppearanceSettings (#421)', () => {
     expect(accentVariable('--accent')).toBe('');
   });
 
+  it('previews, validates, saves and resets a custom canvas background (#641)', async () => {
+    render(AppearanceSettings);
+    await fireEvent.click(screen.getByTestId('appearance-new-theme'));
+    await screen.findByTestId('theme-editor');
+    await fireEvent.input(screen.getByTestId('theme-editor-name'), { target: { value: 'Canvas lab' } });
+
+    const canvasVar = () => document.documentElement.style.getPropertyValue('--bg-canvas').trim();
+    const previewCanvasVar = () =>
+      screen.getByTestId('theme-preview').style.getPropertyValue('--bg-canvas').trim();
+
+    // Picker seeds from the base appearance canvas, not a fixed color.
+    expect(screen.getByTestId('theme-editor-canvas-background-picker')).toHaveValue('#030712');
+    await fireEvent.click(screen.getByTestId('theme-editor-appearance-light'));
+    expect(screen.getByTestId('theme-editor-canvas-background-picker')).toHaveValue('#f3f4f6');
+
+    // Preset swatch: live preview on <html> and in the preview panel.
+    await fireEvent.click(screen.getByTestId('theme-editor-canvas-background-pure-black'));
+    expect(canvasVar()).toBe('#000000');
+    expect(document.documentElement.style.getPropertyValue('--xy-background-color').trim()).toBe('#000000');
+    expect(previewCanvasVar()).toBe('#000000');
+    expect(stored()).toBeNull();
+
+    // Picker: any color applies immediately.
+    await fireEvent.input(screen.getByTestId('theme-editor-canvas-background-picker'), {
+      target: { value: '#123456' }
+    });
+    expect(canvasVar()).toBe('#123456');
+    expect(previewCanvasVar()).toBe('#123456');
+
+    // Invalid hex: inline error, last valid color kept, Save blocked.
+    await fireEvent.input(screen.getByTestId('theme-editor-canvas-background-custom-input'), {
+      target: { value: '#12' }
+    });
+    expect(canvasVar()).toBe('#123456');
+    expect(screen.getByTestId('theme-editor-canvas-background-custom-input')).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByTestId('theme-editor-canvas-background-help')).toHaveTextContent('#RRGGBB');
+    await fireEvent.click(screen.getByTestId('theme-editor-save'));
+    expect(screen.getByRole('alert')).toHaveTextContent('Fix the canvas background before saving.');
+    expect(stored()).toBeNull();
+
+    await fireEvent.input(screen.getByTestId('theme-editor-canvas-background-custom-input'), {
+      target: { value: '#ABC' }
+    });
+    expect(canvasVar()).toBe('#aabbcc');
+    await fireEvent.click(screen.getByTestId('theme-editor-save'));
+    const saved = stored();
+    expect(saved.themes[0].canvasBackground).toBe('#aabbcc');
+    expect(canvasVar()).toBe('#aabbcc');
+
+    // Reset to Follow appearance clears the override and persists without it.
+    await fireEvent.click(screen.getByTestId(`appearance-edit-${saved.themes[0].id}`));
+    await screen.findByTestId('theme-editor');
+    await fireEvent.click(screen.getByTestId('theme-editor-canvas-background-follow'));
+    expect(canvasVar()).toBe('');
+    expect(previewCanvasVar()).toBe('');
+    await fireEvent.click(screen.getByTestId('theme-editor-save'));
+    expect(stored().themes[0].canvasBackground).toBeUndefined();
+    expect(canvasVar()).toBe('');
+
+    // Switching to a built-in theme also restores the default canvas.
+    const customId = saveCustom({
+      id: '',
+      name: 'Black canvas',
+      appearance: 'dark',
+      accent: null,
+      canvasBackground: '#000000',
+      iconPack: 'default',
+      templateIcons: {}
+    });
+    appearance.activate(customId);
+    await tick();
+    expect(canvasVar()).toBe('#000000');
+    appearance.activate('dark');
+    await tick();
+    expect(canvasVar()).toBe('');
+  });
+
+  it('clones a theme preserving its canvas background (#641)', async () => {
+    const id = saveCustom({
+      id: '',
+      name: 'Cloned canvas',
+      appearance: 'light',
+      accent: null,
+      canvasBackground: '#123456',
+      iconPack: 'default',
+      templateIcons: {}
+    });
+    render(AppearanceSettings);
+    await fireEvent.click(screen.getByTestId(`appearance-clone-${id}`));
+    await screen.findByTestId('theme-editor');
+    expect(screen.getByTestId('theme-editor-canvas-background-custom-input')).toHaveValue('#123456');
+    await fireEvent.click(screen.getByTestId('theme-editor-save'));
+    const prefs = stored();
+    expect(prefs.themes).toHaveLength(2);
+    expect(prefs.themes[1].canvasBackground).toBe('#123456');
+  });
+
   it('uses the white-safe primary action pair in the preview', () => {
     render(AppearanceSettings);
     const button = screen.getByTestId('theme-preview-primary-action');
