@@ -293,6 +293,22 @@ async def test_a_profile_without_a_checkpoint_never_gets_a_fault(client, faults,
     ("set vpn ipsec authentication psk P secret X", True),
     ("set vpn ipsec site-to-site peer P authentication pre-shared-secret X", True),
     ("set service snmp community X authorization ro", True), ("snmp-server user u g v3 auth sha X priv aes 128 Y", True),
+    # Critic round 2: IOS one-letter abbreviations and SNMP hosts.
+    ("standby 1 a X", True), ("standby 1 a text X", True), ("tacacs-server k X", True), ("radius-server k X", True),
+    ("ppp chap p X", True), ("vrrp 1 a X", True), ("snmp-server h 10.0.0.9 X", True), ("snmp-s ho 10.0.0.9 X", True),
+    # VyOS keywords from its redact list, abbreviated.
+    ("set interfaces wireguard wg0 private X", True), ("set interfaces wireguard wg0 private-ke X", True),
+    ("set interfaces wireless wlan0 security wpa passphr X", True), ("set interfaces ethernet eth0 mka ca X", True),
+    ("set interfaces ethernet eth0 mka ckn X", True), ("set service https api keys id x key X", True),
+    ("set protocols bgp neighbor 10.0.0.2 password X", True), ("set protocols ospf area 0 authentication md5", True),
+    ("crypto ipsec spi 256 esp sha1 X", True), ("set system login user u authentication otp key X", True),
+    ("set-key X", True), ("no password", True),
+    # Harmless lines refused all the same (documented).
+    ("set community 65000:100", True), ("match community 10", True), ("key chain K1", True),
+    ("ip ospf authentication null", True), ("ip ospf authentication message-digest", True),
+    # Harmless lines that stay allowed.
+    ("snmp-server location lab", False), ("ip ospf hello-interval 5", False), ("standby 1 ip 10.0.0.254", False),
+    ("set interfaces ethernet eth1 address 10.0.0.1/24", False), ("vrrp 1 priority 120", False),
     ("interface Ethernet0/1", False), ("shutdown", False), ("ip ospf cost 777", False),
     ("ip address 10.0.0.1 255.255.255.0", False), ("set interfaces ethernet eth1 disable", False),
     ("router ospf 1", False), ("network 10.0.0.0 0.0.0.255 area 0", False), ("passive-interface Ethernet0/1", False),

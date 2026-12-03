@@ -1200,13 +1200,20 @@ def _config_digest(salt: str, profile_id: str, lines: list[str], save: bool, fau
     return hashlib.sha256((salt + payload).encode()).hexdigest()
 
 
-#: Words that introduce a credential on the platforms with console profiles (IOS, VyOS). Consoles accept
-#: abbreviations (IOS ``pass``, ``comm``, ``authentication-k``), so a word that is a prefix of one of them, of two
-#: characters or more, counts too.
+#: Words that introduce a credential on the platforms with console profiles (IOS, VyOS): every keyword their
+#: ``redact`` lists name. Consoles accept abbreviations (IOS ``pass``, ``comm``, ``authentication-k``), so a word that
+#: is a prefix of one of them, of two characters or more, counts too.
 _SECRET_WORDS = (
-    "password", "secret", "key", "key-string", "community", "authentication-key", "message-digest-key", "md5",
-    "pre-shared-key", "pre-shared-secret", "plaintext-password", "encrypted-password", "auth", "priv", "psk",
+    "password", "secret", "key", "key-string", "community", "community-map", "authentication-key",
+    "message-digest-key", "md5", "md5-key", "pre-shared-key", "pre-shared-secret", "plaintext-password",
+    "encrypted-password", "passphrase", "private-key", "server-key", "session-key", "set-key", "wpa-psk", "auth",
+    "priv", "psk", "token", "cak", "ckn", "spi",
 )
+#: One-letter words IOS expands to a credential keyword after the first word (``standby 1 a X``,
+#: ``tacacs-server k X``, ``ppp chap p X``): a, c, e, k, m, p and s begin the keywords above.
+_SECRET_LETTERS = frozenset("acekmps")
+#: ``snmp-server host|user|community ...`` carries a community string or user credentials however it is abbreviated.
+_SNMP_SECRET_WORDS = ("host", "user", "community")
 
 
 def _secret_word(word: str) -> bool:
@@ -1214,15 +1221,35 @@ def _secret_word(word: str) -> bool:
     return len(word) >= 2 and any(keyword.startswith(word) for keyword in _SECRET_WORDS)
 
 
+#: Leading command verbs that are not part of what is configured (VyOS ``set``/``delete``, IOS ``no``): the words
+#: after them are read as the line (``set`` would otherwise read as an abbreviation of ``set-key``).
+_COMMAND_VERBS = ("set", "delete", "no")
+
+
+def _secret_words(line: str) -> bool:
+    words = [word.strip("'\"").lower() for word in line.split()]
+    while words and words[0] in _COMMAND_VERBS:
+        words = words[1:]
+    if any(_secret_word(word) for word in words):
+        return True
+    if any(word in _SECRET_LETTERS for word in words[1:]):
+        return True
+    return (
+        len(words) > 1 and len(words[0]) >= 4 and "snmp-server".startswith(words[0])
+        and any(keyword.startswith(words[1]) for keyword in _SNMP_SECRET_WORDS)
+    )
+
+
 def _carries_secret(profile: Any, line: str) -> bool:
     """Whether ``line`` may carry a credential: the console would redact part of it (the profile's own patterns or
     the generic ones), or one of its words is a credential keyword or an abbreviation of one (see
-    :data:`_SECRET_WORDS`). Every word counts, the first too (IOS ``password X`` under a line)."""
+    :data:`_SECRET_WORDS`; every word counts, the first too, as IOS ``password X`` under a line), a one-letter word
+    after the first that IOS expands to one (:data:`_SECRET_LETTERS`), or an SNMP host, user or community line."""
     from app.services import console_profiles
 
     if console_profiles.redact_output(profile, line) != line or console_profiles.redact_generic(line) != line:
         return True
-    return any(_secret_word(word) for word in line.split())
+    return _secret_words(line)
 
 
 def _plan_fault(plan: "Plan") -> dict | None:
