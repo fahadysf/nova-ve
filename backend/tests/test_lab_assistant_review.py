@@ -1888,7 +1888,7 @@ async def test_every_prompt_names_the_loaded_console_profiles_and_the_console_st
     assert "Other devices have no console profile: you cannot run commands on them." in prompt
     assert "Console commands also need an administrator to turn console access on." in prompt
     assert ("Console access is on this turn." in prompt) is console
-    off = "Console tools are not offered this turn (console access is off, no lab is open, or your account has no HTML5 console access), so you cannot run console commands now."
+    off = "Console tools are not offered this turn (console access is off, no lab is open, or the user's account has no HTML5 console access), so you cannot run console commands now."
     assert (off in prompt) is (not console)
 
 
