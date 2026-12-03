@@ -1473,7 +1473,8 @@ TOOLS = {
     "get_headless_console": Tool("List approved template console operations and local eligibility.", "console:config", NodeTarget, _headless_capabilities),
     "get_console_profile": Tool(
         "Read which console commands may run on a node (examples of read-only and diagnostic commands) and whether a "
-        "console sign-in is saved for it. Never returns secrets.", "console:config", NodeTarget, _console_profile),
+        "console sign-in is saved for it. A node without a profile supports reading its open console only. "
+        "Never returns secrets.", "console:config", NodeTarget, _console_profile),
     "run_console_command": Tool(
         "Run one read-only or diagnostic CLI command (for example show or ping) on a running node's console and "
         "return its output. Configuration commands are refused. not_run lists commands that did not run; "
@@ -1485,8 +1486,9 @@ TOOLS = {
         "console:config", RunConsoleCommands, _run_console_commands,
         False, False),
     "read_console": Tool(
-        "Read the last lines of the user's own open console on a node, without typing anything. open is false "
-        "when no console is open.", "console:config", NodeTarget, _read_console),
+        "Read the redacted tail of the user's own open console, including on nodes without a console profile. "
+        "This never attaches or types. open is false when no console is open. profile is null for read-only console "
+        "access with best-effort generic redaction.", "console:config", NodeTarget, _read_console),
     "export_running_config": Tool("Export running configuration using the packaged read-only snippet.", "console:config", HeadlessExport, _export_running_config, idempotent=False),
     "run_readonly_snippet": Tool("Run a supported, read-only template snippet.", "console:config", HeadlessRun, _run_readonly_snippet, idempotent=False),
     "request_console_config": Tool("Request signed-in review of a versioned configuration snippet.", "console:config", HeadlessSnippet, _request_console_config, False, False),

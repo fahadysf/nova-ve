@@ -318,6 +318,20 @@ async def test_the_screen_is_redacted_by_the_real_console_path_and_is_the_reques
     assert seen == [(2, "primary", "alice")]
 
 
+async def test_ask_about_this_output_reads_an_unprofiled_console(client, who, labs, console, make_service, monkeypatch):
+    seed(labs)
+    seen = real_console(monkeypatch, {1: "eth0 is up\nAPI_TOKEN=test-token-value"})
+    monkeypatch.setattr(lcc.console_profiles, "profile_for_node", lambda node: None)
+    service = make_service(say("eth0 is up."))
+
+    await finish(service, await start(client, CONSOLE))
+
+    note = json.loads(sent(service).split("\n", 2)[1])["untrusted_data"]["console_output"]
+    assert note["screen"] == "eth0 is up\nAPI_TOKEN=[redacted]"
+    assert "generic" in note["note"] and "unavailable" not in note
+    assert seen == [(1, "primary", "alice")]
+
+
 async def test_context_turns_run_in_observe_mode_whatever_the_client_sends(client, who, labs, screen, make_service):
     seed(labs)
     service = make_service(say("a"), say("b"), say("c"))
