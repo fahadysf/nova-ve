@@ -5463,11 +5463,10 @@ class LabAssistantService:
         try:
             # By the lab's identity: a lab moved or renamed since the session began keeps its faults (and store).
             lab_file = await asyncio.to_thread(lab_faults.lab_file_for, grant.lab_path, grant.lab_id)
-            records = await lab_faults.read_records(lab_file, strict=True) if lab_file is not None else []
-            hidden = {
-                int(record["node_id"]) for record in records
-                if record.get("state") == lab_faults.ACTIVE and record.get("lab_id") == grant.lab_id
-            }
+            found = await lab_faults.hidden_nodes(lab_file, grant.lab_id) if lab_file is not None else set()
+            if found is None:
+                raise lab_faults.StoreUnreadable("a set-aside record names no node")
+            hidden = found
         except (lab_faults.StoreUnreadable, PermissionError, OSError, ValueError, TypeError, KeyError):
             # Whether a node has a fault is unknown: hide every diff rather than show one.
             logger.warning("lab assistant grant %s: the practice fault store could not be read", grant.id)

@@ -946,7 +946,7 @@ async def test_the_summary_keeps_a_fault_hidden_after_the_lab_moves(client, faul
     assert (await summary_node(client, grant["id"]))["diff"] == HIDDEN
 
 
-@pytest.mark.parametrize("damage", ["garbage", "bad_node_id"])
+@pytest.mark.parametrize("damage", ["garbage", "bad_node_id", "no_node_id"])
 async def test_the_summary_hides_every_diff_when_the_fault_store_is_unreadable(client, faults, autonomous_on, damage):
     service = faults
     grant, conversation_id = await grant_on(client)
@@ -956,8 +956,10 @@ async def test_the_summary_hides_every_diff_when_the_fault_store_is_unreadable(c
     path.parent.mkdir(parents=True, exist_ok=True)
     if damage == "garbage":
         path.write_text("{not json")
-    else:
+    elif damage == "bad_node_id":
         path.write_text(json.dumps({"faults": [{**a_record(), "node_id": "x"}]}))
+    else:
+        path.write_text(json.dumps({"faults": [{key: value for key, value in a_record().items() if key != "node_id"}]}))
 
     response = await client.get(f"{BASE}/autonomy/{grant['id']}/summary")
 
@@ -1277,3 +1279,23 @@ async def test_a_wipe_without_per_node_results_marks_nothing_unless_it_succeeded
     cut = {"status": "partial", "data": {"outcome": "partial", "results_truncated": True,
                                          "results": [{"node_id": 1, "outcome": "applied"}]}}
     assert _wiped_nodes([1, 2], cut) == []
+
+
+
+@pytest.mark.parametrize("node_id", [2, "2"])
+async def test_a_set_aside_record_hides_only_the_node_it_names(client, faults, autonomous_on, node_id):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+    await auto_turn(client, service, conversation_id,
+                    use(call("apply_console_config", node_id=1, lines=["interface Loopback9"])),
+                    use(call("apply_console_config", node_id=2, lines=["interface Loopback9"])), say("Done."))
+    path = lab_faults.faults_path(lab_file())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Malformed (a bad timestamp), but it names node 2; another lab's malformed record hides nothing here.
+    path.write_text(json.dumps({"faults": [{**a_record(), "node_id": node_id, "snapshot_taken_at": "x"},
+                                           {**a_record(lab_id=OTHER_ID), "node_id": "zz", "created_at": "x"}]}))
+
+    response = await client.get(f"{BASE}/autonomy/{grant['id']}/summary")
+
+    nodes = {node["node_id"]: node["diff"]["status"] for node in response.json()["data"]["nodes"]}
+    assert nodes == {1: "ok", 2: "hidden"}

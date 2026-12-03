@@ -101,11 +101,31 @@ def _load_strict(path: Path) -> list[dict]:
         raise StoreUnreadable(str(exc)) from None
     if not isinstance(stored, dict) or not isinstance(stored.get("faults"), list):
         raise StoreUnreadable("not a fault store")
+    return _read(path)[0]
+
+
+def _hidden_nodes(path: Path, lab_id: str) -> set[int] | None:
+    """The nodes of the lab ``lab_id`` that carry an active practice fault, and those named by any record set aside
+    (it may be one); ``None`` when a set-aside record names no node that can be read, so any node may carry one.
+    Raises :class:`StoreUnreadable` when the store exists but cannot be read."""
+    _load_strict(path)
     good, bad = _read(path)
-    if bad:
-        # A record set aside may be a fault on any node: what it hides is unknown.
-        raise StoreUnreadable("malformed records")
-    return good
+    nodes = {int(record["node_id"]) for record in good if record.get("state") == ACTIVE and record.get("lab_id") == lab_id}
+    for entry in bad:
+        if isinstance(entry, dict) and isinstance(entry.get("lab_id"), str) and entry["lab_id"] != lab_id:
+            continue  # another lab's: not this one's nodes
+        node_id = entry.get("node_id") if isinstance(entry, dict) else None
+        if isinstance(node_id, bool) or not (isinstance(node_id, int) or (isinstance(node_id, str) and node_id.isdigit())):
+            return None
+        nodes.add(int(node_id))
+    return nodes
+
+
+async def hidden_nodes(lab_file: Path, lab_id: str) -> set[int] | None:
+    """See :func:`_hidden_nodes`; read under the store's lock."""
+    path = faults_path(lab_file)
+    async with _lock(path):
+        return await asyncio.to_thread(_hidden_nodes, path, lab_id)
 
 
 def lab_file_for(scoped: str, lab_id: str) -> Path | None:
