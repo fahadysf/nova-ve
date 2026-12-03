@@ -1626,8 +1626,9 @@ async def test_a_dispatched_command_cancelled_or_interrupted_unconfirmed_is_inde
     assert [entry["status"] for entry in after["restore"]] == ["unknown"]
 
 
+@pytest.mark.parametrize("reset,reason", [(False, "console_unresponsive"), (True, "console_disconnected")])
 @pytest.mark.asyncio
-async def test_a_console_that_stops_reading_fails_the_run_within_the_bound(harness, monkeypatch):
+async def test_a_console_that_stops_reading_fails_the_run_within_the_bound(harness, monkeypatch, reset, reason):
     from app.services import console_recording
 
     monkeypatch.setattr(console_recording, "CONSOLE_SEND_TIMEOUT", 0.2)
@@ -1638,6 +1639,8 @@ async def test_a_console_that_stops_reading_fails_the_run_within_the_bound(harne
             pass
 
         async def drain(self):
+            if reset:
+                raise ConnectionResetError()
             await asyncio.sleep(30)
 
         def close(self):
@@ -1647,7 +1650,7 @@ async def test_a_console_that_stops_reading_fails_the_run_within_the_bound(harne
     started = time.monotonic()
     record = await harness.run()
     assert time.monotonic() - started < 5
-    assert record["status"] == "failed" and record["reason"] == "console_unresponsive"
+    assert (record["status"], record["reason"]) == ("failed", reason)
     assert record["sent"] == [{"index": 1, "status": "unknown"}]  # left the relay; the device never took it
     assert harness.service._runs == {} and not harness.session.console_busy
     harness.session._up_writer = None

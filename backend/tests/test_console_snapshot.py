@@ -343,6 +343,83 @@ async def test_ios_restore_replaces_the_configuration_across_a_host_name_change(
     await env.settled()
 
 
+@pytest.mark.usefixtures("quick_nudge")
+@pytest.mark.parametrize("disconnect", ["viewer", "viewer_reset", "device"])
+@pytest.mark.asyncio
+async def test_ios_restore_waiting_for_redraw_distinguishes_viewer_and_device_loss(config_env, disconnect, monkeypatch):
+    device = CheckpointIol()
+    device.files[NAME] = ("Router", ["interface Loopback1"])
+    device.config_lines = ["interface Loopback10"]
+    device.replace_waits_for_redraw = True
+    env = await config_env(device)
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    session.start_recording()
+
+    task = asyncio.create_task(restore(env, expected_host="Router", snapshot_host="Router"))
+    await viewer.wait_for("Rollback Done")
+    assert not task.done() and device.config_lines == ["interface Loopback1"]
+    if disconnect == "viewer":
+        lookup = (env.lab_file, LAB_ID, NODE_ID, "primary", "admin")
+        assert session.attachment is not None
+        assert env.recorder.find_attached(*lookup, attachment=session.attachment) is session
+
+        # Release wakes the relay to close it. Probe the detached session in
+        # the same event-loop turn, while the device connection is still ready.
+        release = session.release_console
+        restore_owner = session._input_owner
+        reacquire_attempts = []
+
+        def release_and_try_reacquiring(owner):
+            was_owned = session.console_busy and owner is restore_owner
+            release(owner)
+            if was_owned:
+                ready_and_released = session.ready and not session.console_busy
+                next_owner = object()
+                acquired = session.acquire_console(next_owner)
+                reacquire_attempts.append((ready_and_released, acquired))
+                if acquired:
+                    release(next_owner)
+
+        monkeypatch.setattr(session, "release_console", release_and_try_reacquiring)
+        viewer.close()
+        assert await until(lambda: env.recorder.find_attached(*lookup) is None)
+        assert session.console_busy and not session.status()["recording"]
+        assert env.recorder.endpoint_attached(session.target_host, session.target_port) is session
+        assert env.recorder.find_attached(*lookup, attachment=session.attachment) is None
+    elif disconnect == "viewer_reset":
+        reset_seen = asyncio.Event()
+
+        async def reset_on_drain():
+            reset_seen.set()
+            raise ConnectionResetError("viewer reset during console output")
+
+        # Keep the input side open so the output pump sees the reset first.
+        assert session.console_busy
+        monkeypatch.setattr(session._client_writer, "drain", reset_on_drain)
+        await device.log("Console message after rollback")
+        await asyncio.wait_for(reset_seen.wait(), timeout=2)
+    else:
+        device.disconnect()
+
+    result = await task
+
+    assert result.via == "shared" and result.changes_sent
+    if disconnect == "viewer":
+        assert reacquire_attempts == [(True, False)]
+    if disconnect != "device":
+        assert (result.status, result.reason) == ("restored", None), result
+        assert "\x12" in device.received
+        assert result.export_text is not None and "interface Loopback1\n" in result.export_text
+        assert device.submitted[-1] == "terminal length 24"
+    else:
+        assert (result.status, result.reason) == ("failed", "console_disconnected"), result
+        assert result.export_text is None and "show running-config" not in device.submitted
+    assert await until(lambda: env.recorder.session_by_id(session.session_id) is None)
+    await env.settled()
+
+
 @pytest.mark.asyncio
 async def test_a_restore_to_another_host_name_than_the_snapshots_stops(config_env):
     device = CheckpointIol()

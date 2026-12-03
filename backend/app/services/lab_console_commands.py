@@ -2468,6 +2468,7 @@ class ConsoleCommandService:
                     snippet_id=context.definition.id, revision=context.definition.revision, variables={},
                     console_session=session.session_id, runtime_generation=generation,
                     recorder=context.automation._recorder(), audit=context.audit, headless=False, lease_owner=None,
+                    keep_upstream_on_viewer_loss=context.definition.id == RESTORE_DEFINITION_ID,
                 )
             except SnippetStartError as exc:
                 raise _refusal(exc) from None
