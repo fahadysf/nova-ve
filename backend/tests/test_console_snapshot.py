@@ -2389,3 +2389,102 @@ async def test_the_snapshot_cap_holds_for_a_retried_node(client, auto_console, m
     assert (result["status"], result["autonomy"]["reason"]) == ("awaiting_approval", "snapshot_failed")
     assert record.snapshots[2].reason == "snapshot_limit" and len(engine_.snapshots) == calls
     assert [call["node_id"] for call in engine_.calls] == [1]
+
+
+# -- critic round 6 (#563 part 2) ------------------------------------------------------------------------
+
+from tests.test_lab_assistant_review import lifecycle, lifecycle_response  # noqa: E402,F401
+
+
+@pytest.mark.asyncio
+async def test_a_wipe_through_the_assistant_drops_the_nodes_snapshot(client, auto_console):
+    service, engine_ = auto_console, auto_console.engine
+    grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id, configure_call())
+    first = engine_.snapshots[0]["checkpoint"]
+    # The wipe waits for the user; their approval runs it (here: its outcome, as the wipe operation reports it).
+    await console_turn(client, service, conversation_id, use(call("wipe_nodes", node_ids=[1])))
+    wipe = service._plans[data_of(results(service)[0])["plan_id"]]
+    wipe.status = "applying"
+
+    await service._lifecycle_outcome(ALICE, wipe, lifecycle_response("wipe", [1]))
+
+    assert wipe.status == "applied" and 1 not in service._grants[grant["id"]].snapshots
+    summary = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+    assert summary["nodes"] == []  # no restore of the checkpoint file the wipe deleted
+    gone = await client.post(f"{BASE}/autonomy/{grant['id']}/nodes/1/restore")
+    assert (gone.status_code, gone.json()["reason"]) == (404, "no_snapshot")
+    # The next change takes a fresh snapshot, with a new checkpoint file.
+    await console_turn(client, service, conversation_id, configure_call(lines=["interface Loopback30"]))
+    assert len(engine_.snapshots) == 2 and engine_.snapshots[1]["checkpoint"] != first
+    (node,) = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]["nodes"]
+    assert node["checkpoint_file"] == engine_.snapshots[1]["checkpoint"] and node["restore"]["available"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_node_removed_through_the_assistant_loses_its_snapshot_and_host(client, auto_console, lifecycle):
+    service = auto_console
+    grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id, configure_call(node_id=2))
+    record = service._grants[grant["id"]]
+    assert 2 in record.snapshots and any(key[2] == 2 for key in service._node_hosts)
+    await console_turn(client, service, conversation_id, use(call("remove_node", node_id=2)))
+    card = data_of(results(service)[0])
+
+    applied = await client.post(f"{BASE}/plans/{card['plan_id']}/apply", json={"confirm": True})
+
+    assert applied.status_code == 200, applied.text
+    assert 2 not in record.snapshots and not any(key[2] == 2 for key in service._node_hosts)
+
+
+@pytest.mark.asyncio
+async def test_diffs_are_worked_out_off_the_event_loop(client, auto_console, monkeypatch):
+    import threading
+
+    service, engine_ = auto_console, auto_console.engine
+    threads = []
+    original = autonomy.config_diff
+
+    def recording(*args, **kwargs):
+        threads.append(threading.current_thread() is threading.main_thread())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(autonomy, "config_diff", recording)
+    grant, conversation_id = await grant_on(client)
+    await console_turn(client, service, conversation_id, configure_call())  # the wrap-up export diffs once
+    for _ in range(3):
+        summary = (await client.get(f"{BASE}/autonomy/{grant['id']}/summary")).json()["data"]
+    assert "+interface Loopback9" in summary["nodes"][0]["diff"]["unified"]
+    await client.post(f"{BASE}/autonomy/{grant['id']}/summary/refresh")
+    plan = (await client.post(f"{BASE}/autonomy/{grant['id']}/nodes/1/restore")).json()["data"]["plan"]
+    await client.post(f"{BASE}/plans/{plan['id']}/apply", json={"confirm": True})
+    await client.get(f"{BASE}/autonomy/{grant['id']}/summary")
+
+    # One diff per export (wrap-up, refresh, restore), each in a worker thread; reading the summary diffs nothing.
+    assert threads == [False, False, False]
+
+
+@pytest.mark.parametrize("hook", [False, True])
+@pytest.mark.asyncio
+async def test_real_engine_console_access_turned_off_cancels_an_export(real_auto, monkeypatch, hook):
+    device = CheckpointIol()
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["interface Loopback77"])
+    assert (await service._autonomy_apply(turn_, plan))["status"] == "applied"
+    exports = device.submitted.count("show running-config")
+
+    def switch_off():
+        monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", False)
+        if hook:
+            service.end_disabled_grants()
+
+    # The next prepare phase is the export's: the switch goes off as its console is signed in, before it starts.
+    _Probe(monkeypatch, 1, switch_off)
+
+    await service._export_nodes(grant, ADMIN, [NODE_ID], 30)
+
+    snapshot_ = grant.snapshots[NODE_ID]
+    assert (snapshot_.after_status, snapshot_.after_reason) == ("unavailable", "cancelled")
+    assert device.submitted.count("show running-config") == exports
+    await env.settled()
+    assert not env.service.busy(ADMIN.username)

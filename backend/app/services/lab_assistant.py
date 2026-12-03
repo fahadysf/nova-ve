@@ -3097,9 +3097,27 @@ class LabAssistantService:
         plan.status, plan.errors = PLAN_APPLIED, []
         plan.result_status = 200
         plan.result = {"status": payload.get("status"), "message": payload.get("message"), **(payload.get("data") or {})}
+        if plan.design.get("operation") == "wipe":
+            # The wipe deleted the nodes' disks, checkpoint files included.
+            self._forget_nodes(plan.lab_id, plan.design.get("node_ids") or [])
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "success", 200, False)
         return self._success(plan, replayed=False)
+
+    def _forget_nodes(self, lab_id: str | None, node_ids: list) -> None:
+        """After a wipe or a removal through the assistant (#563): drop those nodes' snapshots from every
+        Autonomous session of the lab and the hosts their consoles showed. The next change takes a fresh
+        snapshot, the summary offers no restore of a checkpoint file the wipe deleted, and the device check does
+        not expect a host the wiped node no longer shows."""
+        wanted = {int(node_id) for node_id in node_ids if str(node_id).isdigit()}
+        if not lab_id or not wanted:
+            return
+        for grant in self._grants.values():
+            if grant.lab_id == lab_id:
+                for node_id in wanted:
+                    grant.snapshots.pop(node_id, None)
+        for key in [key for key in self._node_hosts if key[1] == lab_id and key[2] in wanted]:
+            del self._node_hosts[key]
 
     async def _apply_link(self, user: UserRead, plan: Plan, scoped: str) -> tuple[int, dict]:
         """Save and enforce the reviewed settings at the reviewed revision; any other revision refuses."""
@@ -3192,6 +3210,7 @@ class LabAssistantService:
         plan.status, plan.errors = PLAN_APPLIED, []
         plan.result_status = 200
         plan.result = {"node_id": node_id, "revision": body.get("revision"), "message": message}
+        self._forget_nodes(plan.lab_id, [node_id])
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "success", 200, False)
         return self._success(plan, replayed=False)
@@ -3590,8 +3609,11 @@ class LabAssistantService:
         remaining = None
         # Only an export that completed (no reason: not cut short, not truncated) is compared or kept.
         if result.export_text is not None and not result.truncated and result.reason is None:
-            remaining = autonomy.config_diff(snapshot.export_text or "", result.export_text, snapshot.ignore)
-            snapshot.after_text, snapshot.after_at = result.export_text, _now()
+            # Off the event loop: a diff of two large exports takes a while.
+            remaining = await asyncio.to_thread(
+                autonomy.config_diff, snapshot.export_text or "", result.export_text, snapshot.ignore,
+            )
+            snapshot.after_text, snapshot.after_at, snapshot.after_diff = result.export_text, _now(), remaining
             snapshot.after_status, snapshot.after_reason = "ok", None
         view = {
             "status": result.status, "reason": result.reason, "message": result.message, "run_id": result.run_id,
@@ -5312,7 +5334,9 @@ class LabAssistantService:
                 continue
 
             # An export only reads: it is cancelled by Stop when it runs, never refused for it.
-            started, release = self._grant_run(grant, lab_file, lab_id, lambda: False)
+            started, release = self._grant_run(
+                grant, lab_file, lab_id, lambda: grant.stop_requested or not self._console_switched_on(),
+            )
             try:
                 result = await asyncio.wait_for(lcc.get_console_command_service().export_config(
                     user=user, lab_file=lab_file, lab_id=lab_id, lab_data=data, node_id=snapshot.node_id,
@@ -5329,7 +5353,11 @@ class LabAssistantService:
             if result.status != lcc.SNAPSHOT_TAKEN or result.export_text is None:
                 unavailable(snapshot, result.reason or "export_failed")
                 continue
-            snapshot.after_text, snapshot.after_at = result.export_text, _now()
+            # Off the event loop, once per export: the summary only reads it.
+            worked_out = await asyncio.to_thread(
+                autonomy.config_diff, snapshot.export_text or "", result.export_text, snapshot.ignore,
+            )
+            snapshot.after_text, snapshot.after_at, snapshot.after_diff = result.export_text, _now(), worked_out
             snapshot.after_status, snapshot.after_reason = "ok", None
 
     async def autonomy_wrap_up(self, turn: Turn) -> None:

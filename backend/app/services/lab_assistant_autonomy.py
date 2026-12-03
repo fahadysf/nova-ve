@@ -133,6 +133,9 @@ class NodeSnapshot:
     after_at: float | None = None
     after_status: str | None = None
     after_reason: str | None = None
+    # The diff of ``export_text`` to ``after_text``, worked out off the event loop when ``after_text`` was set
+    # (:func:`config_diff`); the summary only reads it.
+    after_diff: dict | None = None
 
 
 @dataclass
@@ -446,8 +449,10 @@ def node_view(snapshot: NodeSnapshot, saved: bool) -> dict:
     if snapshot.status != SNAPSHOT_TAKEN or snapshot.export_text is None:
         diff["reason"] = "no_snapshot"
     elif snapshot.after_status == "ok" and snapshot.after_text is not None:
-        diff.update(config_diff(snapshot.export_text, snapshot.after_text, snapshot.ignore), status="ok",
-                    as_of=int(snapshot.after_at or 0))
+        worked_out = snapshot.after_diff
+        if worked_out is None:
+            worked_out = config_diff(snapshot.export_text, snapshot.after_text, snapshot.ignore)
+        diff.update(worked_out, status="ok", as_of=int(snapshot.after_at or 0))
     elif snapshot.after_status is None:
         diff["status"] = "not_refreshed"
     else:
