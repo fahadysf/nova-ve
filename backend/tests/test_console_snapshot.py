@@ -241,6 +241,7 @@ async def test_stop_during_checkpoint_cleanup_prevents_the_next_configuration_ru
     assert await until(lambda: "terminal length 24" in device.submitted, timeout=10)
     context, stopped = env.service.stop_run(
         user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, console="primary",
+        lease_id=env.service._live[ADMIN.username].lease.id,
     )
     assert stopped
     result = await pending
