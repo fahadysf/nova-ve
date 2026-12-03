@@ -1450,3 +1450,27 @@ async def test_an_unreadable_progress_file_is_set_aside_not_overwritten(client, 
     assert aside.read_text() == "[not a record"
     assert json.loads(path.read_text())["tasks"]["1"]["1"]["hints"] == ["nudge"]
     assert "could not be read" in caplog.text
+
+
+async def test_a_failed_move_puts_the_assistant_stores_back(client, faults, labs, monkeypatch):
+    from app.routers import labs as labs_routes
+
+    service = faults
+    _plan, record = await injected(client, service)
+    await lab_tasks.record_hint(lab_file(), EXISTING_ID, "alice", 1, 1, "nudge")
+    stores = lab_faults.faults_path(lab_file()).parent
+
+    class Recorder:
+        def relocate_lab(self, source, target):
+            # Fails after the lab file and its stores were moved: the move must undo both.
+            raise OSError("relay relocation failed")
+
+    monkeypatch.setattr(labs_routes, "get_console_recorder", lambda: Recorder())
+    response = await client.post(f"/api/labs/_/{LAB}/move", json={"target_folder": "team/moved"})
+
+    assert response.json()["code"] == 500, response.text
+    assert (labs / LAB).exists() and not moved_file().exists()
+    assert (stores / "faults.json").exists() and lab_tasks.progress_path(lab_file(), "alice").exists()
+    assert not lab_faults.faults_path(moved_file()).parent.exists()
+    assert [entry["fault_id"] for entry in stored_records()] == [record["fault_id"]]
+    assert [fault["fault_id"] for fault in await listed(client)] == [record["fault_id"]]
