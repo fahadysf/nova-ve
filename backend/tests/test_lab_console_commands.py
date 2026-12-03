@@ -107,6 +107,7 @@ limits: {step_timeout: 2, run_timeout: 30, max_output_bytes: 65536, per_command_
 
 TEMPLATE_PROFILES = {"iol": "ios", "vyos": "vyos", "vyos-bare": "vyos-bare"}
 SHIPPED_PROFILES = Path(console_profiles.__file__).resolve().parents[2] / "console_profiles"
+SHIPPED_SILENT_WAKE_WAIT = lcc.SILENT_WAKE_WAIT
 
 
 # ---------------------------------------------------------------------------
@@ -208,9 +209,10 @@ def cmd_env(tmp_path, monkeypatch):
             console_snippets=[], console_profile=TEMPLATE_PROFILES.get(key), key=key,
         ),
     )
-    # Keep the suite quick.
+    # Loopback stand-ins answer promptly unless a test schedules a delay.
     monkeypatch.setattr(sd, "DEFAULT_SETTLE_SECONDS", 0.1)
     monkeypatch.setattr(lcc, "PREPARE_SETTLE", 0.15)
+    monkeypatch.setattr(lcc, "SILENT_WAKE_WAIT", 0.2)
     NodeRuntimeService.reset_registry()
     yield tmp_path
     NodeRuntimeService.reset_registry()
@@ -874,7 +876,7 @@ async def test_a_log_line_after_the_prompt_is_seen_through_and_the_prompt_redraw
 
     assert (result.status, result.reason) == ("succeeded", None), result
     assert _keys(env).startswith(keys)
-    # Wake keys aside (^C waits 2 s for an answer, Ctrl-R as long), no waiting for a prompt that was drawn.
+    # A redraw should continue without waiting out the sign-in step timeout.
     assert loop.time() - started < (8.0 if keys.startswith("\x03") else 2.0)
     await env.settled()
 
@@ -887,6 +889,7 @@ async def test_a_log_line_after_the_prompt_of_an_ios_sign_in_is_redrawn_at_once_
     (%SEC_LOGIN, PRIV_AUTH) after ``Router#`` that follows the password is
     redrawn with Ctrl-R at once, not after the step timeout."""
     monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    monkeypatch.setattr(lcc, "SILENT_WAKE_WAIT", SHIPPED_SILENT_WAKE_WAIT)
     assert lcc.PREPARE_STEP_TIMEOUT == 15.0
     env = await make_env(_LogsAfterPrompt(setup=False, console_login=("admin", "Pw-1"), silent_interrupt=True))
     console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1")

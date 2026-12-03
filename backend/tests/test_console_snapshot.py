@@ -42,7 +42,7 @@ def vyos():
 def quick_nudge(monkeypatch):
     """As live (#601), a restored IOS device prints log lines after its next export's prompt and no prompt after
     them: the redisplay key that brings it back comes within the test profiles' 2 second step timeout."""
-    monkeypatch.setattr(lcc, "NUDGE_QUIET", 0.5)
+    monkeypatch.setattr(lcc, "NUDGE_QUIET", 0.25)
 
 
 # ---------------------------------------------------------------------------
