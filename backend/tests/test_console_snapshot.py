@@ -1349,6 +1349,87 @@ async def test_real_engine_vyos_snapshot_change_and_restore(real_auto):
     await env.settled()
 
 
+@pytest.mark.usefixtures("quick_nudge")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["ios", "vyos"])
+async def test_real_engine_the_restore_plan_says_what_happens_to_the_startup_configuration(real_auto, platform):
+    """#602: on IOS and VyOS the plan's ``startup_note`` explains the effect on startup configuration and says
+    when the session saved the node."""
+    if platform == "ios":
+        device = CheckpointIol()
+        env, service, conversation, turn_, grant = await real_auto(device)
+        line = "interface Loopback77"
+    else:
+        device = CheckpointVyos()
+        env, service, conversation, turn_, grant = await real_auto(device, template="vyos", node_type="qemu")
+        line = "set interfaces dummy dum77"
+    plan = await auto_plan(service, conversation, turn_, [line])
+    assert (await service._autonomy_apply(turn_, plan))["status"] == "applied"
+
+    # Not saved by the session: the general note, which covers a save the plan cannot see.
+    plan_view = (await service.create_restore_plan(ADMIN, grant.id, NODE_ID))["plan"]
+    general = plan_view["preview"]["diff"]["startup_note"]
+    assert general.startswith("A restore does not touch the startup configuration. If this session saved r1, ")
+    assert "a reload brings back the last saved configuration" in general
+    assert "A save after the restore saves the restored running configuration" in general
+    assert "may differ from the original startup configuration" in general
+    assert "snapshot covers only the running configuration" in general
+    assert general not in plan_view["preview"]["text"]
+    assert "nothing is saved to the startup configuration" in plan_view["preview"]["text"]
+    assert plan_view["preview"]["diff"]["save"] is False
+
+    # Saved by the session: the note says so, and the restore still saves nothing.
+    saved = await service._create_review_plan(turn_, conversation, "save_node_config", {"node_id": NODE_ID})
+    turn_.plan_ids.append(saved.id)
+    assert (await service._autonomy_apply(turn_, saved))["status"] == "applied"
+    assert saved.result["saved"] is True
+    plan_view = (await service.create_restore_plan(ADMIN, grant.id, NODE_ID))["plan"]
+    note = plan_view["preview"]["diff"]["startup_note"]
+    assert note.startswith("A restore does not touch the startup configuration. This session saved r1. "
+                           "A reload brings back the last saved configuration, which may be the result of an "
+                           "earlier restore.")
+    assert "may differ from the original startup configuration" in note
+    assert note not in plan_view["preview"]["text"]
+    assert plan_view["preview"]["diff"]["save"] is False
+    await env.settled()
+
+
+@pytest.mark.usefixtures("quick_nudge")
+@pytest.mark.asyncio
+async def test_real_engine_second_restore_keeps_the_configuration_saved_after_the_first_restore(real_auto):
+    device = CheckpointIol()
+    original = ["interface Loopback1"]
+    device.config_lines = list(original)
+    env, service, conversation, turn_, grant = await real_auto(device)
+    changed = await auto_plan(service, conversation, turn_, ["interface Loopback77"])
+    assert (await service._autonomy_apply(turn_, changed))["status"] == "applied"
+
+    first_save = await service._create_review_plan(turn_, conversation, "save_node_config", {"node_id": NODE_ID})
+    turn_.plan_ids.append(first_save.id)
+    assert (await service._autonomy_apply(turn_, first_save))["status"] == "applied"
+    assert device.saved == [*original, "interface Loopback77"]
+
+    first_restore = (await service.create_restore_plan(ADMIN, grant.id, NODE_ID))["plan"]
+    status, body = await service.apply_plan(ADMIN, first_restore["id"], request=None, db=None, confirm=True)
+    assert status == 200 and body["console_restore"]["status"] == "restored", body
+    assert device.config_lines == original
+    assert device.saved == [*original, "interface Loopback77"]
+
+    second_save = await service._create_review_plan(turn_, conversation, "save_node_config", {"node_id": NODE_ID})
+    turn_.plan_ids.append(second_save.id)
+    assert (await service._autonomy_apply(turn_, second_save))["status"] == "applied"
+    assert device.saved == original
+
+    second_restore = (await service.create_restore_plan(ADMIN, grant.id, NODE_ID))["plan"]
+    note = second_restore["preview"]["diff"]["startup_note"]
+    assert "A reload brings back the last saved configuration, which may be the result of an earlier restore." in note
+    status, body = await service.apply_plan(ADMIN, second_restore["id"], request=None, db=None, confirm=True)
+    assert status == 200 and body["console_restore"]["status"] == "restored", body
+    assert device.config_lines == device.saved == original
+    assert device.submitted.count("write memory") == 2
+    await env.settled()
+
+
 @pytest.mark.asyncio
 async def test_real_engine_a_failed_checkpoint_types_no_configuration_line(real_auto):
     device = CheckpointIol()

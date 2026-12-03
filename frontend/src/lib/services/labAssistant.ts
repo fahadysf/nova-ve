@@ -540,6 +540,8 @@ export interface AssistantConsoleRestorePreview {
     taken_at: number;
     checkpoint_file: string;
     save: false;
+    /** What the restore leaves of the startup configuration, in plain words, supplied by the server (#602). */
+    startup_note?: string;
     /** Restoring a practice fault (#564): back to the checkpoint saved right before it was typed. */
     fault?: { fault_id: string; title: string };
   };

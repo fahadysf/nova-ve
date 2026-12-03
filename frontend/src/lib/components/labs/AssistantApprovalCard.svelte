@@ -679,6 +679,9 @@
       <TriangleAlert class="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
       <span class="min-w-0 break-words">Replaces the running configuration. Nothing is saved, and lab changes are not reverted.</span>
     </p>
+    {#if restore.startup_note}
+      <p class="break-words text-gray-300" data-testid="approval-restore-startup">{restore.startup_note}</p>
+    {/if}
     {#if plan.status === 'applied' && restoreRemaining(plan)?.unified}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <div role="group" tabindex="0" aria-label="What still differs from the snapshot"

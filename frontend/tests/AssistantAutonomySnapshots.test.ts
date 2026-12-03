@@ -20,7 +20,7 @@ import AssistantApprovalCard from '$lib/components/labs/AssistantApprovalCard.sv
 import AutonomySummaryPanel from '$lib/components/labs/AutonomySummaryPanel.svelte';
 import LabAssistant from '$lib/components/labs/LabAssistant.svelte';
 import {
-  CHECKPOINT_FILE, GRANT_ID, LAB, RESTORE_PLAN_ID, autonomyStatus, autonomySummary, consoleRestorePlan, grant, summaryNode
+  CHECKPOINT_FILE, GRANT_ID, LAB, RESTORE_PLAN_ID, RESTORE_STARTUP_NOTE, autonomyStatus, autonomySummary, consoleRestorePlan, grant, summaryNode
 } from './labAssistantFixtures';
 
 const loadLabAssistantStatus = vi.fn();
@@ -183,6 +183,7 @@ describe('a restore', () => {
     expect(screen.getByTestId('approval-title')).toHaveTextContent("Restore R1's configuration");
     expect(screen.getByTestId('approval-restore-facts')).toHaveTextContent(CHECKPOINT_FILE);
     expect(screen.getByTestId('approval-restore-warning')).toHaveTextContent('Nothing is saved');
+    expect(screen.getByTestId('approval-restore-startup')).toHaveTextContent(RESTORE_STARTUP_NOTE);
 
     await fireEvent.click(screen.getByTestId('approval-approve'));
 
@@ -195,6 +196,23 @@ describe('a restore', () => {
       'Restored: the configuration matches the snapshot.'
     ));
     expect(applyAssistantPlan).toHaveBeenCalledWith(RESTORE_PLAN_ID, { revision: 4, confirm: true });
+  });
+
+  it('says what happens to the startup configuration, in the words the server sent', () => {
+    const note = 'A restore does not touch the startup configuration. If this session saved R1, a reload brings back the last saved configuration.';
+    const base = consoleRestorePlan();
+    const plan = { ...base, preview: { ...base.preview, diff: { ...base.preview.diff, startup_note: note } } };
+    render(AssistantApprovalCard, { props: { plan } });
+    expect(screen.getByTestId('approval-restore-startup')).toHaveTextContent(note);
+  });
+
+  it('omits the startup note paragraph when a restore plan has no note', () => {
+    const plan = consoleRestorePlan();
+    delete plan.preview.diff.startup_note;
+    render(AssistantApprovalCard, { props: { plan } });
+
+    expect(screen.queryByTestId('approval-restore-startup')).toBeNull();
+    expect(screen.getByTestId('approval-restore-warning')).toHaveTextContent('Nothing is saved');
   });
 
   it('shows what still differs after a restore', () => {

@@ -379,7 +379,7 @@ async def restore_autonomy_node(
     node_id: Annotated[int, Path(ge=1, le=100_000)],
     current_user: UserRead = Depends(get_current_user),
 ):
-    """Creates a `console_restore` plan that puts the node's running configuration back to the session's snapshot, from the checkpoint file on the device. Nothing runs until you apply the plan with `{"confirm": true}` (`POST /plans/{id}/apply`); it is never applied automatically and saves nothing. Refusals: `404 no_snapshot`, `409 snapshot_unrestorable`, `409 node_not_running`, `403 console_disabled`, `403 mode_not_allowed`, `409 too_many_plans`."""
+    """Creates a `console_restore` plan that puts the node's running configuration back to the session's snapshot, from the checkpoint file on the device. Nothing runs until you apply the plan with `{"confirm": true}` (`POST /plans/{id}/apply`); it is never applied automatically and saves nothing, and the plan's `preview.diff.startup_note` says what that leaves in the startup configuration. Refusals: `404 no_snapshot`, `409 snapshot_unrestorable`, `409 node_not_running`, `403 console_disabled`, `403 mode_not_allowed`, `409 too_many_plans`."""
     try:
         data = await lab_assistant.create_restore_plan(current_user, grant_id, node_id)
     except AssistantRefusal as exc:
