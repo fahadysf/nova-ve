@@ -273,10 +273,37 @@ async def test_a_profile_without_a_checkpoint_never_gets_a_fault(client, faults,
 # -- what a fault may contain ----------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("line,secret", [
+    ("snmp-server comm X RO", True), ("neighbor 10.0.0.2 pass X", True), ("ip ospf authentication-k X", True),
+    ("ip ospf message-d 1 md5 X", True), ("pass X", True), ("username u secret X", True),
+    ("set system login user u authentication plaintext-password X", True),
+    ("set system login user u authentication encrypted-password X", True),
+    ("set vpn ipsec authentication psk P secret X", True),
+    ("set vpn ipsec site-to-site peer P authentication pre-shared-secret X", True),
+    ("set service snmp community X authorization ro", True), ("snmp-server user u g v3 auth sha X priv aes 128 Y", True),
+    ("interface Ethernet0/1", False), ("shutdown", False), ("ip ospf cost 777", False),
+    ("ip address 10.0.0.1 255.255.255.0", False), ("set interfaces ethernet eth1 disable", False),
+    ("router ospf 1", False), ("network 10.0.0.0 0.0.0.255 area 0", False), ("passive-interface Ethernet0/1", False),
+    ("set protocols ospf area 0 network 10.0.0.0/24", False), ("ip ospf priority 0", False),
+])
+async def test_credential_words_and_their_abbreviations(line, secret):
+    from app.services.lab_assistant import _carries_secret
+
+    assert _carries_secret(profiles()["ios"], line) is secret, line
+
+
+
 @pytest.mark.parametrize("over,reason", [
     # A line the console would redact is a credential: a fault never carries one (its record is revealed later).
     ({"lines": ["interface Ethernet0/1", "tacacs-server key S3cr3t-Pa55"]}, "lines_refused"),
     ({"lines": ["snmp-server community S3cr3t-Pa55 RO"]}, "lines_refused"),
+    # Abbreviated keywords are credentials too: a console expands them.
+    ({"lines": ["snmp-server comm S3cr3t-Pa55 RO"]}, "lines_refused"),
+    ({"lines": ["router bgp 65000", "neighbor 10.0.0.2 pass S3cr3t-Pa55"]}, "lines_refused"),
+    ({"lines": ["interface Ethernet0/1", "ip ospf authentication-k S3cr3t-Pa55"]}, "lines_refused"),
+    ({"lines": ["interface Ethernet0/1", "ip ospf message-d 1 md5 S3cr3t-Pa55"]}, "lines_refused"),
+    ({"lines": ["line vty 0 4", "pass S3cr3t-Pa55"]}, "lines_refused"),
+    ({"lines": ["key chain K1", "key 1", "key-string S3cr3t-Pa55"]}, "lines_refused"),
     ({"lines": ["username admin privilege 15 secret 0 hunter22"]}, "lines_refused"),
     ({"lines": ["do reload"]}, "lines_refused"),
     ({"lines": ["x"] * 21}, "invalid_request"),

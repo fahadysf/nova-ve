@@ -1200,11 +1200,29 @@ def _config_digest(salt: str, profile_id: str, lines: list[str], save: bool, fau
     return hashlib.sha256((salt + payload).encode()).hexdigest()
 
 
+#: Words that introduce a credential on the platforms with console profiles (IOS, VyOS). Consoles accept
+#: abbreviations (IOS ``pass``, ``comm``, ``authentication-k``), so a word that is a prefix of one of them, of two
+#: characters or more, counts too.
+_SECRET_WORDS = (
+    "password", "secret", "key", "key-string", "community", "authentication-key", "message-digest-key", "md5",
+    "pre-shared-key", "pre-shared-secret", "plaintext-password", "encrypted-password", "auth", "priv", "psk",
+)
+
+
+def _secret_word(word: str) -> bool:
+    word = word.strip("'\"").lower()
+    return len(word) >= 2 and any(keyword.startswith(word) for keyword in _SECRET_WORDS)
+
+
 def _carries_secret(profile: Any, line: str) -> bool:
-    """Whether the console would redact part of ``line``: the profile's own patterns or the generic ones."""
+    """Whether ``line`` may carry a credential: the console would redact part of it (the profile's own patterns or
+    the generic ones), or one of its words is a credential keyword or an abbreviation of one (see
+    :data:`_SECRET_WORDS`). Every word counts, the first too (IOS ``password X`` under a line)."""
     from app.services import console_profiles
 
-    return console_profiles.redact_output(profile, line) != line or console_profiles.redact_generic(line) != line
+    if console_profiles.redact_output(profile, line) != line or console_profiles.redact_generic(line) != line:
+        return True
+    return any(_secret_word(word) for word in line.split())
 
 
 def _plan_fault(plan: "Plan") -> dict | None:
