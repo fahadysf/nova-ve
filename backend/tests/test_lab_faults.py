@@ -293,8 +293,7 @@ IOS_LINES = [
     ("ppp chap p X", True), ("vrrp 1 a X", True), ("snmp-server h 10.0.0.9 X", True), ("snmp-s ho 10.0.0.9 X", True),
     ("crypto ipsec spi 256 esp sha1 X", True), ("set-key X", True), ("no password", True),
     # Critic round 4: PINs, and SNMP lines abbreviated to three letters.
-    ("crypto pki token default user-pin X", True), ("crypto pki token default user-p X", True),
-    ("crypto pki token default admin-pin X", True), ("crypto pki token default so-pin X", True),
+    ("user-pin X", True), ("user-p X", True), ("admin-pin X", True), ("so-pin X", True), ("so-pi X", True),
     ("snm h 10.0.0.9 X", True), ("snm user u g v3", True), ("snm comm X", True),
     ("snmp-server enable traps", False), ("ip ospf hello-interval 5", False),
     # Critic round 3: every word counts, the first after the verbs too.
