@@ -34,9 +34,18 @@ Safety rules, in order:
   flows bring the console to its idle prompt: a step is sent only when its
   ``when`` mode is the console's classified mode right now, each step waits for
   an answer within bounds, and a sign-in prompt without a saved or default
-  sign-in refuses (``login_required``) before anything is typed. RETURN is sent
-  only at the post-boot banner; an unknown line gets one ``^C`` (headless
-  only), then refuses.
+  sign-in refuses (``login_required``) before anything is typed. A console
+  showing no line the profile knows is woken (headless only): RETURN at the
+  IOS post-boot banner; otherwise ``^C``, then the profile's redisplay key
+  (IOS Ctrl-R) only if ``^C`` drew nothing, then one RETURN only if every
+  wake key drew nothing (#572); output the profile does not know is refused
+  without RETURN. A wake key answered with a blank line gets a short wait
+  for the redraw. After a sign-in or enable step the run waits, typing
+  nothing, up to the step timeout for the next prompt and never sends a wake
+  key (#610): a step left unanswered ends the run, and a rejected secret
+  ends it as ``login_failed`` after one attempt. Asynchronous log lines
+  printed after a known prompt do not hide it; an idle prompt behind them is
+  redrawn with the redisplay key (else ``^C`` on the empty line).
 * **Secrets.** Password keystrokes go to the device only: no cast ``"i"``
   event, no log line, no audit field, no result field. The enable secret is
   typed only right after this run's own ``enable``; a sign-in password prompt
