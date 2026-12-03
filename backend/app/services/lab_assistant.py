@@ -4195,12 +4195,23 @@ class LabAssistantService:
         return len(ended)
 
     def _cancel_grant_turn(self, grant: autonomy.AutonomyGrant) -> asyncio.Task | None:
-        """Cancel the grant's running turn, if any; returns its task so a caller may wait for it."""
+        """Cancel the grant's running turn, if any; returns its task so a caller may wait for it.
+
+        A turn the grant does not own (a hint turn, which always runs in observe mode) may be the one running in
+        the grant's conversation: Stop ends that one too.
+        """
+
+        def running(turn: Turn | None) -> bool:
+            return (
+                turn is not None and turn.user == grant.user and turn.status == TURN_RUNNING
+                and turn.task is not None and not turn.task.done()
+            )
+
         turn = self._turns.get(grant.turn_id) if grant.turn_id else None
-        if (
-            turn is None or turn.user != grant.user or turn.status != TURN_RUNNING
-            or turn.task is None or turn.task.done()
-        ):
+        if not running(turn):
+            conversation = self._conversations.get(grant.conversation_id)
+            turn = self._turns.get(conversation.active_turn_id) if conversation is not None and conversation.active_turn_id else None
+        if not running(turn):
             return None
         turn.task.cancel()
         return turn.task

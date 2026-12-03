@@ -1620,3 +1620,25 @@ async def test_a_hint_turn_in_a_live_grants_conversation_applies_nothing(client,
     assert record.mode == "observe" and ram(labs) == before
     refused = payload(tool_messages(auto.script.calls[-1])[-1])
     assert refused["error"]["reason"] == "not_in_mode"
+
+
+async def test_stop_also_cancels_a_hint_turn_running_in_the_grants_conversation(client, auto, labs):
+    task = {"id": 1, "title": "OSPF", "body": "", "steps": [{"id": 1, "text": "Neighbors", "hints": {"nudge": "x"}}]}
+    rewrite(labs, lambda document: document.update({"tasks": [task]}))
+    grant, conversation_id = await grant_on(client)
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    async def hold(info):
+        entered.set()
+        await gate.wait()
+        return say("never")
+
+    auto.script.steps[:] = [hold]
+    body = {**start_turn_body(conversation_id), "context": {"kind": "hint", "task_id": 1, "step_id": 1, "level": "nudge"}}
+    response = await client.post(f"{BASE}/turns", json=body)
+    turn_id = response.json()["data"]["id"]
+    await asyncio.wait_for(entered.wait(), 5)
+    assert auto._turns[turn_id].mode == "observe" and auto._turns[turn_id].status == "running"
+    stopped = await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+    assert stopped.status_code == 200
+    assert auto._turns[turn_id].status == "cancelled"

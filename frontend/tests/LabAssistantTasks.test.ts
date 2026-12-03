@@ -72,7 +72,11 @@ describe('the Tasks tab', () => {
 
   it('asks the assistant for a hint with only the ids and level, never the step text', async () => {
     loadTasks.mockResolvedValue(withTasks);
+    loadLabAssistantStatus.mockResolvedValue(status({ tools: { enabled: true, modes: ['observe', 'review'], max_tool_calls: 24, console: true } }));
     render(LabAssistant, { props: { labId: LAB, labName: 'Existing lab' } });
+    // The user picked Review for ordinary requests; a hint must still go out as observe.
+    await fireEvent.click(await screen.findByTestId('assistant-mode-review'));
+    expect(screen.getByTestId('assistant-mode-review').getAttribute('aria-pressed')).toBe('true');
     await fireEvent.click(await screen.findByTestId('assistant-tab-tasks'));
     await fireEvent.click(await screen.findByTestId('step-hint-nudge'));
     await waitFor(() => expect(startAssistantTurn).toHaveBeenCalled());
