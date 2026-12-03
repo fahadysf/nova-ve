@@ -14,6 +14,8 @@ includes it.
   refuses the whole request before anything is sent.
 * ``GET …/console/screen`` reads the tail of the caller's own open console.
 * ``GET …/console/profile`` tells what the node's console profile allows.
+* ``POST …/console/stop`` stops the assistant run that holds the node's
+  console (#611): its user or an administrator, signed-in session only.
 * ``GET/PUT/DELETE …/console-login`` manage the node's saved console sign-in.
   Values are write-only: ``GET`` reports which fields are saved, never what
   they are, and ``PUT``/``DELETE`` need a signed-in session.
@@ -47,6 +49,7 @@ from app.config import get_settings
 from app.schemas.user import UserRead
 from app.services import audit_service, console_logins, console_profiles
 from app.services.console_recording import recording_lab_id
+from app.services.lab_assistant import lab_assistant
 from app.services.lab_console_automation import node_identity
 from app.services.lab_console_commands import (
     MAX_COMMANDS,
@@ -77,6 +80,8 @@ _EXAMPLES = (
     "ping 10.0.0.1", "ping 10.0.0.1 repeat 3", "ping 10.0.0.1 count 3", "traceroute 10.0.0.1",
 )
 _BLOCKED_WORDS_SHOWN = 200
+# How long a stop waits for the run to back out before it answers (#611).
+_STOP_SETTLE = 2.0
 
 # Refusals the REST layer words itself, whatever text the service attached.
 _REFUSAL_WORDING = {
@@ -95,6 +100,15 @@ _REFUSALS = {
         (404, "The lab or node does not exist."),
         (409, "Refused by state: the console is in use, busy, or at a prompt that needs a sign-in."),
         (422, "Unsupported: no console profile, cluster host, or a non-telnet console."),
+    )
+}
+
+_STOP_REFUSALS = {
+    code: {"description": text}
+    for code, text in (
+        (401, "Sign-in required."),
+        (403, "Lab access denied, a personal access token, or another user's run (not_your_run)."),
+        (404, "The lab or node does not exist, or lease_id does not match an active assistant run (no_active_run)."),
     )
 }
 
@@ -175,6 +189,22 @@ class ScreenResponse(BaseModel):
     status: Literal["success"] = "success"
     message: str
     data: ScreenView
+
+
+class StopView(BaseModel):
+    node_id: int
+    console: str
+    run_id: str | None = None
+    stopped: bool
+    turn_cancelled: bool
+    released: bool
+
+
+class StopResponse(BaseModel):
+    code: int = 200
+    status: Literal["success"] = "success"
+    message: str
+    data: StopView
 
 
 class LoginFlags(BaseModel):
@@ -352,6 +382,54 @@ async def read_console_screen(
     return ScreenResponse(
         message="The console is open." if screen.get("open") else "No console of yours is open on this node.",
         data=ScreenView(**screen),
+    )
+
+
+@router.post("/{lab_path:path}/nodes/{node_id}/console/stop", dependencies=[LAB_ACCESS],
+             response_model=StopResponse, responses=_STOP_REFUSALS)
+async def stop_console_run(
+    lab_path: str, node_id: int, request: Request, console: Literal["primary", "second"] = "primary",
+    lease_id: str | None = None,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Stop the assistant run that holds the node's console, as Stop in the assistant panel does.
+
+    The running command is interrupted, console settings are restored and the
+    console is released; the assistant turn the run belongs to is cancelled
+    too. Only the run's user or an administrator may stop it. Safe to repeat:
+    a call while the run is still backing out answers ``stopped: false``.
+    Supply the ``lease_id`` from the console lease event. An omitted or stale
+    id answers ``404 no_active_run``. Signed-in session only.
+    """
+    if (refusal := _session_required(request)) is not None:
+        return refusal
+    lab = _lab(current_user, lab_path)
+    if isinstance(lab, JSONResponse):
+        return lab
+    scoped, lab_file, lab_data = lab
+    if _node(lab_data, node_id) is None:
+        return _failure(404, _NODE_MISSING)
+    try:
+        context, stopped = get_console_command_service().stop_run(
+            user=current_user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, lab_data),
+            node_id=node_id, console=console, lease_id=lease_id,
+        )
+    except ConsoleCommandError as exc:
+        return _error(exc)
+    turn = lab_assistant.cancel_turn_running_in(context.turn_task) if stopped else None
+    if stopped:
+        await _auditor(current_user, lab_data, node_id, scoped)("console_run.stopped_by_user", {
+            "node_id": node_id, "console": console, "run_id": context.run_id, "run_user": context.user.username,
+            "phase": "run" if context.run_id else "prepare", "turn_cancelled": turn is not None,
+        })
+    # Let the backing out settle briefly, so the answer usually reports the console released.
+    waiting = {task for task in (context.owner_task, turn) if task is not None and task is not asyncio.current_task()}
+    if waiting:
+        await asyncio.wait(waiting, timeout=_STOP_SETTLE)
+    return StopResponse(
+        message="The assistant run was stopped." if stopped else "The assistant run is already stopping.",
+        data=StopView(node_id=node_id, console=console, run_id=context.run_id, stopped=stopped,
+                      turn_cancelled=turn is not None, released=not context.lease.active),
     )
 
 

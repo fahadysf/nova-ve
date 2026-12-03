@@ -1943,7 +1943,7 @@
                       {#if $consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
                         <span
                           class="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-amber-400 align-middle"
-                          title="Typing is paused while the assistant or a snippet uses this console"
+                          title="Keys are ignored while the AI agent or a snippet uses this console"
                           data-testid="console-lease-tab-dot"
                         ></span>
                       {/if}
@@ -1975,8 +1975,11 @@
                     }}
                   >
                     <ConsoleLeaseBanner
-                      owner={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
+                      lease={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
                       label={`Console lease for ${tab.nodeName}`}
+                      {labId}
+                      nodeId={tab.nodeId}
+                      consoleRole={tab.mode}
                     />
                     <iframe
                       title={`Guacamole console for ${tab.nodeName}`}
@@ -2123,8 +2126,11 @@
                 on:mouseenter={() => focusGuacamoleWindow(tab.id)}
               >
                 <ConsoleLeaseBanner
-                  owner={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
+                  lease={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
                   label={`Console lease for ${tab.nodeName}`}
+                  {labId}
+                  nodeId={tab.nodeId}
+                  consoleRole={tab.mode}
                 />
                 <iframe
                   title={`Guacamole console for ${tab.nodeName}`}
