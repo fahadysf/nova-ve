@@ -1425,3 +1425,28 @@ async def test_nothing_is_written_for_a_lab_that_is_gone(client, faults, labs):
     assert await lab_faults.update_record(old, "a" * 32, lambda stored: None, lab_id=EXISTING_ID) is None
 
     assert not (labs / "team" / ".recordings").exists()
+
+
+async def test_an_unreadable_fault_store_is_set_aside_not_overwritten(client, faults, caplog):
+    path = lab_faults.faults_path(lab_file())
+    path.parent.mkdir(parents=True)
+    path.write_text("{damaged")
+
+    await lab_faults.add_record(lab_file(), a_record())
+
+    (aside,) = list(path.parent.glob("faults.json.unreadable-*"))
+    assert aside.read_text() == "{damaged" and len(stored_records()) == 1
+    assert "could not be read" in caplog.text
+
+
+async def test_an_unreadable_progress_file_is_set_aside_not_overwritten(client, faults, caplog):
+    path = lab_tasks.progress_path(lab_file(), "alice")
+    path.parent.mkdir(parents=True)
+    path.write_text("[not a record")
+
+    await lab_tasks.record_hint(lab_file(), EXISTING_ID, "alice", 1, 1, "nudge")
+
+    (aside,) = [entry for entry in path.parent.iterdir() if ".unreadable-" in entry.name]
+    assert aside.read_text() == "[not a record"
+    assert json.loads(path.read_text())["tasks"]["1"]["1"]["hints"] == ["nudge"]
+    assert "could not be read" in caplog.text

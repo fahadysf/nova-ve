@@ -562,6 +562,7 @@ async def reset_progress(lab_file: Path, lab_id: str, username: str) -> dict:
             path = progress_path(target, username)
 
             def work() -> None:
+                lab_faults.set_aside_unreadable(path)
                 _store(path, record)
 
             async with _lock_for(path):
@@ -575,8 +576,8 @@ async def _update(lab_file: Path, lab_id: str, username: str, task_id: int | str
     """Apply ``change`` to one step's progress entry under the file's lock; returns the stored entry.
 
     Written where the lab is now, under its membership lock (a write that comes during a move follows the lab and
-    never recreates the old sidecar). When the lab is gone, nothing is written and the changed entry is returned all
-    the same.
+    never recreates the old sidecar); a progress file that cannot be read is set aside, never overwritten. When the
+    lab is gone, nothing is written and the changed entry is returned all the same.
     """
     from app.services import lab_faults
 
@@ -591,6 +592,7 @@ async def _update(lab_file: Path, lab_id: str, username: str, task_id: int | str
             path = progress_path(target, username)
 
             def work() -> dict:
+                lab_faults.set_aside_unreadable(path)
                 record = _load(path, lab_id)
                 entry = changed(record)
                 _store(path, record)

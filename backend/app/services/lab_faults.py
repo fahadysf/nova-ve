@@ -211,6 +211,23 @@ async def writable_lab_file(lab_file: Path, lab_id: str):
     raise LabGone(str(lab_file))
 
 
+def set_aside_unreadable(path: Path) -> None:
+    """Rename a store that exists but cannot be read to ``<name>.unreadable-<time>`` (and log it), so the write that
+    follows starts afresh and never overwrites it."""
+    if not path.exists():
+        return
+    try:
+        with path.open(encoding="utf-8") as handle:
+            stored = json.load(handle)
+        if isinstance(stored, dict):
+            return
+    except (OSError, ValueError):
+        pass
+    aside = path.with_name(f"{path.name}.unreadable-{time.time_ns()}")
+    os.replace(path, aside)
+    logger.warning("assistant store %s could not be read: kept as %s, a new one is started", path, aside.name)
+
+
 def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
@@ -323,11 +340,13 @@ async def open_count(lab_file: Path, lab_id: str) -> int:
 
 async def add_record(lab_file: Path, record: dict) -> None:
     """Store a new record (after its fault was typed). Never refused for its count: the fault is already on the
-    device. Written where the lab is now (see :func:`writable_lab_file`); raises :class:`LabGone` when it is gone."""
+    device. Written where the lab is now (see :func:`writable_lab_file`); raises :class:`LabGone` when it is gone.
+    A store that cannot be read is set aside first, never overwritten."""
     async with writable_lab_file(lab_file, str(record.get("lab_id"))) as target:
         path = faults_path(target)
 
         def work() -> None:
+            set_aside_unreadable(path)
             records, bad = _read(path)
             records.append(record)
             _store(path, _trim(records, str(record.get("lab_id"))), bad)
@@ -349,6 +368,7 @@ async def update_record(lab_file: Path, fault_id: str, change, *, lab_id: str | 
             path = faults_path(target)
 
             def work() -> dict | None:
+                set_aside_unreadable(path)
                 records, bad = _read(path)
                 for record in records:
                     if record["fault_id"] == fault_id:
