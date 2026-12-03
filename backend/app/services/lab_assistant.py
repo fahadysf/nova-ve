@@ -3229,9 +3229,33 @@ class LabAssistantService:
         if plan.design.get("operation") == "wipe":
             # The wipe deleted the nodes' disks, checkpoint files included.
             self._forget_nodes(plan.lab_id, plan.design.get("node_ids") or [])
+            await self._faults_erased(plan, plan.design.get("node_ids") or [], "node_wiped")
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "success", 200, False)
         return self._success(plan, replayed=False)
+
+    async def _faults_erased(self, plan: Plan, node_ids: list, reason: str) -> None:
+        """After a wipe or a removal through the assistant (#564): the practice faults on those nodes are ``gone``.
+        A wipe resets the node's configuration, fault included, and deletes its checkpoint file, so there is
+        nothing left to fix or to restore; the record stays for its history (``gone_reason``)."""
+        from app.routers.labs import _recording_lab_file
+        from app.services import lab_faults
+
+        wanted = {int(node_id) for node_id in node_ids if str(node_id).isdigit()}
+        if not wanted or not plan.lab_id:
+            return
+        try:
+            lab_file = _recording_lab_file(plan.target)
+            for record in await lab_faults.read_records(lab_file):
+                if (record["node_id"] in wanted and record.get("lab_id") == plan.lab_id
+                        and record.get("state") in lab_faults.OPEN_STATES):
+                    def erased(stored: dict) -> None:
+                        if stored.get("state") in lab_faults.OPEN_STATES:
+                            stored["state"], stored["gone_reason"] = lab_faults.GONE, reason
+
+                    await lab_faults.update_record(lab_file, record["fault_id"], erased)
+        except Exception:  # noqa: BLE001 — the wipe happened; a stale fault record is only shown as open
+            logger.exception("lab assistant plan %s: practice faults of the wiped nodes could not be updated", plan.id)
 
     def _forget_nodes(self, lab_id: str | None, node_ids: list) -> None:
         """After a wipe or a removal through the assistant (#563): drop those nodes' snapshots from every
@@ -3340,6 +3364,7 @@ class LabAssistantService:
         plan.result_status = 200
         plan.result = {"node_id": node_id, "revision": body.get("revision"), "message": message}
         self._forget_nodes(plan.lab_id, [node_id])
+        await self._faults_erased(plan, [node_id], "node_removed")
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "success", 200, False)
         return self._success(plan, replayed=False)

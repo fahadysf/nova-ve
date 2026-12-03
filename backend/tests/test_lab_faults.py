@@ -1050,3 +1050,42 @@ async def test_a_fault_whose_record_cannot_be_written_says_so(client, faults, mo
     applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
     assert applied["status"] == "applied" and applied["result"]["fault"] == {"fault_id": None, "recorded": False}
     assert stored_records() == []
+
+
+# -- a wipe or removal through the assistant -------------------------------------------------------------------------
+
+
+async def test_a_wipe_through_the_assistant_makes_its_nodes_faults_gone(client, faults, audit_events):
+    from tests.test_lab_assistant_review import lifecycle_response
+
+    service = faults
+    _plan, record = await injected(client, service)
+    _other_plan, other = await injected_on_r2(client, service)
+    snapshot, _events, result = await request(client, service, "wipe_nodes", node_ids=[1])
+    wipe = service._plans[result["untrusted_data"]["plan_id"]]
+    wipe.status = "applying"
+
+    # The wipe's outcome, as the wipe operation reports it.
+    await service._lifecycle_outcome(ALICE, wipe, lifecycle_response("wipe", [1]))
+
+    assert wipe.status == "applied"
+    states = {stored["fault_id"]: stored for stored in stored_records()}
+    # The wipe reset R1's configuration, fault included, and deleted its checkpoint file.
+    assert (states[record["fault_id"]]["state"], states[record["fault_id"]]["gone_reason"]) == ("gone", "node_wiped")
+    assert states[other["fault_id"]]["state"] == "active"
+    shown = {fault["fault_id"]: fault for fault in await listed(client)}
+    assert shown[record["fault_id"]]["gone_reason"] == "node_wiped" and shown[other["fault_id"]]["gone_reason"] is None
+    restored = await restore(client, record["fault_id"])
+    assert (restored.status_code, restored.json()["reason"]) == (409, "fault_gone") and service.engine.restores == []
+    # Its task is gone; R2's stays.
+    tasks = (await client.get(TASKS)).json()["data"]["tasks"]
+    assert [task["fault"]["node_id"] for task in tasks] == [2]
+    # Reveal still tells what it was.
+    assert (await reveal(client, record["fault_id"])).json()["data"]["lines"] == FAULT_LINES
+
+
+async def injected_on_r2(client, service):
+    plan = await fault_plan(client, service, node_id=2, checks=[{**CHECKS[0], "node_id": 2}])
+    assert (await apply(client, plan["id"])).status_code == 200
+    (record,) = [stored for stored in stored_records() if stored["node_id"] == 2]
+    return plan, record

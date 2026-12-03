@@ -378,6 +378,8 @@ def public_view(record: dict, state: str) -> dict:
         "created_by": record.get("created_by"), "created_at": _iso(record.get("created_at")),
         "snapshot_taken_at": _iso(record.get("snapshot_taken_at")), "revealed_at": _iso(record.get("revealed_at")),
         "restored_at": _iso(record.get("restored_at")),
+        # Why a fault is gone when the server knows: its node was wiped or removed through the assistant.
+        "gone_reason": record.get("gone_reason") if isinstance(record.get("gone_reason"), str) else None,
     }
 
 
