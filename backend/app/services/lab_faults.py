@@ -162,13 +162,15 @@ def _scan_for(lab_id: str) -> Path | None:
 
 
 def resolve_lab_file(lab_file: Path, lab_id: str) -> Path | None:
-    """The lab file whose sidecar holds the stores written for lab ``lab_id``: ``lab_file`` while a lab file is
-    there (the stores sit beside the path; a lab replaced at the path keeps its predecessor's records, which then
-    read as gone), else wherever the lab ``lab_id`` was moved to; ``None`` when it is nowhere. Reads lab files:
-    call it off the event loop."""
+    """The lab file of lab ``lab_id`` now, beside which its stores are written: ``lab_file`` while it is still that
+    lab (a lab without an id is known by its file name), else wherever the lab was moved to; ``None`` when it is
+    nowhere (deleted, or replaced at its path by another lab: nothing is then written for it, and its records,
+    which stay beside the path, read as gone). Reads lab files: call it off the event loop."""
     lab_file = Path(lab_file)
     if lab_file.is_file():
-        return lab_file
+        identity = _identity_of(lab_file)
+        if identity == lab_id or (not identity and lab_file.name == lab_id):
+            return lab_file
     return _scan_for(lab_id)
 
 

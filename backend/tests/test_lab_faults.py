@@ -534,7 +534,8 @@ async def test_a_fault_whose_node_or_lab_changed_is_gone(client, faults, labs, c
     response = await restore(client, record["fault_id"])
 
     assert response.status_code == 409 and response.json()["reason"] == "fault_gone", response.text
-    assert stored_records()[0]["state"] == "gone"
+    # A replaced lab gets nothing written for it (its record stays as it was); it reads as gone all the same.
+    assert stored_records()[0]["state"] == ("active" if change == "lab_replaced" else "gone")
     assert service.engine.restores == []
     assert (await listed(client))[0]["state"] == "gone"
     tasks = (await client.get(TASKS)).json()["data"]["tasks"]
@@ -839,7 +840,7 @@ async def test_the_summary_hides_nothing_without_a_fault_on_the_node(client, fau
     await auto_turn(client, service, conversation_id,
                     use(call("apply_console_config", node_id=1, lines=["interface Loopback9"])), say("Done."))
     # A fault on another node, or another lab's record on this node, hides nothing here.
-    await lab_faults.add_record(lab_file(), {**lab_faults.new_record(
+    seed_records({**lab_faults.new_record(
         lab_id=OTHER_ID, node_id=1, node_name="R1", node_identity=[], title="t", lines=["x"], checks=[],
         checkpoint="nova-0123456789ab.cfg", snapshot_taken_at=0, snapshot_host=None, profile_id="ios", created_by="alice",
         plan_id="p"), "node_id": 1})
@@ -887,6 +888,14 @@ async def test_faults_key_by_node_id_when_nodes_share_an_identity(client, faults
 # -- how many faults a lab keeps --------------------------------------------------------------------------------------
 
 
+def seed_records(*records):
+    """Write records straight into the lab's store (as an earlier lab at this path left them)."""
+    path = lab_faults.faults_path(lab_file())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = json.loads(path.read_text())["faults"] if path.exists() else []
+    path.write_text(json.dumps({"faults": existing + list(records)}))
+
+
 def a_record(lab_id=EXISTING_ID, state="active", created_at=1.0):
     record = lab_faults.new_record(
         lab_id=lab_id, node_id=1, node_name="R1", node_identity=["qemu", "router", "u-1"], title="t", lines=["shutdown"],
@@ -919,7 +928,7 @@ async def test_only_ended_records_are_dropped(client, faults):
     path = lab_file()
     for index in range(5):
         await lab_faults.add_record(path, a_record(state="restored", created_at=float(index)))
-    await lab_faults.add_record(path, a_record(lab_id=OTHER_ID, created_at=0.5))
+    seed_records(a_record(lab_id=OTHER_ID, created_at=0.5))
     for index in range(lab_faults.MAX_FAULTS - 6):
         await lab_faults.add_record(path, a_record(created_at=100.0 + index))
     assert len(stored_records()) == lab_faults.MAX_FAULTS
@@ -1618,3 +1627,30 @@ async def test_the_summary_hides_every_diff_while_a_set_aside_store_lies_beside_
     # An administrator removed (or merged) the set-aside file: the diff shows again.
     aside.unlink()
     assert (await summary_node(client, grant["id"]))["diff"]["status"] == "ok"
+
+
+
+async def test_a_write_racing_a_new_lab_at_the_old_path_follows_its_own_lab(client, faults, labs):
+    from app.services.lab_service import lab_membership_lock
+
+    old, new = lab_file(), moved_file()
+    async with lab_membership_lock(LAB):
+        fault_write = asyncio.create_task(lab_faults.add_record(old, a_record()))
+        progress_write = asyncio.create_task(lab_tasks.record_hint(old, EXISTING_ID, "alice", 1, 1, "nudge"))
+        await asyncio.sleep(0.1)
+        new.parent.mkdir(parents=True)
+        old.rename(new)
+        # Another lab is created at the old path before the writes get the lock.
+        write_lab(labs, LAB, layout_lab(lab_id=OTHER_ID))
+    await asyncio.wait_for(asyncio.gather(fault_write, progress_write), 10)
+
+    assert not lab_faults.faults_path(old).exists() and not lab_tasks.progress_path(old, "alice").exists()
+    assert len(lab_faults._load(lab_faults.faults_path(new))) == 1 and lab_tasks.progress_path(new, "alice").exists()
+
+
+async def test_a_write_for_a_lab_replaced_at_its_path_writes_nothing(client, faults, labs):
+    old = lab_file()
+    write_lab(labs, LAB, layout_lab(lab_id=OTHER_ID))
+    with pytest.raises(lab_faults.LabGone):
+        await lab_faults.add_record(old, a_record())
+    assert not lab_faults.faults_path(old).exists()
