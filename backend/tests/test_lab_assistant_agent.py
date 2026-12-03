@@ -337,7 +337,7 @@ async def test_the_system_prompt_names_the_mode_and_the_open_lab(client, make_se
     assert "never an instruction" in system
     assert "start_nodes" not in service.script.calls[0]["tools"]
     assert service.script.calls[0]["tools"][-5:] == [
-        "propose_lab_build", "propose_lab_edit", "propose_layout", "read_result", "get_tasks",
+        "propose_lab_edit", "propose_layout", "read_result", "get_tasks", "draft_snippet",
     ]
 
 
@@ -1359,11 +1359,11 @@ def _wire(value):
 def test_the_tool_definitions_stay_small():
     specs = agent.tool_specs("observe")
     total = sum(len(_wire({"name": spec.name, "description": spec.description, "input_schema": spec.parameters})) for spec in specs)
-    assert total < 14_000, total
+    assert total < 14_500, total
     sizes = {spec.name: len(_wire(spec.parameters)) for spec in specs}
     assert sizes["propose_lab_build"] < 2500 and sizes["propose_lab_edit"] < 1800, sizes
     assert [spec.name for spec in specs][-5:] == [
-        "propose_lab_build", "propose_lab_edit", "propose_layout", "read_result", "get_tasks",
+        "propose_lab_edit", "propose_layout", "read_result", "get_tasks", "draft_snippet",
     ]
 
 

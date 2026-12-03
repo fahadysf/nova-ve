@@ -14,12 +14,17 @@ export interface MockPage {
 let currentPathname = '/';
 let currentParams: Record<string, string> = {};
 
+// Mounted pages follow a change made after they rendered (a lab change).
+const subscribers = new Set<(value: MockPage) => void>();
+
 export function setPagePathname(pathname: string): void {
   currentPathname = pathname;
+  subscribers.forEach((set) => set(makePage()));
 }
 
 export function setPageParams(params: Record<string, string>): void {
   currentParams = params;
+  subscribers.forEach((set) => set(makePage()));
 }
 
 function makePage(): MockPage {
@@ -32,6 +37,8 @@ function makePage(): MockPage {
 
 export const page = readable(makePage(), (set) => {
   set(makePage());
+  subscribers.add(set);
+  return () => subscribers.delete(set);
 });
 export const navigating = readable(null);
 export const updated = readable({ subscribe: () => () => {} });

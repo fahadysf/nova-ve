@@ -327,6 +327,14 @@ export async function saveSnippet(id: string | null, yaml: string): Promise<Snip
   return response.data;
 }
 
+/** Create a custom definition from YAML text, with the server's own words for what it did (created or replaced). */
+export async function createSnippetWithMessage(yaml: string): Promise<{ id: string; message: string }> {
+  const response = await apiRequest<SnippetLibraryDetail>(LIBRARY_URL, {
+    method: 'POST', body: { yaml }, suppressToast: true
+  });
+  return { id: response.data.id, message: response.message };
+}
+
 export async function deleteSnippet(id: string): Promise<void> {
   await apiRequest(`${LIBRARY_URL}/${encodeURIComponent(id)}`, { method: 'DELETE', suppressToast: true });
 }

@@ -19,7 +19,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import {
-    CircleStop, Eye, LoaderCircle, LocateFixed, RefreshCw, Trash2, TriangleAlert, X
+    CircleStop, Eye, LoaderCircle, LocateFixed, Paperclip, RefreshCw, Trash2, TriangleAlert, X
   } from 'lucide-svelte';
   import AssistantActivity from './AssistantActivity.svelte';
   import AutonomyBanner from './AutonomyBanner.svelte';
@@ -28,6 +28,9 @@
   import LabTasks from './LabTasks.svelte';
   import {
     applyAssistantPlan,
+    attachmentContext,
+    DRAFT_SNIPPET_TEXT,
+    DRAFT_TASKS_TEXT,
     cancelAssistantTurn,
     createAutonomyGrant,
     loadAutonomyGrant,
@@ -73,6 +76,9 @@
     type AutonomySummary,
     type AssistantAnyApplyResult,
     type AssistantAnyPlan,
+    type AssistantAttachment,
+    type AssistantRequest,
+    type AssistantTurnContext,
     type AssistantApplyResult,
     type AssistantConversation,
     type AssistantMessage,
@@ -105,6 +111,13 @@
   export let onApplied: (result: AssistantAnyApplyResult) => void = () => {};
   /** The user asked the canvas to bring the proposed topology into view. */
   export let onShowPlan: () => void = () => {};
+  /**
+   * "Ask about this output" and "Summarize this recording" (#564) open the panel with a prefilled draft and an
+   * attachment chip. A new ``id`` is a new ask; the same one is not applied twice.
+   */
+  export let request: AssistantRequest | null = null;
+  /** Called once the panel has taken a request, so the page can forget it: a remount must not bring it back. */
+  export let onRequestTaken: () => void = () => {};
 
   // The event stream is the normal path; a refused or unreachable stream falls
   // back to reading the conversation a bounded number of times.
@@ -136,6 +149,13 @@
   let turn: AssistantTurn | null = null;
   let progress: AssistantProgress | null = null;
   let draft = '';
+  // What the next request is about (a console screen or a recording): the server reads it, the chip only names it.
+  let attachment: AssistantAttachment | null = null;
+  let appliedRequestId = 0;
+  // Set once a request with an attachment was sent: the follow-up actions it offers under the answer.
+  let askedAbout = false;
+  // A follow-up action was just sent: the other one stays available on its answer.
+  let keepFollowUps = false;
   let sending = false;
   let cancelling = false;
   let error = '';
@@ -159,6 +179,8 @@
   // The task panel (#564) is a tab, shown when the lab has tasks or the user may write them.
   let tab: 'chat' | 'tasks' = 'chat';
   let tasksAvailable = false;
+  // Whether the user may write the lab's tasks: only then is "Draft lab tasks from this" offered.
+  let tasksEditable = false;
 
   // Autonomous mode (#563): the live grant, how it ended, the opt-in dialog and the summary.
   let grant: AutonomyGrant | null = null;
@@ -181,6 +203,7 @@
   let unsubscribe: (() => void) | null = null;
   let restoreRequest: AbortController | null = null;
 
+  $: if (request && request.id !== appliedRequestId) takeRequest(request);
   $: running = turn?.status === 'running';
   $: canSend =
     !!status?.can_send && !running && !sending && !applied && draft.trim().length > 0 && draft.length <= (status?.limits.max_request_chars ?? 0);
@@ -649,6 +672,27 @@
     if (!destroyed && planElement && document.activeElement !== planElement) planElement.focus();
   }
 
+  function takeRequest(next: AssistantRequest) {
+    appliedRequestId = next.id;
+    onRequestTaken();
+    draft = next.text;
+    attachment = next.attachment;
+    tab = 'chat';
+    void tick().then(() => inputElement?.focus());
+  }
+
+  /** The follow-up actions under an answer about an attachment: plain requests in the same conversation. */
+  async function followUp(text: string, review: boolean) {
+    // Drafting tasks needs Review. A snippet draft is an observe tool: never the panel's current mode, which may be Autonomous.
+    mode = review ? 'review' : 'observe';
+    draft = text;
+    attachment = null;
+    await tick();
+    keepFollowUps = true;
+    await send();
+    keepFollowUps = false;
+  }
+
   /** A hint asked for from the task panel: the server reads the step, the conversation shows the answer. */
   function askHint(request: { task_id: number; step_id: number; level: HintLevel; confirm: boolean }) {
     tab = 'chat';
@@ -663,10 +707,10 @@
     });
   }
 
-  async function send(extra?: { text: string; context: NonNullable<Parameters<typeof startAssistantTurn>[0]['context']> }) {
+  async function send(extra?: { text: string; context: AssistantTurnContext }) {
     if (!status) return;
     if (extra ? !status.can_send || running || sending || !!applied : !canSend) return;
-    if (mode === 'autonomous' && !grantHere) {
+    if (mode === 'autonomous' && !grantHere && !extra && !attachment) {
       chooseMode('autonomous');
       return;
     }
@@ -681,12 +725,16 @@
         message: text,
         conversation_id: conversation?.id ?? readStoredConversation(window.sessionStorage, labId),
         lab: labId,
-        // A hint is an answer, never an action: it always runs in observe mode.
-        mode: extra ? 'observe' : mode,
-        ...(extra ? { context: extra.context } : {})
+        // A hint, or a question about an attachment, is an answer, never an action: it always runs in observe mode.
+        mode: extra || attachment ? 'observe' : mode,
+        ...(extra ? { context: extra.context } : attachment ? { context: attachmentContext(attachment) } : {})
       });
       if (destroyed) return;
-      if (!extra) draft = '';
+      if (!extra) {
+        draft = '';
+        askedAbout = !!attachment || keepFollowUps;
+        attachment = null;
+      }
       if (!conversation) {
         conversation = {
           id: started.conversation_id, target: { kind: 'none' }, messages: [], plan: null, active_turn_id: started.id,
@@ -1028,6 +1076,7 @@
         consoleEnabled={!!status.tools?.console}
         onAskHint={askHint}
         onAvailable={(available) => (tasksAvailable = available)}
+        onEditable={(editable) => (tasksEditable = editable)}
       />
     </div>
   {/if}
@@ -1091,7 +1140,7 @@
             message.role === 'user' ? 'bg-blue-500/15 text-gray-100' : 'bg-gray-800 text-gray-100'
           }`}>{replyText(message)}</div>
           {#if message.role === 'user' && message.at}
-            <span class="mt-0.5 text-[10px] text-gray-500">{formatTime(message.at)}</span>
+            <span class="mt-0.5 text-[10px] text-gray-400">{formatTime(message.at)}</span>
           {/if}
           {#if message.role === 'user' && index === lastUserIndex && steps.length && !messages[index + 1]}
             <AssistantActivity {steps} turnRunning={running} plans={reviewPlans} {applyingIds} notes={reviewNotes} onPlanNote={onCardNote} onPlanUpdate={onCardUpdate} onPlanApplied={onCardApplied} {onApplyStart} {onApplyEnd} />
@@ -1253,7 +1302,45 @@
       </section>
     {/if}
 
+    {#if askedAbout && !running && !error && messages.length && messages[messages.length - 1].role === 'assistant'}
+      <div class="flex shrink-0 flex-wrap items-center gap-2 border-t border-gray-800 px-3 py-2" data-testid="assistant-follow-ups">
+        {#if tasksEditable}
+          <button
+            type="button"
+            class={buttonClass}
+            disabled={!allowedModes.includes('review') || !status.can_send}
+            title={allowedModes.includes('review') ? 'Ask for guided tasks you approve before they are saved' : 'Needs Review mode, which is not available to you'}
+            on:click={() => followUp(DRAFT_TASKS_TEXT, true)}
+            data-testid="assistant-draft-tasks"
+          >Draft lab tasks from this</button>
+        {/if}
+        <button
+          type="button"
+          class={buttonClass}
+          disabled={!status.can_send}
+          title="Ask for a console snippet; nothing is saved or run"
+          on:click={() => followUp(DRAFT_SNIPPET_TEXT, false)}
+          data-testid="assistant-draft-snippet"
+        >Draft a snippet</button>
+      </div>
+    {/if}
+
     <form class="shrink-0 border-t border-gray-800 p-2" on:submit|preventDefault={() => send()} data-testid="assistant-form">
+      {#if attachment}
+        <div class="mb-1.5 flex items-center" data-testid="assistant-attachment">
+          <span class="inline-flex max-w-full items-center gap-1 rounded-full border border-gray-700 bg-gray-950 py-0.5 pl-2 pr-1 text-[11px] text-gray-200">
+            <Paperclip class="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span class="min-w-0 truncate" title={attachment.label}>{attachment.label}</span>
+            <button
+              type="button"
+              class="rounded-full p-0.5 text-gray-400 hover:text-white focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+              aria-label={`Remove attachment: ${attachment.label}`}
+              on:click={() => (attachment = null)}
+              data-testid="assistant-attachment-remove"
+            ><X class="h-3 w-3" aria-hidden="true" /></button>
+          </span>
+        </div>
+      {/if}
       <label for="assistant-input" class="sr-only">Ask the lab assistant</label>
       <textarea
         id="assistant-input"
@@ -1269,7 +1356,7 @@
         data-testid="assistant-input"
       ></textarea>
       <div class="mt-1.5 flex items-center justify-between gap-2">
-        <span class="text-[10px] text-gray-500" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
+        <span class="text-[10px] text-gray-400" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
         <div class="flex gap-2">
           {#if conversation && !running && !applied}
             {#if grantHere}

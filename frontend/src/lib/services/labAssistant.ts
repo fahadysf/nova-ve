@@ -104,7 +104,12 @@ export type AssistantStep = {
   plan_kind?: AssistantPlanKind | null;
   /** Autonomous mode (#563): the server applied this step's plan without asking. */
   applied_by?: 'autonomy' | null;
+  /** A valid snippet definition the assistant drafted (``draft_snippet``). Nothing was saved or run. */
+  draft?: AssistantSnippetDraft | null;
 };
+
+/** A snippet the assistant drafted: its YAML, which the server checked, and the id and name it declares. */
+export type AssistantSnippetDraft = { yaml: string; id: string; name: string };
 
 /** Something the user should know about how this answer is produced. */
 export type AssistantNotice = { reason: string; message: string };
@@ -778,14 +783,58 @@ export async function loadLabAssistantStatus(lab: string | null, signal?: AbortS
   return response.data;
 }
 
+export type AssistantTurnContext =
+  | { kind: 'hint'; task_id: number; step_id: number; level: 'nudge' | 'command' | 'solution'; confirm?: boolean }
+  | { kind: 'console_output'; node_id: number }
+  | { kind: 'recording'; recording_id: string };
+
+/**
+ * Something the user attached to the next request ("Ask about this output", "Summarize this recording"):
+ * a chip in the panel. ``label`` is only for the chip; the request carries just the ids.
+ */
+export type AssistantAttachment =
+  | { kind: 'console_output'; node_id: number; label: string }
+  | { kind: 'recording'; recording_id: string; label: string };
+
+/** What the panel is asked to open with: a draft, the attachment, and a number that tells a new ask from the last. */
+export type AssistantRequest = { id: number; text: string; attachment: AssistantAttachment };
+
+/** The turn context for an attachment: ids only, never the label or any text. */
+export function attachmentContext(attachment: AssistantAttachment): AssistantTurnContext {
+  return attachment.kind === 'console_output'
+    ? { kind: 'console_output', node_id: attachment.node_id }
+    : { kind: 'recording', recording_id: attachment.recording_id };
+}
+
+/** The request each action prefills. */
+export const ASK_OUTPUT_TEXT = 'Explain this output.';
+export const SUMMARIZE_RECORDING_TEXT = 'Summarize this recording.';
+export const DRAFT_TASKS_TEXT = 'Draft lab tasks from this.';
+export const DRAFT_SNIPPET_TEXT = 'Draft a console snippet from this.';
+
+/** Why "Summarize with the assistant" cannot be used now, or an empty string. */
+export function summarizeBlockedReason(status: AssistantStatus | null): string {
+  if (!status?.enabled) return 'The lab assistant is off.';
+  if (!status.tools?.enabled) return 'The assistant\u2019s tools are off, so it cannot read a recording.';
+  return '';
+}
+
+/** Why "Ask the assistant about this output" cannot be used now, or an empty string. */
+export function askOutputBlockedReason(status: AssistantStatus | null): string {
+  if (!status?.enabled) return 'The lab assistant is off.';
+  if (!status.tools?.enabled) return 'The assistant\u2019s tools are off, so it cannot read a console.';
+  if (!status.tools?.console) return 'Needs the assistant\u2019s console tools, which an administrator has turned off.';
+  return '';
+}
+
 export async function startAssistantTurn(body: {
   message: string;
   conversation_id?: string | null;
   lab?: string | null;
   /** What the assistant may do this turn; defaults to ``observe`` on the server. */
   mode?: AssistantMode;
-  /** A hint asked for from the task panel; the server reads the step itself. */
-  context?: { kind: 'hint'; task_id: number; step_id: number; level: 'nudge' | 'command' | 'solution'; confirm?: boolean };
+  /** What the turn is about. The server reads the step, the screen or the recording itself: never any text. */
+  context?: AssistantTurnContext;
 }): Promise<AssistantTurn> {
   const response = await apiRequest<AssistantTurn>(`${BASE}/turns`, {
     method: 'POST',
@@ -1036,6 +1085,11 @@ export function upsertStep(steps: AssistantStep[], step: AssistantStep): Assista
   return steps.map((entry, position) => (position === index ? step : entry));
 }
 
+function isSnippetDraft(value: unknown): value is AssistantSnippetDraft {
+  const draft = value as Partial<AssistantSnippetDraft> | null | undefined;
+  return !!draft && typeof draft.yaml === 'string' && typeof draft.id === 'string' && typeof draft.name === 'string';
+}
+
 /** A ``step`` event's payload, or null when it is not shaped like one. */
 export function stepFromEvent(data: unknown): AssistantStep | null {
   const step = (data as { step?: Partial<AssistantStep> } | null)?.step;
@@ -1061,7 +1115,8 @@ export function stepFromEvent(data: unknown): AssistantStep | null {
     ...(typeof step.plan_id === 'string' && step.plan_id
       ? { plan_id: step.plan_id, plan_kind: (step.plan_kind as AssistantPlanKind | undefined) ?? null }
       : {}),
-    ...(step.applied_by === 'autonomy' ? { applied_by: 'autonomy' as const } : {})
+    ...(step.applied_by === 'autonomy' ? { applied_by: 'autonomy' as const } : {}),
+    ...(isSnippetDraft(step.draft) ? { draft: { yaml: step.draft.yaml, id: step.draft.id, name: step.draft.name } } : {})
   };
 }
 

@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -44,6 +44,28 @@ class HintContext(BaseModel):
     confirm: StrictBool = False
 
 
+class ConsoleOutputContext(BaseModel):
+    """"Ask about this output" (#564): the node whose open console the server reads itself. The screen text is never sent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["console_output"]
+    node_id: StrictInt = Field(ge=1)
+
+
+class RecordingContext(BaseModel):
+    """"Summarize this recording" (#564): the id only. The server checks the caller may view it and the model reads it with its own tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["recording"]
+    recording_id: str = Field(min_length=3, max_length=200, pattern=r"^[0-9]+--[A-Za-z0-9._-]+$")
+
+
+# What a turn may be started from. Every member forbids extra keys, so no client text can ride along.
+_CONTEXT = TypeAdapter(Annotated[HintContext | ConsoleOutputContext | RecordingContext, Field(discriminator="kind")])
+
+
 class TurnRequest(BaseModel):
     """One user message. ``lab`` is the lab the assistant is open in, if any."""
 
@@ -53,7 +75,8 @@ class TurnRequest(BaseModel):
     conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
     lab: str | None = Field(default=None, max_length=1024)
     mode: Literal["observe", "review", "autonomous"] = "observe"
-    context: HintContext | None = None
+    # Checked in the route, so a refusal is a ``422 invalid_request`` like the other bad requests.
+    context: Any = None
 
 
 class ApplyRequest(BaseModel):
@@ -131,10 +154,16 @@ async def start_turn(
     current_user: UserRead = Depends(get_current_user),
 ):
     """Ask the configured model. It may read the lab through read-only tools first (observe mode); in review mode it may also request changes, each stored as a plan the user approves (`403 mode_not_allowed` for a mode this user may not use). Progress, tool steps and the result arrive on the turn's event stream; planning never changes a lab."""
+    context = None
+    if body.context is not None:
+        try:
+            context = _CONTEXT.validate_python(body.context).model_dump()
+        except ValidationError:
+            return _failure(422, "invalid_request", "The request context is not one the assistant accepts.")
     try:
         data = await lab_assistant.start_turn(
             current_user, body.message, conversation_id=body.conversation_id or None, lab=body.lab, credential=_credential(request),
-            mode=body.mode, app=request.app, context=body.context.model_dump() if body.context else None,
+            mode=body.mode, app=request.app, context=context,
         )
     except AssistantRefusal as exc:
         return _refusal(exc)
