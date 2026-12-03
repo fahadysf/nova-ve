@@ -153,19 +153,19 @@ async def test_console_output_needs_the_console_setting(client, who, labs, scree
     assert response.json()["reason"] == "console_disabled" and screen.calls == []
 
 
-async def test_no_open_console_and_no_profile_answer_with_the_reason(client, who, labs, screen, make_service):
+async def test_no_open_console_and_redaction_failure_answer_with_the_reason(client, who, labs, screen, make_service):
     seed(labs)
-    service = make_service(say("Open the console first."), say("No profile."))
+    service = make_service(say("Open the console first."), say("The console cannot be redacted."))
     screen.result = {"open": False, "text": "", "output_age_s": None, "input_pending": False, "leased": False}
     await finish(service, await start(client, CONSOLE))
     request = sent(service)
     assert "no console open" in request and "screen" not in json.loads(request.split("\n", 2)[1])["untrusted_data"]["console_output"]
 
-    screen.error = "no_profile"
-    response = await start(client, CONSOLE)
-    await service._turns[response.json()["data"]["id"]].task
+    screen.error = "redaction_unavailable"
+    await finish(service, await start(client, CONSOLE))
     request = service.script.calls[1]["messages"][-1]["content"]
-    assert "cannot be read" in request and "profile" in request and "R1# show" not in request
+    note = json.loads(request.split("\n", 2)[1])["untrusted_data"]["console_output"]
+    assert "Console text cannot be redacted" in note["unavailable"] and "screen" not in note
 
 
 # -- recordings ------------------------------------------------------------------------------------------

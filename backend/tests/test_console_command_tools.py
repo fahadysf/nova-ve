@@ -1159,6 +1159,7 @@ async def test_the_agent_can_read_an_unprofiled_console_and_treats_its_tail_as_d
     assert [step["tool"] for step in turn["steps"]] == ["read_console", "get_console_profile"]
     assert reads == [(lab["id"], 1, "primary", "alice")]
 
+
 @pytest.mark.asyncio
 async def test_the_command_tool_requires_a_profile_on_the_same_node(api, session, monkeypatch):
     session(ALICE)

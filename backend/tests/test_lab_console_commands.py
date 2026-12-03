@@ -2032,8 +2032,29 @@ async def test_read_console_for_an_unattached_node_without_a_profile(make_env):
     assert not env.fake.received and not env.recorder._sessions
 
 
+def test_read_console_refuses_when_node_profile_lookup_fails(tmp_path, monkeypatch):
+    def broken_profile(node):
+        raise console_profiles.ConsoleProfileError("Invalid node profile.")
+
+    def get_recorder():
+        pytest.fail("The console must not be read when profile lookup fails.")
+
+    monkeypatch.setattr(console_profiles, "profile_for_node", broken_profile)
+    service = lcc.ConsoleCommandService(automation=SimpleNamespace(_recorder=get_recorder))
+
+    with pytest.raises(lcc.ConsoleCommandError) as error:
+        service.read_console(
+            user=ADMIN, lab_file=tmp_path / EVENT_KEY, lab_id=LAB_ID, node_id=NODE_ID,
+            lab_data={"nodes": {str(NODE_ID): {"type": "iol", "template": "iol"}}},
+        )
+
+    assert (error.value.code, error.value.reason) == (503, "redaction_unavailable")
+    assert "Invalid node profile." not in error.value.message
+
+
 @pytest.mark.asyncio
-async def test_read_console_without_a_profile_withholds_text_when_redaction_fails(make_env, monkeypatch):
+@pytest.mark.parametrize("failure", [console_profiles.ConsoleProfileError, OSError, UnicodeError])
+async def test_read_console_without_a_profile_withholds_text_when_redaction_fails(make_env, monkeypatch, failure):
     env = await make_env(FakeIol(setup=False, mode="privileged"), template="unknown")
     session, viewer = await env.browser()
     await viewer.type("\r")
@@ -2041,7 +2062,7 @@ async def test_read_console_without_a_profile_withholds_text_when_redaction_fail
     session._tail = "API_TOKEN=token-value"
 
     def broken_profiles():
-        raise console_profiles.ConsoleProfileError("Invalid redact pattern.")
+        raise failure("Could not load redaction profiles.")
 
     monkeypatch.setattr(console_profiles, "load_profiles", broken_profiles)
     with pytest.raises(lcc.ConsoleCommandError) as error:
@@ -2049,7 +2070,8 @@ async def test_read_console_without_a_profile_withholds_text_when_redaction_fail
             user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
         )
 
-    assert (error.value.reason, error.value.code) == ("redaction_unavailable", 503)
+    assert (error.value.code, error.value.reason) == (503, "redaction_unavailable")
+    assert "token-value" not in error.value.message
 
 
 # ---------------------------------------------------------------------------
