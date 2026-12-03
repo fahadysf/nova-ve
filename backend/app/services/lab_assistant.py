@@ -3523,6 +3523,10 @@ class LabAssistantService:
         message = view["message"] or (
             "The run is still ending; its record tells how it ends." if shown.status == "pending"
             else "The configuration run failed.")
+        if checkpoint is not None and shown.changes_sent:
+            # Part of a practice fault reached the device: it is recorded (partial) so it can be revealed and
+            # restored like a whole one.
+            view["fault"] = await self._record_fault(user, plan, lab_file, data, checkpoint, lines=shown.lines)
         plan.status, plan.result_status = PLAN_FAILED, 409
         plan.result = {**view, "code": 409, "reason": reason, "message": message}
         self._detach_plan(plan)
@@ -3588,9 +3592,13 @@ class LabAssistantService:
             "host": lcc._prompt_host(result.prompt) if result.prompt else None,
         }
 
-    async def _record_fault(self, user: UserRead, plan: Plan, lab_file: Any, data: dict, checkpoint: dict) -> dict:
+    async def _record_fault(
+        self, user: UserRead, plan: Plan, lab_file: Any, data: dict, checkpoint: dict, *, lines: Any = None,
+    ) -> dict:
         """Store the record of a practice fault that was just typed, and audit it (ids and counts only).
 
+        ``lines`` are the per-line outcomes of a run that failed after it typed something: the record is then
+        ``partial``, with the indexes of the lines that reached the device (``None`` when the run cannot tell).
         Returns what the plan's result says of it: ``{fault_id, recorded}``. A record that cannot be written leaves
         the fault on the device with no record: the result says so, and the server log has why.
         """
@@ -3606,6 +3614,15 @@ class LabAssistantService:
             snapshot_host=checkpoint["host"], profile_id=checkpoint["profile_id"], created_by=plan.user,
             plan_id=plan.id,
         )
+        if lines is not None:
+            from app.services import lab_console_commands as lcc
+
+            statuses = [entry.status for entry in lines]
+            record["partial"] = True
+            # A line is known to have reached the device unless the run says it was never sent.
+            record["sent_lines"] = (
+                [entry.index for entry in lines if entry.status != lcc.LINE_NOT_SENT] if statuses else None
+            )
         try:
             await lab_faults.add_record(lab_file, record)
         except Exception:  # noqa: BLE001 — the fault was typed; the plan must still report that
@@ -3613,9 +3630,9 @@ class LabAssistantService:
             return {"fault_id": None, "recorded": False}
         await lab_faults.audit("assistant.fault_inject", user.username, plan.target, {
             "fault_id": record["fault_id"], "lab_id": record["lab_id"], "node_id": record["node_id"],
-            "lines": len(record["lines"]), "plan_id": plan.id,
+            "lines": len(record["lines"]), "plan_id": plan.id, "partial": bool(record["partial"]),
         })
-        return {"fault_id": record["fault_id"], "recorded": True}
+        return {"fault_id": record["fault_id"], "recorded": True, "partial": bool(record["partial"])}
 
     async def _restore_draft(
         self, user: UserRead, scoped: str, data: dict, grant_id: str | None, node_id: int,

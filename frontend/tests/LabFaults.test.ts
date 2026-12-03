@@ -240,6 +240,37 @@ describe('the Faults list', () => {
   });
 });
 
+describe('a partial fault', () => {
+  it('is marked partly typed, and its reveal says which lines reached the device', async () => {
+    loadFaults.mockResolvedValue([fault({ partial: true })]);
+    revealFault.mockResolvedValue({ ...fault({ partial: true, state: 'revealed' }), lines: LINES, sent_lines: [0, 1],
+                                    node: { node_id: 1, name: 'R1' } });
+    renderTasks();
+    const entry = await screen.findByTestId('fault');
+    expect(within(entry).getByTestId('fault-partial').textContent).toContain('Only partly typed');
+    await fireEvent.click(within(entry).getByTestId('fault-reveal'));
+    await fireEvent.click(within(entry).getByTestId('fault-reveal-yes'));
+    const rows = await within(entry).findAllByTestId('fault-sent-line');
+    expect(rows.map((row) => row.getAttribute('data-sent'))).toEqual(['true', 'true', 'false']);
+    expect(rows[2].textContent).toContain('shutdown');
+    expect(rows[2].textContent).toContain('Not sent');
+    expect(within(entry).queryByTestId('fault-lines')).toBeNull();
+    // Restore is still offered.
+    expect(within(entry).getByTestId('fault-restore')).toBeTruthy();
+  });
+
+  it('says when it is not known which lines were sent', async () => {
+    loadFaults.mockResolvedValue([fault({ partial: true })]);
+    revealFault.mockResolvedValue({ ...fault({ partial: true }), lines: LINES, sent_lines: null, node: { node_id: 1, name: 'R1' } });
+    renderTasks();
+    const entry = await screen.findByTestId('fault');
+    await fireEvent.click(within(entry).getByTestId('fault-reveal'));
+    await fireEvent.click(within(entry).getByTestId('fault-reveal-yes'));
+    expect(await within(entry).findByTestId('fault-sent-unknown')).toBeTruthy();
+    expect(within(entry).getByTestId('fault-lines').textContent).toBe(LINES.join('\n'));
+  });
+});
+
 describe('the Autonomous summary of a node with an active fault', () => {
   it('says the diff is hidden and offers no changes to show', () => {
     const hidden = summaryNode({

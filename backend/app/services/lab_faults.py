@@ -169,6 +169,9 @@ def new_record(
         "checkpoint": checkpoint, "snapshot_taken_at": float(snapshot_taken_at), "snapshot_host": snapshot_host,
         "profile_id": profile_id, "created_by": created_by, "created_at": time.time(), "plan_id": plan_id,
         "revealed_at": None, "restored_at": None, "state": ACTIVE,
+        # A run that failed after typing some of the lines: ``sent_lines`` are the indexes known to have reached
+        # the device (``None``: unknown). A whole fault has ``partial: false``.
+        "partial": False, "sent_lines": None,
     }
 
 
@@ -241,6 +244,7 @@ def public_view(record: dict, state: str) -> dict:
         "fault_id": record["fault_id"], "task_id": TASK_PREFIX + record["fault_id"], "title": record.get("title"),
         "node_id": record.get("node_id"), "node_name": record.get("node_name"), "state": state,
         "lines": len(record.get("lines") or []), "checks": len(record.get("checks") or []),
+        "partial": bool(record.get("partial")),
         "created_by": record.get("created_by"), "created_at": _iso(record.get("created_at")),
         "snapshot_taken_at": _iso(record.get("snapshot_taken_at")), "revealed_at": _iso(record.get("revealed_at")),
         "restored_at": _iso(record.get("restored_at")),

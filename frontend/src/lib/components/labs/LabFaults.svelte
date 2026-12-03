@@ -51,6 +51,8 @@
   // Per fault: asking to reveal, the revealed lines, a request running, its error, and its restore plan.
   let confirming: Record<string, boolean> = {};
   let revealed: Record<string, string[]> = {};
+  // A partial fault: which lines reached the device (null: unknown).
+  let sentLines: Record<string, number[] | null> = {};
   let working: Record<string, boolean> = {};
   let errors: Record<string, string> = {};
   let plans: Record<string, AssistantConsoleRestorePlan> = {};
@@ -101,6 +103,7 @@
       const shown = await revealFault(labId, id);
       if (destroyed) return;
       revealed = { ...revealed, [id]: shown.lines };
+      if (fault.partial) sentLines = { ...sentLines, [id]: shown.sent_lines ?? null };
       faults = faults.map((entry) => (entry.fault_id === id ? { ...entry, state: shown.state, revealed_at: shown.revealed_at } : entry));
     } catch (failure) {
       if (!destroyed) errors = { ...errors, [id]: describeFaultError(failure, 'Could not reveal the fault.') };
@@ -169,6 +172,9 @@
             <div class="min-w-0">
               <p class="break-words font-semibold text-gray-100" data-testid="fault-title">{fault.title}</p>
               <p class="text-[10px] text-gray-400">On {fault.node_name} · by {fault.created_by}</p>
+              {#if fault.partial}
+                <p class="text-[10px] text-amber-200" data-testid="fault-partial">Only partly typed: the run stopped with an error.</p>
+              {/if}
             </div>
             <span class={stateClass(fault.state)} data-testid="fault-state">
               <svelte:component this={stateIcon(fault.state)} class="h-3 w-3" aria-hidden="true" />{FAULT_STATE_TEXT[fault.state]}
@@ -209,9 +215,25 @@
           {#if revealed[id]}
             <div class="space-y-1" data-testid="fault-revealed">
               <p class="text-[10px] text-gray-400">What the fault typed on {fault.node_name}, in configuration mode:</p>
-              <!-- A scrollable region must be focusable so keyboard users can scroll it. -->
-              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-              <pre tabindex="0" class="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-gray-800 bg-gray-950 p-1.5 font-mono text-[10px] leading-relaxed text-gray-100 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400" data-testid="fault-lines">{revealed[id].join('\n')}</pre>
+              {#if fault.partial && sentLines[id]}
+                {@const sent = sentLines[id] ?? []}
+                <ol class="space-y-0.5 rounded border border-gray-800 bg-gray-950 p-1.5" aria-label="Lines the fault typed, and whether each reached the device" data-testid="fault-sent">
+                  {#each revealed[id] as line, index (index)}
+                    <li class="flex min-w-0 items-start gap-1.5 font-mono text-[10px] leading-relaxed text-gray-100" data-testid="fault-sent-line" data-sent={sent.includes(index)}>
+                      <span class="w-[2ch] shrink-0 text-right tabular-nums text-gray-400">{index + 1}</span>
+                      <span class="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{line}</span>
+                      <span class="shrink-0 whitespace-nowrap rounded border border-gray-700 px-1 font-sans text-gray-300">{sent.includes(index) ? 'Sent' : 'Not sent'}</span>
+                    </li>
+                  {/each}
+                </ol>
+              {:else}
+                <!-- A scrollable region must be focusable so keyboard users can scroll it. -->
+                <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                <pre tabindex="0" class="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-gray-800 bg-gray-950 p-1.5 font-mono text-[10px] leading-relaxed text-gray-100 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400" data-testid="fault-lines">{revealed[id].join('\n')}</pre>
+                {#if fault.partial}
+                  <p class="text-[10px] text-gray-400" data-testid="fault-sent-unknown">Which of these lines reached the device is not known.</p>
+                {/if}
+              {/if}
             </div>
           {/if}
           {#if errors[id]}

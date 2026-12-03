@@ -122,8 +122,11 @@ async def reveal_fault(
         "lines": len(record.get("lines") or []),
     })
     view = lab_faults.public_view(stored, lab_faults.state_of(stored, recording_lab_id(lab_file, data), data))
+    sent = record.get("sent_lines")
     return _ok({
         **view, "lines": list(record.get("lines") or []),
+        # A partial fault: the indexes of the lines that reached the device, or null when the run could not tell.
+        "sent_lines": list(sent) if record.get("partial") and isinstance(sent, list) else None,
         "node": {"node_id": record.get("node_id"), "name": record.get("node_name")},
     }, "Practice fault revealed.")
 

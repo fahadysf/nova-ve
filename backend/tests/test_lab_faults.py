@@ -71,6 +71,24 @@ class FaultEngine(SnapEngine):
     def __init__(self):
         super().__init__()
         self.fail_snapshot: set[int] = set()
+        # A failed run's per-line outcome, when a test sets it: ``ok``, ``error``, ``unknown`` or ``not_sent``.
+        self.line_statuses: list[str] | None = None
+        self.run_status = "failed"
+
+    async def apply_config(self, **kwargs):
+        if self.line_statuses is None:
+            return await super().apply_config(**kwargs)
+        self.order.append("apply")
+        self.calls.append({"user": kwargs["user"].username, "node_id": kwargs["node_id"], "lines": list(kwargs["lines"]),
+                           "save": kwargs["save"], "expected_host": kwargs.get("expected_host")})
+        return lcc.ConfigRunResult(
+            node_id=kwargs["node_id"], status=self.run_status, reason="line_failed",
+            lines=tuple(lcc.ConfigLine(index=index, line=line, status=status, output="")
+                        for index, (line, status) in enumerate(zip(kwargs["lines"], self.line_statuses))),
+            committed=None, saved=None, run_id="run-partial", via="headless", rolled_back=False,
+            message="Line 2 reported an error.", prompt="R1#", changes_sent=any(
+                status != "not_sent" for status in self.line_statuses),
+        )
 
     async def snapshot(self, **kwargs):
         result = await super().snapshot(**kwargs)
@@ -194,13 +212,14 @@ async def test_an_approved_fault_is_typed_only_after_a_checkpoint(client, faults
     assert record["checkpoint"] == taken["checkpoint"]
     applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
     assert applied["status"] == "applied"
-    assert applied["result"]["fault"] == {"fault_id": record["fault_id"], "recorded": True}
+    assert applied["result"]["fault"] == {"fault_id": record["fault_id"], "recorded": True, "partial": False}
     # The checkpoint's name never leaves the record and the restore card.
     assert taken["checkpoint"] not in json.dumps(applied)
     await service.settle()
     (inject,) = events_named(audit_events, "assistant.fault_inject")
     assert inject.detail == {
         "fault_id": record["fault_id"], "lab_id": EXISTING_ID, "node_id": 1, "lines": 3, "plan_id": plan["id"],
+        "partial": False,
     }
     everything = json.dumps([entry.detail for entry in audit_events])
     assert "ip ospf cost 777" not in everything and taken["checkpoint"] not in everything
@@ -301,12 +320,60 @@ async def test_the_record_is_private_and_complete(client, faults):
     assert record["snapshot_taken_at"] <= record["created_at"] and record["profile_id"] == "ios"
 
 
-async def test_a_failed_fault_run_writes_no_record(client, faults):
+async def test_a_fault_run_that_typed_nothing_writes_no_record(client, faults):
     service = faults
     plan = await fault_plan(client, service)
-    service.engine.status = "failed"
+    service.engine.line_statuses = ["not_sent"] * 3
+    response = await apply(client, plan["id"])
+    # Nothing reached the device: the plan can be approved again, and there is no fault to record.
+    assert response.status_code == 409 and stored_records() == []
+    assert (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]["status"] == "proposed"
+
+
+async def test_a_fault_run_still_ending_with_nothing_sent_writes_no_record(client, faults):
+    service = faults
+    plan = await fault_plan(client, service)
+    service.engine.line_statuses, service.engine.run_status = ["not_sent"] * 3, "pending"
     response = await apply(client, plan["id"])
     assert response.status_code == 409 and stored_records() == []
+
+
+async def test_a_fault_run_that_failed_after_typing_is_recorded_partial(client, faults, audit_events, make_service):
+    service = faults
+    plan = await fault_plan(client, service)
+    service.engine.line_statuses = ["ok", "error", "not_sent"]
+
+    response = await apply(client, plan["id"])
+
+    assert response.status_code == 409, response.text
+    (record,) = stored_records()
+    assert (record["state"], record["partial"], record["sent_lines"]) == ("active", True, [0, 1])
+    assert record["checkpoint"] == service.engine.snapshots[0]["checkpoint"] and record["lines"] == FAULT_LINES
+    failed = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+    assert failed["status"] == "failed"
+    assert failed["result"]["fault"] == {"fault_id": record["fault_id"], "recorded": True, "partial": True}
+    (shown,) = await listed(client)
+    assert shown["partial"] is True and shown["state"] == "active"
+    await service.settle()
+    (inject,) = events_named(audit_events, "assistant.fault_inject")
+    assert inject.detail["partial"] is True and inject.detail["lines"] == 3
+
+    revealed = (await reveal(client, record["fault_id"])).json()["data"]
+    assert revealed["lines"] == FAULT_LINES and revealed["sent_lines"] == [0, 1]
+
+    # Restore works from the checkpoint, after a restart too.
+    make_service()
+    restore_plan = (await restore(client, record["fault_id"])).json()["data"]["plan"]
+    assert (await apply(client, restore_plan["id"], {"confirm": True})).status_code == 200
+    assert service.engine.restores[0]["checkpoint"] == record["checkpoint"]
+    assert stored_records()[0]["state"] == "restored"
+
+
+async def test_a_whole_fault_reveals_no_sent_lines(client, faults):
+    service = faults
+    _plan, record = await injected(client, service)
+    assert record["partial"] is False and record["sent_lines"] is None
+    assert (await reveal(client, record["fault_id"])).json()["data"]["sent_lines"] is None
 
 
 async def test_the_record_outlives_the_service_and_restores_from_its_checkpoint(client, faults, make_service,

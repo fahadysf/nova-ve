@@ -144,13 +144,20 @@ export type Fault = {
   /** How many lines it typed and how many checks tell it is fixed. */
   lines: number;
   checks: number;
+  /** The run failed after typing some of its lines: only part of the fault may be on the device. */
+  partial?: boolean;
   created_by: string;
   created_at: string | null;
   snapshot_taken_at: string | null;
   revealed_at: string | null;
   restored_at: string | null;
 };
-export type RevealedFault = Fault & { lines: string[]; node: { node_id: number; name: string } };
+export type RevealedFault = Omit<Fault, 'lines'> & {
+  lines: string[];
+  /** A partial fault: the indexes of the lines that reached the device, or null when unknown. */
+  sent_lines?: number[] | null;
+  node: { node_id: number; name: string };
+};
 
 function faultsPath(lab: string): string {
   return tasksPath(lab).replace(/\/tasks$/, '/faults');
