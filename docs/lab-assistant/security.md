@@ -24,7 +24,7 @@ External MCP clients act through the [scopes and lab grant of their personal acc
 
 ## What approval covers
 
-The server stores the exact proposed change and applies that stored plan without a model call. Changes to an existing lab are bound to its identity and, where applicable, its revision and the identity of each affected node. Start, stop, and console configuration and restore plans check the target node and its name. Console plans also check the console profile and the device where applicable. A newer unrelated lab revision alone leaves those start, stop and console requests valid. Wipe and ordinary edit plans check the reviewed revision.
+The server stores the exact proposed change and applies that stored plan without a model call. Changes to an existing lab are bound to its identity and, where applicable, its revision and the identity of each affected node. Start, stop, and console configuration and restore plans check the target node and its name. Console plans also check the console profile and the device where applicable. A newer unrelated lab revision alone leaves those start, stop and console requests valid. Ordinary edits, link settings, node removals and wipes check the reviewed revision.
 
 A stale binding is refused. **Check again** revalidates a request when available, and an approval of the older reviewed version is refused. A plan can take effect only once. Repeating a completed apply returns its recorded result while it is available, without repeating the change. Node removal, wiping and console restores require a second confirmation. See [Approve, discard or check again](../user-guides/lab-assistant.md#approve-discard-or-check-again).
 
@@ -49,3 +49,5 @@ Settings changes are recorded as `system.lab_automation`. The console screen RES
 ## Data and risk
 
 Anyone who can use the assistant on a lab can ask it to read the logs and recordings their account may access and send the results to the provider. With live console access enabled, users with HTML5 console permission can also send live device output through the assistant. Choose a provider you trust with this data and limit access through roles, folder permissions and assistant settings. If provider spending needs a persistent cap, set it at the provider. See [the in-memory daily budget](setup.md#advanced-parameters).
+
+Autonomous mode lets the model's requests change a lab without a person checking each one. Keep its role list short and its limits low. With console access on, that includes typing configuration on the lab's devices. A snapshot taken first makes a node restorable when its profile supports checkpoints. The checkpoint files stay on the devices.

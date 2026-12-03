@@ -143,7 +143,7 @@ The assistant cannot delete or move a lab in any mode.
 | End | Why |
 | --- | --- |
 | Expired | Its time ran out. |
-| Exhausted | Applying one more change would exceed its change budget. |
+| Exhausted | Applying one more change would exceed its change or console-line budget. |
 | Revoked | An administrator turned off the assistant, its tools or Autonomous mode (the session ends at once, like Stop), removed your role from Autonomous mode, your account changed (removed, or outside its validity dates), or the lab at that path was replaced or you lost access to it. |
 
 The assistant then answers from what it has done. A change that the server refused at the last moment, for example because the lab changed or was busy, stays a card and the assistant stops applying changes for the rest of that answer. It also stops when a change does not finish normally (it timed out or failed unexpectedly). A change whose save ended without an answer is shown as **outcome unknown**: it may or may not have been made, so check the lab; applying it again returns its result and never saves it twice. A change that ran and failed, such as a start refused by your quota, is reported and counts against the budget.
@@ -159,7 +159,11 @@ Under **Device configuration** it lists each node a console change was made on: 
 
 The same wording is the `startup_note` field of the restore plan's preview (`preview.diff`), so API clients see it too. Lab changes such as added nodes, links or settings are not reverted: use the hints under **Topology changes**. A restore request is refused when the node was replaced, renamed, or its console profile changed since the snapshot. Once a restore takes the console lease, closing or disconnecting its browser viewer does not interrupt the restore. Check the approval card for its result.
 
-**Restarts.** Sessions and snapshots are kept in the backend's memory. A backend restart ends every session: the panel shows that Autonomous mode ended, and nothing more is applied until you turn it on again. The summary and its **Restore** are lost too, but the checkpoint files stay on the devices. To restore one by hand, type on the node's console: `configure replace unix:<file> force` on IOS (it prints `Rollback Done`), or `configure`, `load /config/<file>`, `commit`, `exit` on VyOS. A deployment that runs more than one backend worker is not supported.
+## Backend restarts
+
+A backend restart ends in-flight answers and clears the assistant's in-memory conversations, pending approval cards, daily usage counters and Autonomous sessions. The panel shows that Autonomous mode ended. Turn it on again to allow automatic changes in a new conversation. The assistant requires a single backend worker.
+
+The session's in-memory snapshots, summary and **Restore** action are also cleared. Checkpoint files stay on the devices. To restore one by hand on the node's console, run `configure replace unix:<file> force` on IOS (it prints `Rollback Done`). On VyOS, run `configure`, `load /config/<file>`, `commit` and `exit`.
 
 ## Console access
 
@@ -264,7 +268,7 @@ In Review mode, with console access on, you can ask the assistant for a troubles
 You can point the assistant at something you are looking at, instead of copying it into the message.
 
 - **Ask about this output.** Each built-in console tab (the primary console, not the second one) has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values redacted, up to 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
-- **Needs the tools and the console tools.** Asking about a screen needs both settings. Summarizing a recording needs tools and a model that can call them. The buttons show when an administrator has turned off a required setting. If you have no console open on that node, the assistant says so.
+- **Needs the tools and the console tools.** Asking about a screen needs both settings. Summarizing a recording needs tools and a model that can call them. While the assistant is enabled, the buttons remain visible and are disabled when a required tool setting is off. The reason appears beside the button. If you have no console open on that node, the assistant says so.
 - **Summarize a recording.** In the recordings list, select a recording and choose **Summarize with the assistant**. The chip names the recording. The server checks you may view it (administrators and the lab's owner see every recording, other users only their own; anything else is "not found"), and the assistant reads it with its recording tool, which is redacted and paged.
 - **Always observe.** A question about a screen or a recording runs in Observe mode whatever mode the panel shows, with no change tools and no Autonomous grant, like a hint.
 - **Drafts.** Under an answer about an attachment, **Draft a snippet** asks for a console snippet (always in Observe mode, because `draft_snippet` is an observe tool, so it never starts an Autonomous turn), and, if you may edit the lab's tasks (administrator or editor), **Draft lab tasks from this** switches to Review mode and asks for tasks as a request you approve (see Writing tasks above).

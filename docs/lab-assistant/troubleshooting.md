@@ -19,6 +19,7 @@ The assistant panel, approval cards, console banner and API results show why a r
 | `tools_disabled`, `console_disabled`, `feature_disabled` or `html5_disabled` | Check **Let the assistant use tools**, **Let the assistant read node consoles**, the instance's console snippets setting and your account's HTML5 console right. Logs and saved recordings can still be available when only live console access is off. |
 | `mode_not_allowed` or `not_in_mode` | Your role or current mode does not allow the request or tool. Switch to Review for an approval request if you have access. Ask an administrator to check role settings if the selector offers only Observe. |
 | `origin_not_allowed` or a browser CORS error | Check the allowed origins. If you just added the origin in settings, the backend needs a restart to update browser preflight. |
+| `/mcp` returns 403 `role_not_allowed` | The account behind the token has a role that the MCP endpoint does not allow. Ask an administrator to check **Allowed roles** in [MCP server settings](setup.md#mcp-server). |
 | `route_not_permitted` (403) or `session_required` | For a refused `api_get` path, use a dedicated MCP tool if there is one. For a session-only action, sign in and use the relevant UI or session route. See [MCP scopes](../reference/mcp.md#create-a-personal-access-token). |
 
 ## Console runs and screen reads
@@ -51,6 +52,7 @@ An open console read can also return `open: false`. Open the node's built-in con
 | `plan_stale` or `plan_changed` | The lab or node changed, or a newer review replaced the version you saw. Choose **Check again** where offered, or ask for a fresh proposal, and review it before approving. |
 | `too_many_plans` | Apply or discard some open requests before asking for more. |
 | `plan_expired` or `plan_unavailable` | The request expired, was discarded or was replaced. Ask for a new request. |
+| `turn_running` (409) | The answer that proposed the console configuration is still running. Wait for the answer to finish, then approve. |
 | `confirm_required` | Read and accept the second confirmation to proceed. |
 | `grant_expired` / **Expired** | The Autonomous session ran out of time. Review outstanding cards or opt in again. |
 | `budget_exhausted` / **Exhausted** | Another change would exceed the change or console-line budget. Review the card or start a new session. |
@@ -60,3 +62,5 @@ An open console read can also return `open: false`. Open the node's built-in con
 | `other_lab`, `node_removal`, `wipe`, `external_attach`, `tasks_need_review` or `not_eligible` | The action requires your approval. Review its card and confirm only if you want the change. |
 | `halted` | An earlier problem stopped automatic changes for this answer. Check that result and the remaining cards. |
 | `apply_uncertain` or `outcome_unknown` | The response could not confirm whether the change happened. Inspect the lab or device before making another request. |
+
+If a conversation, approval card or Autonomous session disappeared, see [what a backend restart clears](../user-guides/lab-assistant.md#backend-restarts).

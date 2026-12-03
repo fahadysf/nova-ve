@@ -4,9 +4,9 @@ nova-ve exposes a Streamable HTTP MCP endpoint at `/mcp`. A client can inspect l
 
 ## Enable access
 
-Enable remote MCP access in [Setting up](../lab-assistant/setup.md#mcp-server). You can also set `MCP_ENABLED=true` in the backend environment. A reverse proxy must route the exact `/mcp` path to the backend. The nova-ve Caddy configuration includes that route.
+Use [MCP server settings](../lab-assistant/setup.md#mcp-server) to enable remote access and choose allowed roles and browser origins. A reverse proxy must route the exact `/mcp` path to the backend. The nova-ve Caddy configuration includes that route.
 
-CLI clients generally send no `Origin` header. For a browser-based client, set `MCP_ALLOWED_ORIGINS` to a JSON array of exact origins, for example `["https://client.example.test"]`. Requests from other browser origins get 403. Set `MCP_ALLOWED_ROLES` to restrict access to a JSON array of account roles. Use HTTPS for access across a network.
+CLI clients generally send no `Origin` header. Browser clients must send an allowed origin. Use HTTPS for access across a network.
 
 ## Create a personal access token
 
@@ -20,7 +20,7 @@ Open **Account → Profile → MCP tab**. Under **Personal access tokens**, choo
 | `console:config` | Read access plus logs, recordings, snippet runs and captures, [console commands](#run-commands-on-a-console), approved console and startup configuration, and interface packet capture. |
 | `admin` | Controller capacity for an administrator. Lab capabilities require an explicit lab scope. |
 
-Each account can hold up to 20 active tokens. Expiry defaults to 30 days and can be set from one to 365 days. A personal token cannot manage other tokens. For scripted bootstrap, a signed-in session or the short-lived login bearer can call `POST /api/account/api-tokens` with `name`, `scopes`, `expires_in_days` and optional `lab_prefix`. Read the one-time secret from `data.token`. In Profile, **Test connection** checks a newly issued or pasted token's identity and grants through `GET /api/account/api-tokens/connection`. Initialize the client's Streamable HTTP connection to check the complete proxy and protocol path.
+Each account can hold up to 20 active tokens. The Profile form offers expiry after 7, 30 (default), 90 or 365 days. A personal token cannot manage other tokens. For scripted bootstrap, a signed-in session or the short-lived login bearer can call `POST /api/account/api-tokens` with `name`, `scopes`, `expires_in_days` and optional `lab_prefix`. The API requires `expires_in_days` from 1 to 365 and has no default. Read the one-time secret from `data.token`. In Profile, **Test connection** checks a newly issued or pasted token's identity and grants through `GET /api/account/api-tokens/connection`. Initialize the client's Streamable HTTP connection to check the complete proxy and protocol path.
 
 Revoke a retired or exposed token in Profile. Its next HTTP call is rejected. Its WebSocket event stream closes when the next event checks the grant or at the periodic recheck.
 
@@ -238,7 +238,7 @@ All paths below start with `/api/lab-assistant`.
 | Start, inspect or stop Autonomous mode | `POST /autonomy` with the lab and `confirm: true`, plus an optional conversation ID and lower limits. Use `GET /autonomy/{grant_id}` for state or `POST /autonomy/{grant_id}/stop` to end it. |
 | Inspect changes or request a console restore | `GET /autonomy/{grant_id}/summary`, `POST /autonomy/{grant_id}/summary/refresh`, `POST /autonomy/{grant_id}/nodes/{node_id}/restore`. The restore route creates a plan for approval. |
 
-For guided tasks and practice faults, see the [assistant API notes](../user-guides/lab-assistant.md#assistant-api).
+See also the [assistant API notes for guided tasks and practice faults](../user-guides/lab-assistant.md#assistant-api) and [what a backend restart clears](../user-guides/lab-assistant.md#backend-restarts).
 
 ## REST equivalents
 
@@ -268,7 +268,7 @@ See [the console lease and Stop button](../user-guides/lab-assistant.md#if-you-a
 | 404 on `/mcp` | Check that MCP is enabled and the proxy forwards the exact path. |
 | 401 from the endpoint | Use an unexpired, unrevoked personal access token. |
 | A tool is missing or its call is denied | Check the token's effective scopes and lab restriction. |
-| 403 when connecting in a browser | Check the allowed origin. |
+| 403 from the endpoint or a browser CORS error | Check the allowed role or origin for the reported reason. See [MCP troubleshooting](../lab-assistant/troubleshooting.md#provider-and-setup). |
 | 429 from the endpoint | Honor `Retry-After`. The server limits concurrent calls and repeated invalid credentials. |
 | 405 for `GET /mcp` | Send protocol messages via POST. The lab WebSocket endpoint delivers change cursors. |
 | Plan rejected at apply | Revalidate the unchanged design and check that its destination path is still free. |
