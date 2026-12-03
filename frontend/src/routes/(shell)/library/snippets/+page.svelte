@@ -34,8 +34,10 @@
   type EditorState = { kind: 'create' } | { kind: 'open'; snippet: SnippetLibraryDetail };
   type SourceFilter = '' | 'builtin' | 'custom';
 
-  const ROW_ACTION = 'rounded-md border border-gray-700 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-blue-500 hover:text-white disabled:opacity-40';
-  const DANGER_ACTION = 'rounded-md border border-red-500/40 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-red-200 transition hover:bg-red-500/10 disabled:opacity-40';
+  // #646: row actions are centered inline-flex buttons so Export/View/Edit/Delete
+  // share one size; the actions cell places them in a fixed three-slot grid.
+  const ROW_ACTION = 'inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md border border-gray-700 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-blue-500 hover:text-white disabled:opacity-40';
+  const DANGER_ACTION = 'inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md border border-red-500/40 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-red-200 transition hover:bg-red-500/10 disabled:opacity-40';
 
   let library: SnippetLibrary | null = null;
   let loading = false;
@@ -349,15 +351,18 @@
                     </span>
                   </td>
                   <td class="whitespace-nowrap px-3 py-3 text-[12px] text-gray-400">{formatUpdated(entry.updated_iso)}</td>
-                  <td class="px-5 py-3">
-                    <span class="inline-flex flex-wrap justify-end gap-1.5">
+                  <td class="px-5 py-3 text-right">
+                    <!-- #646: fixed three-slot grid keeps every row's actions on one
+                         line; read-only rows leave the Delete slot empty so Export/View
+                         line up with the Export/Edit of editable rows. -->
+                    <span class="inline-grid grid-cols-[repeat(3,minmax(0,88px))] items-stretch gap-1.5">
                       <a
                         href={snippetExportUrl(entry.id)}
                         class={ROW_ACTION}
                         title="Download this definition as YAML"
                         data-testid={`snippet-export-${entry.id}`}
                       >
-                        <Download class="mr-1 inline h-3 w-3" />
+                        <Download class="h-3 w-3 shrink-0" />
                         Export
                       </a>
                       <button
@@ -368,10 +373,10 @@
                         data-testid={`snippet-${entry.read_only ? 'view' : 'edit'}-${entry.id}`}
                       >
                         {#if entry.read_only}
-                          <Eye class="mr-1 inline h-3 w-3" />
+                          <Eye class="h-3 w-3 shrink-0" />
                           View
                         {:else}
-                          <Pencil class="mr-1 inline h-3 w-3" />
+                          <Pencil class="h-3 w-3 shrink-0" />
                           Edit
                         {/if}
                       </button>
@@ -383,7 +388,7 @@
                           aria-label={`Delete ${entry.name}`}
                           data-testid={`snippet-delete-${entry.id}`}
                         >
-                          <Trash2 class="mr-1 inline h-3 w-3" />
+                          <Trash2 class="h-3 w-3 shrink-0" />
                           Delete
                         </button>
                       {/if}
@@ -427,10 +432,10 @@
                     title="Download the file as stored, to inspect or fix it"
                     data-testid={`snippet-invalid-export-${file.filename}`}
                   >
-                    <Download class="mr-1 inline h-3 w-3" />
-                    Export
-                  </a>
-                  {#if file.source === 'custom'}
+                        <Download class="h-3 w-3 shrink-0" />
+                        Export
+                      </a>
+                      {#if file.source === 'custom'}
                     <button
                       type="button"
                       class={DANGER_ACTION}
@@ -438,11 +443,11 @@
                       aria-label={`Delete ${file.filename}`}
                       data-testid={`snippet-invalid-delete-${file.filename}`}
                     >
-                      <Trash2 class="mr-1 inline h-3 w-3" />
-                      Delete
-                    </button>
-                  {/if}
-                </span>
+                          <Trash2 class="h-3 w-3 shrink-0" />
+                          Delete
+                        </button>
+                      {/if}
+                    </span>
               </li>
             {/each}
           </ul>
