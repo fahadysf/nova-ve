@@ -120,6 +120,8 @@ class _Console:
                     return
                 for char in data:
                     self.received.append(char)
+                    if self.ignoring():
+                        continue
                     if self.running is not None and not self.running.done():
                         # A running command reads nothing but its abort key.
                         if char == self.ABORT_KEY:
@@ -194,6 +196,10 @@ class _Console:
 
     async def on_connect(self, send) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
+
+    def ignoring(self) -> bool:
+        """Whether nothing reads the console's input right now (it is dropped)."""
+        return False
 
     def newline(self) -> str:
         """What the console prints when Enter submits a line."""
@@ -512,6 +518,13 @@ class FakeVyos(_Console):
     takes to ask for the password and ``reject_delay`` how long PAM waits
     before ``Login incorrect``.
 
+    After a rejected password the sign-in prompt is login(1)'s, not agetty's
+    (#618); ``after_failure`` starts there, showing nothing on attach. ^C at
+    login(1)'s prompt is echoed as ``^C`` at once and ends ``login``; agetty
+    redraws its banner and ``vyos login:`` ``redraw_delay`` seconds later
+    (``None``: never). Until then nothing reads the console, and agetty
+    flushes the input when it starts, so keys typed meanwhile are lost.
+
     Configuration mode (#562): ``configure`` shows ``[edit]`` and
     ``vyos@R1#``. ``set``/``delete``/``comment`` lines collect in ``pending``
     (a ``set bad…`` or ``delete bad…`` line fails as VyOS reports it);
@@ -524,9 +537,13 @@ class FakeVyos(_Console):
 
     def __init__(self, *, banner: bool = True, username: str = "vyos", password: str = "vyos",
                  host: str = "R1", escapes: bool = False, agetty: bool = False, logout_screen: bool = False,
-                 password_delay: float = 0.0, reject_delay: float = 0.0) -> None:
+                 password_delay: float = 0.0, reject_delay: float = 0.0, after_failure: bool = False,
+                 redraw_delay: float | None = 0.7) -> None:
         super().__init__()
         self.agetty = agetty
+        self.login1 = agetty and after_failure  # the sign-in prompt is login(1)'s, not agetty's
+        self.redraw_delay = redraw_delay
+        self.restarting = False  # login(1) ended and agetty has not started yet
         self.bytewise = agetty
         self.logout_screen = logout_screen
         self.password_delay = password_delay
@@ -556,7 +573,7 @@ class FakeVyos(_Console):
         return "\x1b[?2004h" + text if self.escapes and self.mode in ("op", "config") else text
 
     def newline(self) -> str:
-        if self.agetty and self.mode == "login":
+        if self.agetty and self.mode == "login" and not self.login1:
             return "\r\r\n"  # agetty's new line, with the terminal's CR before its LF
         return "\x1b[?2004l\r\n" if self.escapes and self.mode in ("op", "config") else "\r\n"
 
@@ -570,12 +587,28 @@ class FakeVyos(_Console):
         elif self.banner:
             await send("\r\nWelcome to VyOS - R1 ttyS0\r\n\r\n" + self.prompt())
 
+    def ignoring(self) -> bool:
+        return self.restarting
+
     async def interrupt(self, send) -> None:
+        if self.agetty and self.mode == "login" and self.login1:
+            self.login1, self.restarting = False, True
+            await send("^C")
+            if self.redraw_delay is not None:
+                asyncio.get_running_loop().call_later(
+                    self.redraw_delay, lambda: asyncio.ensure_future(self._agetty(send))
+                )
+            return
         if self.agetty and self.mode == "login":
             return
         if self.mode == "password":
             self.mode = "login"
         await send("\r\n" + self.prompt())
+
+    async def _agetty(self, send) -> None:
+        """agetty starts again after login(1) ended: banner and sign-in prompt."""
+        self.restarting = False
+        await send("\r\r\nWelcome to VyOS - vyos ttyS0\r\n\r\n" + self.prompt())
 
     async def answer(self, line: str, send) -> None:
         if self.mode == "login":
@@ -592,6 +625,7 @@ class FakeVyos(_Console):
             else:
                 await asyncio.sleep(self.reject_delay)
                 self.mode = "login"
+                self.login1 = self.agetty
                 await send("\r\nLogin incorrect\r\n" + self.prompt())
             return
         await self.paused(line)

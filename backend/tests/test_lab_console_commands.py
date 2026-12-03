@@ -697,6 +697,85 @@ async def test_a_slow_enable_password_prompt_is_awaited_without_wake_keys(make_e
     await env.settled()
 
 
+# ---------------------------------------------------------------------------
+# After a rejected sign-in: ^C ends login(1) and agetty redraws (#618)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_saved_sign_in_after_a_rejected_one_signs_in_once_agetty_redraws(
+    make_env, cmd_env, monkeypatch, audit_events, caplog,
+):
+    """#618, as reproduced live: the profile's defaults are rejected, a sign-in
+    is saved, and the next run's ^C is echoed and ends login(1). The run waits
+    for agetty's prompt instead of judging the echo, then signs in."""
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    password = "Pw-618-Saved"
+    fake = FakeVyos(banner=False, agetty=True, password=password, password_delay=0.6, reject_delay=3.0)
+    env = await make_env(fake, template="vyos", node_type="qemu")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+    assert refused.value.reason == "login_failed"
+    await env.settled()
+    assert _keys(env) == "\x03\rvyos\rvyos\r" and env.fake.login1
+
+    before = len(env.fake.received)
+    console_logins.set_login(LAB_ID, NODE_UUID, username="vyos", password=password)
+    result = await env.run(["show vrrp"])
+
+    assert (result.via, result.status, result.reason) == ("headless", "succeeded", None), result
+    assert "".join(env.fake.received[before:]) == (
+        f"\x03vyos\r{password}\rset terminal length 0\rshow vrrp\rset terminal length 24\r"
+    )
+    assert env.fake.secrets == ["vyos", password]
+    await env.settled()
+    written = [path for path in cmd_env.rglob("*") if path.is_file()]
+    assert written and all(password.encode() not in path.read_bytes() for path in written)
+    assert all(password not in repr(event) for event in audit_events)
+    assert password not in repr(env.reports) and password not in repr(result) and password not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_after_a_rejected_sign_in_without_a_saved_one_the_defaults_are_tried_once(make_env, monkeypatch):
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    fake = FakeVyos(banner=False, agetty=True, after_failure=True, password="Random-Pw-618", reject_delay=1.0)
+    env = await make_env(fake, template="vyos", node_type="qemu")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "login_failed"
+    await env.settled()
+    assert _keys(env) == "\x03vyos\rvyos\r"
+    assert env.fake.submitted == ["vyos"] and env.fake.secrets == ["vyos"]
+
+
+@pytest.mark.asyncio
+async def test_a_ctrl_c_echo_with_no_redraw_is_refused_after_the_wake_wait_with_nothing_more_typed(
+    make_env, monkeypatch,
+):
+    """#618: the echo of ^C is no prompt, so the run waits for the redraw; when
+    none comes the echo still counts as ^C's answer: no RETURN follows."""
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    fake = FakeVyos(banner=False, agetty=True, after_failure=True, redraw_delay=None)
+    env = await make_env(fake, template="vyos", node_type="qemu")
+    console_logins.set_login(LAB_ID, NODE_UUID, username="vyos", password="Pw-1")
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+    elapsed = loop.time() - started
+
+    assert refused.value.reason == "console_not_idle"
+    assert refused.value.message == "The console did not show a prompt it recognizes after the wake keys."
+    assert elapsed >= lcc.WAKE_REDRAW_WAIT
+    await env.settled()
+    assert _keys(env) == "\x03" and env.fake.secrets == []
+
+
 class _LogsAfterPrompt(FakeIol):
     """IOS without ``logging synchronous``: a log line right after the
     privileged prompt (once), or already on screen when the run attaches."""
