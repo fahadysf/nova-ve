@@ -61,74 +61,42 @@ def vyos():
 # Classification
 # ---------------------------------------------------------------------------
 
+# These mixed cases extend the ordinary and short-form corpora below.
+
 
 @pytest.mark.parametrize(
     ("line", "allowed"),
     [
-        ("interface Ethernet0/1", True),
         ("  ip   address 10.0.0.1 255.255.255.0 ", True),
-        ("no shutdown", True),
-        ("exit", True),
-        ("bandwidth 1000", True),
         ("ban 1000", False),  # any `ban` abbreviation: write `bandwidth` in full
-        ("line vty 0 4", True),
         ("crypto key generate rsa modulus 2048", True),
-        ("username admin secret 0 Foo", False),  # users are the user's to change
-        ("router ospf 1", True),
-        ("description uplink to R2", True),
         ("!", True),
         ("do show running-config", False),
         ("DO show ip route", False),
-        ("end", False),
         ("End", False),
         ("boot system flash:x.bin", False),
         ("boo system flash:x.bin", False),
-        ("no boot system", False),
         ("default boot system", False),
-        ("config-register 0x2142", False),
         ("config-reg 0x2142", False),
         ("no config-register", False),
         ("banner motd #Hello#", False),
         ("ban motd #Hello#", False),
         ("bann login ^x^", False),
         ("no banner exec", False),
-        ("macro name x", False),
-        ("line con 0", False),
-        ("line console 0", False),
-        ("lin c 0", False),
-        ("line 0", False),
-        ("tclsh", False),
-        ("shell processing full", False),
         ("alias exec x show run", False),
         ("kron policy-list x", False),
-        ("event manager applet x", False),
         ("eve man applet x", False),
-        ("crypto key zeroize rsa", False),
         ("cry k zer", False),
         ("description what?", False),
         # Free text, interactive questions and prompt changes (#562 review).
         ("certificate ca 01", False),
-        ("cert ca 01", False),
-        ("crypto pki import TP pem terminal", False),
-        ("crypto key import rsa K pem terminal", False),
         ("cry k imp rsa K terminal", False),
         ("menu M title ^x^", False),
         ("menu M command 1 show ver", False),
-        ("crypto key generate rsa", False),
-        ("crypto key generate rsa general-keys", False),
-        ("crypto key generate rsa modulus 2048", True),
         ("crypto key generate rsa general-keys modulus 2048", True),
-        ("crypto pki authenticate TP", False),
-        ("key config-key password-encrypt", False),
-        ("key chain K1", True),
-        ("prompt R1-%p", False),
-        ("no service prompt config", False),
-        ("service password-encryption", True),
         # The shortest abbreviations IOS accepts.
-        ("sh processing full", False),
         ("li c 0", False),
         ("li con 0", False),
-        ("shutdown", True),
         ("sh", True),
         ("no sh", True),
         # `pri` may be `privilege` (IOS-XE); `ke` may be `key`.
@@ -137,39 +105,20 @@ def vyos():
         ("priority-queue out", True),
         ("ke config-key password-encrypt x", False),
         ("ke co x", False),
-        ("keepalive 10", True),
         # Shorter abbreviations (security review).
-        ("ban #", False),
-        ("ban x", False),
-        ("men M title #", False),
-        ("c 01", False),
-        ("cer 01", False),
         ("config- 0x2142", False),
-        ("arp 10.0.0.9 0000.1111.2222 arpa", True),
         # Copies off the device.
-        ("archive", False),
         ("arc path flash:x", False),
         ("tftp-server flash:x.bin", False),
-        ("ip ftp username x", True),
-        ("logging host 10.0.0.9", True),
-        ("kron policy-list x", False),
         ("ip http client source-interface Loopback0", True),
-        ("event x tftp://10.0.0.9/x", False),
         ("snmp-server host 10.0.0.9 version 2c x", True),
         ("description see https://example.test/x", False),
         ("description tftp: x", False),
         ("description scp:x", False),
         ("description ftp://x", False),
         # Sign-in lockout (re-review).
-        ("aaa new-model", False),
-        ("aaa authentication login default group tacacs+", False),
-        ("aa new-model", False),
-        ("no aaa new-model", False),
-        ("no username bob", False),
         ("no user bob", False),
         ("username bob privilege 15 secret 0 x", False),
-        ("ba 1000", False),
-        ("bandwidth 1000", True),
         ("hostn R9", True),
         # Enable credentials: a hash or a value the console sign-in does not
         # hold locks out privileged mode, so the user changes them.
@@ -184,25 +133,14 @@ def vyos():
         ("en sec 0 x", False),
         ("ena pas x", False),
         ("enab secr lev 15 5 $1$x", False),
-        ("no enable secret", False),
         ("default enable password", False),
-        ("encapsulation dot1q 10", True),
         # Start-up Tcl scripts, hosted applications and Call Home.
         ("scripting tcl init flash:x.tcl", False),
         ("scr tcl init flash:x.tcl", False),
-        ("iox", False),
-        ("no iox", False),
-        ("app-hosting appid x", False),
-        ("app appid x", False),
-        ("call-home", False),
         ("cal profile x", False),
-        ("no call-home", False),
         # Every deny also after `no` and `default` (consistency).
-        ("no line con 0", False),
-        ("default line console 0", False),
         ("def line 0", False),
         ("no do show run", False),
-        ("default end", False),
         ("no crypto key zeroize rsa", False),
         ("no c 01", False),
         ("default crypto pki authenticate TP", False),
@@ -212,65 +150,22 @@ def vyos():
         ("description end of link", True),
         ("description aaa servers", True),
         ("description line console", True),
-        # `do-exec` (IOS XE) is `do`.
-        ("do-exec tclsh", False),
-        ("do-ex reload", False),
-        ("do-exec delete flash:x", False),
         # Every user and enable credential change is the user's.
         ("username ops privilege 15 secret 9 $9$x", False),
-        ("username ops autocommand exit", False),
-        ("us ops secret 0 x", False),
-        ("default username ops", False),
         ("enable algorithm-type scrypt secret Plain", False),
         ("en alg sha256 secret Plain", False),
         # The console line by any number, CNS agents, privilege levels, network
         # configuration at start-up.
-        ("line 00", False),
         ("no line 000", False),
-        ("cns exec 80", False),
         ("cns config initial 10.0.0.9", False),
         ("no cns id hostname", False),
-        ("privilege exec level 1 reload", False),
-        ("priv exec level 1 reload", False),
         ("default privilege exec level 1 reload", False),
-        ("private-vlan primary", True),
-        ("priority 1000", True),
-        ("service config", False),
         ("serv con", False),
-        ("no service config", False),
-        ("service timestamps log datetime msec", True),
         # The shortest abbreviations IOS could accept (deny audit).
-        ("enable s 0 x", False),
-        ("enable se 0 x", False),
-        ("enable p x", False),
-        ("enable pa x", False),
-        ("enab s 9 $9$abc", False),
-        ("ena a sha256 s x", False),
-        ("line con0", False),
-        ("li c0", False),
-        ("al exec x reload", False),
         ("no al exec x", False),
-        ("confi 0x2142", False),
-        ("conf 0x2142", False),
-        ("c self-signed 01", False),
         ("cer ca 01", False),
-        ("cry p i TP terminal", False),
-        ("cry k i rsa K terminal", False),
-        ("crypto pki a TP", False),
-        ("key co password-encrypt", False),
-        ("ser pro config", False),
-        ("ser con", False),
-        ("ap appid x", False),
-        ("ca profile x", False),
         # ... while these stay allowed.
-        ("control-plane", True),
-        ("controller E1 0/0", True),
-        ("clock timezone UTC 0", True),
         ("class-map match-any X", True),
-        ("access-list 10 permit any", True),
-        ("crypto isakmp key K address 0.0.0.0", True),
-        ("line vty 0 4", True),
-        ("ntp server 10.0.0.9", True),
     ],
 )
 def test_ios_config_lines(ios, line, allowed):
@@ -281,26 +176,13 @@ def test_ios_config_lines(ios, line, allowed):
 @pytest.mark.parametrize(
     ("line", "allowed"),
     [
-        ("set system host-name R1", True),
-        ("set interfaces ethernet eth1 address 10.0.0.1/24", True),
         ('set interfaces ethernet eth1 description "Link to R2"', True),
-        ("set interfaces ethernet eth1 description 'Link to R2'", True),
-        ("set high-availability vrrp group LAN vrid 1", True),
-        ("delete interfaces ethernet eth1 address 10.0.0.1/24", True),
         ("delete interfaces ethernet", True),
         ('comment interfaces ethernet eth1 "uplink"', True),
         ("set system login user ops authentication plaintext-password Pw-1", False),
-        ("delete interfaces", False),
         ("delete", False),
-        ("set", False),
         ("comment interfaces ethernet eth1", False),
-        ("commit", False),
-        ("save", False),
-        ("exit", False),
-        ("run show version", False),
-        ("load /config/x", False),
         ("edit interfaces", False),
-        ("set system image default-boot x", False),
         ("delete system image x", False),
         ("set system console device ttyS0 speed 9600", False),
         ("delete system console", False),
@@ -324,16 +206,12 @@ def test_ios_config_lines(ios, line, allowed):
         ('set interfaces ethernet eth1 description "unterminated', False),
         ("set interfaces ethernet eth1 description 'a' 'b'", False),
         # Commands run as root, and sign-in lockout (#562 review).
-        ("set system task-scheduler task t executable path /bin/sh", False),
         ("delete system task-scheduler task t", False),
         ("set service event-handler event e script path /config/x", False),
         ("set container name c image alpine", False),
-        ("delete container name c", False),
-        ("delete system login", False),
         ("delete system login user vyos", False),
         ("delete system login user vyos authentication public-keys k", False),
         ("set system login user ops authentication plaintext-password Pw-2", False),
-        ("set service ssh port 22", True),
         # No shell options; quoted values are never altered by normalising.
         ("set -o vi", False),
         ("set x -e", False),
@@ -343,42 +221,29 @@ def test_ios_config_lines(ios, line, allowed):
         ('set interfaces ethernet eth1 description "a b"', True),
         ("set interfaces   ethernet eth1  description 'x y'", True),
         # Settings that run a program as root (security review).
-        ("set high-availability vrrp group G health-check script /config/x", False),
-        ("set high-availability vrrp group G transition-script master /config/x", False),
         ('set interfaces openvpn vtun9 openvpn-option "--script-security 2"', False),
         ('set interfaces openvpn vtun9 openvpn-option "--up /config/x"', False),
         ("set load-balancing wan hook /config/x", False),
         ("set service snmp script-extensions extension-name x script /config/x", False),
         ("set service pppoe-server extended-scripts on-up /config/x", False),
-        ("set system sysctl parameter kernel.modprobe value /tmp/x", False),
         ("set service salt-minion master 10.0.0.9", False),
-        ("set service https api keys id k key K", False),
         ("set service ids ddos-protection alert-script /config/x", False),
-        ("set service https listen-address 10.0.0.1", True),
         ("delete high-availability vrrp group G health-check", True),
         # vbash removes quotes before the words reach VyOS.
-        ("delete system login 'user'", False),
         ('delete system "login"', False),
         ("set system 'task-scheduler'", False),
         # Copies off the device.
-        ("set system config-management commit-archive location x", False),
         ('set system config-management commit-archive location "scp://u@h/x"', False),
-        ('set service monitoring telegraf influxdb url "http://10.0.0.9"', False),
         # Sign-in lockout and copies off the device (re-review).
-        ("delete system login user vyos authentication", False),
         ("delete system login user vyos authentication plaintext-password", False),
         ("set system login user vyos authentication otp key K", False),
         ("set system login user vyos authentication plaintext-password Pw-3", False),
-        ("set service tftp-server directory /config", False),
         ("set service config-sync secondary address 10.0.0.2", False),
         # Sign-in changes that can lock the console out (any user's
         # authentication: a new user cannot be told from an existing one).
         ("set system login user vyos authentication encrypted-password $6$abc$def", False),
         ("set system login user ops authentication encrypted-password '$6$abc'", False),
-        ("set system login user vyos disable", False),
         ("set system login user ops authentication public-keys k key AAAAB3Nza", False),
-        ("set system login user ops full-name 'Ops Team'", True),
-        ("set system login radius server 10.0.0.9 key K", False),
         ("set system login tacacs server 10.0.0.9 key K", False),
         ("set system login user ops level admin", False),  # the console user must not be demoted
         ("set service console-server device ttyS0 speed 9600", False),
@@ -1697,12 +1562,14 @@ IOS_DENIED_SHORT_FORMS = [
 @pytest.mark.parametrize("line", IOS_ORDINARY)
 def test_ordinary_ios_lab_configuration_is_allowed(ios, line):
     ok, reason = classify_config_line(ios, line)
-    assert ok, (line, reason)
+    assert ok is True, (line, reason)
 
 
 @pytest.mark.parametrize("line", IOS_DENIED_SHORT_FORMS)
 def test_every_short_form_of_a_denied_ios_command_stays_denied(ios, line):
-    assert classify_config_line(ios, line) == (False, "The console profile denies this line."), line
+    allowed, reason = classify_config_line(ios, line)
+    assert allowed is False, line
+    assert reason == "The console profile denies this line.", (line, reason)
 
 
 #: Ordinary VyOS lab configuration that must stay allowed.
@@ -1836,7 +1703,7 @@ VYOS_DENIED_SHORT_FORMS = [
 @pytest.mark.parametrize("line", VYOS_ORDINARY)
 def test_ordinary_vyos_lab_configuration_is_allowed(vyos, line):
     ok, reason = classify_config_line(vyos, line)
-    assert ok, (line, reason)
+    assert ok is True, (line, reason)
 
 
 @pytest.mark.parametrize("line", VYOS_DENIED_SHORT_FORMS)

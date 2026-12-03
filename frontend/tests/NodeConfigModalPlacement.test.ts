@@ -10,8 +10,9 @@
  * 4. single-host / no-controller deployments keep the control hidden.
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const loadPlacementOptions = vi.fn();
 
@@ -111,17 +112,28 @@ function options(overrides: Partial<PlacementOptions> = {}): PlacementOptions {
   };
 }
 
+async function resolvePlacementProbe(): Promise<void> {
+  // Flush the form update that schedules the placement debounce before advancing it.
+  await tick();
+  await vi.advanceTimersByTimeAsync(300);
+  await tick();
+}
+
 async function submitCreate(): Promise<Record<string, unknown>> {
   await fireEvent.submit(screen.getByRole('dialog').querySelector('form')!);
-  await waitFor(() => {
-    const raw = screen.getByTestId('submit-payload').textContent;
-    expect(raw).not.toBe('');
-  });
-  return JSON.parse(screen.getByTestId('submit-payload').textContent ?? '{}');
+  const raw = screen.getByTestId('submit-payload').textContent ?? '';
+  expect(raw).not.toBe('');
+  return JSON.parse(raw);
 }
 
 beforeEach(() => {
   loadPlacementOptions.mockReset();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
 });
 
 describe('node form placement controls (#436)', () => {
@@ -130,7 +142,8 @@ describe('node form placement controls (#436)', () => {
 
     render(NodeConfigModalHarness, { props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) } });
 
-    const select = await screen.findByTestId('node-config-host');
+    await resolvePlacementProbe();
+    const select = screen.getByTestId('node-config-host');
     expect(select).toBeInTheDocument();
     const automatic = select.querySelector('option[value=""]')!;
     expect(automatic).toHaveTextContent('Automatic');
@@ -149,7 +162,8 @@ describe('node form placement controls (#436)', () => {
     loadPlacementOptions.mockResolvedValue(options());
 
     render(NodeConfigModalHarness, { props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) } });
-    await screen.findByTestId('node-config-host');
+    await resolvePlacementProbe();
+    expect(screen.getByTestId('node-config-host')).toBeInTheDocument();
 
     let payload = await submitCreate();
     expect(payload.payload).toMatchObject({ placement_host_id: null });
@@ -166,8 +180,8 @@ describe('node form placement controls (#436)', () => {
     render(NodeConfigModalHarness, { props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) } });
 
     // The debounced probe resolves to "hidden" without surfacing an error.
-    await waitFor(() => expect(loadPlacementOptions).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await resolvePlacementProbe();
+    expect(loadPlacementOptions).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId('node-config-host')).toBeNull();
 
     const payload = await submitCreate();
@@ -179,12 +193,12 @@ describe('node form placement controls (#436)', () => {
 
     render(NodeConfigModalHarness, { props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) } });
 
-    await waitFor(() => expect(loadPlacementOptions).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await resolvePlacementProbe();
+    expect(loadPlacementOptions).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId('node-config-host')).toBeNull();
   });
 
-  it('initializes from the node pin in edit mode and echoes it back when options are gone', async () => {
+  it('initializes from the node pin and displays the assigned host in edit mode', async () => {
     loadPlacementOptions.mockResolvedValue(options());
 
     render(NodeConfigModalHarness, {
@@ -196,7 +210,8 @@ describe('node form placement controls (#436)', () => {
       },
     });
 
-    const select = await screen.findByTestId('node-config-host');
+    await resolvePlacementProbe();
+    const select = screen.getByTestId('node-config-host');
     expect((select as HTMLSelectElement).value).toBe('host-a');
     expect(screen.getByTestId('node-config-assigned-host')).toHaveTextContent('Currently running on Host B.');
 
@@ -216,7 +231,8 @@ describe('node form placement controls (#436)', () => {
       },
     });
 
-    await waitFor(() => expect(loadPlacementOptions).toHaveBeenCalled());
+    await resolvePlacementProbe();
+    expect(loadPlacementOptions).toHaveBeenCalledTimes(1);
     const payload = await submitCreate();
     expect(payload.payload).toMatchObject({ placement_host_id: 'host-a' });
   });
@@ -233,7 +249,8 @@ describe('node form placement controls (#436)', () => {
       },
     });
 
-    const select = await screen.findByTestId('node-config-host');
+    await resolvePlacementProbe();
+    const select = screen.getByTestId('node-config-host');
     const missing = select.querySelector('option[value="host-zz"]')!;
     expect(missing).toHaveTextContent('host-zz (no longer available)');
     expect((select as HTMLSelectElement).value).toBe('host-zz');
@@ -246,7 +263,8 @@ describe('node form placement controls (#436)', () => {
       props: { open: true, mode: 'edit', catalog: makeCatalog(makeTemplate()), node: makeNode() },
     });
 
-    const select = await screen.findByTestId('node-config-host');
+    await resolvePlacementProbe();
+    const select = screen.getByTestId('node-config-host');
     // An absent field reads as the legacy local default, NOT Automatic.
     expect((select as HTMLSelectElement).value).toBe('__local_default__');
     expect(select.querySelector('option[value="__local_default__"]')).toHaveTextContent('Local (default)');
@@ -274,7 +292,8 @@ describe('node form placement controls (#436)', () => {
       props: { open: true, mode: 'edit', catalog: makeCatalog(makeTemplate()), node: makeNode({ placement_host_id: null }) },
     });
 
-    const select = await screen.findByTestId('node-config-host');
+    await resolvePlacementProbe();
+    const select = screen.getByTestId('node-config-host');
     expect((select as HTMLSelectElement).value).toBe('');
     const payload = await submitCreate();
     expect(payload.payload).toMatchObject({ placement_host_id: null });
@@ -286,17 +305,20 @@ describe('node form placement controls (#436)', () => {
       props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) }
     });
 
-    const select = await screen.findByTestId('node-config-host');
+    await resolvePlacementProbe();
+    const select = screen.getByTestId('node-config-host');
     await fireEvent.change(select, { target: { value: 'host-a' } });
 
     // cpu/ram edits re-run the debounced probe; this one fails transiently.
     loadPlacementOptions.mockRejectedValueOnce(new ApiError('backend down', { statusCode: 502 }));
     const cpuInput = screen.getByLabelText('CPU');
     await fireEvent.input(cpuInput, { target: { value: '2' } });
-    await waitFor(() => expect(loadPlacementOptions).toHaveBeenCalledTimes(2));
+    expect(loadPlacementOptions).toHaveBeenCalledTimes(1);
+    await resolvePlacementProbe();
+    expect(loadPlacementOptions).toHaveBeenCalledTimes(2);
 
     // The control (and the pin) survive; the error shows a Retry.
-    await waitFor(() => expect(screen.getByTestId('node-config-placement-error')).toHaveTextContent('backend down'));
+    expect(screen.getByTestId('node-config-placement-error')).toHaveTextContent('backend down');
     expect(screen.getByTestId('node-config-host')).toBeInTheDocument();
     expect((screen.getByTestId('node-config-host') as HTMLSelectElement).value).toBe('host-a');
 
@@ -306,7 +328,8 @@ describe('node form placement controls (#436)', () => {
     // Retry recovers.
     loadPlacementOptions.mockResolvedValue(options());
     await fireEvent.click(screen.getByTestId('node-config-placement-retry'));
-    await waitFor(() => expect(screen.queryByTestId('node-config-placement-error')).toBeNull());
+    await tick();
+    expect(screen.queryByTestId('node-config-placement-error')).toBeNull();
   });
 
   it('blocks Create when the first placement probe fails, until it succeeds or the user continues locally', async () => {
@@ -315,7 +338,8 @@ describe('node form placement controls (#436)', () => {
       props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) }
     });
 
-    await waitFor(() => expect(screen.getByTestId('node-config-placement-error')).toHaveTextContent('backend down'));
+    await resolvePlacementProbe();
+    expect(screen.getByTestId('node-config-placement-error')).toHaveTextContent('backend down');
     const create = screen.getByRole('button', { name: 'Add node' });
     expect(create).toBeDisabled();
     // A forced submit is refused too: nothing is created silently.
@@ -334,11 +358,13 @@ describe('node form placement controls (#436)', () => {
     render(NodeConfigModalHarness, {
       props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) }
     });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Add node' })).toBeDisabled());
+    await resolvePlacementProbe();
+    expect(screen.getByRole('button', { name: 'Add node' })).toBeDisabled();
 
     loadPlacementOptions.mockResolvedValue(options());
     await fireEvent.click(screen.getByTestId('node-config-placement-retry'));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Add node' })).toBeEnabled());
+    await tick();
+    expect(screen.getByRole('button', { name: 'Add node' })).toBeEnabled();
     expect(screen.getByTestId('node-config-host')).toBeInTheDocument();
   });
 
@@ -354,8 +380,9 @@ describe('node form placement controls (#436)', () => {
       },
     });
 
-    const select = await screen.findByTestId('node-config-host');
-    await waitFor(() => expect(select).toBeDisabled());
+    await resolvePlacementProbe();
+    const select = screen.getByTestId('node-config-host');
+    expect(select).toBeDisabled();
     expect(screen.getByTestId('node-config-placement-locked')).toHaveTextContent(/Placement is fixed/i);
     // The placement query does not evaluate network requirements.
     expect(screen.queryByText(/network requirements/i)).toBeNull();
@@ -373,7 +400,8 @@ describe('node form placement controls (#436)', () => {
       },
     });
 
-    const note = await screen.findByTestId('node-config-assigned-host');
+    await resolvePlacementProbe();
+    const note = screen.getByTestId('node-config-assigned-host');
     expect(note).toHaveTextContent('Last placed on Host B (stopped).');
     expect(note).not.toHaveTextContent('Currently running');
   });

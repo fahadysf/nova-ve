@@ -310,6 +310,8 @@ def test_upgrade_replaces_code_and_preserves_enrollment_and_runtime(host):
     commands = host.commands()
     assert "systemctl restart nova-ve-agent" in commands
     assert "systemctl is-active --quiet nova-ve-agent" in commands
+    assert commands.count("systemctl show nova-ve-agent -p MainPID --value") == 2
+    assert commands.count("systemctl show nova-ve-agent -p NRestarts --value") == 2
     assert "systemctl enable nova-ve-agent" not in commands
     assert not [c for c in commands if c.startswith(("apt-get", "useradd", "systemd-run"))]
     assert not [c for c in commands if c.startswith("systemctl") and "restart docker" in c]
@@ -353,15 +355,6 @@ def test_upgrade_rejects_a_crash_looping_agent_that_is_briefly_active(host, late
     assert result.returncode == 1
     assert "is not running" in result.stderr
     assert "upgraded." not in result.stdout
-
-
-def test_upgrade_accepts_a_stable_agent(host):
-    result = host.enrolled().run("--upgrade")
-
-    assert result.returncode == 0, result.stderr
-    commands = host.commands()
-    assert commands.count("systemctl show nova-ve-agent -p MainPID --value") == 2
-    assert commands.count("systemctl show nova-ve-agent -p NRestarts --value") == 2
 
 
 def test_install_makes_code_and_venv_readable_under_a_restrictive_umask(host):

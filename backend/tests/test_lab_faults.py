@@ -16,6 +16,9 @@ import json
 import os
 import re
 import stat
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
+from inspect import signature
 from types import SimpleNamespace
 
 import pytest
@@ -1515,25 +1518,55 @@ async def test_a_wrong_ospf_area_fault_can_be_requested(client, faults):
 # -- a busy lab's lock delays a store write, it never drops it --------------------------------------------------------
 
 
-def hold_lab_lock(seconds):
-    from app.services.lab_service import locked_lab_async
+@asynccontextmanager
+async def busy_lab_lock(monkeypatch, *, release_after=0):
+    from app.services import lab_service
+    from app.services.lab_lock import LabLockTimeout
 
-    async def hold():
-        async with locked_lab_async(LAB):
-            await asyncio.sleep(seconds)
+    # Use a real held file lock and keep each writer's elapsed time separate.
+    original_lock = lab_service.lab_lock_async
+    lock_timeout = signature(original_lock).parameters["timeout_s"].default
+    elapsed = ContextVar("lab_lock_elapsed", default=0.0)
+    clock = SimpleNamespace(**vars(lab_faults.time))
+    clock.monotonic = elapsed.get
+    blocked = []
+    released = asyncio.Event()
 
-    return asyncio.create_task(hold())
+    async with AsyncExitStack() as holder:
+        await holder.enter_async_context(lab_service.locked_lab_async(LAB))
+
+        @asynccontextmanager
+        async def try_lock(lab_id, labs_dir, timeout_s=lock_timeout, **kwargs):
+            async with AsyncExitStack() as attempt:
+                try:
+                    wait = timeout_s if released.is_set() else 0
+                    await attempt.enter_async_context(original_lock(lab_id, labs_dir, timeout_s=wait, **kwargs))
+                except LabLockTimeout:
+                    blocked.append(lab_id)
+                    elapsed.set(elapsed.get() + timeout_s)
+                    if release_after:
+                        if len(blocked) == release_after:
+                            await holder.aclose()
+                            released.set()
+                        await asyncio.wait_for(released.wait(), 5)
+                    raise
+                yield
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lab_service, "lab_lock_async", try_lock)
+            patch.setattr(lab_faults, "time", clock)
+            if not release_after:
+                patch.setattr(lab_faults, "LOCK_DEADLINE_SECONDS", 0.1)
+            yield blocked
 
 
-async def test_a_fault_record_waits_out_a_busy_lab_lock(client, faults):
+async def test_a_fault_record_waits_out_a_busy_lab_lock(client, faults, monkeypatch):
     service = faults
     plan = await fault_plan(client, service)
-    holder = hold_lab_lock(6)
-    await asyncio.sleep(0.1)
+    async with busy_lab_lock(monkeypatch, release_after=1) as blocked:
+        response = await apply(client, plan["id"])
 
-    response = await apply(client, plan["id"])
-
-    await holder
+    assert blocked == [LAB]
     assert response.status_code == 200, response.text
     (record,) = stored_records()
     applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
@@ -1542,32 +1575,27 @@ async def test_a_fault_record_waits_out_a_busy_lab_lock(client, faults):
 
 async def test_a_fault_record_given_up_on_a_lock_says_why(client, faults, monkeypatch, caplog):
     service = faults
-    monkeypatch.setattr(lab_faults, "LOCK_DEADLINE_SECONDS", 0.1)
     plan = await fault_plan(client, service)
-    holder = hold_lab_lock(6)
-    await asyncio.sleep(0.1)
+    async with busy_lab_lock(monkeypatch) as blocked:
+        response = await apply(client, plan["id"])
 
-    response = await apply(client, plan["id"])
-
-    holder.cancel()
+    assert blocked == [LAB]
     assert response.status_code == 200 and stored_records() == []
     applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
     assert applied["result"]["fault"] == {"fault_id": None, "recorded": False, "reason": "lab_lock_timeout"}
     assert any(entry.levelname == "ERROR" and "lock" in entry.getMessage() for entry in caplog.records)
 
 
-async def test_check_and_reveal_wait_out_a_busy_lab_lock(client, faults):
+async def test_check_and_reveal_wait_out_a_busy_lab_lock(client, faults, monkeypatch):
     service = faults
     _plan, record = await injected(client, service)
     service.checker.outputs[(1, "show ip ospf neighbor")] = "FULL"
-    holder = hold_lab_lock(6)
-    await asyncio.sleep(0.1)
+    async with busy_lab_lock(monkeypatch, release_after=2) as blocked:
+        checked, revealed = await asyncio.gather(
+            client.post(f"{TASKS}/fault:{record['fault_id']}/steps/1/check"), reveal(client, record["fault_id"]),
+        )
 
-    checked, revealed = await asyncio.gather(
-        client.post(f"{TASKS}/fault:{record['fault_id']}/steps/1/check"), reveal(client, record["fault_id"]),
-    )
-
-    await holder
+    assert blocked == [LAB, LAB]
     assert checked.status_code == 200 and checked.json()["data"]["status"] == "done", checked.text
     assert revealed.status_code == 200 and stored_records()[0]["state"] == "revealed"
 
@@ -1575,18 +1603,17 @@ async def test_check_and_reveal_wait_out_a_busy_lab_lock(client, faults):
 async def test_check_and_reveal_answer_503_when_the_lock_stays_busy(client, faults, monkeypatch):
     service = faults
     _plan, record = await injected(client, service)
-    monkeypatch.setattr(lab_faults, "LOCK_DEADLINE_SECONDS", 0.1)
-    holder = hold_lab_lock(6)
-    await asyncio.sleep(0.1)
+    async with busy_lab_lock(monkeypatch) as blocked:
+        checked, revealed = await asyncio.gather(
+            client.post(f"{TASKS}/fault:{record['fault_id']}/steps/1/check"), reveal(client, record["fault_id"]),
+        )
 
-    checked, revealed = await asyncio.gather(
-        client.post(f"{TASKS}/fault:{record['fault_id']}/steps/1/check"), reveal(client, record["fault_id"]),
-    )
-
-    holder.cancel()
+    assert blocked == [LAB, LAB]
     # The global lock handler's answer, not a 500.
     for response in (checked, revealed):
         assert response.status_code == 503 and response.headers.get("retry-after") == "2", response.text
+    message = revealed.json()["message"]
+    assert "stayed busy for 5s" in message and "within" not in message, message
 
 
 
@@ -1691,17 +1718,3 @@ async def test_a_progress_file_of_the_wrong_shape_is_set_aside(client, faults, b
     assert bool(kept) is aside
     stored = json.loads(path.read_text())
     assert stored["lab_id"] == EXISTING_ID and stored["tasks"] == {"1": {"1": {"hints": ["nudge"]}}}
-
-
-async def test_the_lock_message_names_the_real_wait(client, faults, monkeypatch):
-    service = faults
-    _plan, record = await injected(client, service)
-    monkeypatch.setattr(lab_faults, "LOCK_DEADLINE_SECONDS", 0.1)
-    holder = hold_lab_lock(6)
-    await asyncio.sleep(0.1)
-
-    response = await reveal(client, record["fault_id"])
-
-    holder.cancel()
-    message = response.json()["message"]
-    assert response.status_code == 503 and "stayed busy for 5s" in message and "within" not in message, message
