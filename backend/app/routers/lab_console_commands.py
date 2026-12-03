@@ -53,6 +53,7 @@ from app.services.lab_assistant import lab_assistant
 from app.services.lab_console_automation import node_identity
 from app.services.lab_console_commands import (
     MAX_COMMANDS,
+    NO_PROFILE_READ_NOTE,
     ConsoleCommandError,
     get_console_command_service,
 )
@@ -182,6 +183,8 @@ class ScreenView(BaseModel):
     output_age_s: float | None = None
     input_pending: bool
     leased: bool
+    profile: str | None = None
+    note: str | None = None
 
 
 class ScreenResponse(BaseModel):
@@ -228,6 +231,7 @@ class ProfileView(BaseModel):
     diagnostic_examples: list[str]
     never_allowed_first_words: list[str]
     login: LoginFlags | None = None
+    note: str | None = None
 
 
 class ProfileResponse(BaseModel):
@@ -297,7 +301,7 @@ def _profile_view(node: dict, lab_id: str) -> ProfileView:
     if profile is None:
         return ProfileView(
             supported=False, read_only_examples=[], diagnostic_examples=[], never_allowed_first_words=[],
-            login=_flags(lab_id, node),
+            login=_flags(lab_id, node), note=NO_PROFILE_READ_NOTE,
         )
     shown: dict[str, list[str]] = {console_profiles.READ_ONLY: [], console_profiles.DIAGNOSTIC: []}
     for example in _EXAMPLES:
@@ -345,6 +349,8 @@ async def run_console_commands(
             allowed=frozenset(body.allow), audit=_auditor(current_user, lab_data, node_id, scoped),
         )
     except ConsoleCommandError as exc:
+        if exc.reason == "console_unsupported":
+            return _error(ConsoleCommandError("no_profile"))
         return _error(exc)
     except asyncio.CancelledError:
         raise
@@ -358,8 +364,13 @@ async def run_console_commands(
     )
 
 
-@router.get("/{lab_path:path}/nodes/{node_id}/console/screen", dependencies=[LAB_ACCESS],
-            response_model=ScreenResponse, responses=_REFUSALS)
+@router.get(
+    "/{lab_path:path}/nodes/{node_id}/console/screen", dependencies=[LAB_ACCESS], response_model=ScreenResponse,
+    responses={
+        409: {"description": "Console snippets are disabled."},
+        503: {"description": "Console text cannot be redacted."},
+    },
+)
 async def read_console_screen(
     lab_path: str, node_id: int, current_user: UserRead = Depends(get_current_user),
 ):
@@ -434,11 +445,11 @@ async def stop_console_run(
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/console/profile", dependencies=[LAB_ACCESS],
-            response_model=ProfileResponse, responses=_REFUSALS)
+            response_model=ProfileResponse)
 async def get_console_profile(
     lab_path: str, node_id: int, current_user: UserRead = Depends(get_current_user),
 ):
-    """What the node's console profile lets the assistant run, and which sign-in fields are saved."""
+    """What the node's console allows, including screen reads when no profile is available."""
     target = _target(current_user, lab_path, node_id)
     if isinstance(target, JSONResponse):
         return target

@@ -1904,6 +1904,7 @@ async def test_read_console_reads_only_the_users_own_open_console(make_env):
 
     assert env.service.read_console(**read, lab_data=env.lab_data) == {
         "open": False, "text": "", "output_age_s": None, "input_pending": False, "leased": False,
+        "profile": "ios", "note": None,
     }
     _session, viewer = await env.browser()
     await viewer.type("\r")
@@ -1971,21 +1972,106 @@ async def test_output_is_redacted_by_every_shipped_profile_after_the_nodes_own(m
     assert "community [redacted]" in state["text"] and "Pub-C0mm" not in state["text"]
 
 
-@pytest.mark.parametrize("template", ["unknown", None])
 @pytest.mark.asyncio
-async def test_read_console_refuses_a_node_without_a_profile(make_env, template):
-    env = await make_env(FakeIol(setup=False, mode="privileged"), template=template or "iol")
-    _session, viewer = await env.browser()
+async def test_read_console_redacts_a_node_without_a_profile(make_env, monkeypatch):
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    env = await make_env(FakeIol(setup=False, mode="privileged"), template="unknown")
+    session, viewer = await env.browser()
     await viewer.type("\r")
     await viewer.wait_for("Router#")
-    read = dict(user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID)
-    if template is not None:
-        read["lab_data"] = env.lab_data  # a node no profile covers; ``None``: no lab data to tell
+    session._tail = "\r\n".join([
+        "Link is up",
+        "DB_PASSWORD=db-value",
+        "MY_SECRET=secret-value",
+        "API_TOKEN=token-value",
+        "PRIVATE_KEY=key-value",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "pem-value",
+        "-----END RSA PRIVATE KEY-----",
+        "enable secret 9 ios-enable-value",
+        "username bob password 7 ios-user-value",
+        "snmp-server community ios-community-value RO",
+        "set system login user admin authentication encrypted-password 'vyos-value'",
+        "Router#",
+    ])
+    read = dict(lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data)
+    sent = list(env.fake.received)
 
-    with pytest.raises(lcc.ConsoleCommandError) as refused:
-        env.service.read_console(**read)
+    state = env.service.read_console(user=ADMIN, **read)
 
-    assert refused.value.reason == "no_profile" and refused.value.code == 422
+    assert state["open"] is True and state["profile"] is None
+    assert "commands" in state["note"] and "generic" in state["note"]
+    assert state["text"].splitlines() == [
+        "Link is up",
+        "DB_PASSWORD=[redacted]",
+        "MY_SECRET=[redacted]",
+        "API_TOKEN=[redacted]",
+        "PRIVATE_KEY=[redacted]",
+        "[redacted private key]",
+        "enable secret [redacted]",
+        "username bob password [redacted]",
+        "snmp-server community [redacted]",
+        "set system login user admin authentication encrypted-password [redacted]",
+        "Router#",
+    ]
+    assert env.service.read_console(user=OTHER, **read)["open"] is False
+    assert env.fake.received == sent and len(env.recorder._sessions) == 1
+
+
+@pytest.mark.asyncio
+async def test_read_console_for_an_unattached_node_without_a_profile(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"), template="unknown")
+
+    state = env.service.read_console(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )
+
+    assert state["open"] is False and state["text"] == "" and state["profile"] is None
+    assert "no console profile" in state["note"]
+    assert state["output_age_s"] is None and state["input_pending"] is False and state["leased"] is False
+    assert not env.fake.received and not env.recorder._sessions
+
+
+def test_read_console_refuses_when_node_profile_lookup_fails(tmp_path, monkeypatch):
+    def broken_profile(node):
+        raise console_profiles.ConsoleProfileError("Invalid node profile.")
+
+    def get_recorder():
+        pytest.fail("The console must not be read when profile lookup fails.")
+
+    monkeypatch.setattr(console_profiles, "profile_for_node", broken_profile)
+    service = lcc.ConsoleCommandService(automation=SimpleNamespace(_recorder=get_recorder))
+
+    with pytest.raises(lcc.ConsoleCommandError) as error:
+        service.read_console(
+            user=ADMIN, lab_file=tmp_path / EVENT_KEY, lab_id=LAB_ID, node_id=NODE_ID,
+            lab_data={"nodes": {str(NODE_ID): {"type": "iol", "template": "iol"}}},
+        )
+
+    assert (error.value.code, error.value.reason) == (503, "redaction_unavailable")
+    assert "Invalid node profile." not in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [console_profiles.ConsoleProfileError, OSError, UnicodeError])
+async def test_read_console_without_a_profile_withholds_text_when_redaction_fails(make_env, monkeypatch, failure):
+    env = await make_env(FakeIol(setup=False, mode="privileged"), template="unknown")
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    session._tail = "API_TOKEN=token-value"
+
+    def broken_profiles():
+        raise failure("Could not load redaction profiles.")
+
+    monkeypatch.setattr(console_profiles, "load_profiles", broken_profiles)
+    with pytest.raises(lcc.ConsoleCommandError) as error:
+        env.service.read_console(
+            user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+        )
+
+    assert (error.value.code, error.value.reason) == (503, "redaction_unavailable")
+    assert "token-value" not in error.value.message
 
 
 # ---------------------------------------------------------------------------

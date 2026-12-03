@@ -153,19 +153,19 @@ async def test_console_output_needs_the_console_setting(client, who, labs, scree
     assert response.json()["reason"] == "console_disabled" and screen.calls == []
 
 
-async def test_no_open_console_and_no_profile_answer_with_the_reason(client, who, labs, screen, make_service):
+async def test_no_open_console_and_redaction_failure_answer_with_the_reason(client, who, labs, screen, make_service):
     seed(labs)
-    service = make_service(say("Open the console first."), say("No profile."))
+    service = make_service(say("Open the console first."), say("The console cannot be redacted."))
     screen.result = {"open": False, "text": "", "output_age_s": None, "input_pending": False, "leased": False}
     await finish(service, await start(client, CONSOLE))
     request = sent(service)
     assert "no console open" in request and "screen" not in json.loads(request.split("\n", 2)[1])["untrusted_data"]["console_output"]
 
-    screen.error = "no_profile"
-    response = await start(client, CONSOLE)
-    await service._turns[response.json()["data"]["id"]].task
+    screen.error = "redaction_unavailable"
+    await finish(service, await start(client, CONSOLE))
     request = service.script.calls[1]["messages"][-1]["content"]
-    assert "cannot be read" in request and "profile" in request and "R1# show" not in request
+    note = json.loads(request.split("\n", 2)[1])["untrusted_data"]["console_output"]
+    assert "Console text cannot be redacted" in note["unavailable"] and "screen" not in note
 
 
 # -- recordings ------------------------------------------------------------------------------------------
@@ -316,6 +316,20 @@ async def test_the_screen_is_redacted_by_the_real_console_path_and_is_the_reques
     assert "Sup3rS3cretValue" not in request and "Hunter2Pass" not in request and "[redacted]" in request
     assert "uptime 3 days" not in request  # another node's screen is not read
     assert seen == [(2, "primary", "alice")]
+
+
+async def test_ask_about_this_output_reads_an_unprofiled_console(client, who, labs, console, make_service, monkeypatch):
+    seed(labs)
+    seen = real_console(monkeypatch, {1: "eth0 is up\nAPI_TOKEN=test-token-value"})
+    monkeypatch.setattr(lcc.console_profiles, "profile_for_node", lambda node: None)
+    service = make_service(say("eth0 is up."))
+
+    await finish(service, await start(client, CONSOLE))
+
+    note = json.loads(sent(service).split("\n", 2)[1])["untrusted_data"]["console_output"]
+    assert note["screen"] == "eth0 is up\nAPI_TOKEN=[redacted]"
+    assert "generic" in note["note"] and "unavailable" not in note
+    assert seen == [(1, "primary", "alice")]
 
 
 async def test_context_turns_run_in_observe_mode_whatever_the_client_sends(client, who, labs, screen, make_service):

@@ -206,12 +206,12 @@ The checkpoint file name is masked as `nova-[redacted]` in the run record and wh
 
 ## Redaction
 
-Command output and the console text the assistant reads pass through redaction before anyone sees them, in two passes:
+The assistant can read the tail of the caller's own open console even when the node has no profile. Running commands requires a profile. Console text the assistant reads is processed in two steps:
 
 1. Every private key block becomes one `[redacted private key]` line, from its `-----BEGIN … PRIVATE KEY-----` line (any key type) or `-----BEGIN OpenVPN Static key V1-----` line through the matching END line. A block without its END line is withheld to the end of the text. An END line whose BEGIN line is missing, for example because it scrolled out of a console tail, withholds every line before it. This pass applies to every profile and needs no pattern.
-2. The profile's `redact` patterns run on each line on its own. Each pattern replaces every match on the line: group 1 is kept, and the rest of the match becomes `[redacted]`. A line longer than 2048 characters is withheld whole.
+2. The `redact` patterns run on each line on its own. Each pattern replaces every match on the line: group 1 is kept, and the rest of the match becomes `[redacted]`. A line longer than 2048 characters is withheld whole.
 
-Where the node's profile is unknown, and on top of the node's own profile everywhere the assistant reads console text, the server applies the patterns of every shipped profile together, plus built-in patterns: the name of a [snapshot](#snapshots) checkpoint file, and, for Linux and container consoles, `NAME=value` and `export NAME=value` where a `_`-separated part of the name is a secret word (`DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`, `psk`, `wpa_passphrase`, but not `KEYBOARD`), `/etc/shadow` password hashes, and JSON keys with underscores such as `"pre_shared_key"`.
+Where the node's profile is unknown, and on top of the node's own profile everywhere the assistant reads console text, the server applies the patterns of every shipped profile together, plus built-in patterns: the name of a [snapshot](#snapshots) checkpoint file, and, for Linux and container consoles, `NAME=value` and `export NAME=value` where a `_`-separated part of the name is a secret word (`DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`, `psk`, `wpa_passphrase`, but not `KEYBOARD`), `/etc/shadow` password hashes, and JSON keys with underscores such as `"pre_shared_key"`. Those shared patterns and private-key block withholding provide best-effort redaction on a node without a profile. Unrecognized device-specific secret formats can remain visible. If redaction fails, the screen read returns `redaction_unavailable` without its text.
 
 Write patterns that do not depend on where a line starts, so they also catch echoed commands such as `R1(config)#snmp-server community …` and prefixed lines such as the `+` and `-` lines of a configuration diff. The shipped profiles use three forms:
 

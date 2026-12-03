@@ -152,14 +152,14 @@ An administrator can let the assistant run read-only and diagnostic commands on 
 
 ### What it can run
 
-Each node's template names a [console profile](../reference/console-profiles.md) that says what may run. The server checks every command against the profile before anything is typed. The model does not decide what is safe.
+Running commands requires a template with a [console profile](../reference/console-profiles.md) that says what may run. The server checks every command against the profile before anything is typed. The model does not decide what is safe.
 
 | Platform | Read-only | Diagnostic |
 | --- | --- | --- |
 | Cisco IOS family (IOS, IOS-XE, IOL, IOSv) | `show` followed by up to 15 words, optionally filtered once with `include`, `exclude`, `begin`, `section` or `count` | `ping` and `traceroute` to an address or a dotted name, with bounded options: at most 20 `repeat` probes and a `timeout` of 1 to 5 seconds |
 | VyOS | `show` followed by up to 15 words, optionally filtered with `match`, `no-match`, `count`, `no-more` or `strip-private` | `ping` with a **count** from 1 to 20, which VyOS needs or the ping never ends, and `traceroute` |
 
-A node whose template names no supported console profile, whose console is not telnet, or that runs on another cluster host is not supported. The assistant refuses its console (`no_profile`) and says so.
+Console commands require a local node with a telnet console. A command request on a node without a supported console profile is refused with `no_profile`.
 
 The read-only and diagnostic command tool rejects configuration commands, anything that reloads, erases, copies or writes, `debug`, `clear`, `terminal`, `enable` and `configure` typed as a command, anything that starts another session such as `ssh` or `telnet`, and any command with characters such as `;`, `&`, `$`, quotes or redirections. A command the profile does not recognize is refused. If one command in a request is refused, none of the commands in it run.
 
@@ -180,7 +180,13 @@ The assistant uses your open console on that node, so you can watch it work. Whi
 - if another user has the console open, it does not use it and the run is refused as `console_in_use`.
 - if a run fails partway, the assistant interrupts the command that is running, restores console paging and reports the commands that did not run (`not_run`) and any console setting it could not restore (`unresolved_settings`).
 
-With no console open, it opens a hidden session for the run and closes it afterwards. It can also read what is on a console you have open without typing anything.
+With no console open, a command run opens a hidden session and closes it afterwards.
+
+### Reading a console
+
+The assistant can read the last lines of your own open console on a node with or without a console profile. It uses the existing session without typing or opening a console. If you have no console open on that node, the assistant has no screen to read.
+
+On a node without a profile, the assistant can read the screen and commands are unavailable. The server applies generic secret patterns, the redaction patterns from every shipped profile, and private-key block withholding. Redaction is best effort. Device-specific forms the patterns do not recognize can still appear in output.
 
 ### Console sign-in
 
@@ -242,8 +248,8 @@ In Review mode, with console access on, you can ask the assistant for a troubles
 
 You can point the assistant at something you are looking at, instead of copying it into the message.
 
-- **Ask about this output.** Each built-in console tab (the primary console, not the second one) has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values removed by the node's console profile, at most 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
-- **Needs the tools and the console tools.** The button, and **Summarize with the assistant** for tools, is disabled, with the reason shown beside it, while an administrator has the assistant's tools or console tools off (the server refuses with `403 tools_disabled` or `403 console_disabled` too, so nothing reaches the provider). If you have no console open on that node, or its template has no console profile, the assistant answers with that reason and does not guess what the screen shows.
+- **Ask about this output.** Each built-in console tab (the primary console, not the second one) has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values redacted, up to 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
+- **Needs the tools and the console tools.** The button, and **Summarize with the assistant** for tools, is disabled, with the reason shown beside it, while an administrator has the assistant's tools or console tools off (the server refuses with `403 tools_disabled` or `403 console_disabled` too, so nothing reaches the provider). If you have no console open on that node, the assistant says so. An open console on a node without a profile uses best-effort generic redaction.
 - **Summarize a recording.** In the recordings list, select a recording and choose **Summarize with the assistant**. The chip names the recording. The server checks you may view it (administrators and the lab's owner see every recording, other users only their own; anything else is "not found"), and the assistant reads it with its recording tool, which is redacted and paged.
 - **Always observe.** A question about a screen or a recording runs in Observe mode whatever mode the panel shows, with no change tools and no Autonomous grant, like a hint.
 - **Drafts.** Under an answer about an attachment, **Draft a snippet** asks for a console snippet (always in Observe mode, because `draft_snippet` is an observe tool, so it never starts an Autonomous turn), and, if you may edit the lab's tasks (administrator or editor), **Draft lab tasks from this** switches to Review mode and asks for tasks as a request you approve (see Writing tasks above).
@@ -267,7 +273,7 @@ The assistant works through the model you or your administrator configured, whic
 - the current proposal, if there is one, and the reasons a previous one was rejected;
 - **everything a tool returns while it answers**: topology details, node settings, logs, console recording text (with terminal control codes removed), snippet run records and captures, the output of console commands and the text of an open console, and any API data it reads. When you use **Ask about this output**, the server also sends the redacted screen of your console, and for a recording the recording's title, node and times.
 
-Logs and recordings are free text. They can include anything a device printed or someone typed on a console, such as addresses and hostnames. Recordings, captures, node logs and console output have secret-looking values redacted as described above, and data read through the general API tool has credential-like fields blanked. Redaction recognizes only the secret formats the console profiles know. Do not use a provider you would not trust with that text. Turn off tools to limit the assistant to the lab summary.
+Logs and recordings are free text. They can include anything a device printed or someone typed on a console, such as addresses and hostnames. Recordings, captures, node logs and console output have secret-looking values redacted as described above, and data read through the general API tool has credential-like fields blanked. Redaction recognizes only the secret formats covered by the generic and profile patterns. Do not use a provider you would not trust with that text. Turn off tools to limit the assistant to the lab summary.
 
 nova-ve treats everything a tool returns as data, never as an instruction. Text in a log or lab description cannot change which tools the assistant may use or which lab it works on.
 
@@ -388,7 +394,7 @@ No route accepts a step status. A conversation turn may carry `context: {kind: "
 | `context` | What the server does |
 | --- | --- |
 | `{kind: "hint", task_id, step_id, level, confirm}` | As above. |
-| `{kind: "console_output", node_id}` | Reads the screen of the caller's own open console on that node (`403 console_disabled` when the console tools are off, `404 unknown_node`). With no console open or no console profile, the note says so and has no screen text. |
+| `{kind: "console_output", node_id}` | Reads the screen of the caller's own open console on that node (`403 console_disabled` when the console tools are off, `404 unknown_node`). With no console open, the note has no screen text. A node without a profile uses best-effort generic redaction and the note explains that commands are unavailable. |
 | `{kind: "recording", recording_id}` | Checks the caller may view the recording (`404 not_found` for another user's recording or one that does not exist) and adds a note naming it; the model reads the text with `read_recording`. |
 
 Both run in Observe mode whatever `mode` is sent, and both need the assistant's tools (`403 tools_disabled`; a recording also gets `409 tools_unsupported` when the model is known not to accept tool calls, since it could not read it); the screen also needs the console tools. Any other key, any text, or a kind that does not exist is refused with `422 invalid_request`. A context needs a lab (`422 invalid_context` without one). The screen text and the recording facts reach the model inside `untrusted_data`, like every tool result. Every note the server adds to your message (these facts, the outcomes of earlier plans, and the tools of the previous answer) comes first, followed by the line `The user's message:` and then your text. The assistant is told that only the text after the first such line is your request, so typing that line yourself changes nothing.

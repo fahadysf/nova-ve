@@ -160,6 +160,10 @@ DEFINITION_ID = "assistant-console-commands"
 CONFIG_DEFINITION_ID = "assistant-console-config"
 MAX_COMMANDS = 10
 READ_CONSOLE_CHARS = 4000
+NO_PROFILE_READ_NOTE = (
+    "This node has no console profile. You can read the open console with best-effort generic redaction. "
+    "Console commands cannot run."
+)
 LEASE_ASSISTANT = "assistant"
 VIA_SHARED = "shared"
 VIA_HEADLESS = "headless"
@@ -318,7 +322,7 @@ _MESSAGES = {
         "Your open console on this node is not at its idle prompt (for example in configuration mode). "
         "Return it to the prompt, then try again."
     ),
-    "no_profile": "No console profile covers this node, so its console cannot be read.",
+    "no_profile": "No console profile covers this node's template, so commands cannot run on it.",
     "redaction_unavailable": "Console text cannot be redacted right now, so it is not returned.",
     "console_not_idle": "The console did not reach its idle command prompt.",
     "login_required": "The console is at a sign-in prompt and no console sign-in is saved for this node.",
@@ -603,13 +607,15 @@ def _redact_line(profile: Any, line: str) -> str:
     return redacted[len(prefix):] if redacted.startswith(prefix) else _WITHHELD
 
 
-def _redact(profile: Any, text: str) -> str:
-    """``text`` redacted by the node's profile, then by every shipped profile.
+def _redact(profile: console_profiles.ConsoleProfile | None, text: str) -> str:
+    """``text`` redacted by the node's profile when known, then by every shipped profile.
 
     Raises :class:`console_profiles.ConsoleProfileError` when the shipped
     profiles do not load: unredacted text is never returned.
     """
-    return console_profiles.redact_generic(console_profiles.redact_output(profile, text))
+    if profile is not None:
+        text = console_profiles.redact_output(profile, text)
+    return console_profiles.redact_generic(text)
 
 
 def _refusal(exc: SnippetStartError) -> ConsoleCommandError:
@@ -2645,24 +2651,27 @@ class ConsoleCommandService:
         self, *, user: UserRead, lab_file: str | Path, lab_id: str, node_id: int,
         lab_data: Mapping[str, Any] | None = None,
     ) -> dict:
-        """The tail of the caller's own open console on the node, redacted by
-        the node's console profile.
+        """Read the caller's own open console with profile or generic redaction.
 
-        Never attaches anything: without an open console of the caller's,
-        ``open`` is ``False``. Only nodes a console profile covers can be
-        read: without ``lab_data`` naming such a node this refuses
-        (``no_profile``), since there is nothing to redact secrets with.
+        With no attached console this returns ``open: false``. A read never
+        attaches or sends input, including when the session is leased.
         """
         node = ((lab_data or {}).get("nodes") or {}).get(str(node_id))
-        profile = console_profiles.profile_for_node(node) if isinstance(node, dict) else None
-        if profile is None:
-            raise ConsoleCommandError("no_profile")
+        try:
+            profile = console_profiles.profile_for_node(node) if isinstance(node, dict) else None
+        except (console_profiles.ConsoleProfileError, OSError, UnicodeError):
+            raise ConsoleCommandError("redaction_unavailable") from None
+        details = {
+            "profile": profile.id if profile is not None else None,
+            "note": NO_PROFILE_READ_NOTE if profile is None else None,
+        }
         recorder = self._automation()._recorder()
         session = recorder.find_attached(Path(lab_file), lab_id, node_id, "primary", user.username)
         if session is None:
-            return {"open": False, "text": "", "output_age_s": None, "input_pending": False, "leased": False}
-        text = clean_console_text(session.console_tail)
-        if len(session.console_tail) >= CONSOLE_TAIL_CHARS:
+            return {"open": False, "text": "", "output_age_s": None, "input_pending": False, "leased": False, **details}
+        tail = session.console_tail
+        text = clean_console_text(tail)
+        if len(tail) >= CONSOLE_TAIL_CHARS:
             # The tail was cut at an arbitrary character: its first line may
             # start inside a keyword (``cret 0 X``) that no redaction would
             # recognize, so it is dropped whole.
@@ -2670,7 +2679,7 @@ class ConsoleCommandService:
         try:
             # At most CONSOLE_TAIL_CHARS: quick enough for the event loop.
             text = _redact(profile, text)
-        except console_profiles.ConsoleProfileError:
+        except (console_profiles.ConsoleProfileError, OSError, UnicodeError):
             raise ConsoleCommandError("redaction_unavailable") from None
         age = session.console_output_age
         return {
@@ -2679,6 +2688,7 @@ class ConsoleCommandService:
             "output_age_s": None if age is None else round(age, 1),
             "input_pending": session.console_input_pending,
             "leased": session.endpoint_busy,
+            **details,
         }
 
 

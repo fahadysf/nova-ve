@@ -1880,10 +1880,10 @@ async def test_every_prompt_explains_the_user_message_and_console_boundaries(mod
     assert profiles
     names = ", ".join(f"{profile.name} ({profile.id})" for profile in profiles.values())
     assert f"- Console profiles: nova-ve can drive the consoles of templates whose catalog entry names one of these profiles: {names}." in prompt
-    assert "Other devices have no console profile: you cannot run commands on them." in prompt
-    assert "Console commands also need an administrator to turn console access on." in prompt
+    assert "on those nodes with best-effort generic redaction. Console commands require a profile." in prompt
+    assert "Both reading consoles and running console commands require console access." in prompt
     assert ("Console access is on this turn." in prompt) is console
-    off = "Console tools are not offered this turn (console access is off, no lab is open, or the user's account has no HTML5 console access), so you cannot run console commands now."
+    off = "Console tools are not offered this turn (console access is off, no lab is open, or the user's account has no HTML5 console access), so you cannot read consoles or run console commands now."
     assert (off in prompt) is (not console)
 
 
