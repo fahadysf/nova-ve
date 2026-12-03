@@ -101,7 +101,11 @@ def _load_strict(path: Path) -> list[dict]:
         raise StoreUnreadable(str(exc)) from None
     if not isinstance(stored, dict) or not isinstance(stored.get("faults"), list):
         raise StoreUnreadable("not a fault store")
-    return _load(path)
+    good, bad = _read(path)
+    if bad:
+        # A record set aside may be a fault on any node: what it hides is unknown.
+        raise StoreUnreadable("malformed records")
+    return good
 
 
 def lab_file_for(scoped: str, lab_id: str) -> Path | None:
@@ -136,24 +140,81 @@ def lab_file_for(scoped: str, lab_id: str) -> Path | None:
     return None
 
 
-def _load(path: Path) -> list[dict]:
-    """The stored records, or none when the file is missing or unreadable. Malformed entries are dropped."""
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _valid(record: Any) -> bool:
+    """Whether ``record`` has every field of a fault record, of the right type (a record edited by hand, or
+    damaged, is never used: routes would trip over it)."""
+    from app.services.console_profiles import SNAPSHOT_NAME_RE
+
+    if not isinstance(record, dict):
+        return False
+    checks = (
+        isinstance(record.get("fault_id"), str) and FAULT_ID_RE.fullmatch(record["fault_id"]) is not None,
+        isinstance(record.get("lab_id"), str),
+        isinstance(record.get("node_id"), int) and not isinstance(record.get("node_id"), bool),
+        isinstance(record.get("node_name"), str),
+        isinstance(record.get("node_identity"), list),
+        isinstance(record.get("title"), str),
+        isinstance(record.get("lines"), list) and all(isinstance(line, str) for line in record["lines"]),
+        isinstance(record.get("checks"), list) and all(isinstance(check, dict) for check in record["checks"]),
+        isinstance(record.get("checkpoint"), str) and SNAPSHOT_NAME_RE.fullmatch(record["checkpoint"]) is not None,
+        _number(record.get("snapshot_taken_at")),
+        record.get("snapshot_host") is None or isinstance(record.get("snapshot_host"), str),
+        isinstance(record.get("profile_id"), str),
+        isinstance(record.get("created_by"), str),
+        _number(record.get("created_at")),
+        isinstance(record.get("plan_id"), str),
+        record.get("revealed_at") is None or _number(record.get("revealed_at")),
+        record.get("restored_at") is None or _number(record.get("restored_at")),
+        record.get("state") in STATES,
+        isinstance(record.get("partial", False), bool),
+        record.get("sent_lines") is None or (
+            isinstance(record.get("sent_lines"), list)
+            and all(isinstance(index, int) and not isinstance(index, bool) for index in record["sent_lines"])
+        ),
+    )
+    return all(checks)
+
+
+def _read(path: Path) -> tuple[list[dict], list]:
+    """``(records, set aside)``: the records with every field right, and every other entry, kept (never used) under
+    ``quarantined`` so nothing is lost. A missing or unreadable store reads as empty."""
     try:
         with path.open(encoding="utf-8") as handle:
             stored = json.load(handle)
     except (OSError, ValueError):
-        return []
-    records = stored.get("faults") if isinstance(stored, dict) else None
-    return [
-        record for record in records or []
-        if isinstance(record, dict) and isinstance(record.get("fault_id"), str) and FAULT_ID_RE.fullmatch(record["fault_id"])
-    ]
+        return [], []
+    if not isinstance(stored, dict):
+        return [], []
+    good: list[dict] = []
+    bad: list = list(stored.get("quarantined") or []) if isinstance(stored.get("quarantined"), list) else []
+    fresh = 0
+    for record in stored.get("faults") if isinstance(stored.get("faults"), list) else []:
+        if _valid(record):
+            good.append(record)
+        else:
+            bad.append(record)
+            fresh += 1
+    if fresh:
+        logger.warning("practice faults: %d malformed record(s) in %s set aside", fresh, path)
+    return good, bad
 
 
-def _store(path: Path, records: list[dict]) -> None:
+def _load(path: Path) -> list[dict]:
+    """The stored records, or none when the file is missing or unreadable. Malformed entries are set aside."""
+    return _read(path)[0]
+
+
+def _store(path: Path, records: list[dict], quarantined: list | None = None) -> None:
     from app.services.lab_tasks import _store as store_private
 
-    store_private(path, {"faults": records})
+    body: dict[str, Any] = {"faults": records}
+    if quarantined:
+        body["quarantined"] = quarantined
+    store_private(path, body)
 
 
 def _lock(path: Path) -> asyncio.Lock:
@@ -194,9 +255,9 @@ async def add_record(lab_file: Path, record: dict) -> None:
     path = faults_path(lab_file)
 
     def work() -> None:
-        records = _load(path)
+        records, bad = _read(path)
         records.append(record)
-        _store(path, _trim(records, str(record.get("lab_id"))))
+        _store(path, _trim(records, str(record.get("lab_id"))), bad)
 
     async with _lock(path):
         await asyncio.to_thread(work)
@@ -207,11 +268,11 @@ async def update_record(lab_file: Path, fault_id: str, change) -> dict | None:
     path = faults_path(lab_file)
 
     def work() -> dict | None:
-        records = _load(path)
+        records, bad = _read(path)
         for record in records:
             if record["fault_id"] == fault_id:
                 change(record)
-                _store(path, records)
+                _store(path, records, bad)
                 return dict(record)
         return None
 

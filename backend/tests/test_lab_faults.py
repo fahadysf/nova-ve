@@ -938,3 +938,31 @@ async def test_the_summary_hides_every_diff_when_the_fault_store_is_unreadable(c
     (node,) = response.json()["data"]["nodes"]
     # Whether the node has a fault cannot be told: its diff is hidden rather than shown.
     assert node["diff"] == HIDDEN
+
+
+@pytest.mark.parametrize("field,value", [
+    ("snapshot_taken_at", "x"), ("node_id", "1"), ("node_id", True), ("lines", "shutdown"), ("lines", [1]),
+    ("checkpoint", "../etc/passwd"), ("state", "broken"), ("created_at", None), ("sent_lines", ["0"]),
+    ("checks", ["show"]), ("fault_id", "A" * 32),
+])
+async def test_a_malformed_record_is_set_aside_and_never_crashes_a_route(client, faults, field, value, caplog):
+    service = faults
+    _plan, good = await injected(client, service)
+    bad = {**a_record(), field: value}
+    path = lab_faults.faults_path(lab_file())
+    stored = json.loads(path.read_text())
+    stored["faults"].append(bad)
+    path.write_text(json.dumps(stored))
+
+    faults_listed = await listed(client)
+    assert [fault["fault_id"] for fault in faults_listed] == [good["fault_id"]]
+    assert "set aside" in caplog.text
+    assert (await client.get(TASKS)).status_code == 200
+    assert (await client.get(f"{TASKS}/progress")).status_code == 200
+    if isinstance(bad.get("fault_id"), str) and re.fullmatch(r"[0-9a-f]{32}", bad["fault_id"]):
+        assert (await reveal(client, bad["fault_id"])).status_code == 404
+        assert (await restore(client, bad["fault_id"])).status_code == 404
+    # A write keeps the bad entry (set aside), and the good record still works.
+    assert (await reveal(client, good["fault_id"])).status_code == 200
+    kept = json.loads(path.read_text())
+    assert kept["quarantined"] == [bad] and [record["fault_id"] for record in kept["faults"]] == [good["fault_id"]]
