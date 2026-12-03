@@ -68,9 +68,7 @@ from app.services.node_settings import (
     planned_mac_collision,
 )
 from app.services.lab_service import (
-    _high_water_mark,
-    _max_int_key,
-    _set_high_water,
+    keep_ids_retired,
     HIGH_WATER_FIELDS,
     LEGACY_SCHEMA_ERROR,
     LabIdExhaustedError,
@@ -2273,12 +2271,8 @@ async def delete_node(
                         "status": "fail",
                         "message": "Node does not exist.",
                     }
-                # #599: a lab from before #332 has no mark; record the id (and the highest in use) before it is freed.
-                _set_high_water(
-                    data,
-                    "last_node_id",
-                    max(_high_water_mark(data, "last_node_id"), node_id, _max_int_key(data["nodes"])),
-                )
+                # #599: record the ids in use, the deleted one included, before it is freed.
+                keep_ids_retired(data)
                 data["nodes"].pop(str(node_id))
                 data["topology"] = [
                     link

@@ -156,7 +156,10 @@ async def test_complete_lab_is_readable_through_existing_api(client, design, db_
     assert metadata["sat"] == design["lab"]["sat"]
     assert metadata["revision"] == created["revision"]
     assert metadata["defaults"] == design["defaults"]
-    assert json.loads((labs / created["lab"]["filename"]).read_text())["viewport"] == design["viewport"]
+    built = json.loads((labs / created["lab"]["filename"]).read_text())
+    assert built["viewport"] == design["viewport"]
+    # #599: a built lab carries the node mark from its first write.
+    assert built["meta"]["last_node_id"] == max(int(key) for key in built["nodes"])
     refs = created["refs"]
     nodes = (await client.get(f"{LAB}/nodes")).json()["data"]
     for spec in design["nodes"]:

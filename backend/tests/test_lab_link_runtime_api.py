@@ -1175,6 +1175,23 @@ async def test_a_refused_command_fails_the_request_and_leaves_nothing_behind(cli
     assert audit_events == [] and env.events == []
 
 
+async def test_a_refused_command_on_a_legacy_lab_changes_only_the_node_mark_599(client, env, audit_events):
+    document = lab_document()
+    del document["meta"]["last_node_id"]
+    _write_lab(env, document)
+    _running(env)
+    env.host.refuse_set = host_net.HostNetError("RTNETLINK answers: No such file or directory")
+    before = _lab(env)
+
+    response = await _post(client, _body(expected_revision=7, up=False, delay_ms=50))
+
+    assert response.status_code == 500, response.text
+    after = _lab(env)
+    assert after["meta"].pop("last_node_id") == 4
+    assert after == before
+    assert audit_events == [] and env.events == []
+
+
 async def test_a_failed_shaping_after_the_carrier_dropped_puts_the_carrier_back(client, env):
     _running(env)
     env.host.refuse_set = host_net.HostNetError("tc failed")

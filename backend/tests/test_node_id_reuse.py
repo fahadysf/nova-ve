@@ -1004,3 +1004,26 @@ def test_a_lab_without_nodes_gains_no_node_mark_599(settings):
     with locked_lab(LAB) as lab:
         lab.save()
     assert "last_node_id" not in _saved(settings)["meta"]
+
+
+def test_a_bookkeeping_save_after_an_edit_keeps_the_backfilled_node_mark_599(settings):
+    _seed(settings, nodes={"3": _docker_node(3, "a")})
+    with locked_lab(LAB) as lab:
+        lab.save()
+        lab.save(bump_revision=False)
+    assert _saved(settings)["meta"]["last_node_id"] == 3
+
+
+@pytest.mark.asyncio
+async def test_canvas_delete_also_retires_the_link_ids_in_use_599(settings, docker_template):
+    link = {"id": "lnk_005", "from": {"node_id": 2, "interface_index": 0}, "to": {"network_id": 1}}
+    _seed(
+        settings,
+        nodes={"1": _docker_node(1, "a"), "2": _docker_node(2, "b")},
+        networks={"1": _network(1)},
+        links=[link],
+    )
+    deleted = await labs.delete_node(LAB, 2, current_user=ADMIN)
+    assert deleted["code"] == 200, deleted
+    meta = _saved(settings)["meta"]
+    assert (meta["last_node_id"], meta["last_network_id"], meta["last_link_id"]) == (2, 1, 5)
