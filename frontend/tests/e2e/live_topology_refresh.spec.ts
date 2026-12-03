@@ -1,4 +1,5 @@
 import { expect, test, type WebSocketRoute } from '@playwright/test';
+import { emptyNodeCatalog } from '../fixtures/nodeCatalog';
 
 test.use({ baseURL: process.env.FRONTEND_URL ?? 'http://localhost:5173' });
 
@@ -40,6 +41,8 @@ test('an open lab refreshes remote topology and preserves a pending layout on re
     let data: unknown;
     if (path === '/api/auth') {
       data = { id: 1, username: 'fixture', name: 'Fixture', role: 'admin', html5: true, folder: '/' };
+    } else if (path === `${labApi}/node-catalog`) {
+      data = emptyNodeCatalog;
     } else if (path === labApi) {
       data = { id: 'refresh-fixture', name: 'Refresh lab', filename: lab, path: `/${lab}`, revision };
     } else if (path === `${labApi}/nodes`) {
