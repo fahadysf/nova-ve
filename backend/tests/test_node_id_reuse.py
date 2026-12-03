@@ -962,3 +962,45 @@ def test_a_lab_without_links_gains_no_link_mark(settings):
         lab.save()
 
     assert "last_link_id" not in _saved(settings)["meta"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_lab_canvas_delete_of_a_node_keeps_its_id_retired_599(settings, docker_template):
+    # No meta.last_node_id; node 2 is not the highest, then deleted from the canvas.
+    _seed(settings, nodes={"1": _docker_node(1, "a"), "2": _docker_node(2, "b")})
+    assert "last_node_id" not in _saved(settings)["meta"]
+
+    deleted = await labs.delete_node(LAB, 2, current_user=ADMIN)
+    assert deleted["code"] == 200, deleted
+    assert _saved(settings)["meta"]["last_node_id"] == 2
+
+    created = await _create(settings, "next")
+    assert created["id"] == 3, "deleted node id 2 was reused"
+
+
+@pytest.mark.asyncio
+async def test_legacy_lab_canvas_delete_of_the_only_node_keeps_its_id_retired_599(settings, docker_template):
+    _seed(settings, nodes={"4": _docker_node(4, "a")})
+    deleted = await labs.delete_node(LAB, 4, current_user=ADMIN)
+    assert deleted["code"] == 200, deleted
+    assert (await _create(settings, "next"))["id"] == 5
+
+
+def test_a_legacy_lab_gains_its_node_mark_on_first_write_599(settings):
+    _seed(settings, nodes={"2": _docker_node(2, "a"), "7": _docker_node(7, "b")})
+    with locked_lab(LAB) as lab:
+        lab.save()
+    assert _saved(settings)["meta"]["last_node_id"] == 7
+
+    # A mark already above the highest node is never lowered.
+    with locked_lab(LAB) as lab:
+        lab.data["meta"]["last_node_id"] = 9
+        lab.save()
+    assert _saved(settings)["meta"]["last_node_id"] == 9
+
+
+def test_a_lab_without_nodes_gains_no_node_mark_599(settings):
+    _seed(settings)
+    with locked_lab(LAB) as lab:
+        lab.save()
+    assert "last_node_id" not in _saved(settings)["meta"]

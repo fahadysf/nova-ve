@@ -1019,7 +1019,10 @@ async def test_layout_apply_sends_the_stored_positions_once_under_the_pinned_rev
     assert networks == {3: (400, 400), 4: (0, 0)}
     assert revision == 5
     # Nothing but the two positions and the revision changed.
-    assert without_positions(json.loads(lab_file(labs, EXISTING_FILE).read_bytes())) == without_positions(json.loads(original))
+    # #599: the first write of a lab without a node mark backfills it; nothing else changes.
+    expected = without_positions(json.loads(original))
+    expected["meta"]["last_node_id"] = 2
+    assert without_positions(json.loads(lab_file(labs, EXISTING_FILE).read_bytes())) == expected
 
     # A second call replays the outcome: no second write, no model call.
     replay = await client.post(f"{BASE}/plans/{plan['id']}/apply")

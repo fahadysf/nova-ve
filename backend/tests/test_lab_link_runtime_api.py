@@ -73,7 +73,7 @@ def _link(link_id: str, node_id: int, interface_index: int, network_id: int, **e
 
 def lab_document() -> dict:
     return {
-        "schema": 2, "schema_version": 2, "id": LAB_ID, "meta": {"name": "Exercise", "revision": 7},
+        "schema": 2, "schema_version": 2, "id": LAB_ID, "meta": {"name": "Exercise", "revision": 7, "last_node_id": 4},
         "viewport": {"x": 0, "y": 0, "zoom": 1.0},
         "nodes": {"1": _node(1), "2": _node(2), "3": _node(3, "docker"), "4": _node(4, "iol")},
         "networks": {"1": _network(1), "2": _network(2), "3": _network(3, "pnet0")},

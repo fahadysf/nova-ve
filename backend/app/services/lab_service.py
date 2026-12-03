@@ -1109,6 +1109,14 @@ class LabService:
         # bumping here silently invalidated the editor's If-Match token,
         # producing spurious 412s ("Lab changed in another session") in
         # single-session use.
+        # #599: a lab from before #332 has no node mark; gain one on its first edit.
+        # Bookkeeping writes and rollbacks (bump_revision=False) leave the file as it was.
+        if bump_revision and isinstance(cleaned.get("nodes"), dict):
+            highest = _max_int_key(cleaned["nodes"])
+            if highest > _high_water_mark(cleaned, "last_node_id"):
+                cleaned["meta"] = dict(cleaned.get("meta") or {})
+                _set_high_water(cleaned, "last_node_id", highest)
+
         if bump_revision:
             revision_meta = dict(cleaned.get("meta") or {})
             try:
