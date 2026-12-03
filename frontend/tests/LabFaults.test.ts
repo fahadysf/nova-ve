@@ -159,6 +159,18 @@ describe('the card that asks for a fault', () => {
     expect(screen.getByTestId('approval-fault-toggle')).toBeTruthy();
   });
 
+  it.each([
+    [{ fault_id: FAULT_ID, recorded: true }, 'Find it under Tasks'],
+    [{ fault_id: null, recorded: false }, 'its record could not be saved']
+  ])('says where the typed fault can be found, or that it has no record (%o)', (fault, text) => {
+    render(AssistantApprovalCard, {
+      props: { plan: faultPlan({ status: 'applied', result: consoleConfigRunResult({ saved: null, fault }) }) }
+    });
+    const outcome = screen.getByTestId('approval-outcome').textContent ?? '';
+    expect(outcome).toContain(text);
+    if (!fault.recorded) expect(outcome).not.toContain('Find it under Tasks');
+  });
+
   it('leaves an ordinary configuration request as it was', () => {
     render(AssistantApprovalCard, { props: { plan: consoleConfigPlan() } });
     expect(screen.queryByTestId('approval-fault-toggle')).toBeNull();

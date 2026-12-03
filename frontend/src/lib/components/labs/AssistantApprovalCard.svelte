@@ -406,6 +406,10 @@
         : 'Restored: the configuration matches the snapshot.';
     }
     if (current.kind === 'console_config' && current.preview.fault) {
+      const recorded = (result?.fault as { recorded?: boolean } | undefined)?.recorded;
+      if (recorded === false) {
+        return 'The practice fault is on the device, but its record could not be saved: it is not listed under Tasks and cannot be revealed or restored there.';
+      }
       return 'The practice fault is on the device. Find it under Tasks; reveal or restore it from the Faults list there.';
     }
     if (result && typeof result.message === 'string' && result.message) return `Applied: ${result.message}`;

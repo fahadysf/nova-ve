@@ -10,6 +10,7 @@ configuration run and restore is asserted on what it received. Task checks
 answer from a fake console whose "device output" each test chooses. The fault
 store is the real one, on disk.
 """
+import asyncio
 import dataclasses
 import json
 import os
@@ -51,6 +52,7 @@ from tests.test_lab_assistant_autonomy import (  # noqa: F401 - fixtures
 )
 from tests.test_lab_assistant_console_config import apply, console, plan_of, profiles, request, turn  # noqa: F401
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
+from tests.test_console_snippets import until
 from tests.test_lab_tasks import FakeConsole
 
 pytestmark = pytest.mark.asyncio
@@ -71,6 +73,7 @@ class FaultEngine(SnapEngine):
     def __init__(self):
         super().__init__()
         self.fail_snapshot: set[int] = set()
+        self.gates: dict[int, asyncio.Event] = {}
         # A failed run's per-line outcome, when a test sets it: ``ok``, ``error``, ``unknown`` or ``not_sent``.
         self.line_statuses: list[str] | None = None
         self.run_status = "failed"
@@ -92,7 +95,12 @@ class FaultEngine(SnapEngine):
         )
 
     async def snapshot(self, **kwargs):
+        # A gate for the n-th snapshot only (1-based): the run waits there until the test opens it.
+        self.snapshot_gate = self.gates.get(len(self.snapshots) + 1)
         result = await super().snapshot(**kwargs)
+        if f"snap-{len(self.snapshots)}" in self.cancelled:
+            # Cancelled while it ran (Stop): the engine backs out, and the checkpoint is not taken.
+            return dataclasses.replace(result, status="failed", reason="cancelled", checkpoint_ok=False)
         if len(self.snapshots) in self.fail_snapshot:
             return dataclasses.replace(result, status="failed", reason="checkpoint_failed", checkpoint_ok=False)
         return result
@@ -969,3 +977,76 @@ async def test_a_malformed_record_is_set_aside_and_never_crashes_a_route(client,
     assert (await reveal(client, good["fault_id"])).status_code == 200
     kept = json.loads(path.read_text())
     assert kept["quarantined"] == [bad] and [record["fault_id"] for record in kept["faults"]] == [good["fault_id"]]
+
+
+# -- Stop and switch-offs during the fault's own checkpoint ----------------------------------------------------------
+
+
+async def start_fault_turn(client, service, conversation_id):
+    service.script.steps[:] = [use(call("inject_fault", **fault_args())), say("Done.")]
+    response = await client.post(f"{BASE}/turns", json={
+        "message": "Break R1", "lab": LAB, "mode": "autonomous", "conversation_id": conversation_id,
+    })
+    assert response.status_code == 202, response.text
+    return service._turns[response.json()["data"]["id"]]
+
+
+async def test_stop_during_the_faults_checkpoint_types_nothing(client, faults, autonomous_on):
+    service = faults
+    gate = service.engine.gates[2] = asyncio.Event()
+    grant, conversation_id = await grant_on(client)
+    turn_ = await start_fault_turn(client, service, conversation_id)
+    # The grant's snapshot (1) is done; the fault's checkpoint (2) is running.
+    await until(lambda: len(service.engine.snapshots) == 2)
+    assert service._grants[grant["id"]].active_run[2] == "snap-2"
+
+    stopped = await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+
+    assert stopped.status_code == 200 and service.engine.cancelled == ["snap-2"]
+    gate.set()
+    await asyncio.wait({turn_.task}, timeout=5)
+    await service.settle()
+    assert service.engine.calls == [] and stored_records() == []
+    assert service._grants[grant["id"]].active_run is None
+    # The apply runs on after its turn was cancelled: the cancelled checkpoint was held as Stop, not retried.
+    await until(lambda: all(plan.status == "proposed" and not plan.lock.locked() for plan in service._plans.values()))
+    (plan,) = service._plans.values()
+    assert plan.autonomy_reason == "autonomy_stopped" and plan.budget_reserved is False
+    assert service._grants[grant["id"]].plans_applied == 0
+
+
+async def test_console_access_turned_off_during_the_faults_checkpoint_types_nothing(client, faults, autonomous_on,
+                                                                                    monkeypatch):
+    service = faults
+    gate = service.engine.gates[2] = asyncio.Event()
+    grant, conversation_id = await grant_on(client)
+    turn_ = await start_fault_turn(client, service, conversation_id)
+    await until(lambda: len(service.engine.snapshots) == 2)
+
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", False)
+    gate.set()
+    await asyncio.wait({turn_.task}, timeout=5)
+    await service.settle()
+
+    # The checkpoint finished, but the write is held: nothing typed, nothing recorded, the budget given back.
+    assert service.engine.calls == [] and stored_records() == []
+    result = data_of(results(service)[0])
+    assert result["status"] == "awaiting_approval" and result["autonomy"]["reason"] == "console_disabled", result
+    assert service._grants[grant["id"]].plans_applied == 0
+
+
+async def test_a_fault_whose_record_cannot_be_written_says_so(client, faults, monkeypatch):
+    service = faults
+
+    async def broken(lab_file, record):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lab_faults, "add_record", broken)
+    plan = await fault_plan(client, service)
+    response = await apply(client, plan["id"])
+
+    # The fault was typed: the plan says applied, and that there is no record of it.
+    assert response.status_code == 200, response.text
+    applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+    assert applied["status"] == "applied" and applied["result"]["fault"] == {"fault_id": None, "recorded": False}
+    assert stored_records() == []
