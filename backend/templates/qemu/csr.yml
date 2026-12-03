@@ -17,10 +17,5 @@ capabilities:
   machine: q35
 interface_naming:
   format: "Gi0/0/{n}"
-# Console snippets (#429): recipes verified on a CSR 1000V (IOS-XE)
-# image. Each definition still narrows itself to matching images.
-console_snippets:
-  - ios-running-config
-  - ios-interface-config
 # Console profile (#561): how the server drives the console.
 console_profile: ios

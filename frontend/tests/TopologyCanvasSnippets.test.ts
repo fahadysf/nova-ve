@@ -1,17 +1,7 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-/**
- * Node context menu entry points for console snippets (#429):
- *
- * 1. "Run snippet" appears only for a running node with a text console for
- *    that role whose template allows at least one snippet, and dispatches the
- *    node with the console role of the row;
- * 2. a template that allows nothing shows no run action — the canvas never
- *    offers a macro a node cannot run — while a catalog that has not loaded
- *    yet does not hide it (the runner shows what the server decides);
- * 3. "Snippet runs" is always there and names the node.
- */
+/** Node context menu actions depend on the available text consoles. */
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { writable } from 'svelte/store';
@@ -88,9 +78,7 @@ import { labState } from '$lib/stores/labState';
 
 const LAB = 'lab-snippets';
 
-function catalog(console_snippets?: string[]): NodeCatalog {
-  // #429: the payload always carries the allowlist; it is absent only in a
-  // response from before the field existed.
+function catalog(legacy?: { console_snippets: string[] }): NodeCatalog {
   const template: NodeCatalogTemplate = {
     key: 'iosv', type: 'qemu', name: 'IOSv', description: '',
     defaults: {
@@ -98,7 +86,7 @@ function catalog(console_snippets?: string[]): NodeCatalog {
       cpu: 1, ram: 1024, ethernet: 1, console_type: 'telnet', delay: 0, cpulimit: 1
     },
     images: [], icon_options: [],
-    ...(console_snippets === undefined ? {} : { console_snippets })
+    ...legacy
   };
   return {
     templates: [template],
@@ -128,7 +116,7 @@ async function renderCanvas(node: NodeData, nodeCatalog: NodeCatalog | 'pending'
   });
   render(TopologyCanvasSnippetHarness, { props: { labId: LAB } });
   if (nodeCatalog !== 'pending') {
-    // The gating reads the catalog: wait until it has been adopted.
+    // Give the canvas the loaded catalog before opening the menu.
     await waitFor(() => expect(apiRequest).toHaveBeenCalledWith(`/labs/${LAB}/node-catalog`, expect.anything()));
     for (let i = 0; i < 5; i += 1) await tick();
   }
@@ -167,7 +155,7 @@ afterEach(() => {
 
 describe('node context menu snippet entries', () => {
   it('shows both eligible consoles and dispatches the primary action when clicked', async () => {
-    await renderCanvas(makeCanvasNode({ secondConsole: 'telnet' }), catalog(['ios-running-config']));
+    await renderCanvas(makeCanvasNode({ secondConsole: 'telnet' }), catalog());
     await openMenu();
 
     expect(screen.getByTestId('node-menu-run-snippet')).toHaveTextContent('Run snippet');
@@ -178,7 +166,7 @@ describe('node context menu snippet entries', () => {
   });
 
   it('offers the secondary action for a text console alongside a graphical primary', async () => {
-    await renderCanvas(makeCanvasNode({ console: 'vnc', secondConsole: 'telnet' }), catalog(['ios-running-config']));
+    await renderCanvas(makeCanvasNode({ console: 'vnc', secondConsole: 'telnet' }), catalog());
     await openMenu();
 
     expect(screen.queryByTestId('node-menu-run-snippet')).toBeNull();
@@ -193,8 +181,15 @@ describe('node context menu snippet entries', () => {
     expect(screen.getByTestId('node-menu-run-snippet')).toBeInTheDocument();
   });
 
-  it('offers only snippet history when the template allows no runs', async () => {
-    await renderCanvas(makeCanvasNode(), catalog([]));
+  it('offers the action even when the old template allowlist is empty', async () => {
+    await renderCanvas(makeCanvasNode(), catalog({ console_snippets: [] }));
+    await openMenu();
+
+    expect(screen.getByTestId('node-menu-run-snippet')).toBeInTheDocument();
+  });
+
+  it('keeps snippet history available when the node is stopped', async () => {
+    await renderCanvas(makeCanvasNode({ status: 0 }), catalog());
     await openMenu();
 
     expect(screen.queryByTestId('node-menu-run-snippet')).toBeNull();

@@ -206,7 +206,7 @@ def cmd_env(tmp_path, monkeypatch):
     monkeypatch.setattr(
         TemplateService, "get_template",
         lambda self, node_type, key: SimpleNamespace(
-            console_snippets=[], console_profile=TEMPLATE_PROFILES.get(key), key=key,
+            console_profile=TEMPLATE_PROFILES.get(key), key=key,
         ),
     )
     # Loopback stand-ins answer promptly unless a test schedules a delay.
@@ -2080,7 +2080,7 @@ async def test_read_console_without_a_profile_withholds_text_when_redaction_fail
 
 
 @pytest.mark.asyncio
-async def test_snippet_runs_publish_a_snippet_lease(make_env, monkeypatch):
+async def test_snippet_runs_publish_a_snippet_lease(make_env):
     env = await make_env(FakeIol(setup=False, mode="privileged"))
     session, viewer = await env.browser()
     await viewer.type("\r")
@@ -2090,10 +2090,6 @@ async def test_snippet_runs_publish_a_snippet_lease(make_env, monkeypatch):
     definition = console_profiles.build_command_definition(profile, ["show vrrp"], definition_id="probe")
     env.runner._library = FakeLibrary(definition)
     head = ws_hub.head_seq(EVENT_KEY)
-    monkeypatch.setattr(
-        TemplateService, "get_template",
-        lambda self, node_type, key: SimpleNamespace(console_snippets=["probe"], key=key),
-    )
     record = env.runner.start(
         lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID, console="primary",
         username="admin", snippet_id="probe", revision=definition.revision, variables={},

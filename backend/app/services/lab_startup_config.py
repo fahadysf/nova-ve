@@ -18,9 +18,8 @@ through the headless relay and the snippet engine
   writes nothing unless it still is what was reviewed, then runs the one write
   command and reads both back to verify what was saved.
 
-Only templates declared here are supported, only while the server-side template
-still allows the verified console recipe, and only through the fixed commands
-below. No request carries a command, an endpoint or configuration text. To put
+Startup configuration uses the fixed commands below on the declared template
+family with an image matching the startup recipe. No request carries a command, an endpoint or configuration text. To put
 new lines into the startup configuration, change the running configuration
 through the reviewed console configuration write first, then read and save.
 
@@ -79,9 +78,6 @@ _logger = logging.getLogger("nova-ve.lab_startup_config")
 PROFILE_ID = "cisco-iosxe-csr"
 SUPPORTED_TYPE = "qemu"
 SUPPORTED_TEMPLATES = frozenset({"csr", "csr1000v", "csr1000vng"})
-#: The template's server-side console allowlist must still name this recipe:
-#: removing it turns console automation, and this with it, off for the template.
-REQUIRED_TEMPLATE_SNIPPET = "ios-running-config"
 CONSOLE = "primary"
 
 READ_SNIPPET_ID = "nova-startup-config-read"
@@ -209,7 +205,6 @@ def supports(node: Mapping[str, Any]) -> bool:
         str(node.get("type") or "") == SUPPORTED_TYPE
         and str(node.get("template") or "") in SUPPORTED_TEMPLATES
         and DEFINITIONS[READ_SNIPPET_ID].matches_image(node.get("image"))
-        and REQUIRED_TEMPLATE_SNIPPET in SnippetRunService._allowlist(node)
     )
 
 
@@ -321,7 +316,7 @@ class _StartupRunner(SnippetRunService):
 
     @staticmethod
     def _offered(
-        node: Mapping[str, Any], console: str, library: Any, show_all: bool = False,
+        node: Mapping[str, Any], console: str, library: Any,
     ) -> list[tuple[SnippetDefinition, list[str]]]:
         if console != CONSOLE or not supports(node):
             return []

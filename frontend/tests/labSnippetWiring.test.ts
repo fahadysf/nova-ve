@@ -11,11 +11,12 @@
  * 3. the canvas' "Run snippet" opens — or brings forward — the built-in
  *    console of that node and console role, whatever the external-console
  *    preference is, and the runner shows whether it has attached;
- * 4. the run history opens lab-wide from the header, per node from the
- *    canvas, and on a run from the runner.
+ * 4. the lab picker groups by image, hands the selection to the runner and
+ *    refreshes after editing a definition;
+ * 5. run history remains reachable lab-wide, per node and on a specific run.
  */
 
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiRequest = vi.fn();
@@ -80,11 +81,11 @@ import { externalConsoleStore } from '$lib/stores/externalConsole';
 import { infoPanels } from '$lib/stores/infoPanels';
 import { ATTACHMENT_NONCE_RE } from '$lib/services/consoleSnippets';
 import { setPagePathname, setPageParams } from './mocks/appStores';
-import type { EligibleSnippets, SnippetRun, SnippetRunStep } from '$lib/types';
+import type { EligibleSnippets, LabSnippetSummary, SnippetLibraryEntry, SnippetRun, SnippetRunStep } from '$lib/types';
 
 const META = { id: 'sample.json', name: 'Sample Lab', path: 'sample.json' };
 const NODES = {
-  '1': { id: 1, name: 'router-1', type: 'qemu', status: 2, cpu: 1, ram: 512, console: 'telnet', interfaces: [] }
+  '1': { id: 1, name: 'router-1', type: 'qemu', image: 'iosv-1', status: 2, cpu: 1, ram: 512, console: 'telnet', interfaces: [] }
 };
 
 type Payload = { code: number; status: string; message?: string; data?: unknown };
@@ -98,7 +99,9 @@ function labLoadPayloads(): Record<string, Payload> {
     '/labs/sample.json/nodes': { code: 200, status: 'success', data: servedNodes },
     '/labs/sample.json/networks?include_hidden=true': { code: 200, status: 'success', data: {} },
     '/labs/sample.json/topology': { code: 200, status: 'success', data: [] },
-    '/labs/sample.json/links': { code: 200, status: 'success', data: [] }
+    '/labs/sample.json/links': { code: 200, status: 'success', data: [] },
+    '/labs/sample.json/snippet-catalog': { code: 200, status: 'success', data: { snippets: [], reason: null } },
+    '/library/snippets': { code: 200, status: 'success', data: { snippets: [], invalid: [], limits: { max_file_bytes: 65536 } } }
   };
 }
 
@@ -354,11 +357,119 @@ describe('lab page console snippet wiring (#429)', () => {
     unsubscribe();
   });
 
+  it('groups snippets by any lab image and previews the selected entry for a different target', async () => {
+    const summary = eligible().snippets[0];
+    const match: LabSnippetSummary = { ...summary, matching_node_ids: [1] };
+    const secondMatch: LabSnippetSummary = { ...summary, id: 'vyos', name: 'VyOS clock', matching_node_ids: [2] };
+    const other: LabSnippetSummary = { ...summary, id: 'other', name: 'Other clock', matching_node_ids: [] };
+    servedNodes = { ...NODES, '2': { ...NODES['1'], id: 2, name: 'router-2', image: 'vyos' } };
+    apiRequest.mockImplementation(async (path: string) => path === '/labs/sample.json/snippet-catalog'
+      ? { data: { snippets: [other, match, secondMatch], reason: null } } : labLoadPayloads()[path]);
+    loadEligibleSnippets.mockResolvedValue(eligible({ snippets: [{ ...summary, out_of_scope: ['image'] }] }));
+    await renderPage();
+    await fireEvent.click(screen.getByTestId('open-lab-snippets'));
+
+    const matching = await screen.findByRole('region', { name: 'Matches images in this lab' });
+    const remaining = screen.getByRole('region', { name: 'Other snippets' });
+    expect(matching.compareDocumentPosition(remaining)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(within(matching).getAllByRole('listitem')).toHaveLength(2);
+    expect(within(matching).getByText('VyOS clock')).toBeInTheDocument();
+    expect(within(remaining).getByText('Other clock')).toBeInTheDocument();
+    await fireEvent.click(within(matching).getByText(match.name));
+    const target = screen.getByLabelText('Target node');
+    expect(target).toHaveDisplayValue('router-1 · iosv-1');
+    await fireEvent.change(target, { target: { value: '2' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Open console and preview' }));
+
+    await screen.findByTestId('snippet-runner');
+    expect(consoleSrc('router-2').pathname).toBe('/api/labs/sample.json/nodes/2/html5');
+    await waitFor(() => expect(previewSnippet).toHaveBeenCalledWith(
+      'sample.json', 2, match.id, expect.objectContaining({ revision: 'rev1' }), expect.any(AbortSignal)
+    ));
+    expect(screen.queryByTestId('lab-snippets-panel')).toBeNull();
+  });
+
+  it('edits a custom definition in the lab and refreshes its group after save', async () => {
+    const summary = eligible().snippets[0];
+    const entry: SnippetLibraryEntry = {
+      ...summary, source: 'custom', read_only: false, step_count: 2, updated_iso: null
+    };
+    const yaml = 'id: ios-running-config';
+    let changed = false;
+    apiRequest.mockImplementation(async (path: string, options?: { method?: string }) => {
+      if (path === '/labs/sample.json/snippet-catalog') {
+        return { data: { snippets: [{ ...summary, matching_node_ids: changed ? [] : [1] }], reason: null } };
+      }
+      if (path === '/library/snippets') {
+        return { data: { snippets: [entry], invalid: [], limits: { max_file_bytes: 65536 } } };
+      }
+      if (path === '/library/snippets/ios-running-config') {
+        if (options?.method === 'PUT') changed = true;
+        return { data: { ...entry, yaml } };
+      }
+      return labLoadPayloads()[path];
+    });
+    await renderPage();
+    await fireEvent.click(screen.getByTestId('open-lab-snippets'));
+    await fireEvent.click(await screen.findByRole('button', { name: `Edit ${entry.name}` }));
+    const textarea = await screen.findByTestId('snippet-dialog-yaml');
+    await fireEvent.input(textarea, { target: { value: yaml + '\nimages: [other*]' } });
+    await fireEvent.click(screen.getByTestId('snippet-dialog-save'));
+
+    const remaining = await screen.findByRole('region', { name: 'Other snippets' });
+    expect(within(remaining).getByText(entry.name)).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Matches images in this lab' })).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId('snippet-dialog')).toBeNull());
+    expect(screen.getByTestId('lab-snippets-panel')).toBeInTheDocument();
+    expect(apiRequest).toHaveBeenCalledWith('/library/snippets/ios-running-config', expect.objectContaining({ method: 'PUT' }));
+  });
+
+  it('keeps a newly created definition editable when the original library request completes late', async () => {
+    const summary = eligible().snippets[0];
+    const entry: SnippetLibraryEntry = {
+      ...summary, source: 'custom', read_only: false, step_count: 2, updated_iso: null
+    };
+    const empty = { snippets: [], invalid: [], limits: { max_file_bytes: 65536 } };
+    let finishFirstList!: (response: Payload) => void;
+    let created = false;
+    const firstList = new Promise<Payload>((resolve) => (finishFirstList = resolve));
+    apiRequest.mockImplementation(async (path: string, options?: { method?: string }) => {
+      if (path === '/labs/sample.json/snippet-catalog') {
+        return { data: { snippets: created ? [{ ...summary, matching_node_ids: [1] }] : [], reason: null } };
+      }
+      if (path === '/library/snippets') {
+        if (options?.method === 'POST') {
+          created = true;
+          return { data: entry };
+        }
+        return created ? { data: { ...empty, snippets: [entry] } } : firstList;
+      }
+      return labLoadPayloads()[path];
+    });
+    await renderPage();
+    await fireEvent.click(screen.getByTestId('open-lab-snippets'));
+    await fireEvent.click(screen.getByRole('button', { name: 'New snippet' }));
+    await fireEvent.click(screen.getByTestId('snippet-dialog-save'));
+    const edit = await screen.findByRole('button', { name: `Edit ${entry.name}` });
+    await act(async () => finishFirstList({ code: 200, status: 'success', data: empty }));
+    expect(edit).toBeInTheDocument();
+  });
+
+  it('lets an operator browse snippets without requesting definition management', async () => {
+    authStore.setUser({ username: 'operator', role: 'user', html5: true });
+    await renderPage();
+    await fireEvent.click(screen.getByTestId('open-lab-snippets'));
+    expect(await screen.findByText('No snippet definitions yet.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'New snippet' })).toBeNull();
+    expect(apiRequest.mock.calls.some(([path]) => String(path).startsWith('/library/snippets'))).toBe(false);
+  });
+
   it('opens the run history lab-wide, per node, and on the run the console saved', async () => {
     startSnippetRun.mockResolvedValue(run());
     await renderPage();
 
     // Header: every run of the lab.
+    await fireEvent.click(screen.getByTestId('open-lab-snippets'));
     await fireEvent.click(screen.getByTestId('open-snippet-runs'));
     const panel = await screen.findByTestId('snippet-runs-panel-stub');
     expect(panel).toHaveAttribute('data-lab-id', 'sample.json');

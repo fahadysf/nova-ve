@@ -44,7 +44,6 @@ from app.services.template_service import (
     TemplateService,
     _extras_schema_for,
     _matches_template_image_name,
-    _validate_console_snippets,
     invalidate_template_cache,
 )
 
@@ -67,7 +66,6 @@ TEMPLATE_EDITABLE_FIELDS = {
     "interface_naming",
     "capabilities",
     "extras",
-    "console_snippets",
 }
 
 _TEMPLATE_INT_FIELDS = {"cpu", "ram", "ethernet", "cpulimit"}
@@ -312,6 +310,7 @@ def _patched_template_payload(
         raise TemplateUpdateInvalid("No editable fields supplied.")
 
     payload = dict(template.raw)
+    payload.pop("console_snippets", None)  # obsolete template allowlist (#638)
     for field, value in updates.items():
         if field == "extras":
             _patch_engine_extras(payload, template.type, template.extras, value)
@@ -325,18 +324,6 @@ def _patched_template_payload(
                 raise TemplateUpdateInvalid(_ICON_UNREGISTERED)
             else:
                 payload["icon"] = value
-            continue
-        if field == "console_snippets":
-            # #429 — the snippet allowlist replaces the template's own; with an
-            # empty list (or null) its nodes offer no snippet by default.
-            try:
-                snippets = _validate_console_snippets(value, source=f"template {template.key!r}")
-            except TemplateError as exc:
-                raise TemplateUpdateInvalid(str(exc)) from exc
-            if snippets:
-                payload["console_snippets"] = snippets
-            else:
-                payload.pop("console_snippets", None)
             continue
         if field == "capabilities":
             if not isinstance(value, dict) or set(value) - _TEMPLATE_CAPABILITY_FIELDS:
@@ -766,6 +753,7 @@ class ImageLibraryService:
             raise ImageLibraryError("USER_TEMPLATES_DIR is not configured.")
         target = user_dir / template_type / f"{key}.yml"
         payload = {**payload, "type": template_type}
+        payload.pop("console_snippets", None)  # legacy uploaded templates (#638)
         if payload.get("icon") is None:
             payload.pop("icon", None)
 

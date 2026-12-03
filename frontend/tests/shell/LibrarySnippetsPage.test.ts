@@ -5,7 +5,7 @@
  * Snippet library page (#429) — /library/snippets, administrators only:
  *
  * 1. lists built-in and custom definitions with console role, images,
- *    variables, steps, revision, the templates that allow them, and the
+ *    variables, steps, revision, and the
  *    server's limits; search and the source filter narrow the list;
  * 2. built-ins are read-only (View, Export) while custom definitions also
  *    offer Edit and Delete;
@@ -76,8 +76,7 @@ const BUILTIN: SnippetLibraryEntry = {
   captures: ['running-config'],
   step_count: 4,
   read_only: true,
-  updated_iso: null,
-  used_by: [{ type: 'qemu', key: 'iosv', name: 'IOSv' }]
+  updated_iso: null
 };
 
 const CUSTOM: SnippetLibraryEntry = {
@@ -92,8 +91,7 @@ const CUSTOM: SnippetLibraryEntry = {
   captures: ['interface-config'],
   step_count: 2,
   read_only: false,
-  updated_iso: '2026-11-29T09:00:00Z',
-  used_by: []
+  updated_iso: '2026-11-29T09:00:00Z'
 };
 
 const INVALID: SnippetLibraryInvalid[] = [
@@ -148,7 +146,7 @@ describe('Library Snippets page (#429)', () => {
     expect(entry?.label).toBe('Snippets');
   });
 
-  it('lists built-in and custom definitions with what they declare and what allows them', async () => {
+  it('lists built-in and custom definitions with their console roles and image filters', async () => {
     render(SnippetsPage);
     await screen.findByTestId('snippet-row-ios-running-config');
 
@@ -160,8 +158,6 @@ describe('Library Snippets page (#429)', () => {
     expect(builtin.getByText('iosv*, csr1000v*')).toBeInTheDocument();
     expect(builtin.getByText('Built-in')).toBeInTheDocument();
     expect(builtin.getByTitle('Captures: running-config')).toHaveTextContent('4 · 1 capture');
-    // Allowed-by chips carry the template name; type and key live in the title.
-    expect(builtin.getByText('IOSv')).toHaveAttribute('title', 'template iosv (qemu)');
     expect(builtin.queryByTestId('snippet-edit-ios-running-config')).toBeNull();
     expect(builtin.queryByTestId('snippet-delete-ios-running-config')).toBeNull();
 
@@ -171,12 +167,11 @@ describe('Library Snippets page (#429)', () => {
     // A variable with a default reads "name=default".
     expect(custom.getByText('interface=GigabitEthernet0/0')).toBeInTheDocument();
     expect(custom.getByText('Custom')).toBeInTheDocument();
-    expect(custom.getByText('no template')).toBeInTheDocument();
     expect(custom.getByTestId('snippet-edit-ios-interface-config')).toBeInTheDocument();
     expect(custom.getByTestId('snippet-delete-ios-interface-config')).toBeInTheDocument();
 
     expect(screen.getByTestId('snippets-limits')).toHaveTextContent('up to 256 custom definitions, 64 KiB per file, 64 documents per import');
-    expect(screen.getByTestId('snippets-help')).toHaveTextContent(/Templates allow snippets individually/);
+    expect(screen.getByTestId('snippets-help')).toHaveTextContent(/match the node.s image name first/);
     expect(listSnippetLibrary).toHaveBeenCalledTimes(1);
   });
 
@@ -427,14 +422,14 @@ describe('Library Snippets page (#429)', () => {
   });
 
   it('shows an action failure inline and leaves the library on screen', async () => {
-    deleteSnippet.mockRejectedValue(new Error('Snippet is still allowed by a template.'));
+    deleteSnippet.mockRejectedValue(new Error('The snippet library is unavailable.'));
     render(SnippetsPage);
     await screen.findByTestId('snippet-row-ios-interface-config');
 
     await fireEvent.click(screen.getByTestId('snippet-delete-ios-interface-config'));
     await fireEvent.click(screen.getByTestId('snippet-delete-confirm-confirm'));
 
-    expect(await screen.findByTestId('snippets-action-error')).toHaveTextContent('Snippet is still allowed by a template.');
+    expect(await screen.findByTestId('snippets-action-error')).toHaveTextContent('The snippet library is unavailable.');
     expect(toast).not.toHaveBeenCalled();
     expect(screen.getByTestId('snippet-row-ios-interface-config')).toBeInTheDocument();
   });

@@ -64,6 +64,7 @@ DENIED_ROUTE_SUFFIXES: tuple[str, ...] = (
     "/external-console",  # external console launcher; records a console opening
     "/console/screen",  # an open console's text: reached through the console tools, which say so to the user
     "/console/profile",  # the console tools' own view of a node's profile
+    "/snippet-catalog",  # lab picker; headless snippet discovery has its own route
     "/console-login",  # which console sign-in fields are saved: not for the assistant to probe
     "/qemu-preview",  # host command line: host paths and console options
     "/live_mac",  # probes the running node and publishes a runtime event to the lab's viewers: a side effect

@@ -86,7 +86,7 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | `list_recordings`, `read_recording` | List a lab's console session recordings (optionally for one node) and read a page of a recording's text with ANSI and control characters removed. Needs `console:config`. |
 | `list_console_runs` | List a lab's console snippet runs, newest first, with status, reason and capture names. Needs `console:config`. |
 | `get_headless_console`, `export_running_config`, `run_readonly_snippet` | Check console support, export running config or run an allowed read-only snippet. |
-| `request_console_config`, `get_console_approval`, `apply_console_config` | Review and apply a versioned template configuration snippet. |
+| `request_console_config`, `get_console_approval`, `apply_console_config` | Review and apply a versioned configuration snippet. |
 | `capture_interface` | Collect a bounded PCAP on a supported running interface. |
 
 ## Inspect a node, its consoles and run history
@@ -215,14 +215,14 @@ For synchronous lifecycle, move, instructions and wiring, send the expected iden
 | --- | --- |
 | Start, stop and wait | Supported node types use normal launcher, placement and quota checks. |
 | Link carrier and impairment | TAP-backed links with supported local QEMU endpoints. Preflight reports required capabilities and the read tool returns observed state. |
-| Headless read or configuration | Eligible template, running local Telnet node and enabled console snippets. Writes require signed-in approval. |
+| Headless read or configuration | Matching image filter, running local Telnet node and enabled console snippets. Writes require signed-in approval. |
 | Packet capture | Running TAP-backed QEMU, IOL or Dynamips interface with capture enabled on its execution host. Returns bounded base64 PCAP, packet count and stop reason. |
 
 ## Headless console and configuration
 
-Use a `console:config` token. On a locally hosted Telnet node with an eligible template and console snippets enabled, call `get_headless_console` to check support and see the allowed snippets. `export_running_config` uses the packaged running-config snippet when the template permits it. `run_readonly_snippet` takes an allowed snippet ID, its revision and validated variables. Use the run ID with `get_console_run` to check progress or `cancel_console_run` to stop a pending run. Use the run ID and capture name to read an output artifact when available.
+Use a `console:config` token. On a locally hosted Telnet node with console snippets enabled, call `get_headless_console` to check support and see the snippets that match its image. `export_running_config` uses the packaged running-config snippet when it matches the image. `run_readonly_snippet` takes an allowed snippet ID, its revision and validated variables. Use the run ID with `get_console_run` to check progress or `cancel_console_run` to stop a pending run. Use the run ID and capture name to read an output artifact when available.
 
-A configuration change requires `request_console_config`, followed by signed-in approval in **Account → Profile → MCP tab → Console configuration approvals**. The reviewer sees the lab, node, exact snippet effects, and expiry. Use `apply_console_config` with the approval ID after the reviewer approves it. Changes to the lab, node, or snippet invalidate the approval. Operations send only allowed template snippets over a locally owned relay.
+A configuration change requires `request_console_config`, followed by signed-in approval in **Account → Profile → MCP tab → Console configuration approvals**. The reviewer sees the lab, node, exact snippet effects, and expiry. Use `apply_console_config` with the approval ID after the reviewer approves it. Changes to the lab, node, or snippet invalidate the approval. Operations send only image-matched snippets over a locally owned relay.
 
 For startup configuration, call `get_startup_config_capabilities` before a read. Eligible CSR nodes support `read_startup_config`, with separate running and saved configuration digests and bounded text. An unfinished read returns a run ID for `get_startup_config_read`. Use `request_startup_config_save` with the completed read ID, then review the changes in **Account → Profile → MCP tab → Startup configuration approvals**. After `get_startup_config_approval` reports approval, call `save_startup_config`. The guest's running configuration is checked against the reviewed content before saving to startup configuration and read back afterward. A save needs a complete capture of both configurations. Use the interactive console to create the first startup configuration on a node that has none.
 

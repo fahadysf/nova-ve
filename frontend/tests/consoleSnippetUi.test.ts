@@ -16,21 +16,14 @@ import {
   describePreviewFailure,
   describeStartFailure,
   nodeOffersSnippetRun,
-  isOutOfScope,
-  orderSnippetAllowlist,
   runnerStepStates,
-  sameSnippetSet,
-  savedSnippetsFirst,
   snippetChoiceLabel,
+  snippetImageMismatch,
   snippetInputDefaults,
-  snippetListOffered,
-  snippetReadiness,
-  snippetScopeProblems,
-  templateSnippetOptions
+  snippetReadiness
 } from '$lib/services/consoleSnippetUi';
 import type {
   EligibleSnippets,
-  NodeCatalogTemplate,
   NodeData,
   SnippetRun,
   SnippetRunStep,
@@ -105,39 +98,15 @@ function node(overrides: Partial<NodeData> = {}): NodeData {
   };
 }
 
-function catalogEntry(console_snippets?: string[]): NodeCatalogTemplate {
-  return {
-    key: 'iosv',
-    type: 'qemu',
-    name: 'IOSv',
-    description: '',
-    defaults: {} as NodeCatalogTemplate['defaults'],
-    images: [],
-    icon_options: [],
-    ...(console_snippets === undefined ? {} : { console_snippets })
-  } as NodeCatalogTemplate;
-}
-
 describe('nodeOffersSnippetRun', () => {
-  it('offers the action on a running node whose template allows snippets', () => {
-    expect(nodeOffersSnippetRun(node(), 'primary', catalogEntry(['ios-running-config']))).toBe(true);
-    // A catalog that has not loaded yet never hides the action.
-    expect(nodeOffersSnippetRun(node(), 'primary', undefined)).toBe(true);
-    expect(nodeOffersSnippetRun(node(), 'primary', catalogEntry())).toBe(true);
-  });
-
-  it('hides the action when the template allows nothing', () => {
-    expect(nodeOffersSnippetRun(node(), 'primary', catalogEntry([]))).toBe(false);
-  });
-
   it('needs a running node and a text console for that role', () => {
-    expect(nodeOffersSnippetRun(node({ status: 0 }), 'primary', catalogEntry(['x']))).toBe(false);
-    expect(nodeOffersSnippetRun(node({ transientStatus: 'starting' }), 'primary', catalogEntry(['x']))).toBe(false);
-    expect(nodeOffersSnippetRun(node({ console: 'vnc' }), 'primary', catalogEntry(['x']))).toBe(false);
-    expect(nodeOffersSnippetRun(node(), 'second', catalogEntry(['x']))).toBe(false);
-    expect(nodeOffersSnippetRun(node({ secondConsole: 'vnc' }), 'second', catalogEntry(['x']))).toBe(false);
-    expect(nodeOffersSnippetRun(node({ secondConsole: 'rdp' }), 'second', catalogEntry(['x']))).toBe(false);
-    expect(nodeOffersSnippetRun(node({ secondConsole: 'telnet' }), 'second', catalogEntry(['x']))).toBe(true);
+    expect(nodeOffersSnippetRun(node({ status: 0 }), 'primary')).toBe(false);
+    expect(nodeOffersSnippetRun(node({ transientStatus: 'starting' }), 'primary')).toBe(false);
+    expect(nodeOffersSnippetRun(node({ console: 'vnc' }), 'primary')).toBe(false);
+    expect(nodeOffersSnippetRun(node(), 'second')).toBe(false);
+    expect(nodeOffersSnippetRun(node({ secondConsole: 'vnc' }), 'second')).toBe(false);
+    expect(nodeOffersSnippetRun(node({ secondConsole: 'rdp' }), 'second')).toBe(false);
+    expect(nodeOffersSnippetRun(node({ secondConsole: 'telnet' }), 'second')).toBe(true);
   });
 
   it('names the two console roles the way the UI shows them', () => {
@@ -270,7 +239,7 @@ describe('snippetReadiness', () => {
     const state = snippetReadiness(eligible(overrides));
     expect(state).toMatchObject({ tone: 'blocked', ready: false, polling: false });
     expect(state.text).not.toBe('');
-    if (reason === 'no_snippets') expect(state.text).toBe('No snippets are enabled for this node.');
+    if (reason === 'no_snippets') expect(state.text).toBe('The library has no snippets for this console.');
   });
 });
 
@@ -314,46 +283,6 @@ describe('runnerStepStates', () => {
   });
 });
 
-describe('template allowlist helpers', () => {
-  const library = {
-    snippets: [
-      { id: 'ios-running-config', name: 'Capture running configuration', console: 'primary' },
-      { id: 'iox-config', name: 'IOX config', console: 'second' }
-    ]
-  };
-
-  it('offers one option per definition plus ids the library no longer has', () => {
-    const options = templateSnippetOptions(library as never, ['ios-running-config', 'gone', 'gone']);
-    expect(options).toEqual([
-      { id: 'ios-running-config', label: 'Capture running configuration', detail: 'primary console', note: '', missing: false },
-      { id: 'iox-config', label: 'IOX config', detail: '2nd console', note: '2nd console', missing: false },
-      { id: 'gone', label: 'gone', detail: '', note: 'not in library', missing: true }
-    ]);
-  });
-
-  it('falls back to the template allowlist when the library is missing or malformed', () => {
-    expect(templateSnippetOptions(null, ['a'])).toEqual([{ id: 'a', label: 'a', detail: '', note: '', missing: true }]);
-    expect(templateSnippetOptions({} as never, ['a']).map((option) => option.id)).toEqual(['a']);
-    expect(templateSnippetOptions(library as never, [])).toHaveLength(2);
-  });
-
-  it('moves the saved selections to the front without reordering either group', () => {
-    const options = templateSnippetOptions(library as never, ['iox-config', 'gone']);
-    expect(savedSnippetsFirst(options, ['gone', 'iox-config']).map((option) => option.id)).toEqual([
-      'iox-config', 'gone', 'ios-running-config'
-    ]);
-    expect(savedSnippetsFirst(options, [])).toEqual(options);
-  });
-
-  it('compares allowlists as sets and orders a payload without duplicates', () => {
-    expect(sameSnippetSet(['b', 'a'], ['a', 'b'])).toBe(true);
-    expect(sameSnippetSet(['a'], ['a', 'b'])).toBe(false);
-    expect(sameSnippetSet([], [])).toBe(true);
-    expect(orderSnippetAllowlist(['c', 'a', 'c'], ['a', 'b', 'c'])).toEqual(['a', 'c']);
-    expect(orderSnippetAllowlist(['z'], ['a'])).toEqual(['z']);
-  });
-});
-
 describe('request failures', () => {
   const refusal = (reason: string, message = 'Server text.', extra: { field?: string } = {}) =>
     new ApiError(message, { statusCode: 409, reason, ...extra });
@@ -385,40 +314,18 @@ describe('request failures', () => {
   });
 });
 
-describe('Show all (#463)', () => {
-  const elsewhere = summary({ id: 'show-clock', name: 'Clock', images: ['veos*'], out_of_scope: ['template', 'image'] });
+describe('snippet image matching', () => {
+  const elsewhere = summary({ id: 'show-clock', name: 'Clock', images: ['veos*'], out_of_scope: ['image'] });
 
-  it('is offered only where the console itself can run snippets', () => {
-    expect(snippetListOffered(eligible())).toBe(true);
-    expect(snippetListOffered(eligible({ reason: 'no_snippets', snippets: [] }))).toBe(true);
-    expect(snippetListOffered(eligible({ enabled: false, reason: 'feature_disabled' }))).toBe(false);
-    expect(snippetListOffered(eligible({ running: false, reason: 'node_stopped' }))).toBe(false);
-    expect(snippetListOffered(eligible({ console_type: 'vnc', reason: 'console_not_telnet' }))).toBe(false);
-    expect(snippetListOffered(eligible({ reason: 'console_unavailable' }))).toBe(false);
+  it('interprets the image mismatch reported by the server', () => {
+    expect(snippetImageMismatch(summary())).toBe(false);
+    expect(snippetImageMismatch(summary({ out_of_scope: [] }))).toBe(false);
+    expect(snippetImageMismatch(elsewhere)).toBe(true);
   });
 
-  it('points at the checkbox when the filtered list is empty, and says when there is nothing at all', () => {
-    const empty = eligible({ reason: 'no_snippets', snippets: [] });
-    expect(snippetReadiness(empty).hint).toContain('Show all');
-    expect(snippetReadiness(empty, { attach: true, busy: true }, true)).toMatchObject({
-      tone: 'blocked', text: 'The library has no snippets for this console.', hint: ''
-    });
-  });
-
-  it('names why a definition is out of scope', () => {
-    expect(isOutOfScope(summary())).toBe(false);
-    expect(isOutOfScope(summary({ out_of_scope: [] }))).toBe(false);
-    expect(isOutOfScope(elsewhere)).toBe(true);
-    expect(snippetScopeProblems(elsewhere)).toEqual([
-      "The node's template does not allow this snippet.",
-      "It is written for images matching veos*, not this node's image."
-    ]);
-  });
-
-  it('labels a choice with its scope, and with its id when the name is shared', () => {
+  it('adds a definition id to choices that share a name', () => {
     const twin = summary({ id: 'my-clock', name: 'Clock' });
-    expect(snippetChoiceLabel(summary(), [summary(), elsewhere])).toBe('Capture running configuration');
-    expect(snippetChoiceLabel(elsewhere, [elsewhere])).toBe('Clock (out of scope)');
-    expect(snippetChoiceLabel(elsewhere, [elsewhere, twin])).toBe('Clock · show-clock (out of scope)');
+    expect(snippetChoiceLabel(elsewhere, [elsewhere])).toBe('Clock');
+    expect(snippetChoiceLabel(elsewhere, [elsewhere, twin])).toBe('Clock · show-clock');
   });
 });

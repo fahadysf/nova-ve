@@ -6,8 +6,7 @@ Administrator-only management of the console snippet definitions behind
 ``/api/library/snippets``:
 
 * ``GET    /``                      — the library: valid definitions with their
-  revision, typed variables and the templates allowing them, plus the
-  files that failed validation.
+  revision and typed variables, plus the files that failed validation.
 * ``GET    /export``                — every definition as one YAML stream.
 * ``POST   /import``                — import a YAML stream, all or nothing.
 * ``GET    /{id}`` / ``GET /{id}/export`` — one definition, as JSON with its
@@ -82,7 +81,10 @@ def _refused(exc: SnippetLibraryError) -> dict:
 # The fixed routes come first so ``/{snippet_id}`` cannot capture them.
 @router.get("")
 def list_snippets(current_user: UserRead = Depends(get_current_admin)):
-    """List the snippet library: definitions, invalid files and limits."""
+    """List the snippet library: definitions, invalid files and limits.
+
+    The deprecated ``used_by`` field is always empty.
+    """
     return _ok("Snippet library listed.", SnippetLibraryService().library())
 
 

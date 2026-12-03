@@ -18,7 +18,7 @@
     Cpu,
     ExternalLink,
     HardDrive,
-    History,
+    ListChecks,
     ListVideo,
     MemoryStick,
     Monitor,
@@ -56,6 +56,7 @@
   import SnippetRunButton from '$lib/components/canvas/SnippetRunButton.svelte';
   import SnippetRunner from '$lib/components/canvas/SnippetRunner.svelte';
   import SnippetRunsPanel from '$lib/components/canvas/SnippetRunsPanel.svelte';
+  import LabSnippetsPanel from '$lib/components/canvas/LabSnippetsPanel.svelte';
   import InfoPanelStack from '$lib/components/canvas/InfoPanelStack.svelte';
   import { infoPanels } from '$lib/stores/infoPanels';
   import type {
@@ -89,6 +90,9 @@
   // …and the console tab the snippet runner is open on. Keyed by tab so the
   // runner always follows that tab's current console attachment.
   let snippetRunnerTabId: number | null = null;
+  let labSnippetsOpen = false;
+  let initialSnippetId: string | null = null;
+  let snippetRunnerSequence = 0;
   type ConsoleBounds = ConsoleBoundsShape;
   type FloatingWindowState = ConsoleBounds & {
     maximized: boolean;
@@ -386,6 +390,7 @@
       recordingsTarget = null;
       snippetRunsTarget = null;
       snippetRunnerTabId = null;
+      labSnippetsOpen = false;
       assistantPlan = null;
       void (isLabIndexRoute ? loadLabIndex() : loadLab());
     }
@@ -770,7 +775,9 @@
     return isSnippetConsole(mode ?? 'telnet');
   }
 
-  function openSnippetRunner(tab: ConsoleTab) {
+  function openSnippetRunner(tab: ConsoleTab, snippetId: string | null = null) {
+    initialSnippetId = snippetId;
+    snippetRunnerSequence += 1;
     snippetRunnerTabId = tab.id;
   }
 
@@ -1162,9 +1169,9 @@
   // #429 — "Run snippet" from outside a console: open, or bring forward, the
   // built-in console for that exact node and console role, then start the
   // runner on it. The runner shows whether that console has attached.
-  async function runSnippetOnConsole(node: NodeData, mode: ConsoleTab['mode']) {
+  async function runSnippetOnConsole(node: NodeData, mode: ConsoleTab['mode'], snippetId: string | null = null) {
     const tab = await openConsole(node, mode, { builtin: true });
-    if (tab) snippetRunnerTabId = tab.id;
+    if (tab) openSnippetRunner(tab, snippetId);
   }
 
   async function handleConsoleNodeChange(event: Event) {
@@ -1570,14 +1577,14 @@
         </button>
         <button
           type="button"
-          data-testid="open-snippet-runs"
-          aria-label="Lab snippet runs"
-          title="Snippet runs of this lab"
+          data-testid="open-lab-snippets"
+          aria-label="Snippets"
+          title="Snippets"
           class={`${compactActionButtonClass} shrink-0 gap-1.5 self-center`}
-          on:click={() => (snippetRunsTarget = { nodeId: null })}
+          on:click={() => (labSnippetsOpen = true)}
         >
-          <History class="h-4 w-4" aria-hidden="true" />
-          <span class="hidden md:inline">Snippet runs</span>
+          <ListChecks class="h-4 w-4" aria-hidden="true" />
+          <span class="hidden md:inline">Snippets</span>
         </button>
         <div class="hidden shrink-0 items-center gap-2 md:flex">
           <div class="flex flex-col gap-1 rounded-xl border border-gray-800 bg-gray-950/70 px-3 py-2">
@@ -2169,21 +2176,41 @@
   />
 {/if}
 
-{#if snippetRunnerTab}
-  {@const tab = snippetRunnerTab}
-  <SnippetRunner
+{#if labSnippetsOpen}
+  <LabSnippetsPanel
     {labId}
-    labName={$labState.meta?.name || labId}
-    nodeId={tab.nodeId}
-    nodeName={tab.nodeName}
-    consoleRole={tab.mode}
-    attachment={tab.attachment}
-    onClose={() => (snippetRunnerTabId = null)}
-    onViewRun={(runId) => {
-      snippetRunsTarget = { nodeId: tab.nodeId, nodeName: tab.nodeName, runId };
-      snippetRunnerTabId = null;
+    nodes={nodeList}
+    canManage={$authStore.user?.role === 'admin'}
+    onClose={() => (labSnippetsOpen = false)}
+    onHistory={() => {
+      labSnippetsOpen = false;
+      snippetRunsTarget = { nodeId: null };
+    }}
+    onRun={(node, mode, snippetId) => {
+      labSnippetsOpen = false;
+      void runSnippetOnConsole(node, mode, snippetId);
     }}
   />
+{/if}
+
+{#if snippetRunnerTab}
+  {@const tab = snippetRunnerTab}
+  {#key snippetRunnerSequence}
+    <SnippetRunner
+      {labId}
+      labName={$labState.meta?.name || labId}
+      nodeId={tab.nodeId}
+      nodeName={tab.nodeName}
+      consoleRole={tab.mode}
+      attachment={tab.attachment}
+      {initialSnippetId}
+      onClose={() => (snippetRunnerTabId = null)}
+      onViewRun={(runId) => {
+        snippetRunsTarget = { nodeId: tab.nodeId, nodeName: tab.nodeName, runId };
+        snippetRunnerTabId = null;
+      }}
+    />
+  {/key}
 {/if}
 
 {#if snippetRunsTarget}

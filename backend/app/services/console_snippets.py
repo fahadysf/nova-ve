@@ -108,11 +108,8 @@ DISPATCH_NOT_SENT = "not_sent"
 # console or the node went away before the command could be confirmed.
 UNCONFIRMED_REASONS = frozenset({"console_disconnected", "node_stopped", "runtime_changed"})
 
-# What puts a definition outside a node's normal applicability (#463). Only the
-# caller's explicit ``show_all`` override reaches such a definition. The console
-# role is not on this list: it is never overridden.
-SCOPE_TEMPLATE = "template"  # the node's template does not allow it
-SCOPE_IMAGE = "image"  # it names other images than the node's
+# Image mismatch marker for discovery, preview and run history.
+SCOPE_IMAGE = "image"
 
 IDLE_MESSAGE = (
     "The console is not at an idle command prompt. Press Enter at the console, or finish the "
@@ -123,13 +120,13 @@ START_MESSAGES = {
     "node_stopped": "Start the node before running a snippet.",
     "console_not_telnet": "This console is not a text (telnet) console.",
     "console_unavailable": "The node has no console session of that kind.",
-    "no_snippets": "No snippets are enabled for this node.",
+    "no_snippets": "No snippets are available for this console.",
     "stale_revision": "The snippet definition changed. Refresh the preview, then start again.",
     "console_busy": "Another snippet is already running on this console. Wait for it to finish or cancel it.",
     "console_not_attached": "The built-in console is no longer attached. Open it, then run the snippet again.",
     "console_replaced": "The console session changed because it was reloaded or reopened. Refresh, then start again.",
     "runtime_changed": "The node was stopped or restarted. Start it, then run the snippet again.",
-    "snippet_ineligible": "This snippet is not enabled for this node.",
+    "snippet_ineligible": "This snippet is unavailable for this console.",
     "console_not_idle": IDLE_MESSAGE,
     "console_unresponsive": "The console stopped accepting input during the run.",
     "login_required": "The console is at a login prompt. Sign in on the console, then run the snippet again.",
@@ -519,25 +516,6 @@ class SnippetRunService:
         return node
 
     @staticmethod
-    def _allowlist(node: Mapping[str, Any]) -> list[str]:
-        """Snippet ids the node's effective template allows (#429).
-
-        Only the server-side template puts a definition on this list; node
-        extras and request fields never do.
-        """
-        from app.services.template_service import TemplateError, TemplateService
-
-        template_key = str(node.get("template") or "")
-        node_type = str(node.get("type") or "")
-        if not template_key or not node_type:
-            return []
-        try:
-            template = TemplateService().get_template(node_type, template_key)
-        except (TemplateError, ValueError, TypeError):
-            return []
-        return list(getattr(template, "console_snippets", None) or [])
-
-    @staticmethod
     def _console_info(lab_data: Mapping[str, Any], node_id: int, console: str) -> dict[str, Any] | None:
         try:
             return NodeRuntimeService().console_info(lab_data, node_id, mode=console)
@@ -546,49 +524,68 @@ class SnippetRunService:
 
     @staticmethod
     def _offered(
-        node: Mapping[str, Any], console: str, library: Any, show_all: bool = False
+        node: Mapping[str, Any], console: str, library: Any
     ) -> list[tuple[SnippetDefinition, list[str]]]:
-        """Definitions this node console may use, each with what puts it out of scope.
-
-        Normally those the template allows for this console and image, in
-        allowlist order, so nothing is out of scope. ``show_all`` is the
-        caller's explicit override (#463): every definition written for this
-        console, the ones in scope still first.
-        """
-        allowed = SnippetRunService._allowlist(node)
-        candidates = [getattr(library.find(snippet_id), "definition", None) for snippet_id in allowed]
-        if show_all:
-            candidates += [entry.definition for entry in library.definitions if entry.definition.id not in allowed]
-        offered = []
-        for definition in candidates:
-            if definition is None or definition.console != console:
-                continue
-            issues = [] if definition.id in allowed else [SCOPE_TEMPLATE]
-            if not definition.matches_image(node.get("image")):
-                issues.append(SCOPE_IMAGE)
-            if show_all or not issues:
-                offered.append((definition, issues))
-        return sorted(offered, key=lambda item: bool(item[1]))  # stable within each group
+        """Definitions for this console, with image matches first."""
+        offered = [
+            (
+                record.definition,
+                [] if record.definition.matches_image(node.get("image")) else [SCOPE_IMAGE],
+            )
+            for record in library.definitions
+            if record.definition.console == console
+        ]
+        return sorted(offered, key=lambda item: bool(item[1]))
 
     def _applicable(self, node: Mapping[str, Any], console: str, library: Any) -> list[SnippetDefinition]:
-        """Strict template and image eligibility for headless callers."""
-        return [definition for definition, _ in self._offered(node, console, library)]
+        """Only image matches are eligible for automation."""
+        return [definition for definition, issues in self._offered(node, console, library) if not issues]
 
     @staticmethod
-    def _ineligible(
-        node: Mapping[str, Any], console: str, snippet_id: str, library: Any, show_all: bool = False
-    ) -> str:
+    def _ineligible(console: str, snippet_id: str, library: Any) -> str:
         """Why one snippet cannot be used, for an actionable message."""
         definition = getattr(library.find(snippet_id), "definition", None)
-        if definition is None and show_all:
+        if definition is None:
             return "This snippet is not in the library."
-        if definition is None or (not show_all and snippet_id not in SnippetRunService._allowlist(node)):
-            return "This snippet is not enabled for the node's template."
         if definition.console != console:
             return f"This snippet runs on the node's {definition.console} console."
         return "This snippet does not apply to the node's image."
 
     # -- eligibility and preview -------------------------------------------
+
+    def lab_snippets(self, lab_data: Mapping[str, Any]) -> dict[str, Any]:
+        """List definitions grouped by whether any lab node's image matches."""
+        if not get_settings().CONSOLE_SNIPPETS_ENABLED:
+            return {"snippets": [], "reason": "feature_disabled"}
+
+        # Match each distinct image once per definition. Lab node IDs are
+        # stored as string keys in the topology JSON.
+        nodes_by_image: dict[str, list[int]] = {}
+        for node_id, node in (lab_data.get("nodes") or {}).items():
+            if not isinstance(node, dict):
+                continue
+            try:
+                number = int(node_id)
+            except (TypeError, ValueError):
+                continue
+            image = str(node.get("image") or "").strip()
+            nodes_by_image.setdefault(image, []).append(number)
+
+        snippets = []
+        for record in self.definitions().definitions:
+            definition = record.definition
+            matching_node_ids = sorted(
+                node_id
+                for image, node_ids in nodes_by_image.items()
+                if definition.matches_image(image)
+                for node_id in node_ids
+            )
+            snippets.append({
+                **definition.summary(),
+                "out_of_scope": [] if matching_node_ids else [SCOPE_IMAGE],
+                "matching_node_ids": matching_node_ids,
+            })
+        return {"snippets": sorted(snippets, key=lambda item: bool(item["out_of_scope"])), "reason": None}
 
     def eligible(
         self,
@@ -602,12 +599,10 @@ class SnippetRunService:
         recorder: ConsoleRecordingService,
         attachment: str | None = None,
         library: Any = None,
-        show_all: bool = False,
     ) -> dict[str, Any]:
         """What the caller's console may run, and which relay it is bound to.
 
-        Each snippet's ``out_of_scope`` names what puts it outside the node's
-        normal applicability; it is empty unless ``show_all`` is set (#463).
+        Each snippet's ``out_of_scope`` says whether the node's image matches.
         ``library`` pins the definition state for a caller that goes on to
         act on the answer (a start), so what it saw is what it gets.
         """
@@ -640,7 +635,7 @@ class SnippetRunService:
             return {**answer, "reason": "console_not_telnet"}
         answer["snippets"] = [
             {**definition.summary(), "out_of_scope": issues}
-            for definition, issues in self._offered(node, console, library or self.definitions(), show_all)
+            for definition, issues in self._offered(node, console, library or self.definitions())
         ]
         if not answer["snippets"]:
             answer["reason"] = "no_snippets"
@@ -654,15 +649,15 @@ class SnippetRunService:
 
     def _definition_for(
         self, lab_data: Mapping[str, Any], node_id: int, console: str, snippet_id: str, library: Any,
-        show_all: bool = False,
+        *, require_image_match: bool = False,
     ) -> tuple[SnippetDefinition, list[str]]:
         """The requested definition and what puts it out of scope, or a refusal."""
         node = self._node(lab_data, node_id)
-        for definition, issues in self._offered(node, console, library, show_all):
-            if definition.id == snippet_id:
+        for definition, issues in self._offered(node, console, library):
+            if definition.id == snippet_id and (not require_image_match or not issues):
                 return definition, issues
         raise SnippetStartError(
-            "snippet_ineligible", self._ineligible(node, console, snippet_id, library, show_all), code=404
+            "snippet_ineligible", self._ineligible(console, snippet_id, library), code=404
         )
 
     @staticmethod
@@ -691,13 +686,12 @@ class SnippetRunService:
         snippet_id: str,
         revision: object,
         variables: object,
-        show_all: bool = False,
     ) -> dict[str, Any]:
         """The resolved plan exactly as a start would send it; touches no console."""
         if not get_settings().CONSOLE_SNIPPETS_ENABLED:
             raise SnippetStartError("feature_disabled")
         library = self.definitions()
-        definition, out_of_scope = self._definition_for(lab_data, node_id, console, snippet_id, library, show_all)
+        definition, out_of_scope = self._definition_for(lab_data, node_id, console, snippet_id, library)
         plan = self._render(definition, revision, variables)
         return {
             "id": definition.id,
@@ -748,32 +742,32 @@ class SnippetRunService:
         runtime_generation: object,
         recorder: ConsoleRecordingService,
         audit: Mapping[str, Any],
-        show_all: bool = False,
         headless: bool = False,
         config_write: bool = False,
         lease_owner: str | None = LEASE_SNIPPET,
     ) -> dict[str, Any]:
         """Validate everything, then take the console and start the run.
 
-        ``show_all`` widens only which definitions apply (#463); every console,
-        revision, variable and prompt check below holds either way.
+        Manual runs may use other image definitions. Headless runs require
+        an image match. Every console, revision, variable and prompt check
+        below holds either way.
         ``lease_owner`` names the holder in the ``console_lease`` events the
         run publishes (#561); ``None`` for a caller that publishes its own.
 
         Synchronous on purpose: from the last check to the acquisition of the
         console input there is no await, so nothing can slip in between.
-        ``headless`` only marks the record (#438): every check is the same.
         """
-        show_all = show_all and not headless
         # One library state for the whole decision: what was checked is what runs.
         library = self.definitions()
         summary = self.eligible(
             lab_file=lab_file, lab_id=lab_id, lab_data=lab_data, node_id=node_id,
-            console=console, username=username, recorder=recorder, library=library, show_all=show_all,
+            console=console, username=username, recorder=recorder, library=library,
         )
         if summary["reason"] is not None:
             raise SnippetStartError(summary["reason"])
-        definition, out_of_scope = self._definition_for(lab_data, node_id, console, snippet_id, library, show_all)
+        definition, out_of_scope = self._definition_for(
+            lab_data, node_id, console, snippet_id, library, require_image_match=headless
+        )
         plan = self._render(definition, revision, variables)
 
         # The exact relay the caller saw — never "the latest" one: another

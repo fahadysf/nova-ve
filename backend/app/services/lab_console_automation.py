@@ -26,8 +26,8 @@ Safety rules, in order:
 
 * Nothing reaches the console before every precondition holds: the feature
   switch, a running node hosted on this controller, a telnet console that
-  resolves on loopback, the node's server-side template allowlist naming the
-  snippet, the definition passing the headless grammar, no browser relay on
+  resolves on loopback, the node's image matching the snippet's filters,
+  the definition passing the headless grammar, no browser relay on
   the same console and the concurrency bounds.
 * The endpoint is never a request field: it comes from
   ``NodeRuntimeService.console_info`` on loopback. A cluster-routed node is
@@ -683,8 +683,7 @@ class LabConsoleAutomationService:
             username=username, recorder=self._recorder(), library=runner.definitions(),
         )
         if summary["reason"] is not None:
-            # The engine reports a template that allows nothing applicable as
-            # ``no_snippets``; for a named snippet that is simply ineligible.
+            # For a named snippet, an empty console list means ineligible.
             raise HeadlessRefusal("snippet_ineligible" if summary["reason"] == "no_snippets" else summary["reason"])
         info = runner._console_info(lab_data, node_id, console) or {}
         host, port = str(info.get("host") or ""), int(info.get("port") or 0)
@@ -695,7 +694,7 @@ class LabConsoleAutomationService:
     def _definition(
         self, target: _Target, snippet_id: str, kinds: tuple[str, ...], *, builtin_only: bool = False
     ) -> tuple[SnippetDefinition, str]:
-        """The applicable, allowlisted definition with ``snippet_id`` and its
+        """The image-matched definition with ``snippet_id`` and its
         headless kind, or the refusal that says why not."""
         runner = self._runner()
         library = runner.definitions()
@@ -705,7 +704,7 @@ class LabConsoleAutomationService:
         found = next((item for item in runner._applicable(target.node, target.console, library) if item.id == snippet_id), None)
         if found is None:
             raise SnippetStartError(
-                "snippet_ineligible", runner._ineligible(target.node, target.console, snippet_id, library), code=404
+                "snippet_ineligible", runner._ineligible(target.console, snippet_id, library), code=404
             )
         kind = classify_definition(found)
         if kind is None:
@@ -1129,7 +1128,7 @@ class LabConsoleAutomationService:
         if definition is None or definition.revision != approval.snippet_revision:
             return "snippet_changed"
         if all(item.id != approval.snippet_id for item in runner._applicable(node, approval.console, library)):
-            return "template_changed"
+            return "image_mismatch"
         try:
             plan = SnippetRunService._render(definition, approval.snippet_revision, approval.variables)
         except SnippetStartError:

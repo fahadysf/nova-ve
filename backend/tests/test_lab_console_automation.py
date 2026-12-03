@@ -33,7 +33,6 @@ from app.services.console_recording import ConsoleRecordingService
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.snippet_definitions import SnippetRenderError, parse_snippet_definition, render_plan
 from app.services.snippet_library import BUILTIN, SnippetLibraryService
-from app.services.template_service import TemplateService
 from tests.test_console_snippets import (
     EXPECTED_CONFIG,
     LAB_ID,
@@ -100,7 +99,6 @@ WRITE_LINES = [
     "terminal length 24",
 ]
 READ_LINES = ["terminal length 0", "show running-config", "terminal length 24"]
-ALLOWED = ("ios-running-config", "ios-interface-config", "ios-interface-address")
 AUDIT = {"lab_path": "/test-lab.json", "lab_name": "Test Lab", "target_type": "node", "target_id": NODE_ID,
          "target_name": "r1", "detail": {}}
 
@@ -253,13 +251,6 @@ def lab_document(revision=3):
     }
 
 
-def allow(patch, *snippet_ids):
-    patch.setattr(
-        TemplateService, "get_template",
-        lambda self, node_type, key: SimpleNamespace(console_snippets=list(snippet_ids), key=key),
-    )
-
-
 def write_lab(name="test-lab.json", revision=3):
     path = get_settings().LABS_DIR / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -350,7 +341,6 @@ def console_env(tmp_path, monkeypatch):
 async def env(console_env, monkeypatch):
     lab_file = write_lab()
     NodeRuntimeService.reset_registry()
-    allow(monkeypatch, *ALLOWED)
     node = HeadlessIos()
     seed_runtime(monkeypatch, await node.start())
     recorder, runner, service = make_service(definition(RUNNING), write_definition())
@@ -609,7 +599,7 @@ async def test_a_console_that_does_not_answer_the_wake_fails_closed(env, monkeyp
 async def test_refusals_before_any_console_contact(env):
     port = env.port
 
-    def unsupported(patch):
+    def unsupported(_patch):
         reload = parse_snippet_definition(f"""
 version: 1
 id: reload-now
@@ -620,7 +610,6 @@ steps:
   - command: reload
 """)
         env.runner._library.items["reload-now"] = reload
-        allow(patch, "ios-running-config", "reload-now")
 
     def foreign_host(patch):
         patch.setattr(NodeRuntimeService, "console_info", lambda self, data, node_id, host="127.0.0.1", mode="primary": {
@@ -638,7 +627,8 @@ steps:
         ("console_not_telnet", 422, lambda patch: seed_runtime(patch, port, console="vnc"), {}),
         ("console_not_local", 422, foreign_host, {}),
         ("feature_disabled", 409, lambda patch: (patch.setenv("CONSOLE_SNIPPETS_ENABLED", "false"), get_settings.cache_clear()), {}),
-        ("snippet_ineligible", 404, lambda patch: allow(patch, "ios-interface-config"), {}),
+        ("snippet_ineligible", 404, lambda patch: patch.setitem(
+            env.lab_data["nodes"][str(NODE_ID)], "image", "iosv-15.6"), {}),
         ("snippet_unsupported", 422, unsupported, {"snippet_id": "reload-now"}),
         ("console_unavailable", 422, second_console, {"console": "second"}),
         ("node_missing", 404, lambda patch: None, {"node_id": 99}),
@@ -646,7 +636,7 @@ steps:
     for reason, code, mutate, overrides in cases:
         with pytest.MonkeyPatch.context() as patch:
             mutate(patch)
-            with pytest.raises(lca.HeadlessRefusal) as refused:
+            with pytest.raises((lca.HeadlessRefusal, cs.SnippetStartError)) as refused:
                 await env.attach(**overrides)
             assert (refused.value.reason, refused.value.code) == (reason, code), reason
         get_settings.cache_clear()
@@ -730,7 +720,6 @@ steps:
   - command: show nonexistent
 """)
     env.runner._library.items["broken"] = broken
-    allow(monkeypatch, *ALLOWED, "broken")
     _attached, record, result = await env.run(snippet_id="broken", revision=broken.revision)
     assert result["outcome"] == "fail" and result["run"]["status"] == "failed"
     assert result["run"]["reason"] == "command_error" and result["captures"] == [] and record["headless"] is True
@@ -1230,20 +1219,23 @@ async def test_denied_expired_and_stale_approvals_never_write(env, monkeypatch, 
         edited = await ci.post(f"{HEADLESS}/config", json={"approval_id": sixth["id"]})
         assert edited.status_code == 409 and edited.json()["data"]["reason"] == "snippet_changed"
         env.runner._library.items["ios-interface-address"] = write_definition()
-        # The template stopped allowing the snippet.
+        # An image mismatch invalidates an existing approval even if an
+        # out-of-band edit left the lab revision and node identity untouched.
         seventh = await request(ci, env)
         await person.post(f"{DECISIONS}/{seventh['id']}/decision", json={"approve": True})
-        allow(monkeypatch, "ios-running-config")
+        mismatched = lab_document()
+        mismatched["nodes"][str(NODE_ID)]["image"] = "iosv-15.6"
+        env.lab_file.write_text(json.dumps(mismatched))
         dropped = await ci.post(f"{HEADLESS}/config", json={"approval_id": seventh["id"]})
-        assert dropped.status_code == 409 and dropped.json()["data"]["reason"] == "template_changed"
-        allow(monkeypatch, *ALLOWED)
+        assert dropped.status_code == 409 and dropped.json()["data"]["reason"] == "image_mismatch"
+        env.rewrite_lab()
         # Every one of them stays refused; nothing is ever sent.
-        assert (await ci.post(f"{HEADLESS}/config", json={"approval_id": seventh["id"]})).json()["data"]["reason"] == "template_changed"
+        assert (await ci.post(f"{HEADLESS}/config", json={"approval_id": seventh["id"]})).json()["data"]["reason"] == "image_mismatch"
         states = [item["state"] for item in env.service.approvals_for("admin")]
         assert states.count("stale") == 5 and "denied" in states and "expired" in states
     assert env.node.received == [] and env.node.submitted == [] and not env.recorder._sessions
     stale_events = [event for event in audit_events if event.event == "console_approval.stale"]
-    assert [event.detail["reason"] for event in stale_events] == ["revision", "revision", "node_changed", "snippet_changed", "template_changed"]
+    assert [event.detail["reason"] for event in stale_events] == ["revision", "revision", "node_changed", "snippet_changed", "image_mismatch"]
     assert all(event.actor == "admin" for event in stale_events)
     assert {event.event for event in audit_events} >= {"console_approval.requested", "console_approval.denied"}
     assert not any(event.event.startswith("approval.") for event in audit_events)  # the wipe trail is untouched
@@ -1283,7 +1275,7 @@ async def test_approvals_are_bound_to_the_requesting_token_account_and_lab(env, 
 
 
 @pytest.mark.asyncio
-async def test_approval_requests_refuse_anything_but_an_allowlisted_config_write(env, monkeypatch):
+async def test_approval_requests_refuse_anything_but_an_image_matched_config_write(env, monkeypatch):
     async with client(make_app(monkeypatch, env.service, token=CREDENTIAL)) as ci:
         read_only = await ci.post(f"{HEADLESS}/config/approvals", json={"snippet_id": "ios-running-config", "revision": env.revision()})
         assert read_only.status_code == 422 and read_only.json()["reason"] == "not_a_config_write"
@@ -1332,16 +1324,14 @@ def test_the_packaged_export_is_always_a_shipped_definition():
         node={"type": "qemu", "template": "csr", "image": "csr1000v"}, host="127.0.0.1", port=1, runtime_lab_id=LAB_ID,
         lab_name="x",
     )
-    with pytest.MonkeyPatch.context() as patch:
-        allow(patch, "ios-running-config")
-        with pytest.raises(lca.HeadlessRefusal) as refused:
-            service._plan(target, "ios-running-config", definition(RUNNING).revision, {}, (lca.READ_ONLY,), builtin_only=True)
-        assert refused.value.reason == "export_unavailable"
-        found, kind, plan = service._plan(target, "ios-running-config", definition(RUNNING).revision, {}, (lca.READ_ONLY,))
-        assert (found.id, kind, plan.steps[-1].command) == ("ios-running-config", lca.READ_ONLY, "show running-config")
-        with pytest.raises(cs.SnippetStartError) as ineligible:
-            service._plan(target, "ios-running-config", definition(RUNNING).revision, {}, (lca.READ_ONLY,), builtin_only=True)
-        assert ineligible.value.reason == "export_unavailable"
+    with pytest.raises(lca.HeadlessRefusal) as refused:
+        service._plan(target, "ios-running-config", definition(RUNNING).revision, {}, (lca.READ_ONLY,), builtin_only=True)
+    assert refused.value.reason == "export_unavailable"
+    found, kind, plan = service._plan(target, "ios-running-config", definition(RUNNING).revision, {}, (lca.READ_ONLY,))
+    assert (found.id, kind, plan.steps[-1].command) == ("ios-running-config", lca.READ_ONLY, "show running-config")
+    with pytest.raises(cs.SnippetStartError) as ineligible:
+        service._plan(target, "ios-running-config", definition(RUNNING).revision, {}, (lca.READ_ONLY,), builtin_only=True)
+    assert ineligible.value.reason == "export_unavailable"
 
 
 @pytest.mark.asyncio

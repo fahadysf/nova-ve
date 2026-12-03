@@ -417,13 +417,6 @@ def read_lab(lab_file):
     return LabService.read_lab_json_static(lab_file.name)
 
 
-def allow(monkeypatch, *snippet_ids):
-    monkeypatch.setattr(
-        TemplateService, "get_template",
-        lambda self, node_type, key: SimpleNamespace(console_snippets=list(snippet_ids), key=key),
-    )
-
-
 def seed_runtime(monkeypatch, console_port, **changes):
     monkeypatch.setattr(NodeRuntimeService, "_is_runtime_alive", lambda self, runtime: True)
     runtime_service = NodeRuntimeService()
@@ -461,10 +454,9 @@ async def attach(*, lab_file, node, library, attachment=NONCE, username="admin")
     return recorder, session, browser, cs.SnippetRunService(library=library)
 
 
-async def make_harness(lab_file, monkeypatch, library, node, *snippet_ids):
+async def make_harness(lab_file, monkeypatch, library, node):
     """A console behind a relay with a browser attached, ready for a run."""
     NodeRuntimeService.reset_registry()
-    allow(monkeypatch, *snippet_ids)
     recorder, session, browser, service = await attach(lab_file=lab_file, node=node, library=library)
     seed_runtime(monkeypatch, session.target_port)
     harness = Harness(lab_file, read_lab(lab_file), node, recorder, session, browser, service)
@@ -480,8 +472,7 @@ async def teardown(harness):
 
 @pytest_asyncio.fixture()
 async def harness(lab_file, monkeypatch):
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), FakeIos(),
-                                 "ios-running-config", "ios-interface-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), FakeIos())
     yield harness
     await teardown(harness)
 
@@ -763,7 +754,7 @@ async def test_long_configuration_is_captured_to_its_known_ending(lab_file, monk
     lines += [f" ip address 10.{index // 250}.{index % 250}.1 255.255.255.0" for index in range(1500)]
     lines += ["!", "end"]
     node = FakeIos(lines=lines, split_prompt=True, echo_wrap=20)  # the echoed command wraps
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node)
     try:
         await harness.press_return()
         record = await harness.run()
@@ -783,7 +774,7 @@ async def test_split_reads_slow_output_and_async_messages_do_not_split_the_captu
         lines=CONFIG, pause_after={10: 0.3}, split_prompt=True,
         trailing=["\r\n%LINK-3-UPDOWN: Interface GigabitEthernet1, changed state to up\r\n"],
     )
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node)
     try:
         await harness.press_return()
         record = await harness.run()
@@ -801,7 +792,7 @@ async def test_cut_off_response_is_a_failure_and_never_published(lab_file, monke
     lines = CONFIG[:12] + ["r1#", *CONFIG[12:]]
     # The line's CRLF arrives after a pause longer than the settle window.
     node = FakeIos(lines=lines, pause_inside={12: 0.35})
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node)
     try:
         await harness.press_return()
         record = await harness.run()
@@ -818,10 +809,9 @@ async def test_cut_off_response_is_a_failure_and_never_published(lab_file, monke
 
 
 @pytest.mark.asyncio
-async def test_command_error_fails_the_step_with_the_device_message(harness, monkeypatch):
+async def test_command_error_fails_the_step_with_the_device_message(harness):
     await harness.press_return()
     harness.service._library.items["broken"] = definition(BROKEN)
-    allow(monkeypatch, "ios-running-config", "broken")
     record = await harness.run("broken")
     assert record["status"] == "failed" and record["reason"] == "command_error"
     assert "Step 1 (show nonexistent) reported an error: % Invalid input detected at '^' marker." in record["message"]
@@ -832,7 +822,7 @@ async def test_command_error_fails_the_step_with_the_device_message(harness, mon
 @pytest.mark.asyncio
 async def test_paging_output_fails_explicitly(lab_file, monkeypatch):
     node = FakeIos(lines=CONFIG, page_after=8)
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node)
     try:
         await harness.press_return()
         record = await harness.run()
@@ -848,7 +838,7 @@ async def test_paging_output_fails_explicitly(lab_file, monkeypatch):
 async def test_timeout_when_the_device_stops_answering(lab_file, monkeypatch):
     quiet = RUNNING.replace("step_timeout: 3", "step_timeout: 1")
     node = FakeIos()
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(quiet)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(quiet)), node)
     try:
         # The console never showed a prompt: the run must not start.
         with pytest.raises(cs.SnippetStartError) as refused:
@@ -873,7 +863,7 @@ async def test_timeout_when_the_device_stops_answering(lab_file, monkeypatch):
 @pytest.mark.asyncio
 async def test_cancel_returns_the_console_and_keeps_completed_captures(lab_file, monkeypatch):
     node = FakeIos()
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(TWO_CAPTURES)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(TWO_CAPTURES)), node)
     try:
         await harness.press_return()
         answer = node.answer
@@ -992,7 +982,7 @@ async def test_stale_revision_bad_binding_and_ineligible_snippet_never_write(har
 
 @pytest.mark.asyncio
 async def test_start_binds_the_exact_relay_of_the_same_actor(lab_file, monkeypatch):
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), FakeIos(), "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), FakeIos())
     other = await harness.recorder.start_session(
         lab_id=LAB_ID, lab_file=lab_file, lab_name="T", node_id=NODE_ID, node_name="r1",
         target_host="127.0.0.1", target_port=await FakeIos().start(), username="mallory",
@@ -1031,7 +1021,7 @@ async def test_start_binds_the_exact_relay_of_the_same_actor(lab_file, monkeypat
 @pytest.mark.asyncio
 async def test_busy_console_and_actor_limits_refuse_a_second_run(lab_file, monkeypatch):
     node = FakeIos()
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node)
     try:
         await harness.press_return()
         answer = node.answer
@@ -1075,7 +1065,7 @@ async def test_typed_variable_is_rendered_into_one_command(lab_file, monkeypatch
     interface_block = ["Building configuration...", "", "Current configuration : 150 bytes", "!",
                        "interface GigabitEthernet2", " ip address 10.0.0.2 255.255.255.0", "end"]
     node = FakeIos(lines=interface_block)
-    harness = await make_harness(lab_file, monkeypatch, library, node, "ios-interface-config", "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, library, node)
     try:
         await harness.press_return()
         await asyncio.sleep(0.45)  # the shipped recipes validate a prompt after 0.5 s of silence
@@ -1167,24 +1157,18 @@ async def test_eligibility_is_resolved_from_template_image_and_console(harness, 
     # The snippet is declared for the primary console only.
     second = service.eligible(console="second", **common)
     assert second["snippets"] == [] and second["reason"] == "console_unavailable"
-    # Image narrowing: the profile applies to CSR 1000V images only.
+    # The definition still appears when the image doesn't match.
     data["nodes"][str(NODE_ID)]["image"] = "iosv-15.6"
     narrowed = service.eligible(console="primary", **common)
-    assert narrowed["snippets"] == [] and narrowed["reason"] == "no_snippets"
-    with pytest.raises(cs.SnippetStartError) as refused:
-        harness.start()
-    assert refused.value.reason == "no_snippets"
+    assert [item["out_of_scope"] for item in narrowed["snippets"]] == [["image"]]
+    assert narrowed["reason"] is None
     data["nodes"][str(NODE_ID)]["image"] = "CSR1000V-17.03.04a"
-    assert service.eligible(console="primary", **common)["snippets"]
-    # Node extras cannot grant anything; only the template's allowlist can.
-    data["nodes"][str(NODE_ID)]["extras"] = {"console_snippets": ["ios-interface-config"]}
-    assert [item["id"] for item in service.eligible(console="primary", **common)["snippets"]] == ["ios-running-config"]
-    allow(monkeypatch)
-    none = service.eligible(console="primary", **common)
-    assert none["snippets"] == [] and none["reason"] == "no_snippets"
-    # A missing or malformed definition is simply not offered.
-    allow(monkeypatch, "ios-running-config", "gone-broken")
-    assert [item["id"] for item in service.eligible(console="primary", **common)["snippets"]] == ["ios-running-config"]
+    assert [item["out_of_scope"] for item in service.eligible(console="primary", **common)["snippets"]] == [[]]
+
+    # A console with no definitions still reports a reason.
+    service._library = FakeLibrary(clock("second-clock", console="second"))
+    empty = service.eligible(console="primary", **common)
+    assert empty["snippets"] == [] and empty["reason"] == "no_snippets"
     # A non-telnet console is named as such.
     monkeypatch.setattr(NodeRuntimeService, "console_info", lambda self, lab_data, node_id, host="127.0.0.1", mode="primary": {
         "console": "vnc", "port": 5900,
@@ -1204,7 +1188,7 @@ async def test_eligibility_is_resolved_from_template_image_and_console(harness, 
 
 
 # ---------------------------------------------------------------------------
-# Show all: the explicit override of template allowlist and image match (#463)
+# Image matching for discovery, preview and runs (#638)
 # ---------------------------------------------------------------------------
 
 
@@ -1223,65 +1207,50 @@ steps:
 
 
 @pytest.mark.asyncio
-async def test_show_all_lists_every_definition_for_the_console_and_says_why_it_is_out_of_scope(
-    harness, monkeypatch
-):
+async def test_node_discovery_and_preview_use_image_filters_without_template_lookup(harness, monkeypatch):
     await harness.press_return()
     service, data = harness.service, harness.lab_data
     service._library = FakeLibrary(
-        definition(RUNNING), clock("any-clock"), clock("eos-clock", extra="images: ['veos*']"),
-        clock("aux-clock", console="second"),
+        clock("eos-clock", extra="images: ['veos*']"), definition(RUNNING),
+        clock("any-clock"), clock("aux-clock", console="second"),
     )
+
+    def unexpected_lookup(*args, **kwargs):
+        pytest.fail("Snippet applicability must not look up a template")
+
+    monkeypatch.setattr(TemplateService, "get_template", unexpected_lookup)
     common = dict(lab_file=harness.lab_file, lab_id=LAB_ID, lab_data=data, node_id=NODE_ID,
                   console="primary", username="admin", recorder=harness.recorder)
 
-    def listed(**options):
-        return [(item["id"], item["out_of_scope"]) for item in service.eligible(**common, **options)["snippets"]]
+    def listed():
+        return [(item["id"], item["out_of_scope"]) for item in service.eligible(**common)["snippets"]]
 
-    allow(monkeypatch, "ios-running-config")
-    assert listed() == [("ios-running-config", [])]
-    # Everything written for this console, never the second console's.
-    assert listed(show_all=True) == [
-        ("ios-running-config", []), ("any-clock", ["template"]), ("eos-clock", ["template", "image"]),
-    ]
+    assert listed() == [("ios-running-config", []), ("any-clock", []), ("eos-clock", ["image"])]
 
     data["nodes"][str(NODE_ID)]["image"] = "i86bi_linux-l3"
-    assert listed() == [] and service.eligible(**common)["reason"] == "no_snippets"
-    everything = service.eligible(**common, show_all=True)
-    assert everything["reason"] is None and everything["console_attached"] is True
-    assert listed(show_all=True) == [
-        ("ios-running-config", ["image"]), ("any-clock", ["template"]), ("eos-clock", ["template", "image"]),
-    ]
-    # What is in scope comes first, whatever the allowlist order says.
-    allow(monkeypatch, "ios-running-config", "any-clock")
-    assert listed(show_all=True) == [
-        ("any-clock", []), ("ios-running-config", ["image"]), ("eos-clock", ["template", "image"]),
-    ]
+    answer = service.eligible(**common)
+    assert answer["reason"] is None and answer["console_attached"] is True
+    assert listed() == [("any-clock", []), ("eos-clock", ["image"]), ("ios-running-config", ["image"])]
 
-    def preview(snippet_id, **options):
+    def preview(snippet_id):
         found = service.definitions().find(snippet_id)
         return service.preview(
             lab_data=data, node_id=NODE_ID, console="primary", snippet_id=snippet_id,
-            revision=found.definition.revision if found else "missing", variables={}, **options,
+            revision=found.definition.revision if found else "missing", variables={},
         )
 
-    with pytest.raises(cs.SnippetStartError) as refused:
-        preview("ios-running-config")
-    assert refused.value.reason == "snippet_ineligible"
-    plan = preview("ios-running-config", show_all=True)
+    plan = preview("ios-running-config")
     assert plan["out_of_scope"] == ["image"] and plan["steps"][-1]["command"] == "show running-config"
-    assert preview("any-clock", show_all=True)["out_of_scope"] == []
-    # The override never reaches past the console role or the library.
+    assert preview("any-clock")["out_of_scope"] == []
     for snippet_id, message in (("aux-clock", "second console"), ("gone", "not in the library")):
         with pytest.raises(cs.SnippetStartError) as refused:
-            preview(snippet_id, show_all=True)
+            preview(snippet_id)
         assert refused.value.reason == "snippet_ineligible" and message in refused.value.message
-    # Nor past the instance switch.
     monkeypatch.setenv("CONSOLE_SNIPPETS_ENABLED", "false")
     get_settings.cache_clear()
-    disabled = service.eligible(**common, show_all=True)
+    disabled = service.eligible(**common)
     assert disabled == {**disabled, "reason": "feature_disabled", "snippets": []}
-    for refused_call in (lambda: preview("any-clock", show_all=True), lambda: harness.start(show_all=True)):
+    for refused_call in (lambda: preview("any-clock"), harness.start):
         with pytest.raises(cs.SnippetStartError) as refused:
             refused_call()
         assert refused.value.reason == "feature_disabled"
@@ -1290,32 +1259,31 @@ async def test_show_all_lists_every_definition_for_the_console_and_says_why_it_i
 
 
 @pytest.mark.asyncio
-async def test_show_all_runs_an_image_mismatched_snippet_with_every_console_check_intact(harness):
+async def test_image_mismatched_manual_run_keeps_console_checks_and_automation_refuses(harness):
     await harness.press_return()
     harness.lab_data["nodes"][str(NODE_ID)]["image"] = "i86bi_linux-l3"
     for overrides, reason in (
-        ({}, "no_snippets"),
-        ({"show_all": True, "revision": "0" * 16}, "stale_revision"),
-        ({"show_all": True, "console_session": "f" * 8}, "console_replaced"),
-        ({"show_all": True, "runtime_generation": "f" * 16}, "runtime_changed"),
+        ({"headless": True}, "snippet_ineligible"),
+        ({"revision": "0" * 16}, "stale_revision"),
+        ({"console_session": "f" * 8}, "console_replaced"),
+        ({"runtime_generation": "f" * 16}, "runtime_changed"),
     ):
         with pytest.raises(cs.SnippetStartError) as refused:
             harness.start(**overrides)
         assert refused.value.reason == reason
     assert harness.node.commands == [""]
 
-    record = await harness.run(show_all=True)
+    record = await harness.run()
     assert record["status"] == "succeeded", record
     assert record["out_of_scope"] == ["image"]
     assert harness.artifact(record) == EXPECTED_CONFIG
 
-    # A half-typed line is still never submitted.
     await asyncio.sleep(0.16)
     await harness.browser.type("reload")
     await asyncio.sleep(0.16)
     sent = list(harness.node.commands)
     with pytest.raises(cs.SnippetStartError) as refused:
-        harness.start(show_all=True)
+        harness.start()
     assert refused.value.reason == "console_not_idle"
     assert harness.node.commands == sent
 
@@ -1730,7 +1698,7 @@ async def test_the_console_is_revalidated_before_the_next_send_after_a_wait(lab_
         return FakeIos(lines=CONFIG)
 
     node = make_node()
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(GAPPED)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(GAPPED)), node)
     try:
         await harness.press_return()
         answer = node.answer
@@ -1770,7 +1738,7 @@ async def test_a_prompt_needs_the_whole_settle_window_inside_the_step_timeout(la
     """A prompt that arrives too late to be confirmed is a timeout, not a boundary."""
     tight = RUNNING.replace("settle_seconds: 0.1", "settle_seconds: 0.4").replace("step_timeout: 3", "step_timeout: 1")
     node = FakeIos(lines=CONFIG, pause_after={4: 0.75})  # the prompt appears with 0.2 s left
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(tight)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(tight)), node)
     try:
         await asyncio.sleep(0.45)  # the shipped-style settle window before arming
         await harness.press_return()
@@ -1786,7 +1754,7 @@ async def test_a_prompt_needs_the_whole_settle_window_inside_the_step_timeout(la
 @pytest.mark.asyncio
 async def test_line_endings_split_across_reads_do_not_add_blank_lines(lab_file, monkeypatch):
     node = FakeIos(lines=CONFIG, split_crlf=True)
-    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node, "ios-running-config")
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), node)
     try:
         await harness.press_return()
         record = await harness.run()
@@ -1801,7 +1769,6 @@ async def test_line_endings_split_across_reads_do_not_add_blank_lines(lab_file, 
 async def test_one_run_per_physical_console_across_relays(lab_file, monkeypatch):
     """Two relays to the same host:port: a run on one leases the console for all."""
     NodeRuntimeService.reset_registry()
-    allow(monkeypatch, "ios-running-config")
     node = FakeIos()
     recorder = ConsoleRecordingService()
     common = dict(lab_id=LAB_ID, lab_file=lab_file, lab_name="T", node_id=NODE_ID, node_name="r1",

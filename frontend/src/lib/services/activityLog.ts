@@ -348,10 +348,13 @@ export function activityPredicate(entry: ActivityEntry): string {
     // the node and keep the snippet under `detail`; library events target the
     // snippet (or, for a failed file, the file) itself.
     case 'snippet.run': {
-      // Present only when the run overrode normal applicability (#463).
+      // Runs recorded before #638 can also name the former template allowlist.
       const scope = Array.isArray(detail.out_of_scope) ? detail.out_of_scope.map(String) : [];
-      const override = scope.length ? `, outside its normal applicability (${joinParts(scope)})` : '';
-      return `ran ${snippetRunPhrase(entry, detail)} on ${target}${secondConsole(detail)}${inLab(entry)}${override}`;
+      const mismatches = [
+        scope.includes('image') ? 'an image name mismatch' : '',
+        scope.includes('template') ? 'a former template allowlist mismatch' : ''
+      ].filter(Boolean);
+      return `ran ${snippetRunPhrase(entry, detail)} on ${target}${secondConsole(detail)}${inLab(entry)}${mismatches.length ? ` with ${mismatches.join(' and ')}` : ''}`;
     }
     case 'snippet.finish': {
       const status = text(detail.status);

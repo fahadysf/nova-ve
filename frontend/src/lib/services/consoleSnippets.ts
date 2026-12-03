@@ -17,6 +17,7 @@
 import { apiRequest } from '$lib/api';
 import type {
   EligibleSnippets,
+  LabSnippets,
   SnippetConsoleRole,
   SnippetDispatchStatus,
   SnippetFileContent,
@@ -180,9 +181,11 @@ export type SnippetEligibleOptions = {
   signal?: AbortSignal;
   /** The console tab's `attachment` nonce; omit only for legacy callers. */
   attachment?: string | null;
-  /** Also list definitions outside the node's template allowlist or image match (#463). */
-  showAll?: boolean;
 };
+
+export function loadLabSnippets(labId: string, signal?: AbortSignal): Promise<LabSnippets> {
+  return apiGetDataWithSignal<LabSnippets>(`/labs/${labSegments(labId)}/snippet-catalog`, signal);
+}
 
 export async function loadEligibleSnippets(
   labId: string,
@@ -193,7 +196,6 @@ export async function loadEligibleSnippets(
   const resolved: SnippetEligibleOptions = options instanceof AbortSignal ? { signal: options } : (options ?? {});
   const params = new URLSearchParams({ console });
   if (resolved.attachment) params.set('attachment', resolved.attachment);
-  if (resolved.showAll) params.set('show_all', 'true');
   return apiGetDataWithSignal<EligibleSnippets>(
     `${nodeSnippetsUrl(labId, nodeId)}?${params.toString()}`,
     resolved.signal
@@ -204,8 +206,6 @@ export type SnippetPreviewRequest = {
   variables: SnippetVariableValues;
   revision: string;
   console: SnippetConsoleRole;
-  /** Explicit override for an out-of-scope definition (#463). */
-  show_all?: boolean;
 };
 
 export async function previewSnippet(
@@ -398,12 +398,12 @@ const REASON_TEXT: Record<string, string> = {
   internal_error: 'The run ended because of an unexpected server error.',
   runtime_changed: 'The node was stopped or restarted. Start it, then run the snippet again.',
   stale_revision: 'The snippet definition changed. Refresh the preview, then start again.',
-  snippet_ineligible: 'This snippet is not enabled for the node.',
+  snippet_ineligible: 'This snippet is unavailable for this console.',
   feature_disabled: 'Console snippets are disabled on this instance.',
   node_stopped: 'Start the node before running a snippet.',
   console_not_telnet: 'This console is not a text (telnet) console.',
   console_unavailable: 'The node has no console session of that kind.',
-  no_snippets: 'No snippets are enabled for this node.',
+  no_snippets: 'The library has no snippets for this console.',
   invalid_variables: 'Check the highlighted fields.'
 };
 

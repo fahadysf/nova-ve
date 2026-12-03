@@ -216,6 +216,11 @@ def test_summary_and_capture_file_name():
         (["iosv*"], "iosv-15.6", True),
         (["csr1000v*"], "CSR1000V-17.03", True),
         (["iosv*"], "csr1000v", False),
+        (["regex:/iosv-[0-9]+/"], " IOSv-17 ", True),
+        (["regex:/iosv-[0-9]+/"], "vios-iosv-17", False),
+        (["regex:/iosv-[0-9]+/", "csr1000v*"], "csr1000v-16", True),
+        (["regex:/csr[0-9]+.*/"], "CSR1000vng", True),
+        (["regex:legacy*"], "regex:legacy-image", True),
         (["iosv"], "iosv-extra", False),
     ],
 )
@@ -223,6 +228,28 @@ def test_image_narrowing_is_case_insensitive_and_whole_name(images, image, appli
     snippet = parse(images=images)
     assert snippet.matches_image(image) is applies
     assert snippet.matches_image("") is (images is None)
+
+
+def test_image_regular_expressions_bound_candidate_length_without_changing_globs():
+    name = "iosv-" + "x" * sd.MAX_LINE_FOR_PATTERN
+    assert not parse(images=["regex:/iosv-.*/"]).matches_image(name)
+    assert parse(images=["iosv-*"]).matches_image(name)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "regex:/iosv-([0-9]+)+/",
+        "regex:/([ab]|abc)+/",
+        "regex:/.*[0-9]+[a-z]+/",
+        "regex:/foo(?=bar)/",
+        "regex:/[invalid/",
+        "regex:/x{4294967295}/",
+    ],
+)
+def test_image_regular_expressions_refuse_invalid_or_costly_patterns(pattern):
+    with pytest.raises(sd.SnippetDefinitionError, match=r"images\[0\]"):
+        parse(images=[pattern])
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +352,7 @@ def test_single_parse_rejects_a_stream_and_stream_parse_rejects_duplicates():
         ({"images": "iosv"}, "images must be a list"),
         ({"images": []}, "images must have between"),
         ({"images": ["iosv", "IOSV"]}, "repeats"),
-        ({"images": ["ios v"]}, "images\\[0\\] must be an image name pattern"),
+        ({"images": ["ios v"]}, "images\\[0\\] must be an image filter"),
         ({"errors": []}, "errors must have between"),
         ({"errors": "x"}, "errors must be a list"),
         ({"prompt": "([a-z]"}, "not a valid regular expression"),

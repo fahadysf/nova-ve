@@ -19,10 +19,8 @@ import {
 } from '$lib/services/consoleSnippets';
 import type {
   EligibleSnippets,
-  NodeCatalogTemplate,
   NodeData,
   SnippetConsoleRole,
-  SnippetLibraryEntry,
   SnippetRun,
   SnippetSummary,
   SnippetVariable
@@ -41,32 +39,13 @@ export function isSnippetConsole(mode: NodeData['console'] | null | undefined): 
   return mode === 'telnet';
 }
 
-/** The node catalog lists the allowlist the server resolves for each template. */
-function templateAllowsSnippets(entry: NodeCatalogTemplate | null | undefined): boolean {
-  // ``console_snippets`` is part of the catalog payload (#429); the shared
-  // type does not declare it yet, so read it without trusting its shape.
-  const allowlist = (entry as { console_snippets?: unknown } | null | undefined)?.console_snippets;
-  return !(Array.isArray(allowlist) && allowlist.length === 0);
-}
-
-/**
- * Whether the canvas offers "Run snippet" for ``role`` on ``node``.
- *
- * The node menu offers it on a running node with a text console for that role
- * and a template that allows at least one snippet. A template entry that is
- * missing (catalog still loading) does not hide it: the runner then shows what
- * the server decides. The console toolbar always offers the runner, whose
- * Show all reaches every other definition (#463).
- */
+/** Whether the node is running and has a text console for this role. */
 export function nodeOffersSnippetRun(
   node: Pick<NodeData, 'status' | 'transientStatus' | 'console' | 'secondConsole'>,
-  role: SnippetConsoleRole,
-  catalogEntry: NodeCatalogTemplate | null | undefined
+  role: SnippetConsoleRole
 ): boolean {
   if (node.status !== 2 || node.transientStatus) return false;
-  const mode = role === 'second' ? node.secondConsole : node.console;
-  if (!isSnippetConsole(mode)) return false;
-  return templateAllowsSnippets(catalogEntry);
+  return isSnippetConsole(role === 'second' ? node.secondConsole : node.console);
 }
 
 // ---------------------------------------------------------------------------
@@ -161,28 +140,21 @@ export interface SnippetReadiness {
 /**
  * Turn an eligibility response into the status the runner shows. ``attach``
  * and ``busy`` say whether automatic re-checks are still allowed for those
- * two passing states; ``showAll`` that the response lists every definition.
+ * two passing states.
  */
 export function snippetReadiness(
   eligibility: EligibleSnippets,
-  polls: { attach: boolean; busy: boolean } = { attach: true, busy: true },
-  showAll = false
+  polls: { attach: boolean; busy: boolean } = { attach: true, busy: true }
 ): SnippetReadiness {
-  const blocked = (reason: string, hint = ''): SnippetReadiness => ({
-    tone: 'blocked', text: describeSnippetReason(reason), hint, ready: false, polling: false
+  const blocked = (reason: string): SnippetReadiness => ({
+    tone: 'blocked', text: describeSnippetReason(reason), hint: '', ready: false, polling: false
   });
 
   if (!eligibility.enabled) return blocked('feature_disabled');
   if (!eligibility.running) return blocked('node_stopped');
   if (eligibility.console_type !== 'telnet') return blocked('console_not_telnet');
-  if (eligibility.reason === 'console_unavailable') return blocked('console_unavailable');
-  if (eligibility.reason === 'no_snippets' || !eligibility.snippets?.length) {
-    return showAll
-      ? { ...blocked('no_snippets'), text: 'The library has no snippets for this console.' }
-      : blocked('no_snippets', 'Turn on Show all to choose from every snippet written for this console.');
-  }
-  // Any other refusal the server attaches is final too: show its own text.
   if (eligibility.reason) return blocked(eligibility.reason);
+  if (!eligibility.snippets?.length) return blocked('no_snippets');
 
   if (eligibility.console_busy) {
     return {
@@ -210,32 +182,17 @@ export function snippetReadiness(
 }
 
 // ---------------------------------------------------------------------------
-// Applicability and the Show all override (#463)
+// Image matching
 // ---------------------------------------------------------------------------
 
-/** Whether listing every definition can help: this console can run snippets. */
-export function snippetListOffered(eligibility: EligibleSnippets): boolean {
-  return eligibility.enabled && eligibility.running && eligibility.console_type === 'telnet'
-    && (!eligibility.reason || eligibility.reason === 'no_snippets');
-}
-
-export function isOutOfScope(snippet: Pick<SnippetSummary, 'out_of_scope'> | null | undefined): boolean {
-  return Boolean(snippet?.out_of_scope?.length);
-}
-
-/** One sentence per reason a definition is outside the node's normal applicability. */
-export function snippetScopeProblems(snippet: Pick<SnippetSummary, 'out_of_scope' | 'images'>): string[] {
-  return (snippet.out_of_scope ?? []).map((issue) =>
-    issue === 'image'
-      ? `It is written for images matching ${(snippet.images ?? []).join(', ')}, not this node's image.`
-      : "The node's template does not allow this snippet."
-  );
+export function snippetImageMismatch(snippet: Pick<SnippetSummary, 'out_of_scope'> | null | undefined): boolean {
+  return snippet?.out_of_scope?.includes('image') ?? false;
 }
 
 /** Name of one choice; the id is added when two definitions share the name. */
 export function snippetChoiceLabel(snippet: SnippetSummary, listed: readonly SnippetSummary[]): string {
   const shared = listed.some((other) => other.id !== snippet.id && other.name === snippet.name);
-  return `${snippet.name}${shared ? ` · ${snippet.id}` : ''}${isOutOfScope(snippet) ? ' (out of scope)' : ''}`;
+  return `${snippet.name}${shared ? ` · ${snippet.id}` : ''}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -260,84 +217,6 @@ export function runnerStepStates(run: SnippetRun): RunnerStepState[] {
     if (status === 'pending' || status === 'unknown') return 'unconfirmed';
     return 'pending';
   });
-}
-
-// ---------------------------------------------------------------------------
-// Template allowlist editor
-// ---------------------------------------------------------------------------
-
-export interface TemplateSnippetOption {
-  id: string;
-  /** Display name of the definition, else the id itself. */
-  label: string;
-  /** Console role the definition runs on, when known. */
-  detail: string;
-  /** Short text beside the name, only when something sets the row apart. */
-  note: string;
-  /** Allowed on the template but missing from the library. */
-  missing: boolean;
-}
-
-/**
- * One checkbox per definition the library offers, followed by ids the
- * template already allows but the library no longer has — those stay visible
- * so they can be removed, never silently dropped.
- */
-export function templateSnippetOptions(
-  library: { snippets?: SnippetLibraryEntry[] } | null,
-  allowed: readonly string[]
-): TemplateSnippetOption[] {
-  const entries = Array.isArray(library?.snippets) ? library.snippets : [];
-  const known = new Set(entries.map((entry) => entry.id));
-  const names = entries.map((entry) => entry.name);
-  return [
-    ...entries.map((entry) => ({
-      id: entry.id,
-      label: entry.name,
-      detail: consoleRoleLabel(entry.console),
-      note: [
-        // A custom copy may share a built-in's name: the id tells them apart.
-        names.indexOf(entry.name) === names.lastIndexOf(entry.name) ? '' : entry.id,
-        entry.console === 'second' ? consoleRoleLabel(entry.console) : ''
-      ].filter(Boolean).join(' · '),
-      missing: false
-    })),
-    ...[...new Set(allowed)].filter((id) => !known.has(id)).map((id) => ({
-      id,
-      label: id,
-      detail: '',
-      // Until the library has answered, nothing is known to be missing.
-      note: library ? 'not in library' : '',
-      missing: true
-    }))
-  ];
-}
-
-/**
- * ``options`` with the template's saved allowlist first, so a long list opens
- * on what is already checked. The order follows the saved template rather than
- * the draft: rows never move while they are being edited.
- */
-export function savedSnippetsFirst(
-  options: readonly TemplateSnippetOption[],
-  saved: readonly string[]
-): TemplateSnippetOption[] {
-  const kept = new Set(saved);
-  return [...options.filter((option) => kept.has(option.id)), ...options.filter((option) => !kept.has(option.id))];
-}
-
-/** Whether two allowlists name the same ids, order aside. */
-export function sameSnippetSet(left: readonly string[], right: readonly string[]): boolean {
-  const a = new Set(left);
-  const b = new Set(right);
-  return a.size === b.size && [...a].every((id) => b.has(id));
-}
-
-/** The ids of ``allowed`` in ``order``, then any left over, each once. */
-export function orderSnippetAllowlist(allowed: readonly string[], order: readonly string[]): string[] {
-  const chosen = new Set(allowed);
-  const ordered = [...new Set([...order, ...allowed])].filter((id) => chosen.has(id));
-  return ordered;
 }
 
 // ---------------------------------------------------------------------------

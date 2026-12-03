@@ -450,7 +450,7 @@ async def run_readonly_snippet(
     lab_path: str, node_id: int, snippet_id: str, body: RunBody,
     current_user: UserRead = Depends(get_current_user),
 ):
-    """Run a read-only snippet of the node's template allowlist headlessly.
+    """Run a read-only snippet matching the node's image headlessly.
 
     A configuration write is refused with ``403 approval_required``; it needs
     a reviewed approval (the ``…/config`` routes).

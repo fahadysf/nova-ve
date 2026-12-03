@@ -44,7 +44,7 @@ These console actions leave the node running.
 
 ## Running a snippet from the console
 
-Built-in telnet consoles have a **Run snippet** action next to the record button. It runs a reviewed set of commands on *that* console — the one you are looking at — and saves chosen outputs as text files, for example the running configuration. The run takes the console's input until it finishes; keystrokes typed meanwhile are ignored. It starts only from an idle prompt, never presses Enter for you, and refuses with a reason when the console is not ready. The picker lists what the node's template allows; check **Show all** to choose any other snippet written for that console. See [Console snippets](console-snippets.md).
+Built-in telnet consoles have a **Run snippet** action next to the record button. It runs a reviewed set of commands on *that* console — the one you are looking at — and saves chosen outputs as text files, for example the running configuration. The run takes the console's input until it finishes; keystrokes typed meanwhile are ignored. It starts only from an idle prompt, never presses Enter for you, and refuses with a reason when the console is not ready. The picker lists snippets whose image filters match the node first, followed by other snippets for that console. See [Console snippets](console-snippets.md).
 
 ## Console types per runtime
 

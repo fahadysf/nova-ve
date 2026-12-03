@@ -342,10 +342,9 @@ def _can_open_lab(current_user: UserRead, lab_path: str) -> bool:
 def _console_relay_needed() -> bool:
     """Whether an HTML5 telnet launch goes through the recording relay.
 
-    The relay carries recordings and console snippets (#429). Any telnet
-    console can run a snippet through the picker's Show all (#463), so the
-    template allowlist plays no part; only with both features off does a
-    console take the direct path.
+    The relay carries recordings and console snippets. Snippets can run on
+    any supported telnet console. A console takes the direct path when both
+    features are disabled.
     """
     settings = get_settings()
     return bool(

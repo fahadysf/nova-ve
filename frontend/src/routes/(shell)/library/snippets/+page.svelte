@@ -6,9 +6,8 @@
   versioned YAML definition: the console role it runs on, the images it
   applies to, typed variables, the prompt it expects and the steps it sends.
   Shipped built-ins are read-only; custom definitions are created, edited,
-  imported, exported and deleted here. Templates allow snippets one by one
-  (Images & Templates → Edit), so a definition alone changes nothing. A file
-  that fails validation stays unavailable without affecting the rest.
+  imported, exported and deleted here. A file that fails validation stays
+  unavailable without affecting the rest.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
@@ -275,9 +274,8 @@
       </div>
       <p class="text-xs leading-relaxed text-gray-400" data-testid="snippets-help">
         A snippet runs a fixed sequence of commands on a node's built-in Telnet console and saves the output of
-        its capture steps. Templates allow snippets individually under Images &amp; Templates → Edit; a template
-        without an allowlist runs none. Snippets never sign in or enter privileged mode: the console must already
-        be there.
+        its capture steps. The picker shows snippets that match the node's image name first. Reach the
+        expected prompt before running a snippet.
       </p>
 
       {#if loadError}
@@ -315,7 +313,6 @@
                 <th class="px-3 py-2.5">Variables</th>
                 <th class="px-3 py-2.5">Steps</th>
                 <th class="px-3 py-2.5">Source</th>
-                <th class="px-3 py-2.5">Allowed by</th>
                 <th class="px-3 py-2.5">Updated</th>
                 <th class="px-5 py-2.5 text-right">Actions</th>
               </tr>
@@ -350,20 +347,6 @@
                     <span class={`rounded-full border px-1.5 py-px text-[9px] uppercase tracking-[0.05em] ${entry.source === 'builtin' ? 'border-gray-600 text-gray-400' : 'border-emerald-500/40 text-emerald-300'}`}>
                       {entry.source === 'builtin' ? 'Built-in' : 'Custom'}
                     </span>
-                  </td>
-                  <td class="px-3 py-3">
-                    {#if entry.used_by.length === 0}
-                      <span class="text-[11px] text-gray-600">no template</span>
-                    {:else}
-                      <div class="flex max-w-xs flex-wrap gap-1">
-                        {#each entry.used_by as ref (`${ref.type}/${ref.key}`)}
-                          <span
-                            class="rounded-full border border-gray-700 px-1.5 py-px text-[10px] text-gray-400"
-                            title={`template ${ref.key} (${ref.type})`}
-                          >{ref.name}</span>
-                        {/each}
-                      </div>
-                    {/if}
                   </td>
                   <td class="whitespace-nowrap px-3 py-3 text-[12px] text-gray-400">{formatUpdated(entry.updated_iso)}</td>
                   <td class="px-5 py-3">
@@ -487,7 +470,7 @@
 {#if deleteTarget}
   <DeleteConfirmDialog
     title={`Delete snippet ${deleteTarget.id}?`}
-    message={`Removes the custom definition “${deleteTarget.name}”. Past runs keep their saved output; templates that allow this snippet can no longer run it.`}
+    message={`Removes the custom definition “${deleteTarget.name}”. Past runs keep their saved output.`}
     confirmLabel="Delete snippet"
     testId="snippet-delete-confirm"
     on:confirm={removeSnippet}
