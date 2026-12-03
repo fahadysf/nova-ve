@@ -1,14 +1,14 @@
 # nova-ve
 
 > [!WARNING]
-> Alpha Development Version: Nova-VE is usable for early testing and feedback,
+> Beta Development Version: Nova-VE is usable for testing and feedback,
 > but still expect incomplete features, workflow changes, and runtime instability.
 
 A clean-room network virtualization environment built with modern tooling.
 
 [![CI](https://github.com/fahadysf/nova-ve/actions/workflows/ci.yml/badge.svg)](https://github.com/fahadysf/nova-ve/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-docs.nova--ve.com-blue)](https://docs.nova-ve.com/)
-[![Release](https://img.shields.io/badge/release-alpha-orange)](https://github.com/fahadysf/nova-ve/releases)
+[![Release](https://img.shields.io/badge/release-beta-blue)](https://github.com/fahadysf/nova-ve/releases)
 [![License](https://img.shields.io/github/license/fahadysf/nova-ve)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu_26.04_LTS-orange)
 ![Self-hosted](https://img.shields.io/badge/self--hosted-yes-brightgreen)
