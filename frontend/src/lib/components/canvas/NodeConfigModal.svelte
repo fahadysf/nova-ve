@@ -71,16 +71,16 @@
 
   type EditSubmitPayload = {
     name: string;
-    image: string;
     icon: string;
-    cpu: number;
-    ram: number;
-    ethernet: number;
-    console: NodeData['console'];
-    second_console: SecondaryConsoleValue | null;
-    delay: number;
-    extras?: ExtrasMap;
     interface_naming_scheme: string | null;
+    image?: string;
+    cpu?: number;
+    ram?: number;
+    ethernet?: number;
+    console?: NodeData['console'];
+    second_console?: SecondaryConsoleValue | null;
+    delay?: number;
+    extras?: ExtrasMap;
     /** #436 — null = Automatic placement; undefined = omit (legacy local). */
     placement_host_id?: string | null;
   };
@@ -625,11 +625,22 @@
     if (!pairedActive && interfaceNamingError) return;
     if (placementCreateBlocked) return;
     if (mode === 'edit' && node) {
+      // #639 — While running, only send fields editable at runtime so echoed
+      // stopped-only fields (such as extras merged with newer template defaults)
+      // never trigger a false-positive "Stop the node before changing: ..." error.
+      if (node.status === 2) {
+        dispatch('submit', {
+          mode: 'edit',
+          nodeId: node.id,
+          payload: {
+            name,
+            icon,
+            interface_naming_scheme: normalizedInterfaceNamingScheme(),
+          },
+        });
+        return;
+      }
       const changedExtras = Object.fromEntries(Object.entries(extras).filter(([key]) => dirty[`extras.${key}`]));
-      // The server rejects extras changes while running. A rename should not
-      // persist the legacy setting's display normalization until stopped.
-      const deferLegacyConfigUpdate = node.status === 2 && (node.type === 'iol' || node.type === 'iou')
-        && node.extras?.config === 'Exported';
       const editExtras = node.type === 'dynamips'
         ? (Object.keys(changedExtras).length ? changedExtras : undefined)
         : extras;
@@ -646,7 +657,7 @@
           console: fallbackConsoleModeForType(node.type, consoleMode),
           second_console: secondaryConsoleValue(),
           delay,
-          extras: deferLegacyConfigUpdate ? undefined : editExtras,
+          extras: editExtras,
           interface_naming_scheme: normalizedInterfaceNamingScheme(),
           placement_host_id: placementFieldForSubmit(),
         },

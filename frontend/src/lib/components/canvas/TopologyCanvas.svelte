@@ -2871,14 +2871,15 @@
           nodeId: number;
           payload: {
             name: string;
-            image: string;
             icon: string;
-            cpu: number;
-            ram: number;
-            ethernet: number;
-            console: NodeData['console'];
-            second_console: NonNullable<NodeData['secondConsole']> | null;
-            delay: number;
+            interface_naming_scheme: string | null;
+            image?: string;
+            cpu?: number;
+            ram?: number;
+            ethernet?: number;
+            console?: NodeData['console'];
+            second_console?: NonNullable<NodeData['secondConsole']> | null;
+            delay?: number;
             extras?: Record<string, unknown>;
             /** #436 — null = Automatic; undefined = omit (legacy local). */
             placement_host_id?: string | null;
