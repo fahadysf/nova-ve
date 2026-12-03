@@ -2,7 +2,7 @@ type: qemu
 name: Cisco vWLC
 image_aliases:
   - "vwlc-*"
-description: Cisco vWLC
+description: Cisco Virtual Wireless Controller (vWLC)
 icon_type: router
 cpu: 1
 ram: 2048

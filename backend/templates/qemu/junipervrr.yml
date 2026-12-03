@@ -2,7 +2,7 @@ type: qemu
 name: Juniper vRR
 image_aliases:
   - "junipervrr-*"
-description: Juniper vRR
+description: Juniper Networks Virtual Route Reflector (vRR)
 icon_type: router
 cpu: 1
 ram: 2048

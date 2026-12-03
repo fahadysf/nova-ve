@@ -1,8 +1,8 @@
 type: qemu
-name: Huawei AR1000V
+name: Huawei AR1000v
 image_aliases:
   - "huaweiar1k-*"
-description: Huawei AR1000V
+description: Huawei AR1000v Virtual Router
 icon_type: router
 cpu: 1
 ram: 2048

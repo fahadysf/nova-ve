@@ -2,7 +2,7 @@ type: qemu
 name: Aruba CX Virtual Switch
 image_aliases:
   - "arubacx-*"
-description: Aruba CX
+description: HPE Aruba Networking CX Virtual Switch
 icon_type: switch
 cpu: 2
 ram: 4096

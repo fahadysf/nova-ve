@@ -2,7 +2,7 @@ type: qemu
 name: Juniper vMX VFP
 image_aliases:
   - "vmxvfp-*"
-description: Juniper vMX VFP
+description: Juniper vMX Virtual Forwarding Plane (VFP)
 icon_type: router
 cpu: 3
 ram: 4096

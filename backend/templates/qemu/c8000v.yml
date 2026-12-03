@@ -1,8 +1,8 @@
 type: qemu
-name: Cisco C8000V
+name: Cisco Catalyst 8000V
 image_aliases:
   - "c8000v-*"
-description: Cisco C8000V
+description: Cisco Catalyst 8000V Edge Software
 icon_type: router
 cpu: 2
 ram: 4096

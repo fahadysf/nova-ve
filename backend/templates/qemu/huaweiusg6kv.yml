@@ -1,8 +1,8 @@
 type: qemu
-name: Huawei USG6000V
+name: Huawei USG6000v
 image_aliases:
   - "huaweiusg6kv-*"
-description: Huawei USG6000V
+description: Huawei USG6000v Virtual Firewall
 icon_type: firewall
 cpu: 2
 ram: 4096

@@ -1,5 +1,6 @@
 type: iol
 name: IOL
+description: Cisco IOS on Linux
 image_aliases:
   - "i86bi_linux"
   - "i86bi-linux"

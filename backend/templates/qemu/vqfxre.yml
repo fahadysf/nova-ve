@@ -2,7 +2,7 @@ type: qemu
 name: Juniper vQFX RE
 image_aliases:
   - "vqfxre-*"
-description: Juniper vQFX RE
+description: Juniper vQFX Routing Engine (RE)
 icon_type: switch
 cpu: 2
 ram: 3072

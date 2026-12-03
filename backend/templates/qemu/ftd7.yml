@@ -2,7 +2,7 @@ type: qemu
 name: Cisco FTD 7
 image_aliases:
   - "ftd7-*"
-description: Cisco FTD 7
+description: Cisco Secure Firewall Threat Defense 7
 icon_type: firewall
 cpu: 4
 ram: 8192

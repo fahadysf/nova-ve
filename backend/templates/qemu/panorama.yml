@@ -2,7 +2,7 @@ type: qemu
 name: Palo Alto Panorama
 image_aliases:
   - "panorama-*"
-description: Palo Alto Panorama
+description: Palo Alto Networks Panorama
 icon_type: server
 cpu: 4
 ram: 16384

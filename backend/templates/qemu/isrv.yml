@@ -2,7 +2,7 @@ type: qemu
 name: Cisco ISRv
 image_aliases:
   - "isrv-*"
-description: Cisco ISRv
+description: Cisco Integrated Services Virtual Router (ISRv)
 icon_type: router
 cpu: 2
 ram: 4096

@@ -2,7 +2,7 @@ type: qemu
 name: Dell SmartFabric OS10
 image_aliases:
   - "dellos10-*"
-description: Dell SmartFabric OS10
+description: Dell Technologies SmartFabric OS10
 icon_type: switch
 cpu: 4
 ram: 4096

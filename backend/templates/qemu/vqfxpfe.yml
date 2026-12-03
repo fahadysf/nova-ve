@@ -2,7 +2,7 @@ type: qemu
 name: Juniper vQFX PFE
 image_aliases:
   - "vqfxpfe-*"
-description: Juniper vQFX PFE
+description: Juniper vQFX Packet Forwarding Engine (PFE)
 icon_type: switch
 cpu: 2
 ram: 2048

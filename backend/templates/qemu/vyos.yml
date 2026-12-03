@@ -1,5 +1,5 @@
 type: qemu
-name: vyos
+name: VyOS
 image_aliases:
   - "vyos-*"
 description: VyOS router. Boots from cdrom.iso; run `install image` once on first launch.
