@@ -266,10 +266,12 @@ Here `{node}` means `/api/labs/{lab}/nodes/{node_id}` and `{lab}` means the save
 | Durable lifecycle execution and history | `POST` or `GET /api/labs/{lab}/operations`, `GET /api/labs/{lab}/operations/{id}`, `POST /api/labs/{lab}/operations/{id}/cancel` |
 | Link controls | `GET` or `POST /api/labs/{lab}/links/{link_id}/runtime`; both ends of a link: `POST /api/labs/{lab}/link-runtime` |
 | Headless console | `{node}/console/headless` and its `export`, `snippets` and `config` routes |
-| Console commands | `POST {node}/console/commands` with `commands` and optional `allow` (`read_only`, `diagnostic`), `GET {node}/console/screen`, `GET {node}/console/profile` |
+| Console commands | `POST {node}/console/commands` with `commands` and optional `allow` (`read_only`, `diagnostic`), `GET {node}/console/screen`, `GET {node}/console/profile`. `POST {node}/console/stop` (optional `?console=primary\|second`) stops the assistant run that holds the console. It is for a signed-in session only, never a token, and only the run's user or an administrator may call it (`404 no_active_run`, `403 not_your_run`, or `401` without a session). |
 | Console sign-in | `GET`, `PUT` or `DELETE {node}/console-login` |
 | Startup configuration | `{node}/startup-config` and its `read`, `reads`, `approvals` and `apply` routes |
 | Interface capture | `POST {node}/interfaces/{interface_index}/capture` |
+
+While an assistant run holds a console, the console banner identifies the AI agent and offers **Stop assistant**. The relay drops user keystrokes during the lease. It forwards only new keystrokes after control returns. The stop route requests the same cancellation and settings restoration as the button.
 
 ## Troubleshooting
 

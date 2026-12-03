@@ -1636,6 +1636,230 @@ async def test_cancelling_a_headless_run_closes_its_relay(make_env):
     assert not env.recorder._sessions
 
 
+# ---------------------------------------------------------------------------
+# Stop from the console (#611)
+# ---------------------------------------------------------------------------
+
+
+def stop(env, user=ADMIN, console="primary"):
+    return env.service.stop_run(user=user, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, console=console)
+
+
+async def shared_run(env, commands):
+    """A run on the user's own open console, once its command reached the device."""
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.3)
+    head = ws_hub.head_seq(EVENT_KEY)
+    task = asyncio.create_task(env.run(commands))
+    assert await until(lambda: commands[0] in env.fake.submitted)
+    return session, viewer, head, task
+
+
+@pytest.mark.asyncio
+async def test_stop_interrupts_the_command_restores_paging_and_releases_without_replaying_keys(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["show tech-support"] = 30
+    session, viewer, head, task = await shared_run(env, ["show tech-support", "show vrrp"])
+    await viewer.type("reload\r")       # dropped while the run holds the input
+
+    context, stopped = stop(env)
+    result = await task
+
+    assert stopped and context.run_id == result.run_id
+    assert (result.status, result.reason) == ("cancelled", "cancelled")
+    assert result.not_run == ("show tech-support", "show vrrp")
+    # The running command was interrupted and paging restored before the release.
+    assert env.fake.aborts == 1 and env.fake.terminal_length == 24
+    assert env.fake.submitted[-1] == "terminal length 24"
+    assert await until(lambda: len(lease_events(head)) == 2)
+    assert [event["active"] for event in lease_events(head)] == [True, False]
+    assert not session.console_busy and not env.service._live and not env.service._busy
+    # Keys typed during the run were dropped, not held: nothing of them reaches the device afterwards.
+    await viewer.type("show vrrp\r")
+    assert await until(lambda: "show vrrp" in env.fake.submitted)
+    await asyncio.sleep(0.3)
+    assert "reload" not in "".join(env.fake.received)
+    assert "reload" not in env.fake.submitted
+    # Stopped once: the console is no one's now.
+    with pytest.raises(lcc.ConsoleCommandError) as gone:
+        stop(env)
+    assert (gone.value.reason, gone.value.code) == ("no_active_run", 404)
+
+
+@pytest.mark.asyncio
+async def test_a_second_stop_while_the_run_backs_out_changes_nothing(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["show tech-support"] = 30
+    env.fake.pause["terminal length 24"] = 0.5  # the backing out takes a while
+    _session, _viewer, _head, task = await shared_run(env, ["show tech-support"])
+
+    first, stopped = stop(env)
+    assert stopped
+    assert await until(lambda: env.fake.aborts == 1)
+    again, repeated = stop(env)        # while the run still backs out
+
+    assert again is first and not repeated
+    result = await task
+    assert result.status == "cancelled"
+    # The repeat did not cut the backing out short: paging was still restored.
+    assert env.fake.terminal_length == 24 and result.unresolved_settings == ()
+    assert await until(lambda: not first.lease.active)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [False, True], ids=["normal-restore", "panel-cancel-first"])
+async def test_stop_during_paging_restore_allows_it_to_finish(make_env, cancel_first):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["terminal length 24"] = 0.5
+    command = "show tech-support" if cancel_first else "show vrrp"
+    if cancel_first:
+        env.fake.pause[command] = 30
+    session, _viewer, _head, task = await shared_run(env, [command])
+    if cancel_first:
+        run_id = env.service._live[ADMIN.username].run_id
+        assert env.service.cancel_run(lab_file=env.lab_file, lab_id=LAB_ID, run_id=run_id)
+
+    assert await until(lambda: "terminal length 24" in env.fake.submitted)
+    assert session.console_busy and stop(env)[1]
+    result = await task
+
+    assert result.status == ("cancelled" if cancel_first else "succeeded")
+    assert env.fake.terminal_length == 24 and result.unresolved_settings == ()
+    assert not session.console_busy
+
+
+@pytest.mark.asyncio
+async def test_a_stop_and_the_cancelled_turn_back_out_once(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["show tech-support"] = 30
+    env.fake.pause["terminal length 24"] = 0.5
+    _session, _viewer, head, task = await shared_run(env, ["show tech-support"])
+
+    context, _stopped = stop(env)
+    assert await until(lambda: env.fake.aborts == 1)
+    task.cancel()   # the assistant turn the run belongs to is cancelled as well
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert await until(lambda: not context.lease.active, timeout=10)
+    assert env.fake.terminal_length == 24
+    runs = env.runner.list_runs(lab_file=env.lab_file, lab_id=LAB_ID)
+    assert [(run["status"], run["unresolved_settings"]) for run in runs] == [("cancelled", [])]
+    assert [event["active"] for event in lease_events(head)] == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_only_the_runs_user_or_an_administrator_may_stop_it(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.fake.pause["show tech-support"] = 30
+    task = asyncio.create_task(env.run(["show tech-support"], user=OTHER))
+    assert await until(lambda: "show tech-support" in env.fake.submitted)
+    third = UserRead(username="third", email="third@example.test", name="Third", role="user")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        stop(env, user=third)
+    assert (refused.value.reason, refused.value.code) == ("not_your_run", 403)
+    assert env.fake.aborts == 0 and not task.done()
+
+    context, stopped = stop(env, user=ADMIN)
+
+    assert stopped and context.user.username == "other"
+    assert (await task).status == "cancelled"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_no_run_or_a_run_on_another_console_or_lab_is_no_active_run(make_env):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    with pytest.raises(lcc.ConsoleCommandError) as none:
+        stop(env)
+    assert none.value.reason == "no_active_run"
+
+    env.fake.pause["show tech-support"] = 30
+    task = asyncio.create_task(env.run(["show tech-support"]))
+    assert await until(lambda: "show tech-support" in env.fake.submitted)
+    with pytest.raises(lcc.ConsoleCommandError) as other_console:
+        stop(env, console="second")
+    assert other_console.value.reason == "no_active_run"
+    with pytest.raises(lcc.ConsoleCommandError) as elsewhere:
+        env.service.stop_run(user=ADMIN, lab_file=env.lab_file.with_name("other.json"), lab_id=LAB_ID,
+                             node_id=NODE_ID, console="primary")
+    assert elsewhere.value.reason == "no_active_run"
+    with pytest.raises(lcc.ConsoleCommandError) as replaced:
+        env.service.stop_run(user=ADMIN, lab_file=env.lab_file, lab_id="replacement", node_id=NODE_ID,
+                             console="primary")
+    assert replaced.value.reason == "no_active_run"
+    assert stop(env)[1]
+    await task
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_racing_the_end_of_the_run_is_clean(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    audit_started = asyncio.Event()
+    audit_done = asyncio.Event()
+
+    async def audit(action, **fields):
+        if action == "snippet.finish":
+            audit_started.set()
+            await audit_done.wait()
+
+    monkeypatch.setattr(cs.audit_service, "record", audit)
+    task = asyncio.create_task(env.run(["show vrrp"]))
+    try:
+        # The engine has released the input; the service still awaits its audit.
+        await asyncio.wait_for(audit_started.wait(), 10)
+        assert env.service._live[ADMIN.username].lease.active
+        with pytest.raises(lcc.ConsoleCommandError) as gone:
+            stop(env)
+        assert gone.value.reason == "no_active_run"
+    finally:
+        audit_done.set()
+        result = await task
+    assert result.status == "succeeded" and "State is Master" in result.outputs[0].output
+    await env.settled()
+    assert (await env.run(["show vrrp"])).status == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_the_console_is_prepared_types_nothing_more(make_env):
+    env = await make_env(FakeIol(setup=False, mode="exec"))
+    env.fake.pause["enable"] = 30       # the prepare phase waits for the privileged prompt
+    head = ws_hub.head_seq(EVENT_KEY)
+    task = asyncio.create_task(env.run(["show vrrp"]))
+    assert await until(lambda: "enable" in env.fake.submitted)
+
+    context, stopped = stop(env)
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await task
+
+    assert stopped and context.run_id is None
+    assert (refused.value.reason, refused.value.code) == ("stopped_by_user", 409)
+    assert "show vrrp" not in env.fake.submitted and not env.runner._runs
+    assert await until(lambda: len(lease_events(head)) == 2)
+    assert [event["active"] for event in lease_events(head)] == [True, False]
+    await env.settled()
+    assert not env.service._live and not env.service._busy
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_caller_during_the_prepare_phase_is_still_cancelled(make_env):
+    env = await make_env(FakeIol(setup=False, mode="exec"))
+    env.fake.pause["enable"] = 30
+    task = asyncio.create_task(env.run(["show vrrp"]))
+    assert await until(lambda: "enable" in env.fake.submitted)
+
+    stop(env)
+    task.cancel()   # the assistant turn is cancelled too
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await env.settled()
+    assert "show vrrp" not in env.fake.submitted
+
+
 @pytest.mark.asyncio
 async def test_read_console_reads_only_the_users_own_open_console(make_env):
     env = await make_env(FakeIol(setup=False, mode="privileged"))
@@ -1754,6 +1978,10 @@ async def test_snippet_runs_publish_a_snippet_lease(make_env, monkeypatch):
         runtime_generation=NodeRuntimeService().runtime_generation(LAB_ID, NODE_ID),
         recorder=env.recorder, audit={"detail": {}},
     )
+    assert session.console_busy
+    with pytest.raises(lcc.ConsoleCommandError, match="No assistant run") as refused:
+        stop(env)
+    assert refused.value.reason == "no_active_run"
     await asyncio.wait_for(asyncio.shield(env.runner._runs[record["id"]].task), 10)
 
     assert await until(lambda: len(lease_events(head)) == 2)

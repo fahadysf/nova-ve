@@ -56,6 +56,7 @@ import itertools
 import time
 from collections import deque
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Annotated, Any
@@ -80,6 +81,9 @@ from app.services.host_net import HostNetError, HostNetInstanceIdMissing
 from app.services.lab_service import LabService, _normalize_relative_lab_path
 
 logger = logging.getLogger(__name__)
+
+# Child tasks that execute a turn's console work inherit the parent task.
+console_turn_task: ContextVar[asyncio.Task | None] = ContextVar("console_turn_task", default=None)
 
 PLAN_TTL_SECONDS = 600.0
 CONVERSATION_TTL_SECONDS = 1800.0
@@ -2012,11 +2016,30 @@ class LabAssistantService:
     async def cancel_turn(self, user: UserRead, turn_id: str) -> dict:
         self._require_enabled()
         turn = self._get_turn(user, turn_id)
-        if turn.status == TURN_RUNNING and turn.task is not None and not turn.task.done():
-            turn.task.cancel()
-            # Let the cancellation settle so the reply already reports it.
-            await asyncio.wait({turn.task}, timeout=2.0)
+        if (task := self._request_turn_cancel(turn)) is not None:
+            await asyncio.wait({task}, timeout=2.0)
         return self._turn_view(turn)
+
+    def cancel_turn_running_in(self, task: asyncio.Task | None) -> asyncio.Task | None:
+        """Cancel the running turn whose task is ``task``, as Stop in the panel does; returns its task, if any.
+
+        Stop on a console (#611): the console run holding it ran inside a turn's task, so stopping the run stops the
+        assistant too, and it does not go on to take the console again.
+        """
+        if task is not None:
+            for turn in self._turns.values():
+                if turn.task is task:
+                    return self._request_turn_cancel(turn)
+        return None
+
+    @staticmethod
+    def _request_turn_cancel(turn: Turn) -> asyncio.Task | None:
+        task = turn.task
+        if turn.status != TURN_RUNNING or task is None or task.done():
+            return None
+        if not task.cancelling():
+            task.cancel()
+        return task
 
     def turn(self, user: UserRead, turn_id: str) -> dict:
         self._require_enabled()
@@ -2084,6 +2107,7 @@ class LabAssistantService:
     # -- one turn ------------------------------------------------------------
 
     async def _run_turn(self, turn: Turn, conversation: Conversation, text: str) -> None:
+        token = console_turn_task.set(asyncio.current_task())
         try:
             await self._execute_turn(turn, conversation, text)
         except asyncio.CancelledError:
@@ -2097,6 +2121,7 @@ class LabAssistantService:
             logger.exception("lab assistant turn %s failed unexpectedly", turn.id)
             self._fail(turn, "internal_error", "The request ended because of an unexpected server error.")
         finally:
+            console_turn_task.reset(token)
             self._finish_turn(turn, conversation)
 
     def _finish_turn(self, turn: Turn, conversation: Conversation) -> None:
@@ -5394,10 +5419,7 @@ class LabAssistantService:
         if not running(turn):
             conversation = self._conversations.get(grant.conversation_id)
             turn = self._turns.get(conversation.active_turn_id) if conversation is not None and conversation.active_turn_id else None
-        if not running(turn):
-            return None
-        turn.task.cancel()
-        return turn.task
+        return self._request_turn_cancel(turn) if running(turn) else None
 
     def _autonomy_off(self, grant: autonomy.AutonomyGrant) -> bool:
         if not self._autonomy_switched_on():
@@ -5435,6 +5457,9 @@ class LabAssistantService:
         if plan.kind == KIND_CONSOLE_CONFIG and not self._console_switched_on():
             # Console access for the assistant turned off: no automatic console write (an approval is unaffected).
             return "console_disabled"
+        turn_task = console_turn_task.get()
+        if turn_task is not None and turn_task.cancelling():
+            return "autonomy_stopped"
         if data is not None:
             attached = autonomy.attaches_external(plan, data)
             if attached:

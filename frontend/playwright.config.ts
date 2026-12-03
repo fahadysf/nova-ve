@@ -10,7 +10,7 @@ export default defineConfig({
   // colliding with @vitest/expect's matcher-symbols when listing specs.
   testIgnore: ['**/bench/**'],
   use: {
-    baseURL: 'http://localhost:5173',
+    baseURL: process.env.NOVA_VE_E2E_BASE_URL ?? 'http://localhost:5173',
   },
   // No webServer block: the backend API test targets the backend directly
   // via BACKEND_URL env var (default http://127.0.0.1:8000). No browser

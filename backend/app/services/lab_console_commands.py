@@ -68,6 +68,11 @@ Safety rules, in order:
 * **Failure.** A run that fails after sending anything is interrupted (the
   profile's interrupt keystroke) until the idle prompt returns, then paging is
   restored best effort; what stayed changed is ``unresolved_settings``.
+* **Stop** (#611). The user who owns a run, or an administrator, may stop
+  the run that holds a console (:meth:`ConsoleCommandService.stop_run`):
+  the prepare phase ends at once (``stopped_by_user``), or the engine
+  cancels the run and backs out as on any cancel. Keys typed meanwhile
+  stay dropped; nothing is buffered or replayed.
 
 Configuration (#562) uses the same preconditions, relay rules, prepare phase,
 lease events and run records (:meth:`ConsoleCommandService.apply_config`).
@@ -133,6 +138,7 @@ from app.services.console_snippets import (
     publish_console_lease,
     tail_line,
 )
+from app.services.lab_assistant import console_turn_task
 from app.services.lab_console_automation import (
     CLOSE_TIMEOUT,
     FINISH_SLACK,
@@ -281,6 +287,9 @@ _CODES = {
     "snapshot_unsupported": 422,
     "console_disconnected": 409,
     "console_unresponsive": 409,
+    "no_active_run": 404,
+    "not_your_run": 403,
+    "stopped_by_user": 409,
 }
 _MESSAGES = {
     "feature_disabled": "Console automation is disabled on this instance.",
@@ -332,6 +341,9 @@ _MESSAGES = {
     ),
     "console_disconnected": "The console session closed while it was being prepared.",
     "console_unresponsive": "The console stopped accepting input.",
+    "no_active_run": "No assistant run holds this console.",
+    "not_your_run": "Another user's assistant run holds this console. Only they or an administrator can stop it.",
+    "stopped_by_user": "The run was stopped from the console before its commands were typed.",
 }
 
 
@@ -749,12 +761,20 @@ class _CommandRunner(SnippetRunService):
             await asyncio.sleep(0.02)
         return False
 
+    async def _restore(self, run: Any) -> list[str]:
+        # A late stop may end the turn, but the console must finish restoring.
+        if run.cancel_requested:
+            raise RunCancelled()
+        run.restoring_console = True
+        return await super()._restore(run)
+
     async def _recover(self, run: Any) -> None:
         """After a failure: interrupt whatever still runs, whatever its class,
         until the idle prompt returns (bounded), then restore paging best
-        effort. A second cancel stops the recovery; what stayed changed ends
-        up in the record's ``unresolved_settings``."""
+        effort. An explicit engine cancel can end recovery early. What
+        stayed changed ends up in the record's ``unresolved_settings``."""
         loop = asyncio.get_running_loop()
+        run.restoring_console = True
         run.cancel_requested = False
         restore_steps = max(len(run.definition.restore), 1)
         run.deadline = loop.time() + RECOVERY_QUIET + INTERRUPT_WAIT + RESTORE_TIMEOUT * restore_steps
@@ -1226,9 +1246,11 @@ class _ConfigRunner(_CommandRunner):
         """After a failure or cancel: bring the console back to its prompt and
         out of configuration mode, then restore paging. A commit or save that
         may still run is waited for, never interrupted; anything else gets the
-        interrupt key, then the redisplay key. A second cancel stops it."""
+        interrupt key, then the redisplay key. An explicit engine cancel
+        can end recovery early."""
         loop = asyncio.get_running_loop()
         config = console_profiles.CONFIG_MODE
+        run.restoring_console = True
         run.cancel_requested = False
         run.deadline = loop.time() + self.cleanup_budget
         if self.phase in _AWAITED_PHASES:
@@ -1841,14 +1863,58 @@ class _Context:
     expected_host: str | None = None  # the host the ready prompt must name
     # Called with the run id once the engine started the run (#563: Autonomous mode's Stop cancels it by id).
     on_started: Callable[[str], Any] | None = None
+    owner_task: asyncio.Task | None = None
+    turn_task: asyncio.Task | None = None
+    prepare_task: asyncio.Task | None = None
+    session: RecordingSession | None = None
+    run_id: str | None = None
+    stop_requested: bool = False
 
     def started(self, run_id: str) -> None:
+        self.run_id = run_id
         if self.on_started is None:
             return
         try:
             self.on_started(run_id)
         except Exception:  # noqa: BLE001 — the caller's bookkeeping must never fail a run that started
             _logger.exception("assistant console run %s: on_started failed", run_id)
+
+    async def prepare_console(self, session: RecordingSession, owner: object, *, shared: bool) -> None:
+        """The prepare phase, as its own task so that Stop (#611) ends it at
+        once. A stopped run refuses (``stopped_by_user``) before the engine
+        starts; a cancelled caller is still cancelled."""
+        self.session = session
+        task = asyncio.create_task(self.prepare.run(session, owner, shared=shared))
+        self.prepare_task = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not self.stop_requested or (current is not None and current.cancelling()):
+                raise
+        finally:
+            self.prepare_task = None
+        if self.stop_requested:
+            raise ConsoleCommandError("stopped_by_user")
+
+    def holds(self, lab_file: Path, lab_id: str, node_id: int, console: str) -> bool:
+        if (not self.lease.active or self.session is None or self.session.lab_file != lab_file
+                or self.lab_id != lab_id or self.node_id != node_id or self.console != console):
+            return False
+        if self.run_id is None:
+            return self.prepare_task is not None
+        return self.runner.is_active(self.run_id, lab_file=lab_file, lab_id=lab_id)
+
+    def stop(self, lab_file: Path) -> bool:
+        """Request cancellation once while the console is held."""
+        if self.stop_requested:
+            return False
+        self.stop_requested = True
+        if self.run_id is not None:
+            self.runner.cancel(lab_file=lab_file, lab_id=self.lab_id, run_id=self.run_id, preserve_cleanup=True)
+        elif self.prepare_task is not None and not self.prepare_task.cancelling():
+            self.prepare_task.cancel()
+        return True
 
     def check_host(self, session: RecordingSession) -> None:
         """Refuse (``wrong_device``) when the ready prompt names another host
@@ -1870,6 +1936,8 @@ class ConsoleCommandService:
         # Users with a command run between its first keystroke and the end
         # of its engine run: one at a time each.
         self._busy: set[str] = set()
+        # Those runs by user, for Stop on the console a run holds (#611).
+        self._live: dict[str, _Context] = {}
 
     def _automation(self) -> LabConsoleAutomationService:
         return self._automation_service if self._automation_service is not None else get_console_automation()
@@ -2115,13 +2183,32 @@ class ConsoleCommandService:
         """Whether ``username`` has an assistant console run, or any snippet run, going on."""
         return username in self._busy or any(run.actor == username for run in self._automation()._runner()._runs.values())
 
+    def stop_run(self, *, user: UserRead, lab_file: Path, lab_id: str, node_id: int,
+                 console: str) -> tuple[_Context, bool]:
+        """Stop the assistant run that holds the node's console (#611).
+
+        Only the run's user or an administrator may: another user's run
+        refuses (``not_your_run``), and a console no assistant run holds
+        (none, a snippet run, or a run that just ended) is ``no_active_run``.
+        Returns the run's context and whether this call stopped it; a repeat
+        while the run backs out changes nothing (:meth:`_Context.stop`).
+        """
+        context = next((live for live in self._live.values() if live.holds(lab_file, lab_id, node_id, console)), None)
+        if context is None:
+            raise ConsoleCommandError("no_active_run")
+        if context.user.username != user.username and getattr(user, "role", None) != "admin":
+            raise ConsoleCommandError("not_your_run")
+        return context, context.stop(lab_file)
+
     def cancel_run(self, *, lab_file: str | Path, lab_id: str, run_id: str) -> bool:
         """Ask a running assistant run to stop (Autonomous mode's Stop); whether it was still running.
 
         The engine stops before its next step and backs out as on any cancel:
         uncommitted configuration is discarded and paging restored.
         """
-        _record, running = self._automation()._runner().cancel(lab_file=Path(lab_file), lab_id=lab_id, run_id=run_id)
+        _record, running = self._automation()._runner().cancel(
+            lab_file=Path(lab_file), lab_id=lab_id, run_id=run_id, preserve_cleanup=True,
+        )
         return running
 
     async def _snapshot_run(
@@ -2164,6 +2251,10 @@ class ConsoleCommandService:
         context.on_started = on_started
         via, run_id, _session = await self._run(context, target, slack=runner.cleanup_budget)
         record = runner.get_run(lab_file=lab_file, lab_id=lab_id, run_id=run_id)
+        if context.stop_requested and record["status"] == STATUS_SUCCEEDED:
+            # Keep the device's completed checkpoint in history, but prevent
+            # its caller from continuing with the configuration it prepared.
+            record = {**record, "status": STATUS_CANCELLED, "reason": "cancelled"}
         return profile, runner, record, via, run_id
 
     @staticmethod
@@ -2300,6 +2391,9 @@ class ConsoleCommandService:
                 "run_in_progress", "A snippet run of yours is still in progress. Wait for it to end, then try again."
             )
         self._busy.add(username)
+        self._live[username] = context
+        context.owner_task = asyncio.current_task()
+        context.turn_task = console_turn_task.get()
         try:
             recorder = context.automation._recorder()
             own = recorder.find_attached(context.lab_file, context.lab_id, context.node_id, context.console, username)
@@ -2311,7 +2405,12 @@ class ConsoleCommandService:
                 raise ConsoleCommandError("console_in_use")
             return await self._run_headless(context, slack=slack)
         finally:
-            self._when_released(context, lambda: self._busy.discard(username))
+            self._when_released(context, lambda: self._release(username, context))
+
+    def _release(self, username: str, context: _Context) -> None:
+        self._busy.discard(username)
+        if self._live.get(username) is context:
+            del self._live[username]
 
     @staticmethod
     def _when_released(context: _Context, callback: Callable[[], None]) -> None:
@@ -2325,7 +2424,7 @@ class ConsoleCommandService:
 
     async def _run_shared(self, context: _Context, session: RecordingSession, target: Any,
                           *, slack: float = 0.0) -> tuple[str, str, RecordingSession]:
-        """Run on the caller's own browser console; its keystrokes wait meanwhile."""
+        """Run on the caller's browser console, dropping its keystrokes while leased."""
         if session.endpoint_busy:
             raise ConsoleCommandError("console_in_use")
         if session.console_input_pending:
@@ -2340,7 +2439,7 @@ class ConsoleCommandService:
             raise ConsoleCommandError("console_in_use")
         context.lease.take()
         try:
-            await context.prepare.run(session, owner, shared=True)
+            await context.prepare_console(session, owner, shared=True)
             context.check_host(session)
             generation = NodeRuntimeService().runtime_generation(target.runtime_lab_id, context.node_id)
             if generation is None:
@@ -2372,7 +2471,7 @@ class ConsoleCommandService:
 
         async def arm(attached: AttachedConsole) -> None:
             context.lease.take()
-            await context.prepare.run(attached.session, attached.owner, shared=False)
+            await context.prepare_console(attached.session, attached.owner, shared=False)
             context.check_host(attached.session)
 
         automation.arm = arm
@@ -2421,11 +2520,15 @@ class ConsoleCommandService:
             await asyncio.wait_for(asyncio.shield(task), limit)
         except TimeoutError:
             _logger.warning("assistant console run %s did not end in time; cancelling it", run_id)
-            runner.cancel(**where)
+            runner.cancel(**where, preserve_cleanup=True)
             with suppress(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(task), CLOSE_TIMEOUT)
         except asyncio.CancelledError:
-            runner.cancel(**where)
+            # The recording session follows lab moves while the run is active.
+            if context.session is not None:
+                where["lab_file"] = context.session.lab_file
+            if runner.is_active(run_id, lab_file=where["lab_file"], lab_id=context.lab_id):
+                runner.cancel(**where, preserve_cleanup=True)
             with suppress(TimeoutError, asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(task), CLOSE_TIMEOUT)
             raise

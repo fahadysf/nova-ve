@@ -233,6 +233,26 @@ async def test_ios_snapshot_without_a_name_only_exports(config_env):
 
 
 @pytest.mark.asyncio
+async def test_stop_during_checkpoint_cleanup_prevents_the_next_configuration_run(config_env):
+    device = CheckpointIol()
+    device.pause["terminal length 24"] = 0.5
+    env = await config_env(device)
+    pending = asyncio.create_task(snapshot(env))
+    assert await until(lambda: "terminal length 24" in device.submitted, timeout=10)
+    context, stopped = env.service.stop_run(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, console="primary",
+    )
+    assert stopped
+    result = await pending
+
+    assert (result.status, result.reason, result.checkpoint_ok) == ("failed", "cancelled", False)
+    record = record_of(env, result.run_id)
+    assert record["status"] == "succeeded" and record["unresolved_settings"] == []
+    assert not context.lease.active and device.terminal_length == 24
+    await env.settled()
+
+
+@pytest.mark.asyncio
 async def test_an_existing_file_fails_the_checkpoint_and_is_never_overwritten(config_env):
     device = CheckpointIol()
     device.files[NAME] = ("Old", ["old line"])

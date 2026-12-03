@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
+import { join } from 'node:path';
 import { expect, test, type Locator, type Page, type WebSocketRoute } from '@playwright/test';
 
 const labPath = '/floating-console-fixture.json';
@@ -394,7 +395,7 @@ for (const layout of ['Tabbed', 'Floating'] as const) {
     await page.setViewportSize({ width: 390, height: 844 });
     // The layout toggle is not shown at phone width; the mode is a cookie.
     await page.context().addCookies([{
-      name: 'novaVeConsoleMode', value: layout.toLowerCase(), url: 'http://localhost:5173'
+      name: 'novaVeConsoleMode', value: layout.toLowerCase(), url: test.info().project.use.baseURL!
     }]);
     await setUpConsoleLab(page, false, undefined, undefined, true);
     await clickNodeConsole(page, 1);
@@ -428,3 +429,140 @@ for (const layout of ['Tabbed', 'Floating'] as const) {
     }
   });
 }
+
+// #611 — while the AI agent holds a console, the banner says so unmistakably
+// and Stop assistant stops the run. Leases arrive on the lab WebSocket.
+async function captureLeaseBanner(page: Page, name: string) {
+  const directory = process.env.NOVA_VE_E2E_SCREENSHOTS;
+  if (directory) await page.screenshot({ path: join(directory, `nova611-${name}.png`) });
+}
+
+async function openLeasedConsole(page: Page, layout: 'Tabbed' | 'Floating', theme: 'dark' | 'light') {
+  const baseURL = test.info().project.use.baseURL!;
+  await page.context().addCookies([{
+    name: 'novaVeConsoleMode', value: layout.toLowerCase(), url: baseURL
+  }]);
+  if (theme === 'light') {
+    await page.addInitScript(() => {
+      localStorage.setItem('nova-ve.appearance', JSON.stringify({ activeThemeId: 'light', themes: [] }));
+    });
+  }
+  let socket: WebSocketRoute | undefined;
+  await setUpConsoleLab(page, false, (connection) => {
+    socket = connection;
+    connection.send(JSON.stringify({ type: 'hello', seq: 1 }));
+  });
+  const stops: string[] = [];
+  let stopAnswer: { status: number; json: unknown } = {
+    status: 200,
+    json: { code: 200, status: 'success', message: 'The assistant run was stopped.', data: {
+      node_id: 1, console: 'primary', run_id: 'r1', stopped: true, turn_cancelled: true, released: false
+    } }
+  };
+  await page.route('**/api/labs/**/console/stop**', (route) => {
+    const { pathname, search } = new URL(route.request().url());
+    stops.push(`${route.request().method()} ${pathname}${search}`);
+    return route.fulfill(stopAnswer);
+  });
+  await clickNodeConsole(page, 1);
+  const dialog = layout === 'Tabbed'
+    ? page.getByRole('dialog', { name: 'Console workspace' })
+    : page.getByRole('dialog', { name: `Console window for ${nodeName}` });
+  await expect(dialog.frameLocator('iframe').getByRole('textbox', { name: 'Console input' })).toBeVisible();
+  if (theme === 'light') {
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  } else {
+    await expect(page.locator('html')).not.toHaveAttribute('data-theme', /.+/);
+  }
+  await expect.poll(() => socket !== undefined).toBe(true);
+  let seq = 1;
+  const lease = (owner: 'assistant' | 'snippet', active: boolean) => socket!.send(JSON.stringify({
+    type: 'console_lease', seq: ++seq, payload: { node_id: 1, console: 'primary', owner, active }
+  }));
+  return {
+    dialog, stops, lease,
+    answerStop: (answer: { status: number; json: unknown }) => { stopAnswer = answer; }
+  };
+}
+
+for (const theme of ['dark', 'light'] as const) {
+  for (const [layout, width] of [['Floating', 1440], ['Floating', 390], ['Tabbed', 390]] as const) {
+    test(`the AI agent banner stops the run (${theme}, ${layout}, ${width}px)`, async ({ page }) => {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      const { dialog, stops, lease } = await openLeasedConsole(page, layout, theme);
+      lease('assistant', true);
+
+      const banner = dialog.getByTestId('console-lease-banner');
+      await expect(banner).toHaveAttribute('data-state', 'assistant');
+      await expect(dialog.getByRole('status', { name: `Console lease for ${nodeName}` })).toHaveText(
+        'AI agent is controlling this console. Your keys are ignored until it finishes or you stop it.'
+      );
+      const stop = dialog.getByRole('button', { name: 'Stop assistant' });
+      await expect(stop).toBeVisible();
+      // The button is on screen and on top, inside the window clamped to the viewport.
+      const hit = await stop.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return {
+          inside: r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 && r.bottom <= window.innerHeight,
+          reachable: !!top && (top === el || el.contains(top))
+        };
+      });
+      expect(hit).toEqual({ inside: true, reachable: true });
+      // Everything else in the overlay lets the pointer through to the terminal.
+      expect(await banner.evaluate((el) => getComputedStyle(el).pointerEvents)).toBe('none');
+      expect(await banner.evaluate((el) => getComputedStyle(el).boxShadow)).not.toBe('none');
+      await captureLeaseBanner(page, `${theme}-${layout.toLowerCase()}-${width}`);
+
+      // Keyboard: focus the button and press Enter.
+      await stop.focus();
+      await page.keyboard.press('Enter');
+      await expect(dialog.getByRole('button', { name: 'Stopping…' })).toBeDisabled();
+      await expect.poll(() => stops).toEqual(['POST /api/labs/floating-console-fixture.json/nodes/1/console/stop?console=primary']);
+      await expect(banner).toHaveAttribute('data-state', 'stopping');
+      if (width === 390) await captureLeaseBanner(page, `${theme}-${layout.toLowerCase()}-${width}-stopping`);
+
+      lease('assistant', false);
+      await expect(banner).toHaveAttribute('data-state', '');
+      await expect(dialog.getByRole('button', { name: /Stop assistant|Stopping/ })).toHaveCount(0);
+    });
+  }
+}
+
+test('a snippet lease has no Stop button, and a refused stop shows its reason', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { dialog, stops, lease, answerStop } = await openLeasedConsole(page, 'Floating', 'dark');
+  const banner = dialog.getByTestId('console-lease-banner');
+
+  lease('snippet', true);
+  await expect(dialog.getByRole('status')).toHaveText(
+    'A snippet is running on this console. Keys you type are ignored until it finishes.'
+  );
+  await expect(banner).toHaveAttribute('data-state', 'snippet');
+  await expect(dialog.getByRole('button', { name: 'Stop assistant' })).toHaveCount(0);
+  lease('snippet', false);
+
+  answerStop({ status: 403, json: {
+    code: 403, status: 'fail', reason: 'not_your_run',
+    message: "Another user's assistant run holds this console. Only they or an administrator can stop it."
+  } });
+  lease('assistant', true);
+  await dialog.getByRole('button', { name: 'Stop assistant' }).click();
+  await expect(dialog.getByRole('alert')).toHaveText(
+    "Another user's assistant run holds this console. Only they or an administrator can stop it."
+  );
+  await expect(banner).toHaveAttribute('data-state', 'error');
+  await expect(dialog.getByRole('button', { name: 'Stop assistant' })).toBeEnabled();
+  await captureLeaseBanner(page, 'dark-floating-390-error');
+  expect(stops).toHaveLength(1);
+});
+
+test('the agent banner dot pulses only without reduced motion', async ({ page }) => {
+  const { dialog, lease } = await openLeasedConsole(page, 'Floating', 'dark');
+  lease('assistant', true);
+  const ping = dialog.getByTestId('console-lease-pulse').locator('span').first();
+  await expect(ping).toBeVisible();
+  expect(await ping.evaluate((el) => getComputedStyle(el).animationName)).toBe('ping');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  expect(await ping.evaluate((el) => getComputedStyle(el).animationName)).toBe('none');
+});

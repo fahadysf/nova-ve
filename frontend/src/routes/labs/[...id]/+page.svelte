@@ -1977,6 +1977,9 @@
                     <ConsoleLeaseBanner
                       owner={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
                       label={`Console lease for ${tab.nodeName}`}
+                      {labId}
+                      nodeId={tab.nodeId}
+                      consoleRole={tab.mode}
                     />
                     <iframe
                       title={`Guacamole console for ${tab.nodeName}`}
@@ -2125,6 +2128,9 @@
                 <ConsoleLeaseBanner
                   owner={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
                   label={`Console lease for ${tab.nodeName}`}
+                  {labId}
+                  nodeId={tab.nodeId}
+                  consoleRole={tab.mode}
                 />
                 <iframe
                   title={`Guacamole console for ${tab.nodeName}`}

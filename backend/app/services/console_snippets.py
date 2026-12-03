@@ -450,6 +450,7 @@ class _Run:
     record: dict[str, Any] = field(default_factory=dict)
     stream: _Stream = field(default_factory=_Stream)
     cancel_requested: bool = False
+    restoring_console: bool = False
     started: float = 0.0
     deadline: float = 0.0
     mode: str = PROMPT_MODE
@@ -891,17 +892,20 @@ class SnippetRunService:
             return None
         return run
 
-    def cancel(self, *, lab_file: Path, lab_id: str, run_id: str) -> tuple[dict[str, Any], bool]:
+    def cancel(self, *, lab_file: Path, lab_id: str, run_id: str,
+               preserve_cleanup: bool = False) -> tuple[dict[str, Any], bool]:
         """Ask a running snippet of this lab to stop.
 
         Returns the run and whether it was running. A run of another lab is
-        not found here, whatever its id.
+        not found here, whatever its id. Assistant stops can leave ongoing
+        console recovery undisturbed with ``preserve_cleanup``.
         """
         run = self._active_run(lab_file, lab_id, run_id)
         if run is None:
             return self.get_run(lab_file=lab_file, lab_id=lab_id, run_id=run_id), False
-        run.cancel_requested = True
-        run.stream.wake()
+        if not preserve_cleanup or not run.restoring_console:
+            run.cancel_requested = True
+            run.stream.wake()
         return _public(run.record), True
 
     def is_active(self, run_id: str, *, lab_file: Path | None = None, lab_id: str | None = None) -> bool:

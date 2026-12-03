@@ -33,10 +33,11 @@ from app.schemas.user import UserRead
 from app.services import api_tokens, console_logins, console_profiles
 from app.services import lab_assistant_agent as agent
 from app.services import lab_assistant_model as model
+from app.services.lab_assistant import Conversation, Turn
 from app.services import lab_console_commands as lcc
 from app.services import mcp_tools
 from app.services.mcp_api_get import is_denied
-from tests.api_token_fakes import AsyncFacade
+from tests.api_token_fakes import AsyncFacade, account
 from tests.console_fakes import FakeVyos
 from tests.test_lab_assistant import BASE, EXISTING_FILE, layout_lab, write_lab
 from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
@@ -56,7 +57,8 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
 )
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
 from tests.test_lab_console_commands import cmd_env, make_env  # noqa: F401 - fixtures
-from tests.test_lab_console_commands import ADMIN, NODE_ID
+from tests.test_lab_console_commands import ADMIN, LAB_ID, NODE_ID, OTHER
+from tests.test_console_snippets import until
 from tests.test_lab_assistant import event
 
 NODE_URL = f"/api/labs/{EXISTING_FILE}/nodes/1"
@@ -64,6 +66,7 @@ COMMANDS_URL = f"{NODE_URL}/console/commands"
 SCREEN_URL = f"{NODE_URL}/console/screen"
 PROFILE_URL = f"{NODE_URL}/console/profile"
 LOGIN_URL = f"{NODE_URL}/console-login"
+STOP_URL = f"{NODE_URL}/console/stop"
 BOTH = frozenset({"read_only", "diagnostic"})
 
 
@@ -86,6 +89,10 @@ class FakeService:
     def __init__(self):
         self.runs = []
         self.reads = []
+        self.stops = []
+        self.context = SimpleNamespace(
+            owner_task=None, turn_task=None, run_id="r" * 8, user=ALICE, lease=SimpleNamespace(active=True),
+        )
         self.error = None
         self.result = None
         self.screen = {"open": True, "text": "R1#", "output_age_s": 1.5, "input_pending": False, "leased": False}
@@ -101,6 +108,13 @@ class FakeService:
     def read_console(self, **kwargs):
         self.reads.append(kwargs)
         return self.screen
+
+    def stop_run(self, **kwargs):
+        self.stops.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        stopped = len(self.stops) == 1
+        return self.context, stopped
 
 
 @pytest.fixture
@@ -488,6 +502,100 @@ def test_the_token_route_tables_know_the_new_routes():
         assert api_tokens.is_session_only(*key)
 
 
+# ---------------------------------------------------------------------------
+# REST: Stop on a console (#611)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stop_stops_the_callers_run_records_it_and_repeats_cleanly(api, service, session, monkeypatch):
+    recorded = []
+
+    async def record(action, **fields):
+        recorded.append((action, fields))
+
+    monkeypatch.setattr(router.audit_service, "record", record)
+    session(ALICE)
+
+    first = await api.post(STOP_URL)
+    again = await api.post(STOP_URL + "?console=primary")
+
+    assert first.status_code == 200, first.text
+    assert first.json()["data"] == {
+        "node_id": 1, "console": "primary", "run_id": "r" * 8, "stopped": True, "turn_cancelled": False,
+        "released": False,
+    }
+    assert again.status_code == 200 and again.json()["data"]["stopped"] is False
+    assert again.json()["message"] == "The assistant run is already stopping."
+    assert [call["user"].username for call in service.stops] == ["alice", "alice"]
+    assert service.stops[0]["node_id"] == 1 and service.stops[0]["console"] == "primary"
+    # One audit event, for the call that stopped the run; ids only.
+    assert [action for action, _ in recorded] == ["console_run.stopped_by_user"]
+    detail = recorded[0][1]["detail"]
+    assert recorded[0][1]["actor"] == "alice"
+    assert {key: detail[key] for key in ("node_id", "console", "run_id", "run_user", "phase", "turn_cancelled")} == {
+        "node_id": 1, "console": "primary", "run_id": "r" * 8, "run_user": "alice", "phase": "run",
+        "turn_cancelled": False,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason,status", [("no_active_run", 404), ("not_your_run", 403)])
+async def test_stop_refusals_are_envelopes(api, service, session, reason, status):
+    session(ALICE)
+    service.error = lcc.ConsoleCommandError(reason)
+
+    response = await api.post(STOP_URL)
+
+    assert response.status_code == status
+    assert response.json() == {"code": status, "status": "fail", "reason": reason, "message": lcc._MESSAGES[reason]}
+
+
+@pytest.mark.asyncio
+async def test_stop_needs_a_signed_in_session_with_access_to_the_lab(api, service, session, granted):
+    unauthenticated = await api.post(STOP_URL)
+    assert unauthenticated.status_code == 401
+
+    token = await api.post(STOP_URL, headers=granted("console:config", "labs:write", "nodes:run"))
+    assert token.status_code == 403, token.text
+
+    session(account("mallory", "user", "/elsewhere"))
+    outsider = await api.post(STOP_URL)
+    assert outsider.status_code == 403, outsider.text
+
+    session(ALICE)
+    missing = await api.post(f"/api/labs/{EXISTING_FILE}/nodes/99/console/stop")
+    bad_console = await api.post(STOP_URL + "?console=aux")
+    assert missing.status_code == 404 and bad_console.status_code == 422
+    assert service.stops == []
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_the_assistant_turn_the_run_belongs_to(api, service, session, monkeypatch):
+    session(ALICE)
+    turn_task = asyncio.create_task(asyncio.sleep(30))
+    service.context.owner_task = service.context.turn_task = turn_task
+    cancelled = []
+
+    def cancel_turn(task):
+        cancelled.append(task)
+        task.cancel()
+        return task
+
+    monkeypatch.setattr(router.lab_assistant, "cancel_turn_running_in", cancel_turn)
+
+    response = await api.post(STOP_URL)
+
+    assert response.status_code == 200 and response.json()["data"]["turn_cancelled"] is True
+    assert cancelled == [turn_task] and turn_task.cancelled()
+
+
+def test_the_stop_route_is_session_only():
+    key = ("POST", "/api/labs/{lab_path:path}/nodes/{node_id}/console/stop")
+    assert key in api_tokens.REST_SESSION_ONLY_ROUTES and key not in api_tokens.REST_PAT_ROUTES
+    assert api_tokens.is_session_only(*key)
+
+
 def test_the_assistant_reads_console_text_only_through_its_own_tools():
     node = "/api/labs/{lab_path:path}/nodes/{node_id}"
     for template in ("console/screen", "console/profile", "console-login"):
@@ -782,6 +890,79 @@ async def test_the_tool_runs_show_and_ping_on_a_fake_vyos_through_the_whole_stac
     assert refused["isError"] and content(refused)["code"] == 403
     assert "configure" not in env.fake.submitted
     assert set(env.fake.secrets) == {"vyos"}
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_stop_on_the_console_ends_a_turns_tool_run_and_the_turn(make_env, monkeypatch):  # noqa: F811
+    env = await make_env(FakeVyos(banner=True), template="vyos", node_type="qemu")
+    env.fake.pause["show vrrp"] = 30
+    monkeypatch.setattr(router, "get_console_command_service", lambda: env.service)
+    monkeypatch.setattr(router.audit_service, "record", _drop)
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: None)
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: ADMIN)
+    monkeypatch.setattr("app.routers.labs.LabService.get_lab_by_filename", _owned_by_admin)
+    who = SimpleNamespace(user=ADMIN, id="test-credential", scopes={"console:config"}, lab_prefix=None, permits_lab=lambda path: True)
+    turn = Turn("turn", ADMIN, "conversation", "test-lab.json", None, 0)
+    conversation = Conversation("conversation", ADMIN.username, "test-lab.json", 0, 0, active_turn_id=turn.id)
+    child = None
+
+    async def execute_turn(*_args):
+        nonlocal child
+        child = asyncio.create_task(
+            use_tool(who, "run_console_command", {"lab": "/test-lab.json", "node_id": NODE_ID, "command": "show vrrp"})
+        )
+        # Autonomous plan execution can outlive the turn's task.
+        await asyncio.shield(child)
+        pytest.fail("The stopped turn continued after its console command")
+
+    monkeypatch.setattr(router.lab_assistant, "_execute_turn", execute_turn)
+    monkeypatch.setitem(router.lab_assistant._turns, turn.id, turn)
+    turn_task = turn.task = asyncio.create_task(router.lab_assistant._run_turn(turn, conversation, "Run a command"))
+    assert await until(lambda: "show vrrp" in env.fake.submitted)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
+        response = await http.post(f"/api/labs/test-lab.json/nodes/{NODE_ID}/console/stop")
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["stopped"] is True and data["turn_cancelled"] is True and data["run_id"]
+    with pytest.raises(asyncio.CancelledError):
+        await turn_task
+    assert turn.status == "cancelled" and conversation.active_turn_id is None
+    assert content(await child)["status"] == "cancelled"
+    await env.settled()
+    # The command was interrupted and paging restored, as Stop in the panel does.
+    assert env.fake.aborts == 1 and env.fake.submitted[-1] == "set terminal length 24"
+    runs = env.runner.list_runs(lab_file=env.lab_file, lab_id=LAB_ID)
+    assert [(run["status"], run["unresolved_settings"]) for run in runs] == [("cancelled", [])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopper", [OTHER, ADMIN], ids=["owner", "admin"])
+async def test_stop_route_authorizes_the_live_run_owner_and_admin(make_env, monkeypatch, session, stopper):
+    env = await make_env(FakeVyos(banner=True), template="vyos", node_type="qemu")
+    env.fake.pause["show vrrp"] = 30
+    monkeypatch.setattr(router, "get_console_command_service", lambda: env.service)
+    monkeypatch.setattr(router.audit_service, "record", _drop)
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: None)
+    run = asyncio.create_task(env.run(["show vrrp"], user=OTHER))
+    assert await until(lambda: "show vrrp" in env.fake.submitted)
+    url = f"/api/labs/test-lab.json/nodes/{NODE_ID}/console/stop"
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
+        session(ALICE.model_copy(update={"folder": "/"}))
+        assert fail(await http.post(url), 403)["reason"] == "not_your_run"
+        assert env.fake.aborts == 0 and not run.done()
+        session(stopper)
+        response = await http.post(url)
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["stopped"]
+        result = await run
+        assert (result.status, result.run_id) == ("cancelled", response.json()["data"]["run_id"])
+        assert fail(await http.post(url), 404)["reason"] == "no_active_run"
+
+    assert env.fake.aborts == 1 and env.fake.submitted[-1] == "set terminal length 24"
     await env.settled()
 
 

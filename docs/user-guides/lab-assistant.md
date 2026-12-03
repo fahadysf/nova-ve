@@ -170,7 +170,9 @@ Secret-looking values, such as a password or key in a configuration, are redacte
 
 The assistant uses your open console on that node, so you can watch it work. While it holds the console:
 
-- a banner on the console tab reads **The assistant is running a command on this console. Keys you type are ignored until it finishes.** Your keystrokes are dropped, not held for later, so they do not reach the device and are not typed when the run ends. The banner goes away when it finishes. A running snippet shows **A snippet is running on this console. Keys you type are ignored until it finishes.**
+- The banner reads **AI agent is controlling this console. Your keys are ignored until it finishes or you stop it.** An amber ring surrounds the terminal and the dot pulses unless you prefer reduced motion. The relay drops keystrokes while the agent holds the console. When the banner disappears, the relay forwards new keystrokes.
+- Choose **Stop assistant** to cancel the run and its assistant request. The button shows **Stopping…** while the assistant interrupts the command, restores console settings, and releases the console. The run owner and administrators can stop it. If the request fails, the banner shows the reason.
+- A snippet shows **A snippet is running on this console. Keys you type are ignored until it finishes.** Cancel a snippet from its run panel.
 - it uses your console only as it stands at the privileged prompt (for example `R1#`) and types nothing to get there. If you are typing, the run is refused as `user_typing`; in configuration mode or at a line it does not recognize, as `user_busy`; at user EXEC (`R1>`), a sign-in prompt or a setup dialog, as `privilege_required`. Clear the line, leave configuration mode or enter `enable` yourself, and ask again, or close the console so the assistant can sign in on a hidden session.
 - after its commands it sets the console's page length back to the default (for example `terminal length 24`), even if you had set another length.
 - only one console run of yours is active at a time. A second request while one is running is refused as `run_in_progress`.
