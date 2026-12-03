@@ -3,7 +3,7 @@
 
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import { ChevronDown, ChevronUp, Download, RefreshCw, Trash2, X } from 'lucide-svelte';
+  import { ChevronDown, ChevronUp, Download, MessageCircleQuestion, RefreshCw, Trash2, X } from 'lucide-svelte';
   import { apiGetData, apiRequest } from '$lib/api';
   import RecordingPlayback from './RecordingPlayback.svelte';
   import { buildSegments, findMatches, formatDuration, formatSize } from '$lib/services/recordingSearch';
@@ -13,6 +13,8 @@
   export let nodeId: number | null = null;
   export let nodeName: string | undefined = undefined;
   export let onClose: () => void;
+  /** "Summarize with the assistant" (#564): shown when given. The assistant checks the viewer's access itself. */
+  export let onSummarize: ((recording: { id: string; title: string }) => void) | null = null;
 
   interface Recording {
     id: string;
@@ -336,6 +338,15 @@
               <a href={`${selectedUrl}/log`} class={buttonClass} title="Download raw console log" data-testid="download-log">
                 <Download class="h-3 w-3" aria-hidden="true" /> Raw log
               </a>
+            {/if}
+            {#if onSummarize}
+              <button type="button" class={buttonClass}
+                disabled={!selected.log_size}
+                title={selected.log_size ? 'Open the assistant with this recording attached' : 'This recording has no text to summarize'}
+                data-testid="summarize-recording"
+                on:click={() => selected && onSummarize?.({ id: selected.id, title: selected.title })}>
+                <MessageCircleQuestion class="h-3 w-3" aria-hidden="true" /> Summarize with the assistant
+              </button>
             {/if}
             <button type="button"
               class="inline-flex items-center gap-1.5 rounded-md border border-red-500/40 px-2 py-1 text-xs text-red-200 hover:bg-red-500/15 disabled:opacity-40"

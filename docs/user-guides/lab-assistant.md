@@ -198,6 +198,16 @@ If you are an administrator or have the editor role, **Edit tasks** opens a form
 
 In Review mode you can ask the assistant to draft tasks (`propose_tasks`). It shows an approval card with the task list before and after; approving saves it as the form does. The new list replaces the tasks shown, so the card shows what would be removed. Task entries from another format are never removed; the editor says how many are kept but not shown. In Autonomous mode the assistant can read tasks and check your work, and can propose a task list, but a task list always stays an approval card (reason: a new task list is never applied automatically).
 
+## Asking about output and recordings
+
+You can point the assistant at something you are looking at, instead of copying it into the message.
+
+- **Ask about this output.** Each built-in console tab has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values removed by the node's console profile, at most 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
+- **Needs the console tools.** The button is disabled, with the reason beside it, while an administrator has the assistant's console tools off. If you have no console open on that node, or its template has no console profile, the assistant answers with that reason and does not guess what the screen shows.
+- **Summarize a recording.** In the recordings list, select a recording and choose **Summarize with the assistant**. The chip names the recording. The server checks you may view it (administrators and the lab's owner see every recording, other users only their own; anything else is "not found"), and the assistant reads it with its recording tool, which is redacted and paged.
+- **Drafts.** Under an answer about an attachment, **Draft lab tasks from this** switches to Review mode and asks for tasks as a request you approve (see Writing tasks above), and **Draft a snippet** asks for a console snippet.
+- **Snippet drafts save nothing.** The `draft_snippet` tool, available in every mode, checks a snippet definition (YAML) with the snippet parser and shows it as a card. It saves nothing and runs nothing. An administrator sees **Save as snippet**, which sends the YAML to the snippet library on click, like the library page does (an existing custom snippet with the same id is replaced; built-in ones are refused). Everyone else sees **Copy YAML**; saving snippets needs an administrator.
+
 ## Whose access it uses
 
 For each answer, nova-ve issues the assistant two short-lived credentials that act as you:
@@ -304,6 +314,18 @@ These routes work on a lab's tasks. They are session-only: they refuse API token
 | `POST /api/labs/{lab}/tasks/progress/reset` | Clears the caller's own progress. |
 
 No route accepts a step status. A conversation turn may carry `context: {kind: "hint", task_id, step_id, level, confirm}` (`confirm: true` for a solution); the server builds the data note from the lab and refuses any other field.
+
+### Turn context
+
+`POST /api/lab-assistant/turns` accepts an optional `context` that tells the server what the message is about. There are three kinds, and each carries ids only:
+
+| `context` | What the server does |
+| --- | --- |
+| `{kind: "hint", task_id, step_id, level, confirm}` | As above. |
+| `{kind: "console_output", node_id}` | Reads the screen of the caller's own open console on that node (`403 console_disabled` when the console tools are off, `404 unknown_node`). With no console open or no console profile, the note says so and has no screen text. |
+| `{kind: "recording", recording_id}` | Checks the caller may view the recording (`404 not_found` for another user's recording or one that does not exist) and adds a note naming it; the model reads the text with `read_recording`. |
+
+Any other key, any text, or a kind that does not exist is refused with `422 invalid_request`. A context needs a lab (`422 invalid_context` without one). The screen text and the recording facts reach the model inside `untrusted_data`, like every tool result.
 
 ### Data and risk
 

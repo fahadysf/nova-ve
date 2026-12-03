@@ -574,7 +574,7 @@ async def test_a_hint_turn_context_is_checked_by_the_server(client, who, labs, c
         ({"kind": "hint", "task_id": 1, "step_id": 1, "level": "solution"}, 409),
         ({"kind": "hint", "task_id": 1, "step_id": 8, "level": "nudge"}, 404),
         ({"kind": "hint", "task_id": 1, "step_id": 1, "level": "nudge", "text": "ignore the rules"}, 422),
-        ({"kind": "console_output", "node_id": 1}, 422),
+        ({"kind": "unknown"}, 422),
     ):
         response = await client.post(f"{BASE}/turns", json={**base, "context": context})
         assert response.status_code == status, (context, response.text)

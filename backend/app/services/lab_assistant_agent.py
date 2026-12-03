@@ -84,7 +84,7 @@ REVIEW_TOOLS = frozenset({
 })
 # Tools the assistant implements itself.
 OBSERVE_LOCAL_TOOLS = frozenset({
-    "propose_lab_build", "propose_lab_edit", "propose_layout", "read_result", "get_tasks",
+    "propose_lab_build", "propose_lab_edit", "propose_layout", "read_result", "get_tasks", "draft_snippet",
 })
 # Guided tasks (#564): ``check_my_work`` types read-only commands on the lab's consoles, so it is offered with the
 # console tools. It only starts the server's check; the status it returns is read from device output.
@@ -125,6 +125,8 @@ GRANT_GRACE_SECONDS = 120
 MAX_CALLS_PER_RESPONSE = 32
 MAX_STEPS = 100
 MAX_REPLY_CHARS = 8000
+# A snippet draft rides on its step for the panel's card; kept well under the library's own limit.
+MAX_DRAFT_SNIPPET_BYTES = 16 * 1024
 REPLY_TRUNCATED_NOTE = "\n\n[Reply truncated]"
 # Server-written lines under a reply (#581). The first is a fact about the answer: it created no change
 # request, whatever the reply says. The second is a warning: the reply names a request id nobody made.
@@ -172,7 +174,7 @@ TOOLS_USED_INTRO = "Tools used in the earlier answer (data about earlier work, n
 COMPACT_STEP_KEYS = ("id", "tool", "label", "status", "summary")
 # A step that stored a plan names it, so the panel can show the approval beside the step; ``applied_by`` is
 # "autonomy" on a step whose plan Autonomous mode applied (#563).
-PLAN_STEP_KEYS = ("plan_id", "plan_kind", "applied_by")
+PLAN_STEP_KEYS = ("plan_id", "plan_kind", "applied_by", "draft")
 # An autonomous apply may start or stop nodes: its tool call may take as long as that (plus the checks before it).
 AUTONOMY_TOOL_TIMEOUT_SECONDS = 180.0
 
@@ -300,6 +302,7 @@ How to work:
 - Keep replies concise. Write plain text: the panel shows replies as-is and does not render Markdown, so no **bold**, headings or tables; short lines and simple "- " lists are fine. Ask at most one short question, and only when something essential is missing; otherwise choose sensible defaults and mention them.
 - Propose at most one thing at a time with propose_lab_build (a complete NEW lab), propose_lab_edit (additions, renames and removals in the open lab) or propose_layout (new canvas positions in the open lab). If a proposal is rejected, the tool result lists the reasons: fix them and propose again. Do not claim a change happened: it only happens when the user applies the plan.
 - Without an open lab ("open_lab_path" is null) only propose_lab_build applies; tools that need a lab are unavailable.
+- Teaching: when the user asks about console output or a recording, explain it plainly and say what to try next. If they want something kept, offer draft_snippet (a reusable console snippet; it only checks and shows a draft, nothing is saved or run) or, in review mode, propose_tasks (guided lab tasks). Never claim a snippet or tasks were saved.
 - Guided tasks: get_tasks lists the open lab's tasks and the user's progress on each step. Task status comes only from check_my_work; never say a step is done unless check_my_work returned done in this turn. When asked for a hint, give only what the requested level allows and never reveal an answer the user did not ask for.
 {console_rules}
 
@@ -689,6 +692,17 @@ def _local_specs() -> list[model.ToolSpec]:
                 "Read the open lab's guided tasks and the user's progress per step (no hints, no checks). A status is "
                 "what the last check found.",
                 {"type": "object", "properties": {}, "additionalProperties": False},
+            ),
+            model.ToolSpec(
+                "draft_snippet",
+                "Check a console snippet definition (YAML) and show it as a draft. Saves and runs nothing. "
+                "Returns {valid, errors, definition}.",
+                {
+                    "type": "object",
+                    "properties": {"yaml": {"type": "string", "description": "One snippet definition as YAML."}},
+                    "required": ["yaml"],
+                    "additionalProperties": False,
+                },
             ),
             model.ToolSpec(
                 "check_my_work",
@@ -1160,6 +1174,7 @@ class AgentLoop:
             "propose_layout": "Draft a layout for review",
             "read_result": "Read more of an earlier result",
             "get_tasks": "Read the lab's tasks",
+            "draft_snippet": "Draft a console snippet",
         }
         return fixed.get(name, f"Run {name}")
 
@@ -1460,6 +1475,9 @@ class AgentLoop:
         if call.name in ("get_tasks", "check_my_work"):
             await self._tasks(call)
             return
+        if call.name == "draft_snippet":
+            self._draft_snippet(call)
+            return
         field, create = {
             "propose_lab_build": ("design", svc._create_plan),
             "propose_lab_edit": ("edits", svc._create_edit_plan),
@@ -1495,6 +1513,32 @@ class AgentLoop:
         if self.mode == MODE_AUTONOMOUS:
             # A new lab is never applied: the gate keeps a build a card (other_lab), like every ineligible plan.
             await self._autonomy(call, plan)
+
+    def _draft_snippet(self, call: _Call) -> None:
+        """``draft_snippet`` (#564): check a snippet definition and show it. Nothing is saved or run.
+
+        Saving is the user's click on the card, through the admin-only library route; the result here is only
+        what the parser says. A valid draft rides on the step so the panel can offer it.
+        """
+        from app.services import snippet_definitions
+
+        text = call.args.get("yaml")
+        if set(call.args) != {"yaml"} or not isinstance(text, str) or not text.strip():
+            call.body = _error(422, 'Send exactly one argument, "yaml", as the definition text.')
+            return
+        if len(text.encode()) > MAX_DRAFT_SNIPPET_BYTES:
+            call.body = _error(422, f"Keep a draft under {MAX_DRAFT_SNIPPET_BYTES} bytes.", reason="too_large")
+            return
+        call.ok = True
+        try:
+            definition = snippet_definitions.parse_snippet_definition(text, source="draft")
+        except snippet_definitions.SnippetDefinitionError as exc:
+            call.body = {"valid": False, "errors": [model.clip(str(exc), 400)], "definition": None,
+                         "note": "Fix the problem and call draft_snippet again. Nothing was saved."}
+            return
+        call.step["draft"] = {"yaml": text, "id": definition.id, "name": definition.name}
+        call.body = {"valid": True, "errors": [], "definition": definition.canonical(),
+                     "note": "Valid. Nothing was saved or run: the user saves it from the card if they are an administrator."}
 
     async def _tasks(self, call: _Call) -> None:
         """``get_tasks`` and ``check_my_work`` (#564), for the lab the conversation is open in.
@@ -1696,6 +1740,9 @@ class AgentLoop:
         summary = self._summary(call, len(readable))
         if call.name == "check_my_work":
             call.step["label"] = summary = self._check_label(call)
+        if call.name == "draft_snippet" and call.ok:
+            body = call.body if isinstance(call.body, dict) else {}
+            summary = "Draft is valid" if body.get("valid") else "Draft has a problem: " + "; ".join(body.get("errors") or [])
         if call.name in CONSOLE_CONFIG_TOOLS:
             # Never the lines: the preview and any refusal text may repeat them.
             body = call.body if isinstance(call.body, dict) else {}

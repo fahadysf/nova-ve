@@ -39,8 +39,17 @@
   // #438: the opt-in lab assistant and its canvas preview.
   import LabAssistant from '$lib/components/labs/LabAssistant.svelte';
   import LabAssistantOverlay from '$lib/components/labs/LabAssistantOverlay.svelte';
-  import { loadLabAssistantStatus, type AssistantPlan, type AssistantStatus } from '$lib/services/labAssistant';
+  import {
+    ASK_OUTPUT_TEXT,
+    SUMMARIZE_RECORDING_TEXT,
+    askOutputBlockedReason,
+    loadLabAssistantStatus,
+    type AssistantPlan,
+    type AssistantRequest,
+    type AssistantStatus
+  } from '$lib/services/labAssistant';
   import RecordingsPanel from '$lib/components/canvas/RecordingsPanel.svelte';
+  import AskAssistantButton from '$lib/components/canvas/AskAssistantButton.svelte';
   import RecordButton from '$lib/components/canvas/RecordButton.svelte';
   import SnippetRunButton from '$lib/components/canvas/SnippetRunButton.svelte';
   import SnippetRunner from '$lib/components/canvas/SnippetRunner.svelte';
@@ -180,6 +189,9 @@
   // #438: the lab assistant stays hidden until the server reports it enabled.
   let assistantStatus: AssistantStatus | null = null;
   let assistantOpen = false;
+  // "Ask about this output" and "Summarize this recording" open the assistant with an attachment (#564).
+  let assistantRequest: AssistantRequest | null = null;
+  let assistantRequestSeq = 0;
   let assistantPlan: AssistantPlan | null = null;
   let assistantOverlay: LabAssistantOverlay | null = null;
 
@@ -722,6 +734,21 @@
     if (!consoleWorkspace || consoleWorkspace.activeTabId == null) return null;
     const activeTabId = consoleWorkspace.activeTabId;
     return consoleWorkspace.tabs.find((tab) => tab.id === activeTabId) ?? null;
+  }
+
+  function askAssistant(attachment: AssistantRequest['attachment'], text: string) {
+    assistantRequestSeq += 1;
+    assistantRequest = { id: assistantRequestSeq, text, attachment };
+    assistantOpen = true;
+  }
+
+  function askAboutOutput(tab: ConsoleTab) {
+    askAssistant({ kind: 'console_output', node_id: tab.nodeId, label: `Console: ${tab.nodeName}` }, ASK_OUTPUT_TEXT);
+  }
+
+  function summarizeRecording(recording: { id: string; title: string }) {
+    recordingsTarget = null;
+    askAssistant({ kind: 'recording', recording_id: recording.id, label: `Recording: ${recording.title}` }, SUMMARIZE_RECORDING_TEXT);
   }
 
   function isRecordedTab(tab: ConsoleTab): boolean {
@@ -1743,6 +1770,7 @@
                 goto(`/labs${result.build.lab.path}`);
               }}
               onShowPlan={() => void assistantOverlay?.focus()}
+              request={assistantRequest}
             />
           {/key}
         </aside>
@@ -1833,6 +1861,13 @@
                     nodeName={activeConsoleTabState.nodeName}
                     onRun={() => activeConsoleTabState && openSnippetRunner(activeConsoleTabState)}
                   />
+                  {#if assistantStatus?.enabled}
+                    <AskAssistantButton
+                      nodeName={activeConsoleTabState.nodeName}
+                      blockedReason={askOutputBlockedReason(assistantStatus)}
+                      onAsk={() => activeConsoleTabState && askAboutOutput(activeConsoleTabState)}
+                    />
+                  {/if}
                 {/if}
                 {#if activeConsoleTabState}
                   {@const tab = activeConsoleTabState}
@@ -2037,6 +2072,13 @@
                       onToggle={() => toggleRecording(tab)}
                     />
                     <SnippetRunButton nodeName={tab.nodeName} onRun={() => openSnippetRunner(tab)} />
+                    {#if assistantStatus?.enabled}
+                      <AskAssistantButton
+                        nodeName={tab.nodeName}
+                        blockedReason={askOutputBlockedReason(assistantStatus)}
+                        onAsk={() => askAboutOutput(tab)}
+                      />
+                    {/if}
                   {/if}
                   <button
                     type="button"
@@ -2099,6 +2141,7 @@
     labName={$labState.meta?.name || labId}
     {...recordingsTarget}
     onClose={() => (recordingsTarget = null)}
+    onSummarize={assistantStatus?.enabled && !isLabIndexRoute ? summarizeRecording : null}
   />
 {/if}
 

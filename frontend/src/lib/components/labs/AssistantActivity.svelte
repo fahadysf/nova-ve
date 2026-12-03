@@ -27,6 +27,8 @@
     type AssistantStep
   } from '$lib/services/labAssistant';
   import AssistantApprovalCard from './AssistantApprovalCard.svelte';
+  import SnippetDraftCard from './SnippetDraftCard.svelte';
+  import { authStore } from '$lib/stores/session';
 
   export let steps: AssistantStep[] = [];
   /** The plans of this conversation by id: a step that requested one shows its approval card. */
@@ -155,6 +157,11 @@
             {#if !detail.args && !detail.result_preview}
               <p class="text-[10px] text-gray-400">No further details.</p>
             {/if}
+          </div>
+        {/if}
+        {#if step.draft}
+          <div class="ml-5 pb-1">
+            <SnippetDraftCard draft={step.draft} isAdmin={$authStore.user?.role === 'admin'} />
           </div>
         {/if}
         {#if step.plan_id}
