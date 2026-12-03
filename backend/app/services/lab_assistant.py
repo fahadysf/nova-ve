@@ -496,7 +496,8 @@ def _plan_note(message: Message, limit: int | None = None) -> str | None:
         candidate = [note, *kept]
         omitted = len(message.outcomes) - len(candidate)
         shown = ([f"{omitted} earlier plan update(s) left out"] if omitted else []) + candidate
-        if len(json.dumps({"untrusted_data": {"plan_updates": shown}}, ensure_ascii=False)) > budget:
+        block = json.dumps({"untrusted_data": {"plan_updates": shown}}, ensure_ascii=False)
+        if len(model.escape_separators(block)) > budget:
             break
         kept = candidate
     omitted = len(message.outcomes) - len(kept)

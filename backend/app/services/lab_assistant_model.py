@@ -272,6 +272,15 @@ def estimate_tokens(text: str) -> int:
 
 # The fixed line between the server's data notes and the user's own text in a user message (#609).
 USER_MESSAGE_MARKER = "The user's message:"
+# Line breaks that ``json.dumps(ensure_ascii=False)`` leaves as they are (it escapes every control character
+# below U+0020): escaped in a note, so lab or device text inside one can never start a line of its own and
+# forge the marker. The escapes are the JSON ones, so the note's block still decodes to the same text.
+_SEPARATORS = {0x85: "\\u0085", 0x2028: "\\u2028", 0x2029: "\\u2029"}
+
+
+def escape_separators(note: str) -> str:
+    """``note`` with the line breaks JSON leaves alone escaped (``_SEPARATORS``): every line of it stays the server's."""
+    return note.translate(_SEPARATORS)
 
 
 def with_data_notes(notes: list[str | None], text: str) -> str:
@@ -282,8 +291,12 @@ def with_data_notes(notes: list[str | None], text: str) -> str:
     start (#609). Without a note the text is sent as it is, with no marker. The user may type the marker string
     too: that changes nothing, because every note comes before the first marker and the prompt says that
     everything after the first marker is the user's message.
+
+    A note is a fixed server intro and a JSON block, so lab and device text in it sits inside JSON strings,
+    where ``json.dumps`` escapes ``\\n`` and the other control characters; the line breaks it leaves alone are
+    escaped here (``_SEPARATORS``). No line of a note can therefore be the marker line.
     """
-    present = [note for note in notes if note]
+    present = [escape_separators(note) for note in notes if note]
     if not present:
         return text
     return "\n\n".join(present) + "\n\n" + USER_MESSAGE_MARKER + "\n" + text
