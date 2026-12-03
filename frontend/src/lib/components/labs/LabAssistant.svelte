@@ -683,7 +683,8 @@
 
   /** The follow-up actions under an answer about an attachment: plain requests in the same conversation. */
   async function followUp(text: string, review: boolean) {
-    if (review) mode = 'review';
+    // Drafting tasks needs Review. A snippet draft is an observe tool: never the panel's current mode, which may be Autonomous.
+    mode = review ? 'review' : 'observe';
     draft = text;
     attachment = null;
     await tick();

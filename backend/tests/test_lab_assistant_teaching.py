@@ -348,3 +348,15 @@ async def test_draft_tasks_after_a_screen_turn_is_a_plain_review_turn_that_offer
     assert record_.mode == "review"
     assert "propose_tasks" in {spec["name"] if isinstance(spec, dict) else spec for spec in service.script.calls[-1]["tools"]}
     assert service._turns[first.json()["data"]["id"]].mode == "observe"
+
+
+async def test_a_recording_is_refused_when_the_model_is_known_not_to_take_tools(client, who, labs, console, make_service):
+    import time
+
+    seed(labs)
+    mine = record(labs, "r1-20261122T120000Z-aaaa1111-1", "alice")
+    service = make_service(say("x"))
+    provider = service._provider(get_settings())
+    service._tools_unsupported[(provider.url, provider.model)] = time.monotonic() + 600
+    response = await start(client, {"kind": "recording", "recording_id": mine}, status=409)
+    assert response.json()["reason"] == "tools_unsupported" and service.script.calls == []

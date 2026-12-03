@@ -27,7 +27,7 @@ import {
   type AssistantEventHandlers,
   type AssistantRequest
 } from '$lib/services/labAssistant';
-import { LAB, status, turn } from './labAssistantFixtures';
+import { CONVERSATION_ID, LAB, status, turn } from './labAssistantFixtures';
 
 const loadLabAssistantStatus = vi.fn();
 const startAssistantTurn = vi.fn();
@@ -192,14 +192,19 @@ describe('after an answer about an attachment', () => {
     const body = startAssistantTurn.mock.calls[1][0];
     expect(body.mode).toBe('review');
     expect('context' in body).toBe(false);
-    expect(body.conversation_id).toBe(startAssistantTurn.mock.calls[0][0].conversation_id ?? body.conversation_id);
+    // The same conversation the summary turn started: the answer is read from there, not re-attached.
+    expect(startAssistantTurn.mock.calls[0][0].conversation_id).toBeNull();
+    expect(body.conversation_id).toBe(CONVERSATION_ID);
   });
 
-  it('offers to draft a snippet without changing the mode', async () => {
+  it('drafts a snippet in observe mode, whatever mode the panel is in', async () => {
     await answered();
+    await fireEvent.click(screen.getByRole('button', { name: 'Review' }));
     await fireEvent.click(await screen.findByTestId('assistant-draft-snippet'));
     await waitFor(() => expect(startAssistantTurn).toHaveBeenCalledTimes(2));
-    expect(startAssistantTurn.mock.calls[1][0]).toMatchObject({ message: 'Draft a console snippet from this.', mode: 'observe' });
+    const body = startAssistantTurn.mock.calls[1][0];
+    expect(body).toMatchObject({ message: 'Draft a console snippet from this.', mode: 'observe' });
+    expect('context' in body).toBe(false);
   });
 
   it('offers drafting tasks only to a user who may write them', async () => {

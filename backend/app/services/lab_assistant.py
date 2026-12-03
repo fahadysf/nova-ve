@@ -1753,6 +1753,12 @@ class LabAssistantService:
         if scoped is None:
             raise AssistantRefusal(422, "invalid_context", "Summarizing a recording needs an open lab.")
         self._require_tools()
+        provider = self._provider(self._settings())
+        if provider is not None and self._tools_known_unsupported(provider):
+            # The model could not call read_recording, and the note says to: say so now instead.
+            raise AssistantRefusal(
+                409, "tools_unsupported", "This model does not accept tool calls, so it cannot read recordings.",
+            )
         recording_id = str(context["recording_id"])
         try:
             async with self._db() as session:
