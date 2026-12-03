@@ -287,19 +287,19 @@ Select **Stop** while the assistant is working. The answer ends, tool calls in f
 
 ## Models without tool calling
 
-The assistant answers in a single step from the lab summary when tools are off or the provider rejects the first request that includes tools. On a refusal, nova-ve checks with a separate request that includes a single tool. If that request is refused too and the answer without tools succeeds, nova-ve remembers the rejection for about an hour. The assistant panel shows this banner for the current settings.
+The assistant answers in a single step from the lab summary when tools are off or the provider rejects the first request that includes tools. On a refusal, nova-ve checks with a separate request that includes a single tool. If that separate request is refused too and the answer without tools succeeds, nova-ve remembers the rejection for about an hour. The assistant panel shows this banner for the current settings.
 
 > This provider rejected tool calls, so the assistant answers without tools and cannot inspect or change the lab right now. If you need tool calling, an administrator can choose a provider and model that support it in System → Settings → MCP & AI Lab Assistant.
 
-If the probe accepts tools and the answer without tools succeeds, the panel shows this notice for that answer. The next question tries tools again.
+If that separate request accepts tools and the answer without tools succeeds, the panel shows this notice for that answer. The next question tries tools again.
 
 > The assistant could not use tools for this answer and replied without them. If it keeps happening, start a new conversation.
 
-If the probe goes unanswered and the answer without tools succeeds, the panel shows this notice. The next question tries tools again.
+If that separate request goes unanswered and the answer without tools succeeds, the panel shows this notice. The next question tries tools again.
 
 > The assistant could not use tools for this answer and replied without them. Try again. If it keeps happening, check that your provider supports tool calling.
 
-The next question also tries tools again if the fallback failed, the remembered rejection expired, or an administrator saved or tested settings under **MCP & AI Lab Assistant**. The panel clears the confirmed banner as soon as it shows a tool step or the assistant status no longer reports the rejection.
+The next question also tries tools again if the fallback failed, the remembered rejection expired, or an administrator saved or tested settings under **MCP & AI Lab Assistant**. The panel clears the confirmed banner as soon as it shows a tool step, or when it next reads a status that no longer reports the rejection (when a question ends or the panel opens).
 
 A single-step answer can still propose builds, edits and layouts. It cannot look up logs, recordings or live state, so it may be less accurate on those. Choose a model that supports tool calls for troubleshooting questions.
 
