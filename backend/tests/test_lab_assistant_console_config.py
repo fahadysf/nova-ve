@@ -38,7 +38,7 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     use,
     who,
 )
-from tests.test_lab_assistant_review import plan_updates, rewrite, saved
+from tests.test_lab_assistant_review import plan_updates, rewrite, said, saved
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
 from tests.test_console_config import config_env, shipped_profiles  # noqa: F401 - fixtures
 from tests.test_lab_console_commands import ADMIN, cmd_env, make_env  # noqa: F401 - fixtures
@@ -409,7 +409,7 @@ async def test_a_failed_run_is_stored_and_the_outcome_note_is_fenced_with_each_l
         ("interface [redacted]", "ok"), ("description [redacted]", "error"), ("tacacs-server [redacted]", "error"),
     ]
     assert SECRET not in request_text
-    assert request_text.endswith("\n\nWhat happened?")
+    assert request_text.endswith(said("What happened?"))
 
 
 async def test_checking_again_rebinds_and_an_old_approval_is_refused(client, console, labs):
@@ -624,7 +624,7 @@ async def test_outcome_notes_are_bounded_and_never_crowd_out_the_users_words(cli
     message = service_module.Message(id="m", role="user", text="Please continue with the next step", at=0.0,
                                      outcomes=[{"plan": f"p{index}", "lines": "x" * 1400} for index in range(40)])
     told = service_module._told(message)
-    assert told.endswith("\n\nPlease continue with the next step")
+    assert told.endswith(said("Please continue with the next step"))
     block = json.loads(told.split("\n", 2)[1])["untrusted_data"]["plan_updates"]
     assert len(told) < service_module.PLAN_UPDATES_MAX_CHARS + 200
     assert block[0].endswith("earlier plan update(s) left out") and block[-1]["plan"] == "p39"
