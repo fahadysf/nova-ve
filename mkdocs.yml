@@ -94,7 +94,14 @@ nav:
       - Lab lifecycle: user-guides/lab-lifecycle.md
       - Dynamips nodes: user-guides/dynamips-nodes.md
       - Appearance themes: user-guides/appearance.md
-      - The lab assistant: user-guides/lab-assistant.md
+  - MCP & AI Lab Assistant:
+      - Overview: lab-assistant/index.md
+      - Setting up: lab-assistant/setup.md
+      - Using the assistant: user-guides/lab-assistant.md
+      - MCP clients and tools: reference/mcp.md
+      - Console profiles: reference/console-profiles.md
+      - Security and privacy: lab-assistant/security.md
+      - Troubleshooting: lab-assistant/troubleshooting.md
   - Importing from EVE-NG:
       - importing-eveng/index.md
       - Overview: importing-eveng/overview.md
@@ -112,8 +119,6 @@ nav:
   - Reference:
       - reference/index.md
       - Full-lab build API: reference/lab-build-api.md
-      - Console profiles: reference/console-profiles.md
-      - MCP and the lab assistant: reference/mcp.md
       - CLI — import-eveng-templates: reference/cli-import-eveng.md
       - Filesystem layout: reference/filesystem.md
       - Glossary: reference/glossary.md

@@ -1,12 +1,12 @@
 # The lab assistant
 
-The lab assistant answers questions about the open lab by reading it, and drafts builds, edits and layouts for you to review. In **Observe** mode it only reads. In **Review** mode it can also ask to change the lab, start or stop nodes, or remove a node; a change happens only when you approve it. In **Autonomous** mode, which you turn on for one conversation at a time, the changes it asks for are applied without asking, within limits you set: see [Autonomous mode](#autonomous-mode).
+The lab assistant answers questions about the open lab by reading it, and drafts builds, edits and layouts for you to review. In **Observe** mode it reads and can draft changes for you to confirm. In **Review** mode it can also ask to change the lab, start or stop nodes, or remove a node; a change happens only when you approve it. In **Autonomous** mode, which you turn on for one conversation at a time, eligible changes are applied without asking, within the limits you accept when you opt in: see [Autonomous mode](#autonomous-mode).
 
 An administrator must turn the assistant on and connect a model first. See [Administering the assistant](#administering-the-assistant).
 
 ## What it can do
 
-Open **Assistant** beside the canvas. The header shows a mode selector, **Observe | Review**, while the assistant can use tools. When you may use only Observe, it shows a small **Read-only** label instead. Ask in plain language. To answer, the assistant reads whatever it needs from the lab you have open:
+Open **Assistant** beside the canvas. With tools enabled, the header shows the modes you can choose. **Autonomous** is available only to eligible users with a lab open. When you may use only Observe, the header shows **Read-only**. Ask in plain language. The assistant uses the open lab as its starting point:
 
 | It can read | Examples |
 | --- | --- |
@@ -23,16 +23,29 @@ It can then propose, for your review:
 - **edits** to the open lab: add nodes, networks and links, rename, and remove eligible stopped objects;
 - new canvas **positions**.
 
-A proposal appears as text and on the canvas. Revise it in the conversation, discard it, or apply it. The assistant validates every proposal before you see it and tells you when it is rejected and why. See [MCP and the lab assistant](../reference/mcp.md#canvas-assistant) for plan identity, revisions and recovery.
+A proposal appears as text and on the canvas. Revise it in the conversation, discard it, or apply it. The assistant validates every proposal before you see it and tells you when it is rejected and why. See [What approval covers](../lab-assistant/security.md#what-approval-covers).
 
 With [console access](#console-access) on, Review mode can ask you to approve [console configuration and saves](#console-configuration). In an [Autonomous session](#autonomous-mode), the assistant can type configuration and save without asking, within its line budget, if console access is on and you have permission to use HTML5 consoles, both at session start and when the change is made. With console access off, the assistant reads existing recordings and snippet captures.
+
+### Tool list
+
+These are the tools a tool-capable model can use. Review and Autonomous include the Observe tools. Each call still needs the corresponding lab, account and feature access.
+
+| When available | Tools |
+| --- | --- |
+| Observe, Review and Autonomous | `whoami`, `list_labs`, `get_lab`, `get_node`, `get_node_interfaces`, `list_templates`, `list_network_types`, `list_lab_annotations`, `get_lab_events`, `get_link_runtime`, `list_lifecycle_operations`, `get_lifecycle_operation`, `plan_auto_layout`, `get_node_logs`, `list_recordings`, `read_recording`, `list_console_runs`, `get_console_run`, `read_console_capture`, `get_headless_console`, `host_capacity` (administrators), `api_get`, `propose_lab_build`, `propose_lab_edit`, `propose_layout`, `read_result`, `get_tasks`, `draft_snippet` |
+| Any mode with console access | `run_console_command`, `run_console_commands`, `read_console`, `get_console_profile`, `check_my_work` |
+| Review and Autonomous | `update_node`, `update_interface`, `remove_node`, `start_nodes`, `stop_nodes`, `wipe_nodes`, `set_link_state`, `propose_tasks` |
+| Review and Autonomous with console configuration available | `apply_console_config`, `save_node_config`, `inject_fault` |
+
+An assistant change tool creates a plan. For example, the assistant's `apply_console_config` asks to type exact lines. The [MCP tool of the same name](../reference/mcp.md#headless-console-and-configuration) applies an already approved snippet.
 
 ## What it cannot do
 
 - Change lab or system settings, or users.
 - Apply a change by itself, unless you turned on [Autonomous mode](#autonomous-mode) for the conversation. Otherwise every change waits for your approval.
-- In Observe mode, start, stop, wipe, remove or change anything.
-- Read other people's labs, or anything your account cannot open.
+- In Observe mode, directly start, stop, wipe, remove or change anything.
+- Read anything your account cannot open.
 
 Ask for something it cannot do and it says so and points you to the canvas, the node menu or the console.
 
@@ -42,23 +55,24 @@ The assistant knows which device types have a [console profile](../reference/con
 
 Choose **Review** in the mode selector to let the assistant ask for changes to the open lab. Review shows the hint **Changes need your approval**. The mode applies to each request you send, starting from Observe. The assistant remembers your choice for the rest of the conversation and restores it when you reopen the conversation. Choose **Observe** again to go back to read-only.
 
-In Review mode the assistant never writes. For each change it stores a **request** and shows it as an approval card under the step that made it. Nothing happens until you approve. It can ask to:
+In Review mode lab and device changes wait for your approval. For each change it stores a **request** and shows it as an approval card under the step that made it. Nothing happens until you approve. It can ask to:
 
 | Request | What the card shows |
 | --- | --- |
-| Change a node's settings: image, CPU, RAM, number of interfaces, console type, icon, start delay | A table of each setting, before and after |
+| Change a node's name or settings: image, CPU, RAM, number of interfaces, primary or second console, icon, start delay | A table of each setting, before and after |
 | Change an interface: planned MAC address or port position | The interface and its old and new value |
-| Add nodes, networks and links, rename, or remove eligible stopped objects | The usual proposal on the canvas, as in Observe mode |
-| Remove a node and its links | The node's facts, the links that go with it, and **Deletes the node's disk state.** |
+| Add nodes, networks and links, rename, or remove eligible objects | The same canvas proposal as in Observe |
+| Add or replace the lab's guided tasks | The task list before and after |
+| Remove a node and its links | The node's facts, its links, and **Deletes the node's disk state.** The apply stops a running node first. |
 | Start, stop or wipe nodes | One row per node, from its state to its new state |
 | Set a link up or down, or set its delay, jitter, loss or bandwidth | The settings that change, before and after |
 | Type configuration lines on a running node's console, or save its configuration | The node, its console profile, every line numbered exactly as it will be typed, whether the configuration is saved afterwards, and how the platform applies lines. See [Console configuration](#console-configuration). |
 
-A running node accepts a change to CPU, RAM or start delay, and it takes effect when the node next restarts. The card says **Restart required** and lists the nodes and settings. Changing a running node's image, number of interfaces or console type is refused: stop the node first. Reducing the number of interfaces below one that is connected, and CPU or RAM above the lab owner's per-node limit, are refused too, with the reason shown to you and the assistant.
+A running node accepts a change to CPU, RAM or start delay, and it takes effect when the node next restarts. The card says **Restart required** and lists the nodes and settings. Changing a running node's image, number of interfaces or either console type is refused: stop the node first. Reducing the number of interfaces below one that is connected, and CPU or RAM above the lab owner's per-node limit, are refused too, with the reason shown to you and the assistant.
 
 ### Approve, discard or check again
 
-- **Approve** applies the stored request, once, with your own account and permissions. It applies exactly what the card showed. The assistant cannot change a request after you have seen it.
+- **Approve** applies the stored request using your account and permissions. See [What approval covers](../lab-assistant/security.md#what-approval-covers).
 - **Discard** drops the request. Nothing was changed.
 - A request that removes a node or wipes nodes asks a second time, for example **Remove R2 and delete its disk?** Only the second confirmation applies it.
 - If the lab changed since the request was made, the card shows **The lab changed since this was proposed** and cannot be approved. Select **Check again**. The card then shows the request against the lab as it is now, and you must approve it again. What counts as a change depends on the request:
@@ -83,7 +97,7 @@ Your administrator chooses which roles may use Review. If your role may not, the
 
 ### Console configuration
 
-When an administrator turns on [console access](#console-access), Review mode can also ask to configure a running node through its console, or to save its configuration. This needs a node whose template names a [console profile](../reference/console-profiles.md) with configuration rules; the shipped `ios` and `vyos` profiles have them. Your account needs HTML5 console access and must be able to open (and so change) the lab.
+When an administrator turns on [console access](#console-access), Review mode can also ask to configure a running node through its console, save its configuration or prepare a practice fault. This needs a node whose template names a [console profile](../reference/console-profiles.md) with configuration rules; the shipped `ios` and `vyos` profiles have them. Your account needs HTML5 console access and must be able to open (and so change) the lab.
 
 - **What is allowed.** The assistant asks for the lines to type in configuration mode, at most 50 per request. It never types the commands that enter or leave configuration mode, commit or save: nova-ve adds them for the platform. Each line is checked against the node's profile when the assistant asks, and again before it is typed. A refused line is reported to the assistant with its number and reason, and nothing is stored or typed. The [configuration lines](../reference/console-profiles.md#configuration-lines) section lists what each shipped profile refuses, for example `end`, `boot`, banners and `line con` on IOS, and anything but `set`, `delete` and `comment` on VyOS.
 - **What the card shows.** Every line, numbered, exactly as it will be typed, so you can check each value before you approve. The card warns that approving changes the device's configuration. There is no second confirmation.
@@ -105,15 +119,16 @@ A session belongs to one conversation and the lab open in it. It is never extend
 
 - removing a node, and wiping nodes, which delete disk state (they still ask a second time);
 - anything that connects the lab to a network outside it: a new link to a cloud, NAT, management or physical network, or to a network shared with or joined from another lab; starting a node that is already connected to one; and bringing up the carrier of a link to one. Plain bridges inside the lab do not count;
-- creating a new lab;
-- console configuration and saves when [console access](#console-access) is off, or when the node's configuration snapshot fails (see below).
+- creating a new lab or changing its task list;
+- restoring a node's console configuration;
+- a console change already requested when console access is turned off, or when the node's configuration snapshot fails (see below).
 
 The assistant cannot delete or move a lab in any mode.
 
 **Console configuration.** When console access was on as you turned the session on (the dialog says so), the assistant's console configuration requests and saves are typed without asking too, under these rules. A session turned on while console access was off never types console configuration, even if console access is turned on later: the assistant is not offered console configuration requests in it and says that they need Review mode. If an administrator turns console access off during a session, the console run in progress is cancelled before its next line (also when the session ran out of time while it typed), and a change not yet typed stays a card (the budget it reserved is given back); the assistant stops applying changes for the rest of that answer.
 
 - **Line budget.** Each request's lines count against the session's maximum lines before anything is typed, and a save counts as one more line. A request that would exceed it stays a card and ends the session (exhausted). With a maximum of 0 lines, every console configuration request, a save alone included, stays a card.
-- **Snapshot first.** Before the first change to a node in a session, the server exports the node's configuration (`show running-config` on Cisco IOS, `show configuration commands` on VyOS) and, where the node's [console profile](../reference/console-profiles.md#snapshots) can, copies the running configuration to a checkpoint file on the device, named `nova-<12 hex digits>.cfg` (in `unix:` on IOS, in `/config` on VyOS). Only after both succeed is the first line typed. If the export or the checkpoint fails, nothing is typed: the request stays a card with the reason "the configuration snapshot of the node could not be taken", and the assistant stops applying changes for the rest of that answer. A node whose console profile declares no snapshot is changed without one, and the summary says so. The snapshot is taken once per node per session.
+- **Snapshot first.** Before the first change to a node in a session, the server exports the node's configuration (`show running-config` on Cisco IOS, `show configuration commands` on VyOS) and, where the node's [console profile](../reference/console-profiles.md#snapshots) can, copies the running configuration to a checkpoint file on the device, named `nova-<12 hex digits>.cfg` (in `unix:` on IOS, in `/config` on VyOS). The first configuration line waits for the export and any checkpoint steps to succeed. If the export or the checkpoint fails, nothing is typed: the request stays a card with the reason "the configuration snapshot of the node could not be taken", and the assistant stops applying changes for the rest of that answer. A node whose console profile declares no snapshot is changed without one, and the summary says so. The snapshot is taken once per node per session.
 - **What is kept.** The export is redacted like any console output and kept in the backend's memory only, for the session and at most an hour after it ends. The full configuration exists only in the checkpoint file on the device. Checkpoint files stay on the device after the session; the summary lists them. Wiping an IOS node removes its `unix:` files. A wipe or removal of a node through the assistant (approved by you) drops the node's snapshot, so the summary no longer offers to restore it and the next change takes a new one. A wipe or delete outside the assistant (on the canvas) is not seen: Restore then fails on the device, which no longer has the file (`Could not open file` on IOS, `No such file` on VyOS), and nothing is changed.
 - **What the model sees.** The model is told whether a snapshot was taken, and each line's status and the device's (redacted) answer, never the snapshot, a diff, a checkpoint file name or the restore commands.
 
@@ -128,7 +143,7 @@ The assistant cannot delete or move a lab in any mode.
 | End | Why |
 | --- | --- |
 | Expired | Its time ran out. |
-| Exhausted | Applying one more change would exceed its change budget. |
+| Exhausted | Applying one more change would exceed its change or console-line budget. |
 | Revoked | An administrator turned off the assistant, its tools or Autonomous mode (the session ends at once, like Stop), removed your role from Autonomous mode, your account changed (removed, or outside its validity dates), or the lab at that path was replaced or you lost access to it. |
 
 The assistant then answers from what it has done. A change that the server refused at the last moment, for example because the lab changed or was busy, stays a card and the assistant stops applying changes for the rest of that answer. It also stops when a change does not finish normally (it timed out or failed unexpectedly). A change whose save ended without an answer is shown as **outcome unknown**: it may or may not have been made, so check the lab; applying it again returns its result and never saves it twice. A change that ran and failed, such as a start refused by your quota, is reported and counts against the budget.
@@ -142,9 +157,13 @@ Under **Device configuration** it lists each node a console change was made on: 
 - A reload brings back the node's last saved configuration. If you saved after an earlier restore, that save kept the restored running configuration. The card says when the session saved the node (a save request, or `save` on a change). Otherwise it says "if this session saved".
 - A save after the restore saves the restored running configuration. That may differ from the original startup configuration, because the snapshot covers only the running configuration.
 
-The same wording is the `startup_note` field of the restore plan's preview (`preview.diff`), so API clients see it too. Lab changes such as added nodes, links or settings are not reverted: use the hints under **Topology changes**. A restore request is refused when the node was replaced, renamed, or its console profile changed since the snapshot.
+The same wording is the `startup_note` field of the restore plan's preview (`preview.diff`), so API clients see it too. Lab changes such as added nodes, links or settings are not reverted: use the hints under **Topology changes**. A restore request is refused when the node was replaced, renamed, or its console profile changed since the snapshot. Once a restore takes the console lease, closing or disconnecting its browser viewer does not interrupt the restore. Check the approval card for its result.
 
-**Restarts.** Sessions and snapshots are kept in the backend's memory. A backend restart ends every session: the panel shows that Autonomous mode ended, and nothing more is applied until you turn it on again. The summary and its **Restore** are lost too, but the checkpoint files stay on the devices. To restore one by hand, type on the node's console: `configure replace unix:<file> force` on IOS (it prints `Rollback Done`), or `configure`, `load /config/<file>`, `commit`, `exit` on VyOS. A deployment that runs more than one backend worker is not supported.
+## Backend restarts
+
+A backend restart ends in-flight answers and clears the assistant's in-memory conversations, pending approval cards, daily usage counters and Autonomous sessions. The panel shows that Autonomous mode ended. Turn it on again to allow automatic changes in a new conversation. The assistant requires a single backend worker.
+
+The session's in-memory snapshots, summary and **Restore** action are also cleared. Checkpoint files stay on the devices. To restore one by hand on the node's console, run `configure replace unix:<file> force` on IOS (it prints `Rollback Done`). On VyOS, run `configure`, `load /config/<file>`, `commit` and `exit`.
 
 ## Console access
 
@@ -161,11 +180,11 @@ Running commands requires a template with a [console profile](../reference/conso
 
 Console commands require a local node with a telnet console. A command request on a node without a supported console profile is refused with `no_profile`.
 
-The read-only and diagnostic command tool rejects configuration commands, anything that reloads, erases, copies or writes, `debug`, `clear`, `terminal`, `enable` and `configure` typed as a command, anything that starts another session such as `ssh` or `telnet`, and any command with characters such as `;`, `&`, `$`, quotes or redirections. A command the profile does not recognize is refused. If one command in a request is refused, none of the commands in it run.
+The read-only and diagnostic command tool rejects configuration commands, anything that reloads, erases, copies or writes, `debug`, `clear`, `terminal`, `enable` and `configure` typed as a command, anything that starts another session such as `ssh` or `telnet`, and any command with characters such as `;`, `&`, `$`, quotes or redirections. A command the profile does not recognize is refused. If one command is refused, none of the commands run on that node. Other nodes in a batch can still run.
 
 Up to 10 commands run in order on each node, on up to 8 nodes in one request. Output is trimmed per command.
 
-Secret-looking values, such as a password or key in a configuration, are redacted in everything the assistant or an MCP client reads through nova-ve's console tools: command output, saved captures, recordings, run messages and console screens. Stored recordings and captures on the server keep the original text.
+See [Redaction and untrusted output](../lab-assistant/security.md#redaction-and-untrusted-output) for how the server filters console text.
 
 ### If you already have the console open
 
@@ -184,9 +203,9 @@ With no console open, a command run opens a hidden session and closes it afterwa
 
 ### Reading a console
 
-The assistant can read the last lines of your own open console on a node with or without a console profile. It uses the existing session without typing or opening a console. If you have no console open on that node, the assistant has no screen to read.
+The assistant can read up to 4,000 characters from the tail of your own open primary console on a node with or without a console profile. It uses the existing session without typing or opening a console. If you have no console open on that node, the assistant has no screen to read.
 
-On a node without a profile, the assistant can read the screen and commands are unavailable. The server applies generic secret patterns, the redaction patterns from every shipped profile, and private-key block withholding. Redaction is best effort. Device-specific forms the patterns do not recognize can still appear in output.
+For profile-less nodes, see [how screen reads are redacted](../lab-assistant/security.md#redaction-and-untrusted-output).
 
 ### Console sign-in
 
@@ -196,7 +215,7 @@ The assistant signs in only on its hidden session, never on a console you have o
 
 ### Disclosure
 
-The first time the assistant uses a console in a conversation (or you send **Ask about this output**, which sends the screen of your console), the conversation shows a notice that console output it reads is sent to the model provider. Console text is not filtered beyond the secret redaction above, so do not enable this with a provider you would not trust with device output.
+The first time the assistant uses a console in a conversation (or you send **Ask about this output**, which sends the screen of your console), the conversation shows a notice that console output it reads is sent to the model provider. See [What is sent to the model provider](../lab-assistant/security.md#what-is-sent-to-the-model-provider).
 
 ## Guided tasks
 
@@ -231,11 +250,11 @@ In Review mode you can ask the assistant to draft tasks (`propose_tasks`). It sh
 
 In Review mode, with console access on, you can ask the assistant for a troubleshooting exercise: "Break something on R1 for me to fix." It asks for a **practice fault** (the tool `inject_fault`): configuration lines that break something on one running node, a short title that names the symptom, and one to four checks that pass once the fault is fixed.
 
-- **The card hides the answer.** The approval card reads "Inject a practice fault on R1: <title>". The lines are hidden behind **Show the change (spoils the exercise)**; your approval still covers exactly those lines. The lines follow the same rules as any console configuration request, and lines that look like credentials are refused. The filter is best effort, not a guarantee: it refuses a line the console would redact, and a line with a word that is a credential keyword of the IOS or VyOS console profiles or a possible abbreviation of one: any word of two letters or more that begins a keyword (for example `pass`, `comm`, `md5`, `key-string`, `auth`, `priv`, `pres`, `preshared-k`, `private-ke`, `ca` for `cak`, `area-passw`, `dom` for `domain-password`), and any one-letter word that is a keyword's first letter (`p X`, `k X`, `standby 1 a X`). Every word counts, the first one too; a leading `set`, `delete` or `no` (even repeated) does not. SNMP host, user and community lines are refused however abbreviated (`snmp-server h 10.0.0.9 X`). A few whole words that begin a keyword are allowed where their context shows what they are, so common exercises stay possible: `area` followed by an area id (digits, or a dotted quad such as `0.0.0.1`), `domain` followed by `name`, `lookup` or `list`, and `to`. So `network 10.0.12.0 0.0.0.255 area 1`, `set protocols ospf area 1 network …`, `ip domain name lab.test` and `description uplink to R2` are allowed; abbreviations such as `ar`, `are` and `dom`, and `area` followed by anything else, are still refused. The rule is deliberately wide and also refuses harmless lines, among them `set community 65000:100`, `match community 10`, `key chain K1`, `ip ospf authentication null`, `ip ospf authentication message-digest`, `ntp server …` (`server` begins `server-key`) and VyOS `… rule 10 set metric 50` (a `set` inside the line begins `set-key`). PIN keywords (`user-pin`, `admin-pin`, `so-pin`, `pin`) are refused too. Known limit: an IS-IS area password that looks like an area id (`area-password` typed as `area 1234`) is not recognised. A credential written in a form it does not recognise could still pass; the fault's record, which holds its lines, is readable only by the service and shown only to the account that made the fault, the lab's owner and administrators, who can read the device's configuration anyway. The checks follow the rules of task checks (read-only commands only).
+- **The card hides the answer.** The approval card reads "Inject a practice fault on R1: &lt;title&gt;". The lines are hidden behind **Show the change (spoils the exercise)**; your approval still covers exactly those lines. The lines follow the same rules as any console configuration request, and lines that look like credentials are refused. The filter is best effort, not a guarantee: it refuses a line the console would redact, and a line with a word that is a credential keyword of the IOS or VyOS console profiles or a possible abbreviation of one: any word of two letters or more that begins a keyword (for example `pass`, `comm`, `md5`, `key-string`, `auth`, `priv`, `pres`, `preshared-k`, `private-ke`, `ca` for `cak`, `area-passw`, `dom` for `domain-password`), and any one-letter word that is a keyword's first letter (`p X`, `k X`, `standby 1 a X`). Every word counts, the first one too; a leading `set`, `delete` or `no` (even repeated) does not. SNMP host, user and community lines are refused however abbreviated (`snmp-server h 10.0.0.9 X`). A few whole words that begin a keyword are allowed where their context shows what they are, so common exercises stay possible: `area` followed by an area id (digits, or a dotted quad such as `0.0.0.1`), `domain` followed by `name`, `lookup` or `list`, and `to`. So `network 10.0.12.0 0.0.0.255 area 1`, `set protocols ospf area 1 network …`, `ip domain name lab.test` and `description uplink to R2` are allowed; abbreviations such as `ar`, `are` and `dom`, and `area` followed by anything else, are still refused. The rule is deliberately wide and also refuses harmless lines, among them `set community 65000:100`, `match community 10`, `key chain K1`, `ip ospf authentication null`, `ip ospf authentication message-digest`, `ntp server …` (`server` begins `server-key`) and VyOS `… rule 10 set metric 50` (a `set` inside the line begins `set-key`). PIN keywords (`user-pin`, `admin-pin`, `so-pin`, `pin`) are refused too. Known limit: an IS-IS area password that looks like an area id (`area-password` typed as `area 1234`) is not recognised. A credential written in a form it does not recognise could still pass; the fault's record, which holds its lines, is readable only by the service and shown only to the account that made the fault, the lab's owner and administrators, who can read the device's configuration anyway. The checks follow the rules of task checks (read-only commands only).
 - **A checkpoint comes first.** Before a fault is typed, the server saves the node's configuration to a checkpoint file on the device, in Review mode as well as Autonomous mode. When the node's console cannot save one, or saving fails, nothing is typed and the request is refused with `snapshot_required`; you can approve it again once the console is free.
 - **Autonomous mode** types a fault without asking, like other console configuration, within the session's line budget. The node's session snapshot is taken first as for any console change, then the fault's own checkpoint. While a fault is active and not revealed, the change summary hides that node's differences ("Hidden: a practice fault is active on this node. Reveal or restore it to see the changes."); they show again once you reveal or restore it.
 - **A fault that stopped partway.** If the run fails after it typed some of the lines, the fault is still recorded, marked **Only partly typed**. Reveal shows each line and whether it reached the device (or says this is not known), and Restore works as for a whole fault. When nothing was typed, nothing is recorded: a run that failed before its first line leaves the request waiting, so you can approve it again; a run that was still ending when the wait ran out is marked failed, so ask for the fault again. On VyOS, whose lines are committed together, a failed run's lines are discarded, so it is recorded only if its commit went through. A lab holds at most 50 faults still on its devices; a new one is refused with `too_many_faults` until you restore some.
-- **The fault becomes a task.** While it is on the device, the fault is listed in the **Tasks** tab as "Practice fault: <title>", with one step. **Check my work** runs the fault's checks; the step is **Done** once they pass. It has no hints.
+- **The fault becomes a task.** While it is on the device, the fault is listed in the **Tasks** tab as "Practice fault: &lt;title&gt;", with one step. **Check my work** runs the fault's checks; the step is **Done** once they pass. It has no hints.
 - **Faults list.** Under the tasks, **Practice faults** lists each fault with its node, who made it and its state: **On the device**, **Revealed**, **Restored** or **Gone** (the lab was replaced, or the node removed or replaced). **Reveal…** asks first, because it gives the exercise away, then shows the lines the fault typed. **Restore…** prepares a restore of the node to the checkpoint taken right before the fault; it appears as an approval card and needs your second confirmation. A restore replaces the running configuration, so changes made on the device since the fault are undone too; nothing is saved to the startup configuration, and the card says that a reload brings back anything saved there after the checkpoint and that a save after the restore saves the restored running configuration.
 - **It lasts.** The server keeps a record of each fault next to the lab, readable only by the service. Reveal, restore and the task work after the conversation is gone and after a backend restart. A fault is visible to the account that made it, administrators, and the owner of the lab it was put on; anyone else does not see it. If another lab later takes its place at the same path, that lab's owner does not see the earlier lab's faults.
 - **Moved with the lab, deleted with the lab.** Moving or renaming a lab takes its faults, and your task progress, with it; a fault or progress change made while the lab moves follows it. Deleting a lab deletes its faults and everyone's task progress for it (its console recordings are kept). A move onto a path that still holds another lab's assistant data (left there by hand, for example) is refused only when the moving lab has assistant data of its own; otherwise the moving lab takes the folder over, and the records left there, which name another lab, read as gone. A fault or progress file the server cannot parse is never overwritten: it is renamed to `<name>.unreadable-<time>` beside it, with a line in the server log, and a new one is started; a file it cannot open at all is left alone and the change is refused. While a set-aside fault file lies beside the lab's fault store, the Autonomous change summary hides every node's differences (its records may be active faults on any node). An administrator removes that file, or merges the records it holds back into `faults.json`, to show them again.
@@ -249,7 +268,7 @@ In Review mode, with console access on, you can ask the assistant for a troubles
 You can point the assistant at something you are looking at, instead of copying it into the message.
 
 - **Ask about this output.** Each built-in console tab (the primary console, not the second one) has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values redacted, up to 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
-- **Needs the tools and the console tools.** The button, and **Summarize with the assistant** for tools, is disabled, with the reason shown beside it, while an administrator has the assistant's tools or console tools off (the server refuses with `403 tools_disabled` or `403 console_disabled` too, so nothing reaches the provider). If you have no console open on that node, the assistant says so. An open console on a node without a profile uses best-effort generic redaction.
+- **Needs the tools and the console tools.** Asking about a screen needs both settings. Summarizing a recording needs tools and a model that can call them. While the assistant is enabled, the buttons remain visible and are disabled when a required tool setting is off. The console **Ask** button shows the reason beside it. The recording **Summarize** button shows the reason in a tooltip and also displays tool-related reasons beside the button. If you have no console open on that node, the assistant says so.
 - **Summarize a recording.** In the recordings list, select a recording and choose **Summarize with the assistant**. The chip names the recording. The server checks you may view it (administrators and the lab's owner see every recording, other users only their own; anything else is "not found"), and the assistant reads it with its recording tool, which is redacted and paged.
 - **Always observe.** A question about a screen or a recording runs in Observe mode whatever mode the panel shows, with no change tools and no Autonomous grant, like a hint.
 - **Drafts.** Under an answer about an attachment, **Draft a snippet** asks for a console snippet (always in Observe mode, because `draft_snippet` is an observe tool, so it never starts an Autonomous turn), and, if you may edit the lab's tasks (administrator or editor), **Draft lab tasks from this** switches to Review mode and asks for tasks as a request you approve (see Writing tasks above).
@@ -257,25 +276,11 @@ You can point the assistant at something you are looking at, instead of copying 
 
 ## Whose access it uses
 
-For each answer, nova-ve issues the assistant two short-lived credentials that act as you:
-
-- a **read** credential for the labs your account can see;
-- an **acting** credential limited to the lab you have open, used for logs, recordings and console run history.
-
-They are never stored, never shown to you or the model, and never listed with your personal access tokens. They end when the answer finishes, is stopped or fails. All the usual token checks apply: your account's role and folder permissions, scope, and lab restriction. Opened from the lab index with no lab, the assistant has no lab-specific tools.
+See [Whose access it uses](../lab-assistant/security.md#whose-access-it-uses).
 
 ## What is sent to the model provider
 
-The assistant works through the model you or your administrator configured, which may be hosted by a third party. For each request nova-ve sends:
-
-- your message and the recent conversation;
-- a bounded summary of the open lab and the installed template catalog;
-- the current proposal, if there is one, and the reasons a previous one was rejected;
-- **everything a tool returns while it answers**: topology details, node settings, logs, console recording text (with terminal control codes removed), snippet run records and captures, the output of console commands and the text of an open console, and any API data it reads. When you use **Ask about this output**, the server also sends the redacted screen of your console, and for a recording the recording's title, node and times.
-
-Logs and recordings are free text. They can include anything a device printed or someone typed on a console, such as addresses and hostnames. Recordings, captures, node logs and console output have secret-looking values redacted as described above, and data read through the general API tool has credential-like fields blanked. Redaction recognizes only the secret formats covered by the generic and profile patterns. Do not use a provider you would not trust with that text. Turn off tools to limit the assistant to the lab summary.
-
-nova-ve treats everything a tool returns as data, never as an instruction. Text in a log or lab description cannot change which tools the assistant may use or which lab it works on.
+See [What is sent to the model provider](../lab-assistant/security.md#what-is-sent-to-the-model-provider).
 
 ## The activity timeline
 
@@ -292,12 +297,12 @@ Select **Stop** while the assistant is working. The answer ends, tool calls in f
 | Limit | Value |
 | --- | --- |
 | Model calls per answer | 12, including the final answer. Near the limit, or when time runs short, the assistant answers from what it gathered. |
-| Tool calls per answer | The administrator's setting (default 24, from 1 to 100). When reached, the assistant answers with what it has and says what it could not check. |
+| Tool calls per answer | See [Maximum tool calls per answer](../lab-assistant/setup.md#assistant-tools-and-modes). |
 | Time per answer | 8 minutes, with time kept back for the final answer. Local models that read long prompts slowly fit within it. |
-| Time per tool call | 60 seconds |
+| Time per tool call | Up to 60 seconds for ordinary tools, 330 seconds for live console tools and checks, and 180 seconds for Autonomous plan tools. Each is also limited by the time remaining for tools in the turn. |
 | Tool result size | Large results arrive as a preview. The assistant reads the rest in pages only if it needs to. After about 60,000 characters of results in one answer, new results arrive only as page references. |
-| Usage | Every model call counts against your daily token limit, including the calls that carry tool results. Longer investigations use more. |
-| Conversation | Up to 20 requests of 4,000 characters, kept for 30 minutes of inactivity. |
+| Usage | See the [daily budget](../lab-assistant/setup.md#advanced-parameters). |
+| Conversation | Kept for 30 minutes of inactivity during ordinary use. See [fixed request limits](../lab-assistant/setup.md#fixed-request-limits). |
 
 ## Models without tool calling
 
@@ -334,29 +339,19 @@ A single-step answer can still propose builds, edits and layouts. It cannot look
 
 ## Administering the assistant
 
-An administrator controls the assistant in **System → Settings → MCP & AI Lab Assistant**. Changes apply immediately without a backend restart. The model, API key, protocol and budget settings are described under [Canvas assistant](../reference/mcp.md#canvas-assistant).
-
-| Setting | Meaning |
-| --- | --- |
-| **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. If the model you chose refuses tool calls, users see a banner telling them so and that an administrator can choose a model that supports tool calling. Saving or testing the settings clears the banner and tries tools again. |
-| **Let the assistant read node consoles** | Off by default, and available only while tools are on. Lets the assistant run read-only and diagnostic commands on running nodes and read consoles a user has open. Device output is sent to the model provider. Also enables [console configuration](#console-configuration) in Review and [Autonomous mode](#autonomous-mode). |
-| **Review mode roles** | Which roles (`admin`, `editor`, `user`) may use Review mode: roles that may let the assistant request changes for approval. All three by default. A role that is not ticked sees Observe only, and a request in Review mode from it is refused. |
-| **Autonomous mode** | Off by default. Lets users turn on [Autonomous mode](#autonomous-mode) for a conversation. Needs tools on. Turning it off, or turning off the assistant or its tools, ends every active session at once and stops its answer in progress, like Stop. |
-| **Autonomous mode roles** | Which roles may use Autonomous mode. `admin` only by default. A role must also be a Review mode role. Removing a role ends its users' sessions at their next change. |
-| **Autonomous session limits** | The longest session, from 5 to 60 minutes (default 30); the most changes per session, from 1 to 50 (default 20); and the most console configuration lines per session, from 0 to 1000 (default 200; console configuration can be applied automatically if **Let the assistant read node consoles** is on both at session start and when the change is made, and the user may use HTML5 consoles). Users may choose lower values. |
-| **Maximum tool calls per answer** | A whole number from 1 to 100. Default 24. Applies to each answer. |
-
-Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.
-
-**Test connection** now also reports **Tool calling: supported**, **not supported** or **unknown**. It sends a small request that includes a tool definition. **Unknown** means the endpoint gave no clear answer, for example because it was busy. A model that is not supported answers from lab data only.
+See [Setting up](../lab-assistant/setup.md) for the provider, tools and mode settings.
 
 ### Audit trail
 
-The [activity log](../operations/activity-log.md) records each tool call as an `assistant.tool` event, next to the existing `assistant.request` (one per answer) and `assistant.apply` (a confirmed plan) events. When the assistant stores a plan or a request for approval, an `assistant.plan` event records its kind, the lab and the plan ID. An `assistant.apply` event records the plan's kind, the outcome, whether it was a Review mode request, and that you confirmed it (`approval`). The change itself is also recorded by the usual event for it, as you: node and interface settings as a `lab.edit` event, which records only counts (nodes, fields and interfaces changed, nodes that need a restart) and never the values; starting, stopping, wiping or deleting a node by its node event; and link settings as a `link.control` event. A tool event holds the answer's turn ID, the tool name, the mode, the outcome (success, failed or denied), the duration, the size of the result in bytes, and the node ID when the call named one. It never holds the tool's arguments or output, or your message or the model's reply.
+See [Audit trail](../lab-assistant/security.md#audit-trail) for activity log events.
 
-Autonomous mode adds `assistant.autonomy.grant` (a session turned on, or refused with the reason: its ID, the conversation, the lab ID, its length and budgets), `assistant.autonomy.end` (once per session: how it ended, why, the changes and lines used and its length; a session that a backend restart ends has no end event) and `assistant.autonomy.fallback` (a request that stayed a card: the session, the plan, its kind and the reason). Each change the server applied is an `assistant.apply` event with `approval` set to `autonomy_grant` and the session's `grant_id`, next to the change's own event as you. Each node snapshot is an `assistant.snapshot` event (the session, the node, `taken`, `none` or `failed` with the reason, the size of the export in characters, whether a checkpoint file was written, and the run ID), next to the console's own `console.snapshot` event (each export for the differences writes one too); `assistant.autonomy.end` also counts the nodes snapshotted. A restore is an `assistant.apply` event of kind `console_restore` with `approval` set to `plan_confirmed`, next to a `console.config` event with `operation: restore`. These events hold IDs and counts only, never configuration text, differences or file names.
+### Data and risk
 
-Practice faults add `assistant.fault_inject` (the fault ID, the lab ID, the node ID, the number of lines, the plan ID and whether it is partial), `assistant.fault_reveal` (the fault, lab and node IDs and the number of lines) and `assistant.fault_restore` (the fault, lab and node IDs and the restore plan's ID, with the outcome; a fault found gone is recorded with the reason `fault_gone`). The fault's checkpoint is a `console.snapshot` event, and a restore an `assistant.apply` event of kind `console_restore`. None of them holds the fault's lines, its checks or the checkpoint file's name.
+See [Data and risk](../lab-assistant/security.md#data-and-risk).
+
+## Assistant API
+
+The assistant API requires a signed-in session. See [Canvas assistant REST routes](../reference/mcp.md#canvas-assistant) for turns, plans and Autonomous sessions.
 
 ### Task routes
 
@@ -397,8 +392,4 @@ No route accepts a step status. A conversation turn may carry `context: {kind: "
 | `{kind: "console_output", node_id}` | Reads the screen of the caller's own open console on that node (`403 console_disabled` when the console tools are off, `404 unknown_node`). With no console open, the note has no screen text. A node without a profile uses best-effort generic redaction and the note explains that commands are unavailable. |
 | `{kind: "recording", recording_id}` | Checks the caller may view the recording (`404 not_found` for another user's recording or one that does not exist) and adds a note naming it; the model reads the text with `read_recording`. |
 
-Both run in Observe mode whatever `mode` is sent, and both need the assistant's tools (`403 tools_disabled`; a recording also gets `409 tools_unsupported` when the model is known not to accept tool calls, since it could not read it); the screen also needs the console tools. Any other key, any text, or a kind that does not exist is refused with `422 invalid_request`. A context needs a lab (`422 invalid_context` without one). The screen text and the recording facts reach the model inside `untrusted_data`, like every tool result. Every note the server adds to your message (these facts, the outcomes of earlier plans, and the tools of the previous answer) comes first, followed by the line `The user's message:` and then your text. The assistant is told that only the text after the first such line is your request, so typing that line yourself changes nothing.
-
-### Data and risk
-
-Anyone who can use the assistant on a lab can have the assistant read that lab's logs and console recordings and send them to the provider. With console access on, anyone who also has HTML5 console access can have it run read-only commands on the lab's running nodes and send their output to the provider. Limit use with account roles, folder permissions and the provider you configure. Autonomous mode lets the model's requests change a lab without a person checking each one: keep its role list short and its limits low. With console access on, that includes typing configuration on the lab's devices; the snapshot taken first is what makes a node restorable, and its checkpoint files stay on the devices. Set a spending limit at the provider as well: the daily token budget here is per user and held in memory, so it resets when the backend restarts.
+All three contexts run in Observe mode whatever `mode` is sent. Screen and recording requests need the assistant's tools (`403 tools_disabled`; a recording also gets `409 tools_unsupported` when the model is known not to accept tool calls, since it could not read it); the screen also needs the console tools. Any other key, any text, or a kind that does not exist is refused with `422 invalid_request`. A context needs a lab (`422 invalid_context` without one). The screen text and the recording facts reach the model inside `untrusted_data`, like every tool result. Every note the server adds to your message (these facts, the outcomes of earlier plans, and the tools of the previous answer) comes first, followed by the line `The user's message:` and then your text. The assistant is told that only the text after the first such line is your request, so typing that line yourself changes nothing.

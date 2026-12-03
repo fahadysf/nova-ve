@@ -5,6 +5,12 @@ Project-specific terms, in alphabetical order.
 **Adapter**
 :   A Python class under `backend/scripts/import_eveng/adapters/` that converts one EVE-NG template into one nova-ve template. See [Vendor coverage](../importing-eveng/vendor-coverage.md).
 
+**Autonomous mode**
+:   Assistant mode that applies eligible changes in the open lab under a time, change and console-line budget. See [Autonomous mode](../user-guides/lab-assistant.md#autonomous-mode).
+
+**Autonomous session (grant)**
+:   Your explicit, time-limited opt-in to Autonomous mode for one conversation and lab. You can end it with **Stop**. See [Autonomous guardrails](../lab-assistant/security.md#autonomous-guardrails).
+
 **Bridge**
 :   The host-side Linux bridge behind a lab's isolated **network**, joining node interfaces at L2. Bridge name: `nove<lab_hash:04x>n<network_id>`.
 
@@ -22,6 +28,12 @@ Project-specific terms, in alphabetical order.
 
 **Console**
 :   An HTML5 terminal pane backed by Apache Guacamole. Tabbed or floating layout, chosen from the top bar.
+
+**Console lease**
+:   Temporary control of a console by an automated run. While the run holds it, the relay drops keys typed by a viewer.
+
+**Console profile**
+:   The server-side rules for a device family's prompts, sign-in, permitted commands and optional configuration and snapshots. See [Console profiles](console-profiles.md).
 
 **Controller**
 :   The nova-ve instance that owns the database, the lab files and, in a cluster, the placement of nodes on compute hosts.
@@ -62,6 +74,9 @@ Project-specific terms, in alphabetical order.
 **Live MAC**
 :   The MAC address currently bound to a running node's interface, as observed by the backend MAC reader. Compared against the planned MAC to flag mismatches in the port tooltip.
 
+**MCP (Model Context Protocol)**
+:   The protocol external clients use to discover and call nova-ve tools at `/mcp`. See [MCP clients and tools](mcp.md).
+
 **NAT-Cloud**
 :   A lab network with a host gateway, DHCP and outbound NAT. See [NAT-Cloud networks](../user-guides/nat-cloud-networks.md).
 
@@ -71,14 +86,23 @@ Project-specific terms, in alphabetical order.
 **Node disk**
 :   The per-node qcow2 overlay under `/var/lib/nova-ve/tmp/<lab>/<node-id>/` that holds everything the node wrote on top of its base image. **Wipe**, and deleting the node or its lab, remove it.
 
+**Observe mode**
+:   Assistant mode that reads lab data and drafts proposals for you to review. Allowed console diagnostics are available when console access is enabled.
+
 **Open slot**
 :   The always-empty connection slot on a network pill, used to draw a new link. A network with N existing links displays N + 1 slots; the last one is the open slot.
 
 **Paired-VM template**
 :   A multi-node template that ships as one logical unit but spawns two coordinated VMs (e.g. Juniper vMX RE + PFE, Juniper vQFX RE + PFE).
 
+**Personal access token**
+:   An expiring credential for external clients, limited by its scopes, optional lab or folder grant, and the current permissions of its account.
+
 **Pinned port label**
 :   The small rounded interface-name pill that sits next to a connected port. Visible by default while a link is attached, hidden when the link is removed.
+
+**Plan / approval**
+:   A plan is the server's record of the proposed change. Your approval authorizes that stored change. See [What approval covers](../lab-assistant/security.md#what-approval-covers).
 
 **Planned MAC**
 :   The MAC the lab JSON declared for a node interface, before runtime. Compared against the live MAC at runtime.
@@ -88,6 +112,9 @@ Project-specific terms, in alphabetical order.
 
 **Recording**
 :   An asciinema capture of an in-browser console session, stored beside the lab and playable in the editor. See [Console access](../user-guides/console-access.md).
+
+**Review mode**
+:   Assistant mode that can request changes. The assistant shows an approval card and applies the stored request after you approve it.
 
 **Runtime tracker**
 :   The backend in-memory record of every running node — PID, console port, live MAC per interface, interface-to-bridge attachments. Cleared per-node on stop.

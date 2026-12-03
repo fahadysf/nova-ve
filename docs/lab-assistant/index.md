@@ -1,0 +1,41 @@
+# Overview
+
+Open **Assistant** beside the nova-ve canvas to ask about your lab, investigate live state and draft changes. The assistant sends your question to a model configured by your administrator. A model with tool calling can look up topology, node state, logs and recordings as it answers. It uses your permissions and focuses on the open lab, where it proposes and applies changes.
+
+The Model Context Protocol (MCP) endpoint at `/mcp` gives external clients access to nova-ve tools through personal access tokens. The assistant shares many of the MCP read operations and their permission checks and adds its own planning, approval and teaching tools. An MCP client has its own tool list and token scopes. The two features are enabled independently.
+
+## Choose a mode
+
+| Mode | What it can do |
+| --- | --- |
+| **Observe** | Read lab data, run allowed read-only and diagnostic console commands when enabled, and draft builds, edits and layouts for you to confirm. |
+| **Review** | Do everything in Observe and request node settings, interface, lifecycle, link and teaching changes. Approved requests can type configuration or save it on supported consoles when console access is enabled. |
+| **Autonomous** | Apply eligible changes in the open lab within a time, change and console-line budget that you accept for one conversation. Console configuration and saves also require console access and your HTML5 console permission at opt-in and at apply time. |
+
+New labs, node removal, node wipes, actions that connect the lab to external networks, task-list changes and console restores always need approval. A console change that cannot be applied automatically can stay on an approval card. See [Autonomous mode](../user-guides/lab-assistant.md#autonomous-mode) for those cases.
+
+## Work with consoles and tasks
+
+The assistant can read the tail of your own open console even on a node without a console profile. A supported profile is required to run commands. While the AI agent controls your console, keys you type are ignored. Use **Stop assistant** on the console banner to stop the run. See [Console access](../user-guides/lab-assistant.md#console-access) and [Console profiles](../reference/console-profiles.md).
+
+Use **Tasks** for guided steps, hints and **Check my work**, which runs the author's read-only checks on the device. A practice fault gives you a real configuration problem to diagnose. You can reveal the change or request a restore to its checkpoint. See [Guided tasks](../user-guides/lab-assistant.md#guided-tasks).
+
+## Quick start for administrators
+
+1. Open **System → Settings → MCP & AI Lab Assistant** and turn on **Enable the canvas AI Lab Assistant**.
+2. Choose a provider, enter its endpoint and model, and supply an API key if needed.
+3. Select **Test connection**. Check the connection result and whether the model accepts tool calls.
+4. Set the daily budget and choose the tools, console access and modes your users need. Select **Save MCP & Assistant settings**.
+5. If external clients need access, separately enable MCP, set its allowed roles and browser origins, and save. Give clients access through scoped personal access tokens.
+
+See [Setting up](setup.md) for each setting and its default.
+
+## Quick start for lab users
+
+1. Open a lab you can access and select **Assistant**.
+2. Check the provider and model shown in the panel, then start in **Observe**.
+3. Ask a question about the topology or a node. Open a step under **Activity** to see what the assistant looked up.
+4. If console access is enabled, open a node console and choose **Ask the assistant about this output**, then send the draft with the console attachment.
+5. If you need a change and have Review access, choose **Review**, ask for the change and inspect the card before approving.
+
+See [Using the assistant](../user-guides/lab-assistant.md), [MCP clients and tools](../reference/mcp.md), [Security and privacy](security.md) and [Troubleshooting](troubleshooting.md).

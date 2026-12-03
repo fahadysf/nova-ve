@@ -15,7 +15,7 @@ Standard locations for application state, configuration, and installed component
 | `/var/lib/nova-ve/tmp/node-runtime/` | `nova-ve` service user | 0755 | Persisted per-node runtime records (`<lab>-<node>.json`). |
 | `/var/lib/nova-ve/runtime/pids.json` | `nova-ve` service user | 0644 | Registered process PIDs (survive backend restarts for re-adoption). |
 | `/var/lib/nova-ve/runtime/idle_pc_cache.json` | `nova-ve` service user | 0644 | Dynamips idle-PC values, keyed by image SHA-256. |
-| `/var/lib/nova-ve/system-settings.json` | `nova-ve` service user | 0644 (umask) | Persisted editable settings (apply at backend startup). |
+| `/var/lib/nova-ve/system-settings.json` | `nova-ve` service user | 0600 after an MCP & Assistant save (umask otherwise) | Persisted editable settings. Saving [MCP and assistant settings](../lab-assistant/setup.md) applies them immediately. A change to MCP browser origins requires a backend restart to update CORS preflight. Other editable settings apply at backend startup. |
 | `/var/lib/nova-ve/iourc/` | `nova-ve` service user | 0700 | System IOURC license directory for IOL nodes. |
 | `/var/lib/nova-ve/guacamole/` | root | 0755 | Guacamole compose stack state. |
 | `/var/lib/nova-ve/images/` | `nova-ve` service user | 0755 | Vendor base images. |

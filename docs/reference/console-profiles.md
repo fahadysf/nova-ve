@@ -18,7 +18,7 @@ console_type: telnet
 console_profile: vyos
 ```
 
-The value must match `^[a-z0-9][a-z0-9-]{0,63}$`. A malformed value rejects the template. An id that names no shipped profile is logged and kept, and the node is treated as having no profile. A node without a profile, or whose console is not telnet, supports no console commands. The profile comes from the server-side template, never from the node's own data or the caller.
+The value must match `^[a-z0-9][a-z0-9-]{0,63}$`. A malformed value rejects the template. An id that names no shipped profile is logged and kept, and the node is treated as having no profile. Running commands requires a supported profile and its declared text console. Reading your own open primary console works without a profile. The profile comes from the server-side template, never from the node's own data or the caller.
 
 An imported or edited template that overrides a shipped template of the same type and name keeps the shipped template's `console_profile` unless it sets the key itself. Set `console_profile:` with no value to turn console commands off for the override.
 
@@ -42,7 +42,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `limits` | yes | `step_timeout` (1 to 300 seconds), `run_timeout` (1 to 900 seconds, at least `step_timeout`), `max_output_bytes` (4096 to 4194304) and `per_command_chars` (256 to 262144). |
 | `defaults` | no | A documented `username`, `password` or `enable_secret` to try when the user saved none. Printable ASCII, up to 64 characters. |
 | `config` | no | Which configuration lines may be typed, and how a configuration run commits and backs out. See [Configuration lines](#configuration-lines). Without it, the profile allows no configuration. |
-| `snapshot` | no | How the node's configuration is exported, copied to a checkpoint file on the device and restored, for the lab assistant's Autonomous mode. Needs `config`. See [Snapshots](#snapshots). Without it, a node is changed without a snapshot and cannot be restored. |
+| `snapshot` | no | How the node's configuration is exported, copied to a checkpoint file on the device and restored, for the lab assistant's Autonomous mode. Needs `config`. See [Snapshots](#snapshots). Without it, an ordinary Autonomous console change can proceed without a snapshot. A practice fault requires a restorable checkpoint. |
 
 ### Flows
 
@@ -79,8 +79,8 @@ flows:
 
 `verbs` classifies commands. Each command is normalized and then classified in this order, and deny always beats allow:
 
-1. A command with control characters, non-ASCII text or more than 256 characters is refused.
-2. A command is **blocked** when it contains a character outside letters, digits, space and `. _ : / + - |`, or when its first word is a blocked word. A blocked word also blocks any abbreviation of it, because IOS accepts unique prefixes.
+1. The classifier accepts one line of printable ASCII with horizontal tabs allowed as whitespace. The raw line is limited to 4,096 characters and the normalized command to 256.
+2. A command is **blocked** when it contains a character outside letters, digits, space and `. _ : / + - |`, when it does not start with a plain word, or when its first word is blocked. A blocked word also blocks any abbreviation of it, because IOS accepts unique prefixes.
 3. A command that fully matches a `deny` pattern is blocked, even when an allow pattern also matches it.
 4. A command that fully matches a `read_only` pattern is read-only. A full match of a `diagnostic` pattern makes it diagnostic.
 5. A command with a pipe that matches no pattern is blocked.
@@ -125,7 +125,7 @@ A profile with `config` must declare a `config` mode and both `config_enter` and
 
 Each line is normalized like a command, then checked in this order:
 
-1. A line with control characters or non-ASCII text, an empty line, or one longer than `max_line_chars` is refused. Control characters are always refused, whatever the profile says.
+1. The classifier accepts printable ASCII with horizontal tabs allowed between words. It refuses empty lines and lines longer than `max_line_chars` after normalization.
 2. A line with a quoted value that holds a tab or repeated spaces is refused, because normalizing would change the value. A line is never changed in any other way than collapsing whitespace between words.
 3. A line that contains `{{` or `}}` is refused.
 4. A line that contains a character of `forbidden_chars` is refused.
@@ -191,7 +191,7 @@ Snapshot, export and restore runs follow the rules of a [configuration run](#how
 - A **snapshot** runs the `export` command, then, when the profile has one, the `checkpoint` steps with a new file name. It succeeds only when the export completed within `max_chars` and every checkpoint step ended at its expected prompt without an error. A question that no step expects, such as a request to overwrite an existing file, fails it; backing out answers it no. Names are never reused.
 - **Backing out at a step's own question.** When a run fails or is cancelled while the console sits at a question a step expects, such as IOS `Destination filename [nova-….cfg]?`, backing out sends Enter and no interrupt key: on IOS anything typed there becomes the file name, and `^C` is ignored, so Enter, which finishes the run's own checkpoint file and nothing else, is the only clean way back. A `[confirm]` question that follows is declined with `n`; the run never sends Enter or an interrupt key to it, because IOS ignores the interrupt there and the next Enter would confirm.
 - An **export** runs the `export` command alone, to compare the node with its snapshot later.
-- A **restore** runs the `restore` steps with the snapshot's file name, then the `export` command, so the result shows how far the node now differs from the snapshot. It saves nothing, so the node's startup configuration is not touched: anything saved there stays, and a reload brings it back. During a restore the console may show the host name of the snapshot as well as the current one, so a restore that sets the host name back is not taken for another device. A restore that fails in configuration mode backs out through `discard`.
+- A **restore** runs the `restore` steps with the snapshot's file name, then the `export` command, so the result shows how far the node now differs from the snapshot. It saves nothing, so the node's startup configuration is not touched: anything saved there stays, and a reload brings it back. During a restore the console may show the host name of the snapshot as well as the current one, so a restore that sets the host name back is not taken for another device. A restore that fails in configuration mode backs out through `discard`. Once the restore takes a shared console, the backend keeps the device connection open if the browser viewer disconnects.
 
 The checkpoint file name is masked as `nova-[redacted]` in the run record and wherever the server redacts console text, including the recordings and run messages the assistant reads.
 
@@ -213,7 +213,7 @@ The assistant can read the tail of the caller's own open console even when the n
 
 Where the node's profile is unknown, and on top of the node's own profile everywhere the assistant reads console text, the server applies the patterns of every shipped profile together, plus built-in patterns: the name of a [snapshot](#snapshots) checkpoint file, and, for Linux and container consoles, `NAME=value` and `export NAME=value` where a `_`-separated part of the name is a secret word (`DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`, `psk`, `wpa_passphrase`, but not `KEYBOARD`), `/etc/shadow` password hashes, and JSON keys with underscores such as `"pre_shared_key"`. Those shared patterns and private-key block withholding provide best-effort redaction on a node without a profile. Unrecognized device-specific secret formats can remain visible. If redaction fails, the screen read returns `redaction_unavailable` without its text.
 
-Write patterns that do not depend on where a line starts, so they also catch echoed commands such as `R1(config)#snmp-server community …` and prefixed lines such as the `+` and `-` lines of a configuration diff. The shipped profiles use three forms:
+Write patterns that do not depend on where a line starts, so they also catch echoed commands such as `R1(config)#snmp-server community …` and prefixed lines such as the `+` and `-` lines of a configuration diff. These four forms appear in the shipped profiles.
 
 | Form | Example pattern | Result |
 | --- | --- | --- |
