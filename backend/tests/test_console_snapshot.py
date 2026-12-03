@@ -2038,4 +2038,228 @@ def test_export_errors_are_a_snapshot_key_of_their_own(ios, vyos):
     assert not any(re.fullmatch(pattern, "% Authorized access only %") for pattern in ios.snapshot.export_errors)
     assert any(re.fullmatch(pattern, "  Invalid command: [show]") for pattern in vyos.snapshot.export_errors)
     bare = load_profile_text(_with_snapshot("snapshot:\n  export: [show version]\n"), source="vyos.yml")
-    assert bare.snapshot.export_errors == ()
+    # Not declared: the profile's own errors apply, in the same window.
+    assert bare.snapshot.export_errors is None and bare.snapshot.export_end is None
+    assert ios.snapshot.export_end == "^end$" and vyos.snapshot.export_end is None
+
+
+
+# -- critic round 4 (#563 part 2) ------------------------------------------------------------------------
+
+
+def _later(monkeypatch, seconds):
+    import time as clock
+
+    real = clock.time
+    monkeypatch.setattr(service_module, "_now", lambda: real() + seconds)
+
+
+@pytest.mark.parametrize("platform", ["ios", "vyos"])
+@pytest.mark.asyncio
+async def test_real_engine_the_node_host_outlives_the_plans_that_set_it(real_auto, monkeypatch, platform):
+    import time as clock
+
+    from app.services.lab_assistant import TURN_SUCCEEDED
+
+    if platform == "ios":
+        device = CheckpointIol()
+        env, service, conversation, turn_, grant = await real_auto(device)
+        rename, line, host = ["hostname R9"], ["interface Loopback5"], lambda: device.hostname
+    else:
+        device = CheckpointVyos()
+        env, service, conversation, turn_, grant = await real_auto(device, template="vyos", node_type="qemu")
+        rename, line, host = ["set system host-name R9"], ["set interfaces dummy dum5"], lambda: device.host
+    grant.expires_at = clock.time() + 3600
+    first = await auto_plan(service, conversation, turn_, rename)
+    assert (await service._autonomy_apply(turn_, first))["status"] == "applied"
+    created = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+    status, _body = await service.apply_plan(ADMIN, created["plan"]["id"], request=None, db=None, confirm=True)
+    assert status == 200
+    restored = host()
+
+    # 21 minutes on: the restore plan is gone, the session's own (older) plan is kept.
+    _later(monkeypatch, 1300)
+    service._purge()
+    assert created["plan"]["id"] not in service._plans and first.id in service._plans
+
+    following = await auto_plan(service, conversation, turn_, line)
+    assert following.binding["expected_host"] == restored
+    assert (await service._autonomy_apply(turn_, following))["status"] == "applied"
+    turn_.mode, turn_.status = agent.MODE_REVIEW, TURN_SUCCEEDED
+    approved = await auto_plan(service, conversation, turn_, line)
+    status, body = await service.apply_plan(ADMIN, approved.id, request=None, db=None)
+    assert status == 200, body
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_a_review_rename_elsewhere_is_the_host_after_its_plan_is_gone(real_auto, monkeypatch):
+    import time as clock
+
+    from app.services.lab_assistant import TURN_SUCCEEDED, Conversation, Turn
+
+    device = CheckpointIol()
+    env, service, conversation, turn_, grant = await real_auto(device)
+    grant.expires_at = clock.time() + 3600
+    first = await auto_plan(service, conversation, turn_, ["hostname R9"])
+    assert (await service._autonomy_apply(turn_, first))["status"] == "applied"
+    # The user renames the device again in a Review conversation of their own.
+    now = clock.time()
+    other = Conversation(id="d" * 32, user=ADMIN.username, lab=conversation.lab, created_at=now, updated_at=now)
+    service._conversations[other.id] = other
+    review = Turn(id="r" * 32, principal=ADMIN, conversation_id=other.id, lab=conversation.lab, credential=None,
+                  created_at=now, mode=agent.MODE_REVIEW)
+    review.status = TURN_SUCCEEDED
+    service._turns[review.id] = review
+    renamed = await service._create_review_plan(review, other, "apply_console_config",
+                                                {"node_id": NODE_ID, "lines": ["hostname R10"]})
+    assert (await service.apply_plan(ADMIN, renamed.id, request=None, db=None))[0] == 200 and device.hostname == "R10"
+
+    _later(monkeypatch, 1300)
+    service._purge()
+    assert renamed.id not in service._plans and first.id in service._plans
+
+    following = await service._create_review_plan(review, other, "apply_console_config",
+                                                  {"node_id": NODE_ID, "lines": ["interface Loopback5"]})
+    assert following.binding["expected_host"] == "R10"
+    assert (await service.apply_plan(ADMIN, following.id, request=None, db=None))[0] == 200
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_node_host_is_forgotten_after_the_conversation_ttl_unless_a_session_holds_its_snapshot(real_auto,
+                                                                                                    monkeypatch):
+    device = CheckpointIol()
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["hostname R9"])
+    assert (await service._autonomy_apply(turn_, plan))["status"] == "applied"
+    key = service._host_key(ADMIN.username, LAB_ID, plan.nodes[0]["identity"])
+    assert service._node_hosts[key]["host"] == "R9"
+
+    _later(monkeypatch, service_module.CONVERSATION_TTL_SECONDS + 60)
+    service._purge_node_hosts(service_module._now())
+    assert key in service._node_hosts  # the session holds a snapshot of the node
+    grant.snapshots.clear()
+    service._purge_node_hosts(service_module._now())
+    assert key not in service._node_hosts
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_the_card_shows_the_host_the_node_shows_now(real_auto):
+    device = CheckpointIol()
+    env, service, conversation, turn_, grant = await real_auto(device)
+    first = await auto_plan(service, conversation, turn_, ["hostname R9"])
+    assert (await service._autonomy_apply(turn_, first))["status"] == "applied"
+
+    after_rename = (await auto_plan(service, conversation, turn_, ["interface Loopback5"])).preview
+
+    assert (after_rename["diff"]["prompt"], after_rename["diff"]["host"]) == (None, "R9")
+    assert "device: R9 (the last configuration run)" in after_rename["text"]
+    assert "Router#" not in after_rename["text"]
+    created = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+    await service.apply_plan(ADMIN, created["plan"]["id"], request=None, db=None, confirm=True)
+    after_restore = (await auto_plan(service, conversation, turn_, ["interface Loopback6"])).preview
+    assert (after_restore["diff"]["prompt"], after_restore["diff"]["host"]) == (None, "Router")
+    await env.settled()
+
+
+@pytest.mark.parametrize("switch", ["LAB_ASSISTANT_CONSOLE_ENABLED", "LAB_ASSISTANT_AUTONOMOUS_ENABLED"])
+@pytest.mark.asyncio
+async def test_real_engine_a_switch_off_cancels_the_run_of_a_session_that_expired_while_it_typed(real_auto,
+                                                                                               monkeypatch, switch):
+    import time as clock
+
+    device = CheckpointIol()
+    device.pause["interface Loopback78"] = 1.5
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["interface Loopback77", "interface Loopback78",
+                                                          "interface Loopback79"])
+
+    async def expire_then_switch_off():
+        await until(lambda: "interface Loopback78" in device.submitted, timeout=15)
+        grant.expires_at = clock.time() - 1
+        service.grant(ADMIN, grant.id)  # the banner's poll marks it expired
+        assert grant.state == "expired" and grant.active_run is not None
+        monkeypatch.setattr(get_settings(), switch, False)
+        service.end_disabled_grants()
+
+    switching = asyncio.create_task(expire_then_switch_off())
+    await service._autonomy_apply(turn_, plan)
+    await switching
+
+    assert "interface Loopback79" not in device.submitted
+    assert plan.status == "failed" and plan.result["reason"] == "cancelled"
+    await env.settled()
+    assert device.mode == "privileged" and device.terminal_length == 24
+
+
+@pytest.mark.parametrize("logs", [0, 1, 3])
+@pytest.mark.asyncio
+async def test_a_rejected_export_is_caught_after_log_messages(config_env, logs):
+    device = CheckpointIol()
+    original = device.answer
+
+    async def rejecting(line, send):
+        if line == "show running-config":
+            for index in range(logs):
+                await send(f"*Dec  3 10:00:00.00{index}: %LINK-3-UPDOWN: Interface Ethernet0/{index}, changed state "
+                           "to up\r\n")
+            await send("                    ^\r\n% Invalid input detected at '^' marker.\r\n\r\n" + device.prompt())
+            return
+        await original(line, send)
+
+    device.answer = rejecting
+    env = await config_env(device)
+
+    result = await snapshot(env)
+
+    assert (result.status, result.reason) == ("failed", "export_failed")
+    assert not any(line.startswith("copy") for line in device.submitted) and device.files == {}
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_an_ios_export_without_its_end_line_is_incomplete(config_env):
+    device = CheckpointIol()
+    original = device.answer
+
+    async def cut_short(line, send):
+        if line == "show running-config":
+            await device.emit(send, device.running_config()[:-1])  # no `end`
+            await send(device.prompt())
+            return
+        await original(line, send)
+
+    device.answer = cut_short
+    env = await config_env(device)
+
+    result = await snapshot(env)
+
+    assert (result.status, result.reason) == ("failed", "export_incomplete")
+    assert device.files == {}
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_without_export_errors_the_profiles_errors_apply_at_the_start(config_env, cmd_env):
+    path = cmd_env / "profiles" / "ios.yml"
+    text = re.sub(r"(?m)^  export_errors:\n    - .*\n", "", path.read_text())
+    assert "export_errors" not in text
+    path.write_text(text)
+    device = CheckpointIol()
+    original = device.answer
+
+    async def rejecting(line, send):
+        if line == "show running-config":
+            await send("% Invalid input detected at '^' marker.\r\n" + device.prompt())
+            return
+        await original(line, send)
+
+    device.answer = rejecting
+    env = await config_env(device)
+    assert (await snapshot(env)).reason == "export_failed"
+    device.answer = original
+    device.config_lines = ["banner motd ^C", "% Authorized access only %", "^C"]  # past the window: kept
+    assert (await snapshot(env, name="nova-0123456789cd.cfg")).status == "taken"
+    await env.settled()

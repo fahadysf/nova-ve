@@ -750,8 +750,13 @@ class _ConfigRunner(_CommandRunner):
         self.restore_errors = self.config_errors + tuple(
             re.compile(pattern) for pattern in (snapshot.restore_errors if snapshot else ())
         )
-        # The export's own rejection lines, looked for only at the start of its answer (never in the configuration).
-        self.export_errors = tuple(re.compile(pattern) for pattern in (snapshot.export_errors if snapshot else ()))
+        # The export's own rejection lines, looked for only at the start of its answer (never in the configuration);
+        # the profile's errors when the snapshot section declares none.
+        declared = snapshot.export_errors if snapshot is not None else None
+        self.export_errors = (
+            self.profile_errors if declared is None else tuple(re.compile(pattern) for pattern in declared)
+        )
+        self.export_end = re.compile(snapshot.export_end) if snapshot is not None and snapshot.export_end else None
         self.restore_success = (
             re.compile(snapshot.restore_success) if snapshot is not None and snapshot.restore_success else None
         )
@@ -824,7 +829,9 @@ class _ConfigRunner(_CommandRunner):
         lines = response.split("\n")
         if phase == "export":
             # The configuration printed may hold anything (a banner line `% Authorized access only %`): only the
-            # first lines can tell that the device rejected the command.
+            # first lines can tell that the device rejected the command. Log messages printed meanwhile do not
+            # count, so they cannot push a rejection out of the window.
+            lines = [line for line in lines if not console_profiles.ASYNC_LOG_RE.match(line)]
             lines = lines[: console_profiles.EXPORT_ERROR_LINES]
         for line in lines:
             if len(line) <= MAX_LINE_FOR_PATTERN and any(pattern.fullmatch(line) for pattern in patterns):
@@ -1066,6 +1073,12 @@ class _ConfigRunner(_CommandRunner):
             if limit is not None and len(self.export_text) > limit:
                 # Nothing after it runs (no checkpoint of a configuration the snapshot cannot hold).
                 raise RunFailure("export_truncated", f"{label} is longer than the profile's {limit} characters.")
+            if self.export_end is not None and not any(
+                len(line) <= MAX_LINE_FOR_PATTERN and self.export_end.fullmatch(line.strip("\r"))
+                for line in self.export_text.split("\n")
+            ):
+                # Cut short (no `end` line on IOS): never kept, and nothing after it runs.
+                raise RunFailure("export_incomplete", f"{label} ended before its last line.")
         elif item.phase == "restore":
             self._restore_answers.append(response)
             if last:

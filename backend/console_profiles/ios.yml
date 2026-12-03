@@ -224,6 +224,8 @@ snapshot:
   # banner in the configuration may start a line with `% ` too.
   export_errors:
     - '^[ \t]*% (Invalid input|Incomplete command|Ambiguous command|Unknown command|Bad command).*$'
+  # A complete running configuration ends with this line.
+  export_end: '^end$'
   max_chars: 200000
   # Lines that change without a configuration change, dropped before diffing.
   ignore:

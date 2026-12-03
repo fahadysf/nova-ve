@@ -155,13 +155,16 @@ _MAX_DEFINITION_STEPS = 64
 _LIMIT_KEYS = ("step_timeout", "run_timeout", "max_output_bytes", "per_command_chars")
 #: Keys of the ``snapshot`` section (#563).
 _SNAPSHOT_KEYS = (
-    "export", "export_errors", "max_chars", "ignore", "checkpoint", "checkpoint_errors", "restore", "restore_errors",
-    "restore_success",
+    "export", "export_errors", "export_end", "max_chars", "ignore", "checkpoint", "checkpoint_errors", "restore",
+    "restore_errors", "restore_success",
 )
 #: Export errors are looked for only in this many lines of the answer, counted from its first line (the echo):
 #: a command the device rejects says so right there, while the configuration itself may hold any text, such as a
-#: banner line starting with ``% ``.
+#: banner line starting with ``% ``. Asynchronous log lines (:data:`ASYNC_LOG_RE`) are not counted.
 EXPORT_ERROR_LINES = 4
+#: An asynchronous log message a console may print at any time, such as IOS
+#: ``*Dec  3 10:00:00.001: %LINK-3-UPDOWN: ...`` (with or without the leading ``*`` or a sequence number).
+ASYNC_LOG_RE = re.compile(r"^[ \t]*(?:[0-9]+: )?[*.]?[A-Z][a-z]{2} +[0-9]{1,2} [0-9:.]+(?: [A-Z]{2,5})?: %")
 #: The one placeholder snapshot flows may use: the device file name the server generated.
 SNAPSHOT_PLACEHOLDER = "{{snapshot}}"
 #: Every checkpoint file name the server generates, and the only names a flow is ever rendered with.
@@ -316,9 +319,12 @@ class SnapshotRules:
 
     ``export`` is one read-only command whose redacted output is the
     configuration as text; an output longer than ``max_chars`` fails the
-    snapshot, and so does a line matching ``export_errors`` among the first
-    :data:`EXPORT_ERROR_LINES` lines of the answer (the device rejecting the
-    command); nothing else of the configuration is checked for errors. ``ignore`` patterns drop lines (timestamps, byte counts) before
+    snapshot, and so does a line matching ``export_errors`` (by default the
+    profile's ``errors``) among the first :data:`EXPORT_ERROR_LINES` lines of
+    the answer that are not asynchronous log messages (the device rejecting
+    the command); nothing else of the configuration is checked for errors.
+    With ``export_end``, an export without a line matching it is incomplete
+    and fails the snapshot. ``ignore`` patterns drop lines (timestamps, byte counts) before
     two exports are compared. ``checkpoint`` (optional) copies the running
     configuration to a file on the device; a line of its answer matching
     ``checkpoint_errors`` (or the ``config`` errors) fails it. ``restore``
@@ -331,7 +337,10 @@ class SnapshotRules:
     export: str
     max_chars: int
     ignore: tuple[str, ...] = ()
-    export_errors: tuple[str, ...] = ()
+    #: ``None`` when the section declares none: the profile's ``errors`` then apply (in the same window).
+    export_errors: tuple[str, ...] | None = None
+    #: A line the export must contain to be complete (IOS ``end``), or ``None``.
+    export_end: str | None = None
     checkpoint: tuple[SnapshotStep, ...] = ()
     checkpoint_errors: tuple[str, ...] = ()
     restore: tuple[SnapshotStep, ...] = ()
@@ -558,7 +567,14 @@ def _parse_snapshot(body: object, modes: Mapping[str, str], limits: ProfileLimit
         export=export,
         max_chars=max_chars,
         ignore=_patterns(body.get("ignore") or [], "snapshot.ignore", low=0, high=32),
-        export_errors=_patterns(body.get("export_errors") or [], "snapshot.export_errors", low=0, high=32),
+        export_errors=(
+            _patterns(body["export_errors"], "snapshot.export_errors", low=0, high=32)
+            if body.get("export_errors") is not None else None
+        ),
+        export_end=(
+            _compile_pattern(body["export_end"], "snapshot.export_end").pattern
+            if body.get("export_end") is not None else None
+        ),
         checkpoint=checkpoint,
         checkpoint_errors=_patterns(body.get("checkpoint_errors") or [], "snapshot.checkpoint_errors", low=0, high=32),
         restore=restore,
@@ -734,7 +750,8 @@ def _profile_from_mapping(document: object, source: str) -> ConsoleProfile:
         }
     if snapshot is not None:
         canonical["snapshot"] = {
-            **vars(snapshot), "ignore": list(snapshot.ignore), "export_errors": list(snapshot.export_errors),
+            **vars(snapshot), "ignore": list(snapshot.ignore),
+            "export_errors": None if snapshot.export_errors is None else list(snapshot.export_errors),
             "checkpoint": [vars(step) for step in snapshot.checkpoint],
             "restore": [vars(step) for step in snapshot.restore],
             "checkpoint_errors": list(snapshot.checkpoint_errors), "restore_errors": list(snapshot.restore_errors),

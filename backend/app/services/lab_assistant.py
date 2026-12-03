@@ -52,6 +52,7 @@ import json
 import re
 import logging
 import secrets
+import itertools
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -365,8 +366,6 @@ class Plan:
     budget_reserved: bool = False
     # The console configuration lines reserved with it (#563), given back with it.
     lines_reserved: int = 0
-    # When a console run of the plan ended on the device (#563): the latest one tells which host the node shows.
-    applied_at: float | None = None
     autonomy_reason: str | None = None
     attaches_external: list = field(default_factory=list)
 
@@ -1292,6 +1291,10 @@ class LabAssistantService:
         self._tools_unsupported: dict[tuple[str, str], float] = {}
         # Autonomous mode grants (#563), by id: in memory only, so a restart ends every one of them.
         self._grants: dict[str, autonomy.AutonomyGrant] = {}
+        # The host each node's console shows after the assistant's last run on it (#563), by (user, lab id, node
+        # identity): {host, seq, at}. ``seq`` orders the runs; see _purge_node_hosts for how long an entry stays.
+        self._node_hosts: dict[tuple, dict] = {}
+        self._host_seq = itertools.count(1)
 
     # -- settings ----------------------------------------------------------
 
@@ -1429,6 +1432,7 @@ class LabAssistantService:
     def _purge(self) -> None:
         now = _now()
         self._purge_grants(now)
+        self._purge_node_hosts(now)
         # Plans an Autonomous grant lists stay as long as the grant, for its summary.
         granted = {plan_id for grant in self._grants.values() for plan_id in grant.plan_ids}
         for turn_id, turn in list(self._turns.items()):
@@ -3223,20 +3227,34 @@ class LabAssistantService:
                 return {"prompt": prompt, "host": lcc._prompt_host(prompt) if prompt else None, "nested": nested,
                         "source": "your open console"}
         node = (data.get("nodes") or {}).get(str(node_id)) or {}
-        identity = list(_node_identity(node))
-        earlier = [
-            plan for plan in self._plans.values()
-            if plan.kind in (KIND_CONSOLE_CONFIG, KIND_CONSOLE_RESTORE) and plan.status in (PLAN_APPLIED, PLAN_FAILED)
-            and plan.user == user.username
-            and plan.lab_id == str(data.get("id") or "")
-            and plan.nodes and list(plan.nodes[0]["identity"]) == identity and (plan.binding or {}).get("final_host")
-        ]
-        if earlier:
-            # The run that ended last on the device, whatever the order the plans were made in.
-            last = max(earlier, key=lambda plan: plan.applied_at or plan.created_at)
-            return {"prompt": (last.result or {}).get("prompt"), "host": last.binding["final_host"], "nested": False,
-                    "source": "the last configuration run"}
+        known = self._node_hosts.get(self._host_key(user.username, str(data.get("id") or ""), _node_identity(node)))
+        if known is not None:
+            # The host the last run on the node left it at. No prompt: the one a run started at is no longer shown.
+            return {"prompt": None, "host": known["host"], "nested": False, "source": "the last configuration run"}
         return {"prompt": None, "host": None, "nested": False, "source": None}
+
+    @staticmethod
+    def _host_key(username: str, lab_id: str, identity: Any) -> tuple:
+        return (username, lab_id, tuple(identity))
+
+    def _remember_host(self, plan: Plan, host: str | None) -> None:
+        """Record the host the plan's node shows after its console run (configuration or restore, applied or failed);
+        the latest run (by a sequence, not the clock) is what the next request's device check expects."""
+        if not host or not plan.nodes:
+            return
+        key = self._host_key(plan.user, plan.lab_id, plan.nodes[0]["identity"])
+        self._node_hosts[key] = {"host": host, "seq": next(self._host_seq), "at": _now()}
+
+    def _purge_node_hosts(self, now: float) -> None:
+        """Forget a node's host CONVERSATION_TTL_SECONDS after the last run on it, except while an Autonomous
+        session that holds a snapshot of that node is kept (its restore needs the host the node shows)."""
+        kept = {
+            self._host_key(grant.user, grant.lab_id, snapshot.identity)
+            for grant in self._grants.values() for snapshot in grant.snapshots.values()
+        }
+        for key, entry in list(self._node_hosts.items()):
+            if key not in kept and now - entry["at"] > CONVERSATION_TTL_SECONDS:
+                del self._node_hosts[key]
 
     async def _apply_console_config(self, user: UserRead, plan: Plan, scoped: str, data: dict) -> tuple[int, dict]:
         """Type the reviewed lines on the node's console as ``user``, once; keep only the redacted outcome.
@@ -3372,7 +3390,7 @@ class LabAssistantService:
         plan.binding = {**(plan.binding or {}),
                         "final_host": hosts[-1] if hosts else (lcc._prompt_host(shown.prompt) if shown.prompt
                                                                else expected_host)}
-        plan.applied_at = _now()
+        self._remember_host(plan, plan.binding["final_host"])
         if shown.status == "applied":
             plan.status, plan.errors = PLAN_APPLIED, []
             plan.result_status, plan.result = 200, view
@@ -3582,7 +3600,7 @@ class LabAssistantService:
         final_host = (snapshot.host if result.status == lcc.RESTORE_DONE else start_host) or start_host
         if final_host:
             plan.binding = {**(plan.binding or {}), "final_host": final_host}
-            plan.applied_at = _now()
+            self._remember_host(plan, final_host)
         if result.status == lcc.RESTORE_DONE:
             plan.status, plan.errors = PLAN_APPLIED, []
             plan.result_status, plan.result = 200, view
@@ -4598,20 +4616,19 @@ class LabAssistantService:
         written under those grants. Returns how many ended. Console access turned
         off cancels the console run of every live grant, which goes on.
         """
-        if not self._console_switched_on():
-            # Console access turned off: the console run working for a session stops before its next step (no
-            # more lines are typed; on VyOS the uncommitted ones are discarded). The sessions go on.
-            for grant in self._grants.values():
-                if grant.live:
-                    self._cancel_grant_run(grant)
-        if self._autonomy_switched_on():
+        console_off, autonomy_off = not self._console_switched_on(), not self._autonomy_switched_on()
+        if not (console_off or autonomy_off):
             return 0
-        ended = [grant for grant in self._grants.values() if grant.live]
-        # Every grant ends first, then the turns are cancelled: no await in between, as Stop does.
+        ended = [grant for grant in self._grants.values() if grant.live] if autonomy_off else []
+        # Every grant ends first, then the runs and turns are cancelled: no await in between, as Stop does.
         for grant in ended:
             self._end_grant(grant, autonomy.GRANT_REVOKED, "autonomy_disabled")
-        for grant in ended:
+        # The console run working for any session stops before its next step (no more lines are typed; on VyOS the
+        # uncommitted ones are discarded), whatever the session's state: one that expired while its run typed too.
+        # Console access alone turned off leaves the sessions themselves on.
+        for grant in self._grants.values():
             self._cancel_grant_run(grant)
+        for grant in ended:
             self._cancel_grant_turn(grant)
         return len(ended)
 
