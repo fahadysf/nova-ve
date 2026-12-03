@@ -410,7 +410,7 @@ describe('Autonomous shapes from the server (#563 backend)', () => {
     for (const reason of ['halted', 'budget_exhausted', 'busy', 'plan_stale', 'autonomy_stopped', 'lab_changed']) {
       expect(isAutonomyHaltReason(reason)).toBe(true);
     }
-    for (const reason of ['wipe', 'node_removal', 'other_lab', 'console_not_in_this_release', 'no_request_created']) {
+    for (const reason of ['wipe', 'node_removal', 'other_lab', 'tasks_need_review', 'no_request_created']) {
       expect(isAutonomyHaltReason(reason)).toBe(false);
     }
   });
