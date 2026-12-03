@@ -8,6 +8,7 @@ node runtime is not available here.
 """
 import asyncio
 import json
+import re
 
 import pytest
 from fastapi.responses import JSONResponse
@@ -1058,9 +1059,13 @@ async def test_an_unexpected_failure_is_diagnosable_without_its_arguments(client
     assert step["status"] == "error" and step["label"] == "Change R1: not requested"
     records = [record for record in caplog.records if "failed unexpectedly" in record.getMessage()]
     assert len(records) == 1 and "update_node" in records[0].getMessage() and "KeyError" in records[0].getMessage()
-    assert records[0].exc_info is not None and "4096" not in records[0].getMessage()
+    # Random 32-hex ids (the turn id) may contain the digits by chance (#606); drop them before looking.
+    def without_ids(text):
+        return re.sub(r"[0-9a-f]{32}", "", text)
+
+    assert records[0].exc_info is not None and "4096" not in without_ids(records[0].getMessage())
     tool = next(entry for entry in audit_events if entry.event == "assistant.tool")
-    assert tool.detail["error_type"] == "KeyError" and "4096" not in json.dumps(tool.detail)
+    assert tool.detail["error_type"] == "KeyError" and "4096" not in without_ids(json.dumps(tool.detail))
 
 
 # -- claims of requests that were never made (#581) -------------------------------------------
