@@ -2064,7 +2064,7 @@
                     <span class="truncate text-sm font-semibold leading-none text-gray-100">{tab.nodeName}</span>
                   </div>
                 </div>
-                <div class="flex shrink-0 items-center gap-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-2">
                   <!-- #513 — same compact usage readout as the tabbed bar. -->
                   {#if usageByNode[tab.nodeId]}
                     {@const usage = usageByNode[tab.nodeId]}
