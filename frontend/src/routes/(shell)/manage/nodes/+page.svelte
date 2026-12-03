@@ -15,7 +15,13 @@
   import RecordingsPanel from '$lib/components/canvas/RecordingsPanel.svelte';
   import SnippetRunsPanel from '$lib/components/canvas/SnippetRunsPanel.svelte';
   import PageHeader from '$lib/components/shell/PageHeader.svelte';
-  import { apiRequest } from '$lib/api';
+  import { ApiError, apiRequest } from '$lib/api';
+  import {
+    buildExternalConsoleUrl,
+    externalConsoleStore,
+    openExternalBrowserUrl,
+    preopenExternalBrowserTab,
+  } from '$lib/stores/externalConsole';
   import { toastStore } from '$lib/stores/toasts';
   import { formatDiskBytes } from '$lib/services/formatBytes';
   import { clusterEnabledStore, hostNameFor, hostNamesStore, primeHostNames } from '$lib/services/cluster';
@@ -125,6 +131,41 @@
           || (node.assigned_host_id ?? '').toLowerCase().includes(needle);
       })
     : nodes;
+
+  function isWebConsole(node: ManagedNode): boolean {
+    const proto = String(node.console ?? '').trim().toLowerCase();
+    return proto === 'http' || proto === 'https';
+  }
+
+  function encodeLabPath(labPath: string): string {
+    return labPath
+      .replace(/^\/+/, '')
+      .split('/')
+      .map((segment) => encodeURIComponent(segment))
+      .join('/');
+  }
+
+  async function openWebConsole(node: ManagedNode) {
+    const pendingTab = preopenExternalBrowserTab();
+    if (!pendingTab) {
+      toastStore.push('Pop-up blocked. Allow pop-ups for this site to open web consoles.', 'error');
+      return;
+    }
+    const query = $externalConsoleStore === 'off' ? '?prefer_request_host=true' : '';
+    const path = `/api/labs/${encodeLabPath(node.lab_path)}/nodes/${node.node_id}/external-console${query}`;
+    try {
+      const response = await apiRequest<{ scheme: string; host: string; port: number }>(path, {
+        suppressToast: true,
+      });
+      openExternalBrowserUrl(buildExternalConsoleUrl(response.data), pendingTab);
+    } catch (error) {
+      if (!pendingTab.closed) {
+        pendingTab.close();
+      }
+      const reason = error instanceof ApiError ? error.message : 'External console is unavailable.';
+      toastStore.push(reason, 'error');
+    }
+  }
 
   async function stopNode() {
     const node = stopTarget;
@@ -324,6 +365,17 @@
                         <ExternalLink class="mr-1 inline h-3 w-3" />
                         Console
                       </a>
+                    {:else if node.state === 'running' && isWebConsole(node)}
+                      <button
+                        type="button"
+                        class="rounded-md border border-gray-700 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-blue-500 hover:text-white"
+                        aria-label={`Open console for ${node.name}`}
+                        title="Open console"
+                        on:click={() => void openWebConsole(node)}
+                      >
+                        <ExternalLink class="mr-1 inline h-3 w-3" aria-hidden="true" />
+                        Console
+                      </button>
                     {/if}
                     <button
                       type="button"

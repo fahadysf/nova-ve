@@ -7,9 +7,9 @@ import { writable } from 'svelte/store';
 import { browser } from '$app/environment';
 
 // External console launch (#269). When 'on', console actions emit OS protocol
-// links (telnet://, vnc://, rdp://) for the node's console instead of opening
-// the in-browser console workspace; unreachable combinations fall back to the
-// in-browser console with a toast. The choice persists per browser profile.
+// links (telnet://, vnc://, rdp://, ssh://) for the node's console instead of
+// opening the in-browser console workspace; http/https always open in a new tab.
+// The choice persists per browser profile.
 export type ExternalConsoleMode = 'on' | 'off';
 
 const STORAGE_KEY = 'nova-ve.external-console';
@@ -59,4 +59,31 @@ export const externalConsoleStore = createExternalConsoleStore();
 export function buildExternalConsoleUrl(info: { scheme: string; host: string; port: number }): string {
   // host:port only — credentials are never embedded in external links.
   return `${info.scheme}://${info.host}:${info.port}`;
+}
+
+export function preopenExternalBrowserTab(): Window | null {
+  if (typeof window === 'undefined') return null;
+  const popup = window.open('about:blank', '_blank');
+  if (popup) {
+    // Detach opener synchronously while keeping the handle so async resolution
+    // can navigate or close the tab without losing transient user activation.
+    popup.opener = null;
+  }
+  return popup;
+}
+
+export function navigateExternalBrowserTab(tab: Window, url: string): boolean {
+  if (tab.closed) return false;
+  tab.opener = null;
+  tab.location.replace(url);
+  return true;
+}
+
+export function openExternalBrowserUrl(url: string, pendingTab?: Window | null): boolean {
+  if (pendingTab !== undefined) {
+    return pendingTab ? navigateExternalBrowserTab(pendingTab, url) : false;
+  }
+  if (typeof window === 'undefined') return false;
+  window.open(url, '_blank', 'noopener,noreferrer');
+  return true;
 }

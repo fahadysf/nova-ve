@@ -5022,6 +5022,137 @@ async def test_external_console_endpoint_scopes_access_and_missing_lab(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host_header,expected_host",
+    [
+        ("lab.example.internal:8443", "lab.example.internal"),
+        ("192.0.2.10:8000", "192.0.2.10"),
+        ("[2001:db8::1]:8443", "[2001:db8::1]"),
+        ("2001:db8::1", "[2001:db8::1]"),
+    ],
+)
+async def test_external_console_falls_back_to_raw_host_header(
+    monkeypatch, patched_settings, sample_lab, host_header, expected_host
+):
+    monkeypatch.setattr(patched_settings, "EXTERNAL_CONSOLE_HOST", "", raising=False)
+    monkeypatch.setattr("app.routers.labs.get_settings", lambda: patched_settings)
+    _live_runtime(monkeypatch)
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="ssh", console_port=22001)
+
+    request = SimpleNamespace(
+        url=SimpleNamespace(hostname="poisoned-by-proxy.invalid"),
+        headers={"host": host_header, "x-forwarded-host": "evil.invalid"},
+    )
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        request=request,
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 200
+    assert response["data"]["scheme"] == "ssh"
+    assert response["data"]["host"] == expected_host
+    assert response["data"]["port"] == 22001
+
+
+@pytest.mark.asyncio
+async def test_external_console_prefer_request_host_overrides_configured_host(
+    monkeypatch, patched_settings, sample_lab
+):
+    monkeypatch.setattr(patched_settings, "EXTERNAL_CONSOLE_HOST", "public.lab.example", raising=False)
+    monkeypatch.setattr("app.routers.labs.get_settings", lambda: patched_settings)
+    _live_runtime(monkeypatch)
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="https", console_port=30443)
+
+    request = SimpleNamespace(headers={"host": "10.0.0.5:5173"})
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        prefer_request_host=True,
+        request=request,
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 200
+    assert response["data"]["scheme"] == "https"
+    assert response["data"]["host"] == "10.0.0.5"
+    assert response["data"]["port"] == 30443
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "evil.com@attacker",
+        "bad host",
+        "a/b",
+        "127.0.0.1\r\n",
+        "[2001:db8::1",
+        "host:99999",
+        "[fe80::1%2f?x=1#y]:8443",
+        "fe80::1%eth0",
+        "lab.example:²",
+        "[2001:db8::1]:²",
+        "lab.example:٨٠",
+    ],
+)
+async def test_external_console_rejects_malformed_host_and_ignores_x_forwarded_host(
+    monkeypatch, patched_settings, sample_lab, bad_host
+):
+    monkeypatch.setattr(patched_settings, "EXTERNAL_CONSOLE_HOST", "", raising=False)
+    monkeypatch.setattr("app.routers.labs.get_settings", lambda: patched_settings)
+    _live_runtime(monkeypatch)
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="telnet", console_port=15001)
+
+    request = SimpleNamespace(
+        url=SimpleNamespace(hostname="trusted.from.proxy"),
+        headers={"host": bad_host, "x-forwarded-host": "trusted.from.proxy"},
+    )
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        request=request,
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 400
+    assert "no externally reachable console host" in response["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_node_console_clears_url_for_http_and_https(
+    monkeypatch, patched_settings, sample_lab
+):
+    _live_runtime(monkeypatch)
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="https", console_port=30443)
+
+    response = await labs.node_console(
+        "sample.json",
+        1,
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 200
+    assert response["data"]["console"] == "https"
+    assert response["data"]["url"] == ""
+
+
+@pytest.mark.asyncio
+async def test_list_nodes_clears_url_for_http_and_https(
+    monkeypatch, patched_settings, sample_lab
+):
+    _live_runtime(monkeypatch)
+    sample_lab["nodes"]["1"]["console"] = "https"
+    (patched_settings.LABS_DIR / "sample.json").write_text(json.dumps(sample_lab))
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="https", console_port=30443)
+
+    response = await labs.list_nodes(
+        "sample.json",
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 200
+    assert response["data"]["1"]["console"] == "https"
+    assert response["data"]["1"]["url"] == ""
+
+
+@pytest.mark.asyncio
 async def test_guacamole_telnet_font_params_follow_settings(runtime_settings):
     """#283: font-name rides the operator-configurable default; an empty
     setting omits the parameter entirely instead of sending an invalid

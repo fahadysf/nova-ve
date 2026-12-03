@@ -74,8 +74,14 @@ function labLoadPayloads(): Record<string, Payload> {
   };
 }
 
+type ExternalConsoleTestGlobals = {
+  __externalConsoleTestNode?: unknown;
+  __externalConsoleTestMode?: 'primary' | 'second';
+};
+const testGlobals = globalThis as unknown as ExternalConsoleTestGlobals;
+
 function plantNode(node: Record<string, unknown> | undefined) {
-  (globalThis as unknown as { __externalConsoleTestNode?: unknown }).__externalConsoleTestNode = node;
+  testGlobals.__externalConsoleTestNode = node;
 }
 
 function captureToasts() {
@@ -337,5 +343,213 @@ describe('lab editor controls', () => {
     await waitFor(() => expect(container.querySelector('iframe')).not.toBeNull());
     const calledPaths = apiRequest.mock.calls.map((call) => String(call[0]));
     expect(calledPaths.some((path) => path.includes('external-console'))).toBe(false);
+  });
+
+  it('ssh console: off opens HTML5 workspace, on launches ssh:// via external handler', async () => {
+    const { container } = render(LabEditorPage);
+    await waitFor(() => screen.getByTestId('canvas-console-button'));
+
+    plantNode({ id: 1, name: 'router-1', type: 'qemu', status: 2, console: 'ssh' });
+    fireEvent.click(screen.getByTestId('canvas-console-button'));
+
+    await waitFor(() => expect(container.querySelector('iframe')).not.toBeNull());
+    expect(apiRequest.mock.calls.some(([path]) => String(path).includes('external-console'))).toBe(false);
+
+    externalConsoleStore.setMode('on');
+    servePath = (path) => {
+      if (path === '/api/labs/sample.json/nodes/1/external-console') {
+        return {
+          code: 200,
+          status: 'success',
+          data: { mode: 'primary', scheme: 'ssh', host: '192.168.7.9', port: 22001, console: 'ssh' },
+        };
+      }
+      return labLoadPayloads()[path] ?? { code: 200, status: 'success', data: {} };
+    };
+
+    fireEvent.click(screen.getByTestId('canvas-console-button'));
+    await waitFor(() => expect(clickedHrefs).toContain('ssh://192.168.7.9:22001'));
+  });
+
+  it('http/https console: pre-opens tab synchronously before awaiting API and navigates it on resolve', async () => {
+    const replace = vi.fn();
+    const close = vi.fn();
+    const popup = { opener: window, closed: false, location: { replace }, close } as unknown as Window;
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
+    const pending = Promise.withResolvers<Payload>();
+    try {
+      const { container } = render(LabEditorPage);
+      await waitFor(() => screen.getByTestId('canvas-console-button'));
+
+      plantNode({ id: 1, name: 'web-1', type: 'qemu', status: 2, console: 'https' });
+      apiRequest.mockImplementation(async (path: string) => {
+        if (path === '/api/labs/sample.json/nodes/1/external-console?prefer_request_host=true') {
+          return await pending.promise;
+        }
+        return labLoadPayloads()[path] ?? { code: 200, status: 'success', data: {} };
+      });
+
+      fireEvent.click(screen.getByTestId('canvas-console-button'));
+      // Pre-open happens synchronously inside the click handler before the API resolves.
+      expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
+      expect(popup.opener).toBeNull();
+      expect(replace).not.toHaveBeenCalled();
+
+      pending.resolve({
+        code: 200,
+        status: 'success',
+        data: { mode: 'primary', scheme: 'https', host: '10.0.0.5', port: 30443, console: 'https' },
+      });
+      await waitFor(() => expect(replace).toHaveBeenCalledWith('https://10.0.0.5:30443'));
+      expect(close).not.toHaveBeenCalled();
+      expect(container.querySelector('iframe')).toBeNull();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('http/https console: on requests without prefer_request_host and failure closes pre-opened tab and toasts without HTML5 fallback', async () => {
+    externalConsoleStore.setMode('on');
+    const replace = vi.fn();
+    const close = vi.fn();
+    const popup = { opener: window, closed: false, location: { replace }, close } as unknown as Window;
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
+    const { messages, unsubscribe } = captureToasts();
+    try {
+      const { container } = render(LabEditorPage);
+      await waitFor(() => screen.getByTestId('canvas-console-button'));
+
+      plantNode({ id: 1, name: 'web-1', type: 'qemu', status: 2, console: 'http', secondConsole: 'https' });
+      servePath = (path) => {
+        if (path === '/api/labs/sample.json/nodes/1/external-console') {
+          return { code: 400, status: 'fail', message: 'External console launching is disabled.' };
+        }
+        return labLoadPayloads()[path] ?? { code: 200, status: 'success', data: {} };
+      };
+
+      fireEvent.click(screen.getByTestId('canvas-console-button'));
+      expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
+      await waitFor(() =>
+        expect(messages.some((message) => message.includes('External console launching is disabled.'))).toBe(true)
+      );
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(replace).not.toHaveBeenCalled();
+      expect(container.querySelector('iframe')).toBeNull();
+    } finally {
+      unsubscribe();
+      openSpy.mockRestore();
+    }
+  });
+  it('http/https console: toasts immediately and skips API request when browser blocks the pop-up', async () => {
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    const { messages, unsubscribe } = captureToasts();
+    try {
+      render(LabEditorPage);
+      await waitFor(() => screen.getByTestId('canvas-console-button'));
+      plantNode({ id: 1, name: 'web-1', type: 'qemu', status: 2, console: 'https' });
+
+      await fireEvent.click(screen.getByTestId('canvas-console-button'));
+      await waitFor(() =>
+        expect(messages.some((message) => message.toLowerCase().includes('pop-up blocked'))).toBe(true)
+      );
+      const calledPaths = apiRequest.mock.calls.map((call) => String(call[0]));
+      expect(calledPaths.some((path) => path.includes('external-console'))).toBe(false);
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
+    } finally {
+      unsubscribe();
+      openSpy.mockRestore();
+    }
+  });
+
+  it('secondary https console normalizes casing/whitespace for both external toggle off and on', async () => {
+    const replace = vi.fn();
+    const close = vi.fn();
+    const popup = { opener: window, closed: false, location: { replace }, close } as unknown as Window;
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
+    try {
+      const { container } = render(LabEditorPage);
+      await waitFor(() => screen.getByTestId('canvas-console-button'));
+
+      plantNode({ id: 1, name: 'web-2', type: 'qemu', status: 2, console: 'ssh', secondConsole: ' HTTPS ' });
+      servePath = (path) => {
+        if (path === '/api/labs/sample.json/nodes/1/external-console?mode=second&prefer_request_host=true') {
+          return {
+            code: 200,
+            status: 'success',
+            data: { mode: 'second', scheme: 'https', host: '10.0.0.8', port: 30444, console: 'https' },
+          };
+        }
+        if (path === '/api/labs/sample.json/nodes/1/external-console?mode=second') {
+          return {
+            code: 200,
+            status: 'success',
+            data: { mode: 'second', scheme: 'https', host: '10.0.0.9', port: 30445, console: 'https' },
+          };
+        }
+        return labLoadPayloads()[path] ?? { code: 200, status: 'success', data: {} };
+      };
+
+      testGlobals.__externalConsoleTestMode = 'second';
+      await fireEvent.click(screen.getByTestId('canvas-console-button'));
+      await waitFor(() => expect(replace).toHaveBeenCalledWith('https://10.0.0.8:30444'));
+
+      externalConsoleStore.setMode('on');
+      await fireEvent.click(screen.getByTestId('canvas-console-button'));
+      await waitFor(() => expect(replace).toHaveBeenCalledWith('https://10.0.0.9:30445'));
+      expect(container.querySelector('iframe')).toBeNull();
+    } finally {
+      delete testGlobals.__externalConsoleTestMode;
+      openSpy.mockRestore();
+    }
+  });
+
+  it('console node switcher resets selection after launching an http/https browser console', async () => {
+    const replace = vi.fn();
+    const close = vi.fn();
+    const popup = { opener: window, closed: false, location: { replace }, close } as unknown as Window;
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
+    const twoNodes = {
+      ...NODES,
+      '2': {
+        id: 2,
+        name: 'web-2',
+        type: 'qemu',
+        status: 2,
+        cpu: 1,
+        ram: 512,
+        console: 'https',
+        interfaces: [],
+      },
+    };
+    servePath = (path) => {
+      if (path === '/labs/sample.json/nodes') {
+        return { code: 200, status: 'success', data: twoNodes };
+      }
+      if (path === '/api/labs/sample.json/nodes/2/external-console?prefer_request_host=true') {
+        return {
+          code: 200,
+          status: 'success',
+          data: { mode: 'primary', scheme: 'https', host: '10.0.0.5', port: 30443, console: 'https' },
+        };
+      }
+      return labLoadPayloads()[path] ?? { code: 200, status: 'success', data: {} };
+    };
+
+    try {
+      render(LabEditorPage);
+      await waitFor(() => screen.getByTestId('canvas-console-button'));
+      plantNode(twoNodes['1']);
+      await fireEvent.click(screen.getByTestId('canvas-console-button'));
+
+      const selector = (await screen.findByLabelText('Console target')) as HTMLSelectElement;
+      expect(selector.value).toBe('1');
+
+      await fireEvent.change(selector, { target: { value: '2' } });
+      await waitFor(() => expect(replace).toHaveBeenCalledWith('https://10.0.0.5:30443'));
+      expect(selector.value).toBe('1');
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });
