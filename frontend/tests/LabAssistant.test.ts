@@ -184,8 +184,24 @@ describe('LabAssistant when the provider rejects tools', () => {
     await send();
     expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
     await emit('notice', { reason: 'tools_unsupported', message: TOOLS_MESSAGE });
+    // The status is read when the turn ends, not while it still counts as running.
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(1);
+    await emit('done', { status: 'succeeded' });
     expect(await screen.findByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
     expect(screen.getByTestId('assistant-notice')).toHaveTextContent(TOOLS_MESSAGE);
+  });
+
+  it('shows no banner, and still lets the user send again, when the turn fell back without a confirmed rejection', async () => {
+    // A probe that got no answer sends the same notice, but the server remembers nothing.
+    loadLabAssistantStatus.mockResolvedValue(status());
+    renderPanel();
+    await send();
+    await emit('notice', { reason: 'tools_unsupported', message: TOOLS_MESSAGE });
+    await emit('done', { status: 'succeeded' });
+    await waitFor(() => expect(loadLabAssistantStatus).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+    typeRequest('Again');
+    await waitFor(() => expect(screen.getByTestId('assistant-send')).toBeEnabled());
   });
 
   it('clears the banner when the status stops reporting the rejection', async () => {

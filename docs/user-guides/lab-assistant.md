@@ -296,7 +296,7 @@ When the server has confirmed that the model refuses tool calls, a banner shows 
 
 > This model or provider does not support tool calls, so the assistant answers without them. It cannot read console output, run commands or prepare changes. To use tool calling, choose a model that supports it in the AI Lab Assistant settings; an administrator can change this.
 
-Everyone who can open the assistant sees this message. It names no provider address, key or model. The banner goes away when an administrator saves or tests the AI Lab Assistant settings, because nova-ve then tries tools again on the next question.
+Everyone who can open the assistant sees the same message. When an administrator saves or tests the AI Lab Assistant settings, nova-ve forgets the verdict and tries tools again on the next question; the banner clears when the panel next reads the assistant's status (after your next answer, or when you reopen the panel). It also clears about an hour after it was set, when nova-ve tries tools again.
 
 A single-step answer can still propose builds, edits and layouts. It cannot look up logs, recordings or live state, so it may be less accurate on those. Choose a model that supports tool calls for troubleshooting questions.
 

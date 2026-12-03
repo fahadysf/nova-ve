@@ -93,12 +93,14 @@ MAX_PROGRESS_EVENTS = 60
 # How long an endpoint that refused tool definitions goes straight to the single-shot path.
 TOOLS_UNSUPPORTED_TTL_SECONDS = 3600.0
 # The one wording for "the provider refuses tool calls" (#624): the turn's notice, the status field and the panel's
-# banner all carry it. It names no endpoint, key or model, so any user may be shown it.
-TOOLS_UNSUPPORTED_MESSAGE = (
-    "This model or provider does not support tool calls, so the assistant answers without them. "
-    "It cannot read console output, run commands or prepare changes. "
+# banner all carry it. It names no endpoint, key or model.
+TOOLS_UNSUPPORTED_GUIDANCE = (
     "To use tool calling, choose a model that supports it in the AI Lab Assistant settings; "
     "an administrator can change this."
+)
+TOOLS_UNSUPPORTED_MESSAGE = (
+    "This model or provider does not support tool calls, so the assistant answers without them. "
+    "It cannot read console output, run commands or prepare changes. " + TOOLS_UNSUPPORTED_GUIDANCE
 )
 PROGRESS_INTERVAL_SECONDS = 0.5
 HEARTBEAT_SECONDS = 15.0
@@ -1495,8 +1497,8 @@ class LabAssistantService:
     def _tools_view(settings: Any, user: UserRead, rejected: bool = False) -> dict:
         return {
             "enabled": bool(getattr(settings, "LAB_ASSISTANT_TOOLS_ENABLED", True)),
-            # The server has confirmed that the current provider and model refuse tool calls (#624). The message
-            # carries no provider detail, so it is safe for every user.
+            # The server has confirmed that the current provider and model refuse tool calls (#624). The message is
+            # the same constant for every user.
             "provider_rejects_tools": rejected,
             "provider_rejects_tools_message": TOOLS_UNSUPPORTED_MESSAGE if rejected else None,
             # The modes this user may choose (#562).
@@ -1944,7 +1946,10 @@ class LabAssistantService:
         provider = self._provider(self._settings())
         if provider is not None and self._tools_known_unsupported(provider):
             # The model could not call read_recording, and the note says to: say so now instead.
-            raise AssistantRefusal(409, "tools_unsupported", TOOLS_UNSUPPORTED_MESSAGE)
+            raise AssistantRefusal(
+                409, "tools_unsupported",
+                "This model or provider does not support tool calls, so it cannot read recordings. " + TOOLS_UNSUPPORTED_GUIDANCE,
+            )
         recording_id = str(context["recording_id"])
         try:
             async with self._db() as session:

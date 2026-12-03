@@ -172,6 +172,8 @@
   // What the tool-using assistant did this turn, and what it wants the user to know.
   let steps: AssistantStep[] = [];
   let notices: AssistantNotice[] = [];
+  // This turn fell back to answering without tools: read the status when it ends, to show the banner (#624).
+  let toolsNoticeSeen = false;
   // What the assistant may do in the next turn, and the requests it made for approval (#562).
   let mode: AssistantMode = 'observe';
   let reviewPlans: Record<string, AssistantAnyPlan> = {};
@@ -477,14 +479,20 @@
   // Status and conversation
   // -------------------------------------------------------------------------
 
+  let statusRequest = 0;
+
   async function loadStatus() {
+    const request = ++statusRequest;
     try {
-      status = await loadLabAssistantStatus(labId);
+      const loaded = await loadLabAssistantStatus(labId);
+      // A newer read is under way: this one is out of date.
+      if (request !== statusRequest) return;
+      status = loaded;
       usage = status.usage;
       statusError = '';
       adoptOwnGrant(status.autonomy_grant ?? null);
     } catch (failure) {
-      if (destroyed) return;
+      if (destroyed || request !== statusRequest) return;
       statusError = messageOf(failure, 'Could not reach the lab assistant.');
     }
   }
@@ -659,8 +667,9 @@
         }
         // Autonomous mode stopped applying changes in this answer (#563): the session may have ended.
         if (notice && grantLive && isAutonomyHaltReason(notice.reason)) void syncGrant();
-        // The server remembers a confirmed rejection, so the status now reports it: show the banner.
-        if (notice?.reason === TOOLS_UNSUPPORTED_REASON) void loadStatus();
+        // The server may now remember a rejection: the status is read once the turn is over (not before, or it
+        // would report this very turn as busy).
+        if (notice?.reason === TOOLS_UNSUPPORTED_REASON) toolsNoticeSeen = true;
         break;
       }
       case 'usage':
@@ -673,8 +682,12 @@
         break;
       case 'done':
         if (grantLive) void syncGrant();
-        // Settings may have changed since: the banner clears when the status no longer reports the rejection.
-        if (status?.tools?.provider_rejects_tools) void loadStatus();
+        // The banner follows the status: it appears when this turn confirmed a rejection, and clears when settings
+        // changed since it was reported.
+        if (toolsNoticeSeen || status?.tools?.provider_rejects_tools) {
+          toolsNoticeSeen = false;
+          void loadStatus();
+        }
         if (turn) {
           adoptTurn({ ...turn, steps, status: (data as { status: AssistantTurn['status'] }).status,
             reason: (data as { reason?: string }).reason ?? null, message: (data as { message?: string }).message ?? null });

@@ -599,7 +599,7 @@
         <p id="assistant-tools-help" class="text-[11px] leading-relaxed text-gray-500">
           The assistant reads the lab, its nodes and logs before it answers. It cannot change anything
           without a plan the user reviews. Turned off, it answers from a summary of the lab only. If the model
-          refuses tool calls, users see a banner saying so; choose a model that supports tool calling here.
+          refuses tool calls, users see a banner saying so; choose a model that supports tool calling in the provider settings.
         </p>
         <label class="flex items-center gap-2 text-sm text-gray-200">
           <input
