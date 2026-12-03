@@ -652,6 +652,11 @@
   /** A hint asked for from the task panel: the server reads the step, the conversation shows the answer. */
   function askHint(request: { task_id: number; step_id: number; level: HintLevel; confirm: boolean }) {
     tab = 'chat';
+    if (!status?.can_send || running || sending || applied) {
+      // Nothing is sent: leave focus where the reason is shown (the conversation), not on a button that is hidden now.
+      void tick().then(() => (inputElement && !inputElement.disabled ? inputElement : document.getElementById('assistant-tab-chat'))?.focus());
+      return;
+    }
     void send({
       text: `Give me a ${request.level === 'nudge' ? 'nudge' : request.level === 'command' ? 'hint about the command to use' : 'full solution'} for step ${request.step_id} of task ${request.task_id}.`,
       context: { kind: 'hint', ...request }
@@ -676,7 +681,8 @@
         message: text,
         conversation_id: conversation?.id ?? readStoredConversation(window.sessionStorage, labId),
         lab: labId,
-        mode,
+        // A hint is an answer, never an action: it always runs in observe mode.
+        mode: extra ? 'observe' : mode,
         ...(extra ? { context: extra.context } : {})
       });
       if (destroyed) return;

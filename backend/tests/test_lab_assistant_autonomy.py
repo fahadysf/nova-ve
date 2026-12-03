@@ -1603,3 +1603,20 @@ async def test_autonomous_offers_the_task_tools_and_a_task_list_always_stays_a_c
     assert "tasks" not in saved(labs) or saved(labs)["tasks"] == []
     [step] = snapshot["steps"]
     assert step["label"].endswith("awaiting approval")
+
+
+async def test_a_hint_turn_in_a_live_grants_conversation_applies_nothing(client, auto, labs, monkeypatch):
+    task = {"id": 1, "title": "OSPF", "body": "", "steps": [{"id": 1, "text": "Neighbors", "hints": {"nudge": "x"}}]}
+    rewrite(labs, lambda document: document.update({"tasks": [task]}))
+    _grant, conversation_id = await grant_on(client)
+    before = ram(labs)
+    auto.script.steps[:] = [use(call("update_node", node_id=1, changes={"ram": before + 64})), say("Done.")]
+    body = {**start_turn_body(conversation_id), "context": {"kind": "hint", "task_id": 1, "step_id": 1, "level": "nudge"}}
+    response = await client.post(f"{BASE}/turns", json=body)
+    assert response.status_code == 202, response.text
+    record = auto._turns[response.json()["data"]["id"]]
+    await record.task
+    await auto.settle()
+    assert record.mode == "observe" and ram(labs) == before
+    refused = payload(tool_messages(auto.script.calls[-1])[-1])
+    assert refused["error"]["reason"] == "not_in_mode"

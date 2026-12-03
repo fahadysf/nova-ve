@@ -182,7 +182,7 @@ Each step has a status chip with an icon and words: **Done**, **Not done**, **Co
 **Check my work** types the step's check commands on the lab's nodes, as you, and tests the output against the patterns its author wrote. The step is **Done** when every check passes, **Not done** when a check ran and failed, and **Could not check** when a check could not run. Open **Why: what the devices showed** under the step to see the output the verdict is based on (secrets are removed, and long output is cut to about 600 characters around the first match).
 
 - Checks run only read-only commands such as `show ip ospf neighbor`. A command that configures, saves or pings, or that uses a character the console profile rejects, is refused when tasks are saved and again every time a check runs. Whether a pipe such as `| include` is accepted depends on the node's console profile; a pipe the profile does not allow is refused.
-- A check needs the assistant and **Let the assistant read node consoles** to be on, a running node with a supported console, and a console that is free: if you have the node's console open and are typing, or someone else is using it, the check reports **busy**. The reasons you can see are: node not running, no supported console, console access turned off, command not read-only, busy, took too long, console needs a saved sign-in, console inside a session to another device, console not available.
+- A check needs the assistant and **Let the assistant read node consoles** to be on, a running node with a supported console, and a console that is free: if you have the node's console open and are typing, or someone else is using it, the check reports **busy**. The reasons you can see are: node not running, no supported console, console access turned off, command not read-only, busy, took too long, console needs a saved sign-in, console inside a session to another device, console not available, or output cut off (the command output was cut off, so a pattern that must not appear cannot be confirmed).
 - A step without checks has no **Check my work**: only its author can confirm it.
 - The assistant can run the same check for you in the conversation (the tool `check_my_work`), and it can read the task list and your progress (`get_tasks`). It never sees the hints or the checks, but the evidence of a check it runs includes the command that was typed and the matching device output.
 
@@ -190,7 +190,7 @@ Your progress is yours: it is stored on the server per user and per lab, readabl
 
 ### Hints
 
-Each step can offer three hints: a **Nudge**, the **Command** to use, and the full **Solution**. An authored hint is shown exactly as written. The solution asks "Show the full solution?" first. If the author wrote no hint at a level, the button asks the assistant instead: it answers in the conversation at that level (a nudge names no commands and no values, a command hint names the command family, a solution gives the steps). The server reads the step itself, so the request carries only which step and which level. The hints you used are recorded in your progress; the answer never changes a status.
+Each step can offer three hints: a **Nudge**, the **Command** to use, and the full **Solution**. An authored hint is shown exactly as written. The solution asks "Show the full solution?" first. If the author wrote no hint at a level, the button asks the assistant instead: it answers in the conversation at that level (a nudge names no commands and no values, a command hint names the command family, a solution gives the steps). The server reads the step itself, so the request carries only which step and which level. The hints you used are recorded in your progress; the answer never changes a status. A hint always runs in Observe mode, even in a conversation with Autonomous mode on: it can read, never change anything.
 
 ### Writing tasks
 
@@ -292,7 +292,7 @@ Autonomous mode adds `assistant.autonomy.grant` (a session turned on, or refused
 
 ### Task routes
 
-These routes work on a lab's tasks. They need access to the lab; changing tasks and reading hints and patterns needs the administrator or editor role.
+These routes work on a lab's tasks. They are session-only: they refuse API tokens, because a check types into your consoles and progress is personal. They need access to the lab; changing tasks and reading hints and patterns needs the administrator or editor role.
 
 | Route | What it does |
 | --- | --- |

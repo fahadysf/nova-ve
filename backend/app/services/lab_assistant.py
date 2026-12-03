@@ -1557,6 +1557,10 @@ class LabAssistantService:
         context: dict | None = None,
     ) -> dict:
         self._require_configured()
+        if context and context.get("kind") == "hint":
+            # A hint is an answer, never an action: whatever mode the client sent (Autonomous included), the
+            # server runs it in observe mode, with no change tools and no grant.
+            mode = agent.MODE_OBSERVE
         if mode not in agent.MODE_TOOLS:
             raise AssistantRefusal(422, "invalid_request", "That assistant mode does not exist.")
         if mode not in agent.allowed_modes(self._settings(), user):
@@ -1591,11 +1595,6 @@ class LabAssistantService:
         if not usage["unlimited"] and (usage["remaining"] or 0) < MIN_RESERVATION_TOKENS:
             raise AssistantRefusal(429, "usage_limit", "You reached today's assistant usage limit.")
 
-        if hint_args is not None:
-            # Only a turn that is going to run counts as a hint asked for.
-            from app.services import lab_tasks
-
-            await lab_tasks.record_hint(*hint_args)
         now = _now()
         # Plan outcomes since the previous turn ride with this message, so the model learns what happened.
         outcomes, conversation.pending_outcomes = conversation.pending_outcomes, []
@@ -1617,6 +1616,15 @@ class LabAssistantService:
         conversation.active_turn_id = turn.id
         self._emit(turn, "accepted", {"turn_id": turn.id, "conversation_id": conversation.id})
         turn.task = asyncio.create_task(self._run_turn(turn, conversation, text), name=f"lab-assistant-{turn.id}")
+        if hint_args is not None:
+            # Only an accepted turn counts as a hint asked for. This await comes after the turn is registered: the
+            # admission checks above and the registration share no await, so concurrent starts cannot slip past them.
+            from app.services import lab_tasks
+
+            try:
+                await lab_tasks.record_hint(*hint_args)
+            except Exception:  # noqa: BLE001 — the hint log must never fail a turn that is already running
+                logger.exception("lab assistant turn %s: recording the hint failed", turn.id)
         return self._turn_view(turn)
 
     async def _context_note(self, user: UserRead, scoped: str | None, context: dict) -> tuple[str, tuple]:
@@ -2388,7 +2396,7 @@ class LabAssistantService:
         if tool in ("apply_console_config", "save_node_config"):
             return await self._console_config_draft(user, scoped, data, tool, args)
         if tool == "propose_tasks":
-            return self._tasks_draft(user, scoped, data, args)
+            return await self._tasks_draft(user, scoped, data, args)
         raise DesignRejected(f"{tool} is not a review request.", reason="invalid_request")
 
     async def _console_config_draft(self, user: UserRead, scoped: str, data: dict, tool: str, args: dict) -> dict:
@@ -2520,7 +2528,7 @@ class LabAssistantService:
             "nodes": [_bound_node(request.node_id, node)], "destructive": False,
         }
 
-    def _tasks_draft(self, user: UserRead, scoped: str, data: dict, args: dict) -> dict:
+    async def _tasks_draft(self, user: UserRead, scoped: str, data: dict, args: dict) -> dict:
         """A new task list for the open lab, validated as the PUT route validates it, with the before and after.
 
         The list replaces the lab's tasks, so the card shows what goes and what is added. Nothing is saved here.
@@ -2547,9 +2555,9 @@ class LabAssistantService:
                 reason="invalid_request",
             )
         target = _lab_target(data, scoped)
-        lines = [f'  lab "{target["name"]}" ({scoped}) at revision {target["revision"]}'] + _tasks_diff_lines(
-            before, after, data.get("nodes") or {},
-        )
+        # A large list takes the diff a while: off the event loop.
+        changes = await asyncio.to_thread(_tasks_diff_lines, before, after, data.get("nodes") or {})
+        lines = [f'  lab "{target["name"]}" ({scoped}) at revision {target["revision"]}'] + changes
         summary = f"save {_count(len(after), 'task')} (now {len(before)})"
         preview = {
             "kind": KIND_TASKS, "target": target, "text": _diff_text(lines), "summary": summary, "destructive": False,

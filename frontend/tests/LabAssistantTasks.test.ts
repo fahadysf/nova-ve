@@ -79,7 +79,18 @@ describe('the Tasks tab', () => {
     const body = startAssistantTurn.mock.calls[0][0];
     expect(body.context).toEqual({ kind: 'hint', task_id: 1, step_id: 1, level: 'nudge', confirm: false });
     expect(body.lab).toBe(LAB);
+    expect(body.mode).toBe('observe');
     expect(JSON.stringify(body.context)).not.toContain('Check neighbors');
     expect(screen.getByTestId('assistant-tab-chat').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('sends a hint turn in observe mode and keeps focus visible when nothing can be sent', async () => {
+    loadTasks.mockResolvedValue(withTasks);
+    loadLabAssistantStatus.mockResolvedValue(status({ can_send: false, blocked_reason: 'usage_limit', tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, console: true } }));
+    render(LabAssistant, { props: { labId: LAB, labName: 'Existing lab' } });
+    await fireEvent.click(await screen.findByTestId('assistant-tab-tasks'));
+    await fireEvent.click(await screen.findByTestId('step-hint-nudge'));
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('assistant-tab-chat')));
   });
 });

@@ -935,11 +935,100 @@ async def test_output_the_patterns_did_not_see_cannot_prove_an_absence(client, w
     console.outputs[(1, "show ip route")] = "x" * (lab_tasks.MAX_EVAL_CHARS + 10) + "\nend"
     data = (await check(client)).json()["data"]
     assert (data["status"], data["reason"]) == ("error", "output_truncated")
-    console.outputs[(1, "show ip route")] = "a " + "y" * 5000 + " secret " * 3
     # A line the redaction withheld whole was never read for the pattern either.
-    monkey = console_profiles.WITHHELD_LINE
-    console.outputs[(1, "show ip route")] = f"ok\n{monkey}\n"
+    console.outputs[(1, "show ip route")] = f"ok\n{console_profiles.WITHHELD_LINE}\n"
     data = (await check(client)).json()["data"]
     assert (data["status"], data["reason"]) == ("error", "output_truncated")
     console.outputs[(1, "show ip route")] = "short and clean"
     assert (await check(client)).json()["data"]["status"] == "done"
+
+
+# -- turn admission and hint turns (round 3) ----------------------------------------------------------------
+
+
+def hint_body(lab=LAB, conversation_id=None, mode="observe"):
+    body = {"message": "hint", "lab": lab, "mode": mode,
+            "context": {"kind": "hint", "task_id": 1, "step_id": 1, "level": "nudge"}}
+    if conversation_id:
+        body["conversation_id"] = conversation_id
+    return body
+
+
+def seed_labs(labs, count):
+    names = []
+    for index in range(count):
+        name = f"team/lab{index}.json"
+        lab = layout_lab(lab_id=f"{index + 1}0000000-0000-0000-0000-000000000000")
+        lab["tasks"] = [make_task()]
+        write_lab(labs, name, lab)
+        names.append(name)
+    return names
+
+
+async def race(client, bodies):
+    import asyncio
+
+    return await asyncio.gather(*(client.post(f"{BASE}/turns", json=body) for body in bodies))
+
+
+def held(gate):
+    """A model answer that waits for ``gate``: the admitted turn stays running while the others try to start."""
+
+    async def answer(_info):
+        await gate.wait()
+        return say("x")
+
+    return answer
+
+
+@pytest.mark.parametrize("count", [2, 5])
+async def test_concurrent_hint_turns_on_several_labs_admit_exactly_one(client, who, labs, console, make_service, count):
+    names = seed_labs(labs, count)
+    import asyncio
+
+    gate = asyncio.Event()
+    service = make_service(*[held(gate)] * 5)
+    responses = await race(client, [hint_body(name) for name in names])
+    assert sorted(response.status_code for response in responses) == [202] + [429] * (count - 1)
+    running = [turn for turn in service._turns.values() if turn.status == "running"]
+    assert len(running) == 1
+    gate.set()
+    for turn in list(service._turns.values()):
+        if turn.task is not None:
+            await turn.task
+    # Only the admitted turn recorded a hint.
+    recorded = [
+        name for name in names if lab_tasks.progress_path(labs / name, who["user"].username).exists()
+    ]
+    assert len(recorded) == 1
+
+
+async def test_concurrent_hint_turns_in_one_conversation_admit_exactly_one(client, who, labs, console, make_service):
+    seed(labs)
+    import asyncio
+
+    gate = asyncio.Event()
+    service = make_service(say("first"), *[held(gate)] * 5)
+    first = await client.post(f"{BASE}/turns", json={"message": "hello", "lab": LAB})
+    conversation_id = first.json()["data"]["conversation_id"]
+    await service._turns[first.json()["data"]["id"]].task
+    responses = await race(client, [hint_body(conversation_id=conversation_id) for _ in range(5)])
+    assert sorted(response.status_code for response in responses) == [202] + [429] * 4
+    conversation = service._conversations[conversation_id]
+    gate.set()
+    for turn in list(service._turns.values()):
+        if turn.task is not None:
+            await turn.task
+    users = [message for message in conversation.messages if message.role == "user"]
+    assert len(users) == 2
+
+
+async def test_a_hint_turn_runs_in_observe_mode_whatever_the_client_sends(client, who, labs, console, make_service):
+    seed(labs)
+    service = make_service(say("A nudge."))
+    response = await client.post(f"{BASE}/turns", json=hint_body(mode="review"))
+    assert response.status_code == 202
+    record = service._turns[response.json()["data"]["id"]]
+    await record.task
+    assert record.mode == "observe" and record.grant_id is None
+    assert "update_node" not in service.script.calls[0]["tools"] and "propose_tasks" not in service.script.calls[0]["tools"]

@@ -342,6 +342,12 @@ describe('the editor', () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('tasks-edit')));
   });
 
+  it('focuses the Edit tasks button when the editor is cancelled', async () => {
+    await openEditor();
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('tasks-edit')));
+  });
+
   it('adds a check with a node choice and a command', async () => {
     await openEditor();
     await fireEvent.click(screen.getAllByTestId('editor-add-check')[0]);

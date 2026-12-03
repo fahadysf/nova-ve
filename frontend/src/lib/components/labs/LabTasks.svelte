@@ -206,6 +206,13 @@
     }
   }
 
+  async function cancelEdit() {
+    editing = false;
+    editorData = null;
+    await tick();
+    editButton?.focus();
+  }
+
   async function saved() {
     editing = false;
     editorData = null;
@@ -251,7 +258,7 @@
         {nodes}
         initial={editorData}
         onSaved={saved}
-        onCancel={() => (editing = false)}
+        onCancel={cancelEdit}
         onReload={edit}
       />
     {/key}
