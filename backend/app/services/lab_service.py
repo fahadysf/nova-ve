@@ -21,7 +21,7 @@ from app.services.cloud_inventory_service import (
     bridge_dhcp_enabled,
     nat_cloud_ipam_lock_async,
 )
-from app.services.console_recording import RECORDINGS_FOLDER
+from app.services.console_recording import ASSISTANT_FOLDER, RECORDINGS_FOLDER, lab_recordings_sidecar
 from app.services.lab_lock import LabLockTimeout, folder_namespace_lock_async, lab_lock, lab_lock_async
 from app.services.lab_paths import FOLDER_DELETIONS, LabMembershipPathError
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
@@ -763,6 +763,21 @@ def _cleanup_and_unlink_lab(filename: str, data: dict) -> None:
     if work_root is not None and work_root.exists():
         shutil.rmtree(work_root)
     _lab_file_path(filename).unlink(missing_ok=True)
+    _remove_assistant_stores(filename)
+
+
+def _remove_assistant_stores(filename: str) -> None:
+    """Delete the lab assistant's stores of a deleted lab (#564: practice faults and task progress).
+
+    They describe a lab that no longer exists, and left behind they would block a later lab moved to the same
+    path. Recordings are kept, as before. Never fails the delete.
+    """
+    try:
+        stores = lab_recordings_sidecar(_lab_file_path(filename)) / ASSISTANT_FOLDER
+        if stores.is_dir() and not stores.is_symlink():
+            shutil.rmtree(stores)
+    except (OSError, ValueError):
+        logger.exception("delete_lab: could not remove the assistant's stores of %s", filename)
 
 
 def _validate_lab_membership_path(filename: str) -> None:
@@ -1058,6 +1073,7 @@ class LabService:
         except (OSError, ValueError) as exc:
             logger.warning("delete_lab: could not read %s for runtime cleanup (%s)", filename, exc)
             await unlink_lab_file(filename, locked=True)
+            _remove_assistant_stores(filename)
             return False
         _, cancelled = await run_mutation(_cleanup_and_unlink_lab, filename, data)
         return cancelled

@@ -1325,3 +1325,37 @@ async def test_a_set_aside_record_hides_only_the_node_it_names(client, faults, a
 
     nodes = {node["node_id"]: node["diff"]["status"] for node in response.json()["data"]["nodes"]}
     assert nodes == {1: "ok", 2: "hidden"}
+
+
+# -- a deleted lab takes its assistant stores with it ----------------------------------------------------------------
+
+
+async def test_a_deleted_labs_assistant_stores_go_and_never_block_a_move(client, faults, labs, who, monkeypatch):
+    from app.services import lab_service
+
+    service = faults
+    # No host runtime in these tests: the delete's node and network cleanup has nothing to do.
+    monkeypatch.setattr(lab_service, "_cleanup_lab_node_runtime", lambda data, filename: None)
+    monkeypatch.setattr(lab_service, "_cleanup_lab_network_runtime", lambda data, filename: None)
+    _plan, record = await injected(client, service)
+    service.checker.outputs[(1, "show ip ospf neighbor")] = "FULL"
+    assert (await client.post(f"{TASKS}/fault:{record['fault_id']}/steps/1/check")).status_code == 200
+    stores = lab_faults.faults_path(lab_file()).parent
+    assert (stores / "faults.json").exists() and (stores / "progress").is_dir()
+
+    who["user"] = ROOT  # the lab is not registered: only an administrator deletes it
+    deleted = await client.delete(f"/api/labs/_/{LAB}")
+
+    assert deleted.status_code == 200 and deleted.json()["status"] == "success", deleted.text
+    assert not (labs / LAB).exists() and not stores.exists()
+    # Another lab of the same file name, with assistant data of its own, moves into the folder.
+    other = labs / "team" / "elsewhere" / "existing.json"
+    write_lab(labs, "team/elsewhere/existing.json", layout_lab(lab_id=OTHER_ID))
+    theirs = lab_faults.faults_path(other)
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text(json.dumps({"faults": [a_record(lab_id=OTHER_ID)]}))
+
+    moved = await client.post("/api/labs/_/team/elsewhere/existing.json/move", json={"target_folder": "team"})
+
+    assert moved.status_code == 200 and moved.json()["status"] == "success", moved.text
+    assert [entry["lab_id"] for entry in stored_records()] == [OTHER_ID]
