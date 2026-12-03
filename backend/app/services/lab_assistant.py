@@ -1233,11 +1233,29 @@ def _secret_word(word: str) -> bool:
     return len(word) >= 2 and any(keyword.startswith(word) for keyword in _SECRET_WORDS)
 
 
+_AREA_ID = re.compile(r"[0-9]+|[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
+
+
+def _safe_in_context(words: list[str], index: int) -> bool:
+    """A few exact words that begin a keyword but are common in teaching configurations, allowed where their
+    context shows they are not one: ``area`` before an area id (``area 0``, ``area 0.0.0.1``; ``area-password``
+    begins with it), ``domain`` before ``name``, ``lookup`` or ``list`` (``domain-password``), and ``to``
+    (``token``). Abbreviations (``ar``, ``dom``) and every other word are checked as before. Known limit: an IS-IS
+    ``area`` password that looks like an area id passes."""
+    word = words[index]
+    following = words[index + 1] if index + 1 < len(words) else ""
+    if word == "area":
+        return bool(_AREA_ID.fullmatch(following))
+    if word == "domain":
+        return following in ("name", "lookup", "list")
+    return word == "to"
+
+
 def _secret_words(line: str) -> bool:
     words = [word.strip("'\"").lower() for word in line.split()]
     while words and words[0] in _COMMAND_VERBS:
         words = words[1:]
-    if any(_secret_word(word) for word in words):
+    if any(_secret_word(word) and not _safe_in_context(words, index) for index, word in enumerate(words)):
         return True
     return (
         len(words) > 1 and len(words[0]) >= 4 and "snmp-server".startswith(words[0])

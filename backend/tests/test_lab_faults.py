@@ -299,7 +299,13 @@ IOS_LINES = [
     # Harmless lines refused all the same (documented).
     ("set community 65000:100", True), ("match community 10", True), ("key chain K1", True),
     ("ip ospf authentication null", True), ("ip ospf authentication message-digest", True),
-    ("network 10.0.0.0 0.0.0.255 area 0", True), ("ip domain name lab", True), ("description uplink to R2", True),
+    # Allowed in their safe context (coordinator decision): an area id after `area`, `domain name|lookup|list`, `to`.
+    ("network 10.0.0.0 0.0.0.255 area 0", False), ("network 10.0.12.0 0.0.0.255 area 1", False),
+    ("ip ospf 1 area 0.0.0.1", False), ("ip domain name lab.test", False), ("ip domain lookup", False),
+    ("ip domain list lab.test", False), ("description uplink to R2", False),
+    # ... and refused outside it, or abbreviated.
+    ("area Zq9xPW", True), ("area", True), ("ar 1", True), ("are 1", True), ("dom name x", True),
+    ("domain-p X", True), ("ip domain X", True), ("tok X", True),
     ("ip ospf network point-to-point", False),
     # Harmless lines that stay allowed.
     ("interface Ethernet0/1", False), ("shutdown", False), ("ip ospf cost 777", False),
@@ -320,8 +326,8 @@ VYOS_LINES = [
     # Critic round 3.
     ("set vpn ipsec site-to-site peer R2 pres X", True), ("set vpn ipsec site-to-site peer R2 presh X", True),
     ("set vpn ipsec site-to-site peer R2 preshared-k X", True),
-    # Refused all the same (documented): OSPF areas read as an abbreviation of area-password.
-    ("set protocols ospf area 0 network 10.0.0.0/24", True),
+    ("set protocols ospf area 0 network 10.0.0.0/24", False), ("set protocols ospf area 1 network 10.0.12.0/24", False),
+    ("set protocols isis area-passw X", True), ("set protocols ospf ar 1 network 10.0.12.0/24", True),
     # Allowed.
     ("set interfaces ethernet eth1 disable", False), ("set interfaces ethernet eth1 address 10.0.0.1/24", False),
     ("set protocols ospf interface eth1 cost 50", False), ("delete interfaces ethernet eth1 disable", False),
@@ -1476,3 +1482,13 @@ async def test_a_failed_move_puts_the_assistant_stores_back(client, faults, labs
     assert not lab_faults.faults_path(moved_file()).parent.exists()
     assert [entry["fault_id"] for entry in stored_records()] == [record["fault_id"]]
     assert [fault["fault_id"] for fault in await listed(client)] == [record["fault_id"]]
+
+
+async def test_a_wrong_ospf_area_fault_can_be_requested(client, faults):
+    service = faults
+    plan = await fault_plan(client, service, title="R1 has no OSPF neighbor",
+                            lines=["router ospf 1", "network 10.0.12.0 0.0.0.255 area 1"])
+    assert plan["kind"] == "console_config" and plan["valid"]
+    assert [entry["line"] for entry in plan["preview"]["diff"]["lines"]] == [
+        "router ospf 1", "network 10.0.12.0 0.0.0.255 area 1",
+    ]
