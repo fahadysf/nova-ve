@@ -432,8 +432,8 @@ describe('CustomNode console shortcut buttons and dblclick launch', () => {
     const secondBtn = screen.getByTestId('node-console-second-button');
     expect(primaryBtn).toHaveAttribute('aria-label', 'Open primary ssh console for R1');
     expect(secondBtn).toHaveAttribute('aria-label', 'Open second https console for R1');
-    expect(primaryBtn).toHaveClass('nodrag');
-    expect(secondBtn).toHaveClass('nodrag');
+    expect(primaryBtn).toHaveClass('nodrag', 'h-6', 'w-6');
+    expect(secondBtn).toHaveClass('nodrag', 'h-6', 'w-6');
 
     await fireEvent.click(primaryBtn);
     expect(onOpenConsole).toHaveBeenLastCalledWith(7, 'primary');
@@ -453,13 +453,13 @@ describe('CustomNode console shortcut buttons and dblclick launch', () => {
     expect(onOpenConsole).toHaveBeenCalledWith(7, 'primary');
   });
 
-  it('renders only primary console button when secondConsole is null', () => {
+  it('renders only primary console button when secondConsole is null on a running node', () => {
     render(CustomNode, {
       props: {
         data: {
           label: 'R2',
           nodeId: 8,
-          status: 0,
+          status: 2,
           console: 'telnet',
           secondConsole: null,
           interfaces: [],
@@ -472,6 +472,70 @@ describe('CustomNode console shortcut buttons and dblclick launch', () => {
       'Open primary telnet console for R2'
     );
     expect(screen.queryByTestId('node-console-second-button')).toBeNull();
+  });
+
+  it('omits console shortcuts and ignores blank-body dblclick on stopped nodes', async () => {
+    const onOpenConsole = vi.fn();
+    render(CustomNode, {
+      props: {
+        data: {
+          label: 'R3',
+          nodeId: 9,
+          status: 0,
+          console: 'telnet',
+          secondConsole: 'vnc',
+          interfaces: [],
+          onOpenConsole,
+        },
+      },
+    });
+
+    expect(screen.queryByTestId('node-console-primary-button')).toBeNull();
+    expect(screen.queryByTestId('node-console-second-button')).toBeNull();
+
+    await fireEvent.dblClick(screen.getByTestId('custom-node-card'));
+    expect(onOpenConsole).not.toHaveBeenCalled();
+  });
+
+  it('omits console shortcuts and ignores blank-body dblclick on transitioning nodes', async () => {
+    const onOpenConsole = vi.fn();
+    const { rerender } = render(CustomNode, {
+      props: {
+        data: {
+          label: 'R4',
+          nodeId: 10,
+          status: 2,
+          transientStatus: 'stopping',
+          console: 'telnet',
+          secondConsole: 'vnc',
+          interfaces: [],
+          onOpenConsole,
+        },
+      },
+    });
+
+    expect(screen.queryByTestId('node-console-primary-button')).toBeNull();
+    expect(screen.queryByTestId('node-console-second-button')).toBeNull();
+    await fireEvent.dblClick(screen.getByTestId('custom-node-card'));
+    expect(onOpenConsole).not.toHaveBeenCalled();
+
+    await rerender({
+      data: {
+        label: 'R4',
+        nodeId: 10,
+        status: 0,
+        transientStatus: 'starting',
+        console: 'telnet',
+        secondConsole: 'vnc',
+        interfaces: [],
+        onOpenConsole,
+      },
+    });
+
+    expect(screen.queryByTestId('node-console-primary-button')).toBeNull();
+    expect(screen.queryByTestId('node-console-second-button')).toBeNull();
+    await fireEvent.dblClick(screen.getByTestId('custom-node-card'));
+    expect(onOpenConsole).not.toHaveBeenCalled();
   });
 });
 

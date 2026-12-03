@@ -1879,7 +1879,7 @@ describe('TopologyCanvas link creation adopts the create response (#306)', () =>
 describe('TopologyCanvas console shortcut projection and double-click isolation', () => {
   const capabilities = { hotplug: false, max_nics: 8, machine: 'pc' } as TemplateCapabilities;
 
-  it('projects secondConsole, wider card width, and onOpenConsole callback into flow nodes', async () => {
+  it('projects secondConsole and onOpenConsole callback without widening cards', async () => {
     const node1: NodeData = {
       ...makeNode(1, 'R1', 2, capabilities),
       console: 'telnet',
@@ -1921,8 +1921,8 @@ describe('TopologyCanvas console shortcut projection and double-click isolation'
 
     const flowNode1 = nodes.find((entry) => entry.id === 'node1');
     const flowNode2 = nodes.find((entry) => entry.id === 'node2');
-    expect(flowNode1?.style).toBe('width: 176px;');
-    expect(flowNode2?.style).toBe('width: 200px;');
+    expect(flowNode1?.style).toBe('width: 152px;');
+    expect(flowNode2?.style).toBe('width: 152px;');
     expect(flowNode1?.data?.secondConsole).toBeNull();
     expect(flowNode2?.data?.secondConsole).toBe('vnc');
     expect(flowNode1?.data?.hasOnOpenConsole).toBe(true);

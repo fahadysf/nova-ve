@@ -202,7 +202,13 @@ test('network connection frame expands without moving nodes and collapses at low
 
 test('node card console shortcut buttons and blank-body double-click open consoles (#532)', async ({ page }) => {
   await openLab(page);
+  const stopped = page.locator('.svelte-flow__node[data-id="node1"]');
+  await expect(stopped.getByTestId('node-console-primary-button')).toHaveCount(0);
+  await stopped.locator('.nb-card').dblclick({ position: { x: 24, y: 24 } });
+  await expect(page.locator('iframe[src*="/nodes/1/html5"]')).toHaveCount(0);
+
   const running = page.locator('.svelte-flow__node[data-id="node2"]');
+  await running.hover();
   const primaryBtn = running.getByTestId('node-console-primary-button');
   const secondBtn = running.getByTestId('node-console-second-button');
   await expect(primaryBtn).toBeVisible();
@@ -210,9 +216,10 @@ test('node card console shortcut buttons and blank-body double-click open consol
 
   await secondBtn.click();
   await expect(page.locator('iframe[src*="/nodes/2/html5"][src*="console=second"]')).toBeVisible();
+  await page.getByRole('button', { name: 'Close console workspace' }).click();
 
   // Double-clicking the node card's blank body opens the primary console.
   const cardBody = running.locator('.nb-card');
   await cardBody.dblclick({ position: { x: 24, y: 24 } });
-  await expect(page.locator('iframe[src*="/nodes/2/html5"]').first()).toBeVisible();
+  await expect(page.locator('iframe[src*="/nodes/2/html5"]:not([src*="console=second"])')).toBeVisible();
 });

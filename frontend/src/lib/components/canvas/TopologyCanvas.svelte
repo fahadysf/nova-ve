@@ -866,8 +866,7 @@
 
   function nodeCardWidth(node: NodeData): number {
     const savedWidth = node.width ? Number.parseInt(node.width, 10) : 0;
-    const minWidth = node.secondConsole?.trim() ? 200 : 176;
-    const hostnameWidth = Math.min(Math.max(node.name.length * 5.5 + 68, minWidth), 244);
+    const hostnameWidth = Math.min(Math.max(node.name.length * 5.5 + 44, 152), 220);
     return Math.max(Number.isFinite(savedWidth) ? savedWidth + 48 : 0, hostnameWidth);
   }
 
