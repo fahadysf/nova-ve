@@ -158,6 +158,9 @@ INTERRUPT_KEYS = {"ios": "\x1e"}
 # (Not for Linux shells, where Ctrl-R starts a history search.)
 REDISPLAY_KEYS = {"ios": "\x12"}
 SILENT_WAKE_WAIT = 2.0      # how long the wake ^C may go unanswered before the redisplay key
+# A key the console answered with a blank line: its next line is still to be
+# drawn (#610). Agetty pauses 1 s before it redraws an ended sign-in.
+WAKE_REDRAW_WAIT = 3.0
 INTERRUPT_WAIT = 10.0       # for the prompt after one interrupt keystroke
 INTERRUPT_ATTEMPTS = 2
 RECOVERY_QUIET = 1.0        # after a failure: how long to wait for an idle prompt before interrupting
@@ -285,7 +288,10 @@ _MESSAGES = {
     "redaction_unavailable": "Console text cannot be redacted right now, so it is not returned.",
     "console_not_idle": "The console did not reach its idle command prompt.",
     "login_required": "The console is at a sign-in prompt and no console sign-in is saved for this node.",
-    "login_failed": "The console rejected the saved console sign-in for this node.",
+    "login_failed": (
+        "The console rejected the sign-in or enable secret (saved, or the profile's defaults). "
+        "Nothing more was typed."
+    ),
     "privilege_required": (
         "The console asks for an enable password and no enable secret is saved for this node."
     ),
@@ -1539,6 +1545,9 @@ class _Prepare:
         last: tuple[str, int] | None = None
         sent: set[tuple[str, int]] = set()
         secret_sent = False
+        # After a key the console answered: until when to wait for its next
+        # prompt, and whether that key was a sign-in or enable step.
+        awaiting: tuple[float, bool] | None = None
         while True:
             if not await self._quiet(session, self.settle, deadline):
                 raise ConsoleCommandError("console_not_idle", "The console kept printing; it never settled at a prompt.")
@@ -1557,6 +1566,36 @@ class _Prepare:
                 if kind is None or kind in ("config", "tcl"):
                     raise ConsoleCommandError("user_busy")
                 raise ConsoleCommandError("privilege_required", _SHARED_EXEC)
+            if kind is not None:
+                awaiting = None
+            elif awaiting is not None and not _at_startup_banner(session):
+                # The console answered the last key this run typed, but its
+                # next prompt is not drawn yet: ``login`` and PAM print
+                # ``Password:`` well after the user name's echo, and agetty
+                # redraws an ended sign-in after a pause (#610). Wait for
+                # more output with nothing typed. After a sign-in or enable
+                # step no wake key follows (^C or RETURN would land in the
+                # sign-in or the enable password prompt): the run ends here
+                # instead. Otherwise a line the console has finished drawing
+                # goes on to the wake keys as before.
+                answer_by, sign_in = awaiting
+                if sign_in or not line.strip():
+                    if answered.is_set():
+                        wake_silent = False  # the last wake key's answer counts (below)
+                    answered.clear()
+                    remaining = min(answer_by, deadline) - loop.time()
+                    if remaining > 0:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(answered.wait(), remaining)
+                        if answered.is_set():
+                            continue
+                    if sign_in:
+                        raise ConsoleCommandError(
+                            "console_not_idle",
+                            "The console did not answer the sign-in or enable step with a prompt it recognizes. "
+                            "Nothing more was typed.",
+                        )
+                awaiting = None
             if sends >= MAX_PREPARE_SENDS or loop.time() >= deadline:
                 raise ConsoleCommandError("console_not_idle")
             if kind is None:
@@ -1602,6 +1641,7 @@ class _Prepare:
                     wake_silent = not printed
                 elif silent_key:
                     wake_silent = wake_silent and not printed
+                awaiting = (loop.time() + WAKE_REDRAW_WAIT, False) if printed else None
                 continue
             found = self.next_step(kind, last)
             if found is not None and found[2].secret and last != (found[0], found[1] - 1):
@@ -1630,6 +1670,7 @@ class _Prepare:
                                          answered=answered, deadline=deadline)
                         await self._quiet(session, self.settle, deadline)
                     last = None
+                    awaiting = (loop.time() + WAKE_REDRAW_WAIT, False)
                     continue
                 if kind == "exec":
                     raise ConsoleCommandError(
@@ -1658,6 +1699,11 @@ class _Prepare:
             secret_sent = secret_sent or secret
             sends += 1
             await self._send(session, owner, text + "\r", record=not secret, answered=answered, deadline=deadline)
+            # A sign-in step, a secret, or a step a secret prompt may answer
+            # (``enable``): no wake key may follow it.
+            steps = dict(self.flows)[flow]
+            asks_secret = index + 1 < len(steps) and bool(steps[index + 1].secret)
+            awaiting = (loop.time() + PREPARE_STEP_TIMEOUT, flow == "login" or secret or asks_secret)
 
 
 # ---------------------------------------------------------------------------
