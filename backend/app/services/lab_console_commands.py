@@ -146,6 +146,7 @@ SHARED_QUIET_WINDOW = 2.0   # how long a shared console may keep printing before
 SEND_TIMEOUT = 5.0
 MAX_PREPARE_SENDS = 8
 MAX_WAKES = 4  # boot-banner RETURN, ^C, the redisplay key, and one RETURN after silence
+MAX_REDRAWS = 2  # redraws of an idle prompt that log lines printed after it hide
 WAKE_INTERRUPT = "\x03"
 WAKE_RETURN = "\r"
 # Stopping a diagnostic command that outlives its step timeout: Ctrl-C on
@@ -1414,6 +1415,22 @@ class _Prepare:
         after = clean_console_text(session.console_tail[position:]).split("\n")
         return not any(self.matcher.classify(line) is not None for line in after if line.strip())
 
+    def behind_logs(self, session: RecordingSession) -> tuple[str, str] | None:
+        """The console's line and mode when only asynchronous log lines
+        (:data:`console_profiles.ASYNC_LOG_RE`, such as IOS ``%SYS-5-CONFIG_I``
+        without ``logging synchronous``) and blank lines follow a line the
+        profile recognizes: the device is still at that line. ``None``
+        otherwise."""
+        lines = clean_console_text(session.console_tail).split("\n")
+        logs = False
+        while lines and (not lines[-1].strip() or console_profiles.ASYNC_LOG_RE.match(lines[-1])):
+            logs = logs or bool(lines[-1].strip())
+            lines.pop()
+        if not logs or not lines:
+            return None
+        kind = self.matcher.classify(lines[-1])
+        return (lines[-1], kind) if kind is not None else None
+
     def _mode_pattern(self, name: str | None) -> re.Pattern[str] | None:
         if name == PROMPT_MODE:
             return self.matcher.prompt
@@ -1548,6 +1565,7 @@ class _Prepare:
         # After a key the console answered: until when to wait for its next
         # prompt, and whether that key was a sign-in or enable step.
         awaiting: tuple[float, bool] | None = None
+        redraws = 0
         while True:
             if not await self._quiet(session, self.settle, deadline):
                 raise ConsoleCommandError("console_not_idle", "The console kept printing; it never settled at a prompt.")
@@ -1566,6 +1584,25 @@ class _Prepare:
                 if kind is None or kind in ("config", "tcl"):
                     raise ConsoleCommandError("user_busy")
                 raise ConsoleCommandError("privilege_required", _SHARED_EXEC)
+            hidden = self.behind_logs(session) if kind is None else None
+            if hidden is not None:
+                # Log lines printed after a prompt the profile knows: the
+                # device is at that prompt. A mode's step is typed as at the
+                # prompt itself; the idle prompt is redrawn (the redisplay
+                # key, else ^C on an empty line) so the run starts from it.
+                awaiting = None
+                if hidden[1] != PROMPT_MODE:
+                    line, kind = hidden
+                else:
+                    if redraws >= MAX_REDRAWS:
+                        raise ConsoleCommandError(
+                            "console_not_idle", "Log lines keep hiding the console's prompt; it was not redrawn."
+                        )
+                    redraws += 1
+                    sends += 1
+                    await self._send(session, owner, self.redisplay_key or WAKE_INTERRUPT, record=True,
+                                     answered=answered, deadline=deadline, required=False)
+                    continue
             if kind is not None:
                 awaiting = None
             elif awaiting is not None and (awaiting[1] or not _at_startup_banner(session)):
@@ -1594,8 +1631,8 @@ class _Prepare:
                     if sign_in:
                         raise ConsoleCommandError(
                             "console_not_idle",
-                            "The console did not answer the sign-in or enable step with a prompt it recognizes. "
-                            "Nothing more was typed.",
+                            "After the sign-in or enable step the console's last line is not a prompt it "
+                            "recognizes. Nothing more was typed.",
                         )
                 awaiting = None
             if sends >= MAX_PREPARE_SENDS or loop.time() >= deadline:

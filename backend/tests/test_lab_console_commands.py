@@ -33,6 +33,7 @@ from app.services.node_runtime_service import NodeRuntimeService
 from app.services.template_service import TemplateService
 from app.services.ws_hub import ws_hub
 from tests.console_fakes import IOL_BANNER as IOL_BANNER_TEXT
+from tests.console_fakes import IOS_CONFIG_LOG
 from tests.console_fakes import FakeIol, FakeVyos
 from tests.test_console_snippets import LAB_ID, NODE_ID, FakeLibrary, seed_runtime, until
 
@@ -665,7 +666,7 @@ async def test_a_sign_in_step_left_unanswered_ends_the_run_without_wake_keys(
 
     assert refused.value.reason == "console_not_idle"
     assert refused.value.message == (
-        "The console did not answer the sign-in or enable step with a prompt it recognizes. "
+        "After the sign-in or enable step the console's last line is not a prompt it recognizes. "
         "Nothing more was typed."
     )
     assert _keys(env) == typed and env.fake.secrets == []
@@ -693,6 +694,60 @@ async def test_a_slow_enable_password_prompt_is_awaited_without_wake_keys(make_e
         assert refused.value.reason == expected
         await env.settled()
         assert _keys(env) == "\x03enable\r" and env.fake.secrets == []
+    await env.settled()
+
+
+class _LogsAfterPrompt(FakeIol):
+    """IOS without ``logging synchronous``: a log line right after the
+    privileged prompt (once), or already on screen when the run attaches."""
+
+    def __init__(self, *, on_attach: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self.on_attach = on_attach
+        self.logged = False
+
+    async def on_connect(self, send):
+        if self.on_attach:
+            self.logged = True
+            await send("\r\nRouter#" + IOS_CONFIG_LOG)
+
+    async def answer(self, line, send):
+        await super().answer(line, send)
+        if self.mode == "privileged" and not self.logged:
+            self.logged = True
+            await asyncio.sleep(0.05)
+            await send(IOS_CONFIG_LOG)
+
+
+@pytest.mark.parametrize(
+    "make_fake,saved,keys",
+    [
+        # After the sign-in's password.
+        (lambda: _LogsAfterPrompt(setup=False, console_login=("admin", "Pw-1"), silent_interrupt=True),
+         ("admin", "Pw-1"), "\x03\x12\radmin\rPw-1\r\x12terminal length 0\r"),
+        # After enable.
+        (lambda: _LogsAfterPrompt(setup=False, silent_interrupt=True), None, "\x03\x12enable\r\x12terminal length 0\r"),
+        # Already on screen at attach.
+        (lambda: _LogsAfterPrompt(setup=False, mode="privileged", silent_interrupt=True, on_attach=True), None,
+         "\x12terminal length 0\r"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_log_line_after_the_prompt_is_seen_through_and_the_prompt_redrawn(make_env, make_fake, saved, keys):
+    """A log line printed after a prompt the profile knows does not hide it:
+    the run redraws the idle prompt with Ctrl-R and goes on at once."""
+    env = await make_env(make_fake())
+    if saved:
+        console_logins.set_login(LAB_ID, NODE_UUID, username=saved[0], password=saved[1])
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.status, result.reason) == ("succeeded", None), result
+    assert _keys(env).startswith(keys)
+    # Wake keys aside (^C waits 2 s for an answer, Ctrl-R as long), no waiting for a prompt that was drawn.
+    assert loop.time() - started < (8.0 if keys.startswith("\x03") else 2.0)
     await env.settled()
 
 
