@@ -299,6 +299,22 @@ async def test_iol_enable_secret_comes_from_the_saved_sign_in(make_env):
 
 
 @pytest.mark.asyncio
+async def test_a_rejected_enable_secret_asked_again_is_login_failed_after_one_attempt(make_env):
+    """IOS asks for the enable secret again after a wrong one: the run reports
+    the rejection (it did type a secret) and types nothing more."""
+    env = await make_env(FakeIol(setup=False, enable_secret="En-Right", enable_reprompt=True))
+    console_logins.set_login(LAB_ID, NODE_UUID, enable_secret="En-Wrong")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "login_failed"
+    assert env.fake.secrets == ["En-Wrong"] and env.fake.mode == "enable_password"
+    await env.settled()
+    assert "".join(env.fake.received) == "\x03enable\rEn-Wrong\r"
+
+
+@pytest.mark.asyncio
 async def test_iol_enable_password_without_a_saved_secret_is_refused(make_env):
     env = await make_env(FakeIol(setup=False, enable_secret="En-Secr3t"))
 

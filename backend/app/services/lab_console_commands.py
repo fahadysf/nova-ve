@@ -1645,6 +1645,11 @@ class _Prepare:
                 continue
             found = self.next_step(kind, last)
             if found is not None and found[2].secret and last != (found[0], found[1] - 1):
+                if secret_sent:
+                    # The password prompt again after this run typed a secret:
+                    # the device rejected it (IOS asks for the enable secret
+                    # up to three times). One attempt only.
+                    raise ConsoleCommandError("login_failed")
                 # A password prompt this run did not cause: answer it only
                 # when the previous line shows which flow asked.
                 found = self.answered_flow(session, kind)

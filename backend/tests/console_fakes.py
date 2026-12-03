@@ -262,8 +262,10 @@ class FakeIol(_Console):
     def __init__(self, *, setup: bool = True, enable_secret: str | None = None, mode: str = "exec",
                  remote_login: bool = False, silent_interrupt: bool = False, config_log: bool = False,
                  console_login: tuple[str, str] | None = None, password_delay: float = 0.0,
-                 reject_delay: float = 0.0) -> None:
+                 reject_delay: float = 0.0, enable_reprompt: bool = False) -> None:
         super().__init__()
+        # A wrong enable secret asks again (``Password:``), as IOS does up to three times.
+        self.enable_reprompt = enable_reprompt
         self.console_login = console_login
         self.login_name = ""
         self.password_delay = password_delay
@@ -375,6 +377,9 @@ class FakeIol(_Console):
             await send(self.prompt())
             return
         if mode == "enable_password":
+            if line != self.enable_secret and self.enable_reprompt:
+                await send(self.prompt())
+                return
             self.mode = "privileged" if line == self.enable_secret else "exec"
             if self.mode == "exec":
                 await send("% Access denied\r\n\r\n")
