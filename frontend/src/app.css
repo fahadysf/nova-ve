@@ -268,6 +268,7 @@
   /* Semantic tokens */
   --bg-app: var(--gray-900);
   --bg-canvas: var(--gray-950);
+  --xy-background-color: var(--bg-canvas);
   --surface-1: var(--gray-800);
   --surface-2: var(--gray-900);
   --surface-3: rgb(var(--gray-900-rgb) / 0.95);
@@ -622,6 +623,7 @@
   /* Semantic tokens */
   --bg-app: #f9fafb;
   --bg-canvas: #f3f4f6;
+  --xy-background-color: var(--bg-canvas);
   --surface-1: #d7dbe0;
   --surface-2: #f9fafb;
   --surface-3: rgb(249 250 251 / 0.95);
@@ -717,10 +719,15 @@
   /* Canvas pane, drag-connection line and rubber-band selection. These are
      the library's non-suffixed CSS variables, which win over the
      prop/-default chains regardless of the pinned colorMode. */
-  --xy-background-color: #f3f4f6;
+  --xy-background-color: var(--bg-canvas);
   --xy-connectionline-stroke: #2563eb;
   --xy-selection-background-color: rgb(37 99 235 / 0.08);
   --xy-selection-border: 1px dotted rgb(37 99 235 / 0.9);
+}
+
+/* #641: the topology canvas pane follows the (possibly custom) canvas token in both appearances. */
+.svelte-flow {
+  --xy-background-color: var(--bg-canvas);
 }
 
 /* The "-default" names are set by `.svelte-flow.dark` (colorMode="dark"), so

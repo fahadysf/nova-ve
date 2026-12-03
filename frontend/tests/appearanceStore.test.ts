@@ -158,6 +158,22 @@ describe('parseAppearancePrefs (#421)', () => {
     expect(prefs.themes[1].templateIcons).toEqual({ ok: 'glyph:router', svg: 'asset:Router.svg' });
   });
 
+  it('normalizes a valid canvasBackground and drops invalid values (#641)', () => {
+    const stored = JSON.stringify({
+      version: 1,
+      activeThemeId: 'theme-canvas',
+      themes: [
+        { id: 'theme-canvas', name: 'Canvas', appearance: 'dark', accent: null, canvasBackground: '#ABC', iconPack: 'library', templateIcons: {} },
+        { id: 'theme-bad-canvas', name: 'Bad', appearance: 'light', accent: null, canvasBackground: 'red; background: url(x)', iconPack: 'library', templateIcons: {} },
+        { id: 'theme-null-canvas', name: 'Null', appearance: 'light', accent: null, canvasBackground: null, iconPack: 'library', templateIcons: {} }
+      ]
+    });
+    const prefs = parseAppearancePrefs(stored);
+    expect(prefs.themes[0].canvasBackground).toBe('#aabbcc');
+    expect(prefs.themes[1].canvasBackground).toBeUndefined();
+    expect(prefs.themes[2].canvasBackground).toBeUndefined();
+  });
+
   it('accepts a built-in active id and ignores an unknown one', () => {
     expect(parseAppearancePrefs(JSON.stringify({ activeThemeId: 'light' })).activeThemeId).toBe('light');
     expect(parseAppearancePrefs(JSON.stringify({ activeThemeId: 'theme-gone' })).activeThemeId).toBe('dark');
@@ -437,6 +453,34 @@ describe('applying a theme to the document (#421)', () => {
     expect(root.style.getPropertyValue('--blue-500-rgb')).toBe('');
     expect(root.style.getPropertyValue('--accent')).toBe('');
     expect(root.getAttribute('style')).toBe('');
+  });
+
+  it('sets and clears the canvas background variables (#641)', () => {
+    const root = document.documentElement;
+    applyThemeToDocument(document, { appearance: 'dark', accent: null, canvasBackground: '#123456' });
+    expect(root.style.getPropertyValue('--bg-canvas')).toBe('#123456');
+    expect(root.style.getPropertyValue('--xy-background-color')).toBe('#123456');
+    expect(root.style.getPropertyValue('--canvas-grid')).toMatch(/^rgb\(/);
+    applyThemeToDocument(document, { appearance: 'light', accent: null, canvasBackground: '#F8FAFC' });
+    expect(root.dataset.theme).toBe('light');
+    expect(root.style.getPropertyValue('--bg-canvas')).toBe('#f8fafc');
+    applyThemeToDocument(document, { appearance: 'dark', accent: null });
+    expect(root.style.getPropertyValue('--bg-canvas')).toBe('');
+    expect(root.style.getPropertyValue('--xy-background-color')).toBe('');
+    expect(root.style.getPropertyValue('--canvas-grid')).toBe('');
+    expect(root.getAttribute('style')).toBe('');
+  });
+
+  it('persists canvasBackground across reloads (#641)', () => {
+    const storage = memoryStorage();
+    const first = createAppearanceStore({ storage });
+    const result = first.saveTheme(customTheme({ canvasBackground: '#0F172A' }));
+    expect(result.ok).toBe(true);
+    const saved = (result as { theme: SavedTheme }).theme;
+    expect(saved.canvasBackground).toBe('#0f172a');
+    first.activate(saved.id);
+    const reloaded = createAppearanceStore({ storage });
+    expect(get(reloaded).activeTheme.canvasBackground).toBe('#0f172a');
   });
 
   it('ignores an invalid accent and keeps the base palette', () => {

@@ -15,7 +15,7 @@
   import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
   import { appearance, applyThemeToDocument, type SavedTheme } from '$lib/stores/appearance';
   import { DEFAULT_ICON_PACK_ID, iconPackById } from '$lib/services/nodeIcons';
-  import { accentStyle } from '$lib/services/themeAccent';
+  import { accentStyle, canvasBackgroundStyle } from '$lib/services/themeAccent';
   import ThemeEditor from './ThemeEditor.svelte';
   import ThemePreview from './ThemePreview.svelte';
 
@@ -189,7 +189,9 @@
             <!-- Palette swatch, scoped to the theme's own palette and accent -->
             <span
               data-theme={theme.appearance}
-              style={accentStyle(theme.accent, theme.appearance)}
+              style={[accentStyle(theme.accent, theme.appearance), canvasBackgroundStyle(theme.canvasBackground)]
+                .filter(Boolean)
+                .join('; ') || undefined}
               aria-hidden="true"
               class="relative h-9 w-9 shrink-0 rounded-lg border border-[var(--border-default)]"
             >

@@ -7,7 +7,13 @@ import { derived, get, writable } from 'svelte/store';
 import { browser } from '$app/environment';
 import { DEFAULT_ICON_PACK_ID, isIconRef } from '$lib/services/nodeIcons';
 import { isNodeIconColors, isNodeIconStyle, type NodeIconColors, type NodeIconStyle } from '$lib/icons/library';
-import { accentVariables, normalizeAccentHex, type ThemeAppearance } from '$lib/services/themeAccent';
+import {
+  accentVariables,
+  canvasBackgroundVariables,
+  normalizeAccentHex,
+  normalizeCanvasBackground,
+  type ThemeAppearance
+} from '$lib/services/themeAccent';
 
 import {
   normalizeConsoleColors,
@@ -32,6 +38,8 @@ export interface SavedTheme {
   appearance: ThemeAppearance;
   /** Accent color as ``#rrggbb``, or null for the base palette's accent. */
   accent: string | null;
+  /** Canvas background as ``#rrggbb``, or null/omitted to follow the base appearance. */
+  canvasBackground?: string | null;
   /** Guacamole terminal colors. When absent, follow the base appearance. */
   consoleColors?: ConsoleColors;
   /** Preferred Guacamole terminal font family. When absent, use system default. */
@@ -120,8 +128,10 @@ export function sanitizeTheme(value: unknown): SavedTheme | null {
   const consoleColors = normalizeConsoleColors(raw.consoleColors);
   const consoleFont = normalizeConsoleFont(raw.consoleFont);
   const consoleFontSize = normalizeConsoleFontSize(raw.consoleFontSize);
+  const canvasBackground = normalizeCanvasBackground(raw.canvasBackground);
   return {
     id,
+    ...(canvasBackground ? { canvasBackground } : {}),
     ...(consoleColors ? { consoleColors } : {}),
     ...(consoleFont ? { consoleFont } : {}),
     ...(consoleFontSize !== null ? { consoleFontSize } : {}),
@@ -215,16 +225,29 @@ const ACCENT_VARIABLE_NAMES = [
  * accent is a set of inline custom properties on ``<html>``, which win over
  * both the Dark defaults and the Light block; no accent means base palette.
  */
-export function applyThemeToDocument(doc: Document, theme: Pick<SavedTheme, 'appearance' | 'accent'>): void {
+const CANVAS_VARIABLE_NAMES = ['--bg-canvas', '--xy-background-color', '--canvas-grid'];
+
+export function applyThemeToDocument(
+  doc: Document,
+  theme: Pick<SavedTheme, 'appearance' | 'accent' | 'canvasBackground'>
+): void {
   applyAppearance(doc, theme.appearance);
   const root = doc.documentElement;
   const accent = theme.accent ? normalizeAccentHex(theme.accent) : null;
   if (!accent) {
     for (const name of ACCENT_VARIABLE_NAMES) root.style.removeProperty(name);
+  } else {
+    const variables = accentVariables(accent, theme.appearance);
+    for (const [name, value] of Object.entries(variables)) {
+      root.style.setProperty(name, value);
+    }
+  }
+  const canvas = theme.canvasBackground ? normalizeCanvasBackground(theme.canvasBackground) : null;
+  if (!canvas) {
+    for (const name of CANVAS_VARIABLE_NAMES) root.style.removeProperty(name);
     return;
   }
-  const variables = accentVariables(accent, theme.appearance);
-  for (const [name, value] of Object.entries(variables)) {
+  for (const [name, value] of Object.entries(canvasBackgroundVariables(canvas))) {
     root.style.setProperty(name, value);
   }
 }

@@ -34,7 +34,12 @@
     resolveConsoleColors,
     type ConsoleColors
   } from '$lib/services/consoleColors';
-  import { ACCENT_SWATCHES, normalizeAccentHex } from '$lib/services/themeAccent';
+  import {
+    ACCENT_SWATCHES,
+    CANVAS_BACKGROUND_SWATCHES,
+    normalizeAccentHex,
+    normalizeCanvasBackground
+  } from '$lib/services/themeAccent';
   import { fetchAppearanceIconAssets, type AppearanceIconAsset } from '$lib/services/appearanceIconAssets';
 
   const dispatch = createEventDispatcher<{ saved: SavedTheme; cancelled: void }>();
@@ -53,6 +58,7 @@
 
   let nameInput: HTMLInputElement | null = null;
   let customAccentInput: HTMLInputElement | null = null;
+  let customCanvasInput: HTMLInputElement | null = null;
   let consoleFontSizeInput: HTMLInputElement | null = null;
   /** Why the last Save was refused (empty name, or the store's own message). */
   let saveError = '';
@@ -304,6 +310,55 @@
     applyCustomAccent(customAccentText);
   }
 
+  // --- Custom canvas background (#641) --------------------------------------
+  /** Canvas color of the base appearance, used to seed the picker when following it. */
+  $: canvasSeed = draft.appearance === 'light' ? '#f3f4f6' : '#030712';
+  let customCanvasText =
+    draft.canvasBackground && !CANVAS_BACKGROUND_SWATCHES.some((swatch) => swatch.value === draft.canvasBackground)
+      ? draft.canvasBackground
+      : '';
+  let customCanvasError = '';
+
+  $: customCanvasActive =
+    draft.canvasBackground != null && !CANVAS_BACKGROUND_SWATCHES.some((swatch) => swatch.value === draft.canvasBackground);
+
+  function applyCustomCanvas(value: string) {
+    const hex = normalizeCanvasBackground(value);
+    if (!hex) {
+      customCanvasError = value.trim() ? 'Enter a color as #RRGGBB.' : '';
+      return;
+    }
+    customCanvasError = '';
+    setCanvasBackground(hex);
+  }
+
+  function chooseCanvasBackground(value: string | null) {
+    customCanvasError = '';
+    if (value !== null) customCanvasText = value;
+    setCanvasBackground(value);
+  }
+
+  function selectCustomCanvas() {
+    if (!customCanvasText.trim()) customCanvasText = draft.canvasBackground ?? canvasSeed;
+    applyCustomCanvas(customCanvasText);
+  }
+
+  function onCustomCanvasInput(event: Event) {
+    customCanvasText = (event.currentTarget as HTMLInputElement).value;
+    applyCustomCanvas(customCanvasText);
+  }
+
+  function onCustomCanvasColorInput(event: Event) {
+    const value = (event.currentTarget as HTMLInputElement).value;
+    customCanvasError = '';
+    customCanvasText = value;
+    setCanvasBackground(normalizeCanvasBackground(value));
+  }
+
+  function slug(label: string): string {
+    return label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  }
+
   // --- Draft edits (each one previews live) --------------------------------
   function syncPreview() {
     saveError = '';
@@ -322,6 +377,11 @@
 
   function setAccent(value: string | null) {
     draft = { ...draft, accent: value };
+    syncPreview();
+  }
+
+  function setCanvasBackground(value: string | null) {
+    draft = { ...draft, canvasBackground: value };
     syncPreview();
   }
 
@@ -395,6 +455,11 @@
       // shows. Fix the field (or pick another accent) before saving.
       saveError = 'Fix the custom accent color before saving.';
       customAccentInput?.focus();
+      return;
+    }
+    if (customCanvasError) {
+      saveError = 'Fix the canvas background before saving.';
+      customCanvasInput?.focus();
       return;
     }
     if (consoleFontSizeError) {
@@ -594,6 +659,97 @@
         </div>
         <p id="theme-editor-accent-custom-help" class="mt-1.5 text-[11px] {customAccentError ? 'text-red-300' : 'text-[var(--fg-4)]'}" data-testid="theme-editor-accent-custom-help">
           {customAccentError || 'Any color as #RRGGBB. Buttons, links and focus rings stay readable.'}
+        </p>
+      </fieldset>
+
+      <fieldset>
+        <legend class="block text-[11px] uppercase tracking-[0.05em] text-[var(--fg-4)]">Canvas background</legend>
+        <div class="mt-2 flex flex-wrap items-center gap-2">
+          <label class="{optionClass(draft.canvasBackground == null)} gap-2 px-2.5 py-1.5">
+            <input
+              type="radio"
+              name="theme-canvas-background"
+              class="h-3.5 w-3.5"
+              checked={draft.canvasBackground == null}
+              on:change={() => chooseCanvasBackground(null)}
+              data-testid="theme-editor-canvas-background-follow"
+            />
+            <span class="h-4 w-4 rounded-full border-2 border-[var(--border-strong)]" aria-hidden="true"></span>
+            <span class="text-[12px] text-[var(--fg-1)]">Follow appearance</span>
+          </label>
+          {#each CANVAS_BACKGROUND_SWATCHES as swatch (swatch.value)}
+            <label class="{optionClass(draft.canvasBackground === swatch.value)} gap-2 px-2.5 py-1.5">
+              <input
+                type="radio"
+                name="theme-canvas-background"
+                class="h-3.5 w-3.5"
+                checked={draft.canvasBackground === swatch.value}
+                on:change={() => chooseCanvasBackground(swatch.value)}
+                data-testid="theme-editor-canvas-background-{slug(swatch.label)}"
+              />
+              <span
+                class="h-4 w-4 rounded-full border border-[var(--border-default)]"
+                style="background: {swatch.value}"
+                aria-hidden="true"
+              ></span>
+              <span class="text-[12px] text-[var(--fg-1)]">{swatch.label}</span>
+            </label>
+          {/each}
+          <label class="{optionClass(customCanvasActive)} gap-2 px-2.5 py-1.5">
+            <input
+              type="radio"
+              name="theme-canvas-background"
+              class="h-3.5 w-3.5"
+              checked={customCanvasActive}
+              on:change={selectCustomCanvas}
+              data-testid="theme-editor-canvas-background-custom"
+            />
+            <span
+              class="h-4 w-4 rounded-full border border-[var(--border-default)]"
+              style="background: {customCanvasActive ? draft.canvasBackground : canvasSeed}"
+              aria-hidden="true"
+            ></span>
+            <span class="text-[12px] text-[var(--fg-1)]">Custom</span>
+          </label>
+          <input
+            bind:this={customCanvasInput}
+            type="text"
+            value={customCanvasText}
+            placeholder="#0f172a"
+            maxlength="7"
+            spellcheck="false"
+            autocomplete="off"
+            aria-label="Custom canvas background"
+            aria-invalid={customCanvasError ? 'true' : undefined}
+            aria-describedby="theme-editor-canvas-background-help"
+            on:input={onCustomCanvasInput}
+            data-testid="theme-editor-canvas-background-custom-input"
+            class="w-24 rounded-lg border px-2.5 py-1.5 font-mono text-[12px] transition-colors {customCanvasError
+              ? 'border-[var(--border-danger)] bg-[var(--surface-2)] text-[var(--fg-1)]'
+              : 'border-[var(--border-default)] bg-[var(--surface-2)] text-[var(--fg-1)] focus:border-[var(--border-focus)]'}"
+          />
+          <label class="inline-flex items-center gap-2 text-[12px] text-[var(--fg-2)]">
+            <input
+              type="color"
+              value={draft.canvasBackground ?? canvasSeed}
+              on:input={onCustomCanvasColorInput}
+              aria-label="Canvas background color picker"
+              data-testid="theme-editor-canvas-background-picker"
+              class="h-7 w-9 cursor-pointer rounded border border-[var(--border-default)] bg-[var(--surface-2)] p-0.5"
+            />
+            Pick
+          </label>
+          <button
+            type="button"
+            on:click={() => chooseCanvasBackground(null)}
+            data-testid="theme-editor-canvas-background-reset"
+            class="rounded-lg border border-[var(--border-default)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--fg-2)] transition-colors hover:border-[var(--border-focus)] hover:text-[var(--fg-1)]"
+          >
+            Reset
+          </button>
+        </div>
+        <p id="theme-editor-canvas-background-help" class="mt-1.5 text-[11px] {customCanvasError ? 'text-red-300' : 'text-[var(--fg-4)]'}" data-testid="theme-editor-canvas-background-help">
+          {customCanvasError || 'Canvas color as #RRGGBB, or follow the base appearance.'}
         </p>
       </fieldset>
 

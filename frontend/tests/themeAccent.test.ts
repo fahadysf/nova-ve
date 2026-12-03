@@ -8,11 +8,16 @@ import { join, resolve } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   ACCENT_SWATCHES,
+  CANVAS_BACKGROUND_SWATCHES,
   accentPalette,
   accentStyle,
   accentVariables,
+  canvasBackgroundStyle,
+  canvasBackgroundVariables,
+  canvasGridColor,
   contrastRatio,
   normalizeAccentHex,
+  normalizeCanvasBackground,
   type ThemeAppearance
 } from '$lib/services/themeAccent';
 import { APPEARANCE_STORAGE_KEY, BUILTIN_THEMES, applyThemeToDocument, parseAppearancePrefs } from '$lib/stores/appearance';
@@ -165,6 +170,41 @@ describe('accent variables (#421)', () => {
   });
 });
 
+describe('canvas background (#641)', () => {
+  it('normalizes hex and rejects invalid values', () => {
+    expect(normalizeCanvasBackground('#ABC')).toBe('#aabbcc');
+    expect(normalizeCanvasBackground(' #0F172A ')).toBe('#0f172a');
+    for (const bad of ['red', '#12345', '', null, undefined, 7, '#ff0000; background: url(x)']) {
+      expect(normalizeCanvasBackground(bad), String(bad)).toBeNull();
+    }
+    for (const swatch of CANVAS_BACKGROUND_SWATCHES) expect(normalizeCanvasBackground(swatch.value)).toBe(swatch.value);
+  });
+
+  it('emits canvas variables and a subtle grid for any background', () => {
+    expect(canvasBackgroundVariables(null)).toEqual({});
+    expect(canvasBackgroundVariables(undefined)).toEqual({});
+    expect(canvasBackgroundStyle(null)).toBeUndefined();
+    for (const bg of ['#000000', '#ffffff', '#0f172a', '#f8fafc', '#123456', '#f5efe6']) {
+      const vars = canvasBackgroundVariables(bg);
+      expect(vars['--bg-canvas']).toBe(bg);
+      expect(vars['--xy-background-color']).toBe(bg);
+      const grid = vars['--canvas-grid'].match(/^rgb\((\d+) (\d+) (\d+)\)$/)!;
+      const gridRgb = { r: +grid[1], g: +grid[2], b: +grid[3] };
+      const bgRgb = { r: parseInt(bg.slice(1, 3), 16), g: parseInt(bg.slice(3, 5), 16), b: parseInt(bg.slice(5, 7), 16) };
+      expect(contrastRatio(gridRgb, bgRgb), `${bg} grid`).toBeGreaterThanOrEqual(1.3);
+      expect(contrastRatio(gridRgb, bgRgb), `${bg} grid subtle`).toBeLessThan(3);
+      expect(canvasGridColor(bg)).toBe(vars['--canvas-grid']);
+    }
+    expect(canvasBackgroundStyle('#000000')).toContain('--bg-canvas: #000000');
+  });
+
+  it('wires --xy-background-color to --bg-canvas in app.css', () => {
+    const cssText = readFileSync(join(resolve(__dirname, '..'), 'src/app.css'), 'utf8');
+    expect(cssText).toContain('--xy-background-color: var(--bg-canvas)');
+    expect(cssText).toContain('.svelte-flow');
+  });
+});
+
 describe('boot script parity (#421)', () => {
   const html = readFileSync(resolve(__dirname, '..', 'src/app.html'), 'utf8');
   const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '';
@@ -182,10 +222,14 @@ describe('boot script parity (#421)', () => {
     }
     return values;
   };
-  const storeStyle = (appearance: ThemeAppearance, accent: string | null): Record<string, string> => {
+  const storeStyle = (
+    appearance: ThemeAppearance,
+    accent: string | null,
+    canvasBackground?: string | null
+  ): Record<string, string> => {
     root.removeAttribute('style');
     delete root.dataset.theme;
-    applyThemeToDocument(document, { appearance, accent });
+    applyThemeToDocument(document, { appearance, accent, canvasBackground });
     const values: Record<string, string> = {};
     for (const name of Array.from({ length: root.style.length }, (_, i) => root.style[i])) {
       values[name] = root.style.getPropertyValue(name);
@@ -233,6 +277,32 @@ describe('boot script parity (#421)', () => {
     const fromStore = storeStyle(active.appearance, active.accent);
     expect(root.dataset.theme ?? '(dark)').toBe(theme);
     expect(fromBoot).toEqual(fromStore);
+  });
+
+  it.each([
+    ['dark', '#000000'],
+    ['light', '#f8fafc'],
+    ['dark', '#123456'],
+    ['light', '#ABC']
+  ] as const)('applies the same %s canvas %s as the store (#641)', (appearance, canvasBackground) => {
+    const prefs = {
+      version: 1,
+      activeThemeId: 'theme-x',
+      themes: [{ id: 'theme-x', name: 'X', appearance, accent: null, canvasBackground }]
+    };
+    const fromBoot = bootStyle(prefs);
+    const fromStore = storeStyle(appearance, null, normalizeCanvasBackground(canvasBackground));
+    expect(fromBoot['--bg-canvas']).toBe(normalizeCanvasBackground(canvasBackground));
+    expect(fromBoot).toEqual(fromStore);
+  });
+
+  it('ignores an invalid canvas background in the boot script (#641)', () => {
+    const fromBoot = bootStyle({
+      version: 1,
+      activeThemeId: 'theme-x',
+      themes: [{ id: 'theme-x', name: 'X', appearance: 'dark', accent: null, canvasBackground: 'url(x)' }]
+    });
+    expect(fromBoot['--bg-canvas']).toBeUndefined();
   });
 
   it('applies the palette without an accent and survives broken storage', () => {

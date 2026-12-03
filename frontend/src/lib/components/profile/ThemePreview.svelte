@@ -12,7 +12,7 @@
 <script lang="ts">
   import { resolveNodeIcon } from '$lib/services/nodeIcons';
   import NodeGlyphIcon from '$lib/components/NodeGlyphIcon.svelte';
-  import { accentStyle } from '$lib/services/themeAccent';
+  import { accentStyle, canvasBackgroundStyle } from '$lib/services/themeAccent';
   import type { SavedTheme } from '$lib/stores/appearance';
   import { PREVIEW_NODES } from './themePreview';
 
@@ -32,7 +32,9 @@
   <div
     data-testid="theme-preview"
     data-theme={theme.appearance}
-    style={accentStyle(theme.accent, theme.appearance)}
+    style={[accentStyle(theme.accent, theme.appearance), canvasBackgroundStyle(theme.canvasBackground)]
+      .filter(Boolean)
+      .join('; ') || undefined}
     aria-hidden="true"
     class="mt-2 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-app)] text-[var(--fg-1)]"
   >

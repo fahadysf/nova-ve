@@ -17,6 +17,7 @@
 				var active = prefs && typeof prefs.activeThemeId === 'string' ? prefs.activeThemeId : '';
 				var appearance = active === 'dark' || active === 'light' ? active : '';
 				var accent = '';
+				var canvasBackground = '';
 				// The preset ids are reserved, exactly as the store treats them:
 				// a stored look-alike never overrides a preset, and only a
 				// well-formed custom theme entry is consulted at all.
@@ -26,6 +27,7 @@
 						if (theme && typeof theme === 'object' && !Array.isArray(theme) && theme.id === active) {
 							appearance = theme.appearance === 'light' || theme.appearance === 'dark' ? theme.appearance : '';
 							accent = typeof theme.accent === 'string' ? theme.accent : '';
+							canvasBackground = typeof theme.canvasBackground === 'string' ? theme.canvasBackground : '';
 							break;
 						}
 					}
@@ -97,6 +99,41 @@
 					style.setProperty('--border-focus', 'rgb(' + ramp[500] + ')');
 					style.setProperty('--primary-action', 'rgb(' + ramp[600] + ')');
 					style.setProperty('--primary-action-hover', 'rgb(' + ramp[700] + ')');
+				}
+				var canvasHex = typeof canvasBackground === 'string' ? canvasBackground.trim().toLowerCase() : '';
+				if (/^#[0-9a-f]{3}$/.test(canvasHex)) {
+					canvasHex = '#' + canvasHex.slice(1).split('').map(function (c) { return c + c; }).join('');
+				}
+				if (/^#[0-9a-f]{6}$/.test(canvasHex)) {
+					var cClamp = function (n) { return Math.min(255, Math.max(0, Math.round(n))); };
+					var cMix = function (a, b, t) {
+						t = Math.min(1, Math.max(0, t));
+						return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+					};
+					var cLum = function (c) {
+						var f = function (v) {
+							var s = cClamp(v) / 255;
+							return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+						};
+						return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]);
+					};
+					var cRatio = function (a, b) {
+						var x = cLum(a);
+						var y = cLum(b);
+						return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+					};
+					var canvasRgb = [parseInt(canvasHex.slice(1, 3), 16), parseInt(canvasHex.slice(3, 5), 16), parseInt(canvasHex.slice(5, 7), 16)];
+					var gridTarget = cLum(canvasRgb) > 0.35 ? [0, 0, 0] : [255, 255, 255];
+					var gridAmount = 0.22;
+					var gridRgb = cMix(canvasRgb, gridTarget, gridAmount);
+					while (cRatio(gridRgb, canvasRgb) < 1.3 && gridAmount < 0.55) {
+						gridAmount = Math.min(0.55, gridAmount + 0.05);
+						gridRgb = cMix(canvasRgb, gridTarget, gridAmount);
+					}
+					var canvasStyle = document.documentElement.style;
+					canvasStyle.setProperty('--bg-canvas', canvasHex);
+					canvasStyle.setProperty('--xy-background-color', canvasHex);
+					canvasStyle.setProperty('--canvas-grid', 'rgb(' + cClamp(gridRgb[0]) + ' ' + cClamp(gridRgb[1]) + ' ' + cClamp(gridRgb[2]) + ')');
 				}
 			} catch (error) {
 				/* storage unavailable — the default theme applies */
