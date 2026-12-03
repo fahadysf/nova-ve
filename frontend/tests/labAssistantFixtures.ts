@@ -545,6 +545,7 @@ export function autonomySummary(overrides: Partial<AutonomySummary> = {}): Auton
     nodes: [],
     ...overrides
   };
+}
 
 export const TASKS_PLAN_ID = '2b'.repeat(16);
 

@@ -1584,3 +1584,22 @@ async def test_the_budget_is_given_back_once_when_both_the_hold_and_the_turn_see
     response = await client.post(f"{BASE}/turns", json=start_turn_body(conversation_id))
     await auto._turns[response.json()["data"]["id"]].task
     assert record.plans_applied == 1 and ram(labs) == 128
+
+
+async def test_autonomous_offers_the_task_tools_and_a_task_list_always_stays_a_card(client, auto, labs, monkeypatch):
+    from app.services import lab_tasks
+
+    assert {"get_tasks", "propose_tasks"} <= agent.allowed_tools(agent.MODE_AUTONOMOUS, False, False)
+    assert "check_my_work" not in agent.allowed_tools(agent.MODE_AUTONOMOUS, False, False)
+    assert "check_my_work" in agent.allowed_tools(agent.MODE_AUTONOMOUS, True, False)
+    monkeypatch.setattr(lab_tasks, "can_write_tasks", lambda user, data: True)
+    task = {"id": 1, "title": "OSPF", "body": "", "steps": [{"id": 1, "text": "Neighbors"}]}
+    _grant, conversation_id = await grant_on(client)
+    snapshot, _events = await auto_turn(
+        client, auto, conversation_id, use(call("propose_tasks", tasks=[task])), say("Waiting for you."),
+    )
+    [found] = [data_of(result) for result in results(auto)]
+    assert (found["status"], found["autonomy"]["reason"]) == ("awaiting_approval", "tasks_need_review")
+    assert "tasks" not in saved(labs) or saved(labs)["tasks"] == []
+    [step] = snapshot["steps"]
+    assert step["label"].endswith("awaiting approval")
