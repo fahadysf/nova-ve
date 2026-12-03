@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { expect, test, type Page } from '@playwright/test';
+import { emptyNodeCatalog } from '../fixtures/nodeCatalog';
 
 const labPath = '/recording-fixtures/console.json';
 const labName = 'Console test lab';
@@ -53,6 +54,7 @@ async function mockRecordingApi(page: Page, recordings = [entry]) {
       return ok({ text: 'hello recorded console\nrouter# show version\nrouter# show ip route', truncated: false });
     }
     const labApi = `/api/labs${labPath}`;
+    if (url.pathname === `${labApi}/node-catalog`) return ok(emptyNodeCatalog);
     if (url.pathname === labApi) return ok({ id: 'lab-id', name: labName, path: labPath });
     if (url.pathname === `${labApi}/nodes`) return ok({
       '3': {

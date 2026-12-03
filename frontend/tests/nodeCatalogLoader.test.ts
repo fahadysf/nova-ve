@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createNodeCatalogLoader } from '$lib/services/nodeCatalogLoader';
 import type { NodeCatalog } from '$lib/types';
+import { emptyNodeCatalog } from './fixtures/nodeCatalog';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -14,7 +15,7 @@ function deferred<T>() {
 }
 
 function catalog(version: string): NodeCatalog {
-  return { version } as unknown as NodeCatalog;
+  return { ...emptyNodeCatalog, icon_assets: [version] };
 }
 
 async function flushPromises() {
@@ -86,6 +87,32 @@ describe('createNodeCatalogLoader', () => {
 
     await vi.advanceTimersByTimeAsync(59_999);
     expect(load).toHaveBeenCalledTimes(2);
+    loader.close();
+  });
+
+  it('keeps the last valid catalog when a refresh is malformed and recovers on retry', async () => {
+    vi.useFakeTimers();
+    const initial = catalog('initial');
+    const recovered = catalog('recovered');
+    const load = vi.fn()
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(recovered);
+    const onError = vi.fn();
+    const onCatalog = vi.fn();
+    const loader = createNodeCatalogLoader({ load, onCatalog, onError, retryDelayMs: 2000 });
+
+    loader.refresh();
+    await flushPromises();
+    loader.refresh();
+    await flushPromises();
+
+    expect(onCatalog.mock.calls).toEqual([[initial]]);
+    expect(onError).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(load).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onCatalog.mock.calls).toEqual([[initial], [recovered]]);
     loader.close();
   });
 
