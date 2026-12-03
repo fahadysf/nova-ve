@@ -411,3 +411,34 @@ async def test_remove_node_with_a_token_needs_a_signed_in_session(client, lab_ro
     result, body = await call("remove_node", {"lab": LAB, "node_id": 2})
     assert result["isError"] and body["code"] == 403 and body["reason"] == "session_required"
     assert (lab_root / LAB).read_bytes() == before and trail.audit == []
+
+
+async def test_list_templates_entries_carry_the_console_profile_and_paired_entries_do_not(monkeypatch):
+    snapshot = {
+        "templates": [
+            {"key": "vyos", "type": "qemu", "name": "VyOS", "console_profile": "vyos", "images": [{"image": "v-1"}]},
+            {"key": "plain", "type": "qemu", "name": "Plain", "console_profile": None, "images": [{"image": "p-1"}]},
+            {"key": "old", "type": "docker", "name": "Old", "images": [{"image": "o-1"}]},
+        ],
+        "paired_templates": [{"key": "pair", "name": "Pair", "valid": True}],
+    }
+
+    class Service:
+        async def get_with_pending(self, _key):
+            return snapshot, False
+
+    monkeypatch.setattr(labs, "node_catalog_service", Service())
+    args = SimpleNamespace(type=None, offset=0, limit=50)
+    result = await mcp_tools._catalog(None, None, None, args)
+    by_key = {entry["key"]: entry for entry in result["templates"]}
+    assert by_key["vyos"]["console_profile"] == "vyos"
+    assert by_key["plain"]["console_profile"] is None and by_key["old"]["console_profile"] is None
+    assert by_key["pair"] == {"key": "pair", "name": "Pair", "type": "paired"}
+
+
+async def test_the_node_catalog_snapshot_carries_each_templates_console_profile():
+    from app.services.template_service import TemplateService
+
+    templates = {t["key"]: t for t in TemplateService().build_node_catalog()["templates"]}
+    assert templates["vyos"]["console_profile"] == "vyos"
+    assert all("console_profile" in t for t in templates.values())

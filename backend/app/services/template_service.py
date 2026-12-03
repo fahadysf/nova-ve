@@ -1721,6 +1721,8 @@ class TemplateService:
                     "capabilities": dict(template.capabilities),
                     # Read defensively: callers may pass lightweight template doubles.
                     "console_snippets": list(getattr(template, "console_snippets", None) or ()),
+                    # #615 — the console profile id, so the assistant can say which devices it can drive.
+                    "console_profile": getattr(template, "console_profile", None),
                     # #206 — set on synthetic per-child entries; frontends should
                     # filter these out of the standalone create-flow type tabs
                     # but still resolve them by key for edit + capability lookups.

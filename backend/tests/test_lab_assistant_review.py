@@ -1875,6 +1875,48 @@ async def test_every_prompt_names_the_marker_and_says_only_the_text_after_it_is_
     assert "Only the text after the first such line is the user's message and request." in model.SYSTEM_PROMPT
 
 
+@pytest.mark.parametrize("mode", [agent.MODE_OBSERVE, agent.MODE_REVIEW, agent.MODE_AUTONOMOUS])
+@pytest.mark.parametrize("console", [False, True])
+async def test_every_prompt_names_the_loaded_console_profiles_and_the_console_state(mode, console):
+    from app.services import console_profiles
+
+    prompt = agent._system_prompt(console, mode, console_config=console)
+    profiles = console_profiles.load_profiles()
+    assert profiles
+    names = ", ".join(f"{profile.name} ({profile.id})" for profile in profiles.values())
+    assert f"- Console profiles: nova-ve can drive the consoles of templates whose catalog entry names one of these profiles: {names}." in prompt
+    assert "Other devices have no console profile: you cannot run commands on them." in prompt
+    assert "Console commands also need an administrator to turn console access on." in prompt
+    assert ("Console access is on this turn." in prompt) is console
+    off = "Console tools are not offered this turn (console access is off, no lab is open, or the user's account has no HTML5 console access), so you cannot run console commands now."
+    assert (off in prompt) is (not console)
+
+
+async def test_the_turn_prompt_does_not_claim_console_access_is_off_when_only_the_lab_is_missing():
+    settings = SimpleNamespace(LAB_ASSISTANT_CONSOLE_ENABLED=True)
+    console = agent.console_available(settings, None, SimpleNamespace(html5=True))
+    assert console is False
+    messages = agent.build_agent_messages(
+        lab=None, open_lab_path=None, catalog=[], proposal=None, rejected=None, history=[], request="hi",
+        console=console,
+    )
+    system = messages[0]["content"]
+    assert "Console tools are not offered this turn" in system
+    assert "Console access is off" not in system
+
+
+async def test_the_prompt_omits_the_console_profiles_line_when_they_cannot_be_loaded(monkeypatch):
+    from app.services import console_profiles
+
+    def broken(*_args, **_kwargs):
+        raise console_profiles.ConsoleProfileError("broken")
+
+    monkeypatch.setattr(console_profiles, "load_profiles", broken)
+    prompt = agent._system_prompt(True, agent.MODE_REVIEW, console_config=True)
+    assert "Console profiles:" not in prompt
+    assert "User messages:" in prompt
+
+
 async def test_the_count_of_waiting_requests_ignores_plans_that_expire_during_the_turn(client, review_service):
     service = review_service
     first, _events, _result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})

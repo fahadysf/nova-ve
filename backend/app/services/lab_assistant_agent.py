@@ -353,6 +353,31 @@ _CONFIGURE_BY_REQUEST = (
 )
 
 
+def _console_profiles_line(console: bool) -> str:
+    """One line naming the loaded console profiles, from the server's data (#615); empty when they cannot be read."""
+    from app.services import console_profiles
+
+    try:
+        profiles = console_profiles.load_profiles()
+    except Exception:  # a broken profile file must never break a turn
+        logger.warning("The console profiles could not be listed for the assistant prompt.", exc_info=True)
+        return ""
+    if not profiles:
+        return ""
+    names = ", ".join(f"{profile.name} ({profile.id})" for profile in profiles.values())
+    state = (
+        "Console access is on this turn."
+        if console
+        else "Console tools are not offered this turn (console access is off, no lab is open, or the user's account has no "
+        "HTML5 console access), so you cannot run console commands now."
+    )
+    return (
+        "- Console profiles: nova-ve can drive the consoles of templates whose catalog entry names one of these "
+        f"profiles: {names}. Other devices have no console profile: you cannot run commands on them. Console "
+        f"commands also need an administrator to turn console access on. {state}\n"
+    )
+
+
 def _system_prompt(console: bool, mode: str = MODE_OBSERVE, console_config: bool = False) -> str:
     """The system prompt for ``mode``; ``console`` says whether the console tools are offered this turn, and
     ``console_config`` whether the console configuration requests are (review mode only)."""
@@ -370,11 +395,8 @@ def _system_prompt(console: bool, mode: str = MODE_OBSERVE, console_config: bool
         _PROMPT_TEMPLATE.replace("{mode_rules}", _MODE_RULES.get(mode, _OBSERVE_RULES))
         .replace("{console_clause}", clause)
         .replace("{autonomous_console}", autonomous_console)
-        .replace("{console_rules}", rules)
+        .replace("{console_rules}", _console_profiles_line(console) + rules)
     )
-
-
-AGENT_SYSTEM_PROMPT = _system_prompt(False)
 
 
 # ---------------------------------------------------------------------------

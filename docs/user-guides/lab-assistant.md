@@ -35,6 +35,8 @@ A proposal appears as text and on the canvas. Revise it in the conversation, dis
 
 Ask for something it cannot do and it says so and points you to the canvas, the node menu or the console.
 
+The assistant knows which device types have a [console profile](../reference/console-profiles.md), from the node catalog and the profiles the server has loaded. Ask which consoles it can work with and it names those profiles only, and says whether it can run console commands now.
+
 ## Review mode
 
 Choose **Review** in the mode selector to let the assistant ask for changes to the open lab. Review shows the hint **Changes need your approval**. The mode applies to each request you send, starting from Observe. The assistant remembers your choice for the rest of the conversation and restores it when you reopen the conversation. Choose **Observe** again to go back to read-only.
