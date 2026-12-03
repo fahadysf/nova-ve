@@ -2648,6 +2648,8 @@ class LabAssistantService:
                 422, "config_unsupported",
                 f"{_node_name(node, request.node_id)}'s console profile does not allow configuration through the console.",
             )
+        if fault is not None:
+            await self._fault_room(scoped, data)
         if fault is not None and (profile.snapshot is None or not profile.snapshot.checkpoint
                                   or not profile.snapshot.restore):
             # A fault is typed only once the node's configuration is saved to a file it can be restored from.
@@ -2750,6 +2752,19 @@ class LabAssistantService:
                         "expected_host": device["host"]},
             "scrub_tails": _scrub_targets(profile, normalized),
         }
+
+    @staticmethod
+    async def _fault_room(scoped: str, data: dict) -> None:
+        """Refuse a new practice fault (``409 too_many_faults``) while the lab holds the most open ones it may."""
+        from app.routers.labs import _recording_lab_file
+        from app.services import lab_faults, lab_tasks
+
+        lab_file = _recording_lab_file(scoped)
+        if await lab_faults.open_count(lab_file, lab_tasks.lab_identity(lab_file, data)) >= lab_faults.MAX_FAULTS:
+            raise AssistantRefusal(
+                409, "too_many_faults",
+                f"This lab already has {lab_faults.MAX_FAULTS} practice faults on its devices: restore some first.",
+            )
 
     @staticmethod
     def _fault_draft(request: "_FaultArgs", data: dict) -> dict:
@@ -3435,6 +3450,11 @@ class LabAssistantService:
         grant = self._grants.get(plan.grant_id or "") if plan.actor == "autonomy" else None
         checkpoint: dict | None = None
         if _plan_fault(plan) is not None:
+            try:
+                await self._fault_room(scoped, data)
+            except AssistantRefusal as exc:
+                plan.status = PLAN_PROPOSED
+                return await self._retryable_failure(user, plan, exc.status, exc.reason, exc.message)
             # A practice fault (#564): the node's configuration goes to a checkpoint file on the device first, in
             # Review mode too; without it nothing is typed.
             taken = await self._fault_checkpoint(user, plan, lab_file, lab_id, data, node_id, profile, expected_host,

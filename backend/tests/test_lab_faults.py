@@ -820,3 +820,58 @@ async def test_faults_key_by_node_id_when_nodes_share_an_identity(client, faults
     # The host the restore left is remembered for R2 alone.
     keys = [key for key in service._node_hosts if key[0] == "alice"]
     assert {key[2] for key in keys} == {1, 2}
+
+
+# -- how many faults a lab keeps --------------------------------------------------------------------------------------
+
+
+def a_record(lab_id=EXISTING_ID, state="active", created_at=1.0):
+    record = lab_faults.new_record(
+        lab_id=lab_id, node_id=1, node_name="R1", node_identity=["qemu", "router", "u-1"], title="t", lines=["shutdown"],
+        checks=[], checkpoint="nova-0123456789ab.cfg", snapshot_taken_at=0, snapshot_host=None, profile_id="ios",
+        created_by="alice", plan_id="p")
+    return {**record, "state": state, "created_at": created_at}
+
+
+async def test_a_lab_with_the_most_open_faults_refuses_another(client, faults):
+    service = faults
+    plan = await fault_plan(client, service)
+    for index in range(lab_faults.MAX_FAULTS):
+        await lab_faults.add_record(lab_file(), a_record(created_at=float(index)))
+
+    # A plan made before the lab filled up is refused at the write, before its checkpoint.
+    response = await apply(client, plan["id"])
+    assert response.status_code == 409 and response.json()["reason"] == "too_many_faults", response.text
+    assert service.engine.snapshots == [] and service.engine.calls == []
+    # And a new request is refused at once.
+    _snapshot, _events, result = await request(client, service, "inject_fault", **fault_args())
+    assert result["error"]["reason"] == "too_many_faults"
+
+    # Once one is restored there is room again.
+    first = stored_records()[0]["fault_id"]
+    await lab_faults.update_record(lab_file(), first, lambda stored: stored.update(state="restored"))
+    assert (await apply(client, plan["id"])).status_code == 200
+
+
+async def test_only_ended_records_are_dropped(client, faults):
+    path = lab_file()
+    for index in range(5):
+        await lab_faults.add_record(path, a_record(state="restored", created_at=float(index)))
+    await lab_faults.add_record(path, a_record(lab_id=OTHER_ID, created_at=0.5))
+    for index in range(lab_faults.MAX_FAULTS - 6):
+        await lab_faults.add_record(path, a_record(created_at=100.0 + index))
+    assert len(stored_records()) == lab_faults.MAX_FAULTS
+    await lab_faults.add_record(path, a_record(created_at=500.0))
+    await lab_faults.add_record(path, a_record(created_at=501.0))
+    records = stored_records()
+    # The two oldest ended records went: the other lab's (0.5) and the oldest restored (0.0).
+    assert len(records) == lab_faults.MAX_FAULTS
+    assert sorted(record["created_at"] for record in records if record["state"] == "restored") == [1.0, 2.0, 3.0, 4.0]
+    assert not [record for record in records if record["lab_id"] == OTHER_ID]
+
+    # With nothing ended left to drop, an open fault is still recorded: it is already on its device.
+    for index in range(4):
+        await lab_faults.add_record(path, a_record(created_at=600.0 + index))
+    await lab_faults.add_record(path, a_record(created_at=700.0))
+    records = stored_records()
+    assert len(records) == lab_faults.MAX_FAULTS + 1 and all(record["state"] == "active" for record in records)

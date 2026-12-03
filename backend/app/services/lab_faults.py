@@ -45,7 +45,8 @@ from app.services.console_recording import lab_recordings_sidecar
 logger = logging.getLogger(__name__)
 
 FAULTS_FILE = "faults.json"
-#: Records one lab keeps; past it the oldest ended (restored or gone) ones go first, then the oldest.
+#: Open faults one lab may hold (a new one is refused with ``too_many_faults``). Past this many records in all, the
+#: oldest ended ones (restored, gone, or of a lab since replaced at the path) are dropped; an open one never is.
 MAX_FAULTS = 50
 MAX_FAULT_LINES = 20
 MAX_FAULT_CHECKS = 4
@@ -117,22 +118,34 @@ async def read_records(lab_file: Path) -> list[dict]:
         return await asyncio.to_thread(_load, path)
 
 
-def _trim(records: list[dict]) -> list[dict]:
+def _ended(record: dict, lab_id: str) -> bool:
+    return record.get("state") in (RESTORED, GONE) or record.get("lab_id") != lab_id
+
+
+def _trim(records: list[dict], lab_id: str) -> list[dict]:
+    """Drop the oldest ended records past :data:`MAX_FAULTS`. Open faults of the lab are never dropped: their
+    record is the only way to reveal or restore them."""
     while len(records) > MAX_FAULTS:
-        ended = [record for record in records if record.get("state") in (RESTORED, GONE)]
-        victim = min(ended or records, key=lambda record: float(record.get("created_at") or 0))
-        records.remove(victim)
+        ended = [record for record in records if _ended(record, lab_id)]
+        if not ended:
+            break
+        records.remove(min(ended, key=lambda record: float(record.get("created_at") or 0)))
     return records
 
 
+async def open_count(lab_file: Path, lab_id: str) -> int:
+    """How many faults of the lab ``lab_id`` are still open (active or revealed)."""
+    return sum(1 for record in await read_records(lab_file) if not _ended(record, lab_id))
+
+
 async def add_record(lab_file: Path, record: dict) -> None:
-    """Store a new record (after its fault was typed)."""
+    """Store a new record (after its fault was typed). Never refused: the fault is already on the device."""
     path = faults_path(lab_file)
 
     def work() -> None:
         records = _load(path)
         records.append(record)
-        _store(path, _trim(records))
+        _store(path, _trim(records, str(record.get("lab_id"))))
 
     async with _lock(path):
         await asyncio.to_thread(work)
