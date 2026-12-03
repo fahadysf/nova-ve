@@ -40,8 +40,12 @@ Safety rules, in order:
   (IOS Ctrl-R) only if ``^C`` drew nothing, then one RETURN only if every
   wake key drew nothing (#572); output the profile does not know is refused
   without RETURN. A wake key answered with a blank line gets a short wait
-  for the redraw. After a sign-in or enable step the run waits, typing
-  nothing, up to the step timeout for the next prompt and never sends a wake
+  for the redraw, and so does a ``^C`` answered only with its echo (#618: at
+  login(1)'s prompt after a rejected VyOS sign-in, ``^C`` ends ``login`` and
+  agetty redraws its sign-in prompt 0.7 s later). The echo still counts as an
+  answer, so without a redraw in that wait the run refuses with no RETURN.
+  After a sign-in or enable step the run waits, typing nothing, up to the
+  step timeout for the next prompt and never sends a wake
   key (#610): a step left unanswered ends the run, and a rejected secret
   ends it as ``login_failed`` after one attempt. Asynchronous log lines
   printed after a known prompt do not hide it; an idle prompt behind them is
@@ -163,6 +167,10 @@ MAX_PREPARE_SENDS = 8
 MAX_WAKES = 4  # boot-banner RETURN, ^C, the redisplay key, and one RETURN after silence
 MAX_REDRAWS = 2  # redraws of an idle prompt that log lines printed after it hide
 WAKE_INTERRUPT = "\x03"
+# How a terminal echoes the wake ^C (ECHOCTL). A line holding only this echo
+# shows no prompt yet: at login(1)'s prompt after a rejected VyOS sign-in, ^C
+# ends ``login`` and agetty redraws its sign-in prompt 0.7 s later (#618).
+WAKE_INTERRUPT_ECHO = "^C"
 WAKE_RETURN = "\r"
 # Stopping a diagnostic command that outlives its step timeout: Ctrl-C on
 # Linux-based consoles, the escape sequence (Ctrl-Shift-6) on Cisco IOS.
@@ -1578,8 +1586,9 @@ class _Prepare:
         sent: set[tuple[str, int]] = set()
         secret_sent = False
         # After a key the console answered: until when to wait for its next
-        # prompt, and whether that key was a sign-in or enable step.
-        awaiting: tuple[float, bool] | None = None
+        # prompt, whether that key was a sign-in or enable step, and its echo
+        # when it was the wake ^C (#618).
+        awaiting: tuple[float, bool, str] | None = None
         redraws = 0
         while True:
             if not await self._quiet(session, self.settle, deadline):
@@ -1638,10 +1647,13 @@ class _Prepare:
                 # (IOS Ctrl-R only redraws the line), but with ^C only once
                 # the step timeout passed with nothing more printed: a prompt
                 # in a post-login banner may come before the shell reads its
-                # input. Otherwise a line the console has finished drawing
-                # goes on to the wake keys as before.
-                answer_by, sign_in = awaiting
-                if (sign_in and (hidden is None or not self.redisplay_key)) or (not line.strip() and hidden is None):
+                # input. A line holding only the echo of the wake ^C is no
+                # prompt either (#618). Otherwise a line the console has
+                # finished drawing goes on to the wake keys as before.
+                answer_by, sign_in, echo = awaiting
+                if (sign_in and (hidden is None or not self.redisplay_key)) or (
+                    line.strip() in ("", echo) and hidden is None
+                ):
                     if answered.is_set():
                         wake_silent = False  # the last wake key's answer counts (below)
                     answered.clear()
@@ -1715,7 +1727,8 @@ class _Prepare:
                     wake_silent = not printed
                 elif silent_key:
                     wake_silent = wake_silent and not printed
-                awaiting = (loop.time() + WAKE_REDRAW_WAIT, False) if printed else None
+                echo = WAKE_INTERRUPT_ECHO if key == WAKE_INTERRUPT else ""
+                awaiting = (loop.time() + WAKE_REDRAW_WAIT, False, echo) if printed else None
                 continue
             found = self.next_step(kind, last)
             if found is not None and found[2].secret and last != (found[0], found[1] - 1):
@@ -1749,7 +1762,7 @@ class _Prepare:
                                          answered=answered, deadline=deadline)
                         await self._quiet(session, self.settle, deadline)
                     last = None
-                    awaiting = (loop.time() + WAKE_REDRAW_WAIT, False)
+                    awaiting = (loop.time() + WAKE_REDRAW_WAIT, False, "")
                     continue
                 if kind == "exec":
                     raise ConsoleCommandError(
@@ -1782,7 +1795,7 @@ class _Prepare:
             # (``enable``): no wake key may follow it.
             steps = dict(self.flows)[flow]
             asks_secret = index + 1 < len(steps) and bool(steps[index + 1].secret)
-            awaiting = (loop.time() + PREPARE_STEP_TIMEOUT, flow == "login" or secret or asks_secret)
+            awaiting = (loop.time() + PREPARE_STEP_TIMEOUT, flow == "login" or secret or asks_secret, "")
 
 
 # ---------------------------------------------------------------------------
