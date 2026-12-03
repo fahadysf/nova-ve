@@ -798,7 +798,8 @@ export type AutonomySummaryNode = {
   checkpoint_file: string | null;
   saved_during_run: boolean;
   diff: AutonomyConfigDiff & {
-    status: 'ok' | 'not_refreshed' | 'unavailable';
+    /** `hidden` (reason `practice_fault`): a practice fault on the node is active and unrevealed (#564). */
+    status: 'ok' | 'not_refreshed' | 'unavailable' | 'hidden';
     reason: string | null;
     as_of: number | null;
   };

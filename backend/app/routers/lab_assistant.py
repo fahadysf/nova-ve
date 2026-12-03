@@ -351,9 +351,9 @@ async def autonomy_summary(
     grant_id: Annotated[str, _ID],
     current_user: UserRead = Depends(get_current_user),
 ):
-    """Every plan of the session with its outcome, and the topology changes applied, with hints for undoing them."""
+    """Every plan of the session with its outcome, and the topology changes applied, with hints for undoing them. A node with an active practice fault that was not revealed shows its diff as `hidden` (reason `practice_fault`)."""
     try:
-        data = lab_assistant.grant_summary(current_user, grant_id)
+        data = await lab_assistant.grant_summary(current_user, grant_id)
     except AssistantRefusal as exc:
         return _refusal(exc)
     return _ok(200, data, "Autonomous session summary.")

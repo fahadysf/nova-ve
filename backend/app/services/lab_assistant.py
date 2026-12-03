@@ -5281,8 +5281,31 @@ class LabAssistantService:
             await asyncio.wait({task}, timeout=2.0)
         return autonomy.grant_view(grant, _now())
 
-    def grant_summary(self, user: UserRead, grant_id: str) -> dict:
-        return autonomy.summary(self._user_grant(user, grant_id), self._plans, _now())
+    async def grant_summary(self, user: UserRead, grant_id: str) -> dict:
+        grant = self._user_grant(user, grant_id)
+        return await self._hide_fault_diffs(grant, autonomy.summary(grant, self._plans, _now()))
+
+    async def _hide_fault_diffs(self, grant: autonomy.AutonomyGrant, summary: dict) -> dict:
+        """The summary with the diff of each node that carries an active, unrevealed practice fault (#564) hidden:
+        the diff would show the fault's change. Once the fault is revealed or restored the diff shows again."""
+        from app.routers.labs import _recording_lab_file
+        from app.services import lab_faults
+
+        try:
+            records = await lab_faults.read_records(_recording_lab_file(grant.lab_path))
+        except (PermissionError, OSError, ValueError):
+            return summary
+        hidden = {
+            int(record.get("node_id") or 0) for record in records
+            if record.get("state") == lab_faults.ACTIVE and record.get("lab_id") == grant.lab_id
+        }
+        for node in summary.get("nodes") or []:
+            if node.get("node_id") in hidden:
+                node["diff"] = {
+                    "status": "hidden", "reason": "practice_fault", "as_of": None, "unified": "", "added": 0,
+                    "removed": 0, "truncated": False,
+                }
+        return summary
 
     def _grant_live_reason(self, grant: autonomy.AutonomyGrant | None) -> str | None:
         """Checks 3 to 5 of an automatic apply, without awaiting: the grant is active, not expired, and allowed."""
@@ -5799,7 +5822,7 @@ class LabAssistantService:
         ]
         if node_ids:
             await self._export_nodes(grant, user, node_ids, autonomy.WRAP_UP_SECONDS)
-        return autonomy.summary(grant, self._plans, _now())
+        return await self._hide_fault_diffs(grant, autonomy.summary(grant, self._plans, _now()))
 
     def _schedule_autonomy_audit(
         self, action: str, actor: str, detail: dict, *, outcome: str = "success", lab: str | None = None,

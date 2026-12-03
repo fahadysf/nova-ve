@@ -11,10 +11,11 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/sve
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api';
 import AssistantApprovalCard from '$lib/components/labs/AssistantApprovalCard.svelte';
+import AutonomySummaryPanel from '$lib/components/labs/AutonomySummaryPanel.svelte';
 import LabTasks from '$lib/components/labs/LabTasks.svelte';
 import type { AssistantConsoleConfigPlan } from '$lib/services/labAssistant';
 import type { Fault, Progress, TasksData } from '$lib/services/labTasks';
-import { consoleConfigPlan, consoleConfigRunResult, consoleRestorePlan } from './labAssistantFixtures';
+import { autonomySummary, consoleConfigPlan, consoleConfigRunResult, consoleRestorePlan, summaryNode } from './labAssistantFixtures';
 
 const loadTasks = vi.fn();
 const loadProgress = vi.fn();
@@ -236,5 +237,18 @@ describe('the Faults list', () => {
     expect(entries).toHaveLength(2);
     for (const entry of entries) expect(within(entry).queryByTestId('fault-restore')).toBeNull();
     expect(within(entries[1]).getByTestId('fault-state').textContent).toContain('Gone');
+  });
+});
+
+describe('the Autonomous summary of a node with an active fault', () => {
+  it('says the diff is hidden and offers no changes to show', () => {
+    const hidden = summaryNode({
+      diff: { status: 'hidden', reason: 'practice_fault', as_of: null, unified: '', added: 0, removed: 0, truncated: false }
+    });
+    render(AutonomySummaryPanel, { props: { summary: autonomySummary({ nodes: [hidden] }) } });
+    expect(screen.getByTestId('autonomy-diff-note').textContent).toBe(
+      'Hidden: a practice fault is active on this node. Reveal or restore it to see the changes.'
+    );
+    expect(screen.queryByTestId('autonomy-diff-toggle')).toBeNull();
   });
 });

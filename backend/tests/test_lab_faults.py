@@ -610,3 +610,60 @@ async def test_the_model_has_no_way_to_list_or_reveal_faults(client, faults):
     await turn(client, service, "What happened?", mode="review")
     later = json.dumps(service.script.calls[-1]["messages"])
     assert "ip ospf cost 777" not in later
+
+
+# -- the Autonomous summary keeps an active fault's change hidden ----------------------------------------------------
+
+
+async def summary_node(client, grant_id, refresh=False):
+    if refresh:
+        response = await client.post(f"{BASE}/autonomy/{grant_id}/summary/refresh")
+    else:
+        response = await client.get(f"{BASE}/autonomy/{grant_id}/summary")
+    assert response.status_code == 200, response.text
+    (node,) = response.json()["data"]["nodes"]
+    return node
+
+
+HIDDEN = {"status": "hidden", "reason": "practice_fault", "as_of": None, "unified": "", "added": 0, "removed": 0,
+          "truncated": False}
+
+
+@pytest.mark.parametrize("ending", ["revealed", "restored"])
+async def test_the_summary_hides_a_nodes_diff_while_its_fault_is_active(client, faults, autonomous_on, ending):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+    await auto_turn(client, service, conversation_id, use(call("inject_fault", **fault_args())), say("Done."))
+    (record,) = stored_records()
+
+    node = await summary_node(client, grant["id"])
+    assert node["node_id"] == 1 and node["diff"] == HIDDEN
+    assert "ip ospf cost 777" not in json.dumps(node)
+    assert (await summary_node(client, grant["id"], refresh=True))["diff"] == HIDDEN
+    # The grant's restore is still offered.
+    assert node["restore"]["available"] is True
+
+    if ending == "revealed":
+        assert (await reveal(client, record["fault_id"])).status_code == 200
+    else:
+        await lab_faults.update_record(lab_file(), record["fault_id"], lambda stored: stored.update(state="restored"))
+
+    shown = (await summary_node(client, grant["id"], refresh=True))["diff"]
+    assert shown["status"] == "ok" and "ip ospf cost 777" in shown["unified"]
+
+
+async def test_the_summary_hides_nothing_without_a_fault_on_the_node(client, faults, autonomous_on):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+    await auto_turn(client, service, conversation_id,
+                    use(call("apply_console_config", node_id=1, lines=["interface Loopback9"])), say("Done."))
+    # A fault on another node, or another lab's record on this node, hides nothing here.
+    await lab_faults.add_record(lab_file(), {**lab_faults.new_record(
+        lab_id=OTHER_ID, node_id=1, node_name="R1", node_identity=[], title="t", lines=["x"], checks=[],
+        checkpoint="nova-0123456789ab.cfg", snapshot_taken_at=0, snapshot_host=None, profile_id="ios", created_by="alice",
+        plan_id="p"), "node_id": 1})
+    await lab_faults.add_record(lab_file(), lab_faults.new_record(
+        lab_id=EXISTING_ID, node_id=2, node_name="R2", node_identity=[], title="t", lines=["x"], checks=[],
+        checkpoint="nova-0123456789ab.cfg", snapshot_taken_at=0, snapshot_host=None, profile_id="ios", created_by="alice",
+        plan_id="p"))
+    assert (await summary_node(client, grant["id"], refresh=True))["diff"]["status"] == "ok"
