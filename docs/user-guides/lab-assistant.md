@@ -290,7 +290,13 @@ Select **Stop** while the assistant is working. The answer ends, tool calls in f
 Tool calling is optional. The assistant answers in a single step from the lab summary, without reading anything else, when:
 
 - an administrator turned tools off; or
-- the endpoint refuses tool definitions. The conversation shows a notice that the answer is not based on reading the lab with tools.
+- the model or provider refuses tool calls. nova-ve checks this before it believes it: when the first request that carries tools is refused, it sends one more minimal request with a single tool. Only if that is refused too does it treat the model as unable to use tools and remember that for about an hour (until the settings change). If the second request works, the refusal was about the request (for example it was too long), the error is shown as it is and nothing is remembered. If the second request gets no answer, that one answer is given without tools and nothing is remembered.
+
+When the server has confirmed that the model refuses tool calls, a banner shows above the conversation, before you ask anything, and the answer carries the same notice:
+
+> This model or provider does not support tool calls, so the assistant answers without them. It cannot read console output, run commands or prepare changes. To use tool calling, choose a model that supports it in the AI Lab Assistant settings; an administrator can change this.
+
+Everyone who can open the assistant sees this message. It names no provider address, key or model. The banner goes away when an administrator saves or tests the AI Lab Assistant settings, because nova-ve then tries tools again on the next question.
 
 A single-step answer can still propose builds, edits and layouts. It cannot look up logs, recordings or live state, so it may be less accurate on those. Choose a model that supports tool calls for troubleshooting questions.
 
@@ -315,7 +321,7 @@ An administrator controls the assistant in **System → Settings → MCP & AI La
 
 | Setting | Meaning |
 | --- | --- |
-| **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. |
+| **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. If the model you chose refuses tool calls, users see a banner telling them so and that an administrator can choose a model that supports tool calling. Saving or testing the settings clears the banner and tries tools again. |
 | **Let the assistant read node consoles** | Off by default, and available only while tools are on. Lets the assistant run read-only and diagnostic commands on running nodes and read consoles a user has open. Device output is sent to the model provider. Configuration commands are never sent. |
 | **Review mode roles** | Which roles (`admin`, `editor`, `user`) may use Review mode: roles that may let the assistant request changes for approval. All three by default. A role that is not ticked sees Observe only, and a request in Review mode from it is refused. |
 | **Autonomous mode** | Off by default. Lets users turn on [Autonomous mode](#autonomous-mode) for a conversation. Needs tools on. Turning it off, or turning off the assistant or its tools, ends every active session at once and stops its answer in progress, like Stop. |

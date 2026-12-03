@@ -64,6 +64,7 @@
     replyText,
     NO_REQUEST_REASON,
     REPLY_NOTICE_REASONS,
+    TOOLS_UNSUPPORTED_REASON,
     startAssistantTurn,
     stepFromEvent,
     storeConversation,
@@ -658,6 +659,8 @@
         }
         // Autonomous mode stopped applying changes in this answer (#563): the session may have ended.
         if (notice && grantLive && isAutonomyHaltReason(notice.reason)) void syncGrant();
+        // The server remembers a confirmed rejection, so the status now reports it: show the banner.
+        if (notice?.reason === TOOLS_UNSUPPORTED_REASON) void loadStatus();
         break;
       }
       case 'usage':
@@ -670,6 +673,8 @@
         break;
       case 'done':
         if (grantLive) void syncGrant();
+        // Settings may have changed since: the banner clears when the status no longer reports the rejection.
+        if (status?.tools?.provider_rejects_tools) void loadStatus();
         if (turn) {
           adoptTurn({ ...turn, steps, status: (data as { status: AssistantTurn['status'] }).status,
             reason: (data as { reason?: string }).reason ?? null, message: (data as { message?: string }).message ?? null });
@@ -1159,6 +1164,13 @@
         <p role="status" class="text-amber-300" data-testid="assistant-blocked">{blockedText}</p>
       {/if}
     </div>
+
+    {#if status.tools?.provider_rejects_tools && status.tools.provider_rejects_tools_message}
+      <div role="status" class="flex shrink-0 items-start gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] leading-snug text-amber-100" data-testid="assistant-tools-banner">
+        <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span class="min-w-0 break-words">{status.tools.provider_rejects_tools_message}</span>
+      </div>
+    {/if}
 
     <div
       bind:this={logElement}

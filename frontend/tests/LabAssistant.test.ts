@@ -145,6 +145,59 @@ describe('LabAssistant before sending', () => {
   });
 });
 
+const TOOLS_MESSAGE =
+  'This model or provider does not support tool calls, so the assistant answers without them. ' +
+  'It cannot read console output, run commands or prepare changes. ' +
+  'To use tool calling, choose a model that supports it in the AI Lab Assistant settings; an administrator can change this.';
+
+function rejectingStatus() {
+  const base = status();
+  return status({
+    tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, provider_rejects_tools: true, provider_rejects_tools_message: TOOLS_MESSAGE },
+    provider: base.provider
+  });
+}
+
+describe('LabAssistant when the provider rejects tools', () => {
+  it('shows the server message as a banner before anything is asked, without provider detail', async () => {
+    loadLabAssistantStatus.mockResolvedValue(rejectingStatus());
+    renderPanel();
+    const banner = await screen.findByTestId('assistant-tools-banner');
+    expect(banner).toHaveTextContent(TOOLS_MESSAGE);
+    expect(banner).not.toHaveTextContent('model.test');
+    expect(banner).not.toHaveTextContent('test-model');
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+  });
+
+  it('shows no banner when the status does not report a rejection', async () => {
+    loadLabAssistantStatus.mockResolvedValue(
+      status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, provider_rejects_tools: false, provider_rejects_tools_message: null } })
+    );
+    renderPanel();
+    await screen.findByTestId('assistant-provider');
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+  });
+
+  it('shows the banner once a turn confirms the rejection, next to the turn notice', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(status()).mockResolvedValue(rejectingStatus());
+    renderPanel();
+    await send();
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+    await emit('notice', { reason: 'tools_unsupported', message: TOOLS_MESSAGE });
+    expect(await screen.findByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
+    expect(screen.getByTestId('assistant-notice')).toHaveTextContent(TOOLS_MESSAGE);
+  });
+
+  it('clears the banner when the status stops reporting the rejection', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(rejectingStatus()).mockResolvedValue(status());
+    renderPanel();
+    await screen.findByTestId('assistant-tools-banner');
+    await send();
+    await emit('done', { status: 'succeeded' });
+    await waitFor(() => expect(screen.queryByTestId('assistant-tools-banner')).toBeNull());
+  });
+});
+
 describe('LabAssistant turn', () => {
   it('sends the request for the selected lab and follows the turn', async () => {
     renderPanel();

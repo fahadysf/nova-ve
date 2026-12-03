@@ -345,7 +345,8 @@ async def test_status_reports_the_tool_settings(client, make_service, monkeypatc
     make_service()
     data = (await client.get(f"{BASE}/status")).json()["data"]
     assert data["tools"] == {
-        "enabled": True, "modes": ["observe", "review"], "max_tool_calls": 24, "console": False,
+        "enabled": True, "provider_rejects_tools": False, "provider_rejects_tools_message": None,
+        "modes": ["observe", "review"], "max_tool_calls": 24, "console": False,
         # #563: Autonomous mode is off by default; its caps are reported for the opt-in dialog.
         "autonomy": {"enabled": False, "max_minutes": 30, "max_plans": 20, "max_config_lines": 200,
                      "console_config": False},
@@ -717,6 +718,84 @@ async def test_a_later_400_does_not_probe(client, make_service):
     service = make_service(use(call("whoami")), model.ProviderError("tools_unsupported", "no", 400), probe=True)
     await run_turn(client, service)
     assert service.probe.calls == 0
+
+
+async def tools_view(client):
+    return (await client.get(f"{BASE}/status")).json()["data"]["tools"]
+
+
+async def test_the_notice_and_the_status_carry_the_one_tools_unsupported_message(client, make_service):
+    from app.services import lab_assistant as lab_assistant_service
+
+    legacy = FakeModel()
+    legacy.reply = {"reply": "From the summary.", "design": None}
+    service = make_service(model.ProviderError("tools_unsupported", "no", 400), legacy=legacy, probe=False)
+    message = lab_assistant_service.TOOLS_UNSUPPORTED_MESSAGE
+    # Plain wording: what is lost, and what to do. No provider detail in it.
+    assert "does not support tool calls" in message and "answers without them" in message
+    assert "console output" in message and "run commands" in message and "prepare changes" in message
+    assert "AI Lab Assistant settings" in message and "administrator" in message
+    for private in ("model.test", "test-model", "test-key", "http"):
+        assert private not in message
+
+    before = await tools_view(client)
+    assert before["provider_rejects_tools"] is False and before["provider_rejects_tools_message"] is None
+
+    turn, events = await run_turn(client, service)
+    assert turn["status"] == "succeeded"
+    assert event(events, "notice")[0]["data"] == {"reason": "tools_unsupported", "message": message}
+
+    # The caller here is a plain user: the field and its message are visible without any provider detail.
+    after = await tools_view(client)
+    assert after["provider_rejects_tools"] is True and after["provider_rejects_tools_message"] == message
+    assert not any(private in json.dumps(after) for private in ("model.test", "test-model", "test-key"))
+
+
+async def test_a_lone_refusal_the_probe_accepts_is_not_reported_by_the_status(client, make_service):
+    service = make_service(model.ProviderError("tools_unsupported", "no", 400), probe=True)
+    await run_turn(client, service)
+    assert service.probe.calls == 1
+    assert (await tools_view(client))["provider_rejects_tools"] is False
+
+
+@pytest.mark.parametrize("verdict", [None, RuntimeError("probe blew up")])
+async def test_an_unanswered_probe_is_not_reported_by_the_status(client, make_service, verdict):
+    legacy = FakeModel()
+    legacy.reply = {"reply": "From the summary.", "design": None}
+    service = make_service(model.ProviderError("tools_unsupported", "no", 422), legacy=legacy, probe=verdict)
+    turn, events = await run_turn(client, service)
+    # The turn still answers without tools and says so; nothing is remembered.
+    assert turn["reply"] == "From the summary." and event(events, "notice")[0]["data"]["reason"] == "tools_unsupported"
+    assert (await tools_view(client))["provider_rejects_tools"] is False
+
+
+async def test_a_settings_change_clears_the_reported_rejection_and_so_does_expiry_and_a_model_change(client, make_service, monkeypatch):
+    legacy = FakeModel()
+    legacy.reply = {"reply": "From the summary.", "design": None}
+    service = make_service(model.ProviderError("tools_unsupported", "no", 400), legacy=legacy, probe=False)
+    await run_turn(client, service)
+    assert (await tools_view(client))["provider_rejects_tools"] is True
+
+    # What the settings routes call after a save or a connection test.
+    service.forget_tools_unsupported()
+    cleared = await tools_view(client)
+    assert cleared["provider_rejects_tools"] is False and cleared["provider_rejects_tools_message"] is None
+
+    # It is a verdict about this endpoint and model only: another model is not reported.
+    provider = service._require_configured()
+    service._tools_unsupported[(provider.url, provider.model)] = time.monotonic() + 600
+    assert (await tools_view(client))["provider_rejects_tools"] is True
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_MODEL", "another-model")
+    assert (await tools_view(client))["provider_rejects_tools"] is False
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_MODEL", "test-model")
+    assert (await tools_view(client))["provider_rejects_tools"] is True
+    # An hour later it is tried again, so it is no longer reported.
+    service._tools_unsupported[(provider.url, provider.model)] = 0.0
+    assert (await tools_view(client))["provider_rejects_tools"] is False
+    # With tools off, there is nothing to warn about.
+    service._tools_unsupported[(provider.url, provider.model)] = time.monotonic() + 600
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_TOOLS_ENABLED", False)
+    assert (await tools_view(client))["provider_rejects_tools"] is False
 
 
 async def test_the_tool_probe_asks_with_one_tool_and_reads_the_status():

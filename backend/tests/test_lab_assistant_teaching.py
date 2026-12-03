@@ -377,3 +377,4 @@ async def test_a_recording_is_refused_when_the_model_is_known_not_to_take_tools(
     service._tools_unsupported[(provider.url, provider.model)] = time.monotonic() + 600
     response = await start(client, {"kind": "recording", "recording_id": mine}, status=409)
     assert response.json()["reason"] == "tools_unsupported" and service.script.calls == []
+    assert response.json()["message"].startswith("This model or provider does not support tool calls")
