@@ -84,7 +84,7 @@ flows:
 3. A command that fully matches a `deny` pattern is blocked, even when an allow pattern also matches it.
 4. A command that fully matches a `read_only` pattern is read-only. A full match of a `diagnostic` pattern makes it diagnostic.
 5. A command with a pipe that matches no pattern is blocked.
-6. Anything else is classed as configuration and is never sent by the assistant.
+6. Anything else is classed as configuration and is never sent by the read-only command tools. Configuration lines follow the rules in [Configuration lines](#configuration-lines).
 
 When a command is refused, the reason names the rule that refused it: a character, a blocked word, the profile's deny list, or a pipe.
 

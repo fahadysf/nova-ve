@@ -25,7 +25,7 @@ It can then propose, for your review:
 
 A proposal appears as text and on the canvas. Revise it in the conversation, discard it, or apply it. The assistant validates every proposal before you see it and tells you when it is rejected and why. See [MCP and the lab assistant](../reference/mcp.md#canvas-assistant) for plan identity, revisions and recovery.
 
-With [console access](#console-access) on, Review mode can ask you to approve [console configuration and saves](#console-configuration). An [Autonomous session](#autonomous-mode) started with console access on can type configuration and save without asking, within its line budget. With console access off, the assistant reads existing recordings and snippet captures.
+With [console access](#console-access) on, Review mode can ask you to approve [console configuration and saves](#console-configuration). In an [Autonomous session](#autonomous-mode), the assistant can type configuration and save without asking, within its line budget, if console access is on and you have permission to use HTML5 consoles, both at session start and when the change is made. With console access off, the assistant reads existing recordings and snippet captures.
 
 ## What it cannot do
 

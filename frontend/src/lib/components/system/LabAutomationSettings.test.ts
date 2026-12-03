@@ -249,12 +249,13 @@ describe('LabAutomationSettings', () => {
       expect(toggle.getAttribute('aria-describedby')).toBe('assistant-autonomous-help');
       expect(screen.getByText(
         'In Autonomous mode the assistant applies lab changes without asking, within the session limits. ' +
-        'If console access is on when the session starts and when the change is made, the assistant ' +
-        'also types configuration lines and saves without asking, within the line budget. A save counts ' +
-        'as one line. It takes a configuration snapshot of each supported node before its first console ' +
-        'change. If the snapshot fails, the change waits for approval. Removing or wiping nodes, ' +
-        'connecting to external networks, creating labs, restoring configurations and replacing task ' +
-        'lists still require approval.'
+        'Automatic console changes require console access to be on and permission to use HTML5 consoles, ' +
+        'both at session start and when the change is made. The assistant types configuration lines and ' +
+        'saves up to the Maximum console lines limit. A save counts as one line. If the console profile ' +
+        'defines a snapshot, the assistant takes it before the first console change to that node. ' +
+        'If the snapshot fails, the change waits for approval and automatic changes stop for the rest of ' +
+        'that answer. Removing or wiping nodes, connecting to external networks, creating labs, restoring ' +
+        'configurations and replacing task lists still require approval.'
       ).id).toBe('assistant-autonomous-help');
       await fireEvent.click(toggle);
       await fireEvent.click(screen.getByTestId('assistant-autonomous-role-editor'));
