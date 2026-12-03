@@ -4,6 +4,7 @@
 <script lang="ts">
   import { appearance } from '$lib/stores/appearance';
   import { resolveConsoleColors } from '$lib/services/consoleColors';
+  import { clampToViewport, effectiveMin, type ConsoleBounds as ConsoleBoundsShape } from '$lib/services/consoleBounds';
   import { onDestroy, onMount, tick } from 'svelte';
   import { page } from '$app/stores';
   import { goto } from '$app/navigation';
@@ -88,7 +89,7 @@
   // …and the console tab the snippet runner is open on. Keyed by tab so the
   // runner always follows that tab's current console attachment.
   let snippetRunnerTabId: number | null = null;
-  type ConsoleBounds = { x: number; y: number; width: number; height: number };
+  type ConsoleBounds = ConsoleBoundsShape;
   type FloatingWindowState = ConsoleBounds & {
     maximized: boolean;
     minimized: boolean;
@@ -668,8 +669,8 @@
     const canvasRect = canvasContainerEl?.getBoundingClientRect();
     const anchorX = canvasRect ? canvasRect.left + CONSOLE_CANVAS_INSET : 24;
     const anchorY = canvasRect ? canvasRect.top + CONSOLE_CANVAS_INSET : 88;
-    const width = Math.max(CONSOLE_MIN_WIDTH, Math.min(820, Math.round(viewportWidth * 0.5)));
-    const height = Math.max(CONSOLE_MIN_HEIGHT, Math.min(560, Math.round(viewportHeight * 0.55)));
+    const width = Math.max(effectiveMin(CONSOLE_MIN_WIDTH, viewportWidth), Math.min(820, Math.round(viewportWidth * 0.5)));
+    const height = Math.max(effectiveMin(CONSOLE_MIN_HEIGHT, viewportHeight), Math.min(560, Math.round(viewportHeight * 0.55)));
     const offset = Math.min(windowOffset, 6) * 28;
 
     return {
@@ -689,8 +690,8 @@
     return {
       x: margin,
       y: margin,
-      width: Math.max(CONSOLE_MIN_WIDTH, viewportWidth - margin * 2),
-      height: Math.max(CONSOLE_MIN_HEIGHT, viewportHeight - margin * 2)
+      width: Math.max(effectiveMin(CONSOLE_MIN_WIDTH, viewportWidth), viewportWidth - margin * 2),
+      height: Math.max(effectiveMin(CONSOLE_MIN_HEIGHT, viewportHeight), viewportHeight - margin * 2)
     };
   }
 
@@ -699,15 +700,13 @@
     const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 900;
     // #513 — windows may be dragged/sized over the top bar, so the vertical
     // clamp is the viewport itself, not the area below it.
-    const width = Math.min(Math.max(CONSOLE_MIN_WIDTH, bounds.width), Math.max(CONSOLE_MIN_WIDTH, viewportWidth - 16));
-    const height = Math.min(Math.max(CONSOLE_MIN_HEIGHT, bounds.height), Math.max(CONSOLE_MIN_HEIGHT, viewportHeight - 16));
-
-    return {
-      width,
-      height,
-      x: Math.min(Math.max(8, bounds.x), Math.max(8, viewportWidth - width - 8)),
-      y: Math.min(Math.max(8, bounds.y), Math.max(8, viewportHeight - height - 8))
-    };
+    // #597 — the minimum shrinks on narrow viewports so the window never
+    // exceeds the screen.
+    return clampToViewport(
+      bounds,
+      { width: viewportWidth, height: viewportHeight },
+      { width: CONSOLE_MIN_WIDTH, height: CONSOLE_MIN_HEIGHT }
+    );
   }
 
   function floatingConsoleArea(): ConsoleBounds {
@@ -1443,7 +1442,12 @@
       ...consoleWorkspace,
       // #513 — a maximized window keeps covering the full viewport as it
       // resizes; normal windows stay inside the floating area.
-      ...(consoleWorkspace.mode === 'tabbed' && consoleWorkspace.maximized ? maximizedConsoleBounds() : {}),
+      // #597 — a non-maximized tabbed window is re-clamped on-screen too.
+      ...(consoleWorkspace.mode === 'tabbed'
+        ? consoleWorkspace.maximized
+          ? maximizedConsoleBounds()
+          : clampConsoleBounds(consoleWorkspace)
+        : {}),
       tabs: consoleWorkspace.tabs.map((tab) => ({
         ...tab,
         floating: {
@@ -1803,7 +1807,7 @@
               role="toolbar"
               aria-label="Console workspace controls"
               tabindex="-1"
-              class={`flex items-center justify-between gap-3 border-b border-gray-800 bg-gray-900/95 px-3 py-1 backdrop-blur ${consoleWorkspace.maximized ? 'cursor-default' : 'cursor-move'}`}
+              class={`flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-gray-800 bg-gray-900/95 px-3 py-1 backdrop-blur ${consoleWorkspace.maximized ? 'cursor-default' : 'cursor-move'}`}
               on:pointerdown={beginConsoleDrag}
             >
               <div class="flex items-center gap-2.5">
@@ -1844,7 +1848,7 @@
                   <span class="whitespace-nowrap text-sm font-semibold leading-none text-gray-100">{activeConsoleTabState?.nodeName || 'No console selected'}</span>
                 </div>
               </div>
-              <div class="flex items-center gap-2">
+              <div class="flex min-w-0 flex-wrap items-center gap-2">
                 <!-- #513 — the displayed node's last-polled usage, kept
                      compact for the thin bar. usageByNode is read directly so
                      the block re-renders when a poll lands. -->
@@ -1921,7 +1925,7 @@
               </div>
             </div>
             <div class="flex min-h-0 flex-1 flex-col bg-gray-950">
-              <div class="flex items-center gap-1 border-b border-gray-800 bg-gray-950/90 px-3 py-1">
+              <div class="flex items-center gap-1 overflow-x-auto border-b border-gray-800 bg-gray-950/90 px-3 py-1">
                 {#each consoleWorkspace.tabs as tab (tab.id)}
                   <div class={`flex items-center gap-0.5 rounded-md border ${tab.id === consoleWorkspace.activeTabId ? 'border-blue-500 bg-blue-500/10 text-[color:var(--fg-on-accent-soft)]' : 'border-gray-700 bg-gray-900 text-gray-300 hover:border-blue-500 hover:text-white'}`}>
                     <button
@@ -2020,7 +2024,7 @@
                 role="toolbar"
                 aria-label={`Controls for ${tab.nodeName} console`}
                 tabindex="-1"
-                class={`flex items-center justify-between gap-3 border-b border-gray-800 bg-gray-900/95 px-3 py-1 backdrop-blur ${tab.floating.maximized ? 'cursor-default' : 'cursor-move'}`}
+                class={`flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-gray-800 bg-gray-900/95 px-3 py-1 backdrop-blur ${tab.floating.maximized ? 'cursor-default' : 'cursor-move'}`}
                 on:pointerdown={(event) => beginFloatingDrag(event, tab.id)}
               >
                 <div class="flex min-w-0 items-center gap-2.5">
