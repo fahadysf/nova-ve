@@ -1586,10 +1586,9 @@ class _Prepare:
         sent: set[tuple[str, int]] = set()
         secret_sent = False
         # After a key the console answered: until when to wait for its next
-        # prompt, and whether that key was a sign-in or enable step.
-        awaiting: tuple[float, bool] | None = None
-        # The echo of the last key when it was the wake ^C (#618).
-        echo = ""
+        # prompt, whether that key was a sign-in or enable step, and its echo
+        # when it was the wake ^C (#618).
+        awaiting: tuple[float, bool, str] | None = None
         redraws = 0
         while True:
             if not await self._quiet(session, self.settle, deadline):
@@ -1651,7 +1650,7 @@ class _Prepare:
                 # input. A line holding only the echo of the wake ^C is no
                 # prompt either (#618). Otherwise a line the console has
                 # finished drawing goes on to the wake keys as before.
-                answer_by, sign_in = awaiting
+                answer_by, sign_in, echo = awaiting
                 if (sign_in and (hidden is None or not self.redisplay_key)) or (
                     line.strip() in ("", echo) and hidden is None
                 ):
@@ -1728,8 +1727,8 @@ class _Prepare:
                     wake_silent = not printed
                 elif silent_key:
                     wake_silent = wake_silent and not printed
-                awaiting = (loop.time() + WAKE_REDRAW_WAIT, False) if printed else None
                 echo = WAKE_INTERRUPT_ECHO if key == WAKE_INTERRUPT else ""
+                awaiting = (loop.time() + WAKE_REDRAW_WAIT, False, echo) if printed else None
                 continue
             found = self.next_step(kind, last)
             if found is not None and found[2].secret and last != (found[0], found[1] - 1):
@@ -1763,8 +1762,7 @@ class _Prepare:
                                          answered=answered, deadline=deadline)
                         await self._quiet(session, self.settle, deadline)
                     last = None
-                    awaiting = (loop.time() + WAKE_REDRAW_WAIT, False)
-                    echo = ""
+                    awaiting = (loop.time() + WAKE_REDRAW_WAIT, False, "")
                     continue
                 if kind == "exec":
                     raise ConsoleCommandError(
@@ -1797,8 +1795,7 @@ class _Prepare:
             # (``enable``): no wake key may follow it.
             steps = dict(self.flows)[flow]
             asks_secret = index + 1 < len(steps) and bool(steps[index + 1].secret)
-            awaiting = (loop.time() + PREPARE_STEP_TIMEOUT, flow == "login" or secret or asks_secret)
-            echo = ""
+            awaiting = (loop.time() + PREPARE_STEP_TIMEOUT, flow == "login" or secret or asks_secret, "")
 
 
 # ---------------------------------------------------------------------------

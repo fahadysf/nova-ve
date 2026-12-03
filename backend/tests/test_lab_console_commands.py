@@ -771,7 +771,55 @@ async def test_a_ctrl_c_echo_with_no_redraw_is_refused_after_the_wake_wait_with_
 
     assert refused.value.reason == "console_not_idle"
     assert refused.value.message == "The console did not show a prompt it recognizes after the wake keys."
-    assert elapsed >= lcc.WAKE_REDRAW_WAIT
+    assert lcc.WAKE_REDRAW_WAIT <= elapsed < lcc.WAKE_REDRAW_WAIT + 1.5
+    await env.settled()
+    assert _keys(env) == "\x03" and env.fake.secrets == []
+
+
+@pytest.mark.asyncio
+async def test_a_password_prompt_after_the_ctrl_c_echo_gets_no_secret(make_env, monkeypatch):
+    """#618: the wait after the echo only lets a prompt arrive; a ``Password:``
+    the run did not cause by typing a user name is still refused."""
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+
+    class PasswordAfterEcho(FakeVyos):
+        async def _agetty(self, send):
+            self.restarting, self.mode = False, "password"
+            await send("\r\n" + self.prompt())
+
+    fake = PasswordAfterEcho(banner=False, agetty=True, after_failure=True, password="Pw-1")
+    env = await make_env(fake, template="vyos", node_type="qemu")
+    console_logins.set_login(LAB_ID, NODE_UUID, username="vyos", password="Pw-1")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "console_not_idle"
+    assert refused.value.message == "The console asks for a password and it is not clear what for. Nothing was typed."
+    await env.settled()
+    assert _keys(env) == "\x03" and env.fake.secrets == []
+
+
+@pytest.mark.asyncio
+async def test_after_a_rejected_sign_in_without_any_sign_in_or_defaults_is_login_required(
+    make_env, cmd_env, monkeypatch,
+):
+    """#618 on the shipped VyOS profile without its ``defaults``: agetty's
+    prompt after the echo is refused before anything more is typed."""
+    text = (SHIPPED_PROFILES / "vyos.yml").read_text()
+    defaults = "defaults: {username: vyos, password: vyos}\n"
+    assert text.count(defaults) == 1
+    profiles = cmd_env / "shipped-without-defaults"
+    profiles.mkdir()
+    (profiles / "vyos.yml").write_text(text.replace(defaults, ""))
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", profiles)
+    fake = FakeVyos(banner=False, agetty=True, after_failure=True, password="Pw-1")
+    env = await make_env(fake, template="vyos", node_type="qemu")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "login_required"
     await env.settled()
     assert _keys(env) == "\x03" and env.fake.secrets == []
 

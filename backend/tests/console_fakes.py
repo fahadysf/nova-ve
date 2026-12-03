@@ -544,6 +544,8 @@ class FakeVyos(_Console):
         self.login1 = agetty and after_failure  # the sign-in prompt is login(1)'s, not agetty's
         self.redraw_delay = redraw_delay
         self.restarting = False  # login(1) ended and agetty has not started yet
+        self._redraw: asyncio.TimerHandle | None = None
+        self._redraw_task: asyncio.Task | None = None
         self.bytewise = agetty
         self.logout_screen = logout_screen
         self.password_delay = password_delay
@@ -595,15 +597,22 @@ class FakeVyos(_Console):
             self.login1, self.restarting = False, True
             await send("^C")
             if self.redraw_delay is not None:
-                asyncio.get_running_loop().call_later(
-                    self.redraw_delay, lambda: asyncio.ensure_future(self._agetty(send))
-                )
+                self._redraw = asyncio.get_running_loop().call_later(self.redraw_delay, self._restart, send)
             return
         if self.agetty and self.mode == "login":
             return
         if self.mode == "password":
             self.mode = "login"
         await send("\r\n" + self.prompt())
+
+    def _restart(self, send) -> None:
+        self._redraw_task = asyncio.ensure_future(self._agetty(send))
+
+    async def close(self) -> None:
+        for pending in (self._redraw, self._redraw_task):
+            if pending is not None:
+                pending.cancel()
+        await super().close()
 
     async def _agetty(self, send) -> None:
         """agetty starts again after login(1) ended: banner and sign-in prompt."""
