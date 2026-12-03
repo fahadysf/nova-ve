@@ -342,7 +342,7 @@ _MESSAGES = {
     ),
     "console_disconnected": "The console session closed while it was being prepared.",
     "console_unresponsive": "The console stopped accepting input.",
-    "no_active_run": "No assistant run holds this console.",
+    "no_active_run": "No assistant run holds this console now. If the banner stays, reload the page and try again.",
     "not_your_run": "Another user's assistant run holds this console. Only they or an administrator can stop it.",
     "stopped_by_user": "The run was stopped from the console before its commands were typed.",
 }
@@ -1919,7 +1919,9 @@ class _Context:
         self.stop_requested = True
         if self.run_id is not None:
             self.runner.cancel(lab_file=lab_file, lab_id=self.lab_id, run_id=self.run_id, preserve_cleanup=True)
-        elif self.prepare_task is not None and not self.prepare_task.cancelling():
+        elif self.prepare_task is not None:
+            # A prepare timeout can already be cancelling the task. Count
+            # Stop separately so the timeout cannot consume its cancellation.
             self.prepare_task.cancel()
         return True
 

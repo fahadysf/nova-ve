@@ -992,9 +992,12 @@ async def test_delayed_stop_cannot_cancel_a_new_lease(make_env, monkeypatch, ses
         current = lease_events(head)[2]
         url = f"/api/labs/test-lab.json/nodes/{NODE_ID}/console/stop"
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
-            stale = await http.post(url, params={"lease_id": first.get("lease_id", "old-lease")})
-            assert fail(stale, 404)["reason"] == "no_active_run"
-            assert fail(await http.post(url), 404)["reason"] == "no_active_run"
+            for params in ({"lease_id": first["lease_id"]}, {}):
+                refusal = fail(await http.post(url, params=params), 404)
+                assert refusal["reason"] == "no_active_run"
+                assert refusal["message"] == (
+                    "No assistant run holds this console now. If the banner stays, reload the page and try again."
+                )
             assert not run.done() and env.fake.aborts == 0
             assert first["lease_id"] == released["lease_id"] != current["lease_id"]
             response = await http.post(url, params={"lease_id": current["lease_id"]})

@@ -212,7 +212,7 @@ describe('ConsoleLeaseBanner', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: 'Stop assistant' }));
     await rerender({ lease: { owner: 'assistant', leaseId: 'lease-2' } });
-    reject(new Error('No assistant run holds this console.'));
+    reject(new Error('No assistant run holds this console now. If the banner stays, reload the page and try again.'));
 
     await waitFor(() => expect(screen.getByTestId('console-lease-banner').dataset.state).toBe('assistant'));
     expect(screen.queryByRole('alert')).toBeNull();

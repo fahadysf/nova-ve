@@ -1853,6 +1853,36 @@ async def test_a_stop_while_the_console_is_prepared_types_nothing_more(make_env)
 
 
 @pytest.mark.asyncio
+async def test_stop_wins_a_same_step_prepare_timeout_and_types_nothing_more(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged", silent_interrupt=True))
+    wait_for = asyncio.wait_for
+    stops = []
+
+    async def wait_for_with_stop(awaitable, timeout):
+        if timeout != lcc.SILENT_WAKE_WAIT or stops:
+            return await wait_for(awaitable, timeout)
+        context = env.service._live[ADMIN.username]
+
+        def stop_preparing():
+            stops.append(context.stop(env.lab_file))
+
+        # The positive wait_for uses a timeout context. Expire it immediately
+        # and schedule Stop behind it in the same event-loop iteration.
+        async with asyncio.timeout(0):
+            asyncio.get_running_loop().call_soon(stop_preparing)
+            return await awaitable
+
+    monkeypatch.setattr(lcc.asyncio, "wait_for", wait_for_with_stop)
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    await env.settled()
+    assert stops == [True]
+    assert refused.value.reason == "stopped_by_user"
+    assert "".join(env.fake.received) == "\x03"  # no Ctrl-R after the silent Ctrl-C
+
+
+@pytest.mark.asyncio
 async def test_a_cancelled_caller_during_the_prepare_phase_is_still_cancelled(make_env):
     env = await make_env(FakeIol(setup=False, mode="exec"))
     env.fake.pause["enable"] = 30
