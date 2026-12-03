@@ -34,7 +34,8 @@
     refreshAssistantPlan,
     type AssistantAnyApplyResult,
     type AssistantConsoleLineStatus,
-    type AssistantReviewPlan
+    type AssistantReviewPlan,
+    type AssistantTasksPlan
   } from '$lib/services/labAssistant';
 
   export let plan: AssistantReviewPlan;
@@ -364,7 +365,7 @@
     if (current.kind === 'lifecycle') {
       return { start: 'Start nodes', stop: 'Stop nodes', wipe: 'Wipe nodes' }[current.preview.operation];
     }
-    return { edit: 'Change a node', link: 'Change a link', node_remove: 'Remove a node' }[current.kind];
+    return { edit: 'Change a node', link: 'Change a link', node_remove: 'Remove a node', tasks: 'Change the lab’s tasks' }[current.kind];
   }
 
   function confirmQuestion(current: AssistantReviewPlan): string {
@@ -436,6 +437,34 @@
       .join(' · ');
   }
 
+  type TaskLike = AssistantTasksPlan['preview']['diff']['after'][number];
+  /** The counts a column shows, so two columns that read the same can be told apart by what changed. */
+  const summarize = (list: TaskLike[]) =>
+    list.map((task) => `${task.id}:${task.title}:${task.steps.length}:${task.steps.reduce((sum, step) => sum + step.checks.length, 0)}:${task.steps.reduce((sum, step) => sum + Object.keys(step.hints ?? {}).length, 0)}`).join('|');
+  /** Which parts of each kept task differ: title, instructions, steps, checks, patterns, hints. */
+  function changedTasks(before: TaskLike[], after: TaskLike[]): { id: number; parts: string[] }[] {
+    const out: { id: number; parts: string[] }[] = [];
+    for (const task of after) {
+      const old = before.find((entry) => entry.id === task.id);
+      if (!old || JSON.stringify(old) === JSON.stringify(task)) continue;
+      const parts: string[] = [];
+      const steps = (list: TaskLike[]) => list.flatMap((entry) => entry.steps);
+      if (old.title !== task.title) parts.push('title');
+      if (old.body !== task.body) parts.push('instructions');
+      const was = steps([old]);
+      const now = steps([task]);
+      if (JSON.stringify(was.map((step) => [step.id, step.text])) !== JSON.stringify(now.map((step) => [step.id, step.text]))) parts.push('steps');
+      const commands = (list: typeof was) => JSON.stringify(list.map((step) => step.checks.map((check) => [check.node_id, check.command, check.match])));
+      if (commands(was) !== commands(now)) parts.push('checks');
+      const patterns = (list: typeof was) => JSON.stringify(list.map((step) => step.checks.map((check) => check.expect)));
+      if (patterns(was) !== patterns(now)) parts.push('patterns');
+      const hints = (list: typeof was) => JSON.stringify(list.map((step) => step.hints ?? {}));
+      if (hints(was) !== hints(now)) parts.push('hints');
+      out.push({ id: task.id, parts: parts.length ? parts : ['content'] });
+    }
+    return out;
+  }
+  const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
   const cell = 'break-words border-t border-gray-800 px-1.5 py-1 align-top [overflow-wrap:anywhere]';
   const head = 'px-1.5 py-1 text-left font-medium text-gray-400';
 </script>
@@ -552,6 +581,37 @@
         </tbody>
       </table>
     {/if}
+  {:else if plan.kind === 'tasks'}
+    {@const before = plan.preview.diff.before}
+    {@const after = plan.preview.diff.after}
+    {@const changes = changedTasks(before, after)}
+    {@const sameSummary = summarize(before) === summarize(after) && changes.length > 0}
+    <div class="grid min-w-0 grid-cols-1 gap-1.5" data-testid="approval-tasks">
+      {#each [{ label: 'Before', list: before, tone: 'text-gray-300' }, { label: 'After', list: after, tone: 'text-emerald-300' }] as column (column.label)}
+        <section aria-label={`Tasks ${column.label.toLowerCase()}`} class="min-w-0" data-testid={`approval-tasks-${column.label.toLowerCase()}`}>
+          <p class="text-gray-400">{column.label}: {column.list.length} {column.list.length === 1 ? 'task' : 'tasks'}</p>
+          <ul class="list-disc space-y-0.5 pl-4">
+            {#each column.list as task (task.id)}
+              <li class={`break-words [overflow-wrap:anywhere] ${column.tone}`}>
+                <span class="font-medium">{task.title}</span>
+                {#if column.label === 'After' && changes.find((entry) => entry.id === task.id)}
+                  <span class="rounded border border-amber-500/50 px-1 text-[10px] text-amber-200" data-testid="approval-task-changed">changed: {changes.find((entry) => entry.id === task.id)?.parts.join(', ')}</span>
+                {/if}
+                <span class="text-gray-400"> · {plural(task.steps.length, 'step')}, {plural(task.steps.reduce((sum, step) => sum + step.checks.length, 0), 'check')}, {plural(task.steps.reduce((sum, step) => sum + Object.keys(step.hints ?? {}).length, 0), 'hint')}</span>
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/each}
+    </div>
+    <!-- The whole change as text: every step, check, pattern and hint, line by line. -->
+    <details class="min-w-0" open={sameSummary} data-testid="approval-tasks-details">
+      <summary class="cursor-pointer text-gray-300 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400">Show every change, as text</summary>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div role="group" aria-label={`Exact changes, as text: ${plan.preview.summary}`} tabindex="0" class="mt-1 max-h-48 overflow-auto rounded border border-gray-800 bg-gray-950 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400">
+        <pre class="whitespace-pre-wrap break-words p-1.5 font-mono text-[10px] leading-relaxed text-gray-200" data-testid="approval-text">{plan.preview.text}</pre>
+      </div>
+    </details>
   {:else if plan.kind === 'node_remove'}
     {@const removal = plan.preview.diff}
     <p class="break-words [overflow-wrap:anywhere]" data-testid="approval-node-facts">
@@ -706,7 +766,7 @@
   {/if}
 
   <!-- A scrollable region must be focusable so keyboard users can scroll it. -->
-  {#if plan.kind !== 'console_config'}
+  {#if plan.kind !== 'console_config' && plan.kind !== 'tasks'}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     role="group"

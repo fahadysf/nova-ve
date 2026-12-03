@@ -50,6 +50,8 @@ REASONS = {
     "other_lab": "A new lab is never created automatically: it waits for the user's confirmation.",
     "console_not_in_this_release": "Console configuration is not applied automatically yet: it waits for the "
                                    "user's approval.",
+    "tasks_need_review": "A new task list is never applied automatically: it replaces what students work from, "
+                         "so it waits for the user's approval.",
     "not_eligible": "This kind of change is not applied automatically: it waits for the user's approval.",
     "grant_missing": "Autonomous mode is not on for this conversation.",
     "grant_stopped": "The user stopped Autonomous mode.",
@@ -69,6 +71,7 @@ REASONS = {
 # Reasons that only concern the plan's kind: the plan stays a card and the turn goes on applying others.
 CARD_REASONS = frozenset({
     "node_removal", "wipe", "external_attach", "other_lab", "console_not_in_this_release", "not_eligible",
+    "tasks_need_review",
 })
 
 # The grant state a failed check leaves behind (the others leave the grant as it is).
@@ -301,6 +304,9 @@ def eligibility(plan: Any, data: dict | None) -> tuple[str | None, list[dict]]:
         return "node_removal", []
     if kind == "console_config":
         return "console_not_in_this_release", []
+    if kind == "tasks":
+        # Task lists are authored teaching material: Autonomous mode only ever proposes them.
+        return "tasks_need_review", []
     if kind == "layout":
         return None, []
     if kind == "lifecycle" and design.get("operation") == "wipe":

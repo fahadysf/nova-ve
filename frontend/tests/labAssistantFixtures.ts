@@ -20,6 +20,7 @@ import type {
   AssistantConsoleConfigPlan,
   AssistantNodeRemovePlan,
   AssistantPlan,
+  AssistantTasksPlan,
   AssistantStatus,
   AssistantStep,
   AssistantTurn,
@@ -544,4 +545,31 @@ export function autonomySummary(overrides: Partial<AutonomySummary> = {}): Auton
     nodes: [],
     ...overrides
   };
+
+export const TASKS_PLAN_ID = '2b'.repeat(16);
+
+/** "Draft tasks for this lab": one task kept, one added. */
+export function tasksPlan(overrides: Partial<AssistantTasksPlan> = {}): AssistantTasksPlan {
+  const kept = {
+    id: 1, title: 'Bring up OSPF', body: '',
+    steps: [{ id: 1, text: 'Check neighbors', checks: [], hints: { nudge: 'Look' } }]
+  };
+  const added = {
+    id: 2, title: 'Add a loopback', body: '',
+    steps: [{ id: 1, text: 'Create it', checks: [{ node_id: 1, command: 'show interfaces', expect: [{ pattern: 'lo', present: true }], match: 'all' as const }], hints: {} }]
+  };
+  return {
+    ...reviewBase(TASKS_PLAN_ID),
+    kind: 'tasks',
+    design: { tasks: [kept, added] },
+    preview: {
+      kind: 'tasks',
+      target: reviewTarget,
+      destructive: false,
+      summary: 'save 2 tasks (now 1)',
+      text: ['  lab "Existing" (team/existing.json) at revision 4', '+ task 2: Add a loopback', '+   step 1: Create it', '+     check 1: R1 runs `show interfaces` (all patterns must agree)', '+       must appear: lo'].join('\n'),
+      diff: { before: [kept], after: [kept, added] }
+    },
+    ...overrides
+  } as AssistantTasksPlan;
 }

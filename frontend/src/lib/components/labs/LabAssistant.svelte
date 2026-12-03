@@ -25,6 +25,7 @@
   import AutonomyBanner from './AutonomyBanner.svelte';
   import AutonomyDialog from './AutonomyDialog.svelte';
   import AutonomySummaryPanel from './AutonomySummaryPanel.svelte';
+  import LabTasks from './LabTasks.svelte';
   import {
     applyAssistantPlan,
     cancelAssistantTurn,
@@ -85,10 +86,13 @@
     type AssistantTurnEvent,
     type AssistantUsage
   } from '$lib/services/labAssistant';
+  import type { HintLevel } from '$lib/services/labTasks';
 
   /** Lab the assistant is open in, or null for the labs index. */
   export let labId: string | null = null;
   export let labName: string = '';
+  /** The open lab's nodes, for the task editor's node choice. */
+  export let labNodes: { id: number; name: string }[] = [];
   export let onClose: () => void = () => {};
   /**
    * Revision of the open lab as the canvas currently holds it. A layout plan
@@ -152,6 +156,9 @@
   const toldApplied = new Set<string>();
   // What each card told the user last, for the card that is on screen when the answer comes.
   let reviewNotes: Record<string, { error: string; rechecked: boolean }> = {};
+  // The task panel (#564) is a tab, shown when the lab has tasks or the user may write them.
+  let tab: 'chat' | 'tasks' = 'chat';
+  let tasksAvailable = false;
 
   // Autonomous mode (#563): the live grant, how it ended, the opt-in dialog and the summary.
   let grant: AutonomyGrant | null = null;
@@ -193,6 +200,7 @@
   $: grantElsewhere = grantLive && grant && !grantHere ? describeGrantPlace(grant) : null;
   $: if (mode === 'autonomous' && !grantHere && !dialogOpen) mode = fallbackMode();
   $: autonomyCaps = status?.tools?.autonomy ?? DEFAULT_AUTONOMY_CAPS;
+  $: if (!tasksAvailable && tab === 'tasks') tab = 'chat';
   $: blockedText = status && !status.can_send ? describeBlockedReason(status.blocked_reason) : '';
 
   /** The modes this user may pick: read-only unless the server lists more. */
@@ -641,13 +649,23 @@
     if (!destroyed && planElement && document.activeElement !== planElement) planElement.focus();
   }
 
-  async function send() {
-    if (!canSend || !status) return;
+  /** A hint asked for from the task panel: the server reads the step, the conversation shows the answer. */
+  function askHint(request: { task_id: number; step_id: number; level: HintLevel; confirm: boolean }) {
+    tab = 'chat';
+    void send({
+      text: `Give me a ${request.level === 'nudge' ? 'nudge' : request.level === 'command' ? 'hint about the command to use' : 'full solution'} for step ${request.step_id} of task ${request.task_id}.`,
+      context: { kind: 'hint', ...request }
+    });
+  }
+
+  async function send(extra?: { text: string; context: NonNullable<Parameters<typeof startAssistantTurn>[0]['context']> }) {
+    if (!status) return;
+    if (extra ? !status.can_send || running || sending || !!applied : !canSend) return;
     if (mode === 'autonomous' && !grantHere) {
       chooseMode('autonomous');
       return;
     }
-    const text = draft.trim();
+    const text = extra?.text ?? draft.trim();
     sending = true;
     error = '';
     applied = null;
@@ -658,10 +676,11 @@
         message: text,
         conversation_id: conversation?.id ?? readStoredConversation(window.sessionStorage, labId),
         lab: labId,
-        mode
+        mode,
+        ...(extra ? { context: extra.context } : {})
       });
       if (destroyed) return;
-      draft = '';
+      if (!extra) draft = '';
       if (!conversation) {
         conversation = {
           id: started.conversation_id, target: { kind: 'none' }, messages: [], plan: null, active_turn_id: started.id,
@@ -974,14 +993,48 @@
     />
   {/if}
 
+  {#if labId && tasksAvailable}
+    <div role="tablist" aria-label="Assistant views" class="flex shrink-0 gap-1 border-b border-gray-800 px-3 pt-1.5" data-testid="assistant-tabs">
+      {#each [['chat', 'Conversation'], ['tasks', 'Tasks']] as [name, label] (name)}
+        <button
+          type="button"
+          role="tab"
+          id={`assistant-tab-${name}`}
+          aria-selected={tab === name}
+          aria-controls={`assistant-view-${name}`}
+          class={`rounded-t-md border border-b-0 px-3 py-1 text-[11px] font-medium focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400 ${
+            tab === name ? 'border-gray-700 bg-gray-950 text-gray-100' : 'border-transparent text-gray-400 hover:text-white'
+          }`}
+          on:click={() => (tab = name === 'tasks' ? 'tasks' : 'chat')}
+          data-testid={`assistant-tab-${name}`}
+        >{label}</button>
+      {/each}
+    </div>
+  {/if}
+
+  {#if labId && status?.enabled}
+    <!-- Mounted from the start so it can tell the panel whether the lab has tasks; hidden until its tab is chosen. -->
+    <div id="assistant-view-tasks" role="tabpanel" aria-labelledby="assistant-tab-tasks" class={tab === 'tasks' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+      <LabTasks
+        {labId}
+        nodes={labNodes}
+        {labRevision}
+        consoleEnabled={!!status.tools?.console}
+        onAskHint={askHint}
+        onAvailable={(available) => (tasksAvailable = available)}
+      />
+    </div>
+  {/if}
+
   {#if statusError}
-    <div class="px-3 py-3">
+    <div class={`px-3 py-3 ${tab === 'tasks' ? 'hidden' : ''}`}>
       <p role="alert" class="text-xs text-red-300" data-testid="assistant-status-error">{statusError}</p>
       <button type="button" class={`${buttonClass} mt-2`} on:click={loadStatus}>Try again</button>
     </div>
   {:else if !status}
-    <p role="status" class="px-3 py-3 text-xs text-gray-400">Checking the assistant…</p>
+    <p role="status" class={`px-3 py-3 text-xs text-gray-400 ${tab === 'tasks' ? 'hidden' : ''}`}>Checking the assistant…</p>
   {:else}
+    <div id="assistant-view-chat" role={tasksAvailable ? 'tabpanel' : undefined} aria-labelledby={tasksAvailable ? 'assistant-tab-chat' : undefined} class={tab === 'tasks' ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>
     <div class="shrink-0 space-y-1 border-b border-gray-800 px-3 py-2 text-[11px] text-gray-400">
       {#if status.provider}
         <p class="break-all" data-testid="assistant-provider">
@@ -1194,7 +1247,7 @@
       </section>
     {/if}
 
-    <form class="shrink-0 border-t border-gray-800 p-2" on:submit|preventDefault={send} data-testid="assistant-form">
+    <form class="shrink-0 border-t border-gray-800 p-2" on:submit|preventDefault={() => send()} data-testid="assistant-form">
       <label for="assistant-input" class="sr-only">Ask the lab assistant</label>
       <textarea
         id="assistant-input"
@@ -1231,6 +1284,7 @@
         </div>
       </div>
     </form>
+    </div>
   {/if}
 </section>
 

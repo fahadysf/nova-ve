@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -31,6 +31,19 @@ _ID = Path(min_length=1, max_length=64, pattern=r"^[0-9a-f]+$")
 SSE_HEADERS = {"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"}
 
 
+class HintContext(BaseModel):
+    """A hint asked for from the task panel. The server reads the step itself; the client sends only which one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["hint"]
+    task_id: int = Field(ge=1)
+    step_id: int = Field(ge=1)
+    level: Literal["nudge", "command", "solution"]
+    # The full solution is asked for twice, like the hint route's.
+    confirm: StrictBool = False
+
+
 class TurnRequest(BaseModel):
     """One user message. ``lab`` is the lab the assistant is open in, if any."""
 
@@ -40,6 +53,7 @@ class TurnRequest(BaseModel):
     conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
     lab: str | None = Field(default=None, max_length=1024)
     mode: Literal["observe", "review", "autonomous"] = "observe"
+    context: HintContext | None = None
 
 
 class ApplyRequest(BaseModel):
@@ -120,7 +134,7 @@ async def start_turn(
     try:
         data = await lab_assistant.start_turn(
             current_user, body.message, conversation_id=body.conversation_id or None, lab=body.lab, credential=_credential(request),
-            mode=body.mode, app=request.app,
+            mode=body.mode, app=request.app, context=body.context.model_dump() if body.context else None,
         )
     except AssistantRefusal as exc:
         return _refusal(exc)

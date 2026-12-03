@@ -234,6 +234,7 @@ def plan_of_kind(kind, design=None, *, link_id=None, preview=None):
     (plan_of_kind("node_remove", {"node_id": 1}), layout_lab(), "node_removal"),
     (plan_of_kind("console_config", {"node_id": 1, "lines": ["x"], "save": False}), layout_lab(),
      "console_not_in_this_release"),
+    (plan_of_kind("tasks", {"tasks": []}), layout_lab(), "tasks_need_review"),
     (plan_of_kind("layout"), layout_lab(), None),
     (plan_of_kind("lifecycle", {"operation": "wipe", "node_ids": [2]}), layout_lab(), "wipe"),
     (plan_of_kind("lifecycle", {"operation": "start", "node_ids": [2]}), lab_with_cloud(), None),

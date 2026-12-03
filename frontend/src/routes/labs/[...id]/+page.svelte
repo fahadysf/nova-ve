@@ -1729,6 +1729,7 @@
             <LabAssistant
               labId={isLabIndexRoute ? null : labId}
               labName={$labState.meta?.name || labId}
+              labNodes={nodeList.map((node) => ({ id: node.id, name: node.name ?? '' }))}
               labRevision={$labState.revision}
               onClose={() => (assistantOpen = false)}
               onPlan={(plan) => (assistantPlan = plan)}
