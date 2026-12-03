@@ -74,6 +74,7 @@ class FaultEngine(SnapEngine):
         # A failed run's per-line outcome, when a test sets it: ``ok``, ``error``, ``unknown`` or ``not_sent``.
         self.line_statuses: list[str] | None = None
         self.run_status = "failed"
+        self.committed = None
 
     async def apply_config(self, **kwargs):
         if self.line_statuses is None:
@@ -85,7 +86,7 @@ class FaultEngine(SnapEngine):
             node_id=kwargs["node_id"], status=self.run_status, reason="line_failed",
             lines=tuple(lcc.ConfigLine(index=index, line=line, status=status, output="")
                         for index, (line, status) in enumerate(zip(kwargs["lines"], self.line_statuses))),
-            committed=None, saved=None, run_id="run-partial", via="headless", rolled_back=False,
+            committed=self.committed, saved=None, run_id="run-partial", via="headless", rolled_back=False,
             message="Line 2 reported an error.", prompt="R1#", changes_sent=any(
                 status != "not_sent" for status in self.line_statuses),
         )
@@ -875,3 +876,21 @@ async def test_only_ended_records_are_dropped(client, faults):
     await lab_faults.add_record(path, a_record(created_at=700.0))
     records = stored_records()
     assert len(records) == lab_faults.MAX_FAULTS + 1 and all(record["state"] == "active" for record in records)
+
+
+@pytest.mark.parametrize("committed,recorded", [(False, False), (None, False), (True, True)])
+async def test_a_failed_run_on_a_committing_console_is_recorded_only_when_committed(client, faults, monkeypatch,
+                                                                                   committed, recorded):
+    service = faults
+    vyos = profiles()["vyos"]
+    monkeypatch.setattr(console_profiles, "profile_for_node", lambda node: vyos)
+    plan = await fault_plan(client, service, lines=["set interfaces ethernet eth1 disable"])
+    service.engine.line_statuses, service.engine.committed = ["ok"], committed
+
+    response = await apply(client, plan["id"])
+
+    # VyOS discards a failed run's lines unless they were committed: then there is no fault on the device.
+    assert response.status_code == 409
+    assert (len(stored_records()) == 1) is recorded
+    if recorded:
+        assert stored_records()[0]["partial"] is True

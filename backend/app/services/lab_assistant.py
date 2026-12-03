@@ -3561,9 +3561,10 @@ class LabAssistantService:
         message = view["message"] or (
             "The run is still ending; its record tells how it ends." if shown.status == "pending"
             else "The configuration run failed.")
-        if checkpoint is not None and shown.changes_sent:
-            # Part of a practice fault reached the device: it is recorded (partial) so it can be revealed and
-            # restored like a whole one.
+        if checkpoint is not None and shown.changes_sent and kept:
+            # Part of a practice fault reached the device and stayed (a platform that commits discards a failed
+            # run's lines unless they were committed): it is recorded (partial), to be revealed and restored like a
+            # whole one.
             view["fault"] = await self._record_fault(user, plan, lab_file, data, checkpoint, lines=shown.lines)
         plan.status, plan.result_status = PLAN_FAILED, 409
         plan.result = {**view, "code": 409, "reason": reason, "message": message}
