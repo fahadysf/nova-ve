@@ -2133,7 +2133,7 @@ async def test_a_node_host_is_forgotten_after_the_conversation_ttl_unless_a_sess
     env, service, conversation, turn_, grant = await real_auto(device)
     plan = await auto_plan(service, conversation, turn_, ["hostname R9"])
     assert (await service._autonomy_apply(turn_, plan))["status"] == "applied"
-    key = service._host_key(ADMIN.username, LAB_ID, plan.nodes[0]["identity"])
+    key = service._host_key(ADMIN.username, LAB_ID, NODE_ID, plan.nodes[0]["identity"])
     assert service._node_hosts[key]["host"] == "R9"
 
     _later(monkeypatch, service_module.CONVERSATION_TTL_SECONDS + 60)
@@ -2263,3 +2263,129 @@ async def test_without_export_errors_the_profiles_errors_apply_at_the_start(conf
     device.config_lines = ["banner motd ^C", "% Authorized access only %", "^C"]  # past the window: kept
     assert (await snapshot(env, name="nova-0123456789cd.cfg")).status == "taken"
     await env.settled()
+
+
+
+# -- critic round 5 (#563 part 2) ------------------------------------------------------------------------
+
+
+async def add_second_node(env, *, second, node_id=2, name="r2", uuid=None):
+    """A second node of the same template on its own console stand-in; both nodes get ``uuid`` (IOL nodes carry
+    none, so their identity is the same and only their node ids tell them apart)."""
+    from app.services.node_runtime_service import NodeRuntimeService
+
+    port = await second.start()
+    runtime = NodeRuntimeService()
+    with runtime._lock:
+        first = runtime._registry[runtime._key(LAB_ID, NODE_ID)]
+        runtime._registry[runtime._key(LAB_ID, node_id)] = {**first, "node_id": node_id, "console_port": port,
+                                                             "pid": first.get("pid", 4321) + 1}
+    data = json.loads(Path(env.lab_file).read_text())
+    data["nodes"][str(NODE_ID)]["uuid"] = uuid
+    data["nodes"][str(node_id)] = {**data["nodes"][str(NODE_ID)], "id": node_id, "name": name, "uuid": uuid}
+    Path(env.lab_file).write_text(json.dumps(data))
+    env.lab_data = data
+
+
+async def node_plan(service, conversation, turn_, node_id, lines):
+    plan = await service._create_review_plan(turn_, conversation, "apply_console_config",
+                                             {"node_id": node_id, "lines": lines})
+    turn_.plan_ids.append(plan.id)
+    return plan
+
+
+@pytest.mark.asyncio
+async def test_real_engine_two_iol_nodes_without_a_uuid_keep_their_own_hosts(real_auto):
+    from app.services.lab_assistant import TURN_SUCCEEDED
+
+    first = CheckpointIol()
+    second = CheckpointIol()
+    second.hostname = "R2"
+    env, service, conversation, turn_, grant = await real_auto(first)
+    await add_second_node(env, second=second)
+    try:
+        # Node 2 first: its host must never land on node 1.
+        on_second = await node_plan(service, conversation, turn_, 2, ["hostname R22", "interface Loopback2"])
+        assert (await service._autonomy_apply(turn_, on_second))["status"] == "applied"
+        assert second.hostname == "R22"
+        on_first = await node_plan(service, conversation, turn_, NODE_ID, ["interface Loopback1"])
+        assert on_first.preview["diff"]["host"] is None  # node 1 never ran: not confirmed, not node 2's host
+        assert (await service._autonomy_apply(turn_, on_first))["status"] == "applied"
+        assert grant.snapshots[NODE_ID].status == "taken" and grant.snapshots[2].status == "taken"
+        assert "interface Loopback1" in first.config_lines and "interface Loopback1" not in second.config_lines
+
+        # Each card shows its own node's host.
+        card_first = await node_plan(service, conversation, turn_, NODE_ID, ["interface Loopback11"])
+        card_second = await node_plan(service, conversation, turn_, 2, ["interface Loopback21"])
+        assert (card_first.preview["diff"]["host"], card_second.preview["diff"]["host"]) == ("Router", "R22")
+        assert card_first.binding["expected_host"] == "Router" and card_second.binding["expected_host"] == "R22"
+
+        # Each node restores to its own snapshot.
+        for node_id, device, host in ((2, second, "R2"), (NODE_ID, first, "Router")):
+            created = await service.create_restore_plan(ADMIN, grant.id, node_id)
+            status, body = await service.apply_plan(ADMIN, created["plan"]["id"], request=None, db=None,
+                                                    confirm=True)
+            assert status == 200 and body["console_restore"]["status"] == "restored", (node_id, body)
+            assert device.hostname == host and device.config_lines == []
+
+        # And both take changes again, automatically and by the user's approval.
+        again = await node_plan(service, conversation, turn_, 2, ["interface Loopback23"])
+        assert again.binding["expected_host"] == "R2"
+        assert (await service._autonomy_apply(turn_, again))["status"] == "applied"
+        turn_.mode, turn_.status = agent.MODE_REVIEW, TURN_SUCCEEDED
+        approved = await node_plan(service, conversation, turn_, NODE_ID, ["interface Loopback13"])
+        assert (await service.apply_plan(ADMIN, approved.id, request=None, db=None))[0] == 200
+        await env.settled()
+    finally:
+        await second.close()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_a_restore_whose_export_is_cut_short_keeps_no_text(real_auto):
+    device = CheckpointIol()
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["interface Loopback77"])
+    assert (await service._autonomy_apply(turn_, plan))["status"] == "applied"
+    await service.autonomy_wrap_up(turn_)
+    after_before = grant.snapshots[NODE_ID].after_text
+    original = device.answer
+
+    async def cut_short(line, send):
+        if line == "show running-config":
+            await device.emit(send, device.running_config()[:-1])  # no `end`: the export is incomplete
+            await send(device.prompt())
+            return
+        await original(line, send)
+
+    device.answer = cut_short
+    created = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+
+    status, body = await service.apply_plan(ADMIN, created["plan"]["id"], request=None, db=None, confirm=True)
+
+    result = body["console_restore"]
+    assert status == 200 and result["status"] == "restored" and result["reason"] == "export_incomplete"
+    assert result["remaining_diff"] is None  # never compared with an export that was cut short
+    assert grant.snapshots[NODE_ID].after_text == after_before
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_cap_holds_for_a_retried_node(client, auto_console, monkeypatch):
+    service, engine_ = auto_console, auto_console.engine
+    monkeypatch.setattr(autonomy, "MAX_SNAPSHOT_NODES", 1)
+    grant, conversation_id = await grant_on(client)
+    record = service._grants[grant["id"]]
+    # Node 2 failed once (it has an entry); node 1 holds the session's one snapshot since.
+    engine_.snapshot_status, engine_.snapshot_reason = "failed", "export_failed"
+    await console_turn(client, service, conversation_id, configure_call(node_id=2))
+    engine_.snapshot_status, engine_.snapshot_reason = "taken", None
+    await console_turn(client, service, conversation_id, configure_call(node_id=1))
+    assert record.snapshots[1].status == "taken" and record.snapshots[2].status == "failed"
+    calls = len(engine_.snapshots)
+
+    await console_turn(client, service, conversation_id, configure_call(node_id=2))
+
+    result = data_of(results(service)[0])
+    assert (result["status"], result["autonomy"]["reason"]) == ("awaiting_approval", "snapshot_failed")
+    assert record.snapshots[2].reason == "snapshot_limit" and len(engine_.snapshots) == calls
+    assert [call["node_id"] for call in engine_.calls] == [1]

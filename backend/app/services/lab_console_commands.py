@@ -2090,6 +2090,9 @@ class ConsoleCommandService:
             expected_host=expected_host, allowed_hosts=(snapshot_host,) if snapshot_host else (), on_started=on_started,
         )
         text, truncated = self._export(profile, runner)
+        if record.get("status") != STATUS_SUCCEEDED:
+            # An export that did not complete (cut short, too long, cancelled) is not what the device runs.
+            text = None
         if record.get("status") == STATUS_RUNNING:
             status, reason = CONFIG_PENDING, "outcome_pending"
         elif runner.restore_done:

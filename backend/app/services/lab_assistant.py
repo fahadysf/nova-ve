@@ -1291,8 +1291,9 @@ class LabAssistantService:
         self._tools_unsupported: dict[tuple[str, str], float] = {}
         # Autonomous mode grants (#563), by id: in memory only, so a restart ends every one of them.
         self._grants: dict[str, autonomy.AutonomyGrant] = {}
-        # The host each node's console shows after the assistant's last run on it (#563), by (user, lab id, node
-        # identity): {host, seq, at}. ``seq`` orders the runs; see _purge_node_hosts for how long an entry stays.
+        # The host each node's console shows after the assistant's last run on it (#563), by (user, lab id, node id,
+        # node identity): {host, seq, at}. The node id tells apart nodes whose identity is the same (IOL nodes
+        # of one template have no uuid); node ids are never reused within a lab. ``seq`` orders the runs; see _purge_node_hosts for how long an entry stays.
         self._node_hosts: dict[tuple, dict] = {}
         self._host_seq = itertools.count(1)
 
@@ -3227,29 +3228,31 @@ class LabAssistantService:
                 return {"prompt": prompt, "host": lcc._prompt_host(prompt) if prompt else None, "nested": nested,
                         "source": "your open console"}
         node = (data.get("nodes") or {}).get(str(node_id)) or {}
-        known = self._node_hosts.get(self._host_key(user.username, str(data.get("id") or ""), _node_identity(node)))
+        known = self._node_hosts.get(
+            self._host_key(user.username, str(data.get("id") or ""), node_id, _node_identity(node))
+        )
         if known is not None:
             # The host the last run on the node left it at. No prompt: the one a run started at is no longer shown.
             return {"prompt": None, "host": known["host"], "nested": False, "source": "the last configuration run"}
         return {"prompt": None, "host": None, "nested": False, "source": None}
 
     @staticmethod
-    def _host_key(username: str, lab_id: str, identity: Any) -> tuple:
-        return (username, lab_id, tuple(identity))
+    def _host_key(username: str, lab_id: str, node_id: int, identity: Any) -> tuple:
+        return (username, lab_id, int(node_id), tuple(identity))
 
     def _remember_host(self, plan: Plan, host: str | None) -> None:
         """Record the host the plan's node shows after its console run (configuration or restore, applied or failed);
         the latest run (by a sequence, not the clock) is what the next request's device check expects."""
         if not host or not plan.nodes:
             return
-        key = self._host_key(plan.user, plan.lab_id, plan.nodes[0]["identity"])
+        key = self._host_key(plan.user, plan.lab_id, plan.nodes[0]["node_id"], plan.nodes[0]["identity"])
         self._node_hosts[key] = {"host": host, "seq": next(self._host_seq), "at": _now()}
 
     def _purge_node_hosts(self, now: float) -> None:
         """Forget a node's host CONVERSATION_TTL_SECONDS after the last run on it, except while an Autonomous
         session that holds a snapshot of that node is kept (its restore needs the host the node shows)."""
         kept = {
-            self._host_key(grant.user, grant.lab_id, snapshot.identity)
+            self._host_key(grant.user, grant.lab_id, snapshot.node_id, snapshot.identity)
             for grant in self._grants.values() for snapshot in grant.snapshots.values()
         }
         for key, entry in list(self._node_hosts.items()):
@@ -3585,7 +3588,8 @@ class LabAssistantService:
                 result.message or "Nothing was restored; the plan can be approved again.",
             )
         remaining = None
-        if result.export_text is not None and not result.truncated:
+        # Only an export that completed (no reason: not cut short, not truncated) is compared or kept.
+        if result.export_text is not None and not result.truncated and result.reason is None:
             remaining = autonomy.config_diff(snapshot.export_text or "", result.export_text, snapshot.ignore)
             snapshot.after_text, snapshot.after_at = result.export_text, _now()
             snapshot.after_status, snapshot.after_reason = "ok", None
@@ -5181,7 +5185,12 @@ class LabAssistantService:
             self._keep_snapshot(grant, snapshot)
             return "snapshot_failed"
 
-        if existing is None and len(grant.snapshots) >= autonomy.MAX_SNAPSHOT_NODES:
+        # Other nodes with a snapshot (or with none to take): a retry for this node counts them just the same.
+        others = sum(
+            1 for other_id, other in grant.snapshots.items()
+            if other_id != node_id and other.status in (autonomy.SNAPSHOT_TAKEN, autonomy.SNAPSHOT_NONE)
+        )
+        if others >= autonomy.MAX_SNAPSHOT_NODES:
             return failed("snapshot_limit")
         try:
             data = await asyncio.to_thread(self._read_lab, grant.lab_path)
