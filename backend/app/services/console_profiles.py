@@ -165,9 +165,11 @@ EXPORT_ERROR_LINES = 4
 #: An asynchronous log message a console may print at any time, such as IOS
 #: ``*Dec  3 10:00:00.001: %LINK-3-UPDOWN: ...`` or, without a ``%`` facility, the
 #: ``*Dec  3 04:04:43.049: Rollback:Acquired Configuration lock.`` of ``configure replace`` (with or without
-#: the leading ``*`` or ``.``, a sequence number, a year or a time zone). Exports drop such lines (#601).
+#: the leading ``*`` or ``.``, a sequence number, a year or a time zone). Exports drop such lines (#601), so only
+#: a month name starts one: a banner line such as ``Day 2 08:00:00: start`` is configuration.
 ASYNC_LOG_RE = re.compile(
-    r"^[ \t]*(?:[0-9]+: )?[*.]?[A-Z][a-z]{2} +[0-9]{1,2} (?:[0-9]{4} )?[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"^[ \t]*(?:[0-9]+: )?[*.]?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +[0-9]{1,2} (?:[0-9]{4} )?"
+    r"[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
     r"(?: [A-Z]{2,5})?: \S"
 )
 #: The one placeholder snapshot flows may use: the device file name the server generated.

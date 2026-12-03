@@ -2530,6 +2530,8 @@ def ios_prompt(line):
     (" description Dec  3 04:04:43.049: %not a log", False),
     ("banner motd ^CDec  3 04:04:43.049: hello^C", False),
     ("Dec  3 the meeting: room 4", False),
+    ("Day 2 08:00:00: start of class", False),  # a banner body line: no month name starts it
+    ("*Day 2 08:00:00: start of class", False),
     ("*Dec  3 04:04:43.049:", False),  # nothing after the time stamp
 ])
 def test_async_log_lines_are_told_from_configuration_lines(line, is_log):
@@ -2693,4 +2695,54 @@ async def test_real_engine_an_ios_restore_with_log_lines_after_end_leaves_no_dif
     (node,) = autonomy.summary(grant, service._plans, 0)["nodes"]
     assert (node["diff"]["status"], node["diff"]["added"], node["diff"]["removed"]) == ("ok", 0, 0), node["diff"]
     assert node["diff"]["unified"] == ""
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_multi_line_banner_with_time_stamped_lines_is_kept_and_its_change_diffed(config_env, ios):
+    """A banner body line that looks like a log line but for its first word stays configuration (#601)."""
+    banner = ["banner motd ^C", "Day 2 08:00:00: start of class", "Day 2 12:30:00: lunch", "^C"]
+    device = CheckpointIol()
+    device.config_lines = [*banner, "interface Loopback1"]
+    env = await config_env(device)
+    before = await env.service.export_config(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+    )
+    assert before.status == "taken", before
+    assert "\n".join(banner) + "\ninterface Loopback1\n" in before.export_text
+    device.config_lines[1] = "Day 2 09:00:00: start of class"
+
+    after = await env.service.export_config(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+    )
+
+    assert after.status == "taken" and "Day 2 09:00:00: start of class" in after.export_text, after
+    diff = autonomy.config_diff(before.export_text, after.export_text, ios.snapshot.ignore)
+    assert (diff["added"], diff["removed"]) == (1, 1), diff
+    assert "-Day 2 08:00:00: start of class" in diff["unified"]
+    assert "+Day 2 09:00:00: start of class" in diff["unified"]
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_the_export_is_redacted_and_cleaned_off_the_event_loop(config_env, monkeypatch):
+    import threading
+
+    threads = []
+    original = lcc._clean_export
+
+    def recording(*args, **kwargs):
+        threads.append(threading.current_thread())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lcc, "_clean_export", recording)
+    device = CheckpointIol()
+    env = await config_env(device)
+
+    result = await env.service.export_config(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+    )
+
+    assert result.status == "taken" and "enable secret [redacted]" in result.export_text, result
+    assert threads and threading.main_thread() not in threads
     await env.settled()

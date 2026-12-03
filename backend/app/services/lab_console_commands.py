@@ -1095,12 +1095,17 @@ class _ConfigRunner(_CommandRunner):
             )
         last = self.last.get(item.phase) == step.index
         if item.phase == "export":
-            # Redacted off the event loop; kept in memory for the caller only, never published to a file. Then
-            # without log messages and without what the console printed after its last line (#601).
-            redacted = await self._captured(run, step, response)
-            self.export_text, complete = _clean_export(
-                redacted, self.export_end, lambda line: run.matcher.classify(line) == PROMPT_MODE,
-            )
+            # Redacted, then without log messages and without what the console printed after its last line
+            # (#601), off the event loop; kept in memory for the caller only, never published to a file.
+            captured = self._capture(run, step, response)
+            matcher, end = run.matcher, self.export_end
+
+            def redacted_and_cleaned() -> tuple[str, bool]:
+                return _clean_export(
+                    _redact(self.profile, captured), end, lambda line: matcher.classify(line) == PROMPT_MODE,
+                )
+
+            self.export_text, complete = await asyncio.to_thread(redacted_and_cleaned)
             limit = getattr(getattr(self.profile, "snapshot", None), "max_chars", None)
             if limit is not None and len(self.export_text) > limit:
                 # Nothing after it runs (no checkpoint of a configuration the snapshot cannot hold).
