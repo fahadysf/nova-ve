@@ -21,7 +21,7 @@ from app.services.cloud_inventory_service import (
     bridge_dhcp_enabled,
     nat_cloud_ipam_lock_async,
 )
-from app.services.console_recording import RECORDINGS_FOLDER
+from app.services.console_recording import ASSISTANT_FOLDER, RECORDINGS_FOLDER, lab_recordings_sidecar
 from app.services.lab_lock import LabLockTimeout, folder_namespace_lock_async, lab_lock, lab_lock_async
 from app.services.lab_paths import FOLDER_DELETIONS, LabMembershipPathError
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
@@ -716,6 +716,25 @@ def allocate_link_id(data: dict) -> str:
     return f"lnk_{_allocate_high_water(data, 'last_link_id', _max_link_number(data)):03d}"
 
 
+def keep_ids_retired(data: dict) -> None:
+    """Record the ids in use before any is freed, so none is handed out again (#332)."""
+    for field, current in (
+        ("last_node_id", _max_int_key(data.get("nodes") or {})),
+        ("last_network_id", _max_int_key(data.get("networks") or {})),
+        ("last_link_id", _max_link_number(data)),
+    ):
+        if current > _high_water_mark(data, field):
+            _set_high_water(data, field, current)
+
+
+def backfill_node_mark(data: dict) -> None:
+    """Raise ``meta.last_node_id`` to the highest node id in use (#599)."""
+    if isinstance(data.get("nodes"), dict):
+        highest = _max_int_key(data["nodes"])
+        if highest > _high_water_mark(data, "last_node_id"):
+            _set_high_water(data, "last_node_id", highest)
+
+
 def keep_high_water_marks(snapshot: dict, live: dict) -> None:
     """Carry the high-water marks of ``live`` into a ``snapshot`` about to be
     written back.
@@ -744,6 +763,21 @@ def _cleanup_and_unlink_lab(filename: str, data: dict) -> None:
     if work_root is not None and work_root.exists():
         shutil.rmtree(work_root)
     _lab_file_path(filename).unlink(missing_ok=True)
+    _remove_assistant_stores(filename)
+
+
+def _remove_assistant_stores(filename: str) -> None:
+    """Delete the lab assistant's stores of a deleted lab (#564: practice faults and task progress).
+
+    They describe a lab that no longer exists, and left behind they would block a later lab moved to the same
+    path. Recordings are kept, as before. Never fails the delete.
+    """
+    try:
+        stores = lab_recordings_sidecar(_lab_file_path(filename)) / ASSISTANT_FOLDER
+        if stores.is_dir() and not stores.is_symlink():
+            shutil.rmtree(stores)
+    except (OSError, ValueError):
+        logger.exception("delete_lab: could not remove the assistant's stores of %s", filename)
 
 
 def _validate_lab_membership_path(filename: str) -> None:
@@ -805,6 +839,9 @@ class LockedLab:
         )
         # A later save(bump_revision=False) must keep this revision.
         keep_written_revision(self.data, self.revision)
+        # #599: and the node mark that write backfilled, for the same reason.
+        if bump_revision:
+            backfill_node_mark(self.data)
         return self.revision
 
     def restore(self, snapshot: dict) -> None:
@@ -1036,6 +1073,7 @@ class LabService:
         except (OSError, ValueError) as exc:
             logger.warning("delete_lab: could not read %s for runtime cleanup (%s)", filename, exc)
             await unlink_lab_file(filename, locked=True)
+            _remove_assistant_stores(filename)
             return False
         _, cancelled = await run_mutation(_cleanup_and_unlink_lab, filename, data)
         return cancelled
@@ -1109,6 +1147,13 @@ class LabService:
         # bumping here silently invalidated the editor's If-Match token,
         # producing spurious 412s ("Lab changed in another session") in
         # single-session use.
+        # #599: a lab from before #332 has no node mark; gain one on its first edit.
+        # Bookkeeping writes (bump_revision=False) do not add one, but keep any
+        # mark the data already holds; LockedLab.save carries it into the caller's data.
+        if bump_revision:
+            cleaned["meta"] = dict(cleaned.get("meta") or {})
+            backfill_node_mark(cleaned)
+
         if bump_revision:
             revision_meta = dict(cleaned.get("meta") or {})
             try:

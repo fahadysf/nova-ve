@@ -580,6 +580,24 @@ describe('Images & Templates library page (#264, live)', () => {
     });
   });
 
+  it('keeps the bay width of a bay/unit interface format when the format is edited (#580)', async () => {
+    mockApi([{
+      ...TEMPLATES[0],
+      interface_naming: { format: 'e{bay}/{unit}', ports_per_bay: 4 },
+    }]);
+    render(LibraryPage);
+    await fireEvent.click(await screen.findByTestId('template-edit-veos'));
+
+    await fireEvent.input(screen.getByLabelText('Interface name format'), { target: { value: 'Ethernet{bay}/{unit}' } });
+    await fireEvent.click(screen.getByTestId('template-dialog-save'));
+
+    expect(apiRequest).toHaveBeenCalledWith('/library/templates/qemu/veos', {
+      method: 'PATCH',
+      suppressToast: true,
+      body: { interface_naming: { format: 'Ethernet{bay}/{unit}', ports_per_bay: 4 } },
+    });
+  });
+
   it('edits Docker environment variables without changing engine defaults', async () => {
     mockApi([{
       ...TEMPLATES[0],
@@ -641,5 +659,25 @@ describe('Images & Templates library page (#264, live)', () => {
       suppressToast: true,
       body: { capabilities: { hotplug: false } },
     });
+  });
+
+  it('sorts template cards within each type group by display name regardless of source', async () => {
+    mockApi([
+      { ...TEMPLATES[0], key: 'a-builtin', source: 'builtin', name: 'Zebra Router' },
+      { ...TEMPLATES[1], key: 'z-user', source: 'user', name: 'alpha User Template' },
+      { ...TEMPLATES[1], key: 'm-user', source: 'user', name: 'Huawei NE40E' },
+    ]);
+    render(LibraryPage);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('template-card-a-builtin')).toBeInTheDocument();
+    });
+
+    const cards = screen.getAllByTestId(/^template-card-/);
+    expect(cards.map((card) => card.getAttribute('data-testid'))).toEqual([
+      'template-card-z-user',
+      'template-card-m-user',
+      'template-card-a-builtin',
+    ]);
   });
 });

@@ -239,11 +239,77 @@ describe('LabAutomationSettings', () => {
       expect(consoleToggle.disabled).toBe(true);
     });
 
+    it('saves the Autonomous switch, roles (admin by default) and caps', async () => {
+      apiRequestMock.mockResolvedValue({ code: 200, status: 'success', data: {} });
+      render(LabAutomationSettings, { props: { data: baseData } });
+      const toggle = screen.getByTestId('assistant-autonomous-enabled') as HTMLInputElement;
+      expect(toggle.checked).toBe(false);
+      expect((screen.getByTestId('assistant-autonomous-role-admin') as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId('assistant-autonomous-role-editor') as HTMLInputElement).checked).toBe(false);
+      expect(screen.getByText(/also needs Console access/)).toBeTruthy();
+      await fireEvent.click(toggle);
+      await fireEvent.click(screen.getByTestId('assistant-autonomous-role-editor'));
+      await fireEvent.input(screen.getByTestId('assistant-autonomous-minutes'), { target: { value: '45' } });
+      await fireEvent.click(screen.getByTestId('lab-automation-save'));
+      await waitFor(() => {
+        expect(apiRequestMock.mock.calls[0][1].body).toMatchObject({
+          assistant_autonomous_enabled: true,
+          assistant_autonomous_roles: ['admin', 'editor'],
+          assistant_autonomous_max_minutes: 45,
+          assistant_autonomous_max_plans: 20,
+          assistant_autonomous_max_config_lines: 200
+        });
+      });
+    });
+
+    it('refuses caps outside the hard limits', async () => {
+      render(LabAutomationSettings, { props: { data: baseData } });
+      await fireEvent.click(screen.getByTestId('assistant-autonomous-enabled'));
+      await fireEvent.input(screen.getByTestId('assistant-autonomous-minutes'), { target: { value: '61' } });
+      expect(screen.getByTestId('assistant-autonomous-error')).toBeTruthy();
+      expect((screen.getByTestId('lab-automation-save') as HTMLButtonElement).disabled).toBe(true);
+    });
+
     it('shows the stored console switch', () => {
       render(LabAutomationSettings, {
         props: { data: { ...baseData, assistant_tools_enabled: true, assistant_console_enabled: true } }
       });
       expect((screen.getByTestId('assistant-console-enabled') as HTMLInputElement).checked).toBe(true);
+    });
+
+    it('shows, changes and saves the roles that may use review mode', async () => {
+      apiRequestMock.mockResolvedValue({ code: 200, status: 'success', data: {} });
+      render(LabAutomationSettings, {
+        props: { data: { ...baseData, assistant_review_roles: ['admin', 'editor'] } }
+      });
+      expect(screen.getByText('Review mode roles')).toBeTruthy();
+      expect(
+        screen.getByText('Roles that may let the assistant request changes for approval.')
+      ).toBeTruthy();
+      expect((screen.getByTestId('assistant-review-role-admin') as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId('assistant-review-role-editor') as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId('assistant-review-role-user') as HTMLInputElement).checked).toBe(false);
+
+      await fireEvent.click(screen.getByTestId('assistant-review-role-editor'));
+      await fireEvent.click(screen.getByTestId('assistant-review-role-user'));
+      await fireEvent.click(screen.getByTestId('lab-automation-save'));
+      await waitFor(() => {
+        expect(apiRequestMock.mock.calls[0][1].body).toMatchObject({ assistant_review_roles: ['admin', 'user'] });
+      });
+      // The MCP roles are a separate list and are not touched.
+      expect(apiRequestMock.mock.calls[0][1].body.mcp_allowed_roles).toEqual(['admin', 'editor', 'user']);
+    });
+
+    it('offers every role to review mode when the server reports no list', async () => {
+      apiRequestMock.mockResolvedValue({ code: 200, status: 'success', data: {} });
+      render(LabAutomationSettings, { props: { data: baseData } });
+      for (const role of ['admin', 'editor', 'user']) {
+        expect((screen.getByTestId(`assistant-review-role-${role}`) as HTMLInputElement).checked).toBe(true);
+      }
+      await fireEvent.click(screen.getByTestId('lab-automation-save'));
+      await waitFor(() => {
+        expect(apiRequestMock.mock.calls[0][1].body).toMatchObject({ assistant_review_roles: ['admin', 'editor', 'user'] });
+      });
     });
 
     it.each(['0', '101', '2.5', ''])('refuses to save %j tool calls', async (value) => {

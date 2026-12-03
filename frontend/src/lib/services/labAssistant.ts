@@ -14,6 +14,7 @@
  */
 
 import { apiRequest, ApiError } from '$lib/api';
+import type { Task } from '$lib/services/labTasks';
 
 // ---------------------------------------------------------------------------
 // Types (wire shapes)
@@ -37,10 +38,27 @@ export type AssistantTarget =
   | { kind: 'none' }
   | { kind: 'lab'; path: string; name?: string; revision?: number };
 
+/** What the assistant may do in one turn: read only, or also request changes for approval. */
+export type AssistantMode = 'observe' | 'review' | 'autonomous';
+
 export type AssistantToolsStatus = {
   enabled: boolean;
-  modes: string[];
+  /** The modes this user may pick (review only when allowed to this role). */
+  modes: AssistantMode[];
   max_tool_calls: number;
+  /** Admin caps for Autonomous mode (#563); absent on a server without it. */
+  autonomy?: AssistantAutonomyStatus;
+  /** The assistant's console tools are on (check my work needs them). */
+  console?: boolean;
+};
+
+export type AssistantAutonomyStatus = {
+  enabled: boolean;
+  max_minutes: number;
+  max_plans: number;
+  max_config_lines: number;
+  /** Console configuration is available in Autonomous mode (never in the first release). */
+  console_config: boolean;
 };
 
 export type AssistantStatus = {
@@ -55,9 +73,11 @@ export type AssistantStatus = {
   target: AssistantTarget | null;
   /** Absent on a server without tool calling. */
   tools?: AssistantToolsStatus;
+  /** Autonomous mode (#563): the caller's live session, wherever it is, so its banner and Stop are always shown. */
+  autonomy_grant?: AutonomyGrant | null;
 };
 
-export type AssistantDesignError = { loc?: string[]; message: string };
+export type AssistantDesignError = { loc?: (string | number)[]; message: string };
 
 export type AssistantTurnStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
 
@@ -79,7 +99,17 @@ export type AssistantStep = {
   summary: string | null;
   /** Absent on the compact steps stored with a reply; only live steps carry it. */
   detail?: { args: Record<string, unknown> | null; result_preview: string | null } | null;
+  /** The plan this step stored (a proposal or a request awaiting approval). */
+  plan_id?: string | null;
+  plan_kind?: AssistantPlanKind | null;
+  /** Autonomous mode (#563): the server applied this step's plan without asking. */
+  applied_by?: 'autonomy' | null;
+  /** A valid snippet definition the assistant drafted (``draft_snippet``). Nothing was saved or run. */
+  draft?: AssistantSnippetDraft | null;
 };
+
+/** A snippet the assistant drafted: its YAML, which the server checked, and the id and name it declares. */
+export type AssistantSnippetDraft = { yaml: string; id: string; name: string };
 
 /** Something the user should know about how this answer is produced. */
 export type AssistantNotice = { reason: string; message: string };
@@ -98,6 +128,10 @@ export type AssistantTurn = {
   finished_at: string | null;
   /** The tool calls so far; absent on a server without tool calling. */
   steps?: AssistantStep[];
+  /** What the assistant could do in this turn. */
+  mode?: AssistantMode;
+  /** Every plan stored this turn, proposals included. */
+  plan_ids?: string[];
 };
 
 export type AssistantMessage = {
@@ -106,6 +140,8 @@ export type AssistantMessage = {
   text: string;
   at: string | null;
   design_error?: AssistantDesignError[];
+  /** Server-written lines about this reply (#581): ``no_request_created`` is a plain fact, ``unverified_claim`` a warning. */
+  notices?: AssistantNotice[];
   /** What the assistant did for this reply, compact (no raw details). */
   steps?: AssistantStep[];
 };
@@ -277,10 +313,35 @@ export type AssistantEditObjects = {
   links: AssistantEditLink[];
 };
 
+/** One node setting an edit changes. */
+export type AssistantSettingChange = { node_id: number; node: string; field: string; before: unknown; after: unknown };
+
+/** One interface setting an edit changes. */
+export type AssistantInterfaceChange = {
+  node_id: number;
+  node: string;
+  index: number;
+  field: string;
+  before: unknown;
+  after: unknown;
+};
+
+/** A running node whose change only takes effect after a restart. */
+export type AssistantRestartRequired = { node_id: number; node: string; fields: string[] };
+
 export interface AssistantEditPreview {
   kind: 'edit';
   target: { kind: 'lab'; path: string; name: string; lab_id: string; revision: number };
-  diff: { added: AssistantEditObjects; removed: AssistantEditObjects; renamed: AssistantEditRename[] };
+  diff: {
+    added: AssistantEditObjects;
+    removed: AssistantEditObjects;
+    renamed: AssistantEditRename[];
+    changed?: AssistantSettingChange[];
+    interfaces_changed?: AssistantInterfaceChange[];
+    restart_required?: AssistantRestartRequired[];
+  };
+  /** One line saying what the change does (review plans). */
+  summary?: string;
   /** True when the plan removes anything. */
   destructive: boolean;
   resources: { cpu: number; ram_mb: number };
@@ -288,6 +349,27 @@ export interface AssistantEditPreview {
   /** The server-written diff: the accessible form of the review. */
   text: string;
 }
+
+export type AssistantPlanKind =
+  | 'build'
+  | 'layout'
+  | 'edit'
+  | 'lifecycle'
+  | 'link'
+  | 'node_remove'
+  | 'console_config'
+  | 'tasks'
+  | 'console_restore';
+
+/** What a finished review plan stored: its message, or the reason it failed. */
+export type AssistantPlanResult = {
+  message?: string;
+  reason?: string;
+  status?: string;
+  revision?: number;
+  base_revision?: number;
+  [key: string]: unknown;
+};
 
 interface AssistantPlanBase {
   id: string;
@@ -301,6 +383,21 @@ interface AssistantPlanBase {
   created_at: string | null;
   expires_at: string | null;
   expires_in: number;
+  /** True for a change the assistant requested in review mode (approved inline). */
+  review?: boolean;
+  /** Who applied the plan (#563): the Autonomous grant or the user. */
+  applied_by?: 'autonomy' | 'user' | null;
+  /** Why an Autonomous turn left this plan as a card for the user. */
+  autonomy_reason?: string | null;
+  /** External networks applying the plan would connect the lab to; empty when none (every kind). */
+  attaches_external?: { network_id: number | string; name: string; type: string }[];
+  destructive?: boolean;
+  /** Applying needs `{"confirm": true}`: the plan deletes data. */
+  confirm_required?: boolean;
+  /** The stored outcome of a review plan once applied or failed. */
+  result?: AssistantPlanResult | null;
+  /** What the server binds the approval to besides the revision; sent back on apply when present. */
+  binding_version?: number | null;
 }
 
 /** A complete new lab, exactly as the build operation accepted it. */
@@ -331,13 +428,214 @@ export interface AssistantEditPlan extends AssistantPlanBase {
   preview: AssistantEditPreview;
 }
 
+/** The proposals: a new lab, positions or additions and removals the user reviews on the canvas. */
 export type AssistantPlan = AssistantBuildPlan | AssistantLayoutPlan | AssistantEditPlan;
+
+export type AssistantLifecycleState = 'running' | 'stopped' | 'starting' | 'unknown';
+
+type AssistantReviewTarget = { kind: 'lab'; path: string; name: string; lab_id: string; revision: number };
+
+export interface AssistantLifecyclePreview {
+  kind: 'lifecycle';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  operation: 'start' | 'stop' | 'wipe';
+  diff: { node_id: number; node: string; from_state: AssistantLifecycleState; to_state: AssistantLifecycleState }[];
+}
+
+/** The impairment settings of one link endpoint. */
+export type AssistantLinkSettings = {
+  up: boolean | null;
+  delay_ms: number | null;
+  jitter_ms: number | null;
+  loss_pct: number | null;
+  bandwidth_kbps: number | null;
+};
+
+export interface AssistantLinkPreview {
+  kind: 'link';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  diff: {
+    link_id: string;
+    interface: { node_id: number; interface_index: number; label: string };
+    before: AssistantLinkSettings;
+    after: AssistantLinkSettings;
+  };
+}
+
+export interface AssistantNodeRemovePreview {
+  kind: 'node_remove';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  diff: {
+    node: AssistantEditNode;
+    links: { id: string; label: string }[];
+    disk_state_deleted: boolean;
+  };
+}
+
+/** Configuration lines typed on a node's console, or a save of its configuration (no lines). */
+export interface AssistantConsoleConfigPreview {
+  kind: 'console_config';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  changes_device: boolean;
+  /** A practice fault (#564): the card names the exercise and keeps the lines behind a toggle. */
+  fault?: boolean;
+  diff: {
+    node: { node_id: number; name: string };
+    profile: { id: string; name: string };
+    /** Exactly as they will be typed; `first-word [redacted]` once the plan has ended. */
+    lines: { index: number; line: string }[];
+    /** A practice fault's title, and the checks that tell it is fixed (shown only behind the spoiler toggle). */
+    fault?: {
+      title: string;
+      checks: number;
+      check_list?: {
+        node_id: number;
+        node: string;
+        command: string;
+        match: 'all' | 'any';
+        expect: { pattern: string; present: boolean }[];
+      }[];
+    };
+    save: boolean;
+    apply_mode: 'line_by_line' | 'commit';
+    /** How this platform applies the lines, in words. */
+    note: string;
+    /** The device prompt the lines were checked against, when known. */
+    prompt: string | null;
+    /** False when the device on the console was not confirmed to be this node. */
+    device_confirmed?: boolean;
+    /** The device name the console showed, and how it was learned. */
+    host?: string | null;
+    device_source?: string | null;
+  };
+}
+
+/**
+ * Put a node's configuration back to its Autonomous snapshot (#563): asked for by the user from the change
+ * summary, applied only with their second confirmation.
+ */
+export interface AssistantConsoleRestorePreview {
+  kind: 'console_restore';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  changes_device: boolean;
+  diff: {
+    node: { node_id: number; name: string };
+    profile: { id: string; name: string };
+    /** When the snapshot was taken (epoch seconds), and the checkpoint file on the device it restores. */
+    taken_at: number;
+    checkpoint_file: string;
+    save: false;
+    /** Restoring a practice fault (#564): back to the checkpoint saved right before it was typed. */
+    fault?: { fault_id: string; title: string };
+  };
+}
+
+/** A configuration diff of two redacted exports: unified text, line counts, and whether it was cut. */
+export type AutonomyConfigDiff = { unified: string; added: number; removed: number; truncated: boolean };
+
+export type AssistantConsoleLineStatus = 'ok' | 'error' | 'unknown' | 'not_sent';
+
+/** What a console configuration run did, with the device's answers redacted. */
+export type AssistantConsoleConfigResult = {
+  status: 'applied' | 'failed' | 'pending';
+  reason?: string | null;
+  message?: string;
+  committed?: boolean | null;
+  saved?: boolean | null;
+  rolled_back?: boolean | null;
+  discarded?: boolean | null;
+  run_id?: string | null;
+  via?: 'shared' | 'headless' | null;
+  prompt?: string | null;
+  unresolved_settings?: string[];
+  lines: { index: number; line: string; status: AssistantConsoleLineStatus; output?: string }[];
+  counts?: { lines: number; ok: number; error: number; unknown: number; not_sent: number };
+};
+
+interface AssistantReviewPlanBase extends AssistantPlanBase {
+  design: Record<string, unknown> | null;
+  positions: null;
+  lab: { path: string; name: string | null; lab_id: string; revision: number };
+  review: true;
+}
+
+export interface AssistantLifecyclePlan extends AssistantReviewPlanBase {
+  kind: 'lifecycle';
+  preview: AssistantLifecyclePreview;
+}
+
+export interface AssistantLinkPlan extends AssistantReviewPlanBase {
+  kind: 'link';
+  preview: AssistantLinkPreview;
+}
+
+export interface AssistantNodeRemovePlan extends AssistantReviewPlanBase {
+  kind: 'node_remove';
+  preview: AssistantNodeRemovePreview;
+}
+
+export interface AssistantConsoleConfigPlan extends AssistantReviewPlanBase {
+  kind: 'console_config';
+  preview: AssistantConsoleConfigPreview;
+}
+
+/** A new guided task list for the open lab: the before and after, with every hint. */
+export interface AssistantTasksPreview {
+  kind: 'tasks';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  diff: { before: Task[]; after: Task[] };
+}
+
+export interface AssistantTasksPlan extends AssistantReviewPlanBase {
+  kind: 'tasks';
+  preview: AssistantTasksPreview;
+}
+
+export interface AssistantConsoleRestorePlan extends AssistantReviewPlanBase {
+  kind: 'console_restore';
+  preview: AssistantConsoleRestorePreview;
+}
+
+/** A plan the plan endpoints can return: a proposal or a request awaiting approval. */
+export type AssistantAnyPlan =
+  | AssistantPlan
+  | AssistantLifecyclePlan
+  | AssistantLinkPlan
+  | AssistantNodeRemovePlan
+  | AssistantConsoleConfigPlan
+  | AssistantTasksPlan
+  | AssistantConsoleRestorePlan;
 
 export type AssistantConversation = {
   id: string;
   target: AssistantTarget;
   messages: AssistantMessage[];
+  /** The single pending proposal. */
   plan: AssistantPlan | null;
+  /** Every request awaiting (or past) approval, oldest first. */
+  plans?: AssistantAnyPlan[];
+  /** The mode of the last turn the server accepted. */
+  mode?: AssistantMode;
+  /** The Autonomous grant of this conversation, if any (#563). */
+  autonomy?: AutonomyGrant | null;
   active_turn_id: string | null;
   turns_used: number;
   max_turns: number;
@@ -386,6 +684,59 @@ export type AssistantApplyResult =
   | AssistantBuildApplyResult
   | AssistantLayoutApplyResult
   | AssistantEditApplyResult;
+
+export interface AssistantLifecycleApplyResult {
+  plan_id: string;
+  kind: 'lifecycle';
+  replayed: boolean;
+  lifecycle: AssistantPlanResult;
+}
+
+export interface AssistantLinkApplyResult {
+  plan_id: string;
+  kind: 'link';
+  replayed: boolean;
+  link: AssistantPlanResult;
+}
+
+export interface AssistantNodeRemoveApplyResult {
+  plan_id: string;
+  kind: 'node_remove';
+  replayed: boolean;
+  node_remove: AssistantPlanResult;
+}
+
+export interface AssistantConsoleConfigApplyResult {
+  plan_id: string;
+  kind: 'console_config';
+  replayed: boolean;
+  console_config: AssistantPlanResult;
+}
+
+export interface AssistantTasksApplyResult {
+  plan_id: string;
+  kind: 'tasks';
+  replayed: boolean;
+  tasks: { revision: number; tasks: number; steps: number };
+}
+
+export interface AssistantConsoleRestoreApplyResult {
+  plan_id: string;
+  kind: 'console_restore';
+  replayed: boolean;
+  console_restore: AssistantPlanResult;
+}
+
+/** What applying any plan answers, requests awaiting approval included. */
+export type AssistantAnyApplyResult =
+  | AssistantApplyResult
+  | AssistantLifecycleApplyResult
+  | AssistantLinkApplyResult
+  | AssistantNodeRemoveApplyResult
+  | AssistantConsoleConfigApplyResult
+  | AssistantTasksApplyResult
+  | AssistantConsoleRestoreApplyResult;
+
 export type AssistantTurnEventName =
   | 'accepted'
   | 'reset'
@@ -396,12 +747,82 @@ export type AssistantTurnEventName =
   | 'usage'
   | 'step'
   | 'notice'
+  | 'autonomy_summary'
   | 'done';
 
 export type AssistantTurnEvent = {
   id: number | null;
   event: AssistantTurnEventName;
   data: unknown;
+};
+
+export type AutonomyGrantState = 'active' | 'stopped' | 'expired' | 'exhausted' | 'revoked';
+
+/** The grant view of the server (§3 of the #563 contract). */
+export type AutonomyGrant = {
+  id: string;
+  conversation_id: string;
+  lab: { path: string; lab_id: string };
+  state: AutonomyGrantState;
+  end_reason: string | null;
+  created_at: number;
+  expires_at: number;
+  expires_in: number;
+  budgets: { max_plans: number; plans_applied: number; max_config_lines: number; lines_used: number };
+  console_config: boolean;
+};
+
+export type AutonomySummaryPlan = {
+  plan_id: string;
+  kind: string;
+  summary: string;
+  applied_by: 'autonomy' | 'user' | null;
+  outcome: 'applied' | 'applying' | 'failed' | 'stale' | 'awaiting_approval' | 'discarded' | 'expired' | 'unknown';
+  reason: string | null;
+  at: number | string | null;
+};
+
+export type AutonomyTopologyChange = {
+  change: string;
+  subject: string;
+  before: unknown;
+  after: unknown;
+  plan_id: string;
+  revert_hint: string | null;
+};
+
+/**
+ * One node a console change was attempted on (#563): its snapshot, the diff between the snapshot and its latest
+ * export (both redacted), and whether it can be restored from the checkpoint file on the device.
+ */
+export type AutonomySummaryNode = {
+  node_id: number;
+  name: string;
+  profile_id: string;
+  snapshot: 'taken' | 'none' | 'failed';
+  /** Why there is no snapshot (failed or none). */
+  reason: string | null;
+  taken_at: number | null;
+  checkpoint: boolean;
+  /** The checkpoint file left on the device, when there is one. */
+  checkpoint_file: string | null;
+  saved_during_run: boolean;
+  diff: AutonomyConfigDiff & {
+    /** `hidden` (reason `practice_fault`): a practice fault on the node is active and unrevealed (#564). */
+    status: 'ok' | 'not_refreshed' | 'unavailable' | 'hidden';
+    reason: string | null;
+    as_of: number | null;
+  };
+  restore: { available: boolean; reason: string | null };
+};
+
+export type AutonomySummary = {
+  grant: AutonomyGrant;
+  generated_at: number | string;
+  counts: { plans_applied: number; lines_used: number; fallbacks: number };
+  plans: AutonomySummaryPlan[];
+  topology: AutonomyTopologyChange[];
+  nodes: AutonomySummaryNode[];
 };
 
 export type AssistantProgress = { received_chars: number; elapsed_ms: number };
@@ -429,12 +850,58 @@ export async function loadLabAssistantStatus(lab: string | null, signal?: AbortS
   return response.data;
 }
 
+export type AssistantTurnContext =
+  | { kind: 'hint'; task_id: number; step_id: number; level: 'nudge' | 'command' | 'solution'; confirm?: boolean }
+  | { kind: 'console_output'; node_id: number }
+  | { kind: 'recording'; recording_id: string };
+
+/**
+ * Something the user attached to the next request ("Ask about this output", "Summarize this recording"):
+ * a chip in the panel. ``label`` is only for the chip; the request carries just the ids.
+ */
+export type AssistantAttachment =
+  | { kind: 'console_output'; node_id: number; label: string }
+  | { kind: 'recording'; recording_id: string; label: string };
+
+/** What the panel is asked to open with: a draft, the attachment, and a number that tells a new ask from the last. */
+export type AssistantRequest = { id: number; text: string; attachment: AssistantAttachment };
+
+/** The turn context for an attachment: ids only, never the label or any text. */
+export function attachmentContext(attachment: AssistantAttachment): AssistantTurnContext {
+  return attachment.kind === 'console_output'
+    ? { kind: 'console_output', node_id: attachment.node_id }
+    : { kind: 'recording', recording_id: attachment.recording_id };
+}
+
+/** The request each action prefills. */
+export const ASK_OUTPUT_TEXT = 'Explain this output.';
+export const SUMMARIZE_RECORDING_TEXT = 'Summarize this recording.';
+export const DRAFT_TASKS_TEXT = 'Draft lab tasks from this.';
+export const DRAFT_SNIPPET_TEXT = 'Draft a console snippet from this.';
+
+/** Why "Summarize with the assistant" cannot be used now, or an empty string. */
+export function summarizeBlockedReason(status: AssistantStatus | null): string {
+  if (!status?.enabled) return 'The lab assistant is off.';
+  if (!status.tools?.enabled) return 'The assistant\u2019s tools are off, so it cannot read a recording.';
+  return '';
+}
+
+/** Why "Ask the assistant about this output" cannot be used now, or an empty string. */
+export function askOutputBlockedReason(status: AssistantStatus | null): string {
+  if (!status?.enabled) return 'The lab assistant is off.';
+  if (!status.tools?.enabled) return 'The assistant\u2019s tools are off, so it cannot read a console.';
+  if (!status.tools?.console) return 'Needs the assistant\u2019s console tools, which an administrator has turned off.';
+  return '';
+}
+
 export async function startAssistantTurn(body: {
   message: string;
   conversation_id?: string | null;
   lab?: string | null;
-  /** What the assistant may do this turn; ``observe`` is the only mode so far. */
-  mode?: 'observe';
+  /** What the assistant may do this turn; defaults to ``observe`` on the server. */
+  mode?: AssistantMode;
+  /** What the turn is about. The server reads the step, the screen or the recording itself: never any text. */
+  context?: AssistantTurnContext;
 }): Promise<AssistantTurn> {
   const response = await apiRequest<AssistantTurn>(`${BASE}/turns`, {
     method: 'POST',
@@ -473,8 +940,11 @@ export async function loadAssistantConversation(
   return response.data;
 }
 
-export async function loadAssistantPlan(planId: string, signal?: AbortSignal): Promise<AssistantPlan> {
-  const response = await apiRequest<AssistantPlan>(`${BASE}/plans${idPath(planId)}`, {
+export async function loadAssistantPlan<T extends AssistantAnyPlan = AssistantPlan>(
+  planId: string,
+  signal?: AbortSignal
+): Promise<T> {
+  const response = await apiRequest<T>(`${BASE}/plans${idPath(planId)}`, {
     signal,
     retry: 0,
     suppressToast: true
@@ -482,21 +952,96 @@ export async function loadAssistantPlan(planId: string, signal?: AbortSignal): P
   return response.data;
 }
 
-export async function refreshAssistantPlan(planId: string): Promise<AssistantPlan> {
-  const response = await apiRequest<AssistantPlan>(`${BASE}/plans${idPath(planId)}/refresh`, {
+export async function refreshAssistantPlan<T extends AssistantAnyPlan = AssistantPlan>(planId: string): Promise<T> {
+  const response = await apiRequest<T>(`${BASE}/plans${idPath(planId)}/refresh`, {
     method: 'POST',
     suppressToast: true
   });
   return response.data;
 }
 
-/** Apply the server-stored plan. Nothing but its id is sent. */
-export async function applyAssistantPlan(planId: string): Promise<AssistantApplyResult> {
-  const response = await apiRequest<AssistantApplyResult>(`${BASE}/plans${idPath(planId)}/apply`, {
+/**
+ * Apply the server-stored plan. Nothing but its id is sent, with two guards a
+ * request awaiting approval adds: the second confirmation of a plan that
+ * deletes data (`confirm_required`), and the revision of the preview the user
+ * approved (the server answers `plan_changed` when the plan moved on).
+ */
+export async function applyAssistantPlan<T extends AssistantAnyApplyResult = AssistantApplyResult>(
+  planId: string,
+  options?: { confirm?: boolean; revision?: number; binding_version?: number }
+): Promise<T> {
+  const body = {
+    ...(options?.confirm ? { confirm: true } : {}),
+    ...(typeof options?.revision === 'number' ? { revision: options.revision } : {}),
+    ...(typeof options?.binding_version === 'number' ? { binding_version: options.binding_version } : {})
+  };
+  const response = await apiRequest<T>(`${BASE}/plans${idPath(planId)}/apply`, {
+    method: 'POST',
+    ...(Object.keys(body).length ? { body } : {}),
+    suppressToast: true
+  });
+  return response.data;
+}
+
+/** Opt in to Autonomous mode for one lab: the server only grants it with `confirm: true`. */
+export async function createAutonomyGrant(body: {
+  lab: string;
+  conversation_id?: string | null;
+  minutes?: number;
+  max_plans?: number;
+  max_config_lines?: number;
+}): Promise<{ grant: AutonomyGrant; conversation_id: string }> {
+  const response = await apiRequest<{ grant: AutonomyGrant; conversation_id: string }>(`${BASE}/autonomy`, {
+    method: 'POST',
+    body: { ...body, confirm: true },
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function loadAutonomyGrant(grantId: string, signal?: AbortSignal): Promise<AutonomyGrant> {
+  const response = await apiRequest<AutonomyGrant>(`${BASE}/autonomy${idPath(grantId)}`, {
+    signal,
+    retry: 0,
+    suppressToast: true
+  });
+  return response.data;
+}
+
+export async function stopAutonomy(grantId: string): Promise<AutonomyGrant> {
+  const response = await apiRequest<AutonomyGrant>(`${BASE}/autonomy${idPath(grantId)}/stop`, {
     method: 'POST',
     suppressToast: true
   });
   return response.data;
+}
+
+export async function loadAutonomySummary(grantId: string, signal?: AbortSignal): Promise<AutonomySummary> {
+  const response = await apiRequest<AutonomySummary>(`${BASE}/autonomy${idPath(grantId)}/summary`, {
+    signal,
+    retry: 0,
+    suppressToast: true
+  });
+  return response.data;
+}
+
+/** Export the nodes the session changed once more and read the summary with fresh diffs (#563). */
+export async function refreshAutonomySummary(grantId: string): Promise<AutonomySummary> {
+  const response = await apiRequest<AutonomySummary>(`${BASE}/autonomy${idPath(grantId)}/summary/refresh`, {
+    method: 'POST',
+    suppressToast: true
+  });
+  return response.data;
+}
+
+/** Ask to restore a node to its snapshot: the server answers with a plan that still needs a second confirmation. */
+export async function requestNodeRestore(grantId: string, nodeId: number): Promise<AssistantConsoleRestorePlan> {
+  if (!Number.isInteger(nodeId) || nodeId < 1) throw new Error('Invalid node.');
+  const response = await apiRequest<{ plan: AssistantConsoleRestorePlan }>(
+    `${BASE}/autonomy${idPath(grantId)}/nodes/${nodeId}/restore`,
+    { method: 'POST', suppressToast: true }
+  );
+  return response.data.plan;
 }
 
 export async function discardAssistantPlan(planId: string): Promise<void> {
@@ -531,6 +1076,7 @@ const EVENT_NAMES: AssistantTurnEventName[] = [
   'usage',
   'step',
   'notice',
+  'autonomy_summary',
   'done'
 ];
 
@@ -626,6 +1172,11 @@ export function upsertStep(steps: AssistantStep[], step: AssistantStep): Assista
   return steps.map((entry, position) => (position === index ? step : entry));
 }
 
+function isSnippetDraft(value: unknown): value is AssistantSnippetDraft {
+  const draft = value as Partial<AssistantSnippetDraft> | null | undefined;
+  return !!draft && typeof draft.yaml === 'string' && typeof draft.id === 'string' && typeof draft.name === 'string';
+}
+
 /** A ``step`` event's payload, or null when it is not shaped like one. */
 export function stepFromEvent(data: unknown): AssistantStep | null {
   const step = (data as { step?: Partial<AssistantStep> } | null)?.step;
@@ -647,7 +1198,12 @@ export function stepFromEvent(data: unknown): AssistantStep | null {
     summary: typeof step.summary === 'string' ? step.summary : null,
     detail: step.detail
       ? { args: step.detail.args ?? null, result_preview: step.detail.result_preview ?? null }
-      : null
+      : null,
+    ...(typeof step.plan_id === 'string' && step.plan_id
+      ? { plan_id: step.plan_id, plan_kind: (step.plan_kind as AssistantPlanKind | undefined) ?? null }
+      : {}),
+    ...(step.applied_by === 'autonomy' ? { applied_by: 'autonomy' as const } : {}),
+    ...(isSnippetDraft(step.draft) ? { draft: { yaml: step.draft.yaml, id: step.draft.id, name: step.draft.name } } : {})
   };
 }
 
@@ -657,6 +1213,21 @@ export function noticeFromEvent(data: unknown): AssistantNotice | null {
   if (!notice || typeof notice.message !== 'string' || !notice.message) return null;
   return { reason: typeof notice.reason === 'string' ? notice.reason : '', message: notice.message };
 }
+
+/** A reply's text without the lines the server appended to it: the panel shows them apart from the reply. */
+export function replyText(message: Pick<AssistantMessage, 'text' | 'notices'>): string {
+  let text = message.text;
+  for (const notice of [...(message.notices ?? [])].reverse()) {
+    if (text.endsWith(notice.message)) text = text.slice(0, text.length - notice.message.length).trimEnd();
+  }
+  return text;
+}
+
+/** The notice reason of the plain line under a reply that created no change request. */
+export const NO_REQUEST_REASON = 'no_request_created';
+
+/** Notice reasons that belong to one reply: its message event carries them, so the panel does not list them again. */
+export const REPLY_NOTICE_REASONS = [NO_REQUEST_REASON, 'unverified_claim'];
 
 /** The words that carry a step's outcome, so colour is never the only signal. */
 export const STEP_STATUS_TEXT: Record<AssistantStepStatus | 'interrupted', string> = {
@@ -670,6 +1241,116 @@ export const STEP_STATUS_TEXT: Record<AssistantStepStatus | 'interrupted', strin
 
 export const READ_ONLY_HINT =
   'The assistant can read this lab, its nodes and logs. It cannot change anything without your review.';
+
+export const MODE_LABELS: Record<AssistantMode, string> = { observe: 'Observe', review: 'Review', autonomous: 'Autonomous' };
+
+export const MODE_HINTS: Record<AssistantMode, string> = {
+  observe: 'The assistant reads this lab, its nodes and logs. It changes nothing.',
+  review: 'Changes need your approval',
+  autonomous: 'Changes are applied without asking, within a time and change budget'
+};
+
+/** The mode a conversation starts in, and the one a stored mode falls back to when it is not allowed. */
+export function usableMode(wanted: AssistantMode | null | undefined, allowed: AssistantMode[]): AssistantMode {
+  return wanted && allowed.includes(wanted) ? wanted : 'observe';
+}
+
+/** A plan the user approves inline under the step that requested it. */
+export type AssistantReviewPlan =
+  | AssistantEditPlan
+  | AssistantLifecyclePlan
+  | AssistantLinkPlan
+  | AssistantNodeRemovePlan
+  | AssistantConsoleConfigPlan
+  | AssistantTasksPlan
+  | AssistantConsoleRestorePlan;
+
+/** A plan that has reached its end: nothing later may show it as waiting or running again. */
+export function isTerminalPlanStatus(status: AssistantPlanStatus): boolean {
+  return status === 'applied' || status === 'failed' || status === 'discarded' || status === 'expired' || status === 'superseded';
+}
+
+/** The run a finished console configuration plan stored, or null before one ran. */
+export function consoleConfigRun(plan: AssistantConsoleConfigPlan): AssistantConsoleConfigResult | null {
+  const result = plan.result as Partial<AssistantConsoleConfigResult> | null | undefined;
+  return result && Array.isArray(result.lines) ? (result as AssistantConsoleConfigResult) : null;
+}
+
+/** A configuration line as a finished plan shows it: its first word, the rest redacted. */
+export function redactedConfigLine(line: string): string {
+  const words = line.trim().split(/\s+/);
+  // A one-word line holds nothing to hide: it stays as it is, as on the server.
+  return words.length <= 1 ? words[0] ?? '' : `${words[0]} [redacted]`;
+}
+
+/**
+ * A configuration line as the words it is made of. The card puts a marker between them, so every
+ * space is seen (a wrap can hide one, and a hyphen or a forced break looks the same with or
+ * without it). A tab, which a profile never lets through, is shown as an arrow.
+ */
+export function configLineParts(line: string): string[] {
+  return line.replace(/\t/g, '→').split(' ');
+}
+
+/** The words that name the console configuration tools, whose arguments hold the lines to type. */
+export const CONSOLE_CONFIG_TOOLS = ['apply_console_config', 'save_node_config'];
+
+/**
+ * A step's arguments as shown: for a console configuration step only the line count and
+ * the save choice, never the lines (the approval card shows those, and redacts them later).
+ */
+export function displayStepArgs(
+  step: Pick<AssistantStep, 'tool' | 'plan_kind'>,
+  args: Record<string, unknown> | null | undefined
+): Record<string, unknown> | null {
+  if (!args) return null;
+  if (!CONSOLE_CONFIG_TOOLS.includes(step.tool) && step.plan_kind !== 'console_config') return args;
+  const { lines, ...rest } = args;
+  // The server already sends a count ("3 lines"); only a raw array of lines is replaced by one.
+  return Array.isArray(lines) ? { ...rest, line_count: lines.length } : args;
+}
+
+/** A step's result preview as shown: withheld for a console configuration step, whose text holds the lines. */
+export function displayStepResult(step: Pick<AssistantStep, 'tool' | 'plan_kind'>, preview: string | null): string | null {
+  return CONSOLE_CONFIG_TOOLS.includes(step.tool) || step.plan_kind === 'console_config' ? null : preview;
+}
+
+export function isReviewPlan(plan: AssistantAnyPlan | null | undefined): plan is AssistantReviewPlan {
+  return !!plan && plan.review === true;
+}
+
+/** `ram` is stored in MB; everything else is shown as the server stores it. */
+export function formatSettingValue(field: string, value: unknown): string {
+  if (value === null || value === undefined || value === '') return 'not set';
+  if (typeof value === 'boolean') return value ? 'on' : 'off';
+  if (field === 'ram' && typeof value === 'number') return `${value} MB`;
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+const LINK_FIELD_LABELS: Record<keyof AssistantLinkSettings, string> = {
+  up: 'state',
+  delay_ms: 'delay (ms)',
+  jitter_ms: 'jitter (ms)',
+  loss_pct: 'loss (%)',
+  bandwidth_kbps: 'bandwidth (kbps)'
+};
+
+/** The link settings a plan changes, as before and after in words. */
+export function linkSettingChanges(
+  diff: AssistantLinkPreview['diff']
+): { field: string; before: string; after: string }[] {
+  const changes: { field: string; before: string; after: string }[] = [];
+  for (const key of Object.keys(LINK_FIELD_LABELS) as (keyof AssistantLinkSettings)[]) {
+    const before = diff.before?.[key] ?? null;
+    const after = diff.after?.[key] ?? null;
+    if (before === after) continue;
+    const word = (value: boolean | number | null) =>
+      key === 'up' && typeof value === 'boolean' ? (value ? 'up' : 'down') : formatSettingValue(key, value);
+    changes.push({ field: LINK_FIELD_LABELS[key], before: word(before), after: word(after) });
+  }
+  return changes;
+}
 
 export function formatTokens(count: number): string {
   return count.toLocaleString('en-US');
@@ -770,12 +1451,12 @@ function count(amount: number, noun: string): string {
 }
 
 /** Whole seconds left, never negative. */
-export function planSecondsLeft(plan: AssistantPlan, now: number = Date.now()): number {
+export function planSecondsLeft(plan: AssistantAnyPlan, now: number = Date.now()): number {
   if (!plan.expires_at) return 0;
   return Math.max(0, Math.ceil((Date.parse(plan.expires_at) - now) / 1000));
 }
 
-export function planIsExpired(plan: AssistantPlan, now: number = Date.now()): boolean {
+export function planIsExpired(plan: AssistantAnyPlan, now: number = Date.now()): boolean {
   return planSecondsLeft(plan, now) === 0;
 }
 
@@ -1049,6 +1730,9 @@ export function storeConversation(storage: Storage | null | undefined, labId: st
 }
 
 const APPLY_REFUSALS: Record<string, string> = {
+  busy: 'This plan is already being applied.',
+  confirm_required: 'This plan deletes data. Confirm it a second time to apply it.',
+  plan_changed: 'This request changed since you reviewed it. Review it again.',
   plan_expired: 'This plan expired. Ask again to review a fresh one.',
   plan_stale: 'The server changed since this plan was reviewed.',
   plan_unavailable: 'This plan was already applied or discarded.'
@@ -1065,4 +1749,87 @@ export function describeApplyError(error: unknown): string {
     return message.includes('Check it again') ? message : `${message} Check it again before applying.`;
   }
   return error instanceof Error && error.message ? error.message : 'The plan could not be applied.';
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous mode (#563)
+// ---------------------------------------------------------------------------
+
+/**
+ * Why a plan stayed a card, after "Needs your confirmation: ". The kind of change (removal, wipe, external
+ * network, new lab, console), a check before the automatic apply that failed, or the apply's own refusal.
+ */
+export const AUTONOMY_REASON_TEXT: Record<string, string> = {
+  node_removal: 'removes a node',
+  wipe: 'wipes disks',
+  other_lab: 'creates a new lab',
+  snapshot_failed: 'the configuration snapshot of the node could not be taken, so nothing was typed',
+  not_eligible: 'this kind of change is not applied automatically',
+  tasks_need_review: 'a new task list is never applied automatically',
+  lab_changed: 'the lab changed since Autonomous mode was turned on',
+  grant_expired: 'Autonomous mode has ended',
+  grant_ended: 'Autonomous mode has ended',
+  grant_missing: 'Autonomous mode has ended',
+  grant_stopped: 'you stopped Autonomous mode',
+  autonomy_stopped: 'you stopped Autonomous mode before it was applied',
+  autonomy_disabled: 'an administrator turned Autonomous mode off',
+  account_changed: 'your account changed',
+  role_not_allowed: 'your role may no longer use Autonomous mode',
+  console_disabled: 'console access is off for the assistant',
+  budget_exhausted: 'the change budget was used up',
+  halted: 'automatic changes stopped earlier in this answer',
+  apply_uncertain: 'the change ended without an answer; it may or may not have been made',
+  apply_interrupted: 'a change did not finish normally, so automatic changes stopped',
+  busy: 'the lab was busy, so it was not applied automatically',
+  plan_stale: 'the lab changed before it could be applied'
+};
+
+/** Why a plan stayed a card, in the words the card shows. */
+export function describeAutonomyReason(
+  reason: string | null | undefined,
+  external: { name: string }[] = []
+): string {
+  if (!reason) return '';
+  if (reason === 'external_attach') {
+    const names = external.map((net) => net.name).filter(Boolean).join(', ');
+    return `Needs your confirmation: connects to external network${names ? ` ${names}` : 's'}`;
+  }
+  const text = AUTONOMY_REASON_TEXT[reason];
+  return text ? `Needs your confirmation: ${text}` : 'Needs your confirmation';
+}
+
+/** The server applied this plan without asking (or is applying it): the only time the automatic badges show. */
+export function autoApplied(plan: { applied_by?: string | null; status?: string } | null | undefined): boolean {
+  return !!plan && plan.applied_by === 'autonomy' && (plan.status === 'applied' || plan.status === 'applying');
+}
+
+/** Halt notices of an autonomous answer: the grant may have ended, so the banner reads it again. */
+export function isAutonomyHaltReason(reason: string): boolean {
+  return reason in AUTONOMY_REASON_TEXT && reason !== 'node_removal' && reason !== 'wipe' &&
+    reason !== 'other_lab' && reason !== 'not_eligible' && reason !== 'tasks_need_review';
+}
+
+/** The mm:ss of a countdown from whole seconds (never negative). */
+export function formatMmSs(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+export const AUTONOMY_END_TEXT: Record<string, string> = {
+  expired: 'The time limit was reached.',
+  stopped: 'You stopped it.',
+  exhausted: 'The change budget was used up.',
+  autonomy_disabled: 'An administrator turned Autonomous mode off.',
+  role_not_allowed: 'Your role is no longer allowed to use Autonomous mode.',
+  account_changed: 'Your account changed.',
+  lab_changed: 'The lab changed or is no longer available.',
+  conversation_gone: 'The conversation is gone.',
+  server_restarted: 'The server restarted, so the session was lost.'
+};
+
+/** The words for why a grant ended; a revoked grant names its reason. */
+export function describeAutonomyEnd(grant: Pick<AutonomyGrant, 'state' | 'end_reason'> | null): string {
+  if (!grant) return AUTONOMY_END_TEXT.server_restarted;
+  const key = grant.state === 'revoked' ? grant.end_reason ?? 'revoked' : grant.state;
+  return AUTONOMY_END_TEXT[key] ?? (grant.end_reason ? `Ended: ${grant.end_reason}` : 'It ended.');
 }

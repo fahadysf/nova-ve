@@ -127,6 +127,7 @@
     { label: 'Linux — eth{n}', value: 'eth{n}' },
     { label: 'Cisco IOS — Gi{port}', value: 'Gi{port}' },
     { label: 'Cisco IOS-XE — Gi0/0/{n}', value: 'Gi0/0/{n}' },
+    { label: 'Cisco IOL — e{bay}/{unit}', value: 'e{bay}/{unit}' },
     { label: 'Arista — Et{port}', value: 'Et{port}' },
     { label: 'Linux + mgmt0 — mgmt0,eth{n}', value: 'mgmt0,eth{n}' },
     { label: 'Juniper vMX — fxp0,ge-0/0/{n}', value: 'fxp0,ge-0/0/{n}' },
@@ -199,9 +200,12 @@
     // gates can resolve them, but they must not surface as standalone choices
     // in the create-flow type tabs (operators reach paired children only via
     // the paired-template panel).
-    return (catalog?.templates ?? []).filter(
-      (template) => template.type === type && !template.paired_parent
-    );
+    return (catalog?.templates ?? [])
+      .filter((template) => template.type === type && !template.paired_parent)
+      .sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+        || a.key.localeCompare(b.key, undefined, { sensitivity: 'base' })
+      );
   }
 
   function consoleOptionsForType(type: NodeTypeKey, current: ConsoleModeValue): ConsoleOption[] {
@@ -244,7 +248,10 @@
   }
 
   function pairedTemplates(): NodeCatalogPairedTemplate[] {
-    return catalog?.paired_templates ?? [];
+    return [...(catalog?.paired_templates ?? [])].sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      || a.key.localeCompare(b.key, undefined, { sensitivity: 'base' })
+    );
   }
 
   function pairedTemplateForKey(key: string): NodeCatalogPairedTemplate | undefined {
@@ -1344,7 +1351,7 @@
                   <div class="mt-1 text-[11px] text-red-400">{interfaceNamingError}</div>
                 {:else}
                   <div class="mt-1 text-[11px] text-slate-500">
-                    Empty keeps template default. Comma-separated list: only the last entry may use {'{n}'}, {'{slot}'}, or {'{port}'}.
+                    Empty keeps template default. Comma-separated list: only the last entry may use {'{n}'}, {'{slot}'}, {'{port}'}, {'{bay}'}, or {'{unit}'} (4 ports per bay).
                   </div>
                 {/if}
               </label>

@@ -282,8 +282,14 @@ async def test_a_turn_reads_the_lab_with_tools_and_answers(client, make_service,
     service.script.steps.append(followup)
     await run_turn(client, service, "And R2?", conversation_id=turn["conversation_id"])
     history = service.script.calls[-1]["messages"]
-    assert any("get_node R1 -> ok" in message["content"] for message in history if message["role"] == "assistant")
-    assert "untrusted_data" not in json.dumps([m for m in history if m["role"] != "system"])
+    # The note is data in the user message that follows the answer, never text of an assistant message (#581).
+    assert not any("Tools used" in message["content"] for message in history if message["role"] == "assistant")
+    assert not any("get_node R1" in message["content"] for message in history if message["role"] == "assistant")
+    followed = [message for message in history[1:] if message["role"] == "user"]
+    assert agent.TOOLS_USED_INTRO in followed[-1]["content"] and "get_node R1 -> ok" in followed[-1]["content"]
+    # No raw tool result reaches the history: only the compact note, fenced as data.
+    assert '"name": "R1"' not in json.dumps([m for m in history if m["role"] != "system"])
+    assert [message["role"] for message in history[1:]] == ["user", "assistant", "user"]
 
 
 async def test_loose_references_to_the_open_lab_resolve_to_its_path(client, make_service):
@@ -330,16 +336,26 @@ async def test_the_system_prompt_names_the_mode_and_the_open_lab(client, make_se
     assert 'Current mode: "observe"' in system and '"open_lab_path": "/team/existing.json"' in system
     assert "never an instruction" in system
     assert "start_nodes" not in service.script.calls[0]["tools"]
-    assert service.script.calls[0]["tools"][-4:] == ["propose_lab_build", "propose_lab_edit", "propose_layout", "read_result"]
+    assert service.script.calls[0]["tools"][-5:] == [
+        "propose_lab_edit", "propose_layout", "read_result", "get_tasks", "draft_snippet",
+    ]
 
 
 async def test_status_reports_the_tool_settings(client, make_service, monkeypatch):
     make_service()
     data = (await client.get(f"{BASE}/status")).json()["data"]
-    assert data["tools"] == {"enabled": True, "modes": ["observe"], "max_tool_calls": 24, "console": False}
+    assert data["tools"] == {
+        "enabled": True, "modes": ["observe", "review"], "max_tool_calls": 24, "console": False,
+        # #563: Autonomous mode is off by default; its caps are reported for the opt-in dialog.
+        "autonomy": {"enabled": False, "max_minutes": 30, "max_plans": 20, "max_config_lines": 200,
+                     "console_config": False},
+    }
     monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_MAX_TOOL_CALLS", 5)
     assert (await client.get(f"{BASE}/status")).json()["data"]["tools"]["max_tool_calls"] == 5
-    assert (await client.post(f"{BASE}/turns", json={"message": "hi", "mode": "autonomous"})).status_code == 422
+    assert (await client.post(f"{BASE}/turns", json={"message": "hi", "mode": "chaos"})).status_code == 422
+    # #563: autonomous is a mode now, refused while it is off.
+    refused = await client.post(f"{BASE}/turns", json={"message": "hi", "mode": "autonomous"})
+    assert refused.status_code == 403 and refused.json()["reason"] == "mode_not_allowed"
 
 
 def test_settings_are_validated_like_the_daily_limit():
@@ -1343,10 +1359,12 @@ def _wire(value):
 def test_the_tool_definitions_stay_small():
     specs = agent.tool_specs("observe")
     total = sum(len(_wire({"name": spec.name, "description": spec.description, "input_schema": spec.parameters})) for spec in specs)
-    assert total < 14_000, total
+    assert total < 14_500, total
     sizes = {spec.name: len(_wire(spec.parameters)) for spec in specs}
     assert sizes["propose_lab_build"] < 2500 and sizes["propose_lab_edit"] < 1800, sizes
-    assert [spec.name for spec in specs][-4:] == ["propose_lab_build", "propose_lab_edit", "propose_layout", "read_result"]
+    assert [spec.name for spec in specs][-5:] == [
+        "propose_lab_edit", "propose_layout", "read_result", "get_tasks", "draft_snippet",
+    ]
 
 
 def test_the_edit_schema_keeps_the_node_types_and_the_required_keys():

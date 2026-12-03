@@ -341,6 +341,17 @@ def test_catalog_lists_only_placeable_templates_with_images():
     assert len(json.dumps(model.bounded_catalog_context(many, limit=3000))) <= 3000
 
 
+def test_catalog_names_a_console_profile_only_when_the_template_has_one():
+    snapshot = {"templates": [
+        {"key": "vyos", "type": "qemu", "name": "VyOS", "console_profile": "vyos", "defaults": {}, "images": [{"image": "a"}]},
+        {"key": "plain", "type": "qemu", "name": "Plain", "console_profile": None, "defaults": {}, "images": [{"image": "b"}]},
+        {"key": "old", "type": "qemu", "name": "Old", "defaults": {}, "images": [{"image": "c"}]},
+    ]}
+    entries = {entry["template"]: entry for entry in model.bounded_catalog_context(snapshot)}
+    assert entries["vyos"]["console_profile"] == "vyos"
+    assert "console_profile" not in entries["plain"] and "console_profile" not in entries["old"]
+
+
 def test_messages_put_untrusted_data_in_one_declared_block_and_bound_history():
     history = [{"role": "user" if index % 2 else "assistant", "content": f"m{index}" * 1000} for index in range(30)]
     messages = model.build_messages(

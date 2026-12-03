@@ -29,10 +29,11 @@ flows:
   # `set terminal ...` runs only here; ad hoc, `set` is a blocked word.
   paging_off: [set terminal length 0]
   paging_restore: [set terminal length 24]
-  config_enter: [configure]
+  config_enter: [{send: configure, expect: config}]
   config_exit: [exit]
-  # From configuration mode: apply, then write the boot configuration.
-  save: [commit, save]
+  # From the operational prompt: write the committed configuration to the
+  # boot configuration, then leave configuration mode again.
+  save: [{send: configure, expect: config}, {send: save, expect: config}, exit]
   export: [show configuration commands]
 verbs:
   read_only:
@@ -85,6 +86,121 @@ redact:
   # the prompt and the first word, redact the rest. Anchored and
   # possessive, so it costs one linear pass per line.
   - '^([ \t]*+[A-Za-z0-9._-]++@[A-Za-z0-9._-]++#[ \t]*+\S++[ \t]++)\S.*$'
+# Configuration lines (#562), each matched whole after normalising. Lines
+# run in vbash, so characters it would expand or interpret are refused, and a
+# quoted value may only end the line, quoted once.
+config:
+  allow:
+    # Path words never start with `-` (no shell options).
+    - '^set( (?!-)[^ "'']++){1,120}( "[^"]*+"| ''[^'']*+'')?$'
+    # A delete names at least two path words: never a whole top-level tree.
+    - '^delete( (?!-)[^ "'']++){2,120}( "[^"]*+"| ''[^'']*+'')?$'
+    - '^comment( (?!-)[^ "'']++){1,120}( "[^"]*+"| ''[^'']*+'')$'
+  # Configuration mode expands every path word to the keyword it abbreviates
+  # (`set sys login us x auth ...` is `set system login user x
+  # authentication ...`), so each word of a denied path below matches any
+  # prefix of its keyword; `*` stands for a value (an interface, user, group
+  # or test name). Paths are anchored at the start of the line, so a value
+  # elsewhere (a description, a route-map named `transit`) never matches. A
+  # line is checked as the shell hands it over and again with its quotes
+  # removed, so a quoted chunk cannot complete a denied path. Only `set`,
+  # `delete` and `comment` lines run at all (allow above, written in full);
+  # `edit`, `run`, `load`, `merge`, `copy`, `rename`, `rollback`,
+  # `commit-confirm`, `save` and every abbreviated verb are refused.
+  deny_paths:
+    # The installed images and the serial console this run uses.
+    - set|delete system image|console
+    # Programs run as root: scheduled tasks, event handlers, containers,
+    # VRRP transition and health-check scripts, virtual-server health-check
+    # scripts, WAN load-balancing test scripts and hooks, OpenVPN options (`--up`,
+    # `--script-security`), PPPoE, IPoE, L2TP, SSTP and PPTP server scripts, SNMP script
+    # extensions, kernel parameters (`kernel.modprobe`), DDoS-protection
+    # alert scripts and a Salt minion taking orders from a master.
+    - set|delete system task-scheduler
+    - set|delete service event-handler
+    - set|delete container
+    - set high-availability vrrp group|sync-group * transition-script
+    - set high-availability vrrp group|sync-group * health-check script
+    - set high-availability virtual-server * real-server * health-check script
+    - set load-balancing wan hook
+    - set load-balancing wan interface-health * test * test-script
+    - set interfaces openvpn * openvpn-option
+    - set service pppoe-server|ipoe-server|l2tp-server|sstp-server|pptp-server extended-scripts
+    - set service snmp script-extensions
+    - set system sysctl
+    - set service ids ddos-protection alert-script
+    - set service salt-minion
+    # Sign-in changes that can lock the console out or demote its user:
+    # anything under `delete system login`, any user's authentication (a
+    # password or hash the console sign-in does not hold, a one-time
+    # password; a new user cannot be told from an existing one), disabling a
+    # user, its operator group or level, and RADIUS or TACACS+ sign-in, which
+    # an unreachable or wrong server locks out.
+    - delete system login
+    - set system login user * authentication|disable|operator-group|level
+    - set system login radius|tacacs
+    # Leaving the lab: a console server takes over serial ports; the HTTPS
+    # API takes configuration from anyone holding its key; a TFTP server
+    # serves files off the device; config-sync pushes configuration to
+    # another router; the commit archive copies it to a remote location.
+    - set service console-server|tftp-server|config-sync
+    - set service https api
+    - set system config-management commit-archive
+  deny:
+    # Any other script setting written in full: a `-script` or `-scripts`
+    # keyword followed (within two words) by a program path. A name or a
+    # description ending in `-script` is a value and is not followed by one.
+    - '^set( [^ ]++){1,60} [a-z-]+-scripts?( [^ /]++){0,2} /.*$'
+    # Copies off the device: any URL.
+    - '^.*://.*$'
+    # A word starting with `#` starts a shell comment that cuts the line.
+    - '^[^#]* #.*$'
+  forbidden_chars: '[$`\\;&|<>!*?~{}()\[\]]'
+  # Before configuration: the shell must be on a serial console, not on a
+  # pseudo-terminal of an SSH or telnet session opened to another device.
+  session_check: {send: tty, pass: '^/dev/(ttyS[0-9]+|console)[ \t]*$'}
+  commit: [{send: commit, expect: config}]
+  # Leave configuration mode without keeping uncommitted changes.
+  discard: [exit discard]
+  # VyOS ends a failed set, delete or commit with `<Verb> failed`; a failed
+  # commit names each failing node as `[[path]] failed`. These replace the
+  # profile's errors for configuration steps.
+  errors:
+    - '(?m)^[ \t]*(Invalid|Incomplete|Ambiguous) command.*$'
+    - '(?m)^[ \t]*(Set|Delete|Comment|Commit|Save) failed[ \t]*$'
+    - '(?m)^[ \t]*Configuration path: \[[^\]\n]*\] is not valid[ \t]*$'
+    - '(?m)^[ \t]*\[\[[^\]\n]*\]\] failed[ \t]*$'
+  max_lines: 50
+  max_line_chars: 240
+# Snapshots (#563): what Autonomous mode keeps of a node before its first
+# change. The export is redacted (above) and kept in server memory only; the
+# full configuration stays on the device, in the checkpoint file under
+# /config. The server names that file (nova-<12 hex>.cfg); `{{snapshot}}` is
+# that name and the only placeholder. `save` writes it readable by root only,
+# so the checkpoint makes it readable to the configuration group (`load` as
+# the console user needs that). A restore loads the file and commits it;
+# "No configuration changes to commit" is a success.
+snapshot:
+  export: [show configuration commands]
+  # The device rejecting the command, in the first lines of its answer only.
+  export_errors:
+    - '^[ \t]*(Invalid|Incomplete|Ambiguous) command.*$'
+  max_chars: 200000
+  checkpoint:
+    - {send: configure, expect: config}
+    - {send: 'save /config/{{snapshot}}', expect: config}
+    - {send: exit, expect: ready}
+    - {send: 'sudo -n chmod 0640 /config/{{snapshot}}', expect: ready}
+  checkpoint_errors:
+    - '^[ \t]*(sudo|chmod): .*$'
+    - '^.*(Permission denied|No such file).*$'
+  restore:
+    - {send: configure, expect: config}
+    - {send: 'load /config/{{snapshot}}', expect: config}
+    - {send: commit, expect: config}
+    - {send: exit, expect: ready}
+  restore_errors:
+    - '^.*(Load failed|Commit failed|PermissionError|Permission denied|No such file|does not exist).*$'
 limits: {step_timeout: 60, run_timeout: 150, max_output_bytes: 262144, per_command_chars: 20000}
 # The documented credentials of VyOS images.
 defaults: {username: vyos, password: vyos}

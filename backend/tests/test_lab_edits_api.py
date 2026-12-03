@@ -27,7 +27,7 @@ from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import cluster_service
 from app.services.host_net import HostNetInstanceIdMissing
 from app.services.lab_edits import RECEIPT_LIMIT, LabEditBatch, request_digest
-from app.services.lab_service import LabService
+from app.services.lab_service import LabService, allocate_node_id
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.shared_network_service import SHARED_NETWORK_PREFIX
 from app.services.ws_hub import ws_hub
@@ -226,6 +226,7 @@ async def test_apply_commits_renames_layout_and_additions_as_one_revision(client
         "moved": {"nodes": [1], "networks": [1]},
         "viewport": {"x": 0.0, "y": 0.0, "zoom": 1.5}, "defaults": {"link_style": "bezier"},
         "annotations": {"added": [], "updated": [], "removed": []},
+        "changed": [], "interfaces_changed": [], "restart_required": [],
     }
     assert data["resources"] == {"cpu": 2, "ram_mb": 256}
     assert data["lab_resources"] == {"cpu": 4, "ram_mb": 768}
@@ -1243,3 +1244,15 @@ async def test_a_token_removes_links_but_not_nodes_or_networks(client, lab_root,
     else:
         response = await client.post(EDIT, params={"mode": "apply"}, json=removal(**sections))
         assert response.status_code == 201, response.text
+
+
+async def test_edit_batch_removal_of_a_node_records_the_high_water_mark_599(client, lab_root, trail, bridges):
+    write_lab(lab_root)  # nodes 1 and 2, no meta.last_node_id (legacy)
+    assert "last_node_id" not in saved(lab_root)["meta"]
+    body = removal(links=[LINK_2], nodes=[{"node_id": 2, "name": "R2"}])
+    response = await client.post(EDIT, params={"mode": "apply"}, json=body)
+    assert response.status_code == 201, response.text
+    document = saved(lab_root)
+    assert "2" not in document["nodes"]
+    assert document["meta"]["last_node_id"] == 2
+    assert allocate_node_id(document) == 3

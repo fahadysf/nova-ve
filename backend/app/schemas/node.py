@@ -1,12 +1,17 @@
-from typing import Any, Dict, Optional, Literal, List
+from typing import Annotated, Any, Dict, Optional, Literal, List
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
 from app.schemas.port import PortPosition
 
 
 ConsoleMode = Literal["telnet", "vnc", "rdp"]
+
+# A blank scheme means no scheme: the template's naming applies.
+InterfaceNamingScheme = Annotated[
+    Optional[str], BeforeValidator(lambda value: (value.strip() or None) if isinstance(value, str) else value)
+]
 
 SUPPORTED_CONSOLE_MODES_BY_TYPE: dict[str, set[str]] = {
     "qemu": {"telnet", "vnc"},
@@ -118,7 +123,7 @@ class NodeBase(BaseModel):
     computed_sat: int = 0
     interfaces: List[NodeInterface] = Field(default_factory=list)
     extras: Dict[str, Any] = Field(default_factory=dict)
-    interface_naming_scheme: Optional[str] = None
+    interface_naming_scheme: InterfaceNamingScheme = None
     # US-301: pinned QEMU machine type. ``None`` means "inherit from
     # ``template.capabilities.machine``"; pre-Wave-7 nodes are stamped
     # with ``'pc'`` by ``scripts/migrate_runtime_network.py`` so the q35
@@ -162,7 +167,7 @@ class NodeCreate(BaseModel):
     # #436: omitted keeps the node on the controller's host, explicit null
     # places it automatically, a host id pins it.
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
-    interface_naming_scheme: Optional[str] = None
+    interface_naming_scheme: InterfaceNamingScheme = None
 
     @model_validator(mode='after')
     def _check_iface_naming_scheme(self):
@@ -252,7 +257,7 @@ class NodeBatchCreate(BaseModel):
     # #436: omitted keeps the node on the controller's host, explicit null
     # places it automatically, a host id pins it.
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
-    interface_naming_scheme: Optional[str] = None
+    interface_naming_scheme: InterfaceNamingScheme = None
 
     @model_validator(mode='after')
     def _check_iface_naming_scheme(self):
@@ -285,4 +290,4 @@ class NodeUpdate(BaseModel):
     config: Optional[str] = None
     extras: Optional[Dict[str, Any]] = None
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
-    interface_naming_scheme: Optional[str] = None
+    interface_naming_scheme: InterfaceNamingScheme = None

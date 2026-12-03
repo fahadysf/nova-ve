@@ -417,3 +417,101 @@ def test_provider_preset_inference():
     assert lab_assistant_providers.infer_provider_id("https://api.llama.com/compat/v1") == "meta"
     assert lab_assistant_providers.infer_provider_id("http://127.0.0.1:11434/v1") == "ollama"
     assert lab_assistant_providers.infer_provider_id("https://llm.internal.example/v1") == "custom"
+
+
+@pytest.mark.asyncio
+async def test_review_roles_are_validated_and_round_trip(admin_client, monkeypatch):
+    """#562: the roles that may use review mode are a runtime-editable Lab Automation setting."""
+    monkeypatch.setattr("app.routers.system.audit_service.record", AsyncMock())
+    settings = (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert settings["assistant_review_roles"] == ["admin", "editor", "user"]
+
+    resp = await admin_client.put(
+        "/api/system/settings/lab-automation", json={"assistant_review_roles": ["Admin", "editor", "admin"]},
+    )
+    assert resp.status_code == 200, resp.text
+    settings = (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert settings["assistant_review_roles"] == ["admin", "editor"]
+    assert get_settings().LAB_ASSISTANT_REVIEW_ROLES == ["admin", "editor"]
+
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_review_roles": ["root"]})
+    assert resp.status_code == 422 and "review mode role" in resp.json()["message"]
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_review_roles": "admin"})
+    assert resp.status_code == 422
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_review_roles": []})
+    assert resp.status_code == 200
+    assert get_settings().LAB_ASSISTANT_REVIEW_ROLES == []
+    assert (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]["assistant_review_roles"] == []
+
+
+@pytest.mark.asyncio
+async def test_autonomous_settings_are_validated_and_round_trip(admin_client, monkeypatch):
+    """#563: Autonomous mode is off by default, for administrators only, with caps held to their ranges."""
+    monkeypatch.setattr("app.routers.system.audit_service.record", AsyncMock())
+    settings = (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert settings["assistant_autonomous_enabled"] is False
+    assert settings["assistant_autonomous_roles"] == ["admin"]
+    assert settings["assistant_autonomous_max_minutes"] == 30
+    assert settings["assistant_autonomous_max_plans"] == 20
+    assert settings["assistant_autonomous_max_config_lines"] == 200
+
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={
+        "assistant_autonomous_enabled": True, "assistant_autonomous_roles": ["Editor", "admin", "editor"],
+        "assistant_autonomous_max_minutes": 60, "assistant_autonomous_max_plans": 50,
+        "assistant_autonomous_max_config_lines": 0,
+    })
+    assert resp.status_code == 200, resp.text
+    current = get_settings()
+    assert current.LAB_ASSISTANT_AUTONOMOUS_ENABLED is True
+    assert current.LAB_ASSISTANT_AUTONOMOUS_ROLES == ["editor", "admin"]
+    assert (current.LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES, current.LAB_ASSISTANT_AUTONOMOUS_MAX_PLANS,
+            current.LAB_ASSISTANT_AUTONOMOUS_MAX_CONFIG_LINES) == (60, 50, 0)
+    settings = (await admin_client.get("/api/system/settings")).json()["data"]["lab_automation"]
+    assert settings["assistant_autonomous_roles"] == ["editor", "admin"]
+
+    for field, value in (
+        ("assistant_autonomous_max_minutes", 61), ("assistant_autonomous_max_minutes", 4),
+        ("assistant_autonomous_max_plans", 0), ("assistant_autonomous_max_plans", 51),
+        ("assistant_autonomous_max_config_lines", -1), ("assistant_autonomous_max_config_lines", 1001),
+        ("assistant_autonomous_roles", ["root"]), ("assistant_autonomous_roles", "admin"),
+    ):
+        resp = await admin_client.put("/api/system/settings/lab-automation", json={field: value})
+        assert resp.status_code == 422, (field, value, resp.text)
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_autonomous_roles": ["x"]})
+    assert "autonomous mode role" in resp.json()["message"]
+    assert get_settings().LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES == 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["assistant_autonomous_enabled", "assistant_enabled", "assistant_tools_enabled"])
+async def test_turning_autonomous_mode_off_ends_live_sessions_at_once(admin_client, monkeypatch, field):
+    """#563: a switch turned off ends every live Autonomous session now, like Stop, not at its next change."""
+    from app.services import lab_assistant as service_module
+    from app.services import lab_assistant_autonomy as autonomy
+
+    record = AsyncMock()
+    monkeypatch.setattr("app.routers.system.audit_service.record", record)
+    service = LabAssistantService()
+    monkeypatch.setattr(service_module, "lab_assistant", service)
+    on = {"assistant_enabled": True, "assistant_tools_enabled": True, "assistant_autonomous_enabled": True}
+    assert (await admin_client.put("/api/system/settings/lab-automation", json=on)).status_code == 200
+
+    def live(name):
+        grant = autonomy.AutonomyGrant(
+            id=name * 32, user="alice", conversation_id="c" * 32, lab_path="team/x.json", lab_id="l",
+            created_at=service_module._now(), expires_at=service_module._now() + 600, duration_s=600, max_plans=5,
+            max_config_lines=0,
+        )
+        service._grants[grant.id] = grant
+        return grant
+
+    kept = live("a")
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={"assistant_max_tool_calls": 10})
+    assert resp.status_code == 200 and kept.live
+
+    resp = await admin_client.put("/api/system/settings/lab-automation", json={field: False})
+    assert resp.status_code == 200
+    assert (kept.state, kept.end_reason) == ("revoked", "autonomy_disabled")
+    await service.settle()
+    ended = [entry for entry in record.await_args_list if entry.args[0] == "assistant.autonomy.end"]
+    assert len(ended) == 1 and ended[0].kwargs["detail"]["end_reason"] == "autonomy_disabled"

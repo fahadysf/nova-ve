@@ -123,7 +123,12 @@
   function groupByType(list: LibraryTemplate[]): { type: string; items: LibraryTemplate[] }[] {
     return TYPE_OPTIONS.map((type) => ({
       type,
-      items: list.filter((template) => template.type === type)
+      items: list
+        .filter((template) => template.type === type)
+        .sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+          || a.key.localeCompare(b.key, undefined, { sensitivity: 'base' })
+        )
     })).filter((group) => group.items.length > 0);
   }
 

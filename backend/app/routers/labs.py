@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -49,6 +49,8 @@ from app.schemas.user import UserRead
 from app.services.async_utils import notify_after_mutation, run_mutation, wait_for_mutation
 from app.services.guacamole_db_service import GuacamoleDatabaseError, GuacamoleDatabaseService
 from app.services.console_recording import (
+    ASSISTANT_FOLDER,
+    lab_recordings_sidecar,
     attachment_problem,
     get_console_recorder,
     lab_recordings_dir,
@@ -60,7 +62,15 @@ from app.services.html5_service import Html5SessionError, Html5SessionService, t
 from app.services.lab_annotations import read_annotations
 from app.services.lab_paths import find_runtime_lab_path, publish_runtime_event
 from app.services.mac_address import is_unicast_mac
+from app.services.node_settings import (
+    NODE_FIELDS_EDITABLE_WHILE_RUNNING,
+    NODE_FIELDS_EDITABLE_WHILE_STOPPED,
+    NodeSettingsRefusal,
+    check_node_settings,
+    planned_mac_collision,
+)
 from app.services.lab_service import (
+    keep_ids_retired,
     HIGH_WATER_FIELDS,
     LEGACY_SCHEMA_ERROR,
     LabIdExhaustedError,
@@ -85,6 +95,7 @@ from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import StartView, cluster_service
 from app.services.resource_quota import ResourceQuotaError, resource_quota_service
 from app.services.template_service import (
+    DEFAULT_PORTS_PER_BAY,
     DYNAMIPS_ETHERNET_ONLY,
     TemplateError,
     TemplateService,
@@ -133,9 +144,6 @@ def _id_exhausted_response(exc: LabIdExhaustedError) -> JSONResponse:
     return _json_error(exc.code, {"code": exc.code, "status": "fail", "message": exc.message})
 
 
-NODE_FIELDS_EDITABLE_WHILE_RUNNING = {"name", "icon", "left", "top", "interface_naming_scheme"}
-NODE_FIELDS_EDITABLE_WHILE_STOPPED = {"image", "cpu", "ram", "ethernet", "console", "second_console", "delay", "extras", "placement_host_id"}
-NODE_FIELDS_MUTABLE = NODE_FIELDS_EDITABLE_WHILE_RUNNING | NODE_FIELDS_EDITABLE_WHILE_STOPPED | {"config"}
 NODE_CREATE_FIELDS = [
     "template",
     "image",
@@ -370,10 +378,12 @@ def _default_interfaces(
     template_naming = template_interface_naming or {}
     explicit_names = template_naming.get("explicit")
     for index in range(ethernet_count):
-        if interface_naming_scheme is not None:
+        if interface_naming_scheme and interface_naming_scheme.strip():
             name = render_interface_name(interface_naming_scheme, index)
         elif "format" in template_naming:
-            name = render_interface_name(template_naming["format"], index)
+            name = render_interface_name(
+                template_naming["format"], index, template_naming.get("ports_per_bay", DEFAULT_PORTS_PER_BAY)
+            )
         elif (
             isinstance(explicit_names, list)
             and index < len(explicit_names)
@@ -392,9 +402,32 @@ def _default_interfaces(
     return interfaces
 
 
-def _resize_interfaces(existing: list[dict], node_type: str, ethernet_count: int) -> list[dict]:
-    resized = _default_interfaces(node_type, ethernet_count)
-    for index, interface in enumerate(existing[:ethernet_count]):
+def _resize_interfaces(
+    existing: list[dict],
+    node_type: str,
+    ethernet_count: int,
+    interface_naming_scheme: str | None = None,
+    template_interface_naming: dict | None = None,
+) -> list[dict]:
+    """Resize a node's interface list, keeping the stored names and links.
+
+    Added interfaces are named like new ones (node scheme, then template
+    naming). A node whose kept interfaces are all the neutral ``eth{n}`` names,
+    while its naming would name them differently, predates that naming; its
+    added interfaces stay ``eth{n}``, so the node keeps one scheme.
+    """
+    kept = existing[:ethernet_count]
+    resized = _default_interfaces(
+        node_type, ethernet_count, interface_naming_scheme, template_interface_naming
+    )
+    neutral = [f"eth{index}" for index in range(len(kept))]
+    if (
+        kept
+        and [interface.get("name") for interface in kept] == neutral
+        and [interface["name"] for interface in resized[: len(kept)]] != neutral
+    ):
+        resized = _default_interfaces(node_type, ethernet_count)
+    for index, interface in enumerate(kept):
         resized[index]["name"] = interface.get("name", resized[index]["name"])
         resized[index]["network_id"] = interface.get("network_id", 0)
         if "planned_mac" in interface:
@@ -402,6 +435,25 @@ def _resize_interfaces(existing: list[dict], node_type: str, ethernet_count: int
         if "port_position" in interface:
             resized[index]["port_position"] = interface.get("port_position")
     return resized
+
+
+def _resize_node_interfaces(node: dict) -> list[dict]:
+    """:func:`_resize_interfaces` for a stored node, named by its own template."""
+    existing = node.get("interfaces") or []
+    count = int(node.get("ethernet", 0))
+    template_naming: dict = {}
+    if count > len(existing):  # only added interfaces need the template
+        try:
+            template_naming = TemplateService().interface_naming(node.get("type", "qemu"), node.get("template"))
+        except TemplateError:
+            pass  # the template was deleted; added interfaces are named eth{n}
+    return _resize_interfaces(
+        existing,
+        node.get("type", "qemu"),
+        count,
+        node.get("interface_naming_scheme"),
+        template_naming,
+    )
 
 
 def _first_mac_for_node(lab_id: str, node_id: int) -> str:
@@ -476,66 +528,11 @@ def _node_is_running(lab_data: dict, node_id: int) -> bool:
 
 
 def _validate_node_update_request(node: dict, request: NodeUpdate, node_running: bool) -> str | None:
-    payload = request.model_dump(exclude_unset=True)
-    requested_fields = set(payload.keys())
-    invalid_fields = requested_fields - NODE_FIELDS_MUTABLE
-    if invalid_fields:
-        invalid_list = ", ".join(sorted(invalid_fields))
-        return f"Unsupported node field update: {invalid_list}."
-
-    # Treat a field as actually being changed only when the incoming value
-    # differs from the stored value. The edit modal always re-submits the full
-    # field set (so unchanged fields ride along on every save), and we must
-    # not refuse a rename of a running node just because the payload echoes
-    # back the same cpu/ram/ethernet/image/...
-    def _changed(field: str) -> bool:
-        return payload.get(field) != node.get(field)
-
-    if node_running:
-        blocked_fields = sorted(
-            field
-            for field in requested_fields
-            if field in NODE_FIELDS_EDITABLE_WHILE_STOPPED and _changed(field)
-        )
-        if blocked_fields:
-            blocked_list = ", ".join(blocked_fields)
-            return f"Stop the node before changing: {blocked_list}."
-
-    if "console" in requested_fields and _changed("console"):
-        try:
-            validate_console_mode_for_type(
-                str(node.get("type", "qemu")),
-                str(payload.get("console", "")),
-            )
-        except ValueError as exc:
-            return str(exc)
-
-    # The secondary must stay valid against the primary the node will end up
-    # with: the incoming value when both change together, the stored one when
-    # only the secondary changes.
-    if "second_console" in requested_fields and _changed("second_console"):
-        effective_primary = str(
-            payload.get("console") if "console" in requested_fields else node.get("console", "telnet")
-        )
-        try:
-            validate_second_console_mode_for_type(
-                str(node.get("type", "qemu")),
-                effective_primary,
-                payload.get("second_console"),
-            )
-        except ValueError as exc:
-            return str(exc)
-
-    if "image" in requested_fields and _changed("image"):
-        try:
-            TemplateService().validate_node_request(
-                str(node.get("type", "qemu")),
-                str(node.get("template", "")),
-                str(request.image or ""),
-            )
-        except TemplateError as exc:
-            return str(exc)
-
+    # The rules live in ``node_settings`` so an authored edit batch applies the same ones.
+    try:
+        check_node_settings(node, request.model_dump(exclude_unset=True), node_running=node_running)
+    except NodeSettingsRefusal as exc:
+        return str(exc)
     return None
 
 
@@ -2129,11 +2126,7 @@ async def update_node(
                 node[field] = value
 
         if node.get("type") != "dynamips" or "ethernet" in updates:
-            node["interfaces"] = _resize_interfaces(
-                node.get("interfaces", []),
-                node.get("type", "qemu"),
-                int(node.get("ethernet", 0)),
-            )
+            node["interfaces"] = _resize_node_interfaces(node)
         _apply_first_mac_edit(before, node)
         lab.save()
 
@@ -2182,12 +2175,41 @@ async def _remove_runtime(data: dict, node_id: int, db: AsyncSession) -> dict | 
     return None
 
 
-@router.delete("/{lab_path:path}/nodes/{node_id}", dependencies=[LAB_ACCESS])
+def _stale_revision_response(current: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=412,
+        content={
+            "code": 412,
+            "status": "fail",
+            "reason": "stale_revision",
+            "message": "Lab changed elsewhere; reload and re-apply (stale revision).",
+            "revision": current,
+        },
+    )
+
+
+def _stale_if_match(if_match: str | None, data: dict) -> JSONResponse | None:
+    """The 412 for an ``If-Match`` that is not the lab's revision; absent means no precondition."""
+    if if_match is None:
+        return None
+    current = _lab_revision(data)
+    return _stale_revision_response(current) if if_match.strip().strip('"') != str(current) else None
+
+
+@router.delete(
+    "/{lab_path:path}/nodes/{node_id}", dependencies=[LAB_ACCESS],
+    description=(
+        "Remove a node and its links. An optional `If-Match` header carrying the lab's revision is "
+        "checked before anything is torn down and again under the lab lock; a different revision "
+        "answers `412` with reason `stale_revision` and the current revision, removing nothing."
+    ),
+)
 async def delete_node(
     lab_path: str,
     node_id: int,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    if_match: Annotated[str | None, Header()] = None,
 ):
     try:
         scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
@@ -2215,6 +2237,10 @@ async def delete_node(
             "message": "Node does not exist.",
         }
 
+    # Before the host is touched: a stale caller must not cost a running node its disks.
+    if (stale := _stale_if_match(if_match, data)) is not None:
+        return stale
+
     # #297: describe the node before it leaves the lab.
     audit_context = audit_service.node_context(data, node_id, scoped_path)
 
@@ -2236,6 +2262,9 @@ async def delete_node(
                 if error is not None:
                     return error
                 data = lab.data
+                # The host teardown above ran outside the lock, so an edit may have landed since the first check.
+                if (stale := _stale_if_match(if_match, data)) is not None:
+                    return stale
                 # Deleted meanwhile, or the id now belongs to a node created since.
                 current = data.get("nodes", {}).get(str(node_id))
                 if not isinstance(current, dict) or _node_identity(current) != _node_identity(nodes[str(node_id)]):
@@ -2244,6 +2273,8 @@ async def delete_node(
                         "status": "fail",
                         "message": "Node does not exist.",
                     }
+                # #599: record the ids in use, the deleted one included, before it is freed.
+                keep_ids_retired(data)
                 data["nodes"].pop(str(node_id))
                 data["topology"] = [
                     link
@@ -3619,24 +3650,14 @@ async def patch_node_interface(
         if "planned_mac" in body and new_mac:
             mac_lower = str(new_mac).strip().lower()
             network_id = _interface_network_id(data, node_id, interface_index) or 0
-            try:
-                from app.services.mac_registry import mac_registry  # type: ignore
-            except ImportError:
-                mac_registry = None  # type: ignore
-            if mac_registry is not None and network_id:
-                conflict = mac_registry.check_collision(
-                    network_id,
-                    mac_lower,
-                    owner_key=(normalized, int(node_id), int(interface_index)),
-                )
-                if conflict is not None:
-                    suggested = mac_registry.suggest_mac(network_id, base_mac=mac_lower)
-                    return {
-                        "code": 409,
-                        "status": "fail",
-                        "message": "mac collision",
-                        "suggested_mac": suggested,
-                    }
+            suggested = planned_mac_collision(normalized, node_id, interface_index, network_id, mac_lower)
+            if suggested is not None:
+                return {
+                    "code": 409,
+                    "status": "fail",
+                    "message": "mac collision",
+                    "suggested_mac": suggested,
+                }
             iface["planned_mac"] = mac_lower
         elif "planned_mac" in body and new_mac is None:
             iface["planned_mac"] = None
@@ -4284,15 +4305,18 @@ async def move_lab(
             lab_id = recording_lab_id(source, data if isinstance(data, dict) else {})
             source_recordings = lab_recordings_dir(source, lab_id)
             target_recordings = lab_recordings_dir(target, lab_id)
+            # The assistant's per-lab stores (#564: practice faults and task progress) move with the lab.
+            source_assistant = lab_recordings_sidecar(source) / ASSISTANT_FOLDER
+            target_assistant = lab_recordings_sidecar(target) / ASSISTANT_FOLDER
         except ValueError as e:
             return {"code": 400, "status": "fail", "message": str(e)}
-        if target.exists() or target_recordings.exists():
+        if target.exists() or target_recordings.exists() or (source_assistant.exists() and target_assistant.exists()):
             return {
                 "code": 409,
                 "status": "fail",
                 "message": "A lab or recordings folder already exists at the destination (60039).",
             }
-        lab_moved = relays_relocated = False
+        lab_moved = relays_relocated = assistant_moved = False
         recorder = get_console_recorder()
         try:
             # Lazy-create the target folder, including Shared on first use.
@@ -4302,6 +4326,10 @@ async def move_lab(
             if source_recordings.exists():
                 target_recordings.parent.mkdir(parents=True, exist_ok=True)
                 source_recordings.rename(target_recordings)
+            if source_assistant.exists():
+                target_assistant.parent.mkdir(parents=True, exist_ok=True)
+                source_assistant.rename(target_assistant)
+                assistant_moved = True
             recorder.relocate_lab(source, target)
             relays_relocated = True
             if lab is not None:
@@ -4314,6 +4342,9 @@ async def move_lab(
             if lab_moved and target_recordings.exists():
                 source_recordings.parent.mkdir(parents=True, exist_ok=True)
                 target_recordings.rename(source_recordings)
+            if assistant_moved and target_assistant.exists() and not source_assistant.exists():
+                source_assistant.parent.mkdir(parents=True, exist_ok=True)
+                target_assistant.rename(source_assistant)
             if lab_moved:
                 shutil.move(str(target), str(source))
             if relays_relocated:

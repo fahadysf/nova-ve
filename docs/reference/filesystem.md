@@ -56,7 +56,7 @@ Standard locations for application state, configuration, and installed component
 | `/var/lib/nova-ve/nova-ve-git/` | Clone of this repo; existing legacy `~${SUDO_USER}/nova-ve-git/` checkouts are reused during migration when present. |
 | `/var/lib/nova-ve/nova-ve-git/backend/.venv/` | Backend Python venv. |
 | `/var/lib/nova-ve/nova-ve-git/frontend/build/` | Frontend Vite build output (copied into `/var/lib/nova-ve/www/`). |
-| `/var/lib/nova-ve/nova-ve-git/deploy/scripts/` | Bootstrap / deploy / smoke-check scripts. |
+| `/var/lib/nova-ve/nova-ve-git/deploy/scripts/` | Bootstrap / deploy / smoke-check scripts, and `prepare-vyos-image.py`, which writes a cleaned copy of a VyOS image (see [VyOS disk images](../user-guides/adding-nodes.md#vyos-disk-images-interface-names-start-at-eth1)). |
 | `/var/lib/nova-ve/nova-ve-git/backend/snippets/` | Shipped, read-only console snippet definitions (#429). Custom definitions live in `/var/lib/nova-ve/snippets/`, never here. |
 
 ## Privileged helper

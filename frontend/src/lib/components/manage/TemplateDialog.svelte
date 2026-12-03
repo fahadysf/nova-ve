@@ -204,6 +204,10 @@
     if (values.namingMode === 'format') {
       const original = initialNaming && 'format' in initialNaming ? initialNaming.format : '';
       naming = { format: values.format === original ? original : values.format.trim() };
+      // The dialog has no field for the bay width; keep the stored one.
+      if (initialNaming && 'ports_per_bay' in initialNaming && initialNaming.ports_per_bay !== undefined) {
+        naming.ports_per_bay = initialNaming.ports_per_bay;
+      }
     }
     if (values.namingMode === 'explicit') {
       const original = initialNaming && 'explicit' in initialNaming ? initialNaming.explicit : [];
@@ -512,7 +516,7 @@
                   <input id="template-interface-format" class={control + ' font-mono'} bind:value={draft.format} required spellcheck={false}
                     placeholder={'mgmt0,eth{n}'} aria-invalid={Boolean(namingError)} aria-describedby="template-interface-format-help" />
                   <span id="template-interface-format-help" class="mt-1 block" class:text-red-300={namingError} class:text-gray-400={!namingError}>
-                    {namingError ?? 'Only the last entry may use {n}, {slot}, or {port}.'}
+                    {namingError ?? 'Only the last entry may use {n}, {slot}, {port}, {bay}, or {unit}.'}
                   </span>
                 </div>
               {:else if draft.namingMode === 'explicit'}

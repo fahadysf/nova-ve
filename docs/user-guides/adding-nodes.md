@@ -69,7 +69,40 @@ Templates are YAML files. The built-in ones ship with the backend; your own live
 
 Each node's NICs are named after a naming scheme (e.g. `eth0`, `eth1` for Linux; `Gi0/0`, `Gi0/1` for Cisco IOSv; `ge-0/0/0` for Juniper). The scheme is template-defined; presets plus a **Custom…** entry are available in the node editor.
 
-To use your own scheme, open the node editor → **Interface naming** → choose **Custom…** → enter a comma-separated list (e.g. `mgmt0, lan0, lan1`). A node keeps the scheme it was created with, so a change to a template's labels applies to nodes added afterwards. Custom schemes are used exactly as typed.
+To use your own scheme, open the node editor → **Interface naming** → choose **Custom…** → enter a comma-separated list (e.g. `mgmt0, lan0, lan1`). Interfaces already created keep their names, so a change to a template's naming applies to nodes added afterwards and to interfaces added when you raise a node's interface count (see [Growing a node](#growing-a-node)). Custom schemes are used exactly as typed.
+
+### Placeholders
+
+A scheme is a comma-separated list. Entries before the last are fixed names, one per interface in order; the last entry carries a placeholder and names every remaining interface, counting from the first one it covers.
+
+| Placeholder | Value | Example |
+|---|---|---|
+| `{n}`, `{slot}` | 0-based number | `eth{n}` gives `eth0`, `eth1` |
+| `{port}` | 1-based number | `Gi{port}` gives `Gi1`, `Gi2` |
+| `{bay}` | number divided by the bay width, rounded down | `e{bay}/{unit}` gives `e0/0` … `e0/3`, `e1/0` |
+| `{unit}` | remainder of that division | |
+
+The bay width is 4 unless a template sets `ports_per_bay` (a whole number from 1 to 64) beside `format` in its `interface_naming` block. A scheme typed on a node always uses 4. Counting is relative, so with `Ma0,Et{bay}/{unit}` the first interface is `Ma0`, the second `Et0/0` and the sixth `Et1/0`.
+
+### Growing a node
+
+When you raise a node's interface count, the added interfaces are named from the node's own scheme if it has one, and otherwise from its template's current naming; existing interfaces keep their names. A node whose interfaces are all still the default `eth0`, `eth1`, … while its template would name them differently predates that naming, and keeps adding `eth` names so it stays consistent. If the template has since been deleted, added interfaces are named `eth{n}`.
+
+### Overriding a built-in template
+
+A file in your templates directory that replaces a built-in template and has no `interface_naming` block keeps the built-in's naming, `ports_per_bay` included. Set `interface_naming` yourself to change it, or to `null` for no template naming.
+
+### Cisco IOL
+
+IOL numbers its Ethernet interfaces by bay and unit, four units to a bay, so the built-in IOL template names new nodes' interfaces `e0/0`, `e0/1`, `e0/2`, `e0/3`, `e1/0` and so on. These are the abbreviations of the `Ethernet0/0`, `Ethernet0/1`, … names that `show ip interface brief` lists, and they match the device for any interface count. The L2 and L3 images use the same numbering.
+
+```yaml
+interface_naming:
+  format: "e{bay}/{unit}"
+  ports_per_bay: 4
+```
+
+Nodes that already exist keep the names stored in their lab, and no lab file is rewritten; only IOL nodes created after the update get the new names. To relabel an existing IOL node on the canvas, open the node editor, choose **Interface naming**, pick **Cisco IOL — e{bay}/{unit}** and save. That changes the labels drawn on the canvas; the names stored in the lab file, and so those the API and the lab assistant report, stay as they were. To get the stored names too, create the node again.
 
 ### Label abbreviations
 
@@ -81,6 +114,7 @@ A port label carries at most four letters before its first digit, slash or dot, 
 | Cisco IOS, IOS-XE | `TenGigabitEthernet`, `TwentyFiveGigE`, `FortyGigabitEthernet`, `FiftyGigabitEthernet` | `Te`, `Twe`, `Fo`, `Fif` |
 | Cisco IOS, IOS-XE | `HundredGigE`, `TwoHundredGigE`, `FourHundredGigE` | `Hu`, `Two`, `Fou` |
 | Cisco IOS, IOS-XE | `Loopback`, `Tunnel`, `Port-channel`, `Vlan`, `Serial`, `Dialer` | `Lo`, `Tu`, `Po`, `Vl`, `Se`, `Di` |
+| Cisco IOL | `Ethernet0/0` | `e0/0` |
 | Cisco ASAv, FTD | `Management0/0`, `Diagnostic0/0` | `Ma0/0`, `Diag0/0` |
 | Cisco NX-OS | `Ethernet`, `Loopback`, `Port-channel` | `Eth`, `Lo`, `Po` |
 | Cisco IOS-XR | `MgmtEth`, `GigabitEthernet`, `Bundle-Ether` | `Mg`, `Gi`, `BE` |
@@ -96,6 +130,33 @@ A port label carries at most four letters before its first digit, slash or dot, 
 | FreeBSD, pfSense, OPNsense | `vtnet0` | `vtn0` |
 
 Juniper (`ge-0/0/0`), Nokia (`1/1/c1/1`), F5 (`1.1`), Fortinet (`port1`) and the Linux family (`eth0`, `swp1`) are already short and are used unchanged.
+
+## VyOS disk images: interface names start at eth1
+
+**Symptom.** A VyOS node booted from a pre-installed qcow2 image names its first NIC `eth1` and its second `eth2`, while the canvas and API label them `eth0` and `eth1`. Configuration written against the canvas names does not apply.
+
+**Cause.** An image installed on another machine carries that machine's interface naming state inside its root filesystem. `/boot/<version>/rw/opt/vyatta/etc/config/interface-mapping.json` reserves `eth0` for the MAC address of the NIC the installer ran with, and older releases also keep `hw-id <mac>` lines (typically inside `interfaces { ethernet ethX { ... } }`) in `config.boot`. Neither matches your nodes' MAC addresses, so VyOS skips `eth0`. The template's `eth{n}` naming is right for a clean image, so the image is what needs fixing.
+
+**Fix.** Make a cleaned copy with `deploy/scripts/prepare-vyos-image.py`. It needs Linux and `qemu-img` (`qemu-utils`), `sfdisk` (`fdisk`) and `debugfs` and `e2fsck` (`e2fsprogs`). Run it as the service user, the owner of the image directory, and never as root; root is refused. `-I` keeps Python from importing modules out of the checkout:
+
+```sh
+sudo -u nova-ve python3 -I /var/lib/nova-ve/nova-ve-git/deploy/scripts/prepare-vyos-image.py --dry-run \
+    /var/lib/nova-ve/images/qemu/vyos-<version> \
+    /var/lib/nova-ve/images/qemu/vyos-<version>-clean      # show what would change
+sudo -u nova-ve python3 -I /var/lib/nova-ve/nova-ve-git/deploy/scripts/prepare-vyos-image.py \
+    /var/lib/nova-ve/images/qemu/vyos-<version> \
+    /var/lib/nova-ve/images/qemu/vyos-<version>-clean
+```
+
+The first argument is a qcow2 file or an image directory holding one `*.qcow2`. The second is a new directory and must not exist; its name becomes the image name, so start it with `vyos-` for the built-in template to match it. Its parent must be owned by the user running the script and must not be group- or world-writable; if the image directory is owned by root, hand it over first with `sudo chown nova-ve: /var/lib/nova-ve/images/qemu`. The source must be owned by root or by the user running the script and must not be group- or world-writable, so nobody else can change it while it is read. The new files belong to the user running the script. The output file keeps the source file's own permission bits (limited to owner read/write and group/other read), so a source that is readable by others stays readable by others even if it sat in a private directory, and the output directory is world-readable: check the source file's mode first.
+
+The scratch copy needs free space equal to the image's declared virtual size (plus 10%); the script checks again with the sizes actually in use before writing the output, because a compressed image expands while it is converted. It refuses images that declare more than 64 GiB unless you raise the limit with `--max-virtual-size 128G`. It refuses an image whose filesystem was not shut down cleanly (its journal needs recovery, or still holds data even though the flag is clear): boot the image once and shut it down cleanly, then run the script again, because replaying a journal means running `e2fsck` over data the image controls. It also refuses a `config.boot` that has extended attributes or immutable/append-only flags, since rewriting it would lose them, one that is not a regular file or has other hard links (in any directory), and a filesystem larger than its partition. The script removes every `hw-id` line in `config.boot`, wherever it is, and prints each one. The rewritten file gets a new modification time. Each tool it runs has a time limit and limits on memory and on the size of the files it may write, and everything the script creates is private to you until the output is complete.
+
+The script never modifies the source. Node disks are qcow2 overlays that point at the base image by path, so editing it in place would corrupt every node already built from it. It opens the source once, reads it through that open file, and refuses a source that has a backing file or an external data file, checking again after the copy that none appeared and that the file did not change. It works on a scratch copy outside the image directory, clamps partition-table entries to the size of the disk, refuses a filesystem with an external journal, re-reads the result and checks it with `e2fsck` before writing it, and removes anything it created if a step fails or it is interrupted.
+
+Existing nodes keep their own interface names until you wipe them. Add new nodes from the cleaned image. A VyOS installed from the ISO inside a nova-ve node is not affected, because it first booted with that node's own NICs.
+
+See also [Importing images](../importing-eveng/images.md) for how image directories are laid out and [Filesystem layout](../reference/filesystem.md).
 
 ## Where node state lives
 

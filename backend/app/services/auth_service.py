@@ -4,13 +4,33 @@
 import uuid
 import time
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import or_, select, update
+from sqlalchemy import inspect as sa_inspect, or_, select, update
+from sqlalchemy.orm.attributes import set_committed_value
 from app.models.user import User
 from app.config import get_settings
 from app.core.security import hash_password, verify_password
 
 settings = get_settings()
 MIN_SESSION_MAX_AGE = 14400
+#: Renew ``session_expires`` at most once per interval, so a burst of
+#: requests takes the ``users`` row lock and WAL fsync once per minute
+#: instead of on every request.
+SESSION_EXTEND_INTERVAL = 60
+
+
+def _set_committed(obj, key: str, value) -> None:
+    """Mirror a value the database already holds onto ``obj``.
+
+    The session uses ``expire_on_commit=False``, so a plain assignment would
+    mark the instance dirty and a later commit in the same request would
+    flush a second, unguarded ``UPDATE``. ``set_committed_value`` records the
+    value as already persisted. Non-mapped stand-ins (tests) get a plain
+    assignment.
+    """
+    if sa_inspect(obj, raiseerr=False) is None:
+        setattr(obj, key, value)
+    else:
+        set_committed_value(obj, key, value)
 
 
 def session_max_age_seconds() -> int:
@@ -79,13 +99,31 @@ class AuthService:
         )
         user = result.scalar_one_or_none()
         if user:
-            user.session_expires = now + session_max_age_seconds()
-            # #475: keep the badge honest when the reconcile sweep raced an
-            # in-flight request — a session that still validates is online,
-            # whatever a sweep that read a stale expiry decided.
-            if not user.online:
-                user.online = True
-            await self.db.commit()
+            new_expires = now + session_max_age_seconds()
+            extend_threshold = new_expires - SESSION_EXTEND_INTERVAL
+            needs_extend = user.session_expires <= extend_threshold
+            needs_online = not user.online
+            if needs_extend or needs_online:
+                # Guard the UPDATE on session_token and the same staleness
+                # predicate so concurrent callers or a concurrent logout cannot
+                # overwrite a newer token or stamp stale expiry values.
+                await self.db.execute(
+                    update(User)
+                    .where(
+                        User.username == username,
+                        User.session_token == token,
+                        or_(
+                            User.session_expires <= extend_threshold,
+                            User.online.is_(False),
+                        ),
+                    )
+                    .values(session_expires=new_expires, online=True)
+                    .execution_options(synchronize_session=False)
+                )
+                await self.db.commit()
+                _set_committed(user, "session_expires", new_expires)
+                if needs_online:
+                    _set_committed(user, "online", True)
         return user
 
     async def destroy_session(self, user: User) -> None:

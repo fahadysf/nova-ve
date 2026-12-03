@@ -60,7 +60,7 @@ For a first read, use `tools/call` with `{"name":"whoami","arguments":{}}`. The 
 3. Review the design, then call `build_lab` with the same design, the returned `plan_id`, and a fresh `idempotency_key`. The plan is bound to the token and exact submitted design for 30 minutes.
 4. Open the returned path. The result includes the lab ID, revision and node, network and link reference maps. A direct node-to-node connection returns two persisted link IDs. Nodes remain stopped. Provisioning is deferred.
 
-A retry with identical arguments and the original key returns the same lab ID and marks the result `replayed`. For a targeted change, `set_lab_layout`, `add_node`, `rename_node` and `rename_network` take the expected lab ID, revision and idempotency key. Read the lab again before retrying a changed design.
+A retry with identical arguments and the original key returns the same lab ID and marks the result `replayed`. For a targeted change, `set_lab_layout`, `add_node`, `rename_node` and `rename_network` take the expected lab ID, revision and idempotency key. `update_node`, `update_interface` and `remove_node` take them too, and use the lab as it is now for any that are left out. Read the lab again before retrying a changed design.
 
 Use `clone_lab` to copy an existing design to a new destination. Provide the source and destination paths and an idempotency key. A clone gets a new identity with the original topology and canvas layout, a fresh revision and stopped nodes. The result identifies stripped fields. Both paths must be covered by the token grant. Review copied configuration and configsets before sharing the clone, since these may contain secrets.
 
@@ -71,11 +71,12 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | `whoami`, `host_capacity` | See authorization and quotas, or administrator-only controller capacity. |
 | `list_labs`, `get_lab` | Discover visible lab paths and read their topology. |
 | `get_node` | Read one node's settings, observed state, resource use and what each interface connects to. Needs `labs:read`. |
-| `list_templates`, `list_network_types`, `get_node_interfaces` | Discover usable appliances and network types and inspect specific interface indexes. |
+| `list_templates`, `list_network_types`, `get_node_interfaces` | Discover usable appliances and network types and inspect specific interface indexes. Each `list_templates` entry has a `console_profile` field: the id of the [console profile](console-profiles.md) the template names, or `null` when the template names none. Paired entries do not carry it. |
 | `api_get` | Read an allowed nova-ve `GET` endpoint as the caller, as JSON with secret-looking fields blanked. Needs `labs:read`. See [Read other endpoints](#read-other-endpoints-with-api_get). |
 | `get_lab_events` | Read bounded event cursors. On an event gap, retrieve a fresh snapshot. |
 | `validate_lab_build`, `build_lab` | Validate and create a complete lab through the same operation as `POST /api/labs/build`. |
 | `set_lab_layout`, `rename_node`, `add_node`, `connect`, `disconnect` | Edit positions, rename a node, place a template node or change wiring. |
+| `update_node`, `update_interface`, `remove_node` | Change a node's settings, set a planned MAC address or port anchor on one interface, or delete a stopped node with its links. Need `labs:write`. See [Change node settings](#change-node-settings). |
 | `move_lab`, `clone_lab`, `set_lab_instructions` | Move or copy an authorized lab or update exercise instructions. |
 | `request_lab_deletion`, `get_lab_deletion_approval`, `delete_lab` | Request, check and apply a human-approved lab deletion. |
 | `start_nodes`, `stop_nodes`, `wait_for_node` | Operate and observe the selected lab. |
@@ -114,7 +115,7 @@ These tools need `console:config`, the HTML5 console right on the account behind
 
 A run that did not finish reports a `status` other than `success` with a `reason`, and lists the commands that did not run in `not_run`. A failed run interrupts the running command and restores console paging; a setting it could not restore is listed in `unresolved_settings`. While the assistant runs a command on a console the user has open, the user's tab shows a banner and the keys they type are ignored (dropped, not held) until the run ends.
 
-A run can also be refused before anything is typed. Refusal reasons:
+A run can also be refused before any command runs. Except where noted, nothing was typed. Refusal reasons:
 
 | Reason | Status | Meaning |
 | --- | --- | --- |
@@ -125,6 +126,7 @@ A run can also be refused before anything is typed. Refusal reasons:
 | `run_in_progress` | 409 | Another console run of the same user is still in progress. Runs go one at a time. |
 | `console_in_use` | 409 | Another user's console session holds the console. |
 | `login_required` | 409 | The console asks for a sign-in and none is saved for the node. |
+| `login_failed` | 409 | The sign-in or the enable secret was typed once and the device rejected it (the saved values, or the template's defaults). Nothing more was typed. |
 
 Secret-looking values are redacted in everything the assistant or an MCP client reads through nova-ve's console tools: command output, saved captures (`read_console_capture`), recordings (`read_recording`), run messages (`get_console_run`, `cancel_console_run`), node logs (`get_node_logs`) and console screens (`read_console`). Redaction uses the node's console profile and, for every node, the patterns of all shipped profiles. `get_console_run` and `cancel_console_run` return only `id`, `node_id`, `node_name`, `snippet_id`, `status`, `reason`, `message`, `started_at`, `finished_at`, `captures`, `unresolved_settings` and `headless`: never a run's commands or variables. Stored recordings and captures on the server keep the original text. The inline capture text that `export_running_config`, `run_readonly_snippet` and the startup-configuration tools return is not redacted. `read_console` and `GET {node}/console/screen` need console snippets enabled, like the commands route, and each read is recorded in the activity log by lab and node only, never the text.
 
@@ -169,11 +171,26 @@ Before a result is returned, the value under every key whose words name a creden
 
 ## Review edits to an existing lab
 
-Call `get_lab` for the current `lab_id` and `revision`. Use `validate_lab_edit` with the lab path and a `batch` containing `expected_lab_id`, `expected_revision` and up to 200 authored edits. A batch can rename nodes or networks, move them, change layout defaults, add template nodes and isolated networks, and add or remove links on eligible stopped endpoints. New objects use batch-local aliases. A removal includes the saved ID and the current endpoint identities. The signed-in canvas assistant can also propose removing eligible stopped nodes and isolated networks before they acquire runtime files or host resources.
+Call `get_lab` for the current `lab_id` and `revision`. Use `validate_lab_edit` with the lab path and a `batch` containing `expected_lab_id`, `expected_revision` and up to 200 authored edits. A batch can rename nodes or networks, change the settings of existing nodes, move them, change layout defaults, add template nodes and isolated networks, and add or remove links on eligible stopped endpoints. New objects use batch-local aliases. A removal includes the saved ID and the current endpoint identities. The signed-in canvas assistant can also propose removing eligible stopped nodes and isolated networks before they acquire runtime files or host resources.
 
 Review the returned diff, then send the original batch and `plan_id` to `apply_lab_edit` with an idempotency key. The backend rechecks the identity and revision and commits the batch as one revision. After a conflict, read the lab again and revalidate. Structural edits on running endpoints can be refused before a save.
 
 The REST equivalent is `POST /api/labs/{lab}/edits?mode=validate|apply` with an optional `Idempotency-Key` header on apply.
+
+### Change node settings
+
+The batch's `settings` list changes existing nodes under the rules of the node edit dialog. Each entry names a `node_id` and any of `image`, `cpu`, `ram` (MB), `ethernet`, `console`, `second_console` (`null` clears it), `icon` and `delay`, plus `interfaces`: a list of `{index, planned_mac, port_position}` entries, where `null` clears a value. A node's name stays in `rename`. Unknown fields and a node listed twice are refused with reason `invalid_edit`. A value equal to the stored one is no change: it is ignored and not checked, so repeating a node's current icon never refuses the rest. A batch whose settings change nothing and that asks for nothing else is refused with `invalid_edit` ("nothing to change"); `update_node` and `update_interface` refuse such a request the same way. An icon that is not in the catalog is refused with a few valid icon names in the message. Each entry and each interface entry counts toward the 200 operations.
+
+- A stopped node accepts every field. A running node accepts `cpu`, `ram` and `delay`; they apply at its next start and the diff lists them under `restart_required`. `image`, `ethernet`, `console` and `second_console` are refused with reason `node_running` until the node is stopped.
+- `ethernet` cannot go below the highest connected interface: the batch is refused with reason `interface_linked`. Interfaces are added or removed in the same write, and each entry's `interfaces` indexes are checked against the node's interfaces after that change.
+- `cpu` and `ram` above the lab owner's per-node limit are refused with reason `quota_exceeded`, for settings and for nodes the batch adds. A limit of `-1` is unlimited.
+- `planned_mac` must be a unicast address that is free on the interface's network; a clash is refused with reason `mac_collision` and a `suggested_mac`.
+
+The diff gains three lists beside the existing keys: `changed` (`node_id`, `node`, `field`, `before`, `after`), `interfaces_changed` (the same with `index`) and `restart_required` (`node_id`, `node`, `fields`). Only real changes are listed. The audit entry records counts, never values.
+
+`update_node` takes `lab`, `node_id` and `changes` (`name`, `image`, `cpu`, `ram`, `ethernet`, `console`, `second_console`, `icon`, `delay`; give only the fields to change). `update_interface` takes `lab`, `node_id`, `interface_index` and `changes` (`planned_mac`, `port_position`). `remove_node` takes `lab` and `node_id`, and lists every link of the node in the same batch. All three accept `expected_revision`, `expected_lab_id` and `idempotency_key`, and return the edit result with its diff. Removing a node needs a signed-in session: a token receives `session_required`.
+
+`DELETE /api/labs/{lab}/nodes/{node_id}` accepts an optional `If-Match` header carrying the lab's revision. A different revision answers `412` with reason `stale_revision` and the current revision, and nothing is removed. The header is checked before the node is stopped and again under the lab lock. A change that lands between those two checks is still refused, but only after the node's host files were removed.
 
 Call `plan_auto_layout` for a preview arranged by connectivity, with optional direction and spacing. Use the returned batch to validate and apply the proposed positions. Use `list_lab_annotations` to read saved plain-text notes. An edit batch can add, move, update or remove a note through its `annotations` field.
 
@@ -227,7 +244,7 @@ The assistant is an independent opt-in in **System → Settings** under **MCP & 
 
 To update an existing model, select its provider preset again or choose a model from the suggestions, then use **Test connection** and save. The test also reports whether the model accepts tool calls. Selecting a preset fills in its current endpoint and default model. When the provider origin changes, enter its API key or clear the stored key before saving. Set an environment API key together with its base URL so the key can be used only for that origin. The Meta Muse preset uses the Meta Model API and requires a key for that API. For Ollama, install the selected model on the Ollama server first (for example, `ollama pull qwen3.5:9b`). The temperature field is disabled for models that use provider-managed sampling.
 
-Open **Assistant** beside the canvas. The assistant reads the lab through the read-only tools in this reference, using short-lived credentials that act as the signed-in user and end with the answer, and shows one activity step for each tool call. It can read nodes, logs, console recordings and snippet run history, and draft proposals. It cannot change a lab, run configuration commands on a console, or start and stop nodes. With **Let the assistant read node consoles** on, it can run read-only and diagnostic console commands and read an open console; see [Run commands on a console](#run-commands-on-a-console). See [The lab assistant](../user-guides/lab-assistant.md) for what it can do, what is sent to the model provider, limits and the Stop button. A request can include your message, recent conversation context, installed template information, a bounded summary of the selected lab and the results of its tool calls. Inspect a validated new-lab proposal or a position change for the current lab as text and on the canvas. Revise the proposal through the conversation, discard it, or apply it. Apply uses the stored plan without another model request.
+Open **Assistant** beside the canvas. The assistant reads the lab through the read-only tools in this reference, using short-lived credentials that act as the signed-in user and end with the answer, and shows one activity step for each tool call. It can read nodes, logs, console recordings and snippet run history, and draft proposals. In Observe mode it cannot change a lab or start and stop nodes, and in Review mode it can only ask you to approve a change in an inline card; it cannot run configuration commands on a console. With **Let the assistant read node consoles** on, it can run read-only and diagnostic console commands and read an open console; see [Run commands on a console](#run-commands-on-a-console). See [The lab assistant](../user-guides/lab-assistant.md) for what it can do, what is sent to the model provider, limits and the Stop button. A request can include your message, recent conversation context, installed template information, a bounded summary of the selected lab and the results of its tool calls. Inspect a validated new-lab proposal or a position change for the current lab as text and on the canvas. Revise the proposal through the conversation, discard it, or apply it. Apply uses the stored plan without another model request.
 
 Plans carry the existing lab's identity and revision. For structural proposals, the canvas overlay and text review show affected additions, removals and connections. If the lab changes during review, revise the proposal against the latest revision and inspect its diff before applying. The review reports when a running device or an existing host resource requires a separate step.
 
@@ -242,7 +259,7 @@ Here `{node}` means `/api/labs/{lab}/nodes/{node_id}` and `{lab}` means the save
 | MCP workflow | REST routes |
 | --- | --- |
 | Validate or build a full lab | `POST /api/labs/build?mode=validate\|apply` |
-| Batch edit, place a node, rename or move objects on the canvas | `POST /api/labs/{lab}/edits?mode=validate\|apply` |
+| Batch edit, change node settings, place a node, rename or move objects on the canvas | `POST /api/labs/{lab}/edits?mode=validate\|apply` |
 | Preview automatic layout and list notes | `GET /api/labs/{lab}/auto-layout`, `GET /api/labs/{lab}/annotations` |
 | Clone | `POST /api/labs/clone` |
 | Request, inspect and apply deletion | `POST /api/labs/{lab}/delete-approvals`, `GET /api/labs/{lab}/delete-approvals/{id}`, `POST /api/labs/{lab}/delete` |
