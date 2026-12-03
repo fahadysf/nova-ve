@@ -116,6 +116,8 @@
    * attachment chip. A new ``id`` is a new ask; the same one is not applied twice.
    */
   export let request: AssistantRequest | null = null;
+  /** Called once the panel has taken a request, so the page can forget it: a remount must not bring it back. */
+  export let onRequestTaken: () => void = () => {};
 
   // The event stream is the normal path; a refused or unreachable stream falls
   // back to reading the conversation a bounded number of times.
@@ -175,6 +177,8 @@
   // The task panel (#564) is a tab, shown when the lab has tasks or the user may write them.
   let tab: 'chat' | 'tasks' = 'chat';
   let tasksAvailable = false;
+  // Whether the user may write the lab's tasks: only then is "Draft lab tasks from this" offered.
+  let tasksEditable = false;
 
   // Autonomous mode (#563): the live grant, how it ended, the opt-in dialog and the summary.
   let grant: AutonomyGrant | null = null;
@@ -668,6 +672,7 @@
 
   function takeRequest(next: AssistantRequest) {
     appliedRequestId = next.id;
+    onRequestTaken();
     draft = next.text;
     attachment = next.attachment;
     tab = 'chat';
@@ -1066,6 +1071,7 @@
         consoleEnabled={!!status.tools?.console}
         onAskHint={askHint}
         onAvailable={(available) => (tasksAvailable = available)}
+        onEditable={(editable) => (tasksEditable = editable)}
       />
     </div>
   {/if}
@@ -1293,14 +1299,16 @@
 
     {#if askedAbout && !running && !error && messages.length && messages[messages.length - 1].role === 'assistant'}
       <div class="flex shrink-0 flex-wrap items-center gap-2 border-t border-gray-800 px-3 py-2" data-testid="assistant-follow-ups">
-        <button
-          type="button"
-          class={buttonClass}
-          disabled={!allowedModes.includes('review') || !status.can_send}
-          title={allowedModes.includes('review') ? 'Ask for guided tasks you approve before they are saved' : 'Needs Review mode, which is not available to you'}
-          on:click={() => followUp(DRAFT_TASKS_TEXT, true)}
-          data-testid="assistant-draft-tasks"
-        >Draft lab tasks from this</button>
+        {#if tasksEditable}
+          <button
+            type="button"
+            class={buttonClass}
+            disabled={!allowedModes.includes('review') || !status.can_send}
+            title={allowedModes.includes('review') ? 'Ask for guided tasks you approve before they are saved' : 'Needs Review mode, which is not available to you'}
+            on:click={() => followUp(DRAFT_TASKS_TEXT, true)}
+            data-testid="assistant-draft-tasks"
+          >Draft lab tasks from this</button>
+        {/if}
         <button
           type="button"
           class={buttonClass}

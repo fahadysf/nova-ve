@@ -43,6 +43,7 @@
     ASK_OUTPUT_TEXT,
     SUMMARIZE_RECORDING_TEXT,
     askOutputBlockedReason,
+    summarizeBlockedReason,
     loadLabAssistantStatus,
     type AssistantPlan,
     type AssistantRequest,
@@ -192,6 +193,7 @@
   // "Ask about this output" and "Summarize this recording" open the assistant with an attachment (#564).
   let assistantRequest: AssistantRequest | null = null;
   let assistantRequestSeq = 0;
+  let askedInLab: string | null = null;
   let assistantPlan: AssistantPlan | null = null;
   let assistantOverlay: LabAssistantOverlay | null = null;
 
@@ -202,6 +204,11 @@
   const chromePillClass =
     'inline-flex items-center rounded-full border border-gray-700/80 bg-gray-950/80 px-2.5 py-1 text-[9px] uppercase tracking-[0.18em] text-gray-300';
   $: labId = $page.params.id ?? '';
+  // An ask belongs to the lab it was made in.
+  $: if (labId !== askedInLab) {
+    askedInLab = labId;
+    assistantRequest = null;
+  }
   $: isLabIndexRoute = labId === '';
   $: nodeList = Object.values($labState.nodes).sort((a, b) => a.id - b.id);
   $: networkList = Object.values($labState.networks)
@@ -734,6 +741,11 @@
     if (!consoleWorkspace || consoleWorkspace.activeTabId == null) return null;
     const activeTabId = consoleWorkspace.activeTabId;
     return consoleWorkspace.tabs.find((tab) => tab.id === activeTabId) ?? null;
+  }
+
+  function closeAssistant() {
+    assistantOpen = false;
+    assistantRequest = null;
   }
 
   function askAssistant(attachment: AssistantRequest['attachment'], text: string) {
@@ -1758,7 +1770,7 @@
               labName={$labState.meta?.name || labId}
               labNodes={nodeList.map((node) => ({ id: node.id, name: node.name ?? '' }))}
               labRevision={$labState.revision}
-              onClose={() => (assistantOpen = false)}
+              onClose={closeAssistant}
               onPlan={(plan) => (assistantPlan = plan)}
               onApplied={(result) => {
                 if (result.kind !== 'build') {
@@ -1771,6 +1783,7 @@
               }}
               onShowPlan={() => void assistantOverlay?.focus()}
               request={assistantRequest}
+              onRequestTaken={() => (assistantRequest = null)}
             />
           {/key}
         </aside>
@@ -1861,7 +1874,7 @@
                     nodeName={activeConsoleTabState.nodeName}
                     onRun={() => activeConsoleTabState && openSnippetRunner(activeConsoleTabState)}
                   />
-                  {#if assistantStatus?.enabled}
+                  {#if assistantStatus?.enabled && activeConsoleTabState.mode === 'primary'}
                     <AskAssistantButton
                       nodeName={activeConsoleTabState.nodeName}
                       blockedReason={askOutputBlockedReason(assistantStatus)}
@@ -2072,7 +2085,7 @@
                       onToggle={() => toggleRecording(tab)}
                     />
                     <SnippetRunButton nodeName={tab.nodeName} onRun={() => openSnippetRunner(tab)} />
-                    {#if assistantStatus?.enabled}
+                    {#if assistantStatus?.enabled && tab.mode === 'primary'}
                       <AskAssistantButton
                         nodeName={tab.nodeName}
                         blockedReason={askOutputBlockedReason(assistantStatus)}
@@ -2142,6 +2155,7 @@
     {...recordingsTarget}
     onClose={() => (recordingsTarget = null)}
     onSummarize={assistantStatus?.enabled && !isLabIndexRoute ? summarizeRecording : null}
+    summarizeBlockedReason={summarizeBlockedReason(assistantStatus)}
   />
 {/if}
 

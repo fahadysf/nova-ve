@@ -51,6 +51,8 @@
   export let onAskHint: (request: { task_id: number; step_id: number; level: HintLevel; confirm: boolean }) => void = () => {};
   /** Tells the parent whether the lab has tasks, or may have them edited, so it can show or hide the tab. */
   export let onAvailable: (available: boolean) => void = () => {};
+  /** Tells the parent whether the user may write the lab's tasks (the server's ``editable``). */
+  export let onEditable: (editable: boolean) => void = () => {};
 
   const buttonClass =
     'inline-flex items-center gap-1 rounded-md border border-gray-700 px-2 py-1 text-[11px] text-gray-300 hover:border-blue-500 hover:text-white focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400 disabled:cursor-not-allowed disabled:opacity-40';
@@ -76,6 +78,7 @@
 
   $: tasks = data?.tasks ?? [];
   $: onAvailable(tasks.length > 0 || !!data?.editable);
+  $: onEditable(!!data?.editable);
   $: if (labRevision !== loadedRevision && !loading) void load();
 
   const key = (taskId: number, stepId: number) => `${taskId}:${stepId}`;

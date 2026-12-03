@@ -31,6 +31,6 @@
     <MessageCircleQuestion class="h-3.5 w-3.5" aria-hidden="true" />
   </button>
   {#if blocked}
-    <span class="hidden max-w-[10rem] truncate text-[10px] text-gray-400 sm:inline" data-testid="console-ask-assistant-reason">{blockedReason}</span>
+    <span class="max-w-[10rem] truncate text-[10px] text-gray-400" title={blockedReason} data-testid="console-ask-assistant-reason">{blockedReason}</span>
   {/if}
 </span>

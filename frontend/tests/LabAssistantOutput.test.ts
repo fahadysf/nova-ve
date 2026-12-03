@@ -21,6 +21,7 @@ import {
   ASK_OUTPUT_TEXT,
   SUMMARIZE_RECORDING_TEXT,
   askOutputBlockedReason,
+  summarizeBlockedReason,
   attachmentContext,
   type AssistantEventHandlers,
   type AssistantRequest
@@ -72,12 +73,12 @@ beforeEach(() => {
     stream = handlers;
     return () => {};
   });
-  loadTasks.mockResolvedValue({ lab_id: 'lab-1', revision: 4, editable: false, tasks: [] });
+  loadTasks.mockResolvedValue({ lab_id: 'lab-1', revision: 4, editable: true, tasks: [] });
   loadProgress.mockResolvedValue({ lab_id: 'lab-1', tasks: {} });
 });
 
-async function open(request: AssistantRequest | null) {
-  const view = render(LabAssistant, { props: { labId: LAB, labName: 'Existing lab', request } });
+async function open(request: AssistantRequest | null, onRequestTaken = () => {}) {
+  const view = render(LabAssistant, { props: { labId: LAB, labName: 'Existing lab', request, onRequestTaken } });
   await screen.findByTestId('assistant-provider');
   return view;
 }
@@ -120,6 +121,27 @@ describe('an ask about this output', () => {
     expect(startAssistantTurn.mock.calls[0][0].context).toBeUndefined();
   });
 
+  it('runs in observe mode even when review was chosen, and with no autonomous grant', async () => {
+    await open(consoleAsk);
+    await fireEvent.click(screen.getByRole('button', { name: 'Review' }));
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(startAssistantTurn).toHaveBeenCalled());
+    expect(startAssistantTurn.mock.calls[0][0]).toMatchObject({ mode: 'observe', context: { kind: 'console_output', node_id: 7 } });
+  });
+
+  it('tells the page it took the request, once, so a remount cannot bring it back', async () => {
+    const taken = vi.fn();
+    const view = await open(consoleAsk, taken);
+    expect(taken).toHaveBeenCalledTimes(1);
+    await view.rerender({ request: consoleAsk });
+    expect(taken).toHaveBeenCalledTimes(1);
+    view.unmount();
+    // The page cleared it: a fresh panel (a reopen or another lab) starts with no chip and no draft.
+    await open(null);
+    expect(screen.queryByTestId('assistant-attachment')).toBeNull();
+    expect((screen.getByTestId('assistant-input') as HTMLTextAreaElement).value).toBe('');
+  });
+
   it('applies a new ask to the open panel and ignores the same one twice', async () => {
     const view = await open(consoleAsk);
     await fireEvent.click(screen.getByTestId('assistant-attachment-remove'));
@@ -151,11 +173,39 @@ describe('after an answer about an attachment', () => {
     expect(body.context).toBeUndefined();
   });
 
+  it('after a recording summary, drafts tasks as a plain review turn with no context', async () => {
+    await open({
+      id: 3,
+      text: SUMMARIZE_RECORDING_TEXT,
+      attachment: { kind: 'recording', recording_id: '3--r1-20261122.cast', label: 'Recording: Lab / R1' }
+    });
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(stream).not.toBeNull());
+    expect(startAssistantTurn.mock.calls[0][0]).toMatchObject({ mode: 'observe', context: { kind: 'recording' } });
+    await act(async () =>
+      stream?.onEvent({ id: 1, event: 'message', data: { message: { id: 'm1', role: 'assistant', text: 'Summary.', at: null } } })
+    );
+    await act(async () => stream?.onEvent({ id: 2, event: 'done', data: { status: 'succeeded' } }));
+    await fireEvent.click(await screen.findByTestId('assistant-draft-tasks'));
+    await waitFor(() => expect(startAssistantTurn).toHaveBeenCalledTimes(2));
+    const body = startAssistantTurn.mock.calls[1][0];
+    expect(body.mode).toBe('review');
+    expect('context' in body).toBe(false);
+    expect(body.conversation_id).toBe(startAssistantTurn.mock.calls[0][0].conversation_id ?? body.conversation_id);
+  });
+
   it('offers to draft a snippet without changing the mode', async () => {
     await answered();
     await fireEvent.click(await screen.findByTestId('assistant-draft-snippet'));
     await waitFor(() => expect(startAssistantTurn).toHaveBeenCalledTimes(2));
     expect(startAssistantTurn.mock.calls[1][0]).toMatchObject({ message: 'Draft a console snippet from this.', mode: 'observe' });
+  });
+
+  it('offers drafting tasks only to a user who may write them', async () => {
+    loadTasks.mockResolvedValue({ lab_id: 'lab-1', revision: 4, editable: false, tasks: [] });
+    await answered();
+    await screen.findByTestId('assistant-draft-snippet');
+    expect(screen.queryByTestId('assistant-draft-tasks')).toBeNull();
   });
 
   it('does not offer them after a plain question', async () => {
@@ -190,7 +240,10 @@ describe('the console tab button', () => {
     const button = screen.getByTestId('console-ask-assistant') as HTMLButtonElement;
     expect(button.disabled).toBe(true);
     expect(button.getAttribute('title')).toBe(reason);
-    expect(screen.getByTestId('console-ask-assistant-reason').textContent).toBe(reason);
+    const shown = screen.getByTestId('console-ask-assistant-reason');
+    expect(shown.textContent).toBe(reason);
+    // Visible at every width: not hidden below a breakpoint.
+    expect(shown.className).not.toMatch(/\bhidden\b/);
     await fireEvent.click(button);
     expect(onAsk).not.toHaveBeenCalled();
   });
@@ -199,7 +252,12 @@ describe('the console tab button', () => {
 describe('helpers', () => {
   it('names why an ask is blocked', () => {
     expect(askOutputBlockedReason(status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, console: true } }))).toBe('');
-    expect(askOutputBlockedReason(status())).toContain('console tools');
+    expect(askOutputBlockedReason(status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, console: false } }))).toContain('console tools');
+    const toolsOff = status({ tools: { enabled: false, modes: ['observe'], max_tool_calls: 24, console: true } });
+    expect(askOutputBlockedReason(toolsOff)).toContain('tools are off');
+    expect(summarizeBlockedReason(toolsOff)).toContain('tools are off');
+    expect(summarizeBlockedReason(status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, console: false } }))).toBe('');
+    expect(summarizeBlockedReason(null)).toContain('off');
     expect(askOutputBlockedReason(status({ enabled: false }))).toContain('off');
     expect(askOutputBlockedReason(null)).toContain('off');
   });

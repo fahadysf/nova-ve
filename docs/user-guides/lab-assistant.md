@@ -167,7 +167,7 @@ The assistant signs in only on its hidden session, never on a console you have o
 
 ### Disclosure
 
-The first time the assistant uses a console in a conversation, the conversation shows a notice that console output it reads is sent to the model provider. Console text is not filtered beyond the secret redaction above, so do not enable this with a provider you would not trust with device output.
+The first time the assistant uses a console in a conversation (or you send **Ask about this output**, which sends the screen of your console), the conversation shows a notice that console output it reads is sent to the model provider. Console text is not filtered beyond the secret redaction above, so do not enable this with a provider you would not trust with device output.
 
 ## Guided tasks
 
@@ -202,11 +202,12 @@ In Review mode you can ask the assistant to draft tasks (`propose_tasks`). It sh
 
 You can point the assistant at something you are looking at, instead of copying it into the message.
 
-- **Ask about this output.** Each built-in console tab has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values removed by the node's console profile, at most 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
-- **Needs the console tools.** The button is disabled, with the reason beside it, while an administrator has the assistant's console tools off. If you have no console open on that node, or its template has no console profile, the assistant answers with that reason and does not guess what the screen shows.
+- **Ask about this output.** Each built-in console tab (the primary console, not the second one) has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values removed by the node's console profile, at most 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
+- **Needs the tools and the console tools.** The button, and **Summarize with the assistant** for tools, is disabled, with the reason shown beside it, while an administrator has the assistant's tools or console tools off (the server refuses with `403 tools_disabled` or `403 console_disabled` too, so nothing reaches the provider). If you have no console open on that node, or its template has no console profile, the assistant answers with that reason and does not guess what the screen shows.
 - **Summarize a recording.** In the recordings list, select a recording and choose **Summarize with the assistant**. The chip names the recording. The server checks you may view it (administrators and the lab's owner see every recording, other users only their own; anything else is "not found"), and the assistant reads it with its recording tool, which is redacted and paged.
-- **Drafts.** Under an answer about an attachment, **Draft lab tasks from this** switches to Review mode and asks for tasks as a request you approve (see Writing tasks above), and **Draft a snippet** asks for a console snippet.
-- **Snippet drafts save nothing.** The `draft_snippet` tool, available in every mode, checks a snippet definition (YAML) with the snippet parser and shows it as a card. It saves nothing and runs nothing. An administrator sees **Save as snippet**, which sends the YAML to the snippet library on click, like the library page does (an existing custom snippet with the same id is replaced; built-in ones are refused). Everyone else sees **Copy YAML**; saving snippets needs an administrator.
+- **Always observe.** A question about a screen or a recording runs in Observe mode whatever mode the panel shows, with no change tools and no Autonomous grant, like a hint.
+- **Drafts.** Under an answer about an attachment, **Draft a snippet** asks for a console snippet, and, if you may edit the lab's tasks (administrator or editor), **Draft lab tasks from this** switches to Review mode and asks for tasks as a request you approve (see Writing tasks above).
+- **Snippet drafts save nothing.** The `draft_snippet` tool, available in every mode, checks a snippet definition (YAML) with the snippet parser and shows it as a card. It saves nothing and runs nothing. An administrator sees **Save as snippet**, which sends the YAML to the snippet library on click, like the library page does (if a custom snippet with the same id exists, the card first warns "This replaces custom snippet <id>" and asks you to click again; built-in ones are refused). The card then shows the server's message, created or replaced. Everyone else sees **Copy YAML**; saving snippets needs an administrator.
 
 ## Whose access it uses
 
@@ -224,7 +225,7 @@ The assistant works through the model you or your administrator configured, whic
 - your message and the recent conversation;
 - a bounded summary of the open lab and the installed template catalog;
 - the current proposal, if there is one, and the reasons a previous one was rejected;
-- **everything a tool returns while it answers**: topology details, node settings, logs, console recording text (with terminal control codes removed), snippet run records and captures, the output of console commands and the text of an open console, and any API data it reads.
+- **everything a tool returns while it answers**: topology details, node settings, logs, console recording text (with terminal control codes removed), snippet run records and captures, the output of console commands and the text of an open console, and any API data it reads. When you use **Ask about this output**, the server also sends the redacted screen of your console, and for a recording the recording's title, node and times.
 
 Logs and recordings are free text. They can include anything a device printed or someone typed on a console, such as addresses and hostnames. Recordings, captures, node logs and console output have secret-looking values redacted as described above, and data read through the general API tool has credential-like fields blanked. Redaction recognizes only the secret formats the console profiles know. Do not use a provider you would not trust with that text. Turn off tools to limit the assistant to the lab summary.
 
@@ -325,7 +326,7 @@ No route accepts a step status. A conversation turn may carry `context: {kind: "
 | `{kind: "console_output", node_id}` | Reads the screen of the caller's own open console on that node (`403 console_disabled` when the console tools are off, `404 unknown_node`). With no console open or no console profile, the note says so and has no screen text. |
 | `{kind: "recording", recording_id}` | Checks the caller may view the recording (`404 not_found` for another user's recording or one that does not exist) and adds a note naming it; the model reads the text with `read_recording`. |
 
-Any other key, any text, or a kind that does not exist is refused with `422 invalid_request`. A context needs a lab (`422 invalid_context` without one). The screen text and the recording facts reach the model inside `untrusted_data`, like every tool result.
+Both run in Observe mode whatever `mode` is sent, and both need the assistant's tools (`403 tools_disabled`); the screen also needs the console tools. Any other key, any text, or a kind that does not exist is refused with `422 invalid_request`. A context needs a lab (`422 invalid_context` without one). The screen text and the recording facts reach the model inside `untrusted_data`, like every tool result.
 
 ### Data and risk
 

@@ -8,6 +8,7 @@ service the test scripts, and recordings are real files in the lab's sidecar,
 so the scope rules that answer are the recordings routes' own.
 """
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +31,7 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     use,
     who,
 )
+from tests.test_lab_assistant import parse_sse
 from tests.test_lab_assistant_review import turn
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
 from tests.test_lab_tasks import LAB, console, seed  # noqa: F401 - fixtures
@@ -239,3 +241,110 @@ async def test_saving_a_drafted_snippet_needs_an_administrator(client, who, labs
     saved = await client.post("/api/library/snippets", json={"yaml": draft["yaml"]})
     assert saved.status_code == 200, saved.text
     assert saved.json()["data"]["id"] == "drafted-one"
+
+
+# -- tools off, access, redaction, mode and disclosure ---------------------------------------------------
+
+
+async def test_tools_off_lets_neither_a_screen_nor_a_recording_reach_the_provider(
+    client, who, labs, screen, make_service, monkeypatch,
+):
+    seed(labs)
+    mine = record(labs, "r1-20261122T120000Z-aaaa1111-1", "alice")
+    service = make_service(say("x"))
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_TOOLS_ENABLED", False)
+    for context in (CONSOLE, {"kind": "recording", "recording_id": mine}):
+        response = await start(client, context, status=403)
+        assert response.json()["reason"] == "tools_disabled"
+    assert screen.calls == [] and service.script.calls == []
+
+
+async def test_a_user_without_console_access_gets_no_screen(client, who, labs, screen, make_service):
+    seed(labs)
+    make_service(say("x"))
+    who["user"] = ALICE.model_copy(update={"html5": False})
+    assert (await start(client, CONSOLE, status=403)).json()["reason"] == "console_disabled"
+    assert screen.calls == []
+
+
+def real_console(monkeypatch, tails):
+    """The real ``read_console`` (profile redaction included); only the recorder's open sessions are scripted."""
+    seen = []
+
+    def find_attached(lab_file, lab_id, node_id, console, username):
+        seen.append((node_id, console, username))
+        tail = tails.get(node_id)
+        return None if tail is None else SimpleNamespace(
+            console_tail=tail, console_output_age=2.0, console_input_pending=False, endpoint_busy=False,
+        )
+
+    recorder = SimpleNamespace(find_attached=find_attached)
+    service = lcc.ConsoleCommandService(automation=SimpleNamespace(_recorder=lambda: recorder))
+    monkeypatch.setattr(lcc, "get_console_command_service", lambda: service)
+    return seen
+
+
+async def test_the_screen_is_redacted_by_the_real_console_path_and_is_the_requested_nodes(
+    client, who, labs, console, make_service, monkeypatch,
+):
+    seed(labs)  # node 2 is an IOS router
+    seen = real_console(monkeypatch, {
+        1: "R1# show version\nuptime 3 days\n",
+        2: "R2#show running-config\nenable secret 9 Sup3rS3cretValue\nusername bob secret Hunter2Pass\nR2#",
+    })
+    service = make_service(say("It shows a config."))
+    await finish(service, await start(client, {"kind": "console_output", "node_id": 2}))
+    request = sent(service)
+    assert "Sup3rS3cretValue" not in request and "Hunter2Pass" not in request and "[redacted]" in request
+    assert "uptime 3 days" not in request  # another node's screen is not read
+    assert seen == [(2, "primary", "alice")]
+
+
+async def test_context_turns_run_in_observe_mode_whatever_the_client_sends(client, who, labs, screen, make_service):
+    seed(labs)
+    service = make_service(say("a"), say("b"), say("c"))
+    for mode in ("review", "autonomous"):
+        body = {"message": "Explain.", "lab": LAB, "mode": mode, "context": CONSOLE}
+        response = await client.post(f"{BASE}/turns", json=body)
+        assert response.status_code == 202, response.text
+        record_ = service._turns[response.json()["data"]["id"]]
+        await record_.task
+        assert record_.mode == "observe" and record_.grant_id is None
+        tools = {spec["name"] if isinstance(spec, dict) else spec for spec in service.script.calls[-1]["tools"]}
+        assert not tools & agent.REQUEST_TOOLS
+
+
+async def test_the_console_disclosure_comes_once_per_conversation_for_a_screen(client, who, labs, screen, make_service):
+    seed(labs)
+    service = make_service(say("one"), say("two"))
+    response = await start(client, CONSOLE)
+    await finish(service, response)
+    conversation = response.json()["data"]["conversation_id"]
+    events = parse_sse((await client.get(f"{BASE}/turns/{response.json()['data']['id']}/events")).text)
+    notices = [item["data"] for item in events if item["event"] == "notice"]
+    assert [item["reason"] for item in notices] == ["console_disclosure"]
+    again = await client.post(f"{BASE}/turns", json={
+        "message": "More.", "lab": LAB, "context": CONSOLE, "conversation_id": conversation,
+    })
+    await finish(service, again)
+    events = parse_sse((await client.get(f"{BASE}/turns/{again.json()['data']['id']}/events")).text)
+    assert [item for item in events if item["event"] == "notice"] == []
+
+
+async def test_draft_tasks_after_a_screen_turn_is_a_plain_review_turn_that_offers_propose_tasks(
+    client, who, labs, screen, make_service,
+):
+    seed(labs)
+    service = make_service(say("It is a route table."), say("Drafting."))
+    first = await start(client, CONSOLE)
+    await finish(service, first)
+    conversation = first.json()["data"]["conversation_id"]
+    # The follow-up names the conversation, no context: it is not forced to observe.
+    body = {"message": "Draft lab tasks from this.", "lab": LAB, "mode": "review", "conversation_id": conversation}
+    second = await client.post(f"{BASE}/turns", json=body)
+    assert second.status_code == 202, second.text
+    record_ = service._turns[second.json()["data"]["id"]]
+    await record_.task
+    assert record_.mode == "review"
+    assert "propose_tasks" in {spec["name"] if isinstance(spec, dict) else spec for spec in service.script.calls[-1]["tools"]}
+    assert service._turns[first.json()["data"]["id"]].mode == "observe"

@@ -1289,14 +1289,7 @@ class AgentLoop:
 
     def _disclose_console(self) -> None:
         """Tell the user, once per conversation, that console output goes to the model provider."""
-        if self.conversation.console_disclosed:
-            return
-        self.conversation.console_disclosed = True
-        where = model.provider_display_url(self.service._settings().LAB_ASSISTANT_BASE_URL) or "the configured provider"
-        self.service._emit(self.turn, "notice", {
-            "reason": "console_disclosure",
-            "message": f"Console output the assistant reads is sent to the configured model provider ({where}).",
-        })
+        self.service.disclose_console(self.turn, self.conversation)
 
     # -- tool execution --------------------------------------------------------------
 

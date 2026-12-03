@@ -15,6 +15,8 @@
   export let onClose: () => void;
   /** "Summarize with the assistant" (#564): shown when given. The assistant checks the viewer's access itself. */
   export let onSummarize: ((recording: { id: string; title: string }) => void) | null = null;
+  /** Why it cannot be used now (the assistant's tools are off); empty when it can. */
+  export let summarizeBlockedReason = '';
 
   interface Recording {
     id: string;
@@ -341,12 +343,15 @@
             {/if}
             {#if onSummarize}
               <button type="button" class={buttonClass}
-                disabled={!selected.log_size}
-                title={selected.log_size ? 'Open the assistant with this recording attached' : 'This recording has no text to summarize'}
+                disabled={!selected.log_size || summarizeBlockedReason !== ''}
+                title={summarizeBlockedReason || (selected.log_size ? 'Open the assistant with this recording attached' : 'This recording has no text to summarize')}
                 data-testid="summarize-recording"
-                on:click={() => selected && onSummarize?.({ id: selected.id, title: selected.title })}>
+                on:click={() => selected && !summarizeBlockedReason && onSummarize?.({ id: selected.id, title: selected.title })}>
                 <MessageCircleQuestion class="h-3 w-3" aria-hidden="true" /> Summarize with the assistant
               </button>
+              {#if summarizeBlockedReason}
+                <span class="text-[11px] text-gray-400" data-testid="summarize-recording-reason">{summarizeBlockedReason}</span>
+              {/if}
             {/if}
             <button type="button"
               class="inline-flex items-center gap-1.5 rounded-md border border-red-500/40 px-2 py-1 text-xs text-red-200 hover:bg-red-500/15 disabled:opacity-40"

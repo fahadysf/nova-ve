@@ -54,6 +54,17 @@ describe('Summarize with the assistant', () => {
     expect(onSummarize).toHaveBeenCalledWith({ id: '3--r1-20261122T120000Z-aaaa1111-1.cast', title: 'Lab / R1' });
   });
 
+  it('is disabled with a visible reason when the assistant cannot read recordings', async () => {
+    apiGetData.mockResolvedValue([entry()]);
+    const onSummarize = vi.fn();
+    await select({ onSummarize, summarizeBlockedReason: 'The assistant\u2019s tools are off, so it cannot read a recording.' });
+    const button = (await screen.findByTestId('summarize-recording')) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(screen.getByTestId('summarize-recording-reason').textContent).toContain('tools are off');
+    await fireEvent.click(button);
+    expect(onSummarize).not.toHaveBeenCalled();
+  });
+
   it('is absent when the assistant is not offered', async () => {
     apiGetData.mockResolvedValue([entry()]);
     await select({});

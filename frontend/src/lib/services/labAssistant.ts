@@ -812,9 +812,17 @@ export const SUMMARIZE_RECORDING_TEXT = 'Summarize this recording.';
 export const DRAFT_TASKS_TEXT = 'Draft lab tasks from this.';
 export const DRAFT_SNIPPET_TEXT = 'Draft a console snippet from this.';
 
+/** Why "Summarize with the assistant" cannot be used now, or an empty string. */
+export function summarizeBlockedReason(status: AssistantStatus | null): string {
+  if (!status?.enabled) return 'The lab assistant is off.';
+  if (!status.tools?.enabled) return 'The assistant\u2019s tools are off, so it cannot read a recording.';
+  return '';
+}
+
 /** Why "Ask the assistant about this output" cannot be used now, or an empty string. */
 export function askOutputBlockedReason(status: AssistantStatus | null): string {
   if (!status?.enabled) return 'The lab assistant is off.';
+  if (!status.tools?.enabled) return 'The assistant\u2019s tools are off, so it cannot read a console.';
   if (!status.tools?.console) return 'Needs the assistant\u2019s console tools, which an administrator has turned off.';
   return '';
 }

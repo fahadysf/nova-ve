@@ -1642,3 +1642,26 @@ async def test_stop_also_cancels_a_hint_turn_running_in_the_grants_conversation(
     stopped = await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
     assert stopped.status_code == 200
     assert auto._turns[turn_id].status == "cancelled"
+
+
+@pytest.mark.parametrize("context", [
+    {"kind": "console_output", "node_id": 1},
+    {"kind": "recording", "recording_id": "1--nothing-20261122.cast"},
+])
+async def test_a_screen_or_recording_turn_in_a_live_grants_conversation_applies_nothing(client, auto, labs, monkeypatch, context):
+    _grant, conversation_id = await grant_on(client)
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", True)
+    before = ram(labs)
+    auto.script.steps[:] = [use(call("update_node", node_id=1, changes={"ram": before + 64})), say("Done.")]
+    response = await client.post(f"{BASE}/turns", json={**start_turn_body(conversation_id), "context": context})
+    if context["kind"] == "recording":
+        # No such recording: refused before any model call, so nothing could have been applied either.
+        assert response.status_code == 404
+        assert ram(labs) == before
+        return
+    assert response.status_code == 202, response.text
+    record = auto._turns[response.json()["data"]["id"]]
+    await record.task
+    await auto.settle()
+    assert record.mode == "observe" and record.grant_id is None and ram(labs) == before
+    assert payload(tool_messages(auto.script.calls[-1])[-1])["error"]["reason"] == "not_in_mode"

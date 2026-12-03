@@ -1557,9 +1557,10 @@ class LabAssistantService:
         context: dict | None = None,
     ) -> dict:
         self._require_configured()
-        if context and context.get("kind") == "hint":
-            # A hint is an answer, never an action: whatever mode the client sent (Autonomous included), the
-            # server runs it in observe mode, with no change tools and no grant.
+        if context and context.get("kind") in ("hint", "console_output", "recording"):
+            # A hint, or a question about a console screen or a recording, is an answer, never an action: whatever
+            # mode the client sent (Autonomous included), the server runs it in observe mode, with no change tools
+            # and no grant.
             mode = agent.MODE_OBSERVE
         if mode not in agent.MODE_TOOLS:
             raise AssistantRefusal(422, "invalid_request", "That assistant mode does not exist.")
@@ -1615,6 +1616,8 @@ class LabAssistantService:
         self._turns[turn.id] = turn
         conversation.active_turn_id = turn.id
         self._emit(turn, "accepted", {"turn_id": turn.id, "conversation_id": conversation.id})
+        if context and context.get("kind") == "console_output":
+            self.disclose_console(turn, conversation)
         turn.task = asyncio.create_task(self._run_turn(turn, conversation, text), name=f"lab-assistant-{turn.id}")
         if hint_args is not None:
             # Only an accepted turn counts as a hint asked for. This await comes after the turn is registered: the
@@ -1626,6 +1629,24 @@ class LabAssistantService:
             except Exception:  # noqa: BLE001 — the hint log must never fail a turn that is already running
                 logger.exception("lab assistant turn %s: recording the hint failed", turn.id)
         return self._turn_view(turn)
+
+    def disclose_console(self, turn: "Turn", conversation: "Conversation") -> None:
+        """Tell the user, once per conversation, that console output goes to the model provider."""
+        if conversation.console_disclosed:
+            return
+        conversation.console_disclosed = True
+        where = model.provider_display_url(self._settings().LAB_ASSISTANT_BASE_URL) or "the configured provider"
+        self._emit(turn, "notice", {
+            "reason": "console_disclosure",
+            "message": f"Console output the assistant reads is sent to the configured model provider ({where}).",
+        })
+
+    def _require_tools(self) -> None:
+        """A console screen or a recording reaches the provider only through the assistant's tools being on."""
+        if not self._tools_active():
+            raise AssistantRefusal(
+                403, "tools_disabled", "The assistant's tools are off, so it cannot read a console or a recording.",
+            )
 
     async def _context_note(self, user: UserRead, scoped: str | None, context: dict) -> tuple[str, tuple]:
         """The data note for a turn started from the task panel (#564): the step, the level rule and the status.
@@ -1678,6 +1699,7 @@ class LabAssistantService:
 
         if scoped is None:
             raise AssistantRefusal(422, "invalid_context", "Asking about console output needs an open lab.")
+        self._require_tools()
         if not agent.console_available(self._settings(), scoped, user):
             raise AssistantRefusal(
                 403, "console_disabled",
@@ -1730,6 +1752,7 @@ class LabAssistantService:
 
         if scoped is None:
             raise AssistantRefusal(422, "invalid_context", "Summarizing a recording needs an open lab.")
+        self._require_tools()
         recording_id = str(context["recording_id"])
         try:
             async with self._db() as session:
