@@ -712,6 +712,24 @@
       </button>
     {/if}
     <div id={fault ? `approval-fault-change-${plan.id}` : undefined} class="contents">
+    {#if fault && showChange && fault.check_list?.length}
+      <div class="min-w-0 space-y-0.5" data-testid="approval-fault-checks">
+        <p class="text-gray-300">Fixed when {fault.check_list.length === 1 ? 'this check passes' : 'these checks pass'}:</p>
+        <ul class="min-w-0 space-y-1 rounded border border-gray-800 bg-gray-950 p-1.5 text-[10px]">
+          {#each fault.check_list as check, index (index)}
+            <li class="min-w-0 break-words [overflow-wrap:anywhere]" data-testid="approval-fault-check">
+              <span class="text-gray-100">{check.node}</span> runs <span class="font-mono text-gray-100">{check.command}</span>
+              ({check.match === 'all' ? 'every pattern must agree' : 'any pattern may agree'}):
+              <ul class="ml-3">
+                {#each check.expect as expect, position (position)}
+                  <li class="text-gray-300">{expect.present ? 'must appear' : 'must not appear'}: <span class="font-mono text-gray-100">{expect.pattern}</span></li>
+                {/each}
+              </ul>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
     {#if !changeShown}
       <!-- The lines stay out of the page until asked for: the approval still covers exactly these lines. -->
     {:else if run && run.lines.length}

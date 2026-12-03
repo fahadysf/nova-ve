@@ -496,8 +496,18 @@ export interface AssistantConsoleConfigPreview {
     profile: { id: string; name: string };
     /** Exactly as they will be typed; `first-word [redacted]` once the plan has ended. */
     lines: { index: number; line: string }[];
-    /** A practice fault's title and how many checks tell it is fixed. */
-    fault?: { title: string; checks: number };
+    /** A practice fault's title, and the checks that tell it is fixed (shown only behind the spoiler toggle). */
+    fault?: {
+      title: string;
+      checks: number;
+      check_list?: {
+        node_id: number;
+        node: string;
+        command: string;
+        match: 'all' | 'any';
+        expect: { pattern: string; present: boolean }[];
+      }[];
+    };
     save: boolean;
     apply_mode: 'line_by_line' | 'commit';
     /** How this platform applies the lines, in words. */

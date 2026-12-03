@@ -2743,7 +2743,17 @@ class LabAssistantService:
             # The card names the exercise and keeps the lines behind a "spoils the exercise" toggle.
             design["fault"] = fault
             preview["fault"] = True
-            preview["diff"]["fault"] = {"title": fault["title"], "checks": len(fault["checks"])}
+            nodes = data.get("nodes") or {}
+            preview["diff"]["fault"] = {
+                "title": fault["title"], "checks": len(fault["checks"]),
+                # What tells the fault is fixed, for the approver (behind the same toggle as the lines).
+                "check_list": [
+                    {"node_id": check["node_id"], "node": _node_name(nodes.get(str(check["node_id"])) or {},
+                                                                    check["node_id"]),
+                     "command": check["command"], "match": check["match"], "expect": check["expect"]}
+                    for check in fault["checks"]
+                ],
+            }
         return {
             "kind": KIND_CONSOLE_CONFIG, "design": design,
             "preview": preview, "nodes": [_bound_node(request.node_id, node)], "destructive": False,

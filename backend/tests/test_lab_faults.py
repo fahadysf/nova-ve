@@ -170,7 +170,10 @@ async def test_inject_fault_is_a_console_config_plan_whose_card_names_the_exerci
     assert plan["kind"] == "console_config" and plan["valid"] and not plan["confirm_required"]
     assert plan["preview"]["summary"] == f"Inject a practice fault on R1: {TITLE}"
     assert plan["preview"]["fault"] is True
-    assert plan["preview"]["diff"]["fault"] == {"title": TITLE, "checks": 1}
+    assert plan["preview"]["diff"]["fault"] == {"title": TITLE, "checks": 1, "check_list": [{
+        "node_id": 1, "node": "R1", "command": "show ip ospf neighbor", "match": "all",
+        "expect": [{"pattern": "FULL", "present": True}],
+    }]}
     assert plan["design"]["fault"]["title"] == TITLE and plan["design"]["save"] is False
     # The binding covers the exact lines: the card can show them (behind its toggle) as they will be typed.
     assert [entry["line"] for entry in plan["preview"]["diff"]["lines"]] == FAULT_LINES

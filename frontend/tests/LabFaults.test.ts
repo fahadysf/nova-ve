@@ -57,7 +57,13 @@ function faultPlan(overrides: Record<string, unknown> = {}): AssistantConsoleCon
     ...plan.preview,
     fault: true,
     summary: `Inject a practice fault on R1: ${TITLE}`,
-    diff: { ...plan.preview.diff, fault: { title: TITLE, checks: 1 } }
+    diff: {
+      ...plan.preview.diff,
+      fault: {
+        title: TITLE, checks: 1,
+        check_list: [{ node_id: 1, node: 'R1', command: 'show ip ospf neighbor', match: 'all', expect: [{ pattern: 'FULL', present: true }] }]
+      }
+    }
   };
   return plan;
 }
@@ -107,6 +113,8 @@ describe('the card that asks for a fault', () => {
     const card = screen.getByTestId('approval-card');
     expect(card.textContent).not.toContain('ospf cost');
     expect(screen.queryByTestId('approval-config-lines')).toBeNull();
+    expect(screen.queryByTestId('approval-fault-checks')).toBeNull();
+    expect(card.textContent).not.toContain('show ip ospf neighbor');
     const toggle = screen.getByTestId('approval-fault-toggle');
     expect(toggle.textContent).toContain('Show the change (spoils the exercise)');
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
@@ -116,7 +124,11 @@ describe('the card that asks for a fault', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(screen.getAllByTestId('approval-config-line')).toHaveLength(3);
     expect(card.textContent).toContain('ospf');
+    const check = screen.getByTestId('approval-fault-check');
+    expect(check.textContent).toContain('R1 runs show ip ospf neighbor');
+    expect(check.textContent).toContain('must appear: FULL');
     await fireEvent.click(toggle);
+    expect(screen.queryByTestId('approval-fault-checks')).toBeNull();
     expect(screen.queryByTestId('approval-config-lines')).toBeNull();
   });
 
