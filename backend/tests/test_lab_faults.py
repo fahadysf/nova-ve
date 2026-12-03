@@ -325,6 +325,8 @@ VYOS_LINES = [
     # Allowed.
     ("set interfaces ethernet eth1 disable", False), ("set interfaces ethernet eth1 address 10.0.0.1/24", False),
     ("set protocols ospf interface eth1 cost 50", False), ("delete interfaces ethernet eth1 disable", False),
+    # Verbs are stripped however often they repeat (`set` alone would read as an abbreviation of set-key).
+    ("set set interfaces ethernet eth1 disable", False),
 ]
 
 
