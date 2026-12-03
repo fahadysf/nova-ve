@@ -1237,6 +1237,11 @@
           type: node.type,
           template: node.template,
           console: node.console,
+          secondConsole: node.secondConsole?.trim() || null,
+          onOpenConsole: (id: number, mode: 'primary' | 'second') => {
+            const current = $labState.nodes[String(id)];
+            if (current) dispatch('console', { nodeId: id, node: current, mode });
+          },
           nodeId: node.id,
           interfaces: node.interfaces ?? [],
           connectedInterfaceIndexes: connectedInterfaceIndexesForNode(node),

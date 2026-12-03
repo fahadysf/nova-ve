@@ -5,6 +5,7 @@
   import { createEventDispatcher } from 'svelte';
   import { Handle, Position } from '@xyflow/svelte';
   import { Info, Play, Server, Square } from 'lucide-svelte';
+  import { consoleIconFor, consoleLabelFor } from '$lib/services/consoleIcons';
   import PortLayer from './PortLayer.svelte';
   import NodeGlyphIcon from '$lib/components/NodeGlyphIcon.svelte';
   import { isNodeGlyph, packGlyph } from '$lib/services/nodeIcons';
@@ -36,6 +37,8 @@
     type?: string;
     template?: string;
     console?: string;
+    secondConsole?: string | null;
+    onOpenConsole?: (nodeId: number, mode: 'primary' | 'second') => void;
     nodeId?: number;
     interfaces?: NodeInterface[];
     connectedInterfaceIndexes?: number[];
@@ -68,6 +71,30 @@
     }
   }
 
+  const INTERACTIVE_DBLCLICK_SELECTOR =
+    'button, a, input, select, textarea, .nodrag, [data-port-node-id], [data-port-interface-index], [data-port-new-connection], [data-testid="port-new-connection-handle"]';
+
+  function openConsoleShortcut(event: MouseEvent, mode: 'primary' | 'second') {
+    event.stopPropagation();
+    if (canOpenConsole && typeof nodeId === 'number') {
+      data.onOpenConsole?.(nodeId, mode);
+    }
+  }
+
+  function handleCardDblClick(event: MouseEvent) {
+    if (!canOpenConsole) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest(INTERACTIVE_DBLCLICK_SELECTOR)) {
+      return;
+    }
+    event.stopPropagation();
+    if (typeof nodeId === 'number') {
+      data.onOpenConsole?.(nodeId, 'primary');
+    }
+  }
+
   // Flat neutral card face (#254): type is carried by the icon glyph only —
   // no type/template text on the node face.
   // #421: the active theme resolves one fallback glyph per node (pack or
@@ -87,6 +114,7 @@
 
   $: running = data.status === 2;
   $: transitioning = data.transientStatus === 'starting' || data.transientStatus === 'stopping';
+  $: canOpenConsole = running && !transitioning;
   $: interfaces = data.interfaces ?? [];
   $: nodeId = data.nodeId ?? 0;
 
@@ -100,12 +128,20 @@
     : running
       ? 'shadow-[0_0_0_2px_rgb(var(--emerald-400-rgb))]'
       : 'shadow-[0_0_0_2px_rgb(var(--gray-500-rgb))]';
+
+  $: secondConsoleValue = data.secondConsole?.trim() || null;
+  $: primaryConsoleLabel = consoleLabelFor(data.console);
+  $: primaryConsoleIcon = consoleIconFor(data.console);
+  $: secondConsoleLabel = secondConsoleValue ? consoleLabelFor(secondConsoleValue) : null;
+  $: secondConsoleIcon = secondConsoleValue ? consoleIconFor(secondConsoleValue) : null;
 </script>
 
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="nb-card group relative min-w-[10.5rem] rounded-lg border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] px-3.5 py-2 transition-colors hover:border-[var(--card-canvas-border-hover)] hover:bg-[var(--card-canvas-bg-hover)]"
   data-testid="custom-node-card"
   data-link-dragging={['port_pressed', 'dragging', 'near_target'].includes($dragLinkStore.state)}
+  on:dblclick={handleCardDblClick}
 >
   <Handle
     type="source"
@@ -119,7 +155,7 @@
     id="default"
     class="!h-1 !w-1 !border-0 !bg-transparent !opacity-0 !pointer-events-none"
   />
-  <div class="flex items-center gap-2.5 py-1.5 pr-2">
+  <div class="flex items-center gap-2.5 py-1.5">
     <div
       data-testid="node-icon-container"
       class={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-[var(--card-canvas-icon-bg)] text-[var(--card-canvas-sub-fg)] transition-colors group-hover:bg-[var(--card-canvas-icon-bg-hover)] group-hover:text-[var(--card-canvas-name-fg)] ${iconStateRing}`}
@@ -199,28 +235,68 @@
     on:port:mouseleave={(e) => dispatch('port:mouseleave', e.detail)}
   />
 
-  {#if data.onLifecycleAction}
-    <button
-      type="button"
-      class="node-lifecycle nodrag absolute right-1 top-1 inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] hover:text-[var(--card-canvas-name-fg)] disabled:cursor-wait"
-      class:node-lifecycle-pending={transitioning}
-      disabled={transitioning}
-      aria-label={`${transitioning ? (data.transientStatus === 'starting' ? 'Starting' : 'Stopping') : (running ? 'Stop' : 'Start')} ${data.label}`}
-      title={transitioning ? (data.transientStatus === 'starting' ? 'Starting' : 'Stopping') : (running ? 'Stop node' : 'Start node')}
-      data-testid="node-lifecycle-button"
-      on:click={runLifecycle}
-      on:pointerdown|stopPropagation
-      on:mousedown|stopPropagation
-      on:mouseup|stopPropagation
-    >
-      {#if transitioning}
-        <span class="h-2 w-2 animate-pulse rounded-full bg-amber-300" aria-hidden="true"></span>
-      {:else if running}
-        <Square class="h-3 w-3" aria-hidden="true" />
-      {:else}
-        <Play class="h-3 w-3" aria-hidden="true" />
+  {#if canOpenConsole || data.onLifecycleAction}
+    <div class="absolute right-1 top-1 flex items-center gap-1">
+      {#if canOpenConsole}
+        <div class="node-console-shortcuts flex items-center gap-1 transition-opacity">
+          <button
+            type="button"
+            class="nodrag inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
+            aria-label={`Open primary ${primaryConsoleLabel} console for ${data.label}`}
+            title={`Open primary ${primaryConsoleLabel} console`}
+            data-testid="node-console-primary-button"
+            on:click={(event) => openConsoleShortcut(event, 'primary')}
+            on:pointerdown|stopPropagation
+            on:mousedown|stopPropagation
+            on:mouseup|stopPropagation
+            on:dblclick|stopPropagation
+          >
+            <svelte:component this={primaryConsoleIcon} class="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+          {#if secondConsoleLabel && secondConsoleIcon}
+            <button
+              type="button"
+              class="nodrag inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
+              aria-label={`Open second ${secondConsoleLabel} console for ${data.label}`}
+              title={`Open second ${secondConsoleLabel} console`}
+              data-testid="node-console-second-button"
+              on:click={(event) => openConsoleShortcut(event, 'second')}
+              on:pointerdown|stopPropagation
+              on:mousedown|stopPropagation
+              on:mouseup|stopPropagation
+              on:dblclick|stopPropagation
+            >
+              <svelte:component this={secondConsoleIcon} class="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          {/if}
+        </div>
       {/if}
-    </button>
+
+      {#if data.onLifecycleAction}
+        <button
+          type="button"
+          class="node-lifecycle nodrag inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] hover:text-[var(--card-canvas-name-fg)] disabled:cursor-wait"
+          class:node-lifecycle-pending={transitioning}
+          disabled={transitioning}
+          aria-label={`${transitioning ? (data.transientStatus === 'starting' ? 'Starting' : 'Stopping') : (running ? 'Stop' : 'Start')} ${data.label}`}
+          title={transitioning ? (data.transientStatus === 'starting' ? 'Starting' : 'Stopping') : (running ? 'Stop node' : 'Start node')}
+          data-testid="node-lifecycle-button"
+          on:click={runLifecycle}
+          on:pointerdown|stopPropagation
+          on:mousedown|stopPropagation
+          on:mouseup|stopPropagation
+          on:dblclick|stopPropagation
+        >
+          {#if transitioning}
+            <span class="h-2 w-2 animate-pulse rounded-full bg-amber-300" aria-hidden="true"></span>
+          {:else if running}
+            <Square class="h-3 w-3" aria-hidden="true" />
+          {:else}
+            <Play class="h-3 w-3" aria-hidden="true" />
+          {/if}
+        </button>
+      {/if}
+    </div>
   {/if}
 
   <button
@@ -231,6 +307,7 @@
     data-testid="node-info-button"
     on:click={openInfo}
     on:pointerdown|stopPropagation
+    on:dblclick|stopPropagation
   >
     <Info class="h-2 w-2" />
   </button>
@@ -240,6 +317,9 @@
   /* Keep the connection points mounted: Svelte Flow measures these anchors. */
   @media (hover: hover) and (pointer: fine) {
     .nb-card:not(:hover):not(:focus-within) .node-lifecycle:not(.node-lifecycle-pending) {
+      opacity: 0;
+    }
+    :global(.svelte-flow__node:not(.selected)) .nb-card:not(:hover):not(:focus-within) .node-console-shortcuts {
       opacity: 0;
     }
     .nb-card:where(:not(:hover):not(:focus-within):not([data-link-dragging='true'])) :global(.port-affordance) {
