@@ -1598,3 +1598,23 @@ async def test_a_store_that_cannot_be_opened_is_neither_set_aside_nor_written(cl
     monkeypatch.setattr(RealPath, "open", original)
 
     assert path.read_text() == good and not list(path.parent.glob("faults.json.unreadable-*"))
+
+
+
+async def test_the_summary_hides_every_diff_while_a_set_aside_store_lies_beside_it(client, faults, autonomous_on):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+    await auto_turn(client, service, conversation_id,
+                    use(call("apply_console_config", node_id=1, lines=["interface Loopback9"])), say("Done."))
+    path = lab_faults.faults_path(lab_file())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{damaged")
+    # The next write sets the damaged store aside and starts a new, readable one.
+    await lab_faults.add_record(lab_file(), a_record(state="restored"))
+    (aside,) = list(path.parent.glob("faults.json.unreadable-*"))
+
+    assert (await summary_node(client, grant["id"]))["diff"] == HIDDEN
+
+    # An administrator removed (or merged) the set-aside file: the diff shows again.
+    aside.unlink()
+    assert (await summary_node(client, grant["id"]))["diff"]["status"] == "ok"

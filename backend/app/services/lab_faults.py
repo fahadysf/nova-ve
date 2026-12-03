@@ -111,8 +111,12 @@ def _load_strict(path: Path) -> list[dict]:
 def _hidden_nodes(path: Path, lab_id: str) -> set[int] | None:
     """The nodes of the lab ``lab_id`` that carry an active practice fault, and those named by any record set aside
     (it may be one); ``None`` when a set-aside record names no node that can be read, so any node may carry one.
-    Raises :class:`StoreUnreadable` when the store exists but cannot be read."""
+    Raises :class:`StoreUnreadable` when the store exists but cannot be read. Also ``None`` while a store set aside
+    as unreadable (``faults.json.unreadable-*``) lies beside it: its records may be active faults on any node, until
+    an administrator removes that file or merges what it holds back into the store."""
     _load_strict(path)
+    if path.parent.is_dir() and any(path.parent.glob(f"{path.name}.unreadable-*")):
+        return None
     good, bad = _read(path)
     nodes = {int(record["node_id"]) for record in good if record.get("state") == ACTIVE and record.get("lab_id") == lab_id}
     for entry in bad:
