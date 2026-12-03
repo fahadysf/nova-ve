@@ -169,6 +169,35 @@ The assistant signs in only on its hidden session, never on a console you have o
 
 The first time the assistant uses a console in a conversation, the conversation shows a notice that console output it reads is sent to the model provider. Console text is not filtered beyond the secret redaction above, so do not enable this with a provider you would not trust with device output.
 
+## Guided tasks
+
+A lab can carry a list of tasks: exercises with steps for a student to work through. When a lab has tasks (or you may write them), the assistant panel shows a **Tasks** tab beside the conversation.
+
+### Step status comes from the devices
+
+Each step has a status chip with an icon and words: **Done**, **Not done**, **Could not check** (with the reason) or **Not checked**. A step's status is set in one place only: the server's own check of the devices. Nothing you type, no button on the page and nothing the assistant says can mark a step done. If the assistant tells you a step is done, look at the chip: only a check changes it.
+
+### Check my work
+
+**Check my work** types the step's check commands on the lab's nodes, as you, and tests the output against the patterns its author wrote. The step is **Done** when every check passes, **Not done** when a check ran and failed, and **Could not check** when a check could not run. Open **Why: what the devices showed** under the step to see the output the verdict is based on (secrets are removed, and long output is cut to about 600 characters around the first match).
+
+- Checks run only read-only commands such as `show ip ospf neighbor`. A command that configures, saves or pings, or that uses a character the console profile rejects, is refused when tasks are saved and again every time a check runs. Whether a pipe such as `| include` is accepted depends on the node's console profile; a pipe the profile does not allow is refused.
+- A check needs the assistant and **Let the assistant read node consoles** to be on, a running node with a supported console, and a console that is free: if you have the node's console open and are typing, or someone else is using it, the check reports **busy**. The reasons you can see are: node not running, no supported console, console access turned off, command not read-only, busy, took too long, console needs a saved sign-in, console inside a session to another device, console not available, or output cut off (the command output was cut off, so a pattern that must not appear cannot be confirmed).
+- A step without checks has no **Check my work**: only its author can confirm it.
+- The assistant can run the same check for you in the conversation (the tool `check_my_work`), and it can read the task list and your progress (`get_tasks`). It never sees the hints or the checks, but the evidence of a check it runs includes the command that was typed and the matching device output.
+
+Your progress is yours: it is stored on the server per user and per lab, readable only by the service, and starts again if the lab at that path is replaced. A verdict holds only for the checks it was reached with: when an author changes a step's checks, the step reads as not checked until you check it again. If a command's output was cut off and a pattern must not appear, the check reports **output cut off** instead of passing. **Clear my progress** removes it.
+
+### Hints
+
+Each step can offer three hints: a **Nudge**, the **Command** to use, and the full **Solution**. An authored hint is shown exactly as written. The solution asks "Show the full solution?" first. If the author wrote no hint at a level, the button asks the assistant instead: it answers in the conversation at that level (a nudge names no commands and no values, a command hint names the command family, a solution gives the steps). The server reads the step itself, so the request carries only which step and which level. The hints you used are recorded in your progress; the answer never changes a status. A hint always runs in Observe mode, even in a conversation with Autonomous mode on: it can read, never change anything.
+
+### Writing tasks
+
+If you are an administrator or have the editor role, **Edit tasks** opens a form (no JSON): a title and instructions for each task; for each step its text, optional checks and the three hints. A check is a node, a read-only command, one to eight patterns (regular expressions that must appear or must not appear in the output) and whether **all** or **any** of the patterns must agree. Limits: 50 tasks per lab, 20 steps per task, 8 checks per step, 8 patterns per check. The server checks that a pattern compiles as a Python regular expression (so `(?i)` and `(?P<name>…)` work) and does not nest repetitions such as `(a+)+`; the form leaves that to the server and shows where it refused, for example "Task 1, step 2, check 1, pattern 1". Being the lab's owner does not give editing rights: someone who clones a lab owns the copy, and must not read its answers. **Save tasks** sends the list with the revision you opened; if the lab changed meanwhile nothing is saved and you are asked to reload.
+
+In Review mode you can ask the assistant to draft tasks (`propose_tasks`). It shows an approval card with the task list before and after; approving saves it as the form does. The new list replaces the tasks shown, so the card shows what would be removed. Task entries from another format are never removed; the editor says how many are kept but not shown. In Autonomous mode the assistant can read tasks and check your work, and can propose a task list, but a task list always stays an approval card (reason: a new task list is never applied automatically).
+
 ## Whose access it uses
 
 For each answer, nova-ve issues the assistant two short-lived credentials that act as you:
@@ -235,6 +264,7 @@ A single-step answer can still propose builds, edits and layouts. It cannot look
 - "Arrange the nodes in a tidy tree with `core` at the top."
 - In Review mode: "Give R1 2 GB of memory and four interfaces."
 - In Review mode: "Start R1 and R2." or "Add 80 ms of delay to the link between R1 and R2."
+- With tasks: "Check step 2 of the OSPF task." or, in Review mode, "Draft three tasks that walk through bringing up OSPF between R1 and R2."
 
 ## Administering the assistant
 
@@ -259,6 +289,21 @@ Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.
 The [activity log](../operations/activity-log.md) records each tool call as an `assistant.tool` event, next to the existing `assistant.request` (one per answer) and `assistant.apply` (a confirmed plan) events. When the assistant stores a plan or a request for approval, an `assistant.plan` event records its kind, the lab and the plan ID. An `assistant.apply` event records the plan's kind, the outcome, whether it was a Review mode request, and that you confirmed it (`approval`). The change itself is also recorded by the usual event for it, as you: node and interface settings as a `lab.edit` event, which records only counts (nodes, fields and interfaces changed, nodes that need a restart) and never the values; starting, stopping, wiping or deleting a node by its node event; and link settings as a `link.control` event. A tool event holds the answer's turn ID, the tool name, the mode, the outcome (success, failed or denied), the duration, the size of the result in bytes, and the node ID when the call named one. It never holds the tool's arguments or output, or your message or the model's reply.
 
 Autonomous mode adds `assistant.autonomy.grant` (a session turned on, or refused with the reason: its ID, the conversation, the lab ID, its length and budgets), `assistant.autonomy.end` (once per session: how it ended, why, the changes and lines used and its length; a session that a backend restart ends has no end event) and `assistant.autonomy.fallback` (a request that stayed a card: the session, the plan, its kind and the reason). Each change the server applied is an `assistant.apply` event with `approval` set to `autonomy_grant` and the session's `grant_id`, next to the change's own event as you. These events hold IDs and counts only.
+
+### Task routes
+
+These routes work on a lab's tasks. They are session-only: they refuse API tokens, because a check types into your consoles and progress is personal. They need access to the lab; changing tasks and reading hints and patterns needs the administrator or editor role.
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/labs/{lab}/tasks` | The tasks with every hint removed and `hints_available` for each step. Each check shows only its node, command and match rule: its patterns could give the answer away. `?include_hints=1` (editors only) adds the hints and the patterns. `unsupported` counts entries in another format, which are kept but not listed. |
+| `PUT /api/labs/{lab}/tasks` | Replaces the tasks that have this format with `{tasks, revision}`; entries in another format (for example from an imported lab) are kept untouched. Refused with `412 stale` when the lab changed since that revision. The reasons for a refused list are `invalid_tasks`, `unknown_node`, `bad_pattern`, `too_many`, `command_not_read_only` and `no_profile`, each with the field `path`. |
+| `POST /api/labs/{lab}/tasks/{task}/steps/{step}/check` | Runs the step's checks (needs the assistant and its console setting: `404 assistant_disabled` when the assistant is off, `403 console_disabled` when its console tools are). Answers `done`, `not_done` or `error` with a reason and the evidence. `409 no_checks` for a step without checks. |
+| `POST /api/labs/{lab}/tasks/{task}/steps/{step}/hint` | Serves `{level}` of `nudge`, `command` or `solution` (the solution needs `confirm: true`, a real boolean). `404 no_hint` when the author wrote none. |
+| `GET /api/labs/{lab}/tasks/progress` | The caller's own progress. |
+| `POST /api/labs/{lab}/tasks/progress/reset` | Clears the caller's own progress. |
+
+No route accepts a step status. A conversation turn may carry `context: {kind: "hint", task_id, step_id, level, confirm}` (`confirm: true` for a solution); the server builds the data note from the lab and refuses any other field.
 
 ### Data and risk
 

@@ -234,6 +234,7 @@ def plan_of_kind(kind, design=None, *, link_id=None, preview=None):
     (plan_of_kind("node_remove", {"node_id": 1}), layout_lab(), "node_removal"),
     (plan_of_kind("console_config", {"node_id": 1, "lines": ["x"], "save": False}), layout_lab(),
      "console_not_in_this_release"),
+    (plan_of_kind("tasks", {"tasks": []}), layout_lab(), "tasks_need_review"),
     (plan_of_kind("layout"), layout_lab(), None),
     (plan_of_kind("lifecycle", {"operation": "wipe", "node_ids": [2]}), layout_lab(), "wipe"),
     (plan_of_kind("lifecycle", {"operation": "start", "node_ids": [2]}), lab_with_cloud(), None),
@@ -1583,3 +1584,61 @@ async def test_the_budget_is_given_back_once_when_both_the_hold_and_the_turn_see
     response = await client.post(f"{BASE}/turns", json=start_turn_body(conversation_id))
     await auto._turns[response.json()["data"]["id"]].task
     assert record.plans_applied == 1 and ram(labs) == 128
+
+
+async def test_autonomous_offers_the_task_tools_and_a_task_list_always_stays_a_card(client, auto, labs, monkeypatch):
+    from app.services import lab_tasks
+
+    assert {"get_tasks", "propose_tasks"} <= agent.allowed_tools(agent.MODE_AUTONOMOUS, False, False)
+    assert "check_my_work" not in agent.allowed_tools(agent.MODE_AUTONOMOUS, False, False)
+    assert "check_my_work" in agent.allowed_tools(agent.MODE_AUTONOMOUS, True, False)
+    monkeypatch.setattr(lab_tasks, "can_write_tasks", lambda user, data: True)
+    task = {"id": 1, "title": "OSPF", "body": "", "steps": [{"id": 1, "text": "Neighbors"}]}
+    _grant, conversation_id = await grant_on(client)
+    snapshot, _events = await auto_turn(
+        client, auto, conversation_id, use(call("propose_tasks", tasks=[task])), say("Waiting for you."),
+    )
+    [found] = [data_of(result) for result in results(auto)]
+    assert (found["status"], found["autonomy"]["reason"]) == ("awaiting_approval", "tasks_need_review")
+    assert "tasks" not in saved(labs) or saved(labs)["tasks"] == []
+    [step] = snapshot["steps"]
+    assert step["label"].endswith("awaiting approval")
+
+
+async def test_a_hint_turn_in_a_live_grants_conversation_applies_nothing(client, auto, labs, monkeypatch):
+    task = {"id": 1, "title": "OSPF", "body": "", "steps": [{"id": 1, "text": "Neighbors", "hints": {"nudge": "x"}}]}
+    rewrite(labs, lambda document: document.update({"tasks": [task]}))
+    _grant, conversation_id = await grant_on(client)
+    before = ram(labs)
+    auto.script.steps[:] = [use(call("update_node", node_id=1, changes={"ram": before + 64})), say("Done.")]
+    body = {**start_turn_body(conversation_id), "context": {"kind": "hint", "task_id": 1, "step_id": 1, "level": "nudge"}}
+    response = await client.post(f"{BASE}/turns", json=body)
+    assert response.status_code == 202, response.text
+    record = auto._turns[response.json()["data"]["id"]]
+    await record.task
+    await auto.settle()
+    assert record.mode == "observe" and ram(labs) == before
+    refused = payload(tool_messages(auto.script.calls[-1])[-1])
+    assert refused["error"]["reason"] == "not_in_mode"
+
+
+async def test_stop_also_cancels_a_hint_turn_running_in_the_grants_conversation(client, auto, labs):
+    task = {"id": 1, "title": "OSPF", "body": "", "steps": [{"id": 1, "text": "Neighbors", "hints": {"nudge": "x"}}]}
+    rewrite(labs, lambda document: document.update({"tasks": [task]}))
+    grant, conversation_id = await grant_on(client)
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    async def hold(info):
+        entered.set()
+        await gate.wait()
+        return say("never")
+
+    auto.script.steps[:] = [hold]
+    body = {**start_turn_body(conversation_id), "context": {"kind": "hint", "task_id": 1, "step_id": 1, "level": "nudge"}}
+    response = await client.post(f"{BASE}/turns", json=body)
+    turn_id = response.json()["data"]["id"]
+    await asyncio.wait_for(entered.wait(), 5)
+    assert auto._turns[turn_id].mode == "observe" and auto._turns[turn_id].status == "running"
+    stopped = await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
+    assert stopped.status_code == 200
+    assert auto._turns[turn_id].status == "cancelled"

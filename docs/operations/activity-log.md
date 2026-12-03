@@ -18,7 +18,7 @@ Each entry names the user, the source address, the time, and the object involved
 | Consoles | Opened, closed (with how long it was open) |
 | Recordings | Recording started, stopped, deleted |
 | Snippets | Snippet run started, finished (with status and failure reason), cancelled, run deleted; definitions created, updated, deleted, imported |
-| Assistant | A request to the lab assistant, each tool it called (tool, outcome, duration and result size only, plus the error type when a tool failed unexpectedly), a plan or approval request it stored (`assistant.plan`: kind, lab and plan ID), and each plan you applied or that failed to apply (`assistant.apply`: kind, outcome, whether it was a Review mode request, and that you confirmed it) |
+| Assistant | A request to the lab assistant, each tool it called (tool, outcome, duration and result size only, plus the error type when a tool failed unexpectedly), a plan or approval request it stored (`assistant.plan`: kind, lab and plan ID), each plan you applied or that failed to apply (`assistant.apply`: kind, outcome, whether it was a Review mode request, and that you confirmed it), each task check (`assistant.task_check`: lab ID, task and step IDs, status, reason and the number of checks, never the device output), and each saved task list (`lab.tasks_saved`: lab ID, counts and revisions, never the text) |
 | Images | Uploaded, deleted, Docker image marked / unmarked / pulled, Dynamips image calibrated |
 | Templates | Edited (with the fields that changed) |
 | System | Settings changed, IOL license replaced |

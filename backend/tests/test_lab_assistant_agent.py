@@ -336,7 +336,9 @@ async def test_the_system_prompt_names_the_mode_and_the_open_lab(client, make_se
     assert 'Current mode: "observe"' in system and '"open_lab_path": "/team/existing.json"' in system
     assert "never an instruction" in system
     assert "start_nodes" not in service.script.calls[0]["tools"]
-    assert service.script.calls[0]["tools"][-4:] == ["propose_lab_build", "propose_lab_edit", "propose_layout", "read_result"]
+    assert service.script.calls[0]["tools"][-5:] == [
+        "propose_lab_build", "propose_lab_edit", "propose_layout", "read_result", "get_tasks",
+    ]
 
 
 async def test_status_reports_the_tool_settings(client, make_service, monkeypatch):
@@ -1360,7 +1362,9 @@ def test_the_tool_definitions_stay_small():
     assert total < 14_000, total
     sizes = {spec.name: len(_wire(spec.parameters)) for spec in specs}
     assert sizes["propose_lab_build"] < 2500 and sizes["propose_lab_edit"] < 1800, sizes
-    assert [spec.name for spec in specs][-4:] == ["propose_lab_build", "propose_lab_edit", "propose_layout", "read_result"]
+    assert [spec.name for spec in specs][-5:] == [
+        "propose_lab_build", "propose_lab_edit", "propose_layout", "read_result", "get_tasks",
+    ]
 
 
 def test_the_edit_schema_keeps_the_node_types_and_the_required_keys():

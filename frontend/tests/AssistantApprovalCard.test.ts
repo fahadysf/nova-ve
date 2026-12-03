@@ -17,7 +17,7 @@ import { ApiError } from '$lib/api';
 import AssistantApprovalCard from '$lib/components/labs/AssistantApprovalCard.svelte';
 import type { AssistantReviewPlan } from '$lib/services/labAssistant';
 import {
-  CONFIG_PLAN_ID, REMOVE_PLAN_ID, REVIEW_PLAN_ID, consoleConfigPlan, consoleConfigRunResult, lifecyclePlan, linkPlan, nodeRemovePlan, reviewEditPlan
+  CONFIG_PLAN_ID, REMOVE_PLAN_ID, REVIEW_PLAN_ID, consoleConfigPlan, consoleConfigRunResult, lifecyclePlan, linkPlan, nodeRemovePlan, reviewEditPlan, tasksPlan
 } from './labAssistantFixtures';
 
 const applyAssistantPlan = vi.fn();
@@ -908,5 +908,43 @@ describe('console configuration: device and warnings', () => {
     expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'proposed');
     expect(screen.getByTestId('approval-approve')).not.toBeDisabled();
     expect(screen.getByTestId('approval-config-lines')).toBeTruthy();
+  });
+});
+
+describe('a tasks request (#564)', () => {
+  it('shows the task list before and after with counts, and every change as text in a collapsed section', () => {
+    renderCard(tasksPlan());
+    expect(screen.getByTestId('approval-title').textContent).toContain('tasks');
+    expect(screen.getByTestId('approval-summary').textContent).toBe('save 2 tasks (now 1)');
+    const before = screen.getByTestId('approval-tasks-before');
+    const after = screen.getByTestId('approval-tasks-after');
+    expect(before.textContent).toContain('Before: 1 task');
+    expect(after.textContent).toContain('After: 2 tasks');
+    expect(after.textContent).toContain('Add a loopback');
+    expect(after.textContent).toContain('1 check');
+    expect(after.textContent).toContain('1 check,');
+    expect(after.textContent).not.toMatch(/\b1 (checks|hints|steps)\b/);
+    const details = screen.getByTestId('approval-tasks-details') as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(screen.getByTestId('approval-text').textContent).toContain('+ task 2: Add a loopback');
+    expect(screen.getByTestId('approval-text').textContent).toContain('must appear: lo');
+  });
+
+  it('marks a changed task and opens the text when only a pattern or a hint changed', () => {
+    const base = tasksPlan();
+    const kept = structuredClone(base.preview.diff.before[0]);
+    const changed = structuredClone(kept);
+    changed.steps[0].hints = { nudge: 'A different nudge' };
+    renderCard({ ...base, preview: { ...base.preview, diff: { before: [kept], after: [changed] } } });
+    expect(screen.getByTestId('approval-task-changed').textContent).toContain('changed: hints');
+    expect((screen.getByTestId('approval-tasks-details') as HTMLDetailsElement).open).toBe(true);
+  });
+
+  it('applies the stored plan by id with the binding it showed', async () => {
+    applyAssistantPlan.mockResolvedValue({ plan_id: 'x', kind: 'tasks', replayed: false, tasks: { revision: 5, tasks: 2, steps: 2 } });
+    renderCard(tasksPlan());
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(applyAssistantPlan).toHaveBeenCalled());
+    expect(applyAssistantPlan.mock.calls[0][0]).toBe(tasksPlan().id);
   });
 });

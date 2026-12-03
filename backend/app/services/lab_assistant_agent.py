@@ -80,15 +80,21 @@ CONSOLE_TOOLS = frozenset({"run_console_command", "run_console_commands", "read_
 # They share names with registry tools, but the assistant only ever runs its own (local) version.
 REVIEW_TOOLS = frozenset({
     "update_node", "update_interface", "remove_node", "start_nodes", "stop_nodes", "wipe_nodes", "set_link_state",
+    "propose_tasks",
 })
 # Tools the assistant implements itself.
-OBSERVE_LOCAL_TOOLS = frozenset({"propose_lab_build", "propose_lab_edit", "propose_layout", "read_result"})
+OBSERVE_LOCAL_TOOLS = frozenset({
+    "propose_lab_build", "propose_lab_edit", "propose_layout", "read_result", "get_tasks",
+})
+# Guided tasks (#564): ``check_my_work`` types read-only commands on the lab's consoles, so it is offered with the
+# console tools. It only starts the server's check; the status it returns is read from device output.
+CHECK_TOOLS = frozenset({"check_my_work"})
 # Console configuration requests (#562): review mode, console access on, and a node whose console profile
 # allows configuration. Lines are checked now and typed on the device only after the user approves them.
 CONSOLE_CONFIG_TOOLS = frozenset({"apply_console_config", "save_node_config"})
 # Every review request: each stores a plan awaiting approval.
 REQUEST_TOOLS = REVIEW_TOOLS | CONSOLE_CONFIG_TOOLS
-LOCAL_TOOLS = OBSERVE_LOCAL_TOOLS | REQUEST_TOOLS
+LOCAL_TOOLS = OBSERVE_LOCAL_TOOLS | REQUEST_TOOLS | CHECK_TOOLS
 PROPOSAL_TOOLS = frozenset({"propose_lab_build", "propose_lab_edit", "propose_layout"})
 # Local tools whose success is a stored plan.
 PLAN_TOOLS = PROPOSAL_TOOLS | REQUEST_TOOLS
@@ -294,6 +300,7 @@ How to work:
 - Keep replies concise. Write plain text: the panel shows replies as-is and does not render Markdown, so no **bold**, headings or tables; short lines and simple "- " lists are fine. Ask at most one short question, and only when something essential is missing; otherwise choose sensible defaults and mention them.
 - Propose at most one thing at a time with propose_lab_build (a complete NEW lab), propose_lab_edit (additions, renames and removals in the open lab) or propose_layout (new canvas positions in the open lab). If a proposal is rejected, the tool result lists the reasons: fix them and propose again. Do not claim a change happened: it only happens when the user applies the plan.
 - Without an open lab ("open_lab_path" is null) only propose_lab_build applies; tools that need a lab are unavailable.
+- Guided tasks: get_tasks lists the open lab's tasks and the user's progress on each step. Task status comes only from check_my_work; never say a step is done unless check_my_work returned done in this turn. When asked for a hint, give only what the requested level allows and never reveal an answer the user did not ask for.
 {console_rules}
 
 Proposal rules:
@@ -677,6 +684,23 @@ def _local_specs() -> list[model.ToolSpec]:
                     "additionalProperties": False,
                 },
             ),
+            model.ToolSpec(
+                "get_tasks",
+                "Read the open lab's guided tasks and the user's progress per step (no hints, no checks). A status is "
+                "what the last check found.",
+                {"type": "object", "properties": {}, "additionalProperties": False},
+            ),
+            model.ToolSpec(
+                "check_my_work",
+                "Run one task step's check on the lab's nodes (read-only commands) and read the verdict from the device "
+                "output: done, not_done or error with a reason. The only way to learn whether a step is done.",
+                {
+                    "type": "object",
+                    "properties": {"task_id": _INT, "step_id": _INT},
+                    "required": ["task_id", "step_id"],
+                    "additionalProperties": False,
+                },
+            ),
             *_review_specs(),
         ]
     return _LOCAL_SPECS
@@ -760,6 +784,15 @@ def _review_specs() -> list[model.ToolSpec]:
             obj(("node_id",), node_id=_INT),
         ),
         model.ToolSpec(
+            "propose_tasks",
+            "Request a new guided task list for the OPEN lab: it REPLACES every task, so include each existing task "
+            "you want to keep. A task is {id, title, body, steps: [{id, text, checks: [{node_id, command (a read-only "
+            "show command), expect: [{pattern, present}], match: all|any}], hints: {nudge, command, solution}}]}. "
+            "Ids are positive integers, unique within the list (steps within their task). The user reviews the "
+            "before and after and approves it." + _APPROVAL,
+            obj(("tasks",), tasks={"type": "array", "items": {"type": "object"}, "maxItems": 50}),
+        ),
+        model.ToolSpec(
             "set_link_state",
             "Request carrier or impairment settings for a link of the OPEN lab, at its node interface (default: the "
             "link's node end). Set only what changes: up, delay_ms, jitter_ms (<= delay_ms), loss_pct, bandwidth_kbps "
@@ -777,7 +810,7 @@ def _review_specs() -> list[model.ToolSpec]:
 def allowed_tools(mode: str, console: bool = False, console_config: bool = False) -> frozenset[str]:
     """What ``mode`` may call: its own tools, the console tools when this turn has console access, and in
     review mode the console configuration requests when ``console_config`` (see :func:`console_config_available`)."""
-    allowed = MODE_TOOLS[mode] | CONSOLE_TOOLS if console else MODE_TOOLS[mode]
+    allowed = MODE_TOOLS[mode] | CONSOLE_TOOLS | CHECK_TOOLS if console else MODE_TOOLS[mode]
     if console and console_config and mode in WRITE_MODES:
         allowed = allowed | CONSOLE_CONFIG_TOOLS
     return allowed
@@ -1095,6 +1128,9 @@ class AgentLoop:
             return f"Read {subject}'s console screen" if subject else "Read a console screen"
         if name == "get_console_profile":
             return f"Check what {subject}'s console allows" if subject else "Check what a console allows"
+        if name == "check_my_work":
+            task, step = args.get("task_id"), args.get("step_id")
+            return f"Check task {task} step {step}" if isinstance(task, int) and isinstance(step, int) else "Check a task step"
         if name in REQUEST_TOOLS:
             return self._review_label(name, args, subject) + ": checking"
         if name == "api_get":
@@ -1123,6 +1159,7 @@ class AgentLoop:
             "propose_lab_edit": "Draft changes for review",
             "propose_layout": "Draft a layout for review",
             "read_result": "Read more of an earlier result",
+            "get_tasks": "Read the lab's tasks",
         }
         return fixed.get(name, f"Run {name}")
 
@@ -1147,6 +1184,9 @@ class AgentLoop:
             return f"Type {count} on {subject}" if subject else f"Type {count} on a node"
         if name == "save_node_config":
             return f"Save {subject}'s configuration" if subject else "Save a node's configuration"
+        if name == "propose_tasks":
+            tasks = args.get("tasks")
+            return f"Draft {len(tasks)} lab task{'s' if len(tasks) != 1 else ''}" if isinstance(tasks, list) else "Draft lab tasks"
         link = args.get("link_id")
         return f"Change link {model.clip(link, 40)}" if isinstance(link, str) and link else "Change a link"
 
@@ -1417,6 +1457,9 @@ class AgentLoop:
         if call.name in REQUEST_TOOLS:
             await self._review(call)
             return
+        if call.name in ("get_tasks", "check_my_work"):
+            await self._tasks(call)
+            return
         field, create = {
             "propose_lab_build": ("design", svc._create_plan),
             "propose_lab_edit": ("edits", svc._create_edit_plan),
@@ -1453,6 +1496,53 @@ class AgentLoop:
             # A new lab is never applied: the gate keeps a build a card (other_lab), like every ineligible plan.
             await self._autonomy(call, plan)
 
+    async def _tasks(self, call: _Call) -> None:
+        """``get_tasks`` and ``check_my_work`` (#564), for the lab the conversation is open in.
+
+        ``check_my_work`` only starts the server's check of the step; the verdict it returns comes from what the
+        devices answered, and nothing in the conversation can set it.
+        """
+        from app.services import lab_tasks
+        from app.services.lab_assistant import AssistantRefusal
+
+        svc, turn = self.service, self.turn
+        if self.conversation.lab is None:
+            call.body = _error(403, "Open a lab first: tasks belong to the lab the assistant is open in.", reason="no_open_lab")
+            return
+        try:
+            scoped = svc._scoped_target(turn.principal, self.conversation.lab, turn.credential)
+            if call.name == "check_my_work":
+                if set(call.args) != {"task_id", "step_id"} or not all(
+                    isinstance(call.args[key], int) and not isinstance(call.args[key], bool) for key in call.args
+                ):
+                    call.body = _error(422, "Send task_id and step_id as integers.")
+                    return
+                credential = getattr(turn.credential, "credential_id", None)
+                result = await lab_tasks.get_task_checker().check(
+                    user=turn.principal, scoped=scoped, task_id=call.args["task_id"], step_id=call.args["step_id"],
+                    settings=svc._settings(), credential_id=credential,
+                )
+                call.ok, call.body = True, {key: result[key] for key in ("status", "reason", "evidence")}
+                return
+            lab_file, data = await lab_tasks.load_lab(scoped)
+            progress = await lab_tasks.read_progress(lab_file, lab_tasks.lab_identity(lab_file, data), turn.user)
+            call.ok, call.body = True, {"tasks": lab_tasks.model_view(lab_tasks.read_tasks(data), progress)}
+        except lab_tasks.TaskError as exc:
+            call.body = _error(exc.status, exc.message, reason=exc.reason)
+        except AssistantRefusal as exc:
+            call.body = _error(exc.status, exc.message, reason=exc.reason)
+
+    @staticmethod
+    def _check_label(call: _Call) -> str:
+        """How the timeline names a finished check: what the devices showed, or why nothing could be checked."""
+        body = call.body if isinstance(call.body, dict) else {}
+        if not call.ok:
+            return f"Check: not run ({str(body.get('reason') or 'error').replace('_', ' ')})"
+        status = body.get("status")
+        if status == "error":
+            return f"Check: error: {str(body.get('reason') or 'unknown').replace('_', ' ')}"
+        return "Check: " + str(status).replace("_", " ")
+
     async def _review(self, call: _Call) -> None:
         """A review request (#562): checked without changing anything, then stored as a plan awaiting approval.
 
@@ -1478,7 +1568,8 @@ class AgentLoop:
             "plan_id": plan.id,
             "kind": plan.kind,
             "status": "awaiting_approval",
-            "preview": model.clip(plan.preview.get("text"), 2500),
+            # A task list's text holds hints and patterns of the tasks it replaces: the model gets the summary only.
+            "preview": plan.preview.get("summary") if plan.kind == "tasks" else model.clip(plan.preview.get("text"), 2500),
         }
         if self.mode == MODE_AUTONOMOUS:
             await self._autonomy(call, plan)
@@ -1539,7 +1630,7 @@ class AgentLoop:
 
     async def _bounded(self, call: _Call, run: Any) -> None:
         call.started = time.monotonic()
-        limit = CONSOLE_TOOL_TIMEOUT_SECONDS if call.name in CONSOLE_TOOLS else TOOL_TIMEOUT_SECONDS
+        limit = CONSOLE_TOOL_TIMEOUT_SECONDS if call.name in CONSOLE_TOOLS | CHECK_TOOLS else TOOL_TIMEOUT_SECONDS
         if self.mode == MODE_AUTONOMOUS and call.name in PLAN_TOOLS:
             limit = AUTONOMY_TOOL_TIMEOUT_SECONDS
         remaining = max(1.0, min(limit, self.deadline - call.started))
@@ -1603,6 +1694,8 @@ class AgentLoop:
         if call.name in REQUEST_TOOLS or (call.name in PROPOSAL_TOOLS and call.autonomy_status is not None):
             self._review_outcome(call, status)
         summary = self._summary(call, len(readable))
+        if call.name == "check_my_work":
+            call.step["label"] = summary = self._check_label(call)
         if call.name in CONSOLE_CONFIG_TOOLS:
             # Never the lines: the preview and any refusal text may repeat them.
             body = call.body if isinstance(call.body, dict) else {}
@@ -1693,7 +1786,7 @@ class AgentLoop:
                 out[index] = self._complete_call(call)
             else:
                 self.tool_calls += 1
-                if raw.name in CONSOLE_TOOLS:
+                if raw.name in CONSOLE_TOOLS | CHECK_TOOLS:
                     self._disclose_console()
                 self._emit_step(call.step)
                 pending.append(call)

@@ -14,6 +14,7 @@
  */
 
 import { apiRequest, ApiError } from '$lib/api';
+import type { Task } from '$lib/services/labTasks';
 
 // ---------------------------------------------------------------------------
 // Types (wire shapes)
@@ -47,6 +48,8 @@ export type AssistantToolsStatus = {
   max_tool_calls: number;
   /** Admin caps for Autonomous mode (#563); absent on a server without it. */
   autonomy?: AssistantAutonomyStatus;
+  /** The assistant's console tools are on (check my work needs them). */
+  console?: boolean;
 };
 
 export type AssistantAutonomyStatus = {
@@ -342,7 +345,15 @@ export interface AssistantEditPreview {
   text: string;
 }
 
-export type AssistantPlanKind = 'build' | 'layout' | 'edit' | 'lifecycle' | 'link' | 'node_remove' | 'console_config';
+export type AssistantPlanKind =
+  | 'build'
+  | 'layout'
+  | 'edit'
+  | 'lifecycle'
+  | 'link'
+  | 'node_remove'
+  | 'console_config'
+  | 'tasks';
 
 /** What a finished review plan stored: its message, or the reason it failed. */
 export type AssistantPlanResult = {
@@ -537,13 +548,29 @@ export interface AssistantConsoleConfigPlan extends AssistantReviewPlanBase {
   preview: AssistantConsoleConfigPreview;
 }
 
+/** A new guided task list for the open lab: the before and after, with every hint. */
+export interface AssistantTasksPreview {
+  kind: 'tasks';
+  target: AssistantReviewTarget;
+  text: string;
+  summary: string;
+  destructive: boolean;
+  diff: { before: Task[]; after: Task[] };
+}
+
+export interface AssistantTasksPlan extends AssistantReviewPlanBase {
+  kind: 'tasks';
+  preview: AssistantTasksPreview;
+}
+
 /** A plan the plan endpoints can return: a proposal or a request awaiting approval. */
 export type AssistantAnyPlan =
   | AssistantPlan
   | AssistantLifecyclePlan
   | AssistantLinkPlan
   | AssistantNodeRemovePlan
-  | AssistantConsoleConfigPlan;
+  | AssistantConsoleConfigPlan
+  | AssistantTasksPlan;
 
 export type AssistantConversation = {
   id: string;
@@ -634,13 +661,21 @@ export interface AssistantConsoleConfigApplyResult {
   console_config: AssistantPlanResult;
 }
 
+export interface AssistantTasksApplyResult {
+  plan_id: string;
+  kind: 'tasks';
+  replayed: boolean;
+  tasks: { revision: number; tasks: number; steps: number };
+}
+
 /** What applying any plan answers, requests awaiting approval included. */
 export type AssistantAnyApplyResult =
   | AssistantApplyResult
   | AssistantLifecycleApplyResult
   | AssistantLinkApplyResult
   | AssistantNodeRemoveApplyResult
-  | AssistantConsoleConfigApplyResult;
+  | AssistantConsoleConfigApplyResult
+  | AssistantTasksApplyResult;
 
 export type AssistantTurnEventName =
   | 'accepted'
@@ -749,6 +784,8 @@ export async function startAssistantTurn(body: {
   lab?: string | null;
   /** What the assistant may do this turn; defaults to ``observe`` on the server. */
   mode?: AssistantMode;
+  /** A hint asked for from the task panel; the server reads the step itself. */
+  context?: { kind: 'hint'; task_id: number; step_id: number; level: 'nudge' | 'command' | 'solution'; confirm?: boolean };
 }): Promise<AssistantTurn> {
   const response = await apiRequest<AssistantTurn>(`${BASE}/turns`, {
     method: 'POST',
@@ -1082,7 +1119,8 @@ export type AssistantReviewPlan =
   | AssistantLifecyclePlan
   | AssistantLinkPlan
   | AssistantNodeRemovePlan
-  | AssistantConsoleConfigPlan;
+  | AssistantConsoleConfigPlan
+  | AssistantTasksPlan;
 
 /** A plan that has reached its end: nothing later may show it as waiting or running again. */
 export function isTerminalPlanStatus(status: AssistantPlanStatus): boolean {
@@ -1584,6 +1622,7 @@ export const AUTONOMY_REASON_TEXT: Record<string, string> = {
   other_lab: 'creates a new lab',
   console_not_in_this_release: 'console configuration is not applied automatically in this release',
   not_eligible: 'this kind of change is not applied automatically',
+  tasks_need_review: 'a new task list is never applied automatically',
   lab_changed: 'the lab changed since Autonomous mode was turned on',
   grant_expired: 'Autonomous mode has ended',
   grant_ended: 'Autonomous mode has ended',
@@ -1624,7 +1663,8 @@ export function autoApplied(plan: { applied_by?: string | null; status?: string 
 /** Halt notices of an autonomous answer: the grant may have ended, so the banner reads it again. */
 export function isAutonomyHaltReason(reason: string): boolean {
   return reason in AUTONOMY_REASON_TEXT && reason !== 'node_removal' && reason !== 'wipe' &&
-    reason !== 'other_lab' && reason !== 'console_not_in_this_release' && reason !== 'not_eligible';
+    reason !== 'other_lab' && reason !== 'console_not_in_this_release' && reason !== 'not_eligible' &&
+    reason !== 'tasks_need_review';
 }
 
 /** The mm:ss of a countdown from whole seconds (never negative). */
