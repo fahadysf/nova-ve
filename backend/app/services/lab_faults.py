@@ -86,6 +86,56 @@ def faults_path(lab_file: Path) -> Path:
     return lab_recordings_sidecar(Path(lab_file)) / ".assistant" / FAULTS_FILE
 
 
+class StoreUnreadable(Exception):
+    """The fault store exists but cannot be read: callers that hide what faults change fail closed."""
+
+
+def _load_strict(path: Path) -> list[dict]:
+    """Like :func:`_load`, but an existing store that cannot be read raises :class:`StoreUnreadable`."""
+    try:
+        with path.open(encoding="utf-8") as handle:
+            stored = json.load(handle)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        raise StoreUnreadable(str(exc)) from None
+    if not isinstance(stored, dict) or not isinstance(stored.get("faults"), list):
+        raise StoreUnreadable("not a fault store")
+    return _load(path)
+
+
+def lab_file_for(scoped: str, lab_id: str) -> Path | None:
+    """The lab file of the lab ``lab_id``: at ``scoped`` when it is still there, else wherever it was moved or
+    renamed to under the labs folder; ``None`` when it is nowhere. Reads lab files: call it off the event loop."""
+    from app.config import get_settings
+    from app.routers.labs import _recording_lab_file
+    from app.services.console_recording import RECORDINGS_FOLDER
+
+    def identity(path: Path) -> str | None:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return str(data.get("id") or "") if isinstance(data, dict) else None
+
+    try:
+        here = _recording_lab_file(scoped)
+    except (PermissionError, ValueError, OSError):
+        here = None
+    if here is not None and here.is_file() and identity(here) == lab_id:
+        return here
+    labs_dir = Path(get_settings().LABS_DIR).resolve()
+    if not lab_id or not labs_dir.is_dir():
+        return None
+    for path in labs_dir.rglob("*.json"):
+        relative = path.relative_to(labs_dir).parts[:-1]
+        if any(part.startswith(".") or part == RECORDINGS_FOLDER for part in relative) or path.name.endswith(".bak.json"):
+            continue
+        if identity(path) == lab_id:
+            return path
+    return None
+
+
 def _load(path: Path) -> list[dict]:
     """The stored records, or none when the file is missing or unreadable. Malformed entries are dropped."""
     try:
@@ -112,10 +162,11 @@ def _lock(path: Path) -> asyncio.Lock:
     return _lock_for(path)
 
 
-async def read_records(lab_file: Path) -> list[dict]:
+async def read_records(lab_file: Path, *, strict: bool = False) -> list[dict]:
+    """The lab's records. ``strict``: an existing store that cannot be read raises :class:`StoreUnreadable`."""
     path = faults_path(lab_file)
     async with _lock(path):
-        return await asyncio.to_thread(_load, path)
+        return await asyncio.to_thread(_load_strict if strict else _load, path)
 
 
 def _ended(record: dict, lab_id: str) -> bool:

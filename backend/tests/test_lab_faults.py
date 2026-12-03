@@ -905,3 +905,36 @@ async def test_the_fault_is_typed_only_on_the_device_its_checkpoint_saw(client, 
     # The checkpoint ran at "R1#": the configuration run is pinned to that host.
     assert service.engine.snapshots[0]["expected_host"] is None
     assert service.engine.calls[0]["expected_host"] == "R1"
+
+
+async def test_the_summary_keeps_a_fault_hidden_after_the_lab_moves(client, faults, autonomous_on, labs):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+    await auto_turn(client, service, conversation_id, use(call("inject_fault", **fault_args())), say("Done."))
+    # The lab file and its sidecar move together, as a rename does.
+    old, new = labs / LAB, labs / "team" / "renamed.json"
+    old.rename(new)
+    (labs / "team" / ".recordings" / "existing.json").rename(labs / "team" / ".recordings" / "renamed.json")
+
+    assert (await summary_node(client, grant["id"]))["diff"] == HIDDEN
+
+
+@pytest.mark.parametrize("damage", ["garbage", "bad_node_id"])
+async def test_the_summary_hides_every_diff_when_the_fault_store_is_unreadable(client, faults, autonomous_on, damage):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+    await auto_turn(client, service, conversation_id,
+                    use(call("apply_console_config", node_id=1, lines=["interface Loopback9"])), say("Done."))
+    path = lab_faults.faults_path(lab_file())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if damage == "garbage":
+        path.write_text("{not json")
+    else:
+        path.write_text(json.dumps({"faults": [{**a_record(), "node_id": "x"}]}))
+
+    response = await client.get(f"{BASE}/autonomy/{grant['id']}/summary")
+
+    assert response.status_code == 200, response.text
+    (node,) = response.json()["data"]["nodes"]
+    # Whether the node has a fault cannot be told: its diff is hidden rather than shown.
+    assert node["diff"] == HIDDEN

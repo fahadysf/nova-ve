@@ -5348,19 +5348,24 @@ class LabAssistantService:
     async def _hide_fault_diffs(self, grant: autonomy.AutonomyGrant, summary: dict) -> dict:
         """The summary with the diff of each node that carries an active, unrevealed practice fault (#564) hidden:
         the diff would show the fault's change. Once the fault is revealed or restored the diff shows again."""
-        from app.routers.labs import _recording_lab_file
         from app.services import lab_faults
 
+        hide_all = False
+        hidden: set[int] = set()
         try:
-            records = await lab_faults.read_records(_recording_lab_file(grant.lab_path))
-        except (PermissionError, OSError, ValueError):
-            return summary
-        hidden = {
-            int(record.get("node_id") or 0) for record in records
-            if record.get("state") == lab_faults.ACTIVE and record.get("lab_id") == grant.lab_id
-        }
+            # By the lab's identity: a lab moved or renamed since the session began keeps its faults (and store).
+            lab_file = await asyncio.to_thread(lab_faults.lab_file_for, grant.lab_path, grant.lab_id)
+            records = await lab_faults.read_records(lab_file, strict=True) if lab_file is not None else []
+            hidden = {
+                int(record["node_id"]) for record in records
+                if record.get("state") == lab_faults.ACTIVE and record.get("lab_id") == grant.lab_id
+            }
+        except (lab_faults.StoreUnreadable, PermissionError, OSError, ValueError, TypeError, KeyError):
+            # Whether a node has a fault is unknown: hide every diff rather than show one.
+            logger.warning("lab assistant grant %s: the practice fault store could not be read", grant.id)
+            hide_all = True
         for node in summary.get("nodes") or []:
-            if node.get("node_id") in hidden:
+            if hide_all or node.get("node_id") in hidden:
                 node["diff"] = {
                     "status": "hidden", "reason": "practice_fault", "as_of": None, "unified": "", "added": 0,
                     "removed": 0, "truncated": False,
