@@ -227,6 +227,7 @@ class RecordingSession:
         self._closed = False
         # #429 — console input arbitration for snippet runs.
         self._input_owner: object | None = None
+        self._keep_upstream_until_release: asyncio.Future[None] | None = None
         self._output_tap: Callable[[str], None] | None = None
         self._close_watchers: list[Callable[[], None]] = []
         # #429 — recent console output, whether keystrokes followed it, and
@@ -244,7 +245,7 @@ class RecordingSession:
 
     @property
     def ready(self) -> bool:
-        """A browser is attached and the node console is connected."""
+        """The attached relay still has a connection to the node console."""
         return not self._closed and self._attached and self._up_ready
 
     @property
@@ -300,17 +301,21 @@ class RecordingSession:
         """
         return self.console_busy or self.service.endpoint_leased(self)
 
-    def acquire_console(self, owner: object) -> bool:
+    def acquire_console(self, owner: object, *, keep_upstream_on_viewer_loss: bool = False) -> bool:
         """Give ``owner`` exclusive console input (#429).
 
         One owner per endpoint, across every relay that reaches it. From
         here on the input pump drops the browser's keystrokes — they are
         neither forwarded nor recorded, so nothing a user types can land
-        inside the macro or replay after it.
+        inside the macro or replay after it. A restore can keep its node
+        connection until release if its viewer disconnects.
         """
-        if self._input_owner is not None or not self.ready or self.service.endpoint_leased(self):
+        if (self._input_owner is not None or not self.ready or self._client_writer is None
+                or self.service.endpoint_leased(self)):
             return False
         self._input_owner = owner
+        if keep_upstream_on_viewer_loss:
+            self._keep_upstream_until_release = asyncio.get_running_loop().create_future()
         return True
 
     def release_console(self, owner: object) -> None:
@@ -318,6 +323,9 @@ class RecordingSession:
         if self._input_owner is owner:
             self._input_owner = None
             self._output_tap = None
+            if self._keep_upstream_until_release is not None:
+                self._keep_upstream_until_release.set_result(None)
+                self._keep_upstream_until_release = None
 
     def set_output_tap(self, owner: object, tap: Callable[[str], None] | None) -> None:
         """Receive every chunk read from the node while ``owner`` holds input."""
@@ -346,11 +354,13 @@ class RecordingSession:
             raise ConsoleUnavailable("The console session has ended.")
         if record:
             self._record("i", text)
-        self._up_writer.write(text)
         try:
+            self._up_writer.write(text)
             await asyncio.wait_for(self._up_writer.drain(), CONSOLE_SEND_TIMEOUT)
         except TimeoutError as exc:
             raise ConsoleStalled("The console stopped accepting input.") from exc
+        except ConnectionError as exc:
+            raise ConsoleUnavailable("The console session has ended.") from exc
 
     def when_closed(self, callback: Callable[[], None]) -> None:
         """Call ``callback`` once the session ends (immediately when it has)."""
@@ -495,15 +505,18 @@ class RecordingSession:
                 with suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
 
-    async def close(self) -> None:
-        """Stop any active cycle and close the relay, listener and files."""
-        if self._closed:
-            return
+    def _finish_recording(self) -> None:
         if self._recording:
             try:
                 self.stop_recording()
             except OSError:
                 _logger.exception("Could not stop console recording %s cleanly.", self.session_id)
+
+    async def close(self) -> None:
+        """Stop any active cycle and close the relay, listener and files."""
+        if self._closed:
+            return
+        self._finish_recording()
         self._closed = True
         self._up_ready = False
         watchers, self._close_watchers = self._close_watchers, []
@@ -576,14 +589,18 @@ class RecordingSession:
         self._up_writer = up_writer
         self._up_ready = True
 
-        pumps = [
-            asyncio.create_task(self._pump_output(up_reader, writer)),
-            asyncio.create_task(self._pump_input(reader, up_writer)),
-        ]
+        output = asyncio.create_task(self._pump_output(up_reader))
+        viewer_input = asyncio.create_task(self._pump_input(reader, up_writer))
+        pumps = (output, viewer_input)
         try:
-            done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                if task.cancelled():
+            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            release = self._keep_upstream_until_release
+            if viewer_input.done() and not output.done() and release is not None:
+                # The restore still owns the node connection and needs to read back its result.
+                self._detach_viewer()
+                await asyncio.wait((output, release), return_when=asyncio.FIRST_COMPLETED)
+            for task in pumps:
+                if not task.done() or task.cancelled():
                     continue
                 exc = task.exception()
                 if exc is not None:
@@ -601,7 +618,14 @@ class RecordingSession:
                     pass
             await self.close()
 
-    async def _pump_output(self, up_reader, down_writer) -> None:
+    def _detach_viewer(self) -> None:
+        writer, self._client_writer = self._client_writer, None
+        if writer is not None:
+            with suppress(OSError, RuntimeError):
+                writer.close()
+            self._finish_recording()
+
+    async def _pump_output(self, up_reader) -> None:
         while not self._closed:
             data = await up_reader.read(4096)
             if not data:
@@ -617,8 +641,14 @@ class RecordingSession:
             # here; everything the browser sees, it sees too.
             if self._output_tap is not None:
                 self._output_tap(data)
-            down_writer.write(data)
-            await down_writer.drain()
+            if (down_writer := self._client_writer) is not None:
+                try:
+                    down_writer.write(data)
+                    await down_writer.drain()
+                except OSError:
+                    if self._keep_upstream_until_release is None:
+                        raise
+                    self._detach_viewer()
 
     async def _pump_input(self, down_reader, up_writer) -> None:
         while not self._closed:
@@ -737,7 +767,9 @@ class ConsoleRecordingService:
     def find(self, lab_file: Path, lab_id: str, node_id: int, mode: str, username: str) -> RecordingSession | None:
         """Latest open console session for a user/node, if any."""
         session = self._by_key.get((lab_file, lab_id, node_id, mode, username))
-        return session if session is not None and not session._closed else None
+        if session is None or session._closed or (session._attached and session._client_writer is None):
+            return None
+        return session
 
     def find_attached(
         self,
@@ -762,11 +794,11 @@ class ConsoleRecordingService:
             for session in self._sessions.values():
                 if (
                     session.attachment == attachment and self._key(session) == key
-                    and session.ready and not session.headless
+                    and session.ready and session._client_writer is not None and not session.headless
                 ):
                     return session
             return None
-        session = self._by_key.get(key)
+        session = self.find(*key)
         return session if session is not None and session.ready and not session.headless else None
 
     def endpoint_attached(self, host: str, port: int, *, exclude: RecordingSession | None = None) -> RecordingSession | None:

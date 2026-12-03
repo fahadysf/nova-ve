@@ -343,6 +343,46 @@ async def test_ios_restore_replaces_the_configuration_across_a_host_name_change(
     await env.settled()
 
 
+@pytest.mark.usefixtures("quick_nudge")
+@pytest.mark.parametrize("disconnect", ["viewer", "device"])
+@pytest.mark.asyncio
+async def test_ios_restore_waiting_for_redraw_distinguishes_viewer_and_device_loss(config_env, disconnect):
+    device = CheckpointIol()
+    device.files[NAME] = ("Router", ["interface Loopback1"])
+    device.config_lines = ["interface Loopback10"]
+    device.replace_waits_for_redraw = True
+    env = await config_env(device)
+    session, viewer = await env.browser()
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    session.start_recording()
+
+    task = asyncio.create_task(restore(env, expected_host="Router", snapshot_host="Router"))
+    await viewer.wait_for("Rollback Done")
+    assert not task.done() and device.config_lines == ["interface Loopback1"]
+    if disconnect == "viewer":
+        viewer.close()
+        assert await until(lambda: env.recorder.find_attached(env.lab_file, LAB_ID, NODE_ID, "primary", "admin") is None)
+        assert session.console_busy and not session.status()["recording"]
+        assert env.recorder.endpoint_attached(session.target_host, session.target_port) is session
+    else:
+        device.disconnect()
+
+    result = await task
+
+    assert result.via == "shared" and result.changes_sent
+    if disconnect == "viewer":
+        assert (result.status, result.reason) == ("restored", None), result
+        assert "\x12" in device.received
+        assert result.export_text is not None and "interface Loopback1\n" in result.export_text
+        assert device.submitted[-1] == "terminal length 24"
+    else:
+        assert (result.status, result.reason) == ("failed", "console_disconnected"), result
+        assert result.export_text is None and "show running-config" not in device.submitted
+    assert await until(lambda: env.recorder.session_by_id(session.session_id) is None)
+    await env.settled()
+
+
 @pytest.mark.asyncio
 async def test_a_restore_to_another_host_name_than_the_snapshots_stops(config_env):
     device = CheckpointIol()

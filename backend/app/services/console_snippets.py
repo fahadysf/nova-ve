@@ -752,6 +752,7 @@ class SnippetRunService:
         headless: bool = False,
         config_write: bool = False,
         lease_owner: str | None = LEASE_SNIPPET,
+        keep_upstream_on_viewer_loss: bool = False,
     ) -> dict[str, Any]:
         """Validate everything, then take the console and start the run.
 
@@ -823,7 +824,7 @@ class SnippetRunService:
             audit=dict(audit),
             mode=mode, config_write=config_write,
         )
-        if not session.acquire_console(run.owner):
+        if not session.acquire_console(run.owner, keep_upstream_on_viewer_loss=keep_upstream_on_viewer_loss):
             raise SnippetStartError("console_busy")
 
         node = self._node(lab_data, node_id)

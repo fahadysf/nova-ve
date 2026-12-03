@@ -89,7 +89,8 @@ class _Console:
         self.extra: dict[str, list[str]] = {}    # command -> the lines it prints
         self.aborts = 0
         self.bytewise = False                   # one byte per write, as a real serial console sends (#610)
-        self._send = None                       # the connected client's writer, for unprompted output
+        self._send = None                       # send unprompted output to the connected client
+        self._writer = None
 
     @property
     def port(self) -> int:
@@ -112,6 +113,7 @@ class _Console:
                 await writer.drain()
 
         self._send = send
+        self._writer = writer
         try:
             await self.on_connect(send)
             while True:
@@ -158,6 +160,10 @@ class _Console:
             pass
         finally:
             writer.close()
+
+    def disconnect(self) -> None:
+        """Close the device side of its current console connection."""
+        self._writer.close()
 
     async def log(self, text: str) -> None:
         """Print an asynchronous line (a syslog message) as the device would."""
@@ -747,6 +753,7 @@ class CheckpointIol(FakeIol):
         self.target = ""
         self.copy_fails = False
         self.replace_aborts = False
+        self.replace_waits_for_redraw = False
         self.overwrites = 0
         self.replace_logs: tuple[str, ...] = IOS_REPLACE_LOGS
         self._pending_logs: tuple[str, ...] = ()
@@ -840,7 +847,8 @@ class CheckpointIol(FakeIol):
                 self.hostname, lines = self.files[name]
                 self.config_lines = list(lines)
                 self._pending_logs = self.replace_logs
-                await send(IOS_REPLACED + self.prompt())
+                prompt = "" if self.replace_waits_for_redraw else self.prompt()
+                await send(IOS_REPLACED + prompt)
                 return
         await super().answer(line, send)
 
