@@ -68,6 +68,7 @@ from app.services.node_settings import (
     planned_mac_collision,
 )
 from app.services.lab_service import (
+    keep_ids_retired,
     HIGH_WATER_FIELDS,
     LEGACY_SCHEMA_ERROR,
     LabIdExhaustedError,
@@ -2270,6 +2271,8 @@ async def delete_node(
                         "status": "fail",
                         "message": "Node does not exist.",
                     }
+                # #599: record the ids in use, the deleted one included, before it is freed.
+                keep_ids_retired(data)
                 data["nodes"].pop(str(node_id))
                 data["topology"] = [
                     link

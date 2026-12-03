@@ -562,6 +562,23 @@ async def test_destructive_plans_need_a_second_confirmation(client, review_servi
     assert (await apply(client, wipe["id"])).json()["reason"] == "confirm_required"
 
 
+async def test_node_remove_on_a_legacy_lab_keeps_the_removed_id_retired_599(client, review_service, labs):
+    from app.services.lab_service import allocate_node_id
+
+    def legacy(document):
+        document["meta"].pop("last_node_id", None)
+
+    rewrite(labs, legacy)
+    assert set(saved(labs)["nodes"]) == {"1", "2"}
+    remove, _ = await plan_of(client, review_service, "remove_node", node_id=2)
+    response = await apply(client, remove["id"], {"confirm": True})
+    assert response.status_code == 200, response.text
+    document = saved(labs)
+    assert set(document["nodes"]) == {"1"}
+    assert document["meta"]["last_node_id"] == 2
+    assert allocate_node_id(document) == 3
+
+
 async def test_node_removal_stops_a_running_node_first_and_honours_if_match(client, review_service, lifecycle, monkeypatch):
     async def running(runtime, lab_id, node_ids):
         return {node_id: {"state": "running", "runtime_state": None, "host_id": None, "host_name": None, "error": None}

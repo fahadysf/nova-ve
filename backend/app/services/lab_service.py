@@ -716,6 +716,25 @@ def allocate_link_id(data: dict) -> str:
     return f"lnk_{_allocate_high_water(data, 'last_link_id', _max_link_number(data)):03d}"
 
 
+def keep_ids_retired(data: dict) -> None:
+    """Record the ids in use before any is freed, so none is handed out again (#332)."""
+    for field, current in (
+        ("last_node_id", _max_int_key(data.get("nodes") or {})),
+        ("last_network_id", _max_int_key(data.get("networks") or {})),
+        ("last_link_id", _max_link_number(data)),
+    ):
+        if current > _high_water_mark(data, field):
+            _set_high_water(data, field, current)
+
+
+def backfill_node_mark(data: dict) -> None:
+    """Raise ``meta.last_node_id`` to the highest node id in use (#599)."""
+    if isinstance(data.get("nodes"), dict):
+        highest = _max_int_key(data["nodes"])
+        if highest > _high_water_mark(data, "last_node_id"):
+            _set_high_water(data, "last_node_id", highest)
+
+
 def keep_high_water_marks(snapshot: dict, live: dict) -> None:
     """Carry the high-water marks of ``live`` into a ``snapshot`` about to be
     written back.
@@ -805,6 +824,9 @@ class LockedLab:
         )
         # A later save(bump_revision=False) must keep this revision.
         keep_written_revision(self.data, self.revision)
+        # #599: and the node mark that write backfilled, for the same reason.
+        if bump_revision:
+            backfill_node_mark(self.data)
         return self.revision
 
     def restore(self, snapshot: dict) -> None:
@@ -1109,6 +1131,13 @@ class LabService:
         # bumping here silently invalidated the editor's If-Match token,
         # producing spurious 412s ("Lab changed in another session") in
         # single-session use.
+        # #599: a lab from before #332 has no node mark; gain one on its first edit.
+        # Bookkeeping writes (bump_revision=False) do not add one, but keep any
+        # mark the data already holds; LockedLab.save carries it into the caller's data.
+        if bump_revision:
+            cleaned["meta"] = dict(cleaned.get("meta") or {})
+            backfill_node_mark(cleaned)
+
         if bump_revision:
             revision_meta = dict(cleaned.get("meta") or {})
             try:
