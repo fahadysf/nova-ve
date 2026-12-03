@@ -2012,6 +2012,11 @@ class LabAssistantService:
                 console_config = agent.console_config_available(
                     self._settings(), conversation.lab, turn.principal, turn.mode, lab_data,
                 )
+                if turn.mode == agent.MODE_AUTONOMOUS:
+                    # A session opted into without console configuration is never offered it (#563): its opt-in
+                    # said console changes are not made, and the prompt says they need Review mode.
+                    grant = self._grants.get(turn.grant_id or "")
+                    console_config = console_config and grant is not None and grant.console_config
                 loop = agent.AgentLoop(
                     self, turn, conversation, provider,
                     agent.build_agent_messages(
@@ -2961,6 +2966,10 @@ class LabAssistantService:
         try:
             return await self._run_review(user, plan, request)
         finally:
+            if plan.status == PLAN_PROPOSED and plan.actor == "autonomy" and not plan.recovery:
+                # Nothing was changed by Autonomous mode's attempt, also when its turn was cancelled meanwhile and
+                # no longer does its own bookkeeping: the reservation is given back (once).
+                self._refund(plan)
             self._track(plan, PLAN_PROPOSED, False)
 
     async def _run_review(self, user: UserRead, plan: Plan, request: Any) -> tuple[int, dict]:
@@ -3350,8 +3359,12 @@ class LabAssistantService:
             },
         }
         # The host the device shows from now on, for the next request's device check: the host name the last line
-        # that went through set (a failed run's lines that went through stay applied on IOS), else the prompt's.
-        hosts = [host for line in shown.lines if line.status == lcc.LINE_OK
+        # that went through set, else the prompt's. Lines count only where they stayed applied: on a platform
+        # that applies each line as typed (IOS) always, on one that commits (VyOS) only once committed, since a
+        # failed run's uncommitted lines are discarded.
+        rules = getattr(profile, "config", None)
+        kept = rules is None or not rules.commit or shown.committed is True
+        hosts = [host for line in shown.lines if kept and line.status == lcc.LINE_OK
                  for host in sorted(lcc._hostname_set_by(str(plan.design["lines"][line.index])))]
         plan.binding = {**(plan.binding or {}),
                         "final_host": hosts[-1] if hosts else (lcc._prompt_host(shown.prompt) if shown.prompt
@@ -4602,8 +4615,17 @@ class LabAssistantService:
             logger.exception("lab assistant: could not cancel console run %s of an ended grant", run_id)
 
     def _grant_held(self, grant: autonomy.AutonomyGrant) -> bool:
-        """Whether a console run for the grant must not type now: it was stopped, or a switch was turned off."""
-        return grant.state == autonomy.GRANT_STOPPED or self._autonomy_off(grant)
+        """Whether a console run for the grant must not type now: it was stopped, or a switch (the assistant, its
+        tools, Autonomous mode, or console access) was turned off."""
+        return grant.state == autonomy.GRANT_STOPPED or self._autonomy_off(grant) or not self._console_switched_on()
+
+    def _console_hold(self, grant: autonomy.AutonomyGrant) -> str | None:
+        """``console_disabled`` when console configuration may no longer be typed for the grant now."""
+        return None if grant.console_config and self._console_switched_on() else "console_disabled"
+
+    def _console_switched_on(self) -> bool:
+        """Console access for the assistant is on, read live."""
+        return bool(getattr(self._settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", False))
 
     def _grant_run(
         self, grant: autonomy.AutonomyGrant, lab_file: Any, lab_id: str, held: Any,
@@ -4694,6 +4716,9 @@ class LabAssistantService:
             return "autonomy_stopped"
         if self._autonomy_off(grant):
             return "autonomy_disabled"
+        if plan.kind == KIND_CONSOLE_CONFIG and not self._console_switched_on():
+            # Console access for the assistant turned off: no automatic console write (an approval is unaffected).
+            return "console_disabled"
         if data is not None:
             attached = autonomy.attaches_external(plan, data)
             if attached:
@@ -4729,6 +4754,8 @@ class LabAssistantService:
         message = {
             "autonomy_stopped": "Autonomous mode was stopped before this change was made; nothing was changed.",
             "autonomy_disabled": "Autonomous mode was turned off before this change was made; nothing was changed.",
+            "console_disabled": "Console access for the assistant was turned off before this change was typed; "
+                                "nothing was typed. It waits for the user's approval.",
             "external_attach": "This change now connects the lab to a network outside it; nothing was changed. "
                                "It waits for the user's confirmation.",
         }.get(reason, "The lab changed before this change was made; nothing was changed.")
@@ -4828,6 +4855,9 @@ class LabAssistantService:
         if grant.state == autonomy.GRANT_EXPIRED:
             return "grant_expired"
         if not grant.live:
+            if grant.state == autonomy.GRANT_REVOKED and grant.end_reason in autonomy.REASONS:
+                # Revoked while the checks ran (a switch turned off, the role or the account changed): say why.
+                return grant.end_reason
             return "grant_ended"
         if not self._autonomy_switched_on():
             return "autonomy_disabled"
@@ -5025,7 +5055,7 @@ class LabAssistantService:
                     assert grant is not None and fresh is not None
                     reason = await self._autonomy_snapshot(plan, grant, fresh)
                     # Stop, expiry or the setting may have changed while it ran.
-                    reason = self._grant_live_reason(grant) or reason
+                    reason = self._grant_live_reason(grant) or self._console_hold(grant) or reason
             if reason is not None:
                 terminal = autonomy.TERMINAL_STATES.get(reason)
                 if terminal is not None and grant is not None:
@@ -5141,7 +5171,7 @@ class LabAssistantService:
         started, release = self._grant_run(grant, lab_file, lab_id, lambda: self._grant_held(grant))
 
         # Stop since the checks: nothing is typed, not even the export. No await from here to the run.
-        reason = self._grant_live_reason(grant)
+        reason = self._grant_live_reason(grant) or self._console_hold(grant)
         if reason is not None:
             return reason
         try:
@@ -5257,7 +5287,8 @@ class LabAssistantService:
         :data:`autonomy.WRAP_UP_MAX_NODES`, within :data:`autonomy.WRAP_UP_SECONDS`), then announce the summary
         with ``autonomy_summary``: ids, counts and whether a diff is ready — never the diff. Not after Stop."""
         grant = self._grants.get(turn.grant_id) if turn.grant_id else None
-        if grant is None or grant.user != turn.user or grant.state == autonomy.GRANT_STOPPED:
+        if grant is None or grant.user != turn.user or grant.state in (autonomy.GRANT_STOPPED, autonomy.GRANT_REVOKED):
+            # Stopped, or revoked (switched off, the role or the account changed): nothing more runs for it.
             return
         written: list[int] = []
         for plan_id in turn.plan_ids:
@@ -5274,7 +5305,7 @@ class LabAssistantService:
         written = written[: autonomy.WRAP_UP_MAX_NODES]
         if written:
             await self._export_nodes(grant, turn.principal, written, autonomy.WRAP_UP_SECONDS)
-        if grant.state == autonomy.GRANT_STOPPED:
+        if grant.state in (autonomy.GRANT_STOPPED, autonomy.GRANT_REVOKED):
             return
         self._emit(turn, "autonomy_summary", {
             "grant_id": grant.id,
