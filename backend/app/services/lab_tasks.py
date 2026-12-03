@@ -513,6 +513,12 @@ def _empty(lab_id: str) -> dict:
     return {"lab_id": lab_id, "tasks": {}}
 
 
+def progress_shape(stored: Any) -> bool:
+    """Whether a parsed progress file has its shape: an object with a ``lab_id`` and a ``tasks`` object. (Another
+    lab's progress has the shape: it is reset, not set aside.)"""
+    return isinstance(stored, dict) and isinstance(stored.get("lab_id"), str) and isinstance(stored.get("tasks"), dict)
+
+
 def _load(path: Path, lab_id: str) -> dict:
     """The stored progress, or an empty record when there is none, it is unreadable, or it is another lab's."""
     try:
@@ -562,7 +568,7 @@ async def reset_progress(lab_file: Path, lab_id: str, username: str) -> dict:
             path = progress_path(target, username)
 
             def work() -> None:
-                lab_faults.set_aside_unreadable(path)
+                lab_faults.set_aside_unreadable(path, progress_shape)
                 _store(path, record)
 
             async with _lock_for(path):
@@ -592,7 +598,7 @@ async def _update(lab_file: Path, lab_id: str, username: str, task_id: int | str
             path = progress_path(target, username)
 
             def work() -> dict:
-                lab_faults.set_aside_unreadable(path)
+                lab_faults.set_aside_unreadable(path, progress_shape)
                 record = _load(path, lab_id)
                 entry = changed(record)
                 _store(path, record)

@@ -1779,15 +1779,21 @@ class LabAssistantService:
             self.disclose_console(turn, conversation)
         turn.task = asyncio.create_task(self._run_turn(turn, conversation, text), name=f"lab-assistant-{turn.id}")
         if hint_args is not None:
-            # Only an accepted turn counts as a hint asked for. This await comes after the turn is registered: the
-            # admission checks above and the registration share no await, so concurrent starts cannot slip past them.
-            from app.services import lab_tasks
-
-            try:
-                await lab_tasks.record_hint(*hint_args)
-            except Exception:  # noqa: BLE001 — the hint log must never fail a turn that is already running
-                logger.exception("lab assistant turn %s: recording the hint failed", turn.id)
+            # Only an accepted turn counts as a hint asked for. Recorded in the background, after the turn is
+            # registered: a busy lab lock (the write waits up to a minute) never holds the request that starts it.
+            task = asyncio.create_task(self._record_hint(turn.id, hint_args))
+            self._audit_tasks.add(task)
+            task.add_done_callback(self._audit_tasks.discard)
         return self._turn_view(turn)
+
+    @staticmethod
+    async def _record_hint(turn_id: str, hint_args: tuple) -> None:
+        from app.services import lab_tasks
+
+        try:
+            await lab_tasks.record_hint(*hint_args)
+        except Exception:  # noqa: BLE001 — the hint log must never fail a turn that is already running
+            logger.exception("lab assistant turn %s: recording the hint failed", turn_id)
 
     def disclose_console(self, turn: "Turn", conversation: "Conversation") -> None:
         """Tell the user, once per conversation, that console output goes to the model provider."""

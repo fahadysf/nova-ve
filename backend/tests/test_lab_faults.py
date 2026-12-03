@@ -1661,3 +1661,47 @@ async def test_a_write_for_a_lab_replaced_at_its_path_writes_nothing(client, fau
     with pytest.raises(lab_faults.LabGone):
         await lab_faults.add_record(old, a_record())
     assert not lab_faults.faults_path(old).exists()
+
+
+@pytest.mark.parametrize("body", [{"something": 1}, {"faults": {"a": 1}}, {"faults": [], "quarantined": "x"}, []])
+async def test_a_fault_store_of_the_wrong_shape_is_set_aside(client, faults, body):
+    path = lab_faults.faults_path(lab_file())
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(body))
+
+    await lab_faults.add_record(lab_file(), a_record())
+
+    (aside,) = list(path.parent.glob("faults.json.unreadable-*"))
+    assert json.loads(aside.read_text()) == body and len(stored_records()) == 1
+
+
+@pytest.mark.parametrize("body,aside", [
+    ({"something": 1}, True), ({"lab_id": 7, "tasks": {}}, True), ({"lab_id": EXISTING_ID, "tasks": []}, True),
+    # Another lab's progress has the shape: it is started again, not set aside.
+    ({"lab_id": OTHER_ID, "tasks": {"1": {"1": {"status": "done", "hints": []}}}}, False),
+])
+async def test_a_progress_file_of_the_wrong_shape_is_set_aside(client, faults, body, aside):
+    path = lab_tasks.progress_path(lab_file(), "alice")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(body))
+
+    await lab_tasks.record_hint(lab_file(), EXISTING_ID, "alice", 1, 1, "nudge")
+
+    kept = [entry for entry in path.parent.iterdir() if ".unreadable-" in entry.name]
+    assert bool(kept) is aside
+    stored = json.loads(path.read_text())
+    assert stored["lab_id"] == EXISTING_ID and stored["tasks"] == {"1": {"1": {"hints": ["nudge"]}}}
+
+
+async def test_the_lock_message_names_the_real_wait(client, faults, monkeypatch):
+    service = faults
+    _plan, record = await injected(client, service)
+    monkeypatch.setattr(lab_faults, "LOCK_DEADLINE_SECONDS", 0.1)
+    holder = hold_lab_lock(6)
+    await asyncio.sleep(0.1)
+
+    response = await reveal(client, record["fault_id"])
+
+    holder.cancel()
+    message = response.json()["message"]
+    assert response.status_code == 503 and "stayed busy for 5s" in message and "within" not in message, message

@@ -219,10 +219,13 @@ async def writable_lab_file(lab_file: Path, lab_id: str):
         async with AsyncExitStack() as stack:
             try:
                 await stack.enter_async_context(lab_membership_lock(str(target.relative_to(labs_dir))))
-            except LabLockTimeout:
+            except LabLockTimeout as exc:
                 # The lab is busy (a long save, a lifecycle operation): wait longer, never drop the write early.
                 if time.monotonic() >= deadline:
-                    raise
+                    waited = LOCK_DEADLINE_SECONDS + (time.monotonic() - deadline)
+                    raise LabLockTimeout(
+                        f"The lab stayed busy for {waited:.0f}s; nothing was saved. Retry in a moment."
+                    ) from exc
                 continue
             # Moved again while the lock was awaited: look again.
             if await asyncio.to_thread(resolve_lab_file, target, lab_id) == target:
@@ -233,14 +236,23 @@ async def writable_lab_file(lab_file: Path, lab_id: str):
         lab_file = target
 
 
-def set_aside_unreadable(path: Path) -> None:
-    """Rename a store that exists but does not parse (not JSON, or not an object) to ``<name>.unreadable-<time>``
-    (and log it), so the write that follows starts afresh and never overwrites it. Raises the ``OSError`` of a
-    store that cannot be opened or read: the write is refused rather than risk replacing a good store."""
+def fault_store_shape(stored: Any) -> bool:
+    """Whether a parsed fault store has its shape: an object whose ``faults`` (and ``quarantined``, if any) are lists."""
+    return (
+        isinstance(stored, dict) and isinstance(stored.get("faults"), list)
+        and isinstance(stored.get("quarantined", []), list)
+    )
+
+
+def set_aside_unreadable(path: Path, shape=fault_store_shape) -> None:
+    """Rename a store that exists but does not parse, or parses to something without the store's ``shape``, to
+    ``<name>.unreadable-<time>`` (and log it), so the write that follows starts afresh and never overwrites it.
+    Raises the ``OSError`` of a store that cannot be opened or read: the write is refused rather than risk
+    replacing a good store."""
     try:
         with path.open(encoding="utf-8") as handle:
             stored = json.load(handle)
-        if isinstance(stored, dict):
+        if shape(stored):
             return
     except FileNotFoundError:
         return
