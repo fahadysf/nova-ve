@@ -407,6 +407,8 @@ def _resize_interfaces(
     ethernet_count: int,
     interface_naming_scheme: str | None = None,
     template_interface_naming: dict | None = None,
+    *,
+    rename_existing: bool = False,
 ) -> list[dict]:
     """Resize a node's interface list, keeping the stored names and links.
 
@@ -414,20 +416,26 @@ def _resize_interfaces(
     naming). A node whose kept interfaces are all the neutral ``eth{n}`` names,
     while its naming would name them differently, predates that naming; its
     added interfaces stay ``eth{n}``, so the node keeps one scheme.
+
+    When ``rename_existing`` is true (because the user explicitly changed or
+    cleared ``interface_naming_scheme``), every interface gets its newly
+    rendered name while preserving links, planned MACs, and port positions.
     """
     kept = existing[:ethernet_count]
     resized = _default_interfaces(
         node_type, ethernet_count, interface_naming_scheme, template_interface_naming
     )
-    neutral = [f"eth{index}" for index in range(len(kept))]
-    if (
-        kept
-        and [interface.get("name") for interface in kept] == neutral
-        and [interface["name"] for interface in resized[: len(kept)]] != neutral
-    ):
-        resized = _default_interfaces(node_type, ethernet_count)
+    if not rename_existing:
+        neutral = [f"eth{index}" for index in range(len(kept))]
+        if (
+            kept
+            and [interface.get("name") for interface in kept] == neutral
+            and [interface["name"] for interface in resized[: len(kept)]] != neutral
+        ):
+            resized = _default_interfaces(node_type, ethernet_count)
     for index, interface in enumerate(kept):
-        resized[index]["name"] = interface.get("name", resized[index]["name"])
+        if not rename_existing:
+            resized[index]["name"] = interface.get("name", resized[index]["name"])
         resized[index]["network_id"] = interface.get("network_id", 0)
         if "planned_mac" in interface:
             resized[index]["planned_mac"] = interface.get("planned_mac")
@@ -436,22 +444,23 @@ def _resize_interfaces(
     return resized
 
 
-def _resize_node_interfaces(node: dict) -> list[dict]:
+def _resize_node_interfaces(node: dict, *, rename_existing: bool = False) -> list[dict]:
     """:func:`_resize_interfaces` for a stored node, named by its own template."""
     existing = node.get("interfaces") or []
     count = int(node.get("ethernet", 0))
     template_naming: dict = {}
-    if count > len(existing):  # only added interfaces need the template
+    if count > len(existing) or rename_existing:
         try:
             template_naming = TemplateService().interface_naming(node.get("type", "qemu"), node.get("template"))
         except TemplateError:
-            pass  # the template was deleted; added interfaces are named eth{n}
+            pass  # the template was deleted; fall back to eth{n}
     return _resize_interfaces(
         existing,
         node.get("type", "qemu"),
         count,
         node.get("interface_naming_scheme"),
         template_naming,
+        rename_existing=rename_existing,
     )
 
 
@@ -2119,13 +2128,18 @@ async def update_node(
                 updates["ethernet"] = updated_count
 
         for field, value in updates.items():
-            # ``second_console: null`` is meaningful — it clears the secondary
-            # console (#268). Every other field keeps the skip-None behavior.
-            if value is not None or field in ("second_console", "placement_host_id"):
+            # ``second_console: null`` clears the secondary console (#268),
+            # ``placement_host_id: null`` sets Automatic placement (#436), and
+            # ``interface_naming_scheme: null`` reverts to template default (#639).
+            if value is not None or field in ("second_console", "placement_host_id", "interface_naming_scheme"):
                 node[field] = value
 
-        if node.get("type") != "dynamips" or "ethernet" in updates:
-            node["interfaces"] = _resize_node_interfaces(node)
+        naming_changed = (
+            "interface_naming_scheme" in updates
+            and node.get("interface_naming_scheme") != before.get("interface_naming_scheme")
+        )
+        if node.get("type") != "dynamips" or "ethernet" in updates or naming_changed:
+            node["interfaces"] = _resize_node_interfaces(node, rename_existing=naming_changed)
         _apply_first_mac_edit(before, node)
         lab.save()
 

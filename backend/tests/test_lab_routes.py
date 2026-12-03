@@ -372,6 +372,148 @@ async def test_update_node_renames_running_node(monkeypatch, patched_route_setti
 
 
 @pytest.mark.asyncio
+async def test_update_node_changes_and_clears_interface_naming_while_running(
+    monkeypatch, patched_route_settings
+):
+    """#639: Changing or clearing interface_naming_scheme on a running node
+    succeeds without touching extras/runtime state, re-renders stored interface
+    names, and preserves links, planned MACs, and port positions."""
+    import json
+
+    lab_path = patched_route_settings.LABS_DIR / "live-naming.json"
+    lab_path.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "id": "livenaming",
+                "meta": {"name": "live-naming"},
+                "viewport": {"x": 0, "y": 0, "zoom": 1.0},
+                "nodes": {
+                    "1": {
+                        "id": 1,
+                        "name": "NX-1",
+                        "type": "qemu",
+                        "template": "vyos",
+                        "image": "vyos-rolling",
+                        "cpu": 2,
+                        "ram": 1536,
+                        "ethernet": 3,
+                        "console": "telnet",
+                        "delay": 0,
+                        # Pre-schema-change extras (e.g. missing disk_bus).
+                        "extras": {"architecture": "x86_64", "qemu_nic": "e1000"},
+                        "icon": "Router.png",
+                        "left": 100,
+                        "top": 100,
+                        "interface_naming_scheme": None,
+                        "interfaces": [
+                            {
+                                "index": 0,
+                                "name": "eth0",
+                                "network_id": 7,
+                                "planned_mac": "50:00:00:01:00:00",
+                                "port_position": "right",
+                            },
+                            {
+                                "index": 1,
+                                "name": "eth1",
+                                "network_id": 0,
+                                "planned_mac": None,
+                                "port_position": "bottom",
+                            },
+                            {
+                                "index": 2,
+                                "name": "eth2",
+                                "network_id": 8,
+                                "planned_mac": None,
+                                "port_position": None,
+                            },
+                        ],
+                    }
+                },
+                "networks": {
+                    "7": {"id": 7, "name": "Net-7", "type": "bridge", "left": 200, "top": 200},
+                    "8": {"id": 8, "name": "Net-8", "type": "bridge", "left": 300, "top": 200},
+                },
+                "links": [
+                    {
+                        "id": "n1-0-net7",
+                        "from": {"node_id": 1, "interface_index": 0},
+                        "to": {"network_id": 7},
+                    },
+                    {
+                        "id": "n1-2-net8",
+                        "from": {"node_id": 1, "interface_index": 2},
+                        "to": {"network_id": 8},
+                    },
+                ],
+                "defaults": {"link_style": "orthogonal"},
+            }
+        )
+    )
+    monkeypatch.setattr("app.routers.labs._node_is_running", lambda lab_data, node_id: True)
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.NodeRuntimeService.enrich_node",
+        lambda self, lab_id, node_id, node: {**node, "status": 2},
+    )
+    user = SimpleNamespace(username="admin", role="admin", html5=True, folder="/")
+
+    # 1. Apply a custom interface naming scheme while running (only runtime-editable fields sent).
+    response = await update_node(
+        "live-naming.json",
+        1,
+        request=NodeUpdate(
+            name="NX-1",
+            icon="Router.png",
+            interface_naming_scheme="Eth1/{port}",
+        ),
+        current_user=user,
+    )
+    assert response["code"] == 200
+    assert response["data"]["interface_naming_scheme"] == "Eth1/{port}"
+    assert [iface["name"] for iface in response["data"]["interfaces"]] == [
+        "Eth1/1",
+        "Eth1/2",
+        "Eth1/3",
+    ]
+    assert response["data"]["interfaces"][0]["network_id"] == 7
+    assert response["data"]["interfaces"][0]["planned_mac"] == "50:00:00:01:00:00"
+    assert response["data"]["interfaces"][0]["port_position"] == "right"
+    assert response["data"]["interfaces"][1]["port_position"] == "bottom"
+    assert response["data"]["interfaces"][2]["network_id"] == 8
+
+    persisted = json.loads(lab_path.read_text())
+    assert persisted["nodes"]["1"]["interface_naming_scheme"] == "Eth1/{port}"
+    assert persisted["nodes"]["1"]["extras"] == {"architecture": "x86_64", "qemu_nic": "e1000"}
+
+    # 2. Clear the override back to None (empty input) while still running.
+    cleared = await update_node(
+        "live-naming.json",
+        1,
+        request=NodeUpdate(
+            name="NX-1",
+            icon="Router.png",
+            interface_naming_scheme=None,
+        ),
+        current_user=user,
+    )
+    assert cleared["code"] == 200
+    assert cleared["data"]["interface_naming_scheme"] is None
+    assert [iface["name"] for iface in cleared["data"]["interfaces"]] == ["eth0", "eth1", "eth2"]
+    assert cleared["data"]["interfaces"][0]["network_id"] == 7
+    assert cleared["data"]["interfaces"][0]["planned_mac"] == "50:00:00:01:00:00"
+    assert cleared["data"]["interfaces"][0]["port_position"] == "right"
+
+    persisted_after_clear = json.loads(lab_path.read_text())
+    assert persisted_after_clear["nodes"]["1"]["interface_naming_scheme"] is None
+    assert [iface["name"] for iface in persisted_after_clear["nodes"]["1"]["interfaces"]] == [
+        "eth0",
+        "eth1",
+        "eth2",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_update_node_running_rejects_actual_cpu_change(monkeypatch, patched_route_settings):
     """If the user really does change a stopped-only field, the guard must
     still refuse the request with the precise blocked-field list."""
