@@ -45,7 +45,12 @@ Safety rules, in order:
   key (#610): a step left unanswered ends the run, and a rejected secret
   ends it as ``login_failed`` after one attempt. Asynchronous log lines
   printed after a known prompt do not hide it; an idle prompt behind them is
-  redrawn with the redisplay key (else ``^C`` on the empty line).
+  redrawn with the redisplay key (else ``^C`` on the empty line). After a
+  sign-in or enable step, a line behind log lines counts only when its mode
+  has a step that types text and is not the mode the run just typed at (user
+  EXEC after the sign-in still gets ``enable``); otherwise the run waits as
+  for an unknown line. The idle prompt behind them is redrawn there only once
+  the step timeout passed with nothing more printed.
 * **Secrets.** Password keystrokes go to the device only: no cast ``"i"``
   event, no log line, no audit field, no result field. The enable secret is
   typed only right after this run's own ``enable``; a sign-in password prompt
@@ -1594,24 +1599,28 @@ class _Prepare:
                     raise ConsoleCommandError("user_busy")
                 raise ConsoleCommandError("privilege_required", _SHARED_EXEC)
             hidden = self.behind_logs(session) if kind is None else None
-            if hidden is not None:
+            if hidden is not None and hidden[1] != PROMPT_MODE and awaiting is not None and awaiting[1]:
+                # After a sign-in or enable step this run typed, a line behind
+                # log lines may be one the device printed before its answer:
+                # the password prompt the secret was typed at, or banner text
+                # that looks like a mode. Only a step that types something and
+                # answers another prompt (``enable`` at user EXEC) goes on;
+                # otherwise the run waits for the next prompt below. A bare
+                # RETURN (the IOS boot banner) would submit a line of the
+                # sign-in.
+                step = self.next_step(hidden[1], last)
+                just_typed = last is not None and dict(self.flows)[last[0]][last[1]].when == hidden[1]
+                if step is None or just_typed or not step[2].send:
+                    hidden = None
+            if hidden is not None and hidden[1] != PROMPT_MODE:
                 # Log lines printed after a prompt the profile knows: the
-                # device is at that prompt. A mode's step is typed as at the
-                # prompt itself; the idle prompt is redrawn (the redisplay
-                # key, else ^C on an empty line) so the run starts from it.
+                # device is at that prompt, and its step is typed as at the
+                # prompt itself. From here on ``hidden`` is only ever the
+                # idle prompt.
                 awaiting = None
-                if hidden[1] != PROMPT_MODE:
-                    line, kind = hidden
-                else:
-                    if redraws >= MAX_REDRAWS:
-                        raise ConsoleCommandError(
-                            "console_not_idle", "Log lines keep hiding the console's prompt; it was not redrawn."
-                        )
-                    redraws += 1
-                    sends += 1
-                    await self._send(session, owner, self.redisplay_key or WAKE_INTERRUPT, record=True,
-                                     answered=answered, deadline=deadline, required=False)
-                    continue
+                (line, kind), hidden = hidden, None
+                if kind == "pager":
+                    raise ConsoleCommandError("unexpected_paging")
             if kind is not None:
                 awaiting = None
             elif awaiting is not None and (awaiting[1] or not _at_startup_banner(session)):
@@ -1623,11 +1632,14 @@ class _Prepare:
                 # step no wake key follows (^C or RETURN would land in the
                 # sign-in or the enable password prompt): the run ends here
                 # instead, even at the IOS post-boot banner (whose RETURN
-                # would submit a line of the sign-in). Otherwise a line the
-                # console has finished drawing goes on to the wake keys as
-                # before.
+                # would submit a line of the sign-in). An idle prompt behind
+                # log lines is redrawn (below) only once the step timeout
+                # passed with nothing more printed: a prompt in a post-login
+                # banner may come before the shell reads its input. Otherwise
+                # a line the console has finished drawing goes on to the wake
+                # keys as before.
                 answer_by, sign_in = awaiting
-                if sign_in or not line.strip():
+                if sign_in or (not line.strip() and hidden is None):
                     if answered.is_set():
                         wake_silent = False  # the last wake key's answer counts (below)
                     answered.clear()
@@ -1637,13 +1649,25 @@ class _Prepare:
                             await asyncio.wait_for(answered.wait(), remaining)
                         if answered.is_set():
                             continue
-                    if sign_in:
+                    if sign_in and hidden is None:
                         raise ConsoleCommandError(
                             "console_not_idle",
                             "After the sign-in or enable step the console's last line is not a prompt it "
                             "recognizes. Nothing more was typed.",
                         )
                 awaiting = None
+            if hidden is not None:
+                # The idle prompt behind log lines: redrawn (the redisplay
+                # key, else ^C on an empty line) so the run starts from it.
+                if redraws >= MAX_REDRAWS:
+                    raise ConsoleCommandError(
+                        "console_not_idle", "Log lines keep hiding the console's prompt; it was not redrawn."
+                    )
+                redraws += 1
+                sends += 1
+                await self._send(session, owner, self.redisplay_key or WAKE_INTERRUPT, record=True,
+                                 answered=answered, deadline=deadline, required=False)
+                continue
             if sends >= MAX_PREPARE_SENDS or loop.time() >= deadline:
                 raise ConsoleCommandError("console_not_idle")
             if kind is None:

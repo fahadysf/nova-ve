@@ -733,9 +733,14 @@ class _LogsAfterPrompt(FakeIol):
     ],
 )
 @pytest.mark.asyncio
-async def test_a_log_line_after_the_prompt_is_seen_through_and_the_prompt_redrawn(make_env, make_fake, saved, keys):
+async def test_a_log_line_after_the_prompt_is_seen_through_and_the_prompt_redrawn(
+    make_env, monkeypatch, make_fake, saved, keys,
+):
     """A log line printed after a prompt the profile knows does not hide it:
-    the run redraws the idle prompt with Ctrl-R and goes on at once."""
+    the run redraws the idle prompt with Ctrl-R. At attach it does so at once;
+    after a sign-in or enable step only once the step timeout passed with
+    nothing more printed."""
+    monkeypatch.setattr(lcc, "PREPARE_STEP_TIMEOUT", 1.0)
     env = await make_env(make_fake())
     if saved:
         console_logins.set_login(LAB_ID, NODE_UUID, username=saved[0], password=saved[1])
@@ -744,10 +749,14 @@ async def test_a_log_line_after_the_prompt_is_seen_through_and_the_prompt_redraw
 
     result = await env.run(["show vrrp"])
 
+    elapsed = loop.time() - started
     assert (result.status, result.reason) == ("succeeded", None), result
     assert _keys(env).startswith(keys)
-    # Wake keys aside (^C waits 2 s for an answer, Ctrl-R as long), no waiting for a prompt that was drawn.
-    assert loop.time() - started < (8.0 if keys.startswith("\x03") else 2.0)
+    if keys.startswith("\x03"):
+        # Wake keys (^C waits 2 s for an answer, Ctrl-R as long) and the step timeout before the redraw.
+        assert 1.0 <= elapsed < 8.0
+    else:
+        assert elapsed < 2.0
     await env.settled()
 
 
@@ -802,6 +811,174 @@ async def test_an_enable_left_unanswered_gets_no_wake_key(make_env, monkeypatch)
     assert "enable step" in refused.value.message
     assert _keys(env) == "enable\r" and env.fake.secrets == []
     await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_boot_banner_and_a_log_line_after_the_user_name_get_no_return_on_the_shipped_ios_profile(
+    make_env, monkeypatch,
+):
+    """The shipped IOS profile answers ``Press RETURN to get started!`` with
+    RETURN. After the user name that banner, with a log line printed after
+    it as IOS boots, is waited past: RETURN would submit a line of the
+    sign-in this run started."""
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    monkeypatch.setattr(lcc, "PREPARE_STEP_TIMEOUT", 1.0)
+
+    class Booting(FakeIol):
+        async def answer(self, line, send):
+            if self.mode == "console_user" and line:
+                await send(IOL_BANNER_TEXT + IOS_CONFIG_LOG)
+                return
+            await super().answer(line, send)
+
+    env = await make_env(Booting(setup=False, console_login=("admin", "Pw-1")))
+    console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    await env.settled()
+    assert _keys(env) == "\x03\x12\radmin\r" and env.fake.secrets == []
+    assert refused.value.reason == "console_not_idle"
+    assert refused.value.message == (
+        "After the sign-in or enable step the console's last line is not a prompt it recognizes. "
+        "Nothing more was typed."
+    )
+
+
+@pytest.mark.asyncio
+async def test_user_exec_behind_a_log_line_after_the_sign_in_still_gets_enable(make_env):
+    """A sign-in that lands at user EXEC with a log line after its prompt:
+    the run goes on with ``enable`` as at the prompt itself."""
+
+    class UserExec(FakeIol):
+        async def answer(self, line, send):
+            if self.mode == "console_password" and (self.login_name, line) == self.console_login:
+                self.mode = "exec"
+                await send(self.prompt() + IOS_CONFIG_LOG)
+                return
+            await super().answer(line, send)
+
+    env = await make_env(UserExec(setup=False, console_login=("admin", "Pw-1")))
+    console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1")
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.status, result.reason) == ("succeeded", None), result
+    assert _keys(env).startswith("\x03\x12\radmin\rPw-1\renable\r")
+    await env.settled()
+
+
+class _LogBeforeSlowPrompt(FakeIol):
+    """A secret the device accepts, then a log line, then the prompt only
+    after a pause longer than the settle time (slow AAA)."""
+
+    async def answer(self, line, send):
+        accepted = (
+            (self.mode == "console_password" and (self.login_name, line) == self.console_login)
+            or (self.mode == "enable_password" and line == self.enable_secret)
+        )
+        if not accepted:
+            await super().answer(line, send)
+            return
+        self.mode = "privileged"
+        await send(IOS_CONFIG_LOG)
+        await asyncio.sleep(1.0)
+        await send(self.prompt())
+
+
+@pytest.mark.parametrize(
+    "make_fake,saved,secret,keys",
+    [
+        # The sign-in's password.
+        (lambda: _LogBeforeSlowPrompt(setup=False, console_login=("admin", "Pw-1")),
+         {"username": "admin", "password": "Pw-1"}, "Pw-1", "\x03\x12\radmin\rPw-1\rterminal length 0\r"),
+        # The enable secret.
+        (lambda: _LogBeforeSlowPrompt(setup=False, enable_secret="En-1"),
+         {"enable_secret": "En-1"}, "En-1", "\x03enable\rEn-1\rterminal length 0\r"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_log_line_before_a_slow_prompt_after_a_secret_is_not_a_rejection(
+    make_env, make_fake, saved, secret, keys,
+):
+    """The ``Password:`` line the secret was typed at stays on screen behind
+    a log line until the slow prompt comes. It is not the device asking
+    again: the run waits for the prompt instead of reporting login_failed."""
+    env = await make_env(make_fake())
+    console_logins.set_login(LAB_ID, NODE_UUID, **saved)
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.status, result.reason) == ("succeeded", None), result
+    assert _keys(env).startswith(keys)
+    assert env.fake.secrets == [secret]
+    await env.settled()
+
+
+class _VyosBannerBeforeSlowShell(FakeVyos):
+    """A post-login banner (motd) holding ``banner`` lines, then the shell's
+    prompt only after a pause longer than the settle time."""
+
+    def __init__(self, *, banner_lines, **kwargs):
+        super().__init__(**kwargs)
+        self.banner_lines = banner_lines
+
+    async def answer(self, line, send):
+        if self.mode == "password" and (self.login_name, line) == (self.username, self.password):
+            self.mode = "op"
+            await send("Welcome to VyOS!\r\n" + "".join(text + "\r\n" for text in self.banner_lines))
+            await asyncio.sleep(1.0)
+            await send(self.prompt())
+            return
+        await super().answer(line, send)
+
+
+@pytest.mark.parametrize(
+    "banner_lines",
+    [
+        # Looks like configuration mode: its config_exit (`exit`) must not follow the password.
+        ["vyos@R1# ", "Dec  3 10:00:00: x"],
+        # Looks like the idle prompt: its redraw (^C) must not follow the password.
+        ["vyos@R1:~$ ", "Dec  3 10:00:00: x"],
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_post_login_banner_with_a_prompt_and_a_log_line_gets_no_key_on_the_shipped_vyos_profile(
+    make_env, monkeypatch, banner_lines,
+):
+    """After the password a banner line that the shipped VyOS profile reads
+    as a prompt, then a log-format line, then a slow shell: nothing is typed
+    until the shell draws its own prompt."""
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    env = await make_env(_VyosBannerBeforeSlowShell(banner_lines=banner_lines), template="vyos", node_type="qemu")
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.via, result.status, result.reason) == ("headless", "succeeded", None), result
+    assert _keys(env).startswith("vyos\rvyos\rset terminal length 0\r")
+    assert env.fake.secrets == ["vyos"] and "exit" not in env.fake.submitted
+    await env.settled()
+
+
+@pytest.mark.parametrize("log", [False, True])
+@pytest.mark.asyncio
+async def test_a_pager_is_unexpected_paging_with_or_without_a_log_line_after_it(make_env, log):
+    """A console left at ``--More--`` refuses with the same reason whether or
+    not a log line printed after it, with nothing typed."""
+
+    class Paging(FakeIol):
+        async def on_connect(self, send):
+            await send("\r\n -- More -- " + (IOS_CONFIG_LOG if log else ""))
+
+    env = await make_env(Paging(setup=False, mode="pager"))
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "unexpected_paging"
+    await env.settled()
+    assert _keys(env) == ""
 
 
 @pytest.mark.parametrize(
