@@ -563,6 +563,12 @@ class ImageLibraryService:
                     entry = cache.get(str(primary))
                     if entry is not None and self._cache_entry_valid(entry, primary.stat()):
                         sha256 = entry["sha256"]
+                if image_type == "qemu":
+                    from app.services.node_runtime_service import has_valid_qemu_media
+
+                    is_available = child.is_dir() and has_valid_qemu_media(child)
+                else:
+                    is_available = bool(files)
                 images.append(
                     {
                         "name": name,
@@ -573,7 +579,7 @@ class ImageLibraryService:
                         "size": size,
                         "mtime": mtime,
                         "sha256": sha256,
-                        "state": "available" if files else "missing",
+                        "state": "available" if is_available else "missing",
                     }
                 )
         return images
@@ -628,14 +634,21 @@ class ImageLibraryService:
 
     def _runtime_image_paths(self, image_type: str, image_name: str) -> tuple[Path, ...]:
         if image_type == "qemu":
-            from app.services.node_runtime_service import iter_qemu_media_candidates
-
-            # An existing overlay can still use a lower-priority image.
+            image_dir = self.images_dir / "qemu" / image_name
+            if not image_dir.exists():
+                return ()
+            # Delete protection still tracks symlinked files inside the image
+            # folder so referenced backing media cannot be removed underneath.
             return tuple(
-                path
-                for iso in (False, True)
-                for path in iter_qemu_media_candidates(self.images_dir, image_name, iso=iso)
-                if path.is_file()
+                sorted(
+                    (
+                        child
+                        for child in image_dir.iterdir()
+                        if (child.suffix.lower() in {".qcow2", ".iso"})
+                        and (child.is_symlink() or child.is_file())
+                    ),
+                    key=lambda p: p.name,
+                )
             )
         if image_type == "iol":
             from app.services.runtime.iol import IolError, IolLauncher
