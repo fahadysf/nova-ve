@@ -146,9 +146,13 @@ describe('LabAssistant before sending', () => {
 });
 
 const TOOLS_MESSAGE =
-  'This model or provider does not support tool calls, so the assistant answers without them. ' +
-  'It cannot read console output, run commands or prepare changes. ' +
-  'To use tool calling, choose a model that supports it in the AI Lab Assistant settings; an administrator can change this.';
+  'This provider rejected tool calls, so the assistant answered without tools. ' +
+  'It cannot inspect the lab or change it directly right now. ' +
+  'If you need tool calling, choose a provider and model that support it in Settings → Lab automation.';
+
+const TOOLS_UNAVAILABLE_MESSAGE =
+  'The assistant could not use tools for this answer and replied without them. ' +
+  'Try again. If it keeps happening, check that your provider supports tool calling.';
 
 function rejectingStatus() {
   const base = status();
@@ -169,39 +173,41 @@ describe('LabAssistant when the provider rejects tools', () => {
     expect(startAssistantTurn).not.toHaveBeenCalled();
   });
 
-  it('shows no banner when the status does not report a rejection', async () => {
+  it('shows no banner before or after a normal answer', async () => {
     loadLabAssistantStatus.mockResolvedValue(
       status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, provider_rejects_tools: false, provider_rejects_tools_message: null } })
     );
     renderPanel();
-    await screen.findByTestId('assistant-provider');
+    await send();
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'The lab is empty.', at: null } });
+    await emit('done', { status: 'succeeded' });
     expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
   });
 
-  it('shows the banner once a turn confirms the rejection, next to the turn notice', async () => {
+  it('shows the confirmed notice once as the status banner after the turn ends', async () => {
     loadLabAssistantStatus.mockResolvedValueOnce(status()).mockResolvedValue(rejectingStatus());
     renderPanel();
     await send();
     expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
     await emit('notice', { reason: 'tools_unsupported', message: TOOLS_MESSAGE });
+    expect(screen.getByTestId('assistant-notice')).toHaveTextContent(TOOLS_MESSAGE);
     // The status is read when the turn ends, not while it still counts as running.
     expect(loadLabAssistantStatus).toHaveBeenCalledTimes(1);
     await emit('done', { status: 'succeeded' });
     expect(await screen.findByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
-    expect(screen.getByTestId('assistant-notice')).toHaveTextContent(TOOLS_MESSAGE);
+    expect(screen.queryByTestId('assistant-notice')).toBeNull();
   });
 
-  it('shows no banner, and still lets the user send again, when the turn fell back without a confirmed rejection', async () => {
-    // A probe that got no answer sends the same notice, but the server remembers nothing.
-    loadLabAssistantStatus.mockResolvedValue(status());
+  it('shows the softer banner for one answer and clears it when the user tries again', async () => {
     renderPanel();
     await send();
-    await emit('notice', { reason: 'tools_unsupported', message: TOOLS_MESSAGE });
+    await emit('notice', { reason: 'tools_unavailable_for_answer', message: TOOLS_UNAVAILABLE_MESSAGE });
     await emit('done', { status: 'succeeded' });
-    await waitFor(() => expect(loadLabAssistantStatus).toHaveBeenCalledTimes(2));
+    expect(await screen.findByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_UNAVAILABLE_MESSAGE);
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(1);
+    await send('Try again');
     expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
-    typeRequest('Again');
-    await waitFor(() => expect(screen.getByTestId('assistant-send')).toBeEnabled());
   });
 
   it('clears the banner when the status stops reporting the rejection', async () => {

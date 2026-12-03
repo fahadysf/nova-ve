@@ -1227,8 +1227,11 @@ export function replyText(message: Pick<AssistantMessage, 'text' | 'notices'>): 
   return text;
 }
 
-/** The notice reason of a turn that fell back to answering without tools because the provider refuses them (#624). */
+/** The notice reason for a fallback after a confirmed refusal. */
 export const TOOLS_UNSUPPORTED_REASON = 'tools_unsupported';
+
+/** The notice reason for a fallback after an inconclusive probe. */
+export const TOOLS_UNAVAILABLE_REASON = 'tools_unavailable_for_answer';
 
 /** The notice reason of the plain line under a reply that created no change request. */
 export const NO_REQUEST_REASON = 'no_request_created';

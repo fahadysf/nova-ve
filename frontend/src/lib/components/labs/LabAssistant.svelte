@@ -65,6 +65,7 @@
     NO_REQUEST_REASON,
     REPLY_NOTICE_REASONS,
     TOOLS_UNSUPPORTED_REASON,
+    TOOLS_UNAVAILABLE_REASON,
     startAssistantTurn,
     stepFromEvent,
     storeConversation,
@@ -174,6 +175,9 @@
   let notices: AssistantNotice[] = [];
   // This turn fell back to answering without tools: read the status when it ends, to show the banner (#624).
   let toolsNoticeSeen = false;
+  let toolsUnavailableMessage: string | null = null;
+  $: toolsBannerMessage = toolsUnavailableMessage ??
+    (status?.tools?.provider_rejects_tools ? status.tools.provider_rejects_tools_message : null);
   // What the assistant may do in the next turn, and the requests it made for approval (#562).
   let mode: AssistantMode = 'observe';
   let reviewPlans: Record<string, AssistantAnyPlan> = {};
@@ -486,7 +490,7 @@
     try {
       const loaded = await loadLabAssistantStatus(labId);
       // A newer read is under way: this one is out of date.
-      if (request !== statusRequest) return;
+      if (destroyed || request !== statusRequest) return;
       status = loaded;
       usage = status.usage;
       statusError = '';
@@ -602,6 +606,8 @@
     progress = null;
     steps = [];
     notices = [];
+    toolsNoticeSeen = false;
+    toolsUnavailableMessage = null;
     restorePolls = 0;
     unsubscribe = subscribeAssistantTurn(turnId, { onEvent: handleEvent, onClosed: handleClosed });
   }
@@ -661,6 +667,10 @@
       }
       case 'notice': {
         const notice = noticeFromEvent(data);
+        if (notice?.reason === TOOLS_UNAVAILABLE_REASON) {
+          toolsUnavailableMessage = notice.message;
+          break;
+        }
         // Lines about a reply belong to it: the message event carries them, so each reply shows its own.
         if (notice && !REPLY_NOTICE_REASONS.includes(notice.reason) && !notices.some((entry) => entry.reason === notice.reason && entry.message === notice.message)) {
           notices = [...notices, notice];
@@ -1017,6 +1027,7 @@
     messages = [];
     steps = [];
     notices = [];
+    toolsUnavailableMessage = null;
     adoptPlan(null);
     applied = null;
     error = '';
@@ -1178,10 +1189,10 @@
       {/if}
     </div>
 
-    {#if status.tools?.provider_rejects_tools && status.tools.provider_rejects_tools_message}
+    {#if toolsBannerMessage}
       <div role="status" class="flex shrink-0 items-start gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] leading-snug text-amber-100" data-testid="assistant-tools-banner">
         <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        <span class="min-w-0 break-words">{status.tools.provider_rejects_tools_message}</span>
+        <span class="min-w-0 break-words">{toolsBannerMessage}</span>
       </div>
     {/if}
 
@@ -1252,10 +1263,12 @@
       {/if}
 
       {#each notices as notice (notice.reason + notice.message)}
-        <div role="status" class="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-100" data-testid="assistant-notice" data-reason={notice.reason}>
-          <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span class="min-w-0 break-words">{notice.message}</span>
-        </div>
+        {#if notice.reason !== TOOLS_UNSUPPORTED_REASON || notice.message !== toolsBannerMessage}
+          <div role="status" class="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-100" data-testid="assistant-notice" data-reason={notice.reason}>
+            <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span class="min-w-0 break-words">{notice.message}</span>
+          </div>
+        {/if}
       {/each}
 
       {#if running}

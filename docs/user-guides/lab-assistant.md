@@ -287,16 +287,15 @@ Select **Stop** while the assistant is working. The answer ends, tool calls in f
 
 ## Models without tool calling
 
-Tool calling is optional. The assistant answers in a single step from the lab summary, without reading anything else, when:
+The assistant answers in a single step from the lab summary when tools are off or the provider rejects the first request that includes tools. On a refusal, nova-ve checks with a separate request that includes a single tool. If that request is refused too and the answer without tools succeeds, nova-ve remembers the rejection for about an hour. The assistant panel shows this banner for the current settings.
 
-- an administrator turned tools off; or
-- the model or provider refuses tool calls. nova-ve checks this before it believes it: when the first request that carries tools is refused, it sends one more minimal request with a single tool. Only if that is refused too does it treat the model as unable to use tools and remember that for about an hour (until the settings change). If the second request works, the refusal was about the request (for example it was too long), the error is shown as it is and nothing is remembered. If the second request gets no answer, that one answer is given without tools and nothing is remembered.
+> This provider rejected tool calls, so the assistant answered without tools. It cannot inspect the lab or change it directly right now. If you need tool calling, choose a provider and model that support it in Settings → Lab automation.
 
-When the server has confirmed that the model refuses tool calls, a banner shows above the conversation, before you ask anything, and the answer carries the same notice:
+If the probe does not confirm the refusal and the answer succeeds, the panel shows a notice for that answer. The next question tries tools again.
 
-> This model or provider does not support tool calls, so the assistant answers without them. It cannot read console output, run commands or prepare changes. To use tool calling, choose a model that supports it in the AI Lab Assistant settings; an administrator can change this.
+> The assistant could not use tools for this answer and replied without them. Try again. If it keeps happening, check that your provider supports tool calling.
 
-Everyone who can open the assistant sees the same message. When an administrator saves or tests the AI Lab Assistant settings, nova-ve forgets the verdict and tries tools again on the next question; the banner clears when the panel next reads the assistant's status (after your next answer, or when you reopen the panel). It also clears about an hour after it was set, when nova-ve tries tools again.
+The next question also tries tools again if the fallback failed, the remembered rejection expired, or an administrator saved or tested the AI Lab Assistant settings. The panel updates the confirmed banner when it next reads the assistant status.
 
 A single-step answer can still propose builds, edits and layouts. It cannot look up logs, recordings or live state, so it may be less accurate on those. Choose a model that supports tool calls for troubleshooting questions.
 

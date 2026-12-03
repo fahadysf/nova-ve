@@ -92,15 +92,16 @@ MAX_JOURNAL_EVENTS = 256
 MAX_PROGRESS_EVENTS = 60
 # How long an endpoint that refused tool definitions goes straight to the single-shot path.
 TOOLS_UNSUPPORTED_TTL_SECONDS = 3600.0
-# The one wording for "the provider refuses tool calls" (#624): the turn's notice, the status field and the panel's
-# banner all carry it. It names no endpoint, key or model.
 TOOLS_UNSUPPORTED_GUIDANCE = (
-    "To use tool calling, choose a model that supports it in the AI Lab Assistant settings; "
-    "an administrator can change this."
+    "If you need tool calling, choose a provider and model that support it in Settings → Lab automation."
 )
 TOOLS_UNSUPPORTED_MESSAGE = (
-    "This model or provider does not support tool calls, so the assistant answers without them. "
-    "It cannot read console output, run commands or prepare changes. " + TOOLS_UNSUPPORTED_GUIDANCE
+    "This provider rejected tool calls, so the assistant answered without tools. "
+    "It cannot inspect the lab or change it directly right now. " + TOOLS_UNSUPPORTED_GUIDANCE
+)
+TOOLS_UNAVAILABLE_MESSAGE = (
+    "The assistant could not use tools for this answer and replied without them. "
+    "Try again. If it keeps happening, check that your provider supports tool calling."
 )
 PROGRESS_INTERVAL_SECONDS = 0.5
 HEARTBEAT_SECONDS = 15.0
@@ -1427,6 +1428,7 @@ class LabAssistantService:
         self._audit_tasks: set[asyncio.Task] = set()
         # (endpoint, model) pairs known to refuse tool definitions, and until when (monotonic).
         self._tools_unsupported: dict[tuple[str, str], float] = {}
+        self._tools_settings_revision = 0
         # Autonomous mode grants (#563), by id: in memory only, so a restart ends every one of them.
         self._grants: dict[str, autonomy.AutonomyGrant] = {}
         # The host each node's console shows after the assistant's last run on it (#563), by (user, lab id, node id,
@@ -1948,7 +1950,8 @@ class LabAssistantService:
             # The model could not call read_recording, and the note says to: say so now instead.
             raise AssistantRefusal(
                 409, "tools_unsupported",
-                "This model or provider does not support tool calls, so it cannot read recordings. " + TOOLS_UNSUPPORTED_GUIDANCE,
+                "This provider rejected tool calls, so the assistant cannot read recordings right now. "
+                + TOOLS_UNSUPPORTED_GUIDANCE,
             )
         recording_id = str(context["recording_id"])
         try:
@@ -2132,6 +2135,7 @@ class LabAssistantService:
 
     async def _execute_turn(self, turn: Turn, conversation: Conversation, text: str) -> None:
         provider = self._require_configured()
+        tools_settings_revision = self._tools_settings_revision
         lab_context = None
         lab_data: dict = {}
         if conversation.lab is not None:
@@ -2152,9 +2156,11 @@ class LabAssistantService:
                 proposal = {"edits": model.bounded_proposal(_unpinned(plan.design))}
             else:
                 proposal = model.bounded_proposal(plan.design)
+        fallback_notice = None
+        confirmed_rejection = False
         if self._tools_active():
             if self._tools_known_unsupported(provider):
-                self._emit(turn, "notice", self._TOOLS_UNSUPPORTED_NOTICE)
+                fallback_notice = self._TOOLS_UNSUPPORTED_NOTICE
             else:
                 node_names = {
                     int(key): str(node.get("name") or "")
@@ -2197,13 +2203,8 @@ class LabAssistantService:
                     await loop.run()
                     return
                 except agent.ToolsUnsupported as unsupported:
-                    # The endpoint cannot take tools and nothing ran: answer as a single-shot request. Remember only
-                    # when a minimal tool request was refused too; an unanswered probe falls back for this turn alone.
-                    if unsupported.confirmed:
-                        self._tools_unsupported[(provider.url, provider.model)] = (
-                            time.monotonic() + TOOLS_UNSUPPORTED_TTL_SECONDS
-                        )
-                    self._emit(turn, "notice", self._TOOLS_UNSUPPORTED_NOTICE)
+                    confirmed_rejection = unsupported.confirmed
+                    fallback_notice = self._TOOLS_UNSUPPORTED_NOTICE if confirmed_rejection else self._TOOLS_UNAVAILABLE_NOTICE
         messages = model.build_messages(
             lab=lab_context,
             catalog=model.bounded_catalog_context(snapshot),
@@ -2267,6 +2268,7 @@ class LabAssistantService:
             ) if value is not None),
             None,
         )
+        design_error = None
         if proposed is not None:
             # One thing at a time: a new lab, positions, or changes in the open lab.
             subject, value, create = proposed
@@ -2276,21 +2278,29 @@ class LabAssistantService:
                 conversation.rejected = {subject: value, "errors": exc.errors}
                 entry.text = reply or exc.message
                 entry.design_error = turn.design_error = exc.errors
-                self._emit(turn, "message", {"message": self._message_view(entry)})
-                self._emit(turn, "design_error", {"errors": exc.errors, "message": exc.message})
-                self._succeed(turn)
-                return
-            conversation.rejected = None
-            conversation.plan_id = plan.id
-            turn.plan_id = plan.id
+                design_error = {"errors": exc.errors, "message": exc.message}
+            else:
+                conversation.rejected = None
+                conversation.plan_id = plan.id
+                turn.plan_id = plan.id
         self._emit(turn, "message", {"message": self._message_view(entry)})
+        if design_error is not None:
+            self._emit(turn, "design_error", design_error)
         if turn.plan_id and turn.plan_id in self._plans:
             self._emit(turn, "plan", {"plan": self._plan_view(self._plans[turn.plan_id])})
+        if fallback_notice is not None:
+            self._emit(turn, "notice", fallback_notice)
         self._succeed(turn)
+        if confirmed_rejection and turn.status == TURN_SUCCEEDED and tools_settings_revision == self._tools_settings_revision:
+            self._tools_unsupported[(provider.url, provider.model)] = time.monotonic() + TOOLS_UNSUPPORTED_TTL_SECONDS
 
     _TOOLS_UNSUPPORTED_NOTICE = {
         "reason": "tools_unsupported",
         "message": TOOLS_UNSUPPORTED_MESSAGE,
+    }
+    _TOOLS_UNAVAILABLE_NOTICE = {
+        "reason": "tools_unavailable_for_answer",
+        "message": TOOLS_UNAVAILABLE_MESSAGE,
     }
 
     def _tools_known_unsupported(self, provider: model.ProviderSettings) -> bool:
@@ -2305,6 +2315,7 @@ class LabAssistantService:
 
     def forget_tools_unsupported(self) -> None:
         """Try tools again on the next turn (the endpoint or model settings may have changed)."""
+        self._tools_settings_revision += 1
         self._tools_unsupported.clear()
 
     def _add_usage(self, turn: Turn, used: dict) -> None:
