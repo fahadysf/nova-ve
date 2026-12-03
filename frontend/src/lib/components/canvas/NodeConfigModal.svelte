@@ -636,6 +636,7 @@
             name,
             icon,
             interface_naming_scheme: normalizedInterfaceNamingScheme(),
+            placement_host_id: placementFieldForSubmit(),
           },
         });
         return;
