@@ -1719,6 +1719,16 @@ async def test_the_marker_closes_the_notes_of_history_messages_too(client, revie
     assert len(service_module._told(stored, model.MAX_HISTORY_MESSAGE_CHARS)) <= model.MAX_HISTORY_MESSAGE_CHARS
 
 
+async def test_a_bounded_history_message_counts_the_marker_and_never_cuts_the_users_text():
+    message = service_module.Message(id="m", role="user", text="Retry it", at=0.0,
+                                     outcomes=[f"Plan p{index} ok" for index in range(40)])
+    for limit in range(150, 700):
+        told = service_module._told(message, limit)
+        # Too little room for any update leaves the text alone, with no marker; otherwise both fit.
+        assert len(told) <= limit and (told == "Retry it" or told.endswith(said("Retry it"))), limit
+    assert service_module._told(message, 700).endswith(said("Retry it"))
+
+
 async def test_a_first_message_reaches_the_model_without_a_marker(client, review_service):
     service = review_service
     service.script.steps[:] = [say("ok")]
