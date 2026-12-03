@@ -226,7 +226,7 @@ describe('LabAutomationSettings', () => {
       const consoleToggle = screen.getByLabelText('Let the assistant read node consoles') as HTMLInputElement;
       expect(consoleToggle.checked).toBe(false);
       expect(consoleToggle.disabled).toBe(false);
-      expect(screen.getByText(/Configuration commands are never sent\./)).toBeTruthy();
+      expect(screen.getByText(/enables console configuration in Review and Autonomous modes/)).toBeTruthy();
       expect(consoleToggle.getAttribute('aria-describedby')).toBe('assistant-console-help');
 
       await fireEvent.click(consoleToggle);
@@ -246,7 +246,16 @@ describe('LabAutomationSettings', () => {
       expect(toggle.checked).toBe(false);
       expect((screen.getByTestId('assistant-autonomous-role-admin') as HTMLInputElement).checked).toBe(true);
       expect((screen.getByTestId('assistant-autonomous-role-editor') as HTMLInputElement).checked).toBe(false);
-      expect(screen.getByText(/also needs Console access/)).toBeTruthy();
+      expect(toggle.getAttribute('aria-describedby')).toBe('assistant-autonomous-help');
+      expect(screen.getByText(
+        'In Autonomous mode the assistant applies lab changes without asking, within the session limits. ' +
+        'If console access is on when the session starts and when the change is made, the assistant ' +
+        'also types configuration lines and saves without asking, within the line budget. A save counts ' +
+        'as one line. It takes a configuration snapshot of each supported node before its first console ' +
+        'change. If the snapshot fails, the change waits for approval. Removing or wiping nodes, ' +
+        'connecting to external networks, creating labs, restoring configurations and replacing task ' +
+        'lists still require approval.'
+      ).id).toBe('assistant-autonomous-help');
       await fireEvent.click(toggle);
       await fireEvent.click(screen.getByTestId('assistant-autonomous-role-editor'));
       await fireEvent.input(screen.getByTestId('assistant-autonomous-minutes'), { target: { value: '45' } });

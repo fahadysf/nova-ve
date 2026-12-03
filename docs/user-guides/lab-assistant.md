@@ -25,9 +25,10 @@ It can then propose, for your review:
 
 A proposal appears as text and on the canvas. Revise it in the conversation, discard it, or apply it. The assistant validates every proposal before you see it and tells you when it is rejected and why. See [MCP and the lab assistant](../reference/mcp.md#canvas-assistant) for plan identity, revisions and recovery.
 
+With [console access](#console-access) on, Review mode can ask you to approve [console configuration and saves](#console-configuration). An [Autonomous session](#autonomous-mode) started with console access on can type configuration and save without asking, within its line budget. With console access off, the assistant reads existing recordings and snippet captures.
+
 ## What it cannot do
 
-- Run configuration commands on a console by itself. In Review mode, with [console access](#console-access) on, it can ask for configuration lines that are typed only after you approve them: see [Console configuration](#console-configuration). In [Autonomous mode](#autonomous-mode) those lines are typed without asking, after a snapshot of the node's configuration. Unless an administrator allows console access, it runs no commands at all and reads existing recordings and snippet captures only.
 - Change lab or system settings, or users.
 - Apply a change by itself, unless you turned on [Autonomous mode](#autonomous-mode) for the conversation. Otherwise every change waits for your approval.
 - In Observe mode, start, stop, wipe, remove or change anything.
@@ -160,7 +161,7 @@ Each node's template names a [console profile](../reference/console-profiles.md)
 
 A node whose template names no supported console profile, whose console is not telnet, or that runs on another cluster host is not supported. The assistant refuses its console (`no_profile`) and says so.
 
-These are never sent to a console: configuration commands, anything that reloads, erases, copies or writes, `debug`, `clear`, `terminal`, `enable` and `configure` typed as a command, anything that starts another session such as `ssh` or `telnet`, and any command with characters such as `;`, `&`, `$`, quotes or redirections. A command the profile does not recognize is refused. If one command in a request is refused, none of the commands in it run.
+The read-only and diagnostic command tool rejects configuration commands, anything that reloads, erases, copies or writes, `debug`, `clear`, `terminal`, `enable` and `configure` typed as a command, anything that starts another session such as `ssh` or `telnet`, and any command with characters such as `;`, `&`, `$`, quotes or redirections. A command the profile does not recognize is refused. If one command in a request is refused, none of the commands in it run.
 
 Up to 10 commands run in order on each node, on up to 8 nodes in one request. Output is trimmed per command.
 
@@ -330,11 +331,11 @@ An administrator controls the assistant in **System → Settings → MCP & AI La
 | Setting | Meaning |
 | --- | --- |
 | **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. If the model you chose refuses tool calls, users see a banner telling them so and that an administrator can choose a model that supports tool calling. Saving or testing the settings clears the banner and tries tools again. |
-| **Let the assistant read node consoles** | Off by default, and available only while tools are on. Lets the assistant run read-only and diagnostic commands on running nodes and read consoles a user has open. Device output is sent to the model provider. Configuration commands are never sent. |
+| **Let the assistant read node consoles** | Off by default, and available only while tools are on. Lets the assistant run read-only and diagnostic commands on running nodes and read consoles a user has open. Device output is sent to the model provider. Also enables [console configuration](#console-configuration) in Review and [Autonomous mode](#autonomous-mode). |
 | **Review mode roles** | Which roles (`admin`, `editor`, `user`) may use Review mode: roles that may let the assistant request changes for approval. All three by default. A role that is not ticked sees Observe only, and a request in Review mode from it is refused. |
 | **Autonomous mode** | Off by default. Lets users turn on [Autonomous mode](#autonomous-mode) for a conversation. Needs tools on. Turning it off, or turning off the assistant or its tools, ends every active session at once and stops its answer in progress, like Stop. |
 | **Autonomous mode roles** | Which roles may use Autonomous mode. `admin` only by default. A role must also be a Review mode role. Removing a role ends its users' sessions at their next change. |
-| **Autonomous session limits** | The longest session, from 5 to 60 minutes (default 30); the most changes per session, from 1 to 50 (default 20); and the most console configuration lines per session, from 0 to 1000 (default 200; console configuration is applied automatically only while **Let the assistant read node consoles** is on and the user may use HTML5 consoles). Users may choose lower values. |
+| **Autonomous session limits** | The longest session, from 5 to 60 minutes (default 30); the most changes per session, from 1 to 50 (default 20); and the most console configuration lines per session, from 0 to 1000 (default 200; console configuration can be applied automatically if **Let the assistant read node consoles** is on both at session start and when the change is made, and the user may use HTML5 consoles). Users may choose lower values. |
 | **Maximum tool calls per answer** | A whole number from 1 to 100. Default 24. Applies to each answer. |
 
 Tool calling works with OpenAI-compatible and Anthropic Messages endpoints.

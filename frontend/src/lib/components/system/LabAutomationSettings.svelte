@@ -597,9 +597,11 @@
           Let the assistant use tools
         </label>
         <p id="assistant-tools-help" class="text-[11px] leading-relaxed text-gray-500">
-          The assistant reads the lab, its nodes and logs before it answers. It cannot change anything
-          without a plan the user reviews. Turned off, it answers from a summary of the lab only. If the model
-          refuses tool calls, users see a banner saying so; choose a model that supports tool calling in the provider settings.
+          The assistant reads the lab, its nodes and logs before it answers. Review mode asks for approval
+          before making changes. Autonomous mode applies eligible changes without asking. With tools off,
+          the assistant answers from a lab summary.
+          If the model refuses tool calls, users see a banner. Choose a model that supports tool
+          calling in the provider settings.
         </p>
         <label class="flex items-center gap-2 text-sm text-gray-200">
           <input
@@ -615,7 +617,7 @@
         <p id="assistant-console-help" class="text-[11px] leading-relaxed text-gray-500">
           The assistant can run read-only and diagnostic commands (for example show and ping) on
           running nodes and read consoles you have open. Device output is sent to the model provider.
-          Configuration commands are never sent.
+          This also enables console configuration in Review and Autonomous modes.
         </p>
         <fieldset class="space-y-1.5" disabled={!toolsEnabled} aria-describedby="assistant-review-roles-help">
           <legend class="text-[11px] uppercase tracking-[0.05em] text-gray-500">Review mode roles</legend>
@@ -673,10 +675,13 @@
           Allow Autonomous mode
         </label>
         <p id="assistant-autonomous-help" class="text-[11px] leading-relaxed text-gray-500">
-          In Autonomous mode the assistant applies lab changes without asking, for a limited time and
-          number of changes. Removing nodes, wiping, external networks and new labs still ask.
-          Configuring devices through the console also needs Console access above; it is not applied
-          automatically in this release.
+          In Autonomous mode the assistant applies lab changes without asking, within the session limits.
+          If console access is on when the session starts and when the change is made, the assistant
+          also types configuration lines and saves without asking, within the line budget. A save counts
+          as one line. It takes a configuration snapshot of each supported node before its first console
+          change. If the snapshot fails, the change waits for approval. Removing or wiping nodes,
+          connecting to external networks, creating labs, restoring configurations and replacing task
+          lists still require approval.
         </p>
         <fieldset class="space-y-1.5" disabled={!toolsEnabled || !autonomousEnabled} aria-describedby="assistant-autonomous-roles-help">
           <legend class="text-[11px] uppercase tracking-[0.05em] text-gray-500">Autonomous mode roles</legend>
