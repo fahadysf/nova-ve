@@ -432,8 +432,8 @@ describe('CustomNode console shortcut buttons and dblclick launch', () => {
     const secondBtn = screen.getByTestId('node-console-second-button');
     expect(primaryBtn).toHaveAttribute('aria-label', 'Open primary ssh console for R1');
     expect(secondBtn).toHaveAttribute('aria-label', 'Open second https console for R1');
-    expect(primaryBtn).toHaveClass('nodrag', 'h-6', 'w-6');
-    expect(secondBtn).toHaveClass('nodrag', 'h-6', 'w-6');
+    expect(primaryBtn).toHaveClass('nodrag', 'h-[17px]', 'w-[17px]');
+    expect(secondBtn).toHaveClass('nodrag', 'h-[17px]', 'w-[17px]');
 
     await fireEvent.click(primaryBtn);
     expect(onOpenConsole).toHaveBeenLastCalledWith(7, 'primary');

@@ -238,10 +238,10 @@
   {#if canOpenConsole || data.onLifecycleAction}
     <div class="absolute right-1 top-1 flex items-center gap-1">
       {#if canOpenConsole}
-        <div class="node-console-shortcuts flex items-center gap-1 transition-opacity">
+        <div class="node-console-shortcuts flex items-center gap-1 transition-opacity duration-75">
           <button
             type="button"
-            class="nodrag inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
+            class="nodrag inline-flex h-[17px] w-[17px] items-center justify-center rounded border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
             aria-label={`Open primary ${primaryConsoleLabel} console for ${data.label}`}
             title={`Open primary ${primaryConsoleLabel} console`}
             data-testid="node-console-primary-button"
@@ -251,12 +251,12 @@
             on:mouseup|stopPropagation
             on:dblclick|stopPropagation
           >
-            <svelte:component this={primaryConsoleIcon} class="h-3.5 w-3.5" aria-hidden="true" />
+            <svelte:component this={primaryConsoleIcon} class="h-2.5 w-2.5" aria-hidden="true" />
           </button>
           {#if secondConsoleLabel && secondConsoleIcon}
             <button
               type="button"
-              class="nodrag inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
+              class="nodrag inline-flex h-[17px] w-[17px] items-center justify-center rounded border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-colors hover:border-[var(--card-canvas-border-hover)] hover:text-[var(--card-canvas-name-fg)]"
               aria-label={`Open second ${secondConsoleLabel} console for ${data.label}`}
               title={`Open second ${secondConsoleLabel} console`}
               data-testid="node-console-second-button"
@@ -266,7 +266,7 @@
               on:mouseup|stopPropagation
               on:dblclick|stopPropagation
             >
-              <svelte:component this={secondConsoleIcon} class="h-3.5 w-3.5" aria-hidden="true" />
+              <svelte:component this={secondConsoleIcon} class="h-2.5 w-2.5" aria-hidden="true" />
             </button>
           {/if}
         </div>
@@ -275,7 +275,7 @@
       {#if data.onLifecycleAction}
         <button
           type="button"
-          class="node-lifecycle nodrag inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] hover:text-[var(--card-canvas-name-fg)] disabled:cursor-wait"
+          class="node-lifecycle nodrag inline-flex h-[17px] w-[17px] items-center justify-center rounded border border-[var(--card-canvas-border)] bg-[var(--card-canvas-bg)] text-[var(--card-canvas-sub-fg)] transition-opacity duration-75 hover:text-[var(--card-canvas-name-fg)] disabled:cursor-wait"
           class:node-lifecycle-pending={transitioning}
           disabled={transitioning}
           aria-label={`${transitioning ? (data.transientStatus === 'starting' ? 'Starting' : 'Stopping') : (running ? 'Stop' : 'Start')} ${data.label}`}
@@ -288,11 +288,11 @@
           on:dblclick|stopPropagation
         >
           {#if transitioning}
-            <span class="h-2 w-2 animate-pulse rounded-full bg-amber-300" aria-hidden="true"></span>
+            <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" aria-hidden="true"></span>
           {:else if running}
-            <Square class="h-3 w-3" aria-hidden="true" />
+            <Square class="h-[9px] w-[9px]" aria-hidden="true" />
           {:else}
-            <Play class="h-3 w-3" aria-hidden="true" />
+            <Play class="h-[9px] w-[9px]" aria-hidden="true" />
           {/if}
         </button>
       {/if}
