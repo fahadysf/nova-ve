@@ -1100,7 +1100,9 @@ async def test_a_fault_whose_record_cannot_be_written_says_so(client, faults, mo
     # The fault was typed: the plan says applied, and that there is no record of it.
     assert response.status_code == 200, response.text
     applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
-    assert applied["status"] == "applied" and applied["result"]["fault"] == {"fault_id": None, "recorded": False}
+    assert applied["status"] == "applied" and applied["result"]["fault"] == {
+        "fault_id": None, "recorded": False, "reason": "record_write_failed",
+    }
     assert stored_records() == []
 
 
@@ -1492,3 +1494,47 @@ async def test_a_wrong_ospf_area_fault_can_be_requested(client, faults):
     assert [entry["line"] for entry in plan["preview"]["diff"]["lines"]] == [
         "router ospf 1", "network 10.0.12.0 0.0.0.255 area 1",
     ]
+
+
+# -- a busy lab's lock delays a store write, it never drops it --------------------------------------------------------
+
+
+def hold_lab_lock(seconds):
+    from app.services.lab_service import locked_lab_async
+
+    async def hold():
+        async with locked_lab_async(LAB):
+            await asyncio.sleep(seconds)
+
+    return asyncio.create_task(hold())
+
+
+async def test_a_fault_record_waits_out_a_busy_lab_lock(client, faults):
+    service = faults
+    plan = await fault_plan(client, service)
+    holder = hold_lab_lock(6)
+    await asyncio.sleep(0.1)
+
+    response = await apply(client, plan["id"])
+
+    await holder
+    assert response.status_code == 200, response.text
+    (record,) = stored_records()
+    applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+    assert applied["result"]["fault"] == {"fault_id": record["fault_id"], "recorded": True, "partial": False}
+
+
+async def test_a_fault_record_given_up_on_a_lock_says_why(client, faults, monkeypatch, caplog):
+    service = faults
+    monkeypatch.setattr(lab_faults, "LOCK_DEADLINE_SECONDS", 0.1)
+    plan = await fault_plan(client, service)
+    holder = hold_lab_lock(6)
+    await asyncio.sleep(0.1)
+
+    response = await apply(client, plan["id"])
+
+    holder.cancel()
+    assert response.status_code == 200 and stored_records() == []
+    applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+    assert applied["result"]["fault"] == {"fault_id": None, "recorded": False, "reason": "lab_lock_timeout"}
+    assert any(entry.levelname == "ERROR" and "lock" in entry.getMessage() for entry in caplog.records)

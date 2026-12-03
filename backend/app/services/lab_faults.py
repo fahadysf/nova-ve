@@ -182,6 +182,10 @@ def lab_file_for(scoped: str, lab_id: str) -> Path | None:
     return _scan_for(lab_id)
 
 
+#: How long a store write waits for a busy lab's lock before it gives up (each attempt waits the lock's own 5 s).
+LOCK_DEADLINE_SECONDS = 60.0
+
+
 class LabGone(Exception):
     """The lab a store belongs to is nowhere any more (deleted): nothing is written for it."""
 
@@ -194,21 +198,33 @@ async def writable_lab_file(lab_file: Path, lab_id: str):
     follows the lab to where it was moved, and never creates the sidecar of a lab file that no longer exists.
     Raises :class:`LabGone` when the lab is nowhere.
     """
+    from contextlib import AsyncExitStack
+
     from app.config import get_settings
+    from app.services.lab_lock import LabLockTimeout
     from app.services.lab_service import lab_membership_lock
 
     labs_dir = Path(get_settings().LABS_DIR).resolve()
-    for _attempt in range(3):
+    deadline = time.monotonic() + LOCK_DEADLINE_SECONDS
+    while True:
         target = await asyncio.to_thread(resolve_lab_file, lab_file, lab_id)
         if target is None:
             raise LabGone(str(lab_file))
-        async with lab_membership_lock(str(target.relative_to(labs_dir))):
+        async with AsyncExitStack() as stack:
+            try:
+                await stack.enter_async_context(lab_membership_lock(str(target.relative_to(labs_dir))))
+            except LabLockTimeout:
+                # The lab is busy (a long save, a lifecycle operation): wait longer, never drop the write early.
+                if time.monotonic() >= deadline:
+                    raise
+                continue
             # Moved again while the lock was awaited: look again.
             if await asyncio.to_thread(resolve_lab_file, target, lab_id) == target:
                 yield target
                 return
+        if time.monotonic() >= deadline:
+            raise LabGone(str(lab_file))
         lab_file = target
-    raise LabGone(str(lab_file))
 
 
 def set_aside_unreadable(path: Path) -> None:

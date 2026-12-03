@@ -3765,11 +3765,21 @@ class LabAssistantService:
             record["sent_lines"] = (
                 [entry.index for entry in lines if entry.status != lcc.LINE_NOT_SENT] if statuses else None
             )
+        from app.services.lab_lock import LabLockTimeout
+
         try:
             await lab_faults.add_record(lab_file, record)
+        except LabLockTimeout:
+            logger.error("lab assistant plan %s: the practice fault on node %s was typed, but its record could not be "
+                         "written: the lab's lock stayed busy for %ss", plan.id, record["node_id"],
+                         int(lab_faults.LOCK_DEADLINE_SECONDS))
+            return {"fault_id": None, "recorded": False, "reason": "lab_lock_timeout"}
+        except lab_faults.LabGone:
+            logger.error("lab assistant plan %s: the practice fault was typed, but its lab is gone: no record", plan.id)
+            return {"fault_id": None, "recorded": False, "reason": "lab_gone"}
         except Exception:  # noqa: BLE001 — the fault was typed; the plan must still report that
             logger.exception("lab assistant plan %s: the practice fault record could not be written", plan.id)
-            return {"fault_id": None, "recorded": False}
+            return {"fault_id": None, "recorded": False, "reason": "record_write_failed"}
         await lab_faults.audit("assistant.fault_inject", user.username, plan.target, {
             "fault_id": record["fault_id"], "lab_id": record["lab_id"], "node_id": record["node_id"],
             "lines": len(record["lines"]), "plan_id": plan.id, "partial": bool(record["partial"]),
