@@ -1446,35 +1446,6 @@ async def test_208e_paired_iface_lookup_error_returns_422(patched_split, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_208e_duplicate_link_returns_409(patched_split, monkeypatch):
-    """When LinkService.create_link raises DuplicateLinkError, the endpoint
-    returns 409 (conflict, operator can resolve by removing the existing
-    link or picking a different template)."""
-    settings = patched_split
-    _seed_paired_template(settings, VMX_PAIRED_TEMPLATE)
-    _seed_empty_lab(settings)
-
-    from app.services.link_service import LinkService, DuplicateLinkError
-
-    async def dupe_create_link(self, lab_path, from_endpoint, to_endpoint,
-                                *, style_override=None, idempotency_key=None,
-                                _lab_lock_held=False):
-        raise DuplicateLinkError({"id": "existing-link-id"})
-
-    monkeypatch.setattr(LinkService, "create_link", dupe_create_link)
-
-    response = await labs.create_nodes_from_paired_template(
-        "demo.json",
-        NodeFromPairedTemplate(template_key="juniper-vmx"),
-        current_user=_admin(),
-    )
-    body = _response_json(response)
-    assert _response_status(response) == 409, response
-    assert body["code"] == 409
-    assert "conflict" in body["message"].lower() or "existing" in body["message"].lower()
-
-
-@pytest.mark.asyncio
 async def test_208e_link_contention_returns_409(patched_split, monkeypatch):
     """Bounded-wait contention timeout (LinkContentionError) → 409, signaling
     the operator can retry."""

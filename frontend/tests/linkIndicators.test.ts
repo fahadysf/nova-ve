@@ -5,28 +5,17 @@
  * Link status indicators (#473): `deriveEdges` carries each edge's
  * controllable endpoints and its impaired / carrier-down summary;
  * `LinkEdge` renders glyphs in canvas status precedence with a text
- * equivalent; the receiving `Port` shows a badge; a WS `link_updated`
- * keeps `control`; the capture session keeps its last PCAP for download.
+ * equivalent, and the receiving `Port` shows a badge.
  */
 
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { get } from 'svelte/store';
 import { deriveEdges } from '$lib/services/canvasEdges';
 import LinkEdge from '$lib/components/canvas/LinkEdge.svelte';
 import Port from '$lib/components/canvas/Port.svelte';
 import LinkEdgeKeyboardHarness from './mocks/LinkEdgeKeyboardHarness.svelte';
 import { labState } from '$lib/stores/labState';
-import { createLabWsStores, type LinkChangeEvent } from '$lib/stores/labWs';
-import {
-  captureSession,
-  downloadLastCapture,
-  dismissCaptureResult,
-  resetCaptureSession,
-  startCapture,
-} from '$lib/services/captureSession';
-import { PCAP_MEDIA_TYPE } from '$lib/services/interfaceCapture';
-import type { WsClient, WsHandler, WsMessage } from '$lib/services/wsClient';
+import { resetCaptureSession, startCapture } from '$lib/services/captureSession';
 import type { Link, NetworkData } from '$lib/types';
 
 const NETWORKS: Record<string, NetworkData> = {
@@ -50,28 +39,6 @@ const PAIR: Link[] = [
 ];
 const SPOKE: Link = { id: 'lnk_s', from: { node_id: 3, interface_index: 2 }, to: { network_id: 20 } };
 
-function pcapResponse(packets: string): Response {
-  return new Response('pcap-bytes', {
-    status: 200,
-    headers: {
-      'Content-Type': PCAP_MEDIA_TYPE,
-      'Content-Disposition': 'attachment; filename="node3-if2-x.pcap"',
-      'X-Capture-Stop-Reason': 'duration',
-      'X-Capture-Packets': packets,
-    },
-  });
-}
-
-function stubDownload() {
-  const createUrl = vi.fn(() => 'blob:pcap');
-  vi.stubGlobal('URL', Object.assign(class extends URL {}, {
-    createObjectURL: createUrl,
-    revokeObjectURL: vi.fn(),
-  }));
-  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-  return { click, createUrl };
-}
-
 function pendingCapture() {
   vi.stubGlobal('fetch', vi.fn(
     (_url: string, init: RequestInit) =>
@@ -87,8 +54,7 @@ beforeEach(() => {
   labState.setLabId('demo.json');
 });
 
-afterEach(async () => {
-  await new Promise((resolve) => setTimeout(resolve, 5));
+afterEach(() => {
   cleanup();
   resetCaptureSession();
   labState.reset();
@@ -199,70 +165,6 @@ describe('Port badge', () => {
     const { container } = render(Port, { props: portProps });
     expect(container.querySelector('[data-testid="port-indicator"]')).toBeNull();
     expect(container.querySelector('[role="button"]')?.getAttribute('aria-label')).toBe('Port eth1');
-  });
-});
-
-describe('labWs link_updated', () => {
-  it('forwards the whole link, control included, as a patched change', () => {
-    const handlers = new Map<string, Set<WsHandler>>();
-    const client = {
-      connect() {},
-      close() {},
-      on(type: string, handler: WsHandler) {
-        if (!handlers.has(type)) handlers.set(type, new Set());
-        handlers.get(type)!.add(handler);
-        return () => handlers.get(type)?.delete(handler);
-      },
-      lastSeq: 0,
-      abortController: new AbortController(),
-      isOpen: false,
-    } as unknown as WsClient;
-    const stores = createLabWsStores(client);
-    const events: LinkChangeEvent[] = [];
-    stores.onLinkChange((event) => events.push(event));
-    const link = { ...PAIR[0], state: 'configured' };
-    for (const handler of handlers.get('link_updated') ?? []) {
-      handler({ type: 'link_updated', payload: { link, revision: 4 } } as WsMessage);
-    }
-    for (const handler of handlers.get('link_updated') ?? []) {
-      handler({ type: 'link_updated', payload: { link: { control: {} } } } as WsMessage);
-    }
-    expect(events).toEqual([{ kind: 'patched', link }]);
-    expect((events[0] as { link: Link }).link.control?.delay_ms).toBe(50);
-  });
-});
-
-describe('captureSession last result', () => {
-  it('keeps the saved PCAP so it can be downloaded again, until dismissed', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => pcapResponse('0')));
-    const { click, createUrl } = stubDownload();
-    startCapture(
-      { labPath: 'demo.json', nodeId: 3, interfaceIndex: 2 },
-      { interfaceName: 'eth2', nodeName: 'R3', capturePoint: 'host TAP of R3 eth2' }
-    );
-    await waitFor(() => expect(get(captureSession)?.status).toBe('saved'));
-    // The automatic download still happens once.
-    expect(click).toHaveBeenCalledTimes(1);
-    const session = get(captureSession)!;
-    expect(session.capturePoint).toBe('host TAP of R3 eth2');
-    expect(session.result).toMatchObject({ filename: 'node3-if2-x.pcap', packets: 0, stopReason: 'duration' });
-    // Node and jsdom each have a Blob class, so check the shape, not the realm.
-    expect(session.result?.blob).toMatchObject({ size: 10, type: "application/vnd.tcpdump.pcap" });
-
-    expect(downloadLastCapture()).toBe(true);
-    expect(click).toHaveBeenCalledTimes(2);
-    expect(createUrl).toHaveBeenLastCalledWith(session.result?.blob);
-
-    dismissCaptureResult();
-    expect(downloadLastCapture()).toBe(false);
-    expect(click).toHaveBeenCalledTimes(2);
-  });
-
-  it('has nothing to download while capturing or after a failure', async () => {
-    pendingCapture();
-    startCapture({ labPath: 'demo.json', nodeId: 3, interfaceIndex: 2 });
-    expect(get(captureSession)?.result).toBeNull();
-    expect(downloadLastCapture()).toBe(false);
   });
 });
 

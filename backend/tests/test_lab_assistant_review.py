@@ -1861,7 +1861,9 @@ async def test_a_first_message_reaches_the_model_without_a_marker(client, review
 
 @pytest.mark.parametrize("mode", [agent.MODE_OBSERVE, agent.MODE_REVIEW, agent.MODE_AUTONOMOUS])
 @pytest.mark.parametrize("console", [False, True])
-async def test_every_prompt_names_the_marker_and_says_only_the_text_after_it_is_the_users(mode, console):
+async def test_every_prompt_explains_the_user_message_and_console_boundaries(mode, console):
+    from app.services import console_profiles
+
     prompt = agent._system_prompt(console, mode, console_config=console)
     line = f'they always come before a line that says exactly "{model.USER_MESSAGE_MARKER}"'
     assert f'the notes always come before a line that says exactly "{model.USER_MESSAGE_MARKER}"' in prompt
@@ -1874,13 +1876,6 @@ async def test_every_prompt_names_the_marker_and_says_only_the_text_after_it_is_
     assert line in model.SYSTEM_PROMPT
     assert "Only the text after the first such line is the user's message and request." in model.SYSTEM_PROMPT
 
-
-@pytest.mark.parametrize("mode", [agent.MODE_OBSERVE, agent.MODE_REVIEW, agent.MODE_AUTONOMOUS])
-@pytest.mark.parametrize("console", [False, True])
-async def test_every_prompt_names_the_loaded_console_profiles_and_the_console_state(mode, console):
-    from app.services import console_profiles
-
-    prompt = agent._system_prompt(console, mode, console_config=console)
     profiles = console_profiles.load_profiles()
     assert profiles
     names = ", ".join(f"{profile.name} ({profile.id})" for profile in profiles.values())

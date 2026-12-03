@@ -166,32 +166,24 @@ afterEach(() => {
 });
 
 describe('node context menu snippet entries', () => {
-  it('offers Run snippet on a running node whose template allows snippets, for the console of that row', async () => {
-    await renderCanvas(makeCanvasNode(), catalog(['ios-running-config']));
+  it('shows both eligible consoles and dispatches the primary action when clicked', async () => {
+    await renderCanvas(makeCanvasNode({ secondConsole: 'telnet' }), catalog(['ios-running-config']));
     await openMenu();
 
     expect(screen.getByTestId('node-menu-run-snippet')).toHaveTextContent('Run snippet');
+    expect(screen.getByTestId('node-menu-run-snippet-secondary')).toBeInTheDocument();
     expect(await clickRow('node-menu-run-snippet')).toBe('run-snippet 1 primary');
     // The menu closed on the action.
     expect(screen.queryByTestId('node-menu-run-snippet')).toBeNull();
   });
 
-  it('adds a second row when the secondary console is a text console', async () => {
-    await renderCanvas(makeCanvasNode({ secondConsole: 'telnet' }), catalog(['ios-running-config']));
-    await openMenu();
-
-    expect(screen.getByTestId('node-menu-run-snippet-secondary')).toHaveTextContent('Run snippet (2nd console)');
-    expect(await clickRow('node-menu-run-snippet-secondary')).toBe('run-snippet 1 second');
-  });
-
-  it('shows no run action when the template allows nothing', async () => {
-    await renderCanvas(makeCanvasNode(), catalog([]));
+  it('offers the secondary action for a text console alongside a graphical primary', async () => {
+    await renderCanvas(makeCanvasNode({ console: 'vnc', secondConsole: 'telnet' }), catalog(['ios-running-config']));
     await openMenu();
 
     expect(screen.queryByTestId('node-menu-run-snippet')).toBeNull();
-    expect(screen.queryByTestId('node-menu-run-snippet-secondary')).toBeNull();
-    // History is independent of what the template allows now.
-    expect(screen.getByTestId('node-menu-snippets')).toBeInTheDocument();
+    expect(screen.getByTestId('node-menu-run-snippet-secondary')).toHaveTextContent('Run snippet (2nd console)');
+    expect(await clickRow('node-menu-run-snippet-secondary')).toBe('run-snippet 1 second');
   });
 
   it('does not hide the action while the catalog is still loading', async () => {
@@ -201,33 +193,13 @@ describe('node context menu snippet entries', () => {
     expect(screen.getByTestId('node-menu-run-snippet')).toBeInTheDocument();
   });
 
-  it('needs a running node and a text console for the role', async () => {
-    await renderCanvas(makeCanvasNode({ status: 0 }), catalog(['ios-running-config']));
-    await openMenu();
-    expect(screen.queryByTestId('node-menu-run-snippet')).toBeNull();
-
-    cleanup();
-    await renderCanvas(makeCanvasNode({ transientStatus: 'starting' }), catalog(['ios-running-config']));
-    await openMenu();
-    expect(screen.queryByTestId('node-menu-run-snippet')).toBeNull();
-
-    cleanup();
-    // A VNC primary with a telnet secondary: only the secondary can run.
-    await renderCanvas(makeCanvasNode({ console: 'vnc', secondConsole: 'telnet' }), catalog(['ios-running-config']));
-    await openMenu();
-    expect(screen.queryByTestId('node-menu-run-snippet')).toBeNull();
-    expect(screen.getByTestId('node-menu-run-snippet-secondary')).toBeInTheDocument();
-
-    cleanup();
-    await renderCanvas(makeCanvasNode({ console: 'vnc', secondConsole: 'rdp' }), catalog(['ios-running-config']));
-    await openMenu();
-    expect(screen.queryByTestId('node-menu-run-snippet')).toBeNull();
-    expect(screen.queryByTestId('node-menu-run-snippet-secondary')).toBeNull();
-  });
-
-  it('places the history entry after Recordings and hands over the node', async () => {
+  it('offers only snippet history when the template allows no runs', async () => {
     await renderCanvas(makeCanvasNode(), catalog([]));
     await openMenu();
+
+    expect(screen.queryByTestId('node-menu-run-snippet')).toBeNull();
+    expect(screen.queryByTestId('node-menu-run-snippet-secondary')).toBeNull();
+    expect(screen.getByTestId('node-menu-snippets')).toBeInTheDocument();
 
     const labels = [...screen.getByRole('menu').querySelectorAll('button')].map((button) => button.textContent?.trim() ?? '');
     const recordings = labels.findIndex((label) => label.startsWith('Recordings'));

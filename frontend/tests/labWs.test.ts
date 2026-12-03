@@ -10,6 +10,7 @@ import {
   resetNetworkRuntimeStore,
 } from '$lib/stores/labWs';
 import type { WsClient, WsHandler, WsMessage } from '$lib/services/wsClient';
+import type { Link } from '$lib/types';
 
 interface FakeClient extends WsClient {
   emit(type: string, msg: WsMessage): void;
@@ -311,19 +312,27 @@ describe('labWs.createLabWsStores — linkReconciliation (US-404)', () => {
   });
 
   // #153: per-link mutation events.
-  it('onLinkChange fires on link_created with the full link payload', () => {
+  it('onLinkChange forwards full link records for creation and updates', () => {
     const client = makeFakeClient();
     const stores = createLabWsStores(client);
     const events: unknown[] = [];
     stores.onLinkChange((event) => events.push(event));
+    const link: Link = {
+      id: 'lnk_001', from: { node_id: 1, interface_index: 0 }, to: { network_id: 7 },
+    };
+    const updated: Link = {
+      ...link,
+      state: 'configured',
+      control: { up: true, delay_ms: 50, jitter_ms: 0, loss_pct: 0, bandwidth_kbps: 0 },
+    };
 
-    client.emit('link_created', {
-      type: 'link_created',
-      payload: { link: { id: 'lnk_001', from: { node_id: 1, interface_index: 0 }, to: { network_id: 7 } } },
-    });
+    client.emit('link_created', { type: 'link_created', payload: { link } });
+    client.emit('link_updated', { type: 'link_updated', payload: { link: updated, revision: 4 } });
 
-    expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ kind: 'created', link: { id: 'lnk_001' } });
+    expect(events).toEqual([
+      { kind: 'created', link },
+      { kind: 'patched', link: updated },
+    ]);
   });
 
   it('onLinkChange fires on link_deleted with the link_id stringified', () => {
@@ -382,6 +391,7 @@ describe('labWs.createLabWsStores — linkReconciliation (US-404)', () => {
     client.emit('link_created', { type: 'link_created', payload: {} });
     client.emit('link_deleted', { type: 'link_deleted', payload: {} });
     client.emit('link_created', { type: 'link_created', payload: { link: 'not-an-object' } });
+    client.emit('link_updated', { type: 'link_updated', payload: { link: { control: {} } } });
 
     expect(events).toEqual([]);
   });
