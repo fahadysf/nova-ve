@@ -41,6 +41,7 @@ from app.routers.labs import LAB_ACCESS, _recording_lab_file, _scoped_lab_path
 from app.schemas.user import UserRead
 from app.services import lab_faults, lab_tasks
 from app.services.console_recording import recording_lab_id
+from app.services.lab_lock import LabLockTimeout
 from app.services.lab_service import LabService
 from app.services.lab_tasks import TaskError
 
@@ -200,7 +201,8 @@ async def check_step(
         )
     except TaskError as exc:
         return _fail(exc)
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, LabLockTimeout):
+        # A lab whose lock stayed busy: the global handler answers 503 with Retry-After.
         raise
     except Exception:  # noqa: BLE001 — a JSON envelope, never a stack trace
         logger.exception("Task check failed in %s", lab_path)

@@ -1538,3 +1538,36 @@ async def test_a_fault_record_given_up_on_a_lock_says_why(client, faults, monkey
     applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
     assert applied["result"]["fault"] == {"fault_id": None, "recorded": False, "reason": "lab_lock_timeout"}
     assert any(entry.levelname == "ERROR" and "lock" in entry.getMessage() for entry in caplog.records)
+
+
+async def test_check_and_reveal_wait_out_a_busy_lab_lock(client, faults):
+    service = faults
+    _plan, record = await injected(client, service)
+    service.checker.outputs[(1, "show ip ospf neighbor")] = "FULL"
+    holder = hold_lab_lock(6)
+    await asyncio.sleep(0.1)
+
+    checked, revealed = await asyncio.gather(
+        client.post(f"{TASKS}/fault:{record['fault_id']}/steps/1/check"), reveal(client, record["fault_id"]),
+    )
+
+    await holder
+    assert checked.status_code == 200 and checked.json()["data"]["status"] == "done", checked.text
+    assert revealed.status_code == 200 and stored_records()[0]["state"] == "revealed"
+
+
+async def test_check_and_reveal_answer_503_when_the_lock_stays_busy(client, faults, monkeypatch):
+    service = faults
+    _plan, record = await injected(client, service)
+    monkeypatch.setattr(lab_faults, "LOCK_DEADLINE_SECONDS", 0.1)
+    holder = hold_lab_lock(6)
+    await asyncio.sleep(0.1)
+
+    checked, revealed = await asyncio.gather(
+        client.post(f"{TASKS}/fault:{record['fault_id']}/steps/1/check"), reveal(client, record["fault_id"]),
+    )
+
+    holder.cancel()
+    # The global lock handler's answer, not a 500.
+    for response in (checked, revealed):
+        assert response.status_code == 503 and response.headers.get("retry-after") == "2", response.text
