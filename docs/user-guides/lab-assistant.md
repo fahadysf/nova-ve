@@ -341,7 +341,7 @@ These routes work on a lab's tasks. They are session-only: they refuse API token
 | `GET /api/labs/{lab}/tasks/progress` | The caller's own progress. |
 | `POST /api/labs/{lab}/tasks/progress/reset` | Clears the caller's own progress. |
 
-A practice fault's task is listed after the authored tasks with the id `fault:<fault_id>`, `fault` set and one step (id 1); its step is checked with `POST /api/labs/{lab}/tasks/fault:<fault_id>/steps/1/check`. It is never part of the editor's list (`?include_hints=1`), which a save writes back. It is listed only to those who may see the fault, while the fault is on the device.
+A practice fault's task is listed after the authored tasks with the id `fault:<fault_id>`, `fault` set and one step (id 1); its step is checked with the check route above, with that id as `{task}` and step `1`. It is never part of the editor's list (`?include_hints=1`), which a save writes back. It is listed only to those who may see the fault, while the fault is on the device.
 
 ### Practice fault routes
 
