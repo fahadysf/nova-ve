@@ -580,7 +580,7 @@ export function tasksPlan(overrides: Partial<AssistantTasksPlan> = {}): Assistan
 export const RESTORE_PLAN_ID = '5e'.repeat(16);
 export const CHECKPOINT_FILE = 'nova-0123456789ab.cfg';
 export const RESTORE_STARTUP_NOTE =
-  'A restore does not touch the startup configuration. This session saved R1, so its startup configuration holds the saved changes and a reload brings them back. A save after the restore saves the restored running configuration, which may differ from the original startup configuration, because the snapshot covers only the running configuration.';
+  'A restore does not touch the startup configuration. This session saved R1. A reload brings back the last saved configuration, which may be the result of an earlier restore. A save after the restore saves the restored running configuration, which may differ from the original startup configuration, because the snapshot covers only the running configuration.';
 
 /** One node of an Autonomous summary (#563): R1, snapshot taken with a checkpoint, a diff of two added lines. */
 export function summaryNode(overrides: Partial<AutonomySummaryNode> = {}): AutonomySummaryNode {

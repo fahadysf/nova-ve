@@ -139,7 +139,8 @@ async def restore_fault(
     """Ask for a `console_restore` plan that puts the node back to the configuration saved right before the fault.
 
     Nothing runs until you apply the plan with `{"confirm": true}` (`POST /api/lab-assistant/plans/{id}/apply`); it is
-    never applied automatically and saves nothing. When it succeeds the fault is `restored`. Refusals:
+    never applied automatically and saves nothing. The plan's `preview.diff.startup_note` says what the restore
+    leaves in the startup configuration. When it succeeds the fault is `restored`. Refusals:
     `404 not_found`, `409 fault_gone` (the lab was replaced or the node removed or replaced; the fault is marked
     `gone`), `409 fault_restored`, `409 node_not_running`, `403 console_disabled`, `403 mode_not_allowed`,
     `409 snapshot_unrestorable`.

@@ -199,11 +199,20 @@ describe('a restore', () => {
   });
 
   it('says what happens to the startup configuration, in the words the server sent', () => {
-    const note = 'A restore does not touch the startup configuration. If this session saved R1, a reload brings its saved changes back.';
+    const note = 'A restore does not touch the startup configuration. If this session saved R1, a reload brings back the last saved configuration.';
     const base = consoleRestorePlan();
     const plan = { ...base, preview: { ...base.preview, diff: { ...base.preview.diff, startup_note: note } } };
     render(AssistantApprovalCard, { props: { plan } });
     expect(screen.getByTestId('approval-restore-startup')).toHaveTextContent(note);
+  });
+
+  it('omits the startup note paragraph when a restore plan has no note', () => {
+    const plan = consoleRestorePlan();
+    delete plan.preview.diff.startup_note;
+    render(AssistantApprovalCard, { props: { plan } });
+
+    expect(screen.queryByTestId('approval-restore-startup')).toBeNull();
+    expect(screen.getByTestId('approval-restore-warning')).toHaveTextContent('Nothing is saved');
   });
 
   it('shows what still differs after a restore', () => {

@@ -497,7 +497,8 @@ async def test_the_record_outlives_the_service_and_restores_from_its_checkpoint(
     note = plan["preview"]["diff"]["startup_note"]
     assert note.startswith("A restore does not touch the startup configuration. If ")
     assert "a reload brings them back" in note and "may differ from the original startup configuration" in note
-    assert note in plan["preview"]["text"]
+    assert note not in plan["preview"]["text"]
+    assert "nothing is saved to the startup configuration" in plan["preview"]["text"]
     # Asked again, the same plan waits.
     assert (await restore(client, record["fault_id"])).json()["data"]["plan"]["id"] == plan["id"]
     assert (await apply(client, plan["id"])).json()["reason"] == "confirm_required"

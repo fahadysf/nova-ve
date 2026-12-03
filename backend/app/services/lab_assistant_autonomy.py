@@ -431,8 +431,8 @@ def config_diff(before: str, after: str, ignore: tuple[str, ...] = ()) -> dict:
     return {"unified": "\n".join(kept), "added": added, "removed": removed, "truncated": truncated}
 
 
-def _saved_nodes(grant: AutonomyGrant, plans: dict) -> set[int]:
-    """Nodes whose configuration a console plan of the grant saved."""
+def saved_nodes(grant: AutonomyGrant, plans: dict) -> set[int]:
+    """Nodes whose startup configuration a console plan saved at any point during the grant."""
     saved: set[int] = set()
     for plan_id in grant.plan_ids:
         plan = plans.get(plan_id)
@@ -557,7 +557,7 @@ def summary(grant: AutonomyGrant, plans: dict, now: float) -> dict:
     """
     listed = []
     topology: list[dict] = []
-    saved = _saved_nodes(grant, plans)
+    saved = saved_nodes(grant, plans)
     for plan_id in grant.plan_ids:
         plan = plans.get(plan_id)
         if plan is None:

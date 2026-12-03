@@ -132,25 +132,6 @@ _NAME_BOUND_KINDS = (KIND_LIFECYCLE, KIND_CONSOLE_CONFIG, KIND_CONSOLE_RESTORE)
 # The tool name a restore plan records: no model is ever offered it.
 RESTORE_TOOL = "restore_node_config"
 
-
-def _restore_startup_note(name: str, session_saved: bool | None) -> str:
-    """Plain words on what a restore leaves of the node's startup configuration (#602), for the card, the plan text
-    and the API. A restore replaces the running configuration only (``configure replace`` on IOS, ``load`` and
-    ``commit`` on VyOS) and never saves, so the startup configuration is as it was before the restore.
-    ``session_saved`` is ``True`` when the Autonomous session saved this node, ``False`` when it did not (as far as
-    the plan knows), and ``None`` for a practice fault's restore, which has no session."""
-    if session_saved is True:
-        first = (f"This session saved {name}, so its startup configuration holds the saved changes and a reload "
-                 "brings them back.")
-    elif session_saved is False:
-        first = (f"If this session saved {name}, its startup configuration holds the saved changes and a reload "
-                 "brings them back.")
-    else:
-        first = (f"If {name}'s configuration was saved after the checkpoint, its startup configuration holds the "
-                 "saved changes and a reload brings them back.")
-    return (f"A restore does not touch the startup configuration. {first} A save after the restore saves the "
-            "restored running configuration, which may differ from the original startup configuration, because the "
-            "snapshot covers only the running configuration.")
 # Device output of each configuration line kept in an outcome note for the model, and the note's whole size.
 CONSOLE_NOTE_OUTPUT_CHARS = 300
 CONSOLE_NOTE_CHARS = 1500
@@ -1049,6 +1030,23 @@ def _restore_binding_problem(plan: Plan, nodes: dict) -> str | None:
     if profile.snapshot is None or not profile.snapshot.restore:
         return "The node's console profile can no longer restore a snapshot."
     return None
+
+
+def _restore_startup_note(name: str, session_saved: bool | None) -> str:
+    """Explain what a running-configuration restore leaves in startup configuration (#602).
+
+    The session flag records whether the grant saved the node. A practice fault has no session.
+    """
+    if session_saved is None:
+        reload_note = (f"If {name}'s configuration was saved after the checkpoint, its startup configuration "
+                       "holds the saved changes and a reload brings them back.")
+    else:
+        lead = f"This session saved {name}. A reload" if session_saved else f"If this session saved {name}, a reload"
+        reload_note = (f"{lead} brings back the last saved configuration, which may be the result of an "
+                       "earlier restore.")
+    return (f"A restore does not touch the startup configuration. {reload_note} A save after the restore saves the "
+            "restored running configuration, which may differ from the original startup configuration, because the "
+            "snapshot covers only the running configuration.")
 
 
 def _task_lines(task: dict, nodes: dict) -> list[str]:
@@ -3872,12 +3870,11 @@ class LabAssistantService:
             )
         target = _lab_target(data, scoped)
         taken = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(snapshot.taken_at))
-        startup_note = _restore_startup_note(bound["name"], node_id in autonomy._saved_nodes(grant, self._plans))
+        startup_note = _restore_startup_note(bound["name"], node_id in autonomy.saved_nodes(grant, self._plans))
         text = [
             f'  lab "{target["name"]}" ({scoped}): restore the configuration of {bound["name"]} ({profile.name})',
             f"  to its snapshot of {taken}, from the checkpoint file {snapshot.checkpoint} on the device",
             "  replaces the running configuration; nothing is saved to the startup configuration",
-            f"  {startup_note}",
             "  lab changes (nodes, links, settings) are not reverted",
         ]
         return {
@@ -3969,7 +3966,6 @@ class LabAssistantService:
             f"  to how it was right before the practice fault \"{title}\" ({taken}),",
             f"  from the checkpoint file {record['checkpoint']} on the device",
             "  replaces the running configuration; nothing is saved to the startup configuration",
-            f"  {startup_note}",
             "  changes made on the device since the fault are undone too",
         ]
         return {
