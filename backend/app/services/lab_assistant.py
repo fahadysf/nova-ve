@@ -3819,7 +3819,8 @@ class LabAssistantService:
         try:
             lab_file = _recording_lab_file(scoped)
             async with self._db() as db:
-                record = await lab_faults.find(user, scoped, lab_file, db, fault_id)
+                record = await lab_faults.find(user, scoped, lab_file, db, fault_id,
+                                               lab_tasks.lab_identity(lab_file, data))
         except (lab_faults.FaultError, PermissionError):
             raise AssistantRefusal(404, "not_found", "That practice fault does not exist.") from None
         if lab_faults.state_of(record, lab_tasks.lab_identity(lab_file, data), data) not in lab_faults.OPEN_STATES:
@@ -3842,7 +3843,7 @@ class LabAssistantService:
         if agent.MODE_REVIEW not in agent.allowed_modes(self._settings(), user):
             raise AssistantRefusal(403, "mode_not_allowed", "Restoring a node needs the review mode.")
         try:
-            record = await lab_faults.find(user, scoped, lab_file, db, fault_id)
+            record = await lab_faults.find(user, scoped, lab_file, db, fault_id, lab_tasks.lab_identity(lab_file, data))
         except lab_faults.FaultError as exc:
             raise AssistantRefusal(exc.status, exc.reason, exc.message) from None
         lab_id = lab_tasks.lab_identity(lab_file, data)
@@ -3910,7 +3911,8 @@ class LabAssistantService:
             try:
                 lab_file = _recording_lab_file(scoped)
                 async with self._db() as db:
-                    record = await lab_faults.find(user, scoped, lab_file, db, str(binding["fault_id"]))
+                    record = await lab_faults.find(user, scoped, lab_file, db, str(binding["fault_id"]),
+                                                   lab_tasks.lab_identity(lab_file, data))
             except (lab_faults.FaultError, PermissionError):
                 return None, "The practice fault this restore was reviewed for is no longer available."
             state = lab_faults.state_of(record, lab_tasks.lab_identity(lab_file, data), data)

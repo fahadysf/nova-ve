@@ -103,7 +103,7 @@ async def reveal_fault(
     except TaskError as exc:
         return _task_fail(exc)
     try:
-        record = await lab_faults.find(current_user, scoped, lab_file, db, fault_id)
+        record = await lab_faults.find(current_user, scoped, lab_file, db, fault_id, recording_lab_id(lab_file, data))
         if body.confirm is not True:
             raise FaultError(409, "confirm_required", "Revealing the fault shows its answer: confirm it.")
     except FaultError as exc:

@@ -195,21 +195,26 @@ async def lab_owner(db: Any, scoped: str) -> str | None:
 
 
 class Access:
-    """Who may see a lab's faults: the creator of each, the lab's owner and administrators.
+    """Who may see a lab's faults: the creator of each, administrators, and the lab's owner for the faults of the
+    lab as it is now (``lab_id``). Someone who owns a new lab at the path of a replaced one never sees the old
+    lab's faults.
 
     The owner is read from the database once, and only when a record is not the caller's own.
     """
 
-    def __init__(self, user: UserRead, scoped: str, db: Any) -> None:
+    def __init__(self, user: UserRead, scoped: str, db: Any, lab_id: str) -> None:
         self.user = user
         self.scoped = scoped
         self.db = db
+        self.lab_id = lab_id
         self._owner: str | None = None
         self._owner_read = False
 
     async def allows(self, record: dict) -> bool:
         if getattr(self.user, "role", None) == "admin" or record.get("created_by") == self.user.username:
             return True
+        if record.get("lab_id") != self.lab_id:
+            return False
         if not self._owner_read:
             self._owner = await lab_owner(self.db, self.scoped)
             self._owner_read = True
@@ -272,7 +277,7 @@ def synthetic_task(record: dict) -> dict:
 
 async def visible(user: UserRead, scoped: str, lab_file: Path, lab_data: dict, db: Any, lab_id: str) -> list[tuple[dict, str]]:
     """``(record, state now)`` of each of the lab's faults the caller may see, oldest first."""
-    access = Access(user, scoped, db)
+    access = Access(user, scoped, db, lab_id)
     out: list[tuple[dict, str]] = []
     for record in await read_records(lab_file):
         if await access.allows(record):
@@ -288,11 +293,12 @@ async def open_tasks(user: UserRead, scoped: str, lab_file: Path, lab_data: dict
     ]
 
 
-async def find(user: UserRead, scoped: str, lab_file: Path, db: Any, fault_id: str) -> dict:
-    """The caller's record ``fault_id``, or :class:`FaultError` ``not_found`` (also for a record they may not see)."""
+async def find(user: UserRead, scoped: str, lab_file: Path, db: Any, fault_id: str, lab_id: str) -> dict:
+    """The caller's record ``fault_id``, or :class:`FaultError` ``not_found`` (also for a record they may not see).
+    ``lab_id`` is the identity of the lab at the path now (see :class:`Access`)."""
     if not isinstance(fault_id, str) or not FAULT_ID_RE.fullmatch(fault_id):
         raise FaultError(404, "not_found", "That practice fault does not exist.")
-    access = Access(user, scoped, db)
+    access = Access(user, scoped, db, lab_id)
     for record in await read_records(lab_file):
         if record["fault_id"] == fault_id and await access.allows(record):
             return record

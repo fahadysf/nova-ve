@@ -482,6 +482,31 @@ async def test_a_fault_whose_node_or_lab_changed_is_gone(client, faults, labs, c
     assert audit.outcome == "failed" and audit.detail["reason"] == "fault_gone"
 
 
+async def test_the_owner_of_a_new_lab_at_the_path_never_sees_the_old_labs_faults(client, faults, labs, who,
+                                                                                   monkeypatch):
+    service = faults
+    _plan, record = await injected(client, service)
+    owned_by(monkeypatch, "bob")
+    who["user"] = BOB
+    # bob owns the lab: he sees and may reveal its fault.
+    assert [fault["fault_id"] for fault in await listed(client)] == [record["fault_id"]]
+
+    # The lab at this path is replaced by another one (still owned by bob).
+    lab = json.loads((labs / LAB).read_text())
+    lab["id"] = OTHER_ID
+    write_lab(labs, LAB, lab)
+
+    assert await listed(client) == []
+    assert (await reveal(client, record["fault_id"])).status_code == 404
+    assert (await restore(client, record["fault_id"])).status_code == 404
+    assert stored_records()[0]["revealed_at"] is None
+    # Its creator and administrators still see it, as gone.
+    who["user"] = ALICE
+    assert [(fault["fault_id"], fault["state"]) for fault in await listed(client)] == [(record["fault_id"], "gone")]
+    who["user"] = ROOT
+    assert len(await listed(client)) == 1
+
+
 async def test_a_restore_plan_goes_stale_once_the_fault_is_restored_elsewhere(client, faults):
     service = faults
     _plan, record = await injected(client, service)
