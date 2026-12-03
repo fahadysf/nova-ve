@@ -145,6 +145,106 @@ describe('LabAssistant before sending', () => {
   });
 });
 
+const TOOLS_MESSAGE =
+  'This provider rejected tool calls, so the assistant answers without tools and cannot inspect or change the lab right now. ' +
+  'If you need tool calling, an administrator can choose a provider and model that support it in System → Settings → MCP & AI Lab Assistant.';
+
+const TOOLS_UNAVAILABLE_MESSAGE =
+  'The assistant could not use tools for this answer and replied without them. ' +
+  'Try again. If it keeps happening, check that your provider supports tool calling.';
+
+function rejectingStatus() {
+  const base = status();
+  return status({
+    tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, provider_rejects_tools: true, provider_rejects_tools_message: TOOLS_MESSAGE },
+    provider: base.provider
+  });
+}
+
+describe('LabAssistant when the provider rejects tools', () => {
+  it('shows the server message as a banner before anything is asked, without provider detail', async () => {
+    loadLabAssistantStatus.mockResolvedValue(rejectingStatus());
+    renderPanel();
+    const banner = await screen.findByTestId('assistant-tools-banner');
+    expect(banner).toHaveTextContent(TOOLS_MESSAGE);
+    expect(banner).not.toHaveTextContent('model.test');
+    expect(banner).not.toHaveTextContent('test-model');
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+  });
+
+  it('shows no banner before or after a normal answer', async () => {
+    loadLabAssistantStatus.mockResolvedValue(
+      status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, provider_rejects_tools: false, provider_rejects_tools_message: null } })
+    );
+    renderPanel();
+    await send();
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'The lab is empty.', at: null } });
+    await emit('done', { status: 'succeeded' });
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+  });
+
+  it('shows the confirmed notice once as the status banner after the turn ends', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(status()).mockResolvedValue(rejectingStatus());
+    renderPanel();
+    await send();
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+    await emit('notice', { reason: 'tools_unsupported', message: TOOLS_MESSAGE });
+    expect(screen.getByTestId('assistant-notice')).toHaveTextContent(TOOLS_MESSAGE);
+    // The status is read when the turn ends, not while it still counts as running.
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(1);
+    await emit('done', { status: 'succeeded' });
+    expect(await screen.findByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
+    expect(screen.queryByTestId('assistant-notice')).toBeNull();
+  });
+
+  it('shows the softer banner for one answer and clears it when the user tries again', async () => {
+    renderPanel();
+    await send();
+    await emit('notice', { reason: 'tools_unavailable_for_answer', message: TOOLS_UNAVAILABLE_MESSAGE });
+    await emit('done', { status: 'succeeded' });
+    expect(await screen.findByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_UNAVAILABLE_MESSAGE);
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(1);
+    await send('Try again');
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+  });
+
+  it('keeps the reply and previous status when the turn-end refresh fails', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(rejectingStatus()).mockRejectedValue(new Error('Could not reach the lab assistant.'));
+    renderPanel();
+    await send();
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'Answer from the lab summary.', at: null } });
+    await emit('done', { status: 'succeeded' });
+
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId('assistant-status-error')).toBeNull();
+    expect(screen.getByTestId('assistant-log')).toHaveTextContent('Answer from the lab summary.');
+    expect(screen.getByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
+    expect(screen.getByTestId('assistant-form')).toBeInTheDocument();
+  });
+
+  it('hides a stale rejection banner as soon as a tool step arrives', async () => {
+    loadLabAssistantStatus.mockResolvedValue(rejectingStatus());
+    renderPanel();
+    await screen.findByTestId('assistant-tools-banner');
+    await send();
+    expect(screen.getByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
+    await emit('step', { step: step({ tool: 'get_lab', label: 'Read lab' }) });
+
+    expect(screen.getByTestId('assistant-log')).toHaveTextContent('Read lab');
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+  });
+
+  it('clears the banner when the status stops reporting the rejection', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(rejectingStatus()).mockResolvedValue(status());
+    renderPanel();
+    await screen.findByTestId('assistant-tools-banner');
+    await send();
+    await emit('done', { status: 'succeeded' });
+    await waitFor(() => expect(screen.queryByTestId('assistant-tools-banner')).toBeNull());
+  });
+});
+
 describe('LabAssistant turn', () => {
   it('sends the request for the selected lab and follows the turn', async () => {
     renderPanel();

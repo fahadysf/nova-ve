@@ -292,10 +292,19 @@ Select **Stop** while the assistant is working. The answer ends, tool calls in f
 
 ## Models without tool calling
 
-Tool calling is optional. The assistant answers in a single step from the lab summary, without reading anything else, when:
+The assistant answers in a single step from the lab summary when tools are off or the provider rejects the first request that includes tools. On a refusal, nova-ve checks with a separate request that includes a single tool. If that separate request is refused too and the answer without tools succeeds, nova-ve remembers the rejection for about an hour. The assistant panel shows this banner for the current settings.
 
-- an administrator turned tools off; or
-- the endpoint refuses tool definitions. The conversation shows a notice that the answer is not based on reading the lab with tools.
+> This provider rejected tool calls, so the assistant answers without tools and cannot inspect or change the lab right now. If you need tool calling, an administrator can choose a provider and model that support it in System → Settings → MCP & AI Lab Assistant.
+
+If that separate request accepts tools and the answer without tools succeeds, the panel shows this notice for that answer. The next question tries tools again.
+
+> The assistant could not use tools for this answer and replied without them. If it keeps happening, start a new conversation.
+
+If that separate request goes unanswered and the answer without tools succeeds, the panel shows this notice. The next question tries tools again.
+
+> The assistant could not use tools for this answer and replied without them. Try again. If it keeps happening, check that your provider supports tool calling.
+
+The next question also tries tools again if the fallback failed, the remembered rejection expired, or an administrator saved or tested settings under **MCP & AI Lab Assistant**. The panel clears the confirmed banner as soon as it shows a tool step, or when it next reads a status that no longer reports the rejection (when a question ends or the panel opens).
 
 A single-step answer can still propose builds, edits and layouts. It cannot look up logs, recordings or live state, so it may be less accurate on those. Choose a model that supports tool calls for troubleshooting questions.
 
@@ -320,7 +329,7 @@ An administrator controls the assistant in **System → Settings → MCP & AI La
 
 | Setting | Meaning |
 | --- | --- |
-| **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. |
+| **Let the assistant use tools** | On by default. When off, the assistant answers from the lab summary only. If the model you chose refuses tool calls, users see a banner telling them so and that an administrator can choose a model that supports tool calling. Saving or testing the settings clears the banner and tries tools again. |
 | **Let the assistant read node consoles** | Off by default, and available only while tools are on. Lets the assistant run read-only and diagnostic commands on running nodes and read consoles a user has open. Device output is sent to the model provider. Configuration commands are never sent. |
 | **Review mode roles** | Which roles (`admin`, `editor`, `user`) may use Review mode: roles that may let the assistant request changes for approval. All three by default. A role that is not ticked sees Observe only, and a request in Review mode from it is refused. |
 | **Autonomous mode** | Off by default. Lets users turn on [Autonomous mode](#autonomous-mode) for a conversation. Needs tools on. Turning it off, or turning off the assistant or its tools, ends every active session at once and stops its answer in progress, like Stop. |

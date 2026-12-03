@@ -64,6 +64,8 @@
     replyText,
     NO_REQUEST_REASON,
     REPLY_NOTICE_REASONS,
+    TOOLS_UNSUPPORTED_REASON,
+    TOOLS_UNAVAILABLE_REASON,
     startAssistantTurn,
     stepFromEvent,
     storeConversation,
@@ -171,6 +173,12 @@
   // What the tool-using assistant did this turn, and what it wants the user to know.
   let steps: AssistantStep[] = [];
   let notices: AssistantNotice[] = [];
+  // This turn fell back to answering without tools: read the status when it ends, to show the banner (#624).
+  let toolsNoticeSeen = false;
+  let toolsUnavailableMessage: string | null = null;
+  // A tool step means the remembered rejection no longer applies to this turn.
+  $: toolsBannerMessage = toolsUnavailableMessage ??
+    (!steps.length && status?.tools?.provider_rejects_tools ? status.tools.provider_rejects_tools_message : null);
   // What the assistant may do in the next turn, and the requests it made for approval (#562).
   let mode: AssistantMode = 'observe';
   let reviewPlans: Record<string, AssistantAnyPlan> = {};
@@ -476,15 +484,21 @@
   // Status and conversation
   // -------------------------------------------------------------------------
 
-  async function loadStatus() {
+  let statusRequest = 0;
+
+  async function loadStatus({ quiet = false } = {}) {
+    const request = ++statusRequest;
     try {
-      status = await loadLabAssistantStatus(labId);
+      const loaded = await loadLabAssistantStatus(labId);
+      // A newer read is under way: this one is out of date.
+      if (destroyed || request !== statusRequest) return;
+      status = loaded;
       usage = status.usage;
       statusError = '';
       adoptOwnGrant(status.autonomy_grant ?? null);
     } catch (failure) {
-      if (destroyed) return;
-      statusError = messageOf(failure, 'Could not reach the lab assistant.');
+      if (destroyed || request !== statusRequest) return;
+      if (!quiet) statusError = messageOf(failure, 'Could not reach the lab assistant.');
     }
   }
 
@@ -593,6 +607,8 @@
     progress = null;
     steps = [];
     notices = [];
+    toolsNoticeSeen = false;
+    toolsUnavailableMessage = null;
     restorePolls = 0;
     unsubscribe = subscribeAssistantTurn(turnId, { onEvent: handleEvent, onClosed: handleClosed });
   }
@@ -652,12 +668,19 @@
       }
       case 'notice': {
         const notice = noticeFromEvent(data);
+        if (notice?.reason === TOOLS_UNAVAILABLE_REASON) {
+          toolsUnavailableMessage = notice.message;
+          break;
+        }
         // Lines about a reply belong to it: the message event carries them, so each reply shows its own.
         if (notice && !REPLY_NOTICE_REASONS.includes(notice.reason) && !notices.some((entry) => entry.reason === notice.reason && entry.message === notice.message)) {
           notices = [...notices, notice];
         }
         // Autonomous mode stopped applying changes in this answer (#563): the session may have ended.
         if (notice && grantLive && isAutonomyHaltReason(notice.reason)) void syncGrant();
+        // The server may now remember a rejection: the status is read once the turn is over (not before, or it
+        // would report this very turn as busy).
+        if (notice?.reason === TOOLS_UNSUPPORTED_REASON) toolsNoticeSeen = true;
         break;
       }
       case 'usage':
@@ -670,6 +693,12 @@
         break;
       case 'done':
         if (grantLive) void syncGrant();
+        // The banner follows the status: it appears when this turn confirmed a rejection, and clears when settings
+        // changed since it was reported.
+        if (toolsNoticeSeen || status?.tools?.provider_rejects_tools) {
+          toolsNoticeSeen = false;
+          void loadStatus({ quiet: true });
+        }
         if (turn) {
           adoptTurn({ ...turn, steps, status: (data as { status: AssistantTurn['status'] }).status,
             reason: (data as { reason?: string }).reason ?? null, message: (data as { message?: string }).message ?? null });
@@ -999,6 +1028,7 @@
     messages = [];
     steps = [];
     notices = [];
+    toolsUnavailableMessage = null;
     adoptPlan(null);
     applied = null;
     error = '';
@@ -1141,7 +1171,7 @@
   {#if statusError}
     <div class={`px-3 py-3 ${tab === 'tasks' ? 'hidden' : ''}`}>
       <p role="alert" class="text-xs text-red-300" data-testid="assistant-status-error">{statusError}</p>
-      <button type="button" class={`${buttonClass} mt-2`} on:click={loadStatus}>Try again</button>
+      <button type="button" class={`${buttonClass} mt-2`} on:click={() => void loadStatus()}>Try again</button>
     </div>
   {:else if !status}
     <p role="status" class={`px-3 py-3 text-xs text-gray-400 ${tab === 'tasks' ? 'hidden' : ''}`}>Checking the assistant…</p>
@@ -1159,6 +1189,13 @@
         <p role="status" class="text-amber-300" data-testid="assistant-blocked">{blockedText}</p>
       {/if}
     </div>
+
+    {#if toolsBannerMessage}
+      <div role="status" class="flex shrink-0 items-start gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] leading-snug text-amber-100" data-testid="assistant-tools-banner">
+        <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span class="min-w-0 break-words">{toolsBannerMessage}</span>
+      </div>
+    {/if}
 
     <div
       bind:this={logElement}
@@ -1227,10 +1264,12 @@
       {/if}
 
       {#each notices as notice (notice.reason + notice.message)}
-        <div role="status" class="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-100" data-testid="assistant-notice" data-reason={notice.reason}>
-          <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span class="min-w-0 break-words">{notice.message}</span>
-        </div>
+        {#if notice.reason !== TOOLS_UNSUPPORTED_REASON || notice.message !== toolsBannerMessage}
+          <div role="status" class="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-100" data-testid="assistant-notice" data-reason={notice.reason}>
+            <TriangleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span class="min-w-0 break-words">{notice.message}</span>
+          </div>
+        {/if}
       {/each}
 
       {#if running}

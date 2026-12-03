@@ -14,6 +14,7 @@ import pytest
 
 from app.config import get_settings
 from app.routers.labs import _recording_lab_file
+from app.services import lab_assistant as lab_assistant_service
 from app.services import lab_assistant_agent as agent
 from app.services import lab_assistant_model as model
 from app.services import lab_console_commands as lcc
@@ -377,3 +378,6 @@ async def test_a_recording_is_refused_when_the_model_is_known_not_to_take_tools(
     service._tools_unsupported[(provider.url, provider.model)] = time.monotonic() + 600
     response = await start(client, {"kind": "recording", "recording_id": mine}, status=409)
     assert response.json()["reason"] == "tools_unsupported" and service.script.calls == []
+    message = response.json()["message"]
+    assert message.startswith("This provider rejected tool calls") and "cannot read recordings right now" in message
+    assert message.endswith(lab_assistant_service.TOOLS_UNSUPPORTED_GUIDANCE)

@@ -50,6 +50,10 @@ export type AssistantToolsStatus = {
   autonomy?: AssistantAutonomyStatus;
   /** The assistant's console tools are on (check my work needs them). */
   console?: boolean;
+  /** The server confirmed that the current provider and model refuse tool calls (#624). Absent on an older server. */
+  provider_rejects_tools?: boolean;
+  /** The one plain message for it, with no provider detail: shown to every user as a banner. */
+  provider_rejects_tools_message?: string | null;
 };
 
 export type AssistantAutonomyStatus = {
@@ -1224,6 +1228,12 @@ export function replyText(message: Pick<AssistantMessage, 'text' | 'notices'>): 
   }
   return text;
 }
+
+/** The notice reason for a fallback after a confirmed refusal. */
+export const TOOLS_UNSUPPORTED_REASON = 'tools_unsupported';
+
+/** The notice reason for a fallback after an inconclusive probe. */
+export const TOOLS_UNAVAILABLE_REASON = 'tools_unavailable_for_answer';
 
 /** The notice reason of the plain line under a reply that created no change request. */
 export const NO_REQUEST_REASON = 'no_request_created';

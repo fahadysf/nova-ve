@@ -184,13 +184,12 @@ AUTONOMY_TOOL_TIMEOUT_SECONDS = 180.0
 class ToolsUnsupported(Exception):
     """The endpoint refused tool definitions on the first call: nothing ran, so the single-shot path can answer.
 
-    ``confirmed`` is whether a minimal request carrying one tool was refused too. Only then is the refusal about
-    tools in general, and worth remembering; otherwise the probe could not tell, and this turn alone falls back.
+    The probe result records whether a separate request carrying one tool was accepted, refused, or unanswered.
     """
 
-    def __init__(self, confirmed: bool = True) -> None:
+    def __init__(self, probe_result: bool | None) -> None:
         super().__init__("tools unsupported")
-        self.confirmed = confirmed
+        self.probe_result = probe_result
 
 
 class UsageExhausted(Exception):
@@ -2007,11 +2006,7 @@ class AgentLoop:
                     if self.attempts == 1:
                         # A 400 or 422 may be about the request (too long), not about tools: ask with one tool alone.
                         verdict = await self._probe_tools()
-                        if verdict is True:
-                            raise model.ProviderError(
-                                "provider_error", "The model endpoint rejected the request (it may be too long).", exc.status,
-                            ) from None
-                        raise ToolsUnsupported(confirmed=verdict is False) from None
+                        raise ToolsUnsupported(probe_result=verdict) from None
                     # Tools were accepted before: the endpoint is refusing this request, not tools in general.
                     raise StopEarly(
                         "provider_error", "The model endpoint rejected the request.", "the model endpoint rejected a request",
