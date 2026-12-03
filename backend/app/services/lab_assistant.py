@@ -1214,6 +1214,8 @@ _SECRET_WORDS = (
     "token", "cak", "ckn",
     # Compounds and earlier additions.
     "area-password", "domain-password", "preshared-key", "auth", "priv", "psk",
+    # PINs (smart cards, tokens, SIMs).
+    "user-pin", "admin-pin", "so-pin", "pin",
 )
 #: The first letters of the keywords: a one-letter word among them may be an abbreviation of one.
 _SECRET_INITIALS = frozenset(keyword[0] for keyword in _SECRET_WORDS)
@@ -1258,7 +1260,7 @@ def _secret_words(line: str) -> bool:
     if any(_secret_word(word) and not _safe_in_context(words, index) for index, word in enumerate(words)):
         return True
     return (
-        len(words) > 1 and len(words[0]) >= 4 and "snmp-server".startswith(words[0])
+        len(words) > 1 and len(words[0]) >= 3 and "snmp-server".startswith(words[0])
         and any(keyword.startswith(words[1]) for keyword in _SNMP_SECRET_WORDS)
     )
 

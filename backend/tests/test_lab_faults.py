@@ -292,6 +292,11 @@ IOS_LINES = [
     ("standby 1 a X", True), ("standby 1 a text X", True), ("tacacs-server k X", True), ("radius-server k X", True),
     ("ppp chap p X", True), ("vrrp 1 a X", True), ("snmp-server h 10.0.0.9 X", True), ("snmp-s ho 10.0.0.9 X", True),
     ("crypto ipsec spi 256 esp sha1 X", True), ("set-key X", True), ("no password", True),
+    # Critic round 4: PINs, and SNMP lines abbreviated to three letters.
+    ("crypto pki token default user-pin X", True), ("crypto pki token default user-p X", True),
+    ("crypto pki token default admin-pin X", True), ("crypto pki token default so-pin X", True),
+    ("snm h 10.0.0.9 X", True), ("snm user u g v3", True), ("snm comm X", True),
+    ("snmp-server enable traps", False), ("ip ospf hello-interval 5", False),
     # Critic round 3: every word counts, the first after the verbs too.
     ("crypto ikev2 keyring KR", False), ("peer R2", False), ("p X", True), ("area-passw X", True), ("domain-p X", True),
     ("ar X", True), ("dom X", True), ("no p X", True), ("no no p X", True),
@@ -300,6 +305,7 @@ IOS_LINES = [
     ("set community 65000:100", True), ("match community 10", True), ("key chain K1", True),
     ("ip ospf authentication null", True), ("ip ospf authentication message-digest", True),
     # Allowed in their safe context (coordinator decision): an area id after `area`, `domain name|lookup|list`, `to`.
+    ("ntp server 10.0.0.9", True), ("route-map RM permit 10", False),
     ("network 10.0.0.0 0.0.0.255 area 0", False), ("network 10.0.12.0 0.0.0.255 area 1", False),
     ("ip ospf 1 area 0.0.0.1", False), ("ip domain name lab.test", False), ("ip domain lookup", False),
     ("ip domain list lab.test", False), ("description uplink to R2", False),
@@ -328,6 +334,8 @@ VYOS_LINES = [
     ("set vpn ipsec site-to-site peer R2 preshared-k X", True),
     ("set protocols ospf area 0 network 10.0.0.0/24", False), ("set protocols ospf area 1 network 10.0.12.0/24", False),
     ("set protocols isis area-passw X", True), ("set protocols ospf ar 1 network 10.0.12.0/24", True),
+    # Refused all the same (documented): an inner `set` reads as an abbreviation of set-key.
+    ("set policy route-map RM rule 10 set metric 50", True),
     # Allowed.
     ("set interfaces ethernet eth1 disable", False), ("set interfaces ethernet eth1 address 10.0.0.1/24", False),
     ("set protocols ospf interface eth1 cost 50", False), ("delete interfaces ethernet eth1 disable", False),
