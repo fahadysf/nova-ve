@@ -1568,7 +1568,7 @@ class _Prepare:
                 raise ConsoleCommandError("privilege_required", _SHARED_EXEC)
             if kind is not None:
                 awaiting = None
-            elif awaiting is not None and not _at_startup_banner(session):
+            elif awaiting is not None and (awaiting[1] or not _at_startup_banner(session)):
                 # The console answered the last key this run typed, but its
                 # next prompt is not drawn yet: ``login`` and PAM print
                 # ``Password:`` well after the user name's echo, and agetty
@@ -1576,8 +1576,10 @@ class _Prepare:
                 # more output with nothing typed. After a sign-in or enable
                 # step no wake key follows (^C or RETURN would land in the
                 # sign-in or the enable password prompt): the run ends here
-                # instead. Otherwise a line the console has finished drawing
-                # goes on to the wake keys as before.
+                # instead, even at the IOS post-boot banner (whose RETURN
+                # would submit a line of the sign-in). Otherwise a line the
+                # console has finished drawing goes on to the wake keys as
+                # before.
                 answer_by, sign_in = awaiting
                 if sign_in or not line.strip():
                     if answered.is_set():

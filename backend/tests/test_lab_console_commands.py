@@ -32,6 +32,7 @@ from app.services.console_recording import CONSOLE_TAIL_CHARS, ConsoleRecordingS
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.template_service import TemplateService
 from app.services.ws_hub import ws_hub
+from tests.console_fakes import IOL_BANNER as IOL_BANNER_TEXT
 from tests.console_fakes import FakeIol, FakeVyos
 from tests.test_console_snippets import LAB_ID, NODE_ID, FakeLibrary, seed_runtime, until
 
@@ -693,6 +694,31 @@ async def test_a_slow_enable_password_prompt_is_awaited_without_wake_keys(make_e
         await env.settled()
         assert _keys(env) == "\x03enable\r" and env.fake.secrets == []
     await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_banner_after_a_sign_in_step_gets_no_return(make_env, monkeypatch):
+    """After the user name the console shows the IOS post-boot banner and stops.
+    RETURN there is the banner's own wake key, but here it would submit a line
+    of the sign-in this run started: the run ends instead."""
+    monkeypatch.setattr(lcc, "PREPARE_STEP_TIMEOUT", 1.0)
+
+    class Banner(FakeIol):
+        async def answer(self, line, send):
+            if self.mode == "console_user" and line:
+                await send(IOL_BANNER_TEXT)
+                return
+            await super().answer(line, send)
+
+    env = await make_env(Banner(setup=False, console_login=("admin", "Pw-1")))
+    console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "console_not_idle"
+    await env.settled()
+    assert _keys(env) == "\x03\x12\radmin\r" and env.fake.secrets == []
 
 
 @pytest.mark.asyncio
