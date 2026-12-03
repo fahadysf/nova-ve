@@ -602,3 +602,217 @@ class FakeVyos(_Console):
         else:
             await send(f"\r\n  Invalid command: [{word}]\r\n\r\n")
         await send("[edit]" + self._end() + self.prompt())
+
+
+IOS_COPIED = "1011 bytes copied in 0.004 secs (252750 bytes/sec)\r\n"
+IOS_REPLACED = "Total number of passes: 1\r\nRollback Done\r\n\r\n"
+
+
+class CheckpointIol(FakeIol):
+    """An IOL router whose ``unix:`` file system holds configuration checkpoints (#563).
+
+    ``show running-config`` prints the host name and ``config_lines`` (with
+    the header lines IOS adds and an ``enable secret``). ``copy
+    running-config unix:<f>`` asks ``Destination filename [<f>]?``. As on a
+    live IOL 15.7: Enter writes ``<f>``, and any text typed there becomes the
+    file name instead (``n`` writes a file named ``n``); ``^C`` and the abort
+    key are ignored. ``copy_fails`` answers ``%Error opening``. A file that
+    exists asks ``Do you want to over write? [confirm]``: ``n`` declines
+    (``%Error: copy aborted``), Enter or ``y`` overwrites (counted in
+    ``overwrites``), ``^C`` and the abort key are ignored.
+    ``configure replace unix:<f> force`` puts the file's host name and lines
+    back and prints ``Rollback Done``; a missing file prints ``Error: Could
+    not open file unix:<f> for reading``; ``replace_aborts`` prints
+    ``Rollback aborted after 5 passes``. Files stay, as on a real device.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("setup", False)
+        kwargs.setdefault("mode", "privileged")
+        super().__init__(**kwargs)
+        self.files: dict[str, tuple[str, list[str]]] = {}
+        self.target = ""
+        self.copy_fails = False
+        self.replace_aborts = False
+        self.overwrites = 0
+        self.secret_line = "enable secret 9 $9$abcdefghijklmn$opqrstuvwxyz0123456789ABCDEFGH"
+
+    def running_config(self) -> list[str]:
+        return [
+            "Building configuration...", "", f"Current configuration : {100 + 10 * len(self.config_lines)} bytes", "!",
+            "! Last configuration change at 10:00:00 UTC Wed Dec 2 2026", "!", f"hostname {self.hostname}", "!",
+            self.secret_line, "!", *self.config_lines, "!", "end",
+        ]
+
+    def prompt(self) -> str:
+        if self.mode == "copy_dest":
+            return f"Destination filename [{self.target}]? "
+        if self.mode == "overwrite":
+            return "Do you want to over write? [confirm]"
+        return super().prompt()
+
+    async def key(self, char, send) -> bool:
+        if self.mode != "overwrite":
+            return await super().key(char, send)
+        self.mode = "privileged"
+        if char in "yY":
+            self.overwrites += 1
+            self.files[self.target] = (self.hostname, list(self.config_lines))
+            await send(char + "\r\n" + IOS_COPIED + self.prompt())
+        else:
+            await send(char + "\r\n%Error: copy aborted\r\n" + self.prompt())
+        return True
+
+    async def abort(self, send) -> None:
+        if self.mode in ("copy_dest", "overwrite"):
+            return  # ignored at both questions
+        await super().abort(send)
+
+    async def interrupt(self, send) -> None:
+        if self.mode in ("copy_dest", "overwrite"):
+            return  # ^C is ignored at both questions
+        await super().interrupt(send)
+
+    async def answer(self, line: str, send) -> None:
+        if self.mode == "copy_dest":
+            # Text typed at the question is the file name.
+            self.target = line or self.target
+            if self.copy_fails:
+                self.mode = "privileged"
+                await send(f"%Error opening unix:{self.target} (Permission denied)\r\n" + self.prompt())
+            elif self.target in self.files:
+                self.mode = "overwrite"
+                await send("%Warning:There is a file already existing with this name\r\n" + self.prompt())
+            else:
+                self.mode = "privileged"
+                self.files[self.target] = (self.hostname, list(self.config_lines))
+                await send(IOS_COPIED + self.prompt())
+            return
+        if self.mode == "overwrite":
+            # Enter confirms the overwrite.
+            self.mode = "privileged"
+            self.overwrites += 1
+            self.files[self.target] = (self.hostname, list(self.config_lines))
+            await send(IOS_COPIED + self.prompt())
+            return
+        if self.mode == "privileged":
+            copy = re.fullmatch(r"copy running-config unix:(\S+)", line)
+            replace = re.fullmatch(r"configure replace unix:(\S+) force", line)
+            if line == "show running-config":
+                await self.paused(line)
+                await self.emit(send, self.running_config())
+                await send(self.prompt())
+                return
+            if copy:
+                self.target, self.mode = copy.group(1), "copy_dest"
+                await send(self.prompt())
+                return
+            if replace:
+                await self.paused(line)
+                name = replace.group(1)
+                if name not in self.files:
+                    await send(f"Error: Could not open file unix:{name} for reading\r\n" + self.prompt())
+                    return
+                if self.replace_aborts:
+                    await send("Rollback aborted after 5 passes\r\n" + self.prompt())
+                    return
+                self.hostname, lines = self.files[name]
+                self.config_lines = list(lines)
+                await send(IOS_REPLACED + self.prompt())
+                return
+        await super().answer(line, send)
+
+
+class CheckpointVyos(FakeVyos):
+    """A VyOS router that saves configuration checkpoints under ``/config`` (#563).
+
+    ``save /config/<f>`` (configuration mode) writes the committed lines,
+    readable by root only (``0600``); ``sudo -n chmod 0640 /config/<f>``
+    makes it readable (``sudo_fails``: sudo asks for a password).
+    ``load /config/<f>`` fails with a PermissionError while the file is
+    ``0600`` and prints ``No such file /config/<f>`` when it is missing (as
+    on a live VyOS); otherwise
+    the loaded lines wait for ``commit`` (``No configuration changes to
+    commit`` when they equal the committed ones). ``show configuration
+    commands`` prints the host name, the committed lines and an encrypted
+    password; a committed ``set system host-name X`` renames the host.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("banner", False)
+        super().__init__(**kwargs)
+        self.mode = "op"
+        self.files: dict[str, dict] = {}
+        self.loaded: list[str] | None = None
+        self.sudo_fails = False
+        self.secret_line = "set system login user vyos authentication encrypted-password '$6$rounds=656000$abcdefgh'"
+
+    def commands(self) -> list[str]:
+        return [f"set system host-name '{self.host}'", *self.committed, self.secret_line]
+
+    def _rename(self) -> None:
+        """A committed host-name line renames the host (and is shown as the host name from then on)."""
+        for line in list(self.committed):
+            match = re.fullmatch(r"set system host-name '?([^' ]+)'?", line)
+            if match:
+                self.host = match.group(1)
+                self.committed.remove(line)
+
+    async def answer(self, line: str, send) -> None:
+        if self.mode == "op":
+            chmod = re.fullmatch(r"sudo -n chmod 0640 /config/(\S+)", line)
+            if line == "show configuration commands":
+                await self.paused(line)
+                await self.emit(send, self.commands())
+                await send(self.prompt())
+                return
+            if chmod:
+                if self.sudo_fails:
+                    await send("sudo: a password is required\r\n")
+                elif chmod.group(1) not in self.files:
+                    await send(f"chmod: cannot access '/config/{chmod.group(1)}': No such file or directory\r\n")
+                else:
+                    self.files[chmod.group(1)]["mode"] = 0o640
+                await send(self.prompt())
+                return
+        await super().answer(line, send)
+
+    async def configure(self, line: str, send) -> None:
+        save = re.fullmatch(r"save /config/(\S+)", line)
+        load = re.fullmatch(r"load /config/(\S+)", line)
+        if save:
+            self.files[save.group(1)] = {"lines": list(self.committed), "host": self.host, "mode": 0o600}
+            await send(f"Saving configuration to '/config/{save.group(1)}'...\r\nDone\r\n[edit]\r\n" + self.prompt())
+            return
+        if load:
+            await self.paused(line)
+            entry = self.files.get(load.group(1))
+            if entry is None:
+                await send(f"No such file /config/{load.group(1)}\r\n")
+            elif entry["mode"] == 0o600:
+                await send(f"PermissionError: [Errno 13] Permission denied: '/config/{load.group(1)}'\r\n")
+            else:
+                restored = [f"set system host-name '{entry['host']}'", *entry["lines"]]
+                self.loaded = restored
+                if restored[1:] != self.committed or entry["host"] != self.host:
+                    self.pending = ["<loaded>"]
+                await send("Load complete. Use 'commit' to make changes effective.\r\n")
+            await send("[edit]\r\n" + self.prompt())
+            return
+        if line == "commit" and self.loaded is not None:
+            if not self.pending:
+                await send("No configuration changes to commit\r\n")
+            else:
+                self.host = self.loaded[0].split("'")[1]
+                self.committed = self.loaded[1:]
+                self.pending = []
+            self.loaded = None
+            await send("[edit]\r\n" + self.prompt())
+            return
+        if line == "commit" and self.pending and not self.commit_fails:
+            await super().configure(line, send)
+            self._rename()
+            return
+        if line == "exit discard":
+            self.loaded = None
+        await super().configure(line, send)

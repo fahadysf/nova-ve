@@ -172,6 +172,35 @@ config:
     - '(?m)^[ \t]*\[\[[^\]\n]*\]\] failed[ \t]*$'
   max_lines: 50
   max_line_chars: 240
+# Snapshots (#563): what Autonomous mode keeps of a node before its first
+# change. The export is redacted (above) and kept in server memory only; the
+# full configuration stays on the device, in the checkpoint file under
+# /config. The server names that file (nova-<12 hex>.cfg); `{{snapshot}}` is
+# that name and the only placeholder. `save` writes it readable by root only,
+# so the checkpoint makes it readable to the configuration group (`load` as
+# the console user needs that). A restore loads the file and commits it;
+# "No configuration changes to commit" is a success.
+snapshot:
+  export: [show configuration commands]
+  # The device rejecting the command, in the first lines of its answer only.
+  export_errors:
+    - '^[ \t]*(Invalid|Incomplete|Ambiguous) command.*$'
+  max_chars: 200000
+  checkpoint:
+    - {send: configure, expect: config}
+    - {send: 'save /config/{{snapshot}}', expect: config}
+    - {send: exit, expect: ready}
+    - {send: 'sudo -n chmod 0640 /config/{{snapshot}}', expect: ready}
+  checkpoint_errors:
+    - '^[ \t]*(sudo|chmod): .*$'
+    - '^.*(Permission denied|No such file).*$'
+  restore:
+    - {send: configure, expect: config}
+    - {send: 'load /config/{{snapshot}}', expect: config}
+    - {send: commit, expect: config}
+    - {send: exit, expect: ready}
+  restore_errors:
+    - '^.*(Load failed|Commit failed|PermissionError|Permission denied|No such file|does not exist).*$'
 limits: {step_timeout: 60, run_timeout: 150, max_output_bytes: 262144, per_command_chars: 20000}
 # The documented credentials of VyOS images.
 defaults: {username: vyos, password: vyos}

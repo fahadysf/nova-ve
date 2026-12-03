@@ -9,20 +9,26 @@ Review mode.
 
 This module holds what has no state of its own: the grant record, its view,
 which plans may be applied without the user (:func:`eligibility`), what counts
-as an external network, and the change summary. The registry of grants and
-the checks that need the database and the lab live in
+as an external network, the per-node configuration snapshots and their diffs,
+and the change summary. The registry of grants and the checks that need the
+database and the lab live in
 :class:`app.services.lab_assistant.LabAssistantService`.
 
-Grants live in process memory only. A restart loses every grant, which fails
-closed: an autonomous turn then needs a new opt-in.
+Grants and snapshots live in process memory only. A restart loses every
+grant, which fails closed: an autonomous turn then needs a new opt-in. A
+snapshot keeps only the redacted export; the full configuration stays on the
+device, in the checkpoint file the snapshot names.
 """
 
 from __future__ import annotations
 
+import difflib
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from app.services.shared_network_service import is_member
+from app.services.snippet_definitions import MAX_LINE_FOR_PATTERN
 
 GRANT_ACTIVE = "active"
 GRANT_STOPPED = "stopped"
@@ -38,6 +44,18 @@ MAX_PLANS_LIMIT = 50
 MAX_CONFIG_LINES_LIMIT = 1000
 #: Ended grants each user keeps for their summaries; older ones are dropped first.
 MAX_ENDED_GRANTS_PER_USER = 5
+#: Nodes one grant takes snapshots of; a console change to one more stays a card.
+MAX_SNAPSHOT_NODES = 20
+#: A diff is cut at this many lines or characters (``truncated``).
+DIFF_MAX_LINES = 400
+DIFF_MAX_CHARS = 40_000
+#: Exports at the end of an autonomous answer: at most this many nodes, within this many seconds in all.
+WRAP_UP_MAX_NODES = 8
+WRAP_UP_SECONDS = 120.0
+
+SNAPSHOT_TAKEN = "taken"
+SNAPSHOT_NONE = "none"
+SNAPSHOT_FAILED = "failed"
 
 #: Networks a node may join without the user: plain bridges on the host that lead nowhere else.
 INTERNAL_NETWORK_TYPES = frozenset({"linux_bridge", "ovs_bridge"})
@@ -48,8 +66,6 @@ REASONS = {
     "wipe": "Wiping nodes erases their disks: it waits for the user's confirmation.",
     "external_attach": "This connects the lab to a network outside it: it waits for the user's confirmation.",
     "other_lab": "A new lab is never created automatically: it waits for the user's confirmation.",
-    "console_not_in_this_release": "Console configuration is not applied automatically yet: it waits for the "
-                                   "user's approval.",
     "tasks_need_review": "A new task list is never applied automatically: it replaces what students work from, "
                          "so it waits for the user's approval.",
     "not_eligible": "This kind of change is not applied automatically: it waits for the user's approval.",
@@ -63,6 +79,8 @@ REASONS = {
     "lab_changed": "The lab is no longer the one Autonomous mode was turned on for.",
     "console_disabled": "Console access for the assistant is off, or this account may not use the built-in consoles.",
     "budget_exhausted": "The change budget of this Autonomous session is used up.",
+    "snapshot_failed": "The configuration snapshot of the node could not be taken, so nothing was typed: the "
+                       "change waits for the user's approval.",
     "halted": "Automatic changes stopped earlier in this answer.",
     "apply_uncertain": "The change ended without an answer: it may or may not have been made. Check the lab; "
                        "applying the same plan again returns its result.",
@@ -70,8 +88,7 @@ REASONS = {
 
 # Reasons that only concern the plan's kind: the plan stays a card and the turn goes on applying others.
 CARD_REASONS = frozenset({
-    "node_removal", "wipe", "external_attach", "other_lab", "console_not_in_this_release", "not_eligible",
-    "tasks_need_review",
+    "node_removal", "wipe", "external_attach", "other_lab", "not_eligible", "tasks_need_review",
 })
 
 # The grant state a failed check leaves behind (the others leave the grant as it is).
@@ -83,6 +100,42 @@ TERMINAL_STATES = {
     "lab_changed": GRANT_REVOKED,
     "budget_exhausted": GRANT_EXHAUSTED,
 }
+
+
+@dataclass
+class NodeSnapshot:
+    """What a grant kept of one node before its first console change (#563).
+
+    ``status`` is ``taken`` (``export_text`` holds the redacted export and,
+    where the profile has one, ``checkpoint`` the device file), ``none`` (the
+    node's console profile declares no snapshot: the change went ahead) or
+    ``failed`` (``reason``; the change was refused). ``after_*`` is the latest
+    export since (``after_status`` ``ok``, or ``unavailable`` with
+    ``after_reason``; ``None`` until one was tried).
+    """
+
+    node_id: int
+    identity: list
+    name: str
+    profile_id: str
+    status: str
+    reason: str | None
+    taken_at: float
+    export_text: str | None = None
+    checkpoint: str | None = None
+    # The host the console showed when it was taken: a restore may set the host name back to it.
+    host: str | None = None
+    # The profile's ``ignore`` patterns and whether it can restore, as they were when it was taken.
+    ignore: tuple[str, ...] = ()
+    restorable: bool = False
+    run_id: str | None = None
+    after_text: str | None = None
+    after_at: float | None = None
+    after_status: str | None = None
+    after_reason: str | None = None
+    # The diff of ``export_text`` to ``after_text``, worked out off the event loop when ``after_text`` was set
+    # (:func:`config_diff`); the summary only reads it.
+    after_diff: dict | None = None
 
 
 @dataclass
@@ -111,6 +164,15 @@ class AutonomyGrant:
     fallbacks: list[dict] = field(default_factory=list)
     # The autonomous turn that runs, or ran last, under the grant: Stop cancels it.
     turn_id: str | None = None
+    # Whether console configuration was available to the user when they opted in (the apply checks it again).
+    console_config: bool = False
+    # Configuration snapshots by node id (#563), taken before the first console change to each node.
+    snapshots: dict[int, NodeSnapshot] = field(default_factory=dict)
+    # The console run working for the grant right now, ``(lab_file, lab_id, run_id)``: Stop cancels it.
+    active_run: tuple[str, str, str] | None = None
+    # The user pressed Stop, whatever state the grant was in then (an expired grant included): every automatic
+    # write still in flight under it is held.
+    stop_requested: bool = False
 
     @property
     def live(self) -> bool:
@@ -132,8 +194,7 @@ def grant_view(grant: AutonomyGrant, now: float) -> dict:
             "max_plans": grant.max_plans, "plans_applied": grant.plans_applied,
             "max_config_lines": grant.max_config_lines, "lines_used": grant.lines_used,
         },
-        # Console configuration is never applied automatically in this release.
-        "console_config": False,
+        "console_config": grant.console_config,
     }
 
 
@@ -302,8 +363,11 @@ def eligibility(plan: Any, data: dict | None) -> tuple[str | None, list[dict]]:
         return "other_lab", []
     if kind == "node_remove":
         return "node_removal", []
+    if kind == "console_restore":
+        # Created only by the user's restore request, and applied only with their confirmation.
+        return "not_eligible", []
     if kind == "console_config":
-        return "console_not_in_this_release", []
+        return None, []
     if kind == "tasks":
         # Task lists are authored teaching material: Autonomous mode only ever proposes them.
         return "tasks_need_review", []
@@ -325,6 +389,86 @@ def eligibility(plan: Any, data: dict | None) -> tuple[str | None, list[dict]]:
     if attached:
         return "external_attach", attached
     return None, []
+
+
+# -- snapshots and diffs -----------------------------------------------------------------------
+
+
+def _config_lines(text: str, ignore: tuple[str, ...]) -> list[str]:
+    """The export's lines as compared: line ends and trailing blanks dropped, and every ``ignore`` line."""
+    patterns = [re.compile(pattern) for pattern in ignore]
+    lines = [line.rstrip() for line in text.replace("\r", "").split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    return [
+        line for line in lines
+        if not any(len(line) <= MAX_LINE_FOR_PATTERN and pattern.fullmatch(line) for pattern in patterns)
+    ]
+
+
+def config_diff(before: str, after: str, ignore: tuple[str, ...] = ()) -> dict:
+    """``{unified, added, removed, truncated}``: a unified diff of two redacted exports, cut at
+    :data:`DIFF_MAX_LINES` lines or :data:`DIFF_MAX_CHARS` characters. A change to a redacted value alone does
+    not show."""
+    lines = list(difflib.unified_diff(
+        _config_lines(before, ignore), _config_lines(after, ignore), "snapshot", "now", lineterm="", n=2,
+    ))
+    body = lines[2:]
+    added = sum(1 for line in body if line.startswith("+"))
+    removed = sum(1 for line in body if line.startswith("-"))
+    kept: list[str] = []
+    size = 0
+    truncated = False
+    for line in lines:
+        if len(kept) >= DIFF_MAX_LINES or size + len(line) + 1 > DIFF_MAX_CHARS:
+            truncated = True
+            break
+        kept.append(line)
+        size += len(line) + 1
+    return {"unified": "\n".join(kept), "added": added, "removed": removed, "truncated": truncated}
+
+
+def _saved_nodes(grant: AutonomyGrant, plans: dict) -> set[int]:
+    """Nodes whose configuration a console plan of the grant saved."""
+    saved: set[int] = set()
+    for plan_id in grant.plan_ids:
+        plan = plans.get(plan_id)
+        if plan is None or plan.kind != "console_config" or plan.status not in ("applied", "failed"):
+            continue
+        if (plan.result or {}).get("saved") is True:
+            saved.add(int(plan.design.get("node_id")))
+    return saved
+
+
+def node_view(snapshot: NodeSnapshot, saved: bool) -> dict:
+    """One node of the summary: its snapshot, the diff to its latest export, and whether it can be restored."""
+    diff: dict[str, Any] = {
+        "status": "unavailable", "reason": None, "as_of": None, "unified": "", "added": 0, "removed": 0,
+        "truncated": False,
+    }
+    if snapshot.status != SNAPSHOT_TAKEN or snapshot.export_text is None:
+        diff["reason"] = "no_snapshot"
+    elif snapshot.after_status == "ok" and snapshot.after_text is not None:
+        worked_out = snapshot.after_diff
+        if worked_out is None:
+            worked_out = config_diff(snapshot.export_text, snapshot.after_text, snapshot.ignore)
+        diff.update(worked_out, status="ok", as_of=int(snapshot.after_at or 0))
+    elif snapshot.after_status is None:
+        diff["status"] = "not_refreshed"
+    else:
+        diff["reason"] = snapshot.after_reason
+    if snapshot.status != SNAPSHOT_TAKEN:
+        restore = {"available": False, "reason": "no_snapshot"}
+    elif not snapshot.checkpoint or not snapshot.restorable:
+        restore = {"available": False, "reason": "no_checkpoint"}
+    else:
+        restore = {"available": True, "reason": None}
+    return {
+        "node_id": snapshot.node_id, "name": snapshot.name, "profile_id": snapshot.profile_id,
+        "snapshot": snapshot.status, "reason": snapshot.reason, "taken_at": int(snapshot.taken_at),
+        "checkpoint": bool(snapshot.checkpoint), "checkpoint_file": snapshot.checkpoint,
+        "saved_during_run": saved, "diff": diff, "restore": restore,
+    }
 
 
 # -- change summary ----------------------------------------------------------------------------
@@ -405,11 +549,12 @@ def _topology(plan: Any) -> list[dict]:
 def summary(grant: AutonomyGrant, plans: dict, now: float) -> dict:
     """The change summary of ``grant``, built from its records and the stored plans, never from model text.
 
-    ``nodes`` (per-node configuration snapshots and diffs) is empty until
-    console configuration is applied automatically.
+    ``nodes`` lists each node a console change was attempted on: its
+    snapshot, the diff to its latest export, and whether it can be restored.
     """
     listed = []
     topology: list[dict] = []
+    saved = _saved_nodes(grant, plans)
     for plan_id in grant.plan_ids:
         plan = plans.get(plan_id)
         if plan is None:
@@ -436,5 +581,8 @@ def summary(grant: AutonomyGrant, plans: dict, now: float) -> dict:
         },
         "plans": listed,
         "topology": topology,
-        "nodes": [],
+        "nodes": [
+            node_view(snapshot, snapshot.node_id in saved)
+            for snapshot in sorted(grant.snapshots.values(), key=lambda entry: entry.taken_at)
+        ],
     }

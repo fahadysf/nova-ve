@@ -210,6 +210,43 @@ config:
     - '(?m)^[ \t]*% (?!Generating |The key modulus |Key pair was generated|You already have RSA keys|Interface [^ ]+ IP address [^ ]+ removed due to enabling VRF ).*$'
   max_lines: 50
   max_line_chars: 240
+# Snapshots (#563): what Autonomous mode keeps of a node before its first
+# change. The export is redacted (above) and kept in server memory only; the
+# full configuration stays on the device, in the checkpoint file. The server
+# names that file (nova-<12 hex>.cfg); `{{snapshot}}` is that name and the
+# only placeholder. `copy` asks for the destination name (answered with
+# Enter) and, for a file that exists, whether to overwrite it: names are
+# never reused, so that question fails the checkpoint and is never confirmed.
+# `configure replace ... force` asks nothing and ends with `Rollback Done`.
+snapshot:
+  export: [show running-config]
+  # The device rejecting the command, in the first lines of its answer only: a
+  # banner in the configuration may start a line with `% ` too.
+  export_errors:
+    - '^[ \t]*% (Invalid input|Incomplete command|Ambiguous command|Unknown command|Bad command).*$'
+  # A complete running configuration ends with this line.
+  export_end: '^end$'
+  max_chars: 200000
+  # Lines that change without a configuration change, dropped before diffing.
+  ignore:
+    - '^Building configuration.*$'
+    - '^Current configuration.*$'
+    - '^! (Last configuration change|NVRAM config last updated).*$'
+    - '^ntp clock-period.*$'
+  checkpoint:
+    - {send: 'copy running-config unix:{{snapshot}}', expect: '^Destination filename \[[^]]*\]\?[ \t]*$'}
+    - {send: '', expect: ready}
+  # `%Error opening unix:...`, `%Warning: There is a file already existing`.
+  checkpoint_errors:
+    - '^[ \t]*%.*$'
+  restore:
+    - {send: 'configure replace unix:{{snapshot}} force', expect: ready}
+  restore_errors:
+    - '^.*Rollback aborted.*$'
+    - '^.*failed to apply.*$'
+    - '^.*Could not open file.*$'
+    - '^[ \t]*% Invalid input.*$'
+  restore_success: '^.*Rollback Done.*$'
 # A ping of 20 probes with a 5 second timeout takes 100 seconds. A run
 # stays well inside the 300 second budget of a multi-node batch.
 limits: {step_timeout: 110, run_timeout: 150, max_output_bytes: 262144, per_command_chars: 20000}

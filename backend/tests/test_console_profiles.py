@@ -997,8 +997,16 @@ def test_vyos_config_errors_match_vyos_failure_lines(vyos):
 def test_revision_tracks_configuration_rules(ios):
     changed = load_profile_text(_mutated(config__max_lines=10), source="changed")
     assert changed.config.max_lines == 10 and changed.revision != ios.revision
-    without = load_profile_text(_mutated(config=None), source="without")
+    # A snapshot section needs the configuration rules (#563): both go together.
+    without = load_profile_text(_mutated(config=None, snapshot=None), source="without")
     assert without.config is None and without.revision != ios.revision
+
+
+def test_revision_tracks_snapshot_rules(ios):
+    changed = load_profile_text(_mutated(snapshot__max_chars=4096), source="changed")
+    assert changed.snapshot.max_chars == 4096 and changed.revision != ios.revision
+    without = load_profile_text(_mutated(snapshot=None), source="without")
+    assert without.snapshot is None and without.config is not None and without.revision != ios.revision
 
 
 @pytest.mark.parametrize(

@@ -42,6 +42,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `limits` | yes | `step_timeout` (1 to 300 seconds), `run_timeout` (1 to 900 seconds, at least `step_timeout`), `max_output_bytes` (4096 to 4194304) and `per_command_chars` (256 to 262144). |
 | `defaults` | no | A documented `username`, `password` or `enable_secret` to try when the user saved none. Printable ASCII, up to 64 characters. |
 | `config` | no | Which configuration lines may be typed, and how a configuration run commits and backs out. See [Configuration lines](#configuration-lines). Without it, the profile allows no configuration. |
+| `snapshot` | no | How the node's configuration is exported, copied to a checkpoint file on the device and restored, for the lab assistant's Autonomous mode. Needs `config`. See [Snapshots](#snapshots). Without it, a node is changed without a snapshot and cannot be restored. |
 
 ### Flows
 
@@ -164,6 +165,45 @@ A console waiting for an answer to a question (`[confirm]` or `[yes/no]`) when a
 
 The run's revision, stored in the run record and the audit log, hashes the lines together with a random value chosen for each run, so it cannot be used to test guesses at a secret. The run record lists each line with everything after its first word redacted, as the line would be redacted when echoed at a configuration prompt. Step labels and failure messages name a line by its number, never by its text. Wherever the device's answer repeats a line or part of it, as in IOS `% Ambiguous command: "…"`, it is replaced with `[redacted]` in the line's output and in the run's message, on top of the profile's patterns. Replaced are the line's text from each word after the first to the end (at least 6 characters) and each quoted value in it (at least 3 characters). When the echo of a long line is garbled because IOS scrolled it sideways, the echo is dropped from the line's output. The result itself holds the lines as the caller sent them; store or show its redacted copy instead. A console recording made during the run records the redacted lines as keystrokes. The device's echo of each line is kept in the recording as the console showed it: the assistant's recording tools redact it when they read it, but the recording download and viewer in the web UI show it unredacted, as they show anything typed on a console.
 
+## Snapshots
+
+The optional `snapshot` section lets the lab assistant's [Autonomous mode](../user-guides/lab-assistant.md#autonomous-mode) keep a node's configuration before its first console change, compare it with later exports, and put it back. The server alone runs these steps: no model or user sends them.
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `export` | yes | Exactly one command that prints the configuration as text. It must be a command the profile classes [read-only](#verbs). Its output is redacted like any command output and kept in the backend's memory only, never in the run's files. |
+| `export_errors` | no | Up to 32 patterns for the device rejecting the export command, such as `% Invalid input`. Without it, the profile's `errors` are used. They are looked for only in the first 4 lines of the answer (from the echo), not counting asynchronous log messages such as `*Dec  3 10:00:00.001: %LINK-3-UPDOWN: …`: the configuration itself may hold any text, such as a banner line that starts with `% `, and is never checked for errors. |
+| `export_end` | no | A pattern for a line a complete export contains, such as IOS `end`. An export without it was cut short and fails the snapshot (`export_incomplete`). |
+| `max_chars` | no | The longest export kept, from 1024 to `limits.max_output_bytes` (default 200000, or `max_output_bytes` when smaller). A longer export fails the snapshot, and nothing after it runs. |
+| `ignore` | no | Up to 32 patterns for lines left out when two exports are compared, such as timestamps or byte counts. |
+| `checkpoint` | no | Up to 8 steps that copy the running configuration to a file on the device. |
+| `checkpoint_errors` | no | Up to 32 patterns for lines that fail a checkpoint step, on top of the `config` errors. |
+| `restore` | no | Up to 8 steps that replace the running configuration with the checkpoint file. Needs `checkpoint`. |
+| `restore_errors` | no | Up to 32 patterns for lines that fail a restore step, on top of the `config` errors. |
+| `restore_success` | no | A pattern one line of the restore's answers must match, or the restore fails with `restore_unconfirmed`. |
+
+Each `checkpoint` and `restore` step is `{send, expect}`. `send` is literal text, or empty for Enter alone. `{{snapshot}}` is its only placeholder: the file name, which the server generates for each snapshot as `nova-` followed by 12 lowercase hexadecimal digits and `.cfg`, and which nothing else can set. Each flow must name the file somewhere and end at the idle prompt. `expect` is `ready` (the idle prompt), `config` (a configuration-mode prompt, which needs a `config` mode) or a pattern for the line the step leaves the console at, such as a question the next step answers. Such a pattern is checked after the profile's own modes, so a question the profile already knows, such as a `confirm` question, is never taken for it.
+
+### How snapshot runs work
+
+Snapshot, export and restore runs follow the rules of a [configuration run](#how-a-configuration-run-works): the same console checks, sign-in, one run per user, the session check, the device check, paging off and back on, and backing out after a failure.
+
+- A **snapshot** runs the `export` command, then, when the profile has one, the `checkpoint` steps with a new file name. It succeeds only when the export completed within `max_chars` and every checkpoint step ended at its expected prompt without an error. A question that no step expects, such as a request to overwrite an existing file, fails it; backing out answers it no. Names are never reused.
+- **Backing out at a step's own question.** When a run fails or is cancelled while the console sits at a question a step expects, such as IOS `Destination filename [nova-….cfg]?`, backing out sends Enter and no interrupt key: on IOS anything typed there becomes the file name, and `^C` is ignored, so Enter, which finishes the run's own checkpoint file and nothing else, is the only clean way back. A `[confirm]` question that follows is declined with `n`; the run never sends Enter or an interrupt key to it, because IOS ignores the interrupt there and the next Enter would confirm.
+- An **export** runs the `export` command alone, to compare the node with its snapshot later.
+- A **restore** runs the `restore` steps with the snapshot's file name, then the `export` command, so the result shows how far the node now differs from the snapshot. It saves nothing. During a restore the console may show the host name of the snapshot as well as the current one, so a restore that sets the host name back is not taken for another device. A restore that fails in configuration mode backs out through `discard`.
+
+The checkpoint file name is masked as `nova-[redacted]` in the run record and wherever the server redacts console text, including the recordings and run messages the assistant reads.
+
+### Shipped snapshot steps
+
+| Profile | Export | Checkpoint | Restore |
+| --- | --- | --- | --- |
+| `ios` | `show running-config`, which must contain its `end` line, failed only by `% Invalid input`, `% Incomplete command`, `% Ambiguous command`, `% Unknown command` or `% Bad command` at the start of its answer; the `Building configuration…`, `Current configuration…`, `! Last configuration change…`, `! NVRAM config last updated…` and `ntp clock-period` lines are ignored | `copy running-config unix:{{snapshot}}`, which asks `Destination filename [nova-….cfg]?`, then Enter; it prints `… bytes copied`. Any `%` line, such as `%Error opening …`, fails it. | `configure replace unix:{{snapshot}} force`, which asks nothing and must print `Rollback Done`. `Rollback aborted`, `failed to apply`, `Could not open file` (as in `Error: Could not open file unix:… for reading`) and `% Invalid input` fail it. |
+| `vyos` | `show configuration commands`, failed only by `Invalid command`, `Incomplete command` or `Ambiguous command` at the start of its answer | `configure`, `save /config/{{snapshot}}`, `exit`, then `sudo -n chmod 0640 /config/{{snapshot}}` from the operational prompt: `save` writes a file only root may read, and `load` as the console user needs it readable through the configuration group. A `sudo:` or `chmod:` line, `Permission denied` or `No such file` fails it. | `configure`, `load /config/{{snapshot}}`, `commit`, `exit`. `No configuration changes to commit` is a success. `Load failed`, `Commit failed`, a `PermissionError`, `Permission denied`, `No such file` (as in `No such file /config/…` for a missing file) and `does not exist` fail it. |
+
+`show running-config | redirect unix:…` is not used on IOS: the file it writes starts with the `Building configuration…` lines, and `configure replace` then reports the rollback as aborted. A filtered redirect writes no file at all.
+
 ## Redaction
 
 Command output and the console text the assistant reads pass through redaction before anyone sees them, in two passes:
@@ -171,7 +211,7 @@ Command output and the console text the assistant reads pass through redaction b
 1. Every private key block becomes one `[redacted private key]` line, from its `-----BEGIN … PRIVATE KEY-----` line (any key type) or `-----BEGIN OpenVPN Static key V1-----` line through the matching END line. A block without its END line is withheld to the end of the text. An END line whose BEGIN line is missing, for example because it scrolled out of a console tail, withholds every line before it. This pass applies to every profile and needs no pattern.
 2. The profile's `redact` patterns run on each line on its own. Each pattern replaces every match on the line: group 1 is kept, and the rest of the match becomes `[redacted]`. A line longer than 2048 characters is withheld whole.
 
-Where the node's profile is unknown, the server applies the patterns of every shipped profile together, plus built-in patterns for Linux and container consoles: `NAME=value` and `export NAME=value` where a `_`-separated part of the name is a secret word (`DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`, `psk`, `wpa_passphrase`, but not `KEYBOARD`), `/etc/shadow` password hashes, and JSON keys with underscores such as `"pre_shared_key"`.
+Where the node's profile is unknown, and on top of the node's own profile everywhere the assistant reads console text, the server applies the patterns of every shipped profile together, plus built-in patterns: the name of a [snapshot](#snapshots) checkpoint file, and, for Linux and container consoles, `NAME=value` and `export NAME=value` where a `_`-separated part of the name is a secret word (`DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`, `psk`, `wpa_passphrase`, but not `KEYBOARD`), `/etc/shadow` password hashes, and JSON keys with underscores such as `"pre_shared_key"`.
 
 Write patterns that do not depend on where a line starts, so they also catch echoed commands such as `R1(config)#snmp-server community …` and prefixed lines such as the `+` and `-` lines of a configuration diff. The shipped profiles use three forms:
 

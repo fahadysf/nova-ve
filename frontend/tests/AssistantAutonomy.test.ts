@@ -329,7 +329,7 @@ describe('Autonomous timeline', () => {
     ['node_removal', 'Needs your confirmation: removes a node'],
     ['wipe', 'Needs your confirmation: wipes disks'],
     ['other_lab', 'Needs your confirmation: creates a new lab'],
-    ['console_not_in_this_release', 'console configuration is not applied automatically in this release']
+    ['snapshot_failed', 'Needs your confirmation: the configuration snapshot of the node could not be taken']
   ])('says why a plan stayed a card: %s', (reason, text) => {
     renderCard({ ...nodeRemovePlan(), autonomy_reason: reason });
     expect(screen.getByTestId('approval-autonomy-reason')).toHaveTextContent(text);
@@ -367,11 +367,13 @@ describe('Autonomous summary', () => {
     expect(topology.querySelector('b')).toBeNull();
   });
 
-  it('says that no device changes are tracked when nodes is empty, without promising diffs', () => {
+  it('says that no console configuration was changed when nodes is empty, without diffs or restores', () => {
     render(AutonomySummaryPanel, { props: { summary: autonomySummary({ nodes: [] }) } });
     const empty = screen.getByTestId('autonomy-summary-nodes-empty');
-    expect(empty).toHaveTextContent('No device configuration changes are tracked in this release');
+    expect(empty).toHaveTextContent('No console configuration was changed.');
     expect(empty.textContent).not.toMatch(/diff|restore/i);
+    expect(screen.queryByTestId('autonomy-summary-refresh')).toBeNull();
+    expect(screen.queryByTestId('autonomy-restore')).toBeNull();
   });
 
   it('shows a loading state and an unavailable state', () => {
@@ -408,7 +410,7 @@ describe('Autonomous shapes from the server (#563 backend)', () => {
     for (const reason of ['halted', 'budget_exhausted', 'busy', 'plan_stale', 'autonomy_stopped', 'lab_changed']) {
       expect(isAutonomyHaltReason(reason)).toBe(true);
     }
-    for (const reason of ['wipe', 'node_removal', 'other_lab', 'console_not_in_this_release', 'no_request_created']) {
+    for (const reason of ['wipe', 'node_removal', 'other_lab', 'tasks_need_review', 'no_request_created']) {
       expect(isAutonomyHaltReason(reason)).toBe(false);
     }
   });
