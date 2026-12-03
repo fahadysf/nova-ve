@@ -25,6 +25,7 @@ const loadFaults = vi.fn();
 const revealFault = vi.fn();
 const restoreFault = vi.fn();
 const applyAssistantPlan = vi.fn();
+const loadAssistantPlan = vi.fn();
 
 vi.mock('$lib/services/labTasks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('$lib/services/labTasks')>();
@@ -42,7 +43,11 @@ vi.mock('$lib/services/labTasks', async (importOriginal) => {
 
 vi.mock('$lib/services/labAssistant', async (importOriginal) => {
   const actual = await importOriginal<typeof import('$lib/services/labAssistant')>();
-  return { ...actual, applyAssistantPlan: (...args: unknown[]) => applyAssistantPlan(...args) };
+  return {
+    ...actual,
+    applyAssistantPlan: (...args: unknown[]) => applyAssistantPlan(...args),
+    loadAssistantPlan: (...args: unknown[]) => loadAssistantPlan(...args)
+  };
 });
 
 const LAB = 'team/existing.json';
@@ -92,12 +97,15 @@ function tasksData(): TasksData {
 
 const empty: Progress = { lab_id: 'lab-1', tasks: {} };
 
+/** Wait past the moment after which a confirmation counts as a fresh press. */
+const pastConfirmGuard = () => new Promise((resolve) => setTimeout(resolve, 450));
+
 function renderTasks(props: Record<string, unknown> = {}) {
   return render(LabTasks, { props: { labId: LAB, nodes: [{ id: 1, name: 'R1' }], consoleEnabled: true, ...props } });
 }
 
 beforeEach(() => {
-  for (const mock of [loadTasks, loadProgress, checkStep, requestHint, loadFaults, revealFault, restoreFault, applyAssistantPlan]) {
+  for (const mock of [loadTasks, loadProgress, checkStep, requestHint, loadFaults, revealFault, restoreFault, applyAssistantPlan, loadAssistantPlan]) {
     mock.mockReset();
   }
   loadTasks.mockResolvedValue(tasksData());
@@ -293,5 +301,34 @@ describe('the Autonomous summary of a node with an active fault', () => {
       'Hidden: a practice fault is active on this node. Reveal or restore it to see the changes.'
     );
     expect(screen.queryByTestId('autonomy-diff-toggle')).toBeNull();
+  });
+});
+
+describe('a restore that ends without restoring', () => {
+  it.each([
+    ['failed', { status: 'failed', valid: false, result: { status: 'failed', message: 'The restore reported an error.' } },
+     'The restore failed: The restore reported an error.'],
+    ['expired', { status: 'expired', valid: false }, 'The restore request expired'],
+    ['stale', { stale: true, valid: false }, 'The node changed since the restore was prepared']
+  ])('%s: the card goes and Restore can be asked for again', async (_name, change, text) => {
+    const plan = consoleRestorePlan();
+    plan.preview.diff.fault = { fault_id: FAULT_ID, title: TITLE };
+    restoreFault.mockResolvedValue(plan);
+    renderTasks();
+    const entry = await screen.findByTestId('fault');
+    await fireEvent.click(within(entry).getByTestId('fault-restore'));
+    await within(entry).findByTestId('approval-card');
+    expect((within(entry).getByTestId('fault-restore') as HTMLButtonElement).disabled).toBe(true);
+
+    // The approval is refused, and the server's plan has ended: the card hands that plan to the list.
+    applyAssistantPlan.mockRejectedValue(new ApiError('no', { statusCode: 409, reason: 'restore_failed' }));
+    loadAssistantPlan.mockResolvedValue({ ...plan, ...change });
+    await fireEvent.click(within(entry).getByTestId('approval-approve'));
+    await pastConfirmGuard();
+    await fireEvent.click(within(entry).getByTestId('approval-confirm-apply'));
+
+    await waitFor(() => expect(within(entry).queryByTestId('approval-card')).toBeNull());
+    expect(within(entry).getByTestId('fault-error').textContent).toContain(text);
+    expect((within(entry).getByTestId('fault-restore') as HTMLButtonElement).disabled).toBe(false);
   });
 });

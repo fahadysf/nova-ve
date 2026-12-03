@@ -135,9 +135,44 @@
     return Object.entries(plans).find(([, plan]) => plan.id === planId)?.[0] ?? null;
   }
 
+  const ENDED_TEXT: Record<string, string> = {
+    failed: 'The restore failed',
+    expired: 'The restore request expired',
+    discarded: 'The restore request was discarded',
+    superseded: 'The restore request was replaced',
+    stale: 'The node changed since the restore was prepared'
+  };
+
   function planUpdated(plan: AssistantReviewPlan) {
     const id = faultOf(plan.id);
-    if (id && plan.kind === 'console_restore') plans = { ...plans, [id]: plan };
+    if (!id || plan.kind !== 'console_restore') return;
+    const ended = plan.status === 'proposed' && plan.stale ? 'stale' : plan.status;
+    if (ENDED_TEXT[ended]) {
+      // Ended without restoring: the card goes, so Restore can be asked for again; why it ended stays.
+      const message = plan.status === 'failed' && typeof plan.result?.message === 'string' ? `: ${plan.result.message}` : '';
+      endedText[plan.id] = `${ENDED_TEXT[ended]}${message}. You can ask for the restore again.`;
+      // A card still finishing its own approval is removed once that ends.
+      if (!applying[plan.id]) dropPlan(plan.id);
+      return;
+    }
+    plans = { ...plans, [id]: plan };
+  }
+
+  const endedText: Record<string, string> = {};
+
+  function dropPlan(planId: string) {
+    const id = faultOf(planId);
+    const text = endedText[planId];
+    if (!id || !text) return;
+    delete endedText[planId];
+    const { [id]: _ended, ...rest } = plans;
+    plans = rest;
+    errors = { ...errors, [id]: text };
+  }
+
+  function applyEnded(planId: string) {
+    applying = { ...applying, [planId]: false };
+    dropPlan(planId);
   }
 
   async function planApplied() {
@@ -248,7 +283,7 @@
               onUpdate={planUpdated}
               onApplied={planApplied}
               onApplyStart={(planId) => (applying = { ...applying, [planId]: true })}
-              onApplyEnd={(planId) => (applying = { ...applying, [planId]: false })}
+              onApplyEnd={applyEnded}
               note={notes[plans[id].id] ?? { error: '', rechecked: false }}
               onNote={(planId, note) => (notes = { ...notes, [planId]: { ...(notes[planId] ?? { error: '', rechecked: false }), ...note } })}
             />
