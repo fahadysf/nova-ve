@@ -1873,3 +1873,169 @@ async def test_real_engine_stop_during_the_vyos_checkpoint_save_backs_out(real_a
     assert outcome["reason"] == "grant_stopped"
     assert "set interfaces dummy dum77" not in device.submitted
     assert device.mode == "op" and device.terminal_length == 24 and not env.service.busy(ADMIN.username)
+
+
+# -- critic round 3 (#563 part 2) ------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_real_engine_after_a_restore_that_sets_the_host_name_back_the_node_takes_changes_again(real_auto):
+    from app.services.lab_assistant import TURN_SUCCEEDED
+
+    device = CheckpointIol()
+    device.config_lines = ["interface Loopback1"]
+    env, service, conversation, turn_, grant = await real_auto(device)
+    changed = await auto_plan(service, conversation, turn_, ["hostname R9"])
+    assert (await service._autonomy_apply(turn_, changed))["status"] == "applied" and device.hostname == "R9"
+    created = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+    status, _body = await service.apply_plan(ADMIN, created["plan"]["id"], request=None, db=None, confirm=True)
+    assert status == 200 and device.hostname == "Router"
+    assert service._plans[created["plan"]["id"]].binding["final_host"] == "Router"
+
+    # An automatic change goes to the restored device.
+    following = await auto_plan(service, conversation, turn_, ["interface Loopback78"])
+    assert following.binding["expected_host"] == "Router"
+    assert (await service._autonomy_apply(turn_, following))["status"] == "applied"
+    # So does the user's own approval of a Review request.
+    turn_.mode, turn_.status = agent.MODE_REVIEW, TURN_SUCCEEDED
+    approved = await auto_plan(service, conversation, turn_, ["interface Loopback79"])
+    status, body = await service.apply_plan(ADMIN, approved.id, request=None, db=None)
+    assert status == 200, body
+    assert {"interface Loopback78", "interface Loopback79"} <= set(device.config_lines)
+    # And a second restore.
+    again = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+    status, body = await service.apply_plan(ADMIN, again["plan"]["id"], request=None, db=None, confirm=True)
+    assert status == 200 and body["console_restore"]["status"] == "restored", body
+    assert device.config_lines == ["interface Loopback1"]
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_after_a_vyos_restore_that_sets_the_host_name_back(real_auto):
+    from app.services.lab_assistant import TURN_SUCCEEDED
+
+    device = CheckpointVyos()
+    device.committed = ["set interfaces dummy dum1"]
+    env, service, conversation, turn_, grant = await real_auto(device, template="vyos", node_type="qemu")
+    changed = await auto_plan(service, conversation, turn_, ["set system host-name R9"])
+    assert (await service._autonomy_apply(turn_, changed))["status"] == "applied" and device.host == "R9"
+    created = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+    status, _body = await service.apply_plan(ADMIN, created["plan"]["id"], request=None, db=None, confirm=True)
+    assert status == 200 and device.host == "R1"
+
+    following = await auto_plan(service, conversation, turn_, ["set interfaces dummy dum78"])
+    assert (await service._autonomy_apply(turn_, following))["status"] == "applied"
+    turn_.mode, turn_.status = agent.MODE_REVIEW, TURN_SUCCEEDED
+    approved = await auto_plan(service, conversation, turn_, ["set interfaces dummy dum79"])
+    status, body = await service.apply_plan(ADMIN, approved.id, request=None, db=None)
+    assert status == 200, body
+    again = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+    status, body = await service.apply_plan(ADMIN, again["plan"]["id"], request=None, db=None, confirm=True)
+    assert status == 200 and device.committed == ["set interfaces dummy dum1"], body
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_the_device_host_is_the_one_of_the_run_that_ended_last(real_auto):
+    """A restore asked for before a later change, but applied after it, tells the host: by applied time."""
+    from app.services.lab_assistant import TURN_SUCCEEDED
+
+    device = CheckpointIol()
+    env, service, conversation, turn_, grant = await real_auto(device)
+    first = await auto_plan(service, conversation, turn_, ["hostname R9"])
+    assert (await service._autonomy_apply(turn_, first))["status"] == "applied"
+    restore_plan = (await service.create_restore_plan(ADMIN, grant.id, NODE_ID))["plan"]
+    turn_.mode, turn_.status = agent.MODE_REVIEW, TURN_SUCCEEDED
+    later = await auto_plan(service, conversation, turn_, ["hostname R7"])  # made after the restore request
+    assert (await service.apply_plan(ADMIN, later.id, request=None, db=None))[0] == 200 and device.hostname == "R7"
+    # The restore applies last: the device is Router again, though the R7 plan was made later.
+    status, body = await service.apply_plan(ADMIN, restore_plan["id"], request=None, db=None, confirm=True)
+    assert status == 200 and device.hostname == "Router", body
+
+    following = await auto_plan(service, conversation, turn_, ["interface Loopback80"])
+
+    assert following.binding["expected_host"] == "Router"
+    assert (await service.apply_plan(ADMIN, following.id, request=None, db=None))[0] == 200
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_console_access_turned_off_while_a_change_runs_cancels_it(real_auto, monkeypatch):
+    device = CheckpointIol()
+    device.pause["configure terminal"] = 1.0
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["interface Loopback77", "interface Loopback78"])
+
+    async def switch_off():
+        await until(lambda: "configure terminal" in device.submitted, timeout=15)
+        monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", False)
+        # The settings route's hook, as an administrator's save calls it.
+        assert service.end_disabled_grants() == 0
+
+    switching = asyncio.create_task(switch_off())
+    outcome = await service._autonomy_apply(turn_, plan)
+    await switching
+
+    assert "interface Loopback77" not in device.submitted and "interface Loopback78" not in device.submitted
+    assert (outcome["status"], outcome["reason"]) == ("awaiting_approval", "console_disabled"), outcome
+    assert grant.live and (grant.plans_applied, grant.lines_used) == (0, 0)
+    await env.settled()
+    assert device.mode == "privileged" and device.terminal_length == 24
+
+
+@pytest.mark.parametrize("cancel_turn", [False, True])
+@pytest.mark.asyncio
+async def test_real_engine_stop_after_expiry_while_the_change_prepares_types_nothing(real_auto, monkeypatch,
+                                                                                     cancel_turn):
+    import time
+
+    from app.services.lab_assistant import TURN_RUNNING
+
+    device = CheckpointIol()
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["interface Loopback77"])
+
+    async def expire_then_stop():
+        # The session runs out while the configuration run signs in, and the user presses Stop.
+        grant.expires_at = time.time() - 1
+        view = await service.stop_grant(ADMIN, grant.id)
+        assert view["state"] == "expired"
+
+    _Probe(monkeypatch, 2, expire_then_stop)
+    if cancel_turn:
+        turn_.status = TURN_RUNNING
+        turn_.task = asyncio.create_task(service._autonomy_apply(turn_, plan))
+        with pytest.raises(asyncio.CancelledError):
+            await turn_.task
+        await until(lambda: plan.status != "applying" and not plan.lock.locked(), timeout=20)
+    else:
+        outcome = await service._autonomy_apply(turn_, plan)
+        assert (outcome["status"], outcome["reason"]) == ("awaiting_approval", "autonomy_stopped")
+
+    assert "interface Loopback77" not in device.submitted and grant.stop_requested
+    assert plan.status == "proposed" and plan.autonomy_reason == "autonomy_stopped"
+    assert (grant.plans_applied, grant.lines_used) == (0, 0)
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_real_engine_a_banner_line_starting_with_percent_does_not_fail_the_snapshot(real_auto):
+    device = CheckpointIol()
+    # Even a banner line that reads like a rejection: only the first lines of the answer can be one.
+    device.config_lines = ["banner motd ^C", "% Authorized access only %", "% Invalid input is logged %", "^C"]
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["interface Loopback77"])
+
+    outcome = await service._autonomy_apply(turn_, plan)
+
+    assert (outcome["status"], outcome["snapshot"]) == ("applied", "taken"), outcome
+    assert "% Authorized access only %" in grant.snapshots[NODE_ID].export_text
+    await env.settled()
+
+
+def test_export_errors_are_a_snapshot_key_of_their_own(ios, vyos):
+    assert any(re.fullmatch(pattern, "% Invalid input detected at '^' marker.") for pattern in ios.snapshot.export_errors)
+    assert not any(re.fullmatch(pattern, "% Authorized access only %") for pattern in ios.snapshot.export_errors)
+    assert any(re.fullmatch(pattern, "  Invalid command: [show]") for pattern in vyos.snapshot.export_errors)
+    bare = load_profile_text(_with_snapshot("snapshot:\n  export: [show version]\n"), source="vyos.yml")
+    assert bare.snapshot.export_errors == ()

@@ -220,6 +220,10 @@ config:
 # `configure replace ... force` asks nothing and ends with `Rollback Done`.
 snapshot:
   export: [show running-config]
+  # The device rejecting the command, in the first lines of its answer only: a
+  # banner in the configuration may start a line with `% ` too.
+  export_errors:
+    - '^[ \t]*% (Invalid input|Incomplete command|Ambiguous command|Unknown command|Bad command).*$'
   max_chars: 200000
   # Lines that change without a configuration change, dropped before diffing.
   ignore:

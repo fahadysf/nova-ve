@@ -750,6 +750,8 @@ class _ConfigRunner(_CommandRunner):
         self.restore_errors = self.config_errors + tuple(
             re.compile(pattern) for pattern in (snapshot.restore_errors if snapshot else ())
         )
+        # The export's own rejection lines, looked for only at the start of its answer (never in the configuration).
+        self.export_errors = tuple(re.compile(pattern) for pattern in (snapshot.export_errors if snapshot else ()))
         self.restore_success = (
             re.compile(snapshot.restore_success) if snapshot is not None and snapshot.restore_success else None
         )
@@ -816,10 +818,15 @@ class _ConfigRunner(_CommandRunner):
 
     def _error_line(self, response: str, phase: str) -> str | None:
         patterns = {
-            "paging_off": self.profile_errors, "session_check": self.profile_errors, "export": self.profile_errors,
+            "paging_off": self.profile_errors, "session_check": self.profile_errors, "export": self.export_errors,
             "checkpoint": self.checkpoint_errors, "restore": self.restore_errors,
         }.get(phase, self.config_errors)
-        for line in response.split("\n"):
+        lines = response.split("\n")
+        if phase == "export":
+            # The configuration printed may hold anything (a banner line `% Authorized access only %`): only the
+            # first lines can tell that the device rejected the command.
+            lines = lines[: console_profiles.EXPORT_ERROR_LINES]
+        for line in lines:
             if len(line) <= MAX_LINE_FOR_PATTERN and any(pattern.fullmatch(line) for pattern in patterns):
                 return line
         return None

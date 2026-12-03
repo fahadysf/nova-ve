@@ -167,6 +167,9 @@ class AutonomyGrant:
     snapshots: dict[int, NodeSnapshot] = field(default_factory=dict)
     # The console run working for the grant right now, ``(lab_file, lab_id, run_id)``: Stop cancels it.
     active_run: tuple[str, str, str] | None = None
+    # The user pressed Stop, whatever state the grant was in then (an expired grant included): every automatic
+    # write still in flight under it is held.
+    stop_requested: bool = False
 
     @property
     def live(self) -> bool:

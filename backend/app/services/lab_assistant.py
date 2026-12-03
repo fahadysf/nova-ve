@@ -365,6 +365,8 @@ class Plan:
     budget_reserved: bool = False
     # The console configuration lines reserved with it (#563), given back with it.
     lines_reserved: int = 0
+    # When a console run of the plan ended on the device (#563): the latest one tells which host the node shows.
+    applied_at: float | None = None
     autonomy_reason: str | None = None
     attaches_external: list = field(default_factory=list)
 
@@ -3224,13 +3226,14 @@ class LabAssistantService:
         identity = list(_node_identity(node))
         earlier = [
             plan for plan in self._plans.values()
-            if plan.kind == KIND_CONSOLE_CONFIG and plan.status in (PLAN_APPLIED, PLAN_FAILED)
+            if plan.kind in (KIND_CONSOLE_CONFIG, KIND_CONSOLE_RESTORE) and plan.status in (PLAN_APPLIED, PLAN_FAILED)
             and plan.user == user.username
             and plan.lab_id == str(data.get("id") or "")
             and plan.nodes and list(plan.nodes[0]["identity"]) == identity and (plan.binding or {}).get("final_host")
         ]
         if earlier:
-            last = max(earlier, key=lambda plan: plan.created_at)
+            # The run that ended last on the device, whatever the order the plans were made in.
+            last = max(earlier, key=lambda plan: plan.applied_at or plan.created_at)
             return {"prompt": (last.result or {}).get("prompt"), "host": last.binding["final_host"], "nested": False,
                     "source": "the last configuration run"}
         return {"prompt": None, "host": None, "nested": False, "source": None}
@@ -3369,6 +3372,7 @@ class LabAssistantService:
         plan.binding = {**(plan.binding or {}),
                         "final_host": hosts[-1] if hosts else (lcc._prompt_host(shown.prompt) if shown.prompt
                                                                else expected_host)}
+        plan.applied_at = _now()
         if shown.status == "applied":
             plan.status, plan.errors = PLAN_APPLIED, []
             plan.result_status, plan.result = 200, view
@@ -3572,6 +3576,13 @@ class LabAssistantService:
             "via": result.via, "prompt": result.prompt, "discarded": result.discarded, "saved": False,
             "remaining_diff": remaining,
         }
+        # The host the node shows from now on, for the next request's device check: a restore puts the snapshot's
+        # host name back; a failed one leaves the one it started at.
+        start_host = lcc._prompt_host(result.prompt) if result.prompt else None
+        final_host = (snapshot.host if result.status == lcc.RESTORE_DONE else start_host) or start_host
+        if final_host:
+            plan.binding = {**(plan.binding or {}), "final_host": final_host}
+            plan.applied_at = _now()
         if result.status == lcc.RESTORE_DONE:
             plan.status, plan.errors = PLAN_APPLIED, []
             plan.result_status, plan.result = 200, view
@@ -4584,8 +4595,15 @@ class LabAssistantService:
         """End every live grant at once when the assistant, its tools or Autonomous mode was turned off.
 
         Called when the settings change: like Stop, nothing more is dispatched or
-        written under those grants. Returns how many ended.
+        written under those grants. Returns how many ended. Console access turned
+        off cancels the console run of every live grant, which goes on.
         """
+        if not self._console_switched_on():
+            # Console access turned off: the console run working for a session stops before its next step (no
+            # more lines are typed; on VyOS the uncommitted ones are discarded). The sessions go on.
+            for grant in self._grants.values():
+                if grant.live:
+                    self._cancel_grant_run(grant)
         if self._autonomy_switched_on():
             return 0
         ended = [grant for grant in self._grants.values() if grant.live]
@@ -4617,7 +4635,10 @@ class LabAssistantService:
     def _grant_held(self, grant: autonomy.AutonomyGrant) -> bool:
         """Whether a console run for the grant must not type now: it was stopped, or a switch (the assistant, its
         tools, Autonomous mode, or console access) was turned off."""
-        return grant.state == autonomy.GRANT_STOPPED or self._autonomy_off(grant) or not self._console_switched_on()
+        return (
+            grant.state == autonomy.GRANT_STOPPED or grant.stop_requested or self._autonomy_off(grant)
+            or not self._console_switched_on()
+        )
 
     def _console_hold(self, grant: autonomy.AutonomyGrant) -> str | None:
         """``console_disabled`` when console configuration may no longer be typed for the grant now."""
@@ -4693,7 +4714,7 @@ class LabAssistantService:
         """Why an autonomous turn may dispatch no more calls: its grant was stopped (or is gone), or an
         administrator turned the assistant, its tools or Autonomous mode off."""
         grant = self._grants.get(turn.grant_id) if turn.grant_id else None
-        if grant is None or grant.state == autonomy.GRANT_STOPPED:
+        if grant is None or grant.state == autonomy.GRANT_STOPPED or grant.stop_requested:
             return "autonomy_stopped", "Autonomous mode was stopped: nothing more is done in this answer."
         if self._autonomy_off(grant):
             return "autonomy_disabled", "An administrator turned Autonomous mode off: nothing more is done in this answer."
@@ -4712,7 +4733,7 @@ class LabAssistantService:
         if plan.actor != "autonomy":
             return None
         grant = self._grants.get(plan.grant_id or "")
-        if grant is None or grant.state == autonomy.GRANT_STOPPED:
+        if grant is None or grant.state == autonomy.GRANT_STOPPED or grant.stop_requested:
             return "autonomy_stopped"
         if self._autonomy_off(grant):
             return "autonomy_disabled"
@@ -4834,6 +4855,9 @@ class LabAssistantService:
     async def stop_grant(self, user: UserRead, grant_id: str) -> dict:
         """Stop: the grant ends first, with no await before the running turn is cancelled. Safe to repeat."""
         grant = self._user_grant(user, grant_id)
+        # Recorded whatever the grant's state: a write still being prepared under a grant that expired meanwhile is
+        # held by it too.
+        grant.stop_requested = True
         self._end_grant(grant, autonomy.GRANT_STOPPED, "stopped")
         # A console run working for the grant stops before its next step; uncommitted changes are discarded.
         self._cancel_grant_run(grant)
@@ -4850,7 +4874,7 @@ class LabAssistantService:
         if grant is None:
             return "grant_missing"
         self._expire(grant)
-        if grant.state == autonomy.GRANT_STOPPED:
+        if grant.state == autonomy.GRANT_STOPPED or grant.stop_requested:
             return "grant_stopped"
         if grant.state == autonomy.GRANT_EXPIRED:
             return "grant_expired"
@@ -5287,7 +5311,10 @@ class LabAssistantService:
         :data:`autonomy.WRAP_UP_MAX_NODES`, within :data:`autonomy.WRAP_UP_SECONDS`), then announce the summary
         with ``autonomy_summary``: ids, counts and whether a diff is ready — never the diff. Not after Stop."""
         grant = self._grants.get(turn.grant_id) if turn.grant_id else None
-        if grant is None or grant.user != turn.user or grant.state in (autonomy.GRANT_STOPPED, autonomy.GRANT_REVOKED):
+        if (
+            grant is None or grant.user != turn.user or grant.stop_requested
+            or grant.state in (autonomy.GRANT_STOPPED, autonomy.GRANT_REVOKED)
+        ):
             # Stopped, or revoked (switched off, the role or the account changed): nothing more runs for it.
             return
         written: list[int] = []
@@ -5305,7 +5332,7 @@ class LabAssistantService:
         written = written[: autonomy.WRAP_UP_MAX_NODES]
         if written:
             await self._export_nodes(grant, turn.principal, written, autonomy.WRAP_UP_SECONDS)
-        if grant.state in (autonomy.GRANT_STOPPED, autonomy.GRANT_REVOKED):
+        if grant.stop_requested or grant.state in (autonomy.GRANT_STOPPED, autonomy.GRANT_REVOKED):
             return
         self._emit(turn, "autonomy_summary", {
             "grant_id": grant.id,

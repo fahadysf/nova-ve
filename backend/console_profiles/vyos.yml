@@ -182,6 +182,9 @@ config:
 # "No configuration changes to commit" is a success.
 snapshot:
   export: [show configuration commands]
+  # The device rejecting the command, in the first lines of its answer only.
+  export_errors:
+    - '^[ \t]*(Invalid|Incomplete|Ambiguous) command.*$'
   max_chars: 200000
   checkpoint:
     - {send: configure, expect: config}

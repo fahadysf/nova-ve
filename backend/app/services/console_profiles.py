@@ -155,8 +155,13 @@ _MAX_DEFINITION_STEPS = 64
 _LIMIT_KEYS = ("step_timeout", "run_timeout", "max_output_bytes", "per_command_chars")
 #: Keys of the ``snapshot`` section (#563).
 _SNAPSHOT_KEYS = (
-    "export", "max_chars", "ignore", "checkpoint", "checkpoint_errors", "restore", "restore_errors", "restore_success",
+    "export", "export_errors", "max_chars", "ignore", "checkpoint", "checkpoint_errors", "restore", "restore_errors",
+    "restore_success",
 )
+#: Export errors are looked for only in this many lines of the answer, counted from its first line (the echo):
+#: a command the device rejects says so right there, while the configuration itself may hold any text, such as a
+#: banner line starting with ``% ``.
+EXPORT_ERROR_LINES = 4
 #: The one placeholder snapshot flows may use: the device file name the server generated.
 SNAPSHOT_PLACEHOLDER = "{{snapshot}}"
 #: Every checkpoint file name the server generates, and the only names a flow is ever rendered with.
@@ -311,7 +316,9 @@ class SnapshotRules:
 
     ``export`` is one read-only command whose redacted output is the
     configuration as text; an output longer than ``max_chars`` fails the
-    snapshot. ``ignore`` patterns drop lines (timestamps, byte counts) before
+    snapshot, and so does a line matching ``export_errors`` among the first
+    :data:`EXPORT_ERROR_LINES` lines of the answer (the device rejecting the
+    command); nothing else of the configuration is checked for errors. ``ignore`` patterns drop lines (timestamps, byte counts) before
     two exports are compared. ``checkpoint`` (optional) copies the running
     configuration to a file on the device; a line of its answer matching
     ``checkpoint_errors`` (or the ``config`` errors) fails it. ``restore``
@@ -324,6 +331,7 @@ class SnapshotRules:
     export: str
     max_chars: int
     ignore: tuple[str, ...] = ()
+    export_errors: tuple[str, ...] = ()
     checkpoint: tuple[SnapshotStep, ...] = ()
     checkpoint_errors: tuple[str, ...] = ()
     restore: tuple[SnapshotStep, ...] = ()
@@ -550,6 +558,7 @@ def _parse_snapshot(body: object, modes: Mapping[str, str], limits: ProfileLimit
         export=export,
         max_chars=max_chars,
         ignore=_patterns(body.get("ignore") or [], "snapshot.ignore", low=0, high=32),
+        export_errors=_patterns(body.get("export_errors") or [], "snapshot.export_errors", low=0, high=32),
         checkpoint=checkpoint,
         checkpoint_errors=_patterns(body.get("checkpoint_errors") or [], "snapshot.checkpoint_errors", low=0, high=32),
         restore=restore,
@@ -725,7 +734,7 @@ def _profile_from_mapping(document: object, source: str) -> ConsoleProfile:
         }
     if snapshot is not None:
         canonical["snapshot"] = {
-            **vars(snapshot), "ignore": list(snapshot.ignore),
+            **vars(snapshot), "ignore": list(snapshot.ignore), "export_errors": list(snapshot.export_errors),
             "checkpoint": [vars(step) for step in snapshot.checkpoint],
             "restore": [vars(step) for step in snapshot.restore],
             "checkpoint_errors": list(snapshot.checkpoint_errors), "restore_errors": list(snapshot.restore_errors),
