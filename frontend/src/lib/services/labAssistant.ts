@@ -1085,6 +1085,11 @@ export function upsertStep(steps: AssistantStep[], step: AssistantStep): Assista
   return steps.map((entry, position) => (position === index ? step : entry));
 }
 
+function isSnippetDraft(value: unknown): value is AssistantSnippetDraft {
+  const draft = value as Partial<AssistantSnippetDraft> | null | undefined;
+  return !!draft && typeof draft.yaml === 'string' && typeof draft.id === 'string' && typeof draft.name === 'string';
+}
+
 /** A ``step`` event's payload, or null when it is not shaped like one. */
 export function stepFromEvent(data: unknown): AssistantStep | null {
   const step = (data as { step?: Partial<AssistantStep> } | null)?.step;
@@ -1110,7 +1115,8 @@ export function stepFromEvent(data: unknown): AssistantStep | null {
     ...(typeof step.plan_id === 'string' && step.plan_id
       ? { plan_id: step.plan_id, plan_kind: (step.plan_kind as AssistantPlanKind | undefined) ?? null }
       : {}),
-    ...(step.applied_by === 'autonomy' ? { applied_by: 'autonomy' as const } : {})
+    ...(step.applied_by === 'autonomy' ? { applied_by: 'autonomy' as const } : {}),
+    ...(isSnippetDraft(step.draft) ? { draft: { yaml: step.draft.yaml, id: step.draft.id, name: step.draft.name } } : {})
   };
 }
 

@@ -154,6 +154,8 @@
   let appliedRequestId = 0;
   // Set once a request with an attachment was sent: the follow-up actions it offers under the answer.
   let askedAbout = false;
+  // A follow-up action was just sent: the other one stays available on its answer.
+  let keepFollowUps = false;
   let sending = false;
   let cancelling = false;
   let error = '';
@@ -685,7 +687,9 @@
     draft = text;
     attachment = null;
     await tick();
-    void send();
+    keepFollowUps = true;
+    await send();
+    keepFollowUps = false;
   }
 
   /** A hint asked for from the task panel: the server reads the step, the conversation shows the answer. */
@@ -727,7 +731,7 @@
       if (destroyed) return;
       if (!extra) {
         draft = '';
-        askedAbout = !!attachment;
+        askedAbout = !!attachment || keepFollowUps;
         attachment = null;
       }
       if (!conversation) {

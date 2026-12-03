@@ -23,6 +23,7 @@ import {
   askOutputBlockedReason,
   summarizeBlockedReason,
   attachmentContext,
+  stepFromEvent,
   type AssistantEventHandlers,
   type AssistantRequest
 } from '$lib/services/labAssistant';
@@ -208,6 +209,18 @@ describe('after an answer about an attachment', () => {
     expect(screen.queryByTestId('assistant-draft-tasks')).toBeNull();
   });
 
+  it('keeps the other draft button after one is used', async () => {
+    await answered();
+    await fireEvent.click(await screen.findByTestId('assistant-draft-snippet'));
+    await waitFor(() => expect(startAssistantTurn).toHaveBeenCalledTimes(2));
+    await act(async () =>
+      stream?.onEvent({ id: 3, event: 'message', data: { message: { id: 'm2', role: 'assistant', text: 'A draft.', at: null } } })
+    );
+    await act(async () => stream?.onEvent({ id: 4, event: 'done', data: { status: 'succeeded' } }));
+    expect(await screen.findByTestId('assistant-draft-tasks')).toBeTruthy();
+    expect(screen.getByTestId('assistant-draft-snippet')).toBeTruthy();
+  });
+
   it('does not offer them after a plain question', async () => {
     await open(null);
     await fireEvent.input(screen.getByTestId('assistant-input'), { target: { value: 'Hello' } });
@@ -218,6 +231,31 @@ describe('after an answer about an attachment', () => {
     );
     await act(async () => stream?.onEvent({ id: 2, event: 'done', data: { status: 'succeeded' } }));
     expect(screen.queryByTestId('assistant-follow-ups')).toBeNull();
+  });
+});
+
+describe('a snippet draft on a live answer', () => {
+  const draft = { yaml: 'version: 1\nid: show-clock\nname: Show clock\n', id: 'show-clock', name: 'Show clock' };
+
+  it('keeps the draft when a step event is read', () => {
+    const step = stepFromEvent({ step: { id: 's1', tool: 'draft_snippet', label: 'Draft a console snippet', status: 'ok', summary: 'Draft is valid', draft } });
+    expect(step?.draft).toEqual(draft);
+    expect(stepFromEvent({ step: { id: 's1', label: 'x', status: 'ok', draft: { yaml: 1 } } })?.draft).toBeUndefined();
+  });
+
+  it('shows the card as the step arrives, without a reload', async () => {
+    await open(null);
+    await fireEvent.input(screen.getByTestId('assistant-input'), { target: { value: 'Make a snippet' } });
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(stream).not.toBeNull());
+    await act(async () =>
+      stream?.onEvent({
+        id: 1,
+        event: 'step',
+        data: { step: { id: 's1', tool: 'draft_snippet', label: 'Draft a console snippet', status: 'ok', summary: 'Draft is valid', draft } }
+      })
+    );
+    expect((await screen.findByTestId('snippet-draft-yaml')).textContent).toBe(draft.yaml);
   });
 });
 
