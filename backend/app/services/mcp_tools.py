@@ -614,6 +614,7 @@ async def _catalog(request, principal, credential, args):
     entries = [
         {
             **_subset(t, "key type name"),
+            "console_profile": t.get("console_profile"),
             "images": [i["image"] for i in t["images"][:50]],
             "image_count": len(t["images"]),
         }

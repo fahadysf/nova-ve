@@ -1875,6 +1875,34 @@ async def test_every_prompt_names_the_marker_and_says_only_the_text_after_it_is_
     assert "Only the text after the first such line is the user's message and request." in model.SYSTEM_PROMPT
 
 
+@pytest.mark.parametrize("mode", [agent.MODE_OBSERVE, agent.MODE_REVIEW, agent.MODE_AUTONOMOUS])
+@pytest.mark.parametrize("console", [False, True])
+async def test_every_prompt_names_the_loaded_console_profiles_and_the_console_state(mode, console):
+    from app.services import console_profiles
+
+    prompt = agent._system_prompt(console, mode, console_config=console)
+    profiles = console_profiles.load_profiles()
+    assert profiles
+    names = ", ".join(f"{profile.name} ({profile.id})" for profile in profiles.values())
+    assert f"- Console profiles: nova-ve can drive the consoles of templates whose catalog entry names one of these profiles: {names}." in prompt
+    assert "Other devices have no console profile: you cannot run commands on them." in prompt
+    assert "Console commands also need an administrator to turn console access on." in prompt
+    assert ("Console access is on this turn." in prompt) is console
+    assert ("Console access is off this turn, so you cannot run console commands now." in prompt) is (not console)
+
+
+async def test_the_prompt_omits_the_console_profiles_line_when_they_cannot_be_loaded(monkeypatch):
+    from app.services import console_profiles
+
+    def broken(*_args, **_kwargs):
+        raise console_profiles.ConsoleProfileError("broken")
+
+    monkeypatch.setattr(console_profiles, "load_profiles", broken)
+    prompt = agent._system_prompt(True, agent.MODE_REVIEW, console_config=True)
+    assert "Console profiles:" not in prompt
+    assert "User messages:" in prompt
+
+
 async def test_the_count_of_waiting_requests_ignores_plans_that_expire_during_the_turn(client, review_service):
     service = review_service
     first, _events, _result = await request_plan(client, service, "update_node", node_id=1, changes={"ram": 2048})

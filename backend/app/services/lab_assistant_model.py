@@ -412,6 +412,7 @@ def catalog_summary(snapshot: dict, *, scale: float = 1.0) -> list[dict]:
             },
             "images": [clip(image, 80) for image in images[:image_limit]],
             "image_count": len(images),
+            **({"console_profile": template["console_profile"]} if template.get("console_profile") else {}),
         })
         if len(entries) >= template_limit:
             break
