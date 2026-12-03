@@ -368,7 +368,8 @@ def _console_profiles_line(console: bool) -> str:
     state = (
         "Console access is on this turn."
         if console
-        else "Console access is off this turn, so you cannot run console commands now."
+        else "Console tools are not offered this turn (console access is off, no lab is open, or your account has no "
+        "HTML5 console access), so you cannot run console commands now."
     )
     return (
         "- Console profiles: nova-ve can drive the consoles of templates whose catalog entry names one of these "
@@ -397,8 +398,6 @@ def _system_prompt(console: bool, mode: str = MODE_OBSERVE, console_config: bool
         .replace("{console_rules}", _console_profiles_line(console) + rules)
     )
 
-
-AGENT_SYSTEM_PROMPT = _system_prompt(False)
 
 
 # ---------------------------------------------------------------------------

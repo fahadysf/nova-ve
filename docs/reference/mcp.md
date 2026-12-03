@@ -71,7 +71,7 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | `whoami`, `host_capacity` | See authorization and quotas, or administrator-only controller capacity. |
 | `list_labs`, `get_lab` | Discover visible lab paths and read their topology. |
 | `get_node` | Read one node's settings, observed state, resource use and what each interface connects to. Needs `labs:read`. |
-| `list_templates`, `list_network_types`, `get_node_interfaces` | Discover usable appliances and network types and inspect specific interface indexes. Each `list_templates` entry has a `console_profile` field: the id of the [console profile](console-profiles.md) the template names, or `null` when nova-ve cannot drive its console. Paired entries do not carry it. |
+| `list_templates`, `list_network_types`, `get_node_interfaces` | Discover usable appliances and network types and inspect specific interface indexes. Each `list_templates` entry has a `console_profile` field: the id of the [console profile](console-profiles.md) the template names, or `null` when the template names none. Paired entries do not carry it. |
 | `api_get` | Read an allowed nova-ve `GET` endpoint as the caller, as JSON with secret-looking fields blanked. Needs `labs:read`. See [Read other endpoints](#read-other-endpoints-with-api_get). |
 | `get_lab_events` | Read bounded event cursors. On an event gap, retrieve a fresh snapshot. |
 | `validate_lab_build`, `build_lab` | Validate and create a complete lab through the same operation as `POST /api/labs/build`. |

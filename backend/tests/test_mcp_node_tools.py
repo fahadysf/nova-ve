@@ -413,7 +413,6 @@ async def test_remove_node_with_a_token_needs_a_signed_in_session(client, lab_ro
     assert (lab_root / LAB).read_bytes() == before and trail.audit == []
 
 
-@pytest.mark.asyncio
 async def test_list_templates_entries_carry_the_console_profile_and_paired_entries_do_not(monkeypatch):
     snapshot = {
         "templates": [
@@ -437,7 +436,7 @@ async def test_list_templates_entries_carry_the_console_profile_and_paired_entri
     assert by_key["pair"] == {"key": "pair", "name": "Pair", "type": "paired"}
 
 
-def test_the_node_catalog_snapshot_carries_each_templates_console_profile():
+async def test_the_node_catalog_snapshot_carries_each_templates_console_profile():
     from app.services.template_service import TemplateService
 
     templates = {t["key"]: t for t in TemplateService().build_node_catalog()["templates"]}

@@ -35,7 +35,7 @@ A proposal appears as text and on the canvas. Revise it in the conversation, dis
 
 Ask for something it cannot do and it says so and points you to the canvas, the node menu or the console.
 
-The assistant knows which device types have a [console profile](../reference/console-profiles.md), from the node catalog and the profiles the server has loaded. Ask which consoles it can work with and it names those profiles only, and says whether console access is on.
+The assistant knows which device types have a [console profile](../reference/console-profiles.md), from the node catalog and the profiles the server has loaded. Ask which consoles it can work with and it names those profiles only, and says whether it can run console commands now.
 
 ## Review mode
 

@@ -1888,7 +1888,21 @@ async def test_every_prompt_names_the_loaded_console_profiles_and_the_console_st
     assert "Other devices have no console profile: you cannot run commands on them." in prompt
     assert "Console commands also need an administrator to turn console access on." in prompt
     assert ("Console access is on this turn." in prompt) is console
-    assert ("Console access is off this turn, so you cannot run console commands now." in prompt) is (not console)
+    off = "Console tools are not offered this turn (console access is off, no lab is open, or your account has no HTML5 console access), so you cannot run console commands now."
+    assert (off in prompt) is (not console)
+
+
+async def test_the_turn_prompt_does_not_claim_console_access_is_off_when_only_the_lab_is_missing():
+    settings = SimpleNamespace(LAB_ASSISTANT_CONSOLE_ENABLED=True)
+    console = agent.console_available(settings, None, SimpleNamespace(html5=True))
+    assert console is False
+    messages = agent.build_agent_messages(
+        lab=None, open_lab_path=None, catalog=[], proposal=None, rejected=None, history=[], request="hi",
+        console=console,
+    )
+    system = messages[0]["content"]
+    assert "Console tools are not offered this turn" in system
+    assert "Console access is off" not in system
 
 
 async def test_the_prompt_omits_the_console_profiles_line_when_they_cannot_be_loaded(monkeypatch):
