@@ -186,6 +186,26 @@ version: 1
     assert parse(steps=[{"command": "terminal length 0"}]).revision != first.revision
 
 
+def test_echo_requirement_defaults_off_and_strict_changes_revision():
+    default = parse()
+    explicit_optional = parse(require_echo=False)
+    strict = parse(require_echo=True)
+
+    assert not default.require_echo
+    assert not explicit_optional.require_echo
+    assert "require_echo" not in default.canonical()
+    assert explicit_optional.revision == default.revision
+    assert strict.require_echo
+    assert strict.canonical()["require_echo"] is True
+    assert strict.revision != default.revision
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false", "true", [], {}])
+def test_require_echo_rejects_non_boolean_values(value):
+    with pytest.raises(sd.SnippetDefinitionError, match="require_echo must be a boolean"):
+        parse(require_echo=value)
+
+
 def test_summary_and_capture_file_name():
     summary = parse().summary()
     assert summary == {

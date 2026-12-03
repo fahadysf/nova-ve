@@ -150,7 +150,7 @@ class FakeIos:
     """An IOS-XE console: echoes each character, answers each command line."""
 
     def __init__(self, *, lines=None, pause_after=None, pause_inside=None, page_after=None, silent=False,
-                 split_prompt=False, trailing=None, echo_wrap=None, split_crlf=False):
+                 split_prompt=False, trailing=None, echo_wrap=None, split_crlf=False, echo_input=True):
         self.lines = CONFIG if lines is None else list(lines)
         self.pause_after = pause_after or {}     # line index -> seconds to pause after it
         self.pause_inside = pause_inside or {}   # line index -> seconds between the text and its CRLF
@@ -158,6 +158,7 @@ class FakeIos:
         self.silent = silent
         self.split_prompt = split_prompt
         self.trailing = trailing or []           # async messages printed after each prompt
+        self.echo_input = echo_input
         self.echo_wrap = echo_wrap               # terminal width that wraps the echoed command
         self.split_crlf = split_crlf             # send CR and LF of each line in separate writes
         self.answer = self._answer
@@ -211,11 +212,12 @@ class FakeIos:
                         await send("\r\n" + self.prompt_text())
                     elif char >= " ":
                         self.typed += char
-                        await send(char)
-                        self.column += 1
-                        if self.echo_wrap and self.column >= self.echo_wrap:
-                            self.column = 0
-                            await send("\r\n")
+                        if self.echo_input:
+                            await send(char)
+                            self.column += 1
+                            if self.echo_wrap and self.column >= self.echo_wrap:
+                                self.column = 0
+                                await send("\r\n")
         except (ConnectionError, BrokenPipeError):
             pass  # the relay went away (teardown) while an answer was pending
         finally:
@@ -745,6 +747,167 @@ async def test_verified_profile_leaves_config_mode_first(harness):
         "", "configure terminal", "end", "terminal length 0", "show running-config", "terminal length 24",
     ]
     assert harness.artifact(record) == EXPECTED_CONFIG
+
+
+PANOS_PROMPT = "operator@firewall> "
+PANOS_COMMAND = "show routing route"
+PANOS_CAPTURE = r"""
+version: 1
+id: firewall-routes
+name: Firewall routes
+console: primary
+prompt: '^[a-z]+@[a-z]+>[ \t]*$'
+errors: ['^Invalid syntax\.$']
+pager: '^--More--[ \t]*$'
+limits:
+  step_timeout: 1
+  settle_seconds: 0.1
+steps:
+  - command: show routing route
+    capture: routes
+    ends_with: '^end of table$'
+"""
+
+
+class FakePanOs(FakeIos):
+    """A CLI that sends full terminal redraws or answers without input echo."""
+
+    def __init__(self, response):
+        super().__init__(echo_input=False)
+        self.response = response
+
+    def prompt_text(self):
+        return PANOS_PROMPT
+
+    async def _answer(self, line, send):
+        self.commands.append(line)
+        if line:
+            await self.response(send)
+        else:
+            await self.prompt(send)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("echo", "require_echo", "status"),
+    [
+        ("", False, "succeeded"),
+        ("", True, "failed"),
+        ("show routing route\r\n", False, "succeeded"),
+        ("\x1b[2Koperator@firewall> show routing ro\r\nute\r\n", False, "succeeded"),
+        ("\x1b[2Koperator@firewall> show routing ro\r\nute\r\n", True, "succeeded"),
+        (PANOS_PROMPT + PANOS_PROMPT + "show routing ro\r\nute\r\n", True, "succeeded"),
+    ],
+)
+async def test_capture_handles_pan_os_echo_variants(lab_file, monkeypatch, echo, require_echo, status):
+    table = "Routes\nshow routing route\nend of table\n"
+
+    async def answer(send):
+        await send(echo + table.replace("\n", "\r\n") + PANOS_PROMPT)
+
+    yaml = PANOS_CAPTURE + ("require_echo: true\n" if require_echo else "")
+    node = FakePanOs(answer)
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(yaml)), node)
+    try:
+        await harness.browser.type("\r")
+        await harness.browser.read_until(PANOS_PROMPT)
+        await asyncio.sleep(SETTLE + 0.05)
+        record = await harness.run("firewall-routes")
+        assert node.commands == ["", PANOS_COMMAND]
+        assert record["status"] == status, record
+        if status == "succeeded":
+            assert harness.artifact(record, "routes") == table
+        else:
+            assert record["reason"] == "echo_missing"
+            assert not record["artifacts"]
+    finally:
+        await teardown(harness)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ("", "prompt_timeout"),
+        ("Routes\r\nwrong@firewall> ", "prompt_timeout"),
+        ("Routes\r\n" + PANOS_PROMPT, "incomplete_capture"),
+        ("Invalid syntax.\r\n" + PANOS_PROMPT, "command_error"),
+        ("Routes\r\n--More-- ", "unexpected_paging"),
+        ("Routes\r\nend of table\r\n" + PANOS_PROMPT, None),
+    ],
+)
+async def test_capture_waits_past_prompt_redraw_and_preserves_checks(lab_file, monkeypatch, answer, reason):
+    async def respond(send):
+        await send("\x1b[2K" + PANOS_PROMPT)
+        # An unchanged prompt can sit on screen well past the quiet window
+        # while the device is still preparing the actual response.
+        await asyncio.sleep(SETTLE * 2)
+        if answer:
+            await send("\r\n" + answer)
+
+    node = FakePanOs(respond)
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(PANOS_CAPTURE)), node)
+    try:
+        await harness.browser.type("\r")
+        await harness.browser.read_until(PANOS_PROMPT)
+        await asyncio.sleep(SETTLE + 0.05)
+        record = await harness.run("firewall-routes")
+        assert record["reason"] == reason, record
+        if reason is None:
+            assert record["status"] == "succeeded"
+            assert harness.artifact(record, "routes") == "Routes\nend of table\n"
+        else:
+            assert record["status"] == "failed"
+            assert not record["artifacts"]
+    finally:
+        await teardown(harness)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redraw",
+    [
+        "\x1b[2Koperator@firewall> show routing rout\r\n",
+        "show routing route\r\noperator@firewall> \r\n",
+        "show routing route\r\n\x1b[2Kshow routing route\r\n",
+        "operator@firewall> \x1b[2Koperator@firewall> \r\n",
+    ],
+)
+@pytest.mark.parametrize("has_output", [False, True])
+async def test_echo_and_redraws_are_not_captured_as_output(lab_file, monkeypatch, redraw, has_output):
+    async def respond(send):
+        await send(redraw + PANOS_PROMPT)
+        await asyncio.sleep(SETTLE * 2)
+        if has_output:
+            # Preserve a matching prompt line in the middle of the table and
+            # remove redisplays before its first line and after its last line.
+            await send("\r\nRoutes\r\noperator@firewall> \r\nend of table\r\n" + PANOS_PROMPT)
+            await send("\r\n" + PANOS_PROMPT)
+
+    yaml = PANOS_CAPTURE.replace("    ends_with: '^end of table$'\n", "")
+    node = FakePanOs(respond)
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(yaml)), node)
+    try:
+        await harness.browser.type("\r")
+        await harness.browser.read_until(PANOS_PROMPT)
+        await asyncio.sleep(SETTLE + 0.05)
+        record = await harness.run("firewall-routes")
+        if has_output:
+            assert record["status"] == "succeeded", record
+            assert harness.artifact(record, "routes") == "Routes\noperator@firewall> \nend of table\n"
+        else:
+            assert record["reason"] == "prompt_timeout", record
+            assert not record["artifacts"]
+    finally:
+        await teardown(harness)
+
+
+def test_headless_capture_still_requires_an_echo():
+    run = SimpleNamespace(record={"headless": True})
+    step = definition(PANOS_CAPTURE).steps[0]
+    with pytest.raises(cs.RunFailure) as failure:
+        cs.SnippetRunService()._capture(run, step, "Routes\nend of table\n")
+    assert failure.value.reason == "echo_missing"
 
 
 @pytest.mark.asyncio

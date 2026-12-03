@@ -352,6 +352,8 @@ def _definition_document(definition: SnippetDefinition) -> dict[str, Any]:
     document["errors"] = list(definition.errors)
     if definition.pager is not None:
         document["pager"] = definition.pager
+    if definition.require_echo:
+        document["require_echo"] = True
     document["limits"] = definition.limits.as_json()
     document["steps"] = [
         {
