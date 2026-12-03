@@ -489,11 +489,15 @@ export interface AssistantConsoleConfigPreview {
   summary: string;
   destructive: boolean;
   changes_device: boolean;
+  /** A practice fault (#564): the card names the exercise and keeps the lines behind a toggle. */
+  fault?: boolean;
   diff: {
     node: { node_id: number; name: string };
     profile: { id: string; name: string };
     /** Exactly as they will be typed; `first-word [redacted]` once the plan has ended. */
     lines: { index: number; line: string }[];
+    /** A practice fault's title and how many checks tell it is fixed. */
+    fault?: { title: string; checks: number };
     save: boolean;
     apply_mode: 'line_by_line' | 'commit';
     /** How this platform applies the lines, in words. */
@@ -526,6 +530,8 @@ export interface AssistantConsoleRestorePreview {
     taken_at: number;
     checkpoint_file: string;
     save: false;
+    /** Restoring a practice fault (#564): back to the checkpoint saved right before it was typed. */
+    fault?: { fault_id: string; title: string };
   };
 }
 

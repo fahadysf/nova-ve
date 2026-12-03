@@ -211,6 +211,18 @@ If you are an administrator or have the editor role, **Edit tasks** opens a form
 
 In Review mode you can ask the assistant to draft tasks (`propose_tasks`). It shows an approval card with the task list before and after; approving saves it as the form does. The new list replaces the tasks shown, so the card shows what would be removed. Task entries from another format are never removed; the editor says how many are kept but not shown. In Autonomous mode the assistant can read tasks and check your work, and can propose a task list, but a task list always stays an approval card (reason: a new task list is never applied automatically).
 
+### Practice faults
+
+In Review mode, with console access on, you can ask the assistant for a troubleshooting exercise: "Break something on R1 for me to fix." It asks for a **practice fault** (the tool `inject_fault`): configuration lines that break something on one running node, a short title that names the symptom, and one to four checks that pass once the fault is fixed.
+
+- **The card hides the answer.** The approval card reads "Inject a practice fault on R1: <title>". The lines are hidden behind **Show the change (spoils the exercise)**; your approval still covers exactly those lines. The lines follow the same rules as any console configuration request, and a line the console would redact (a key, a secret or a community) is refused: a fault never carries a credential. The checks follow the rules of task checks (read-only commands only).
+- **A checkpoint comes first.** Before a fault is typed, the server saves the node's configuration to a checkpoint file on the device, in Review mode as well as Autonomous mode. When the node's console cannot save one, or saving fails, nothing is typed and the request is refused with `snapshot_required`; you can approve it again once the console is free.
+- **Autonomous mode** types a fault without asking, like other console configuration, within the session's line budget. The node's session snapshot is taken first as for any console change, then the fault's own checkpoint.
+- **The fault becomes a task.** While it is on the device, the fault is listed in the **Tasks** tab as "Practice fault: <title>", with one step. **Check my work** runs the fault's checks; the step is **Done** once they pass. It has no hints.
+- **Faults list.** Under the tasks, **Practice faults** lists each fault with its node, who made it and its state: **On the device**, **Revealed**, **Restored** or **Gone** (the lab was replaced, or the node removed or replaced). **Reveal…** asks first, because it gives the exercise away, then shows the lines the fault typed. **Restore…** prepares a restore of the node to the checkpoint taken right before the fault; it appears as an approval card and needs your second confirmation. A restore replaces the running configuration, so changes made on the device since the fault are undone too; nothing is saved to the startup configuration.
+- **It lasts.** The server keeps a record of each fault next to the lab, readable only by the service. Reveal, restore and the task work after the conversation is gone and after a backend restart. A fault is visible to the account that made it, the lab's owner and administrators; anyone else does not see it.
+- **The assistant cannot reveal it.** The assistant has no tool to list or reveal faults. It sees a fault only as the title of its task, and is told never to reveal what a fault changed.
+
 ## Asking about output and recordings
 
 You can point the assistant at something you are looking at, instead of copying it into the message.
@@ -314,6 +326,8 @@ The [activity log](../operations/activity-log.md) records each tool call as an `
 
 Autonomous mode adds `assistant.autonomy.grant` (a session turned on, or refused with the reason: its ID, the conversation, the lab ID, its length and budgets), `assistant.autonomy.end` (once per session: how it ended, why, the changes and lines used and its length; a session that a backend restart ends has no end event) and `assistant.autonomy.fallback` (a request that stayed a card: the session, the plan, its kind and the reason). Each change the server applied is an `assistant.apply` event with `approval` set to `autonomy_grant` and the session's `grant_id`, next to the change's own event as you. Each node snapshot is an `assistant.snapshot` event (the session, the node, `taken`, `none` or `failed` with the reason, the size of the export in characters, whether a checkpoint file was written, and the run ID), next to the console's own `console.snapshot` event (each export for the differences writes one too); `assistant.autonomy.end` also counts the nodes snapshotted. A restore is an `assistant.apply` event of kind `console_restore` with `approval` set to `plan_confirmed`, next to a `console.config` event with `operation: restore`. These events hold IDs and counts only, never configuration text, differences or file names.
 
+Practice faults add `assistant.fault_inject` (the fault ID, the lab ID, the node ID, the number of lines and the plan ID), `assistant.fault_reveal` (the fault, lab and node IDs and the number of lines) and `assistant.fault_restore` (the fault, lab and node IDs and the restore plan's ID, with the outcome; a fault found gone is recorded with the reason `fault_gone`). The fault's checkpoint is a `console.snapshot` event, and a restore an `assistant.apply` event of kind `console_restore`. None of them holds the fault's lines, its checks or the checkpoint file's name.
+
 ### Task routes
 
 These routes work on a lab's tasks. They are session-only: they refuse API tokens, because a check types into your consoles and progress is personal. They need access to the lab; changing tasks and reading hints and patterns needs the administrator or editor role.
@@ -326,6 +340,18 @@ These routes work on a lab's tasks. They are session-only: they refuse API token
 | `POST /api/labs/{lab}/tasks/{task}/steps/{step}/hint` | Serves `{level}` of `nudge`, `command` or `solution` (the solution needs `confirm: true`, a real boolean). `404 no_hint` when the author wrote none. |
 | `GET /api/labs/{lab}/tasks/progress` | The caller's own progress. |
 | `POST /api/labs/{lab}/tasks/progress/reset` | Clears the caller's own progress. |
+
+A practice fault's task is listed after the authored tasks with the id `fault:<fault_id>`, `fault` set and one step (id 1); its step is checked with `POST /api/labs/{lab}/tasks/fault:<fault_id>/steps/1/check`. It is never part of the editor's list (`?include_hints=1`), which a save writes back. It is listed only to those who may see the fault, while the fault is on the device.
+
+### Practice fault routes
+
+Also session-only. Each fault is open to the account that made it, the lab's owner and administrators; anyone else gets `404 not_found`.
+
+| Route | What it does |
+| --- | --- |
+| `GET /api/labs/{lab}/faults` | The faults: title, node, state (`active`, `revealed`, `restored` or `gone`), who made it, the times, and how many lines and checks. Never the lines. |
+| `POST /api/labs/{lab}/faults/{fault}/reveal` | With `{"confirm": true}` (a real boolean; `409 confirm_required` otherwise), the lines the fault typed, its title and node. The first reveal marks a fault on the device `revealed`. |
+| `POST /api/labs/{lab}/faults/{fault}/restore` | Creates a `console_restore` plan back to the fault's checkpoint and returns `{plan}`; apply it with `POST /api/lab-assistant/plans/{plan}/apply` and `{"confirm": true}`. When it succeeds the fault is `restored`. Refusals: `409 fault_gone` (the lab was replaced, or the node removed or replaced; the fault is marked `gone`), `409 fault_restored`, `409 node_not_running`, `403 console_disabled`, `403 mode_not_allowed` (restoring needs Review mode), `409 snapshot_unrestorable`. |
 
 No route accepts a step status. A conversation turn may carry `context: {kind: "hint", task_id, step_id, level, confirm}` (`confirm: true` for a solution); the server builds the data note from the lab and refuses any other field.
 

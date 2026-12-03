@@ -12,6 +12,7 @@
  */
 
 import { apiRequest } from '$lib/api';
+import type { AssistantConsoleRestorePlan } from '$lib/services/labAssistant';
 
 export type HintLevel = 'nudge' | 'command' | 'solution';
 export const HINT_LEVELS: HintLevel[] = ['nudge', 'command', 'solution'];
@@ -31,6 +32,10 @@ export type TaskStep = {
   hints_available?: Record<HintLevel, boolean>;
 };
 export type Task = { id: number; title: string; body: string; steps: TaskStep[] };
+/** A practice fault listed as a task (#564): its id is `fault:<fault_id>`, it has one step and no hints. */
+export type TaskFault = { fault_id: string; node_id: number; node_name: string; state: FaultState };
+/** A task as the student's list shows it: an authored task, or a practice fault's (never in the editor's list). */
+export type ListedTask = Omit<Task, 'id'> & { id: number | string; fault?: TaskFault };
 /** `unsupported` counts entries in another format: kept in the lab, never shown. Without `include_hints`, checks carry no `expect`. */
 export type TasksData = { lab_id: string; revision: number; editable: boolean; unsupported?: number; tasks: Task[] };
 
@@ -44,7 +49,7 @@ export type StepProgress = {
 };
 export type Progress = { lab_id: string; tasks: Record<string, Record<string, StepProgress>> };
 export type CheckResult = {
-  task_id: number;
+  task_id: number | string;
   step_id: number;
   status: 'done' | 'not_done' | 'error';
   reason: string | null;
@@ -99,7 +104,7 @@ export async function resetProgress(lab: string): Promise<Progress> {
   return response.data;
 }
 
-export async function checkStep(lab: string, taskId: number, stepId: number): Promise<CheckResult> {
+export async function checkStep(lab: string, taskId: number | string, stepId: number): Promise<CheckResult> {
   const response = await apiRequest<CheckResult>(`${tasksPath(lab)}/${taskId}/steps/${stepId}/check`, {
     method: 'POST',
     suppressToast: true
@@ -120,6 +125,93 @@ export async function requestHint(
     suppressToast: true
   });
   return response.data;
+}
+
+// ---------------------------------------------------------------------------
+// Practice faults (#564)
+// ---------------------------------------------------------------------------
+
+export type FaultState = 'active' | 'revealed' | 'restored' | 'gone';
+
+/** A practice fault as the list shows it: never what it changed. */
+export type Fault = {
+  fault_id: string;
+  task_id: string;
+  title: string;
+  node_id: number;
+  node_name: string;
+  state: FaultState;
+  /** How many lines it typed and how many checks tell it is fixed. */
+  lines: number;
+  checks: number;
+  created_by: string;
+  created_at: string | null;
+  snapshot_taken_at: string | null;
+  revealed_at: string | null;
+  restored_at: string | null;
+};
+export type RevealedFault = Fault & { lines: string[]; node: { node_id: number; name: string } };
+
+function faultsPath(lab: string): string {
+  return tasksPath(lab).replace(/\/tasks$/, '/faults');
+}
+
+export async function loadFaults(lab: string, signal?: AbortSignal): Promise<Fault[]> {
+  const response = await apiRequest<{ lab_id: string; faults: Fault[] }>(faultsPath(lab), {
+    signal,
+    retry: 0,
+    suppressToast: true
+  });
+  return response.data.faults;
+}
+
+/** The lines the fault typed. The server needs `confirm: true`: the panel asks first. */
+export async function revealFault(lab: string, faultId: string): Promise<RevealedFault> {
+  const response = await apiRequest<RevealedFault>(`${faultsPath(lab)}/${encodeURIComponent(faultId)}/reveal`, {
+    method: 'POST',
+    body: { confirm: true },
+    suppressToast: true
+  });
+  return response.data;
+}
+
+/** Ask for a restore plan back to the checkpoint saved before the fault; it still needs the usual confirmation. */
+export async function restoreFault(lab: string, faultId: string): Promise<AssistantConsoleRestorePlan> {
+  const response = await apiRequest<{ plan: AssistantConsoleRestorePlan }>(
+    `${faultsPath(lab)}/${encodeURIComponent(faultId)}/restore`,
+    { method: 'POST', suppressToast: true }
+  );
+  return response.data.plan;
+}
+
+export const FAULT_STATE_TEXT: Record<FaultState, string> = {
+  active: 'On the device',
+  revealed: 'Revealed',
+  restored: 'Restored',
+  gone: 'Gone'
+};
+
+const FAULT_REASON_TEXT: Record<string, string> = {
+  fault_gone: 'The lab or the node this fault was put on was replaced or removed, so it cannot be restored.',
+  fault_restored: 'This fault was already restored.',
+  node_not_running: 'The node is not running: start it before restoring it.',
+  console_disabled: 'Console access for the assistant is turned off, so the node cannot be restored here.',
+  mode_not_allowed: 'Restoring a node needs Review mode, which your account cannot use.',
+  snapshot_unrestorable: 'The node’s console can no longer restore its checkpoint.',
+  unavailable_in_sandbox: 'Node consoles are not reachable on this instance.',
+  not_found: 'That practice fault no longer exists.'
+};
+
+/** Why a fault request failed, in words. */
+export function describeFaultError(failure: unknown, fallback: string): string {
+  const reason = (failure as { reason?: string } | null)?.reason;
+  if (reason && FAULT_REASON_TEXT[reason]) return FAULT_REASON_TEXT[reason];
+  return failure instanceof Error && failure.message ? failure.message : fallback;
+}
+
+/** Whether a task is a practice fault's (it has no hints and cannot be edited). */
+export function isFaultTask(task: ListedTask): boolean {
+  return typeof task.id === 'string' && task.id.startsWith('fault:');
 }
 
 // ---------------------------------------------------------------------------
@@ -153,16 +245,16 @@ export function describeReason(reason: string | null | undefined): string {
 }
 
 /** The status of a step from the caller's progress; `not_checked` when never checked. */
-export function stepStatus(progress: Progress | null, taskId: number, stepId: number): StepStatus {
+export function stepStatus(progress: Progress | null, taskId: number | string, stepId: number): StepStatus {
   return progress?.tasks?.[String(taskId)]?.[String(stepId)]?.status ?? 'not_checked';
 }
 
-export function stepProgress(progress: Progress | null, taskId: number, stepId: number): StepProgress | null {
+export function stepProgress(progress: Progress | null, taskId: number | string, stepId: number): StepProgress | null {
   return progress?.tasks?.[String(taskId)]?.[String(stepId)] ?? null;
 }
 
 /** Steps with a status of `done`, and all steps, for a task's summary. */
-export function taskCounts(task: Task, progress: Progress | null): { done: number; total: number } {
+export function taskCounts(task: ListedTask, progress: Progress | null): { done: number; total: number } {
   return {
     done: task.steps.filter((step) => stepStatus(progress, task.id, step.id) === 'done').length,
     total: task.steps.length

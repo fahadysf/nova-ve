@@ -86,6 +86,8 @@
   let sectionElement: HTMLElement | undefined;
   // Which lines of a finished console run show the device's answer.
   let openOutputs: Record<number, boolean> = {};
+  // A practice fault's lines are the exercise's answer: shown only when asked for.
+  let showChange = false;
   let rechecked = false;
   let pollsExhausted = false;
   let error = '';
@@ -110,6 +112,8 @@
   // A console run whose outcome the server could not learn: neither done nor failed.
   $: pending = plan.kind === 'console_config' && plan.result?.status === 'pending';
   $: restart = plan.kind === 'edit' ? (plan.preview.diff.restart_required ?? []) : [];
+  $: fault = plan.kind === 'console_config' && plan.preview.fault ? (plan.preview.diff.fault ?? null) : null;
+  $: changeShown = !fault || showChange;
   // The clock only matters while the request waits for approval.
   $: syncTick(plan.status === 'proposed');
   $: if (busy && !working) schedulePoll();
@@ -359,12 +363,16 @@
   }
 
   function title(current: AssistantReviewPlan): string {
+    if (current.kind === 'console_config' && current.preview.fault) return `Practice fault on ${current.preview.diff.node.name}`;
     if (current.kind === 'console_config') {
       const { node, profile, lines } = current.preview.diff;
       return lines.length ? `Type on ${node.name} console (${profile.name})` : `Save the running configuration on ${node.name}`;
     }
     if (current.kind === 'lifecycle') {
       return { start: 'Start nodes', stop: 'Stop nodes', wipe: 'Wipe nodes' }[current.preview.operation];
+    }
+    if (current.kind === 'console_restore' && current.preview.diff.fault) {
+      return `Restore ${current.preview.diff.node.name} from before the practice fault`;
     }
     if (current.kind === 'console_restore') return `Restore ${current.preview.diff.node.name}'s configuration`;
     return { edit: 'Change a node', link: 'Change a link', node_remove: 'Remove a node', tasks: 'Change the lab’s tasks' }[current.kind];
@@ -396,6 +404,9 @@
       return remaining.added || remaining.removed
         ? `Restored. ${remaining.added + remaining.removed} lines still differ from the snapshot.`
         : 'Restored: the configuration matches the snapshot.';
+    }
+    if (current.kind === 'console_config' && current.preview.fault) {
+      return 'The practice fault is on the device. Find it under Tasks; reveal or restore it from the Faults list there.';
     }
     if (result && typeof result.message === 'string' && result.message) return `Applied: ${result.message}`;
     if (result && typeof result.revision === 'number') return `Applied: lab is now at revision ${result.revision}.`;
@@ -683,7 +694,27 @@
       </p>
     {/if}
     <p class="break-words text-gray-300" data-testid="approval-config-note">{config.note}</p>
-    {#if run && run.lines.length}
+    {#if fault}
+      <p class="break-words text-gray-300" data-testid="approval-fault-note">
+        The node’s configuration is saved to a checkpoint file on the device first, so the fault can be restored.
+        {fault.checks === 1 ? 'One check tells' : `${fault.checks} checks tell`} when it is fixed.
+      </p>
+      <button
+        type="button"
+        class={buttonClass}
+        aria-expanded={showChange}
+        aria-controls={`approval-fault-change-${plan.id}`}
+        on:click={() => (showChange = !showChange)}
+        data-testid="approval-fault-toggle"
+      >
+        <ChevronRight class={`h-3 w-3 transition-transform ${showChange ? 'rotate-90' : ''}`} aria-hidden="true" />
+        {showChange ? 'Hide the change' : 'Show the change (spoils the exercise)'}
+      </button>
+    {/if}
+    <div id={fault ? `approval-fault-change-${plan.id}` : undefined} class="contents">
+    {#if !changeShown}
+      <!-- The lines stay out of the page until asked for: the approval still covers exactly these lines. -->
+    {:else if run && run.lines.length}
       <ol role="list" class="min-w-0 space-y-0.5" aria-label="Result of each configuration line" data-testid="approval-run-lines">
         {#each run.lines as entry (entry.index)}
           {@const view = lineView(lineText(entry.line, true))}
@@ -744,9 +775,10 @@
         {/each}
       </ol>
     {/if}
-    {#if finished && (config.lines.length || run?.lines.length)}
+    {#if changeShown && finished && (config.lines.length || run?.lines.length)}
       <p class="text-[10px] text-gray-400" data-testid="approval-redacted-note">Lines are stored redacted.</p>
     {/if}
+    </div>
     <p class="text-gray-300" data-testid="approval-config-save">Save to startup: {config.save ? (run?.saved === true ? 'yes' : 'requested') : 'no'}</p>
     {#if open && config.device_confirmed === false}
       <p role="note" class="flex items-start gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-1 text-amber-100" data-testid="approval-device-unconfirmed">
@@ -784,7 +816,7 @@
         {/if}
       </ul>
       {@const failing = run.lines.find((entry) => entry.status === 'error')}
-      {#if run.status !== 'applied' && failing}
+      {#if run.status !== 'applied' && failing && changeShown}
         <p role="note" class="flex items-start gap-1.5 text-red-300" data-testid="approval-failed-line">
           <Ban class="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
           <span class="min-w-0 break-words">
