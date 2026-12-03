@@ -104,6 +104,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Sequence
+from uuid import uuid4
 
 from app.config import get_settings
 from app.schemas.user import UserRead
@@ -1830,17 +1831,23 @@ class _Lease:
 
     def __init__(self, lab_file: Path, node_id: int, console: str) -> None:
         self.lab_file, self.node_id, self.console = lab_file, node_id, console
+        # The lease is announced during preparation, before there is an engine run id.
+        self.id = uuid4().hex
         self.active = False
 
     def take(self) -> None:
         if not self.active:
             self.active = True
-            publish_console_lease(self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, True)
+            publish_console_lease(
+                self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, True, lease_id=self.id,
+            )
 
     def give_back(self) -> None:
         if self.active:
             self.active = False
-            publish_console_lease(self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, False)
+            publish_console_lease(
+                self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, False, lease_id=self.id,
+            )
 
 
 @dataclass
@@ -2184,16 +2191,18 @@ class ConsoleCommandService:
         return username in self._busy or any(run.actor == username for run in self._automation()._runner()._runs.values())
 
     def stop_run(self, *, user: UserRead, lab_file: Path, lab_id: str, node_id: int,
-                 console: str) -> tuple[_Context, bool]:
-        """Stop the assistant run that holds the node's console (#611).
+                 console: str, lease_id: str | None) -> tuple[_Context, bool]:
+        """Stop the assistant run named by the current console lease (#611).
 
-        Only the run's user or an administrator may: another user's run
-        refuses (``not_your_run``), and a console no assistant run holds
-        (none, a snippet run, or a run that just ended) is ``no_active_run``.
+        A missing or stale lease id refuses with ``no_active_run``.
+        Only the run's user or an administrator may stop a matching lease.
         Returns the run's context and whether this call stopped it; a repeat
         while the run backs out changes nothing (:meth:`_Context.stop`).
         """
-        context = next((live for live in self._live.values() if live.holds(lab_file, lab_id, node_id, console)), None)
+        context = next((
+            live for live in self._live.values()
+            if live.lease.id == lease_id and live.holds(lab_file, lab_id, node_id, console)
+        ), None)
         if context is None:
             raise ConsoleCommandError("no_active_run")
         if context.user.username != user.username and getattr(user, "role", None) != "admin":

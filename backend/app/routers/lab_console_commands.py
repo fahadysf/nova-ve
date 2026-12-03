@@ -108,7 +108,7 @@ _STOP_REFUSALS = {
     for code, text in (
         (401, "Sign-in required."),
         (403, "Lab access denied, a personal access token, or another user's run (not_your_run)."),
-        (404, "The lab or node does not exist, or no assistant run holds the console (no_active_run)."),
+        (404, "The lab or node does not exist, or lease_id does not match an active assistant run (no_active_run)."),
     )
 }
 
@@ -389,6 +389,7 @@ async def read_console_screen(
              response_model=StopResponse, responses=_STOP_REFUSALS)
 async def stop_console_run(
     lab_path: str, node_id: int, request: Request, console: Literal["primary", "second"] = "primary",
+    lease_id: str | None = None,
     current_user: UserRead = Depends(get_current_user),
 ):
     """Stop the assistant run that holds the node's console, as Stop in the assistant panel does.
@@ -396,9 +397,9 @@ async def stop_console_run(
     The running command is interrupted, console settings are restored and the
     console is released; the assistant turn the run belongs to is cancelled
     too. Only the run's user or an administrator may stop it. Safe to repeat:
-    a call while the run is still backing out answers ``stopped: false``, and
-    one after the console was released ``404 no_active_run``. Signed-in
-    session only.
+    a call while the run is still backing out answers ``stopped: false``.
+    Supply the ``lease_id`` from the console lease event. An omitted or stale
+    id answers ``404 no_active_run``. Signed-in session only.
     """
     if (refusal := _session_required(request)) is not None:
         return refusal
@@ -411,7 +412,7 @@ async def stop_console_run(
     try:
         context, stopped = get_console_command_service().stop_run(
             user=current_user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, lab_data),
-            node_id=node_id, console=console,
+            node_id=node_id, console=console, lease_id=lease_id,
         )
     except ConsoleCommandError as exc:
         return _error(exc)

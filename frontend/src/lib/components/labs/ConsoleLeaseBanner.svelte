@@ -14,48 +14,48 @@
 <script context="module" lang="ts">
   import type { ConsoleLeaseOwner } from '$lib/stores/labWs';
 
-  export function leaseMessage(owner: ConsoleLeaseOwner | null | undefined): string {
+  export function leaseMessage(owner: ConsoleLeaseOwner | undefined, canStop = false): string {
     if (owner === 'snippet') return 'A snippet is running on this console. Keys you type are ignored until it finishes.';
-    if (owner === 'assistant') return 'AI agent is controlling this console. Your keys are ignored until it finishes or you stop it.';
+    if (owner === 'assistant') {
+      return canStop
+        ? 'AI agent is controlling this console. Your keys are ignored until it finishes or you stop it.'
+        : 'AI agent is controlling this console. Your keys are ignored until it finishes.';
+    }
     return '';
   }
 </script>
 
 <script lang="ts">
   import { stopConsoleRun, type ConsoleRole } from '$lib/services/consoleStop';
+  import type { ConsoleLease } from '$lib/stores/labWs';
 
-  export let owner: ConsoleLeaseOwner | null | undefined = null;
+  export let lease: ConsoleLease | undefined = undefined;
   export let label = '';
   export let labId: string;
   export let nodeId: number;
   export let consoleRole: ConsoleRole = 'primary';
 
-  let stopRequest: object | null = null;
-  let error = '';
+  let stopRequest: { leaseId: string; error?: string } | undefined;
 
-  $: message = leaseMessage(owner);
+  $: owner = lease?.owner;
+  $: leaseId = lease?.leaseId;
   $: assistant = owner === 'assistant';
-  $: stopping = stopRequest !== null;
-
-  $: if (!assistant) resetStop();
-
-  function resetStop() {
-    stopRequest = null;
-    error = '';
-  }
+  $: canStop = assistant && Boolean(leaseId);
+  $: message = leaseMessage(owner, canStop);
+  $: requestForLease = stopRequest?.leaseId === leaseId ? stopRequest : undefined;
+  $: error = requestForLease?.error;
+  $: stopping = Boolean(requestForLease && !error);
 
   async function stop() {
-    if (!assistant || stopRequest) return;
-    const request = {};
+    if (!canStop || !leaseId || (stopRequest?.leaseId === leaseId && !stopRequest.error)) return;
+    const request = { leaseId };
     stopRequest = request;
-    error = '';
     try {
-      // The lease event releases the console and clears the request.
-      await stopConsoleRun(labId, nodeId, consoleRole);
+      await stopConsoleRun(labId, nodeId, consoleRole, leaseId);
     } catch (err) {
       if (stopRequest !== request) return;
-      error = err instanceof Error && err.message ? err.message : 'The assistant could not be stopped.';
-      stopRequest = null;
+      const message = err instanceof Error && err.message ? err.message : 'The assistant could not be stopped.';
+      stopRequest = { leaseId: request.leaseId, error: message };
     }
   }
 </script>
@@ -84,11 +84,11 @@
       {/if}
       {#if message}<span>{message}</span>{/if}
     </div>
-    {#if assistant}
+    {#if canStop}
       <button
         type="button"
-        class="pointer-events-auto shrink-0 rounded border border-amber-600 bg-amber-500 px-2 py-0.5 text-xs font-semibold text-black hover:bg-amber-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 disabled:cursor-wait disabled:opacity-70"
-        disabled={stopping}
+        class="pointer-events-auto shrink-0 rounded border border-amber-600 bg-amber-500 px-2 py-0.5 text-xs font-semibold text-black hover:bg-amber-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 aria-disabled:cursor-wait aria-disabled:opacity-70"
+        aria-disabled={stopping}
         on:pointerdown|stopPropagation
         on:click={stop}
       >

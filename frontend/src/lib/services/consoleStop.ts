@@ -5,9 +5,12 @@ import { apiRequest } from '$lib/api';
 
 export type ConsoleRole = 'primary' | 'second';
 
-export async function stopConsoleRun(labId: string, nodeId: number, consoleRole: ConsoleRole): Promise<void> {
+export async function stopConsoleRun(
+  labId: string, nodeId: number, consoleRole: ConsoleRole, leaseId: string
+): Promise<void> {
   const lab = labId.split('/').filter(Boolean).map(encodeURIComponent).join('/');
-  await apiRequest(`/labs/${lab}/nodes/${nodeId}/console/stop?console=${consoleRole}`, {
+  const query = new URLSearchParams({ console: consoleRole, lease_id: leaseId });
+  await apiRequest(`/labs/${lab}/nodes/${nodeId}/console/stop?${query}`, {
     method: 'POST',
     suppressToast: true
   });

@@ -477,7 +477,8 @@ async function openLeasedConsole(page: Page, layout: 'Tabbed' | 'Floating', them
   await expect.poll(() => socket !== undefined).toBe(true);
   let seq = 1;
   const lease = (owner: 'assistant' | 'snippet', active: boolean) => socket!.send(JSON.stringify({
-    type: 'console_lease', seq: ++seq, payload: { node_id: 1, console: 'primary', owner, active }
+    type: 'console_lease', seq: ++seq,
+    payload: { node_id: 1, console: 'primary', owner, active, lease_id: owner === 'assistant' ? 'lease-1' : undefined }
   }));
   return {
     dialog, stops, lease,
@@ -497,6 +498,11 @@ for (const theme of ['dark', 'light'] as const) {
       await expect(dialog.getByRole('status', { name: `Console lease for ${nodeName}` })).toHaveText(
         'AI agent is controlling this console. Your keys are ignored until it finishes or you stop it.'
       );
+      if (layout === 'Tabbed') {
+        await expect(dialog.getByTestId('console-lease-tab-dot')).toHaveAttribute(
+          'title', 'Keys are ignored while the AI agent or a snippet uses this console'
+        );
+      }
       const stop = dialog.getByRole('button', { name: 'Stop assistant' });
       await expect(stop).toBeVisible();
       // The button is on screen and on top, inside the window clamped to the viewport.
@@ -518,7 +524,7 @@ for (const theme of ['dark', 'light'] as const) {
       await stop.focus();
       await page.keyboard.press('Enter');
       await expect(dialog.getByRole('button', { name: 'Stopping…' })).toBeDisabled();
-      await expect.poll(() => stops).toEqual(['POST /api/labs/floating-console-fixture.json/nodes/1/console/stop?console=primary']);
+      await expect.poll(() => stops).toEqual(['POST /api/labs/floating-console-fixture.json/nodes/1/console/stop?console=primary&lease_id=lease-1']);
       await expect(banner).toHaveAttribute('data-state', 'stopping');
       if (width === 390) await captureLeaseBanner(page, `${theme}-${layout.toLowerCase()}-${width}-stopping`);
 
@@ -547,12 +553,15 @@ test('a snippet lease has no Stop button, and a refused stop shows its reason', 
     message: "Another user's assistant run holds this console. Only they or an administrator can stop it."
   } });
   lease('assistant', true);
-  await dialog.getByRole('button', { name: 'Stop assistant' }).click();
+  const stop = dialog.getByRole('button', { name: 'Stop assistant' });
+  await stop.focus();
+  await page.keyboard.press('Enter');
   await expect(dialog.getByRole('alert')).toHaveText(
     "Another user's assistant run holds this console. Only they or an administrator can stop it."
   );
   await expect(banner).toHaveAttribute('data-state', 'error');
-  await expect(dialog.getByRole('button', { name: 'Stop assistant' })).toBeEnabled();
+  await expect(stop).toBeEnabled();
+  await expect(stop).toBeFocused();
   await captureLeaseBanner(page, 'dark-floating-390-error');
   expect(stops).toHaveLength(1);
 });

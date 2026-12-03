@@ -427,6 +427,7 @@ class Turn:
     # Server-built data about what the user is asking for help with (a task hint, #564), sent to the model with
     # the user's message. It is never a message of the conversation and the client never supplies its text.
     context_note: str | None = None
+    stop_requested: bool = False
 
     @property
     def user(self) -> str:
@@ -2037,7 +2038,11 @@ class LabAssistantService:
         task = turn.task
         if turn.status != TURN_RUNNING or task is None or task.done():
             return None
-        if not task.cancelling():
+        # A timeout also cancels the task and can then consume that cancellation.
+        # Track Stop separately so the first request wins the race and repeats
+        # leave asynchronous cleanup alone.
+        if not turn.stop_requested:
+            turn.stop_requested = True
             task.cancel()
         return task
 

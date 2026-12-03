@@ -155,13 +155,14 @@ def lab_event_key(lab_file: Path) -> str | None:
     return None
 
 
-def publish_console_lease(lab_file: Path, node_id: int, console: str, owner: str, active: bool) -> None:
+def publish_console_lease(
+    lab_file: Path, node_id: int, console: str, owner: str, active: bool, *, lease_id: str | None = None,
+) -> None:
     """Announce on the lab's event stream that console input was taken or
     returned (#561), so an open console tab can show who holds it.
 
-    Carries the node, the console role, the kind of holder and the state —
-    never a command or console output. Best-effort: scheduled on the running
-    loop and never raises.
+    Carries the node, console role, kind of holder, state, and the lease
+    id when supplied. Best-effort: scheduled on the running loop.
     """
     key = lab_event_key(lab_file)
     if key is None:
@@ -173,6 +174,8 @@ def publish_console_lease(lab_file: Path, node_id: int, console: str, owner: str
     from app.services.ws_hub import ws_hub
 
     payload = {"node_id": int(node_id), "console": console, "owner": owner, "active": bool(active)}
+    if lease_id is not None:
+        payload["lease_id"] = lease_id
     task = loop.create_task(ws_hub.publish(key, CONSOLE_LEASE_EVENT, payload))
     _lease_tasks.add(task)
     task.add_done_callback(_lease_tasks.discard)

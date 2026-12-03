@@ -197,13 +197,14 @@ export function applyNetworkRuntimeEvent(
 
 // ── #561: console leases ────────────────────────────────────────────────────
 //
-// ``console_lease`` {node_id, console, owner, active}: the assistant (or a
-// snippet) holds a node console, and browser typing on it is paused. Module
+// ``console_lease`` {node_id, console, owner, active, lease_id?}: the assistant
+// or a snippet holds a node console and browser keystrokes are ignored. Module
 // level, like ``networkRuntime``: the console tabs render on the lab page,
 // outside the canvas that owns the WsClient. Keyed ``${node_id}:${console}``.
 
 export type ConsoleLeaseOwner = 'assistant' | 'snippet';
-export type ConsoleLeases = Record<string, ConsoleLeaseOwner>;
+export type ConsoleLease = { owner: ConsoleLeaseOwner; leaseId?: string };
+export type ConsoleLeases = Partial<Record<string, ConsoleLease>>;
 
 export function consoleLeaseKey(nodeId: number, console: string): string {
   return `${nodeId}:${console}`;
@@ -216,18 +217,21 @@ export function consoleLeaseKey(nodeId: number, console: string): string {
  */
 export function reduceConsoleLease(current: ConsoleLeases, payload: unknown): ConsoleLeases {
   if (!isObject(payload)) return current;
-  const { node_id: nodeId, console: consoleName, owner, active } = payload;
+  const { node_id: nodeId, console: consoleName, owner, active, lease_id: id } = payload;
   if (typeof nodeId !== 'number' || !Number.isFinite(nodeId)) return current;
   if (consoleName !== 'primary' && consoleName !== 'second') return current;
   if (typeof active !== 'boolean') return current;
   const key = consoleLeaseKey(nodeId, consoleName);
+  const previous = current[key];
+  const leaseId = typeof id === 'string' && id.length > 0 ? id : undefined;
   if (!active) {
-    if (!(key in current)) return current;
+    if (!previous || previous.leaseId !== leaseId) return current;
     const { [key]: _released, ...rest } = current;
     return rest;
   }
   const next: ConsoleLeaseOwner = owner === 'snippet' ? 'snippet' : 'assistant';
-  return current[key] === next ? current : { ...current, [key]: next };
+  if (previous?.owner === next && previous.leaseId === leaseId) return current;
+  return { ...current, [key]: { owner: next, leaseId } };
 }
 
 const consoleLeasesSource = writable<ConsoleLeases>({});

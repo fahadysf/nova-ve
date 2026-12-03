@@ -1232,10 +1232,12 @@ async def test_shared_relay_runs_on_the_users_console_drops_their_keys_and_relea
     assert not session.console_busy and not session.endpoint_busy
     assert "State is Master" in viewer.seen  # the user watched the run
     assert await until(lambda: len(lease_events(head)) == 2)
-    assert lease_events(head) == [
-        {"node_id": NODE_ID, "console": "primary", "owner": "assistant", "active": True},
-        {"node_id": NODE_ID, "console": "primary", "owner": "assistant", "active": False},
-    ]
+    taken, released = lease_events(head)
+    assert taken == {
+        "node_id": NODE_ID, "console": "primary", "owner": "assistant", "active": True, "lease_id": taken["lease_id"],
+    }
+    assert taken["lease_id"]
+    assert released == {**taken, "active": False}
     await viewer.type("show vrrp\r")    # input is the user's again
     assert await until(lambda: env.fake.submitted.count("show vrrp") == 2)
     assert not env.recorder._sessions[session.session_id].headless
@@ -1565,7 +1567,7 @@ async def test_headless_run_publishes_the_lease_and_no_command_text(make_env):
 
     assert await until(lambda: len(lease_events(head)) == 2)
     assert [event["active"] for event in lease_events(head)] == [True, False]
-    assert all(set(event) == {"node_id", "console", "owner", "active"} for event in lease_events(head))
+    assert all(set(event) == {"node_id", "console", "owner", "active", "lease_id"} for event in lease_events(head))
     assert {event["owner"] for event in lease_events(head)} == {"assistant"}
 
 
@@ -1642,7 +1644,11 @@ async def test_cancelling_a_headless_run_closes_its_relay(make_env):
 
 
 def stop(env, user=ADMIN, console="primary"):
-    return env.service.stop_run(user=user, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, console=console)
+    context = next(iter(env.service._live.values()), None)
+    return env.service.stop_run(
+        user=user, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, console=console,
+        lease_id=context.lease.id if context else None,
+    )
 
 
 async def shared_run(env, commands):
@@ -1783,13 +1789,14 @@ async def test_no_run_or_a_run_on_another_console_or_lab_is_no_active_run(make_e
     with pytest.raises(lcc.ConsoleCommandError) as other_console:
         stop(env, console="second")
     assert other_console.value.reason == "no_active_run"
+    lease_id = env.service._live[ADMIN.username].lease.id
     with pytest.raises(lcc.ConsoleCommandError) as elsewhere:
         env.service.stop_run(user=ADMIN, lab_file=env.lab_file.with_name("other.json"), lab_id=LAB_ID,
-                             node_id=NODE_ID, console="primary")
+                             node_id=NODE_ID, console="primary", lease_id=lease_id)
     assert elsewhere.value.reason == "no_active_run"
     with pytest.raises(lcc.ConsoleCommandError) as replaced:
         env.service.stop_run(user=ADMIN, lab_file=env.lab_file, lab_id="replacement", node_id=NODE_ID,
-                             console="primary")
+                             console="primary", lease_id=lease_id)
     assert replaced.value.reason == "no_active_run"
     assert stop(env)[1]
     await task

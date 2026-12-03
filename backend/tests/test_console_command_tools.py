@@ -37,6 +37,7 @@ from app.services.lab_assistant import Conversation, Turn
 from app.services import lab_console_commands as lcc
 from app.services import mcp_tools
 from app.services.mcp_api_get import is_denied
+from app.services.ws_hub import ws_hub
 from tests.api_token_fakes import AsyncFacade, account
 from tests.console_fakes import FakeVyos
 from tests.test_lab_assistant import BASE, EXISTING_FILE, layout_lab, write_lab
@@ -57,7 +58,7 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
 )
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
 from tests.test_lab_console_commands import cmd_env, make_env  # noqa: F401 - fixtures
-from tests.test_lab_console_commands import ADMIN, LAB_ID, NODE_ID, OTHER
+from tests.test_lab_console_commands import ADMIN, EVENT_KEY, LAB_ID, NODE_ID, OTHER, lease_events
 from tests.test_console_snippets import until
 from tests.test_lab_assistant import event
 
@@ -517,8 +518,8 @@ async def test_stop_stops_the_callers_run_records_it_and_repeats_cleanly(api, se
     monkeypatch.setattr(router.audit_service, "record", record)
     session(ALICE)
 
-    first = await api.post(STOP_URL)
-    again = await api.post(STOP_URL + "?console=primary")
+    first = await api.post(STOP_URL, params={"lease_id": "lease-1"})
+    again = await api.post(STOP_URL, params={"console": "primary", "lease_id": "lease-1"})
 
     assert first.status_code == 200, first.text
     assert first.json()["data"] == {
@@ -529,6 +530,7 @@ async def test_stop_stops_the_callers_run_records_it_and_repeats_cleanly(api, se
     assert again.json()["message"] == "The assistant run is already stopping."
     assert [call["user"].username for call in service.stops] == ["alice", "alice"]
     assert service.stops[0]["node_id"] == 1 and service.stops[0]["console"] == "primary"
+    assert [call["lease_id"] for call in service.stops] == ["lease-1", "lease-1"]
     # One audit event, for the call that stopped the run; ids only.
     assert [action for action, _ in recorded] == ["console_run.stopped_by_user"]
     detail = recorded[0][1]["detail"]
@@ -922,7 +924,10 @@ async def test_stop_on_the_console_ends_a_turns_tool_run_and_the_turn(make_env, 
     assert await until(lambda: "show vrrp" in env.fake.submitted)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
-        response = await http.post(f"/api/labs/test-lab.json/nodes/{NODE_ID}/console/stop")
+        response = await http.post(
+            f"/api/labs/test-lab.json/nodes/{NODE_ID}/console/stop",
+            params={"lease_id": env.service._live[ADMIN.username].lease.id},
+        )
 
     assert response.status_code == 200, response.text
     data = response.json()["data"]
@@ -949,20 +954,56 @@ async def test_stop_route_authorizes_the_live_run_owner_and_admin(make_env, monk
     run = asyncio.create_task(env.run(["show vrrp"], user=OTHER))
     assert await until(lambda: "show vrrp" in env.fake.submitted)
     url = f"/api/labs/test-lab.json/nodes/{NODE_ID}/console/stop"
+    params = {"lease_id": env.service._live[OTHER.username].lease.id}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
         session(ALICE.model_copy(update={"folder": "/"}))
-        assert fail(await http.post(url), 403)["reason"] == "not_your_run"
+        assert fail(await http.post(url, params=params), 403)["reason"] == "not_your_run"
         assert env.fake.aborts == 0 and not run.done()
         session(stopper)
-        response = await http.post(url)
+        response = await http.post(url, params=params)
         assert response.status_code == 200, response.text
         assert response.json()["data"]["stopped"]
         result = await run
         assert (result.status, result.run_id) == ("cancelled", response.json()["data"]["run_id"])
-        assert fail(await http.post(url), 404)["reason"] == "no_active_run"
+        assert fail(await http.post(url, params=params), 404)["reason"] == "no_active_run"
 
     assert env.fake.aborts == 1 and env.fake.submitted[-1] == "set terminal length 24"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_delayed_stop_cannot_cancel_a_new_lease(make_env, monkeypatch, session):
+    env = await make_env(FakeVyos(banner=True), template="vyos", node_type="qemu")
+    monkeypatch.setattr(router, "get_console_command_service", lambda: env.service)
+    monkeypatch.setattr(router.audit_service, "record", _drop)
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: None)
+    session(OTHER)
+    head = ws_hub.head_seq(EVENT_KEY)
+    assert (await env.run(["show vrrp"], user=OTHER)).status == "succeeded"
+    await env.settled()
+    assert await until(lambda: len(lease_events(head)) == 2)
+    first, released = lease_events(head)
+
+    env.fake.pause["show vrrp"] = 30
+    run = asyncio.create_task(env.run(["show vrrp"], user=OTHER))
+    try:
+        assert await until(lambda: env.fake.submitted.count("show vrrp") == 2 and len(lease_events(head)) == 3)
+        current = lease_events(head)[2]
+        url = f"/api/labs/test-lab.json/nodes/{NODE_ID}/console/stop"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
+            stale = await http.post(url, params={"lease_id": first.get("lease_id", "old-lease")})
+            assert fail(stale, 404)["reason"] == "no_active_run"
+            assert fail(await http.post(url), 404)["reason"] == "no_active_run"
+            assert not run.done() and env.fake.aborts == 0
+            assert first["lease_id"] == released["lease_id"] != current["lease_id"]
+            response = await http.post(url, params={"lease_id": current["lease_id"]})
+            assert response.status_code == 200 and response.json()["data"]["stopped"]
+        assert (await run).status == "cancelled"
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
     await env.settled()
 
 
