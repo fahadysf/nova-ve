@@ -1,0 +1,612 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+"""#564 part 5c: practice faults.
+
+A scripted model asks for ``inject_fault`` through the real application; the
+node's console profile is the shipped ``ios`` one and the console engine is
+the snapshot-aware recording stand-in of the #563 tests, so every checkpoint,
+configuration run and restore is asserted on what it received. Task checks
+answer from a fake console whose "device output" each test chooses. The fault
+store is the real one, on disk.
+"""
+import dataclasses
+import json
+import os
+import re
+import stat
+from types import SimpleNamespace
+
+import pytest
+
+from app.config import get_settings
+from app.services import console_profiles, lab_faults, lab_tasks
+from app.services import lab_assistant_agent as agent
+from app.services import lab_console_commands as lcc
+from app.services.lab_service import LabService
+from tests.api_token_fakes import account
+from tests.test_console_snapshot import SnapEngine
+from tests.test_lab_assistant import BASE, EXISTING_FILE, EXISTING_ID, OTHER_ID, layout_lab, write_lab
+from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
+    ALICE,
+    ROOT,
+    call,
+    client,
+    engine,
+    issued,
+    make_service,
+    payload,
+    say,
+    tool_messages,
+    use,
+    who,
+)
+from tests.test_lab_assistant_autonomy import (  # noqa: F401 - fixtures
+    auto_turn,
+    autonomous_on,
+    data_of,
+    events_named,
+    grant_on,
+    results,
+)
+from tests.test_lab_assistant_console_config import apply, console, plan_of, profiles, request, turn  # noqa: F401
+from tests.test_lab_build_api import labs  # noqa: F401 - fixture
+from tests.test_lab_tasks import FakeConsole
+
+pytestmark = pytest.mark.asyncio
+
+LAB = EXISTING_FILE
+FAULTS = f"/api/labs/{LAB}/faults"
+TASKS = f"/api/labs/{LAB}/tasks"
+BOB = account("bob", "user", "/team")
+NAME_RE = re.compile(r"nova-[0-9a-f]{12}\.cfg")
+FAULT_LINES = ["interface Ethernet0/1", "ip ospf cost 777", "shutdown"]
+TITLE = "OSPF neighbor R1-R2 is down"
+CHECKS = [{"node_id": 1, "command": "show ip ospf neighbor", "expect": [{"pattern": "FULL"}]}]
+
+
+class FaultEngine(SnapEngine):
+    """The snapshot-aware engine; ``fail_snapshot`` names the snapshot calls (1-based) whose checkpoint fails."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_snapshot: set[int] = set()
+
+    async def snapshot(self, **kwargs):
+        result = await super().snapshot(**kwargs)
+        if len(self.snapshots) in self.fail_snapshot:
+            return dataclasses.replace(result, status="failed", reason="checkpoint_failed", checkpoint_ok=False)
+        return result
+
+
+@pytest.fixture
+def faults(console, monkeypatch):
+    """Review mode with console access, R1 and R2 running IOS consoles, the snapshot-aware engine, and a fake
+    console for task checks."""
+    engine_ = FaultEngine()
+    monkeypatch.setattr(lcc, "get_console_command_service", lambda: engine_)
+    console.engine = engine_
+    checker = FakeConsole()
+    monkeypatch.setattr(lab_tasks, "_checker", lab_tasks.TaskChecker(console=checker))
+    console.checker = checker
+    return console
+
+
+def fault_args(**over):
+    return {"node_id": 1, "lines": list(FAULT_LINES), "title": TITLE, "checks": json.loads(json.dumps(CHECKS)), **over}
+
+
+async def fault_plan(client, service, **over):
+    plan, _snapshot = await plan_of(client, service, "inject_fault", **fault_args(**over))
+    return plan
+
+
+async def injected(client, service, **over):
+    """A fault requested in Review mode and approved: ``(plan, its record)``."""
+    plan = await fault_plan(client, service, **over)
+    response = await apply(client, plan["id"])
+    assert response.status_code == 200, response.text
+    (record,) = lab_faults._load(lab_faults.faults_path(lab_file()))
+    return plan, record
+
+
+def lab_file():
+    return get_settings().LABS_DIR.resolve() / LAB
+
+
+def stored_records():
+    return lab_faults._load(lab_faults.faults_path(lab_file()))
+
+
+async def listed(client):
+    response = await client.get(FAULTS)
+    assert response.status_code == 200, response.text
+    return response.json()["data"]["faults"]
+
+
+async def reveal(client, fault_id, body=None):
+    return await client.post(f"{FAULTS}/{fault_id}/reveal", json={"confirm": True} if body is None else body)
+
+
+async def restore(client, fault_id):
+    return await client.post(f"{FAULTS}/{fault_id}/restore")
+
+
+def owned_by(monkeypatch, owner):
+    async def registered(self, filename):
+        return SimpleNamespace(owner=owner)
+
+    monkeypatch.setattr(LabService, "get_lab_by_filename", registered)
+
+
+# -- the request -----------------------------------------------------------------------------------------------------
+
+
+async def test_inject_fault_is_a_console_config_plan_whose_card_names_the_exercise(client, faults):
+    service = faults
+    snapshot, _events, result = await request(client, service, "inject_fault", **fault_args())
+    plan_id = result["untrusted_data"]["plan_id"]
+    plan = (await client.get(f"{BASE}/plans/{plan_id}")).json()["data"]
+
+    assert plan["kind"] == "console_config" and plan["valid"] and not plan["confirm_required"]
+    assert plan["preview"]["summary"] == f"Inject a practice fault on R1: {TITLE}"
+    assert plan["preview"]["fault"] is True
+    assert plan["preview"]["diff"]["fault"] == {"title": TITLE, "checks": 1}
+    assert plan["design"]["fault"]["title"] == TITLE and plan["design"]["save"] is False
+    # The binding covers the exact lines: the card can show them (behind its toggle) as they will be typed.
+    assert [entry["line"] for entry in plan["preview"]["diff"]["lines"]] == FAULT_LINES
+    # The model is given the summary only, and the timeline step neither the lines nor the checks.
+    assert result["untrusted_data"]["preview"] == plan["preview"]["summary"]
+    (step,) = snapshot["steps"]
+    assert step["label"] == "Inject a practice fault on R1: awaiting approval"
+    shown = json.dumps(step)
+    assert "ip ospf cost 777" not in shown and "FULL" not in shown and "show ip ospf neighbor" not in shown
+    assert step["detail"]["args"]["lines"] == "3 lines" and step["detail"]["args"]["checks"] == "1 checks"
+    # Nothing is typed by the request.
+    assert service.engine.calls == [] and service.engine.snapshots == []
+
+
+async def test_inject_fault_is_offered_only_where_console_configuration_is(client, faults, monkeypatch):
+    service = faults
+    for mode, offered in (("observe", False), ("review", True)):
+        service.script.steps[:] = [say("ok")]
+        await turn(client, service, mode=mode)
+        assert ("inject_fault" in service.script.calls[-1]["tools"]) is offered, mode
+    monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", False)
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service, mode="review")
+    assert "inject_fault" not in service.script.calls[-1]["tools"]
+    assert "inject_fault" in agent.CONSOLE_CONFIG_TOOLS and "inject_fault" in agent.allowed_tools("autonomous", True, True)
+
+
+# -- the checkpoint before the write ---------------------------------------------------------------------------------
+
+
+async def test_an_approved_fault_is_typed_only_after_a_checkpoint(client, faults, audit_events):
+    service = faults
+    plan, record = await injected(client, service)
+
+    engine_ = service.engine
+    assert engine_.order == ["snapshot", "apply"]
+    (taken,) = engine_.snapshots
+    assert NAME_RE.fullmatch(taken["checkpoint"]) and taken["user"] == "alice"
+    assert engine_.calls[0]["lines"] == FAULT_LINES and engine_.calls[0]["save"] is False
+    assert record["checkpoint"] == taken["checkpoint"]
+    applied = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+    assert applied["status"] == "applied"
+    assert applied["result"]["fault"] == {"fault_id": record["fault_id"], "recorded": True}
+    # The checkpoint's name never leaves the record and the restore card.
+    assert taken["checkpoint"] not in json.dumps(applied)
+    await service.settle()
+    (inject,) = events_named(audit_events, "assistant.fault_inject")
+    assert inject.detail == {
+        "fault_id": record["fault_id"], "lab_id": EXISTING_ID, "node_id": 1, "lines": 3, "plan_id": plan["id"],
+    }
+    everything = json.dumps([entry.detail for entry in audit_events])
+    assert "ip ospf cost 777" not in everything and taken["checkpoint"] not in everything
+
+
+async def test_a_failed_checkpoint_refuses_the_fault_with_snapshot_required(client, faults):
+    service = faults
+    plan = await fault_plan(client, service)
+    service.engine.fail_snapshot = {1}
+
+    response = await apply(client, plan["id"])
+
+    assert response.status_code == 409 and response.json()["reason"] == "snapshot_required", response.text
+    assert service.engine.calls == [] and stored_records() == []
+    again = (await client.get(f"{BASE}/plans/{plan['id']}")).json()["data"]
+    assert again["status"] == "proposed" and again["valid"]
+    # Once the checkpoint works, the same plan is typed.
+    service.engine.fail_snapshot = set()
+    assert (await apply(client, plan["id"])).status_code == 200
+    assert len(stored_records()) == 1
+
+
+async def test_a_console_refusal_of_the_checkpoint_is_snapshot_required_too(client, faults):
+    service = faults
+    plan = await fault_plan(client, service)
+    service.engine.snapshot_refusal = "console_in_use"
+
+    response = await apply(client, plan["id"])
+
+    assert response.status_code == 409 and response.json()["reason"] == "snapshot_required"
+    assert "console in use" in response.json()["message"]
+    assert service.engine.calls == [] and stored_records() == []
+
+
+async def test_a_profile_without_a_checkpoint_never_gets_a_fault(client, faults, monkeypatch):
+    service = faults
+    bare = dataclasses.replace(profiles()["ios"], snapshot=None)
+    monkeypatch.setattr(console_profiles, "profile_for_node", lambda node: bare)
+    _snapshot, _events, result = await request(client, service, "inject_fault", **fault_args())
+    assert result["error"]["reason"] == "snapshot_required" and not service._plans
+
+    # A profile that lost its checkpoint after the request: refused at the write, nothing typed.
+    monkeypatch.setattr(console_profiles, "profile_for_node", lambda node: profiles()["ios"])
+    plan = await fault_plan(client, service)
+    monkeypatch.setattr(console_profiles, "profile_for_node", lambda node: bare)
+    response = await apply(client, plan["id"])
+    assert response.status_code == 409 and response.json()["reason"] == "snapshot_required"
+    assert service.engine.calls == [] and service.engine.snapshots == []
+
+
+# -- what a fault may contain ----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("over,reason", [
+    # A line the console would redact is a credential: a fault never carries one (its record is revealed later).
+    ({"lines": ["interface Ethernet0/1", "tacacs-server key S3cr3t-Pa55"]}, "lines_refused"),
+    ({"lines": ["snmp-server community S3cr3t-Pa55 RO"]}, "lines_refused"),
+    ({"lines": ["username admin privilege 15 secret 0 hunter22"]}, "lines_refused"),
+    ({"lines": ["do reload"]}, "lines_refused"),
+    ({"lines": ["x"] * 21}, "invalid_request"),
+    ({"title": "x" * 121}, "invalid_request"),
+    ({"title": "line one\nline two"}, "invalid_request"),
+    ({"checks": []}, "invalid_request"),
+    ({"checks": CHECKS * 5}, "invalid_request"),
+    ({"checks": [{**CHECKS[0], "command": "configure terminal"}]}, "command_not_read_only"),
+    ({"checks": [{**CHECKS[0], "node_id": 9}]}, "unknown_node"),
+    ({"checks": [{**CHECKS[0], "expect": [{"pattern": "(a+)+$"}]}]}, "bad_pattern"),
+    ({"checks": [{**CHECKS[0], "status": "done"}]}, "invalid_tasks"),
+    ({"save": True}, "invalid_request"),
+])
+async def test_fault_lines_and_checks_pass_the_same_rules(client, faults, over, reason):
+    service = faults
+    _snapshot, _events, result = await request(client, service, "inject_fault", **fault_args(**over))
+    assert result["error"]["reason"] == reason, result
+    assert not service._plans and service.engine.calls == []
+    # A refused credential line never comes back in the refusal.
+    assert "S3cr3t-Pa55" not in json.dumps(result) and "hunter22" not in json.dumps(result)
+
+
+# -- the record ------------------------------------------------------------------------------------------------------
+
+
+async def test_the_record_is_private_and_complete(client, faults):
+    service = faults
+    plan, record = await injected(client, service)
+
+    path = lab_faults.faults_path(lab_file())
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert not [name for name in os.listdir(path.parent) if name.endswith(".tmp")]
+    assert re.fullmatch(r"[0-9a-f]{32}", record["fault_id"])
+    assert {key: record[key] for key in ("lab_id", "node_id", "node_name", "title", "lines", "created_by", "plan_id",
+                                         "state", "revealed_at", "restored_at")} == {
+        "lab_id": EXISTING_ID, "node_id": 1, "node_name": "R1", "title": TITLE, "lines": FAULT_LINES,
+        "created_by": "alice", "plan_id": plan["id"], "state": "active", "revealed_at": None, "restored_at": None,
+    }
+    assert record["checks"] == [{**CHECKS[0], "expect": [{"pattern": "FULL", "present": True}], "match": "all"}]
+    assert NAME_RE.fullmatch(record["checkpoint"])
+    assert record["snapshot_taken_at"] <= record["created_at"] and record["profile_id"] == "ios"
+
+
+async def test_a_failed_fault_run_writes_no_record(client, faults):
+    service = faults
+    plan = await fault_plan(client, service)
+    service.engine.status = "failed"
+    response = await apply(client, plan["id"])
+    assert response.status_code == 409 and stored_records() == []
+
+
+async def test_the_record_outlives_the_service_and_restores_from_its_checkpoint(client, faults, make_service,
+                                                                                 audit_events):
+    service = faults
+    _plan, record = await injected(client, service)
+    checkpoint = record["checkpoint"]
+
+    # A restart: a new service with no conversations, plans or grants.
+    fresh = make_service()
+    assert not fresh._plans and not fresh._conversations
+    (shown,) = await listed(client)
+    assert shown["fault_id"] == record["fault_id"] and shown["state"] == "active" and shown["lines"] == 3
+    assert "ip ospf cost 777" not in json.dumps(shown) and checkpoint not in json.dumps(shown)
+
+    response = await restore(client, record["fault_id"])
+    assert response.status_code == 201, response.text
+    plan = response.json()["data"]["plan"]
+    assert plan["kind"] == "console_restore" and plan["confirm_required"]
+    assert plan["preview"]["diff"]["checkpoint_file"] == checkpoint
+    assert plan["preview"]["diff"]["fault"] == {"fault_id": record["fault_id"], "title": TITLE}
+    # Asked again, the same plan waits.
+    assert (await restore(client, record["fault_id"])).json()["data"]["plan"]["id"] == plan["id"]
+    assert (await apply(client, plan["id"])).json()["reason"] == "confirm_required"
+
+    response = await apply(client, plan["id"], {"confirm": True})
+
+    assert response.status_code == 200, response.text
+    (restored,) = fresh_engine_restores(faults)
+    assert restored["checkpoint"] == checkpoint and restored["user"] == "alice"
+    assert restored["snapshot_host"] == record["snapshot_host"]
+    (after,) = stored_records()
+    assert after["state"] == "restored" and after["restored_at"] is not None
+    assert (await listed(client))[0]["state"] == "restored"
+    assert (await restore(client, record["fault_id"])).json()["reason"] == "fault_restored"
+    await fresh.settle()
+    (audit,) = events_named(audit_events, "assistant.fault_restore")
+    assert audit.detail == {"fault_id": record["fault_id"], "lab_id": EXISTING_ID, "node_id": 1, "plan_id": plan["id"]}
+    assert audit.outcome == "success"
+
+
+def fresh_engine_restores(service):
+    return service.engine.restores
+
+
+async def test_a_failed_restore_keeps_the_fault_open(client, faults):
+    service = faults
+    _plan, record = await injected(client, service)
+    plan = (await restore(client, record["fault_id"])).json()["data"]["plan"]
+    service.engine.restore_status = "failed"
+    response = await apply(client, plan["id"], {"confirm": True})
+    assert response.status_code == 409
+    assert stored_records()[0]["state"] == "active"
+
+
+@pytest.mark.parametrize("change", ["node_removed", "node_replaced", "lab_replaced"])
+async def test_a_fault_whose_node_or_lab_changed_is_gone(client, faults, labs, change, audit_events):
+    service = faults
+    _plan, record = await injected(client, service)
+    lab = json.loads((labs / LAB).read_text())
+    if change == "node_removed":
+        del lab["nodes"]["1"]
+    elif change == "node_replaced":
+        lab["nodes"]["1"]["extras"]["uuid"] = "u-new"
+    else:
+        lab["id"] = OTHER_ID
+    write_lab(labs, LAB, lab)
+
+    response = await restore(client, record["fault_id"])
+
+    assert response.status_code == 409 and response.json()["reason"] == "fault_gone", response.text
+    assert stored_records()[0]["state"] == "gone"
+    assert service.engine.restores == []
+    assert (await listed(client))[0]["state"] == "gone"
+    tasks = (await client.get(TASKS)).json()["data"]["tasks"]
+    assert not [task for task in tasks if str(task["id"]).startswith("fault:")]
+    await service.settle()
+    (audit,) = events_named(audit_events, "assistant.fault_restore")
+    assert audit.outcome == "failed" and audit.detail["reason"] == "fault_gone"
+
+
+async def test_a_restore_plan_goes_stale_once_the_fault_is_restored_elsewhere(client, faults):
+    service = faults
+    _plan, record = await injected(client, service)
+    plan = (await restore(client, record["fault_id"])).json()["data"]["plan"]
+    await lab_faults.update_record(lab_file(), record["fault_id"], lambda stored: stored.update(state="restored"))
+    response = await apply(client, plan["id"], {"confirm": True})
+    assert response.status_code == 409 and response.json()["reason"] == "plan_stale"
+    assert service.engine.restores == []
+
+
+# -- reveal and who may see a fault ----------------------------------------------------------------------------------
+
+
+async def test_reveal_needs_confirmation_and_returns_the_lines(client, faults, audit_events):
+    service = faults
+    _plan, record = await injected(client, service)
+    fault_id = record["fault_id"]
+
+    assert (await reveal(client, fault_id, {"confirm": False})).json()["reason"] == "confirm_required"
+    assert (await reveal(client, fault_id, {"confirm": "true"})).status_code == 422
+    assert (await reveal(client, fault_id, {})).status_code == 422
+    assert stored_records()[0]["revealed_at"] is None
+
+    response = await reveal(client, fault_id)
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["lines"] == FAULT_LINES and data["title"] == TITLE and data["node"] == {"node_id": 1, "name": "R1"}
+    assert data["state"] == "revealed" and data["revealed_at"]
+    assert stored_records()[0]["state"] == "revealed"
+    # A revealed fault is still on the device: its task stays, and it can still be restored.
+    tasks = (await client.get(TASKS)).json()["data"]["tasks"]
+    assert [task["id"] for task in tasks] == [f"fault:{fault_id}"]
+    assert (await restore(client, fault_id)).status_code == 201
+    await service.settle()
+    (audit,) = events_named(audit_events, "assistant.fault_reveal")
+    assert audit.detail == {"fault_id": fault_id, "lab_id": EXISTING_ID, "node_id": 1, "lines": 3}
+
+
+async def test_another_user_cannot_see_reveal_restore_or_check_a_fault(client, faults, who, monkeypatch):
+    service = faults
+    _plan, record = await injected(client, service)
+    fault_id = record["fault_id"]
+
+    who["user"] = BOB
+    assert await listed(client) == []
+    assert (await reveal(client, fault_id)).status_code == 404
+    response = await restore(client, fault_id)
+    assert response.status_code == 404 and response.json()["reason"] == "not_found"
+    tasks = (await client.get(TASKS)).json()["data"]["tasks"]
+    assert tasks == []
+    check = await client.post(f"{TASKS}/fault:{fault_id}/steps/1/check")
+    assert check.status_code == 404 and check.json()["reason"] == "no_such_step"
+    assert service.checker.calls == []
+    assert stored_records()[0]["revealed_at"] is None
+
+    # The lab's owner (from the database) may.
+    owned_by(monkeypatch, "bob")
+    assert [fault["fault_id"] for fault in await listed(client)] == [fault_id]
+    assert (await reveal(client, fault_id)).status_code == 200
+
+    # So may an administrator, of a lab they do not own.
+    owned_by(monkeypatch, "carol")
+    who["user"] = ROOT
+    assert [fault["fault_id"] for fault in await listed(client)] == [fault_id]
+    assert (await restore(client, fault_id)).status_code == 201
+
+
+async def test_fault_routes_are_for_a_signed_in_person_only():
+    from app.services import api_tokens
+
+    lab = "/api/labs/{lab_path:path}"
+    for key in (("GET", f"{lab}/faults"), ("POST", f"{lab}/faults/{{fault_id}}/reveal"),
+                ("POST", f"{lab}/faults/{{fault_id}}/restore")):
+        assert api_tokens.is_session_only(*key) and key not in api_tokens.REST_PAT_ROUTES
+
+
+async def test_an_unknown_or_malformed_fault_id_is_not_found(client, faults):
+    assert (await reveal(client, "0" * 32)).status_code == 404
+    assert (await reveal(client, "not-an-id")).status_code == 422
+    assert (await restore(client, "f" * 32)).status_code == 404
+
+
+# -- the synthetic task ----------------------------------------------------------------------------------------------
+
+
+async def test_the_fault_is_a_task_checked_from_device_output(client, faults):
+    service = faults
+    _plan, record = await injected(client, service)
+    task_id = f"fault:{record['fault_id']}"
+
+    data = (await client.get(TASKS)).json()["data"]
+    (task,) = data["tasks"]
+    assert task["id"] == task_id and task["title"] == f"Practice fault: {TITLE}"
+    assert task["fault"]["node_name"] == "R1"
+    (step,) = task["steps"]
+    # Like any student's view: the command, never the patterns; no hints.
+    assert step["id"] == 1 and step["checks"] == [{"node_id": 1, "command": "show ip ospf neighbor", "match": "all"}]
+    assert step["hints_available"] == {"nudge": False, "command": False, "solution": False}
+    assert "ip ospf cost 777" not in json.dumps(data)
+    # The editor's list (which a save writes back) never holds it.
+    who_root = (await client.get(f"{TASKS}?include_hints=1"))
+    assert who_root.status_code == 403 or all(
+        not str(item["id"]).startswith("fault:") for item in who_root.json()["data"]["tasks"]
+    )
+
+    service.checker.outputs[(1, "show ip ospf neighbor")] = "10.0.0.2  1  INIT/DROTHER"
+    first = await client.post(f"{TASKS}/{task_id}/steps/1/check")
+    assert first.status_code == 200, first.text
+    assert first.json()["data"]["status"] == "not_done"
+    service.checker.outputs[(1, "show ip ospf neighbor")] = "10.0.0.2  1  FULL/DR"
+    second = (await client.post(f"{TASKS}/{task_id}/steps/1/check")).json()["data"]
+    assert second["status"] == "done" and second["evidence"][0]["matched"] == [True]
+    assert [call_["commands"] for call_ in service.checker.calls] == [["show ip ospf neighbor"]] * 2
+
+    progress = (await client.get(f"{TASKS}/progress")).json()["data"]
+    assert progress["tasks"][task_id]["1"]["status"] == "done"
+    assert (await client.post(f"{TASKS}/{task_id}/steps/2/check")).json()["reason"] == "no_such_step"
+    assert (await client.post(f"{TASKS}/{task_id}/steps/1/hint", json={"level": "nudge"})).status_code == 422
+    assert (await client.post(f"{TASKS}/fault:xyz/steps/1/check")).status_code == 422
+
+
+async def test_an_editor_never_gets_the_fault_in_the_list_they_save(client, faults, who):
+    service = faults
+    who["user"] = ROOT
+    _plan, _record = await injected(client, service)
+    editor = (await client.get(f"{TASKS}?include_hints=1")).json()["data"]["tasks"]
+    student = (await client.get(TASKS)).json()["data"]["tasks"]
+    assert editor == [] and len(student) == 1
+
+
+async def test_a_restored_fault_leaves_the_tasks(client, faults):
+    service = faults
+    _plan, record = await injected(client, service)
+    plan = (await restore(client, record["fault_id"])).json()["data"]["plan"]
+    assert (await apply(client, plan["id"], {"confirm": True})).status_code == 200
+    assert (await client.get(TASKS)).json()["data"]["tasks"] == []
+    check = await client.post(f"{TASKS}/fault:{record['fault_id']}/steps/1/check")
+    assert check.json()["reason"] == "no_such_step"
+
+
+async def test_the_model_checks_a_fault_task_and_reads_only_its_title(client, faults, make_service):
+    service = faults
+    _plan, record = await injected(client, service)
+    task_id = f"fault:{record['fault_id']}"
+    service.checker.outputs[(1, "show ip ospf neighbor")] = "FULL"
+
+    service.script.steps[:] = [use(call("get_tasks")), use(call("check_my_work", task_id=task_id, step_id=1)),
+                               say("Checked.")]
+    snapshot, _events = await turn(client, service, "How am I doing?", mode="observe")
+
+    calls = service.script.calls
+    listing = payload(tool_messages(calls[-2])[-1])["untrusted_data"]
+    assert listing["tasks"] == [{
+        "id": task_id, "title": f"Practice fault: {TITLE}", "practice_fault": True,
+        "steps": [{"id": 1, "text": "Find and fix the practice fault.", "checks": 1, "status": "not_checked"}],
+    }]
+    checked = payload(tool_messages(calls[-1])[-1])["untrusted_data"]
+    assert checked["status"] == "done"
+    assert [step["label"] for step in snapshot["steps"]] == ["Read the lab's tasks", "Check: done"]
+
+
+# -- Autonomous mode -------------------------------------------------------------------------------------------------
+
+
+async def test_autonomous_mode_applies_a_fault_under_the_grant_after_its_checkpoint(client, faults, autonomous_on):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+
+    await auto_turn(client, service, conversation_id, use(call("inject_fault", **fault_args())), say("Done."))
+
+    result = data_of(results(service)[0])
+    assert result["status"] == "applied", result
+    # The grant's snapshot of the node (#563), then the fault's own checkpoint, then the fault.
+    assert service.engine.order[:3] == ["snapshot", "snapshot", "apply"]
+    first, second = service.engine.snapshots[:2]
+    (record,) = stored_records()
+    assert record["checkpoint"] == second["checkpoint"] != first["checkpoint"]
+    held = service._grants[grant["id"]]
+    assert (held.plans_applied, held.lines_used) == (1, 3)
+    # The model learns it was typed and recorded, never the lines, the device's answers or the checkpoint.
+    assert result["result"] == {"status": "applied", "reason": None, "committed": None, "rolled_back": None,
+                                "lines": 3, "lines_ok": 3, "recorded": True}
+    assert "preview" not in result and "ip ospf cost 777" not in json.dumps(result)
+    assert record["checkpoint"] not in json.dumps(service.script.calls)
+
+
+async def test_autonomous_mode_keeps_a_fault_a_card_when_its_checkpoint_fails(client, faults, autonomous_on):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+    service.engine.fail_snapshot = {2}
+
+    await auto_turn(client, service, conversation_id, use(call("inject_fault", **fault_args())), say("Done."))
+
+    result = data_of(results(service)[0])
+    assert result["status"] == "awaiting_approval" and result["autonomy"]["reason"] == "snapshot_required", result
+    assert service.engine.calls == [] and stored_records() == []
+    assert service._grants[grant["id"]].plans_applied == 0
+
+
+# -- the model never reaches a fault's content -----------------------------------------------------------------------
+
+
+async def test_the_model_has_no_way_to_list_or_reveal_faults(client, faults):
+    service = faults
+    names = {spec.name for mode in agent.MODES for spec in agent.tool_specs(mode, True, True)}
+    assert {name for name in names if "fault" in name} == {"inject_fault"}
+    _plan, record = await injected(client, service)
+
+    # api_get reaches only routes a token may read: the faults are not one of them.
+    service.script.steps[:] = [use(call("api_get", path=f"/api/labs/{LAB}/faults")), say("I cannot.")]
+    await turn(client, service, "Show the faults", mode="review")
+    result = payload(tool_messages(service.script.calls[-1])[-1])
+    assert "error" in result and "ip ospf cost 777" not in json.dumps(result)
+    system = service.script.calls[-1]["messages"][0]["content"]
+    assert "Never reveal or hint at what a fault changed" in system
+
+    # Later turns of the conversation carry the outcome without the fault's lines.
+    service.script.steps[:] = [say("ok")]
+    await turn(client, service, "What happened?", mode="review")
+    later = json.dumps(service.script.calls[-1]["messages"])
+    assert "ip ospf cost 777" not in later

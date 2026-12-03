@@ -256,6 +256,46 @@ def _vet_pattern(pattern: str) -> None:
         raise TaskError("bad_pattern", str(exc)) from None
 
 
+def _vet_check(check: dict, nodes: dict, here: str) -> None:
+    """One shaped check against the lab: its node exists, its command is read-only there, its patterns are safe.
+    Normalizes the command in place."""
+    node = nodes.get(str(check["node_id"]))
+    if not isinstance(node, dict):
+        raise TaskError("unknown_node", f"The lab has no node {check['node_id']}.", path=f"{here}.node_id")
+    try:
+        check["command"], _profile = classify_check_command(node, check["command"])
+    except TaskError as exc:
+        raise TaskError(exc.reason, exc.message, path=f"{here}.command") from None
+    for k, expect in enumerate(check["expect"]):
+        try:
+            _vet_pattern(expect["pattern"])
+        except TaskError as exc:
+            raise TaskError(exc.reason, exc.message, path=f"{here}.expect[{k}].pattern") from None
+
+
+def validate_checks(data: Any, lab_data: dict, *, max_checks: int = MAX_CHECKS, path: str = "checks") -> list[dict]:
+    """The normalized checks for ``data`` (a list of 1..``max_checks`` checks), checked against ``lab_data`` exactly
+    as a task step's checks are, or :class:`TaskError`. A practice fault's checks (#564) use it too."""
+    if not isinstance(data, list) or not data:
+        raise TaskError("invalid_tasks", f"{path} must be a list of 1 to {max_checks} checks.", path=path)
+    if len(data) > max_checks:
+        raise TaskError("too_many", f"At most {max_checks} checks.", path=path)
+    checks: list[dict] = []
+    for index, item in enumerate(data):
+        here = f"{path}[{index}]"
+        try:
+            checks.append(_Check.model_validate(item).model_dump())
+        except ValidationError as exc:
+            first = exc.errors()[0]
+            raise TaskError(
+                "invalid_tasks", f"{here}: {first['msg']}", path=here + ("." + _path(first["loc"]) if first["loc"] else ""),
+            ) from None
+    nodes = lab_data.get("nodes") or {}
+    for index, check in enumerate(checks):
+        _vet_check(check, nodes, f"{path}[{index}]")
+    return checks
+
+
 def validate_tasks(data: Any, lab_data: dict) -> list[dict]:
     """The normalized tasks for ``data``, checked against ``lab_data``, or :class:`TaskError`.
 
@@ -280,19 +320,7 @@ def validate_tasks(data: Any, lab_data: dict) -> list[dict]:
                 raise TaskError("invalid_tasks", f"Step id {step['id']} is used twice in the task.", path=f"{where}.id")
             steps.add(step["id"])
             for number, check in enumerate(step["checks"]):
-                here = f"{where}.checks[{number}]"
-                node = nodes.get(str(check["node_id"]))
-                if not isinstance(node, dict):
-                    raise TaskError("unknown_node", f"The lab has no node {check['node_id']}.", path=f"{here}.node_id")
-                try:
-                    check["command"], _profile = classify_check_command(node, check["command"])
-                except TaskError as exc:
-                    raise TaskError(exc.reason, exc.message, path=f"{here}.command") from None
-                for k, expect in enumerate(check["expect"]):
-                    try:
-                        _vet_pattern(expect["pattern"])
-                    except TaskError as exc:
-                        raise TaskError(exc.reason, exc.message, path=f"{here}.expect[{k}].pattern") from None
+                _vet_check(check, nodes, f"{where}.checks[{number}]")
     return tasks
 
 
@@ -659,21 +687,23 @@ class TaskChecker:
         return self._console if self._console is not None else get_console_command_service()
 
     async def check(
-        self, *, user: UserRead, scoped: str, task_id: int, step_id: int, settings: Any = None,
-        credential_id: str | None = None,
+        self, *, user: UserRead, scoped: str, task_id: int | str, step_id: int, settings: Any = None,
+        credential_id: str | None = None, db: Any = None,
     ) -> dict:
         """Run the step's checks as ``user`` and store and return the outcome.
 
+        ``task_id`` is an authored task's id, or ``fault:<fault_id>`` for a practice fault's synthetic task (#564
+        part 5c), which only the fault's creator, the lab's owner (read through ``db``) and administrators see.
         Returns ``{task_id, step_id, status, reason, checked_at, evidence}``. Raises :class:`TaskError` for a
         refusal before anything ran (``console_disabled``, ``no_such_step``, ``no_checks``).
         """
         console_allowed(settings or get_settings(), user)
         lab_file, lab_data = await load_lab(scoped)
-        _task, step = find_step(read_tasks(lab_data), task_id, step_id)
+        lab_id = lab_identity(lab_file, lab_data)
+        step = await self._step(user, scoped, lab_file, lab_data, lab_id, task_id, step_id, db)
         checks = step["checks"]
         if not checks:
             raise TaskError("no_checks", "This step has no checks, so only its author can confirm it.")
-        lab_id = lab_identity(lab_file, lab_data)
 
         evidence: list[dict] = []
         failures: list[str] = []
@@ -736,6 +766,21 @@ class TaskChecker:
             "task_id": task_id, "step_id": step_id, "status": status, "reason": reason,
             "checked_at": checked_at, "evidence": evidence,
         }
+
+    @staticmethod
+    async def _step(user, scoped, lab_file, lab_data, lab_id, task_id, step_id, db) -> dict:
+        """The step to check: an authored one, or the one step of a practice fault the caller may see."""
+        if isinstance(task_id, str):
+            from app.services import lab_faults
+
+            match = lab_faults.TASK_ID_RE.fullmatch(task_id)
+            if match is None or step_id != lab_faults.STEP_ID:
+                raise TaskError("no_such_step", "That task step does not exist.")
+            for task in await lab_faults.open_tasks(user, scoped, lab_file, lab_data, db, lab_id):
+                if task["id"] == task_id:
+                    return task["steps"][0]
+            raise TaskError("no_such_step", "That task step does not exist.")
+        return find_step(read_tasks(lab_data), task_id, step_id)[1]
 
     async def _outputs(self, user, credential_id, lab_file, lab_id, lab_data, checks, scoped) -> list:
         """For each check, ``(output text, profile, truncated)`` or the reason it could not run.
@@ -863,23 +908,29 @@ LEVEL_RULES = {
 }
 
 
-def model_view(tasks: list[dict], progress: dict) -> list[dict]:
+def model_view(tasks: list[dict], progress: dict, faults: list[dict] = ()) -> list[dict]:
     """Tasks as the model reads them: no hints, no checks, with the caller's progress per step.
 
+    ``faults`` are practice faults' synthetic tasks (#564 part 5c): the model reads only their title and status,
+    never what the fault changed, on which node, or how it is checked.
     A verdict reached with checks that have changed since reads as not checked.
     """
-    progress = current_progress(tasks, progress)
+    progress = current_progress([*tasks, *faults], progress)
     out = []
-    for task in tasks:
+    for task in [*tasks, *faults]:
+        fault = "fault" in task
         steps = []
         for step in task["steps"]:
             entry = (progress.get("tasks") or {}).get(str(task["id"]), {}).get(str(step["id"]), {})
             shown: dict[str, Any] = {
-                "id": step["id"], "text": step["text"], "checks": len(step["checks"]),
-                "status": entry.get("status", "not_checked"),
+                "id": step["id"], "text": "Find and fix the practice fault." if fault else step["text"],
+                "checks": len(step["checks"]), "status": entry.get("status", "not_checked"),
             }
             if entry.get("reason"):
                 shown["reason"] = entry["reason"]
             steps.append(shown)
-        out.append({"id": task["id"], "title": task["title"], "body": task["body"], "steps": steps})
+        if fault:
+            out.append({"id": task["id"], "title": task["title"], "practice_fault": True, "steps": steps})
+        else:
+            out.append({"id": task["id"], "title": task["title"], "body": task["body"], "steps": steps})
     return out

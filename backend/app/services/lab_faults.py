@@ -1,0 +1,311 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+"""Practice faults (#564): the server's record of a fault the assistant typed on a node.
+
+A fault is a reviewed console configuration plan (``inject_fault``) that the
+server applies only after it saved the node's configuration to a checkpoint
+file on the device. Once the fault's lines were typed, the record written here
+is what makes the exercise last beyond the conversation and the process:
+
+* **Reveal** returns the lines the fault typed (they passed the console
+  profile's deny rules, so they carry no credentials).
+* **Restore** asks for a ``console_restore`` plan against the stored checkpoint
+  file; the user approves it like any restore.
+* **The synthetic task** ``fault:<fault_id>`` lists the fault's checks in the
+  tasks panel, so check my work tells when the fault is fixed.
+
+Boundaries:
+
+* One 0600 file per lab (``<lab sidecar>/.assistant/faults.json``), written
+  atomically under a per-file lock, and only after a successful apply.
+* A record is open to the account that created it, the lab's owner (from the
+  database) and administrators. Anyone else is told it does not exist.
+* The model never reads this store: it sees a fault only as the title of its
+  synthetic task.
+* Audit rows carry ids and counts, never the lines, the checks or the
+  checkpoint file's name.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import secrets
+import time
+from pathlib import Path
+from typing import Any
+
+from app.schemas.user import UserRead
+from app.services import audit_service
+from app.services.console_recording import lab_recordings_sidecar
+
+logger = logging.getLogger(__name__)
+
+FAULTS_FILE = "faults.json"
+#: Records one lab keeps; past it the oldest ended (restored or gone) ones go first, then the oldest.
+MAX_FAULTS = 50
+MAX_FAULT_LINES = 20
+MAX_FAULT_CHECKS = 4
+MAX_TITLE_CHARS = 120
+
+ACTIVE = "active"
+REVEALED = "revealed"
+RESTORED = "restored"
+GONE = "gone"
+STATES = (ACTIVE, REVEALED, RESTORED, GONE)
+#: States in which the fault is still on the device, as far as the server knows.
+OPEN_STATES = (ACTIVE, REVEALED)
+
+TASK_PREFIX = "fault:"
+TASK_ID_RE = re.compile(r"^fault:([0-9a-f]{32})$")
+FAULT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+#: The one step of a fault's synthetic task.
+STEP_ID = 1
+
+
+class FaultError(Exception):
+    """A fault request refused: a stable ``reason``, a readable ``message`` and the HTTP ``status``."""
+
+    def __init__(self, status: int, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+        self.message = message
+
+
+# ---------------------------------------------------------------------------
+# Store
+# ---------------------------------------------------------------------------
+
+
+def faults_path(lab_file: Path) -> Path:
+    return lab_recordings_sidecar(Path(lab_file)) / ".assistant" / FAULTS_FILE
+
+
+def _load(path: Path) -> list[dict]:
+    """The stored records, or none when the file is missing or unreadable. Malformed entries are dropped."""
+    try:
+        with path.open(encoding="utf-8") as handle:
+            stored = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    records = stored.get("faults") if isinstance(stored, dict) else None
+    return [
+        record for record in records or []
+        if isinstance(record, dict) and isinstance(record.get("fault_id"), str) and FAULT_ID_RE.fullmatch(record["fault_id"])
+    ]
+
+
+def _store(path: Path, records: list[dict]) -> None:
+    from app.services.lab_tasks import _store as store_private
+
+    store_private(path, {"faults": records})
+
+
+def _lock(path: Path) -> asyncio.Lock:
+    from app.services.lab_tasks import _lock_for
+
+    return _lock_for(path)
+
+
+async def read_records(lab_file: Path) -> list[dict]:
+    path = faults_path(lab_file)
+    async with _lock(path):
+        return await asyncio.to_thread(_load, path)
+
+
+def _trim(records: list[dict]) -> list[dict]:
+    while len(records) > MAX_FAULTS:
+        ended = [record for record in records if record.get("state") in (RESTORED, GONE)]
+        victim = min(ended or records, key=lambda record: float(record.get("created_at") or 0))
+        records.remove(victim)
+    return records
+
+
+async def add_record(lab_file: Path, record: dict) -> None:
+    """Store a new record (after its fault was typed)."""
+    path = faults_path(lab_file)
+
+    def work() -> None:
+        records = _load(path)
+        records.append(record)
+        _store(path, _trim(records))
+
+    async with _lock(path):
+        await asyncio.to_thread(work)
+
+
+async def update_record(lab_file: Path, fault_id: str, change) -> dict | None:
+    """Apply ``change(record)`` to one record under the file's lock; returns the stored record, or ``None``."""
+    path = faults_path(lab_file)
+
+    def work() -> dict | None:
+        records = _load(path)
+        for record in records:
+            if record["fault_id"] == fault_id:
+                change(record)
+                _store(path, records)
+                return dict(record)
+        return None
+
+    async with _lock(path):
+        return await asyncio.to_thread(work)
+
+
+def new_record(
+    *, lab_id: str, node_id: int, node_name: str, node_identity: list, title: str, lines: list[str], checks: list[dict],
+    checkpoint: str, snapshot_taken_at: float, snapshot_host: str | None, profile_id: str, created_by: str,
+    plan_id: str,
+) -> dict:
+    """A fault record. ``checkpoint`` is the device file the fault is restored from; ``snapshot_host`` the host name
+    the device showed when it was saved (a restore may set it back); ``node_identity`` tells the node from a
+    node that reused its id."""
+    return {
+        "fault_id": secrets.token_hex(16), "lab_id": lab_id, "node_id": int(node_id), "node_name": node_name,
+        "node_identity": list(node_identity), "title": title, "lines": list(lines), "checks": list(checks),
+        "checkpoint": checkpoint, "snapshot_taken_at": float(snapshot_taken_at), "snapshot_host": snapshot_host,
+        "profile_id": profile_id, "created_by": created_by, "created_at": time.time(), "plan_id": plan_id,
+        "revealed_at": None, "restored_at": None, "state": ACTIVE,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Access and views
+# ---------------------------------------------------------------------------
+
+
+async def lab_owner(db: Any, scoped: str) -> str | None:
+    """The lab's registered owner, or ``None`` (an unregistered lab, or a database that cannot be read)."""
+    if db is None:
+        return None
+    from app.services.lab_service import LabService
+
+    try:
+        row = await LabService(db).get_lab_by_filename(scoped)
+    except Exception:  # noqa: BLE001 — an unknown owner only narrows access to the creator and admins
+        logger.exception("practice faults: the owner of %s could not be read", scoped)
+        return None
+    return str(row.owner) if row is not None and getattr(row, "owner", None) else None
+
+
+class Access:
+    """Who may see a lab's faults: the creator of each, the lab's owner and administrators.
+
+    The owner is read from the database once, and only when a record is not the caller's own.
+    """
+
+    def __init__(self, user: UserRead, scoped: str, db: Any) -> None:
+        self.user = user
+        self.scoped = scoped
+        self.db = db
+        self._owner: str | None = None
+        self._owner_read = False
+
+    async def allows(self, record: dict) -> bool:
+        if getattr(self.user, "role", None) == "admin" or record.get("created_by") == self.user.username:
+            return True
+        if not self._owner_read:
+            self._owner = await lab_owner(self.db, self.scoped)
+            self._owner_read = True
+        return self._owner is not None and self._owner == self.user.username
+
+
+def state_of(record: dict, lab_id: str, lab_data: dict) -> str:
+    """The record's state as the lab is now: a fault whose lab was replaced, or whose node was removed or replaced,
+    is ``gone`` (its restore could reach another device)."""
+    from app.routers.labs import _node_identity
+
+    state = record.get("state") if record.get("state") in STATES else ACTIVE
+    if state in (RESTORED, GONE):
+        return state
+    if record.get("lab_id") != lab_id:
+        return GONE
+    node = (lab_data.get("nodes") or {}).get(str(record.get("node_id")))
+    if not isinstance(node, dict) or list(_node_identity(node)) != list(record.get("node_identity") or []):
+        return GONE
+    return state
+
+
+def _iso(stamp: Any) -> str | None:
+    if not isinstance(stamp, (int, float)):
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(stamp)))
+
+
+def public_view(record: dict, state: str) -> dict:
+    """A record as the faults list shows it: no lines, no checks, no checkpoint file."""
+    return {
+        "fault_id": record["fault_id"], "task_id": TASK_PREFIX + record["fault_id"], "title": record.get("title"),
+        "node_id": record.get("node_id"), "node_name": record.get("node_name"), "state": state,
+        "lines": len(record.get("lines") or []), "checks": len(record.get("checks") or []),
+        "created_by": record.get("created_by"), "created_at": _iso(record.get("created_at")),
+        "snapshot_taken_at": _iso(record.get("snapshot_taken_at")), "revealed_at": _iso(record.get("revealed_at")),
+        "restored_at": _iso(record.get("restored_at")),
+    }
+
+
+def task_title(record: dict) -> str:
+    return f"Practice fault: {record.get('title')}"
+
+
+def synthetic_task(record: dict) -> dict:
+    """The fault as a task of the lab: one step whose checks are the fault's (they pass once it is fixed)."""
+    node = record.get("node_name") or f"node {record.get('node_id')}"
+    return {
+        "id": TASK_PREFIX + record["fault_id"], "title": task_title(record),
+        "body": f"A practice fault was put on {node}. Find it and fix it on the device, then check your work.",
+        "fault": {"fault_id": record["fault_id"], "node_id": record.get("node_id"), "node_name": node,
+                  "state": record.get("state")},
+        "steps": [{
+            "id": STEP_ID, "text": f"Find and fix the fault on {node}.",
+            "checks": json.loads(json.dumps(record.get("checks") or [])), "hints": {},
+        }],
+    }
+
+
+async def visible(user: UserRead, scoped: str, lab_file: Path, lab_data: dict, db: Any, lab_id: str) -> list[tuple[dict, str]]:
+    """``(record, state now)`` of each of the lab's faults the caller may see, oldest first."""
+    access = Access(user, scoped, db)
+    out: list[tuple[dict, str]] = []
+    for record in await read_records(lab_file):
+        if await access.allows(record):
+            out.append((record, state_of(record, lab_id, lab_data)))
+    return out
+
+
+async def open_tasks(user: UserRead, scoped: str, lab_file: Path, lab_data: dict, db: Any, lab_id: str) -> list[dict]:
+    """The synthetic tasks of the caller's visible faults that are still on the device (active or revealed)."""
+    return [
+        synthetic_task({**record, "state": state})
+        for record, state in await visible(user, scoped, lab_file, lab_data, db, lab_id) if state in OPEN_STATES
+    ]
+
+
+async def find(user: UserRead, scoped: str, lab_file: Path, db: Any, fault_id: str) -> dict:
+    """The caller's record ``fault_id``, or :class:`FaultError` ``not_found`` (also for a record they may not see)."""
+    if not isinstance(fault_id, str) or not FAULT_ID_RE.fullmatch(fault_id):
+        raise FaultError(404, "not_found", "That practice fault does not exist.")
+    access = Access(user, scoped, db)
+    for record in await read_records(lab_file):
+        if record["fault_id"] == fault_id and await access.allows(record):
+            return record
+    raise FaultError(404, "not_found", "That practice fault does not exist.")
+
+
+# ---------------------------------------------------------------------------
+# Audit
+# ---------------------------------------------------------------------------
+
+
+async def audit(action: str, actor: str, scoped: str, detail: dict, outcome: str = "success") -> None:
+    """``assistant.fault_*``: ids and counts only. Never fails the caller."""
+    try:
+        await audit_service.record(
+            action, actor=actor, outcome=outcome, target_type="lab", target_id="/" + scoped, lab_path="/" + scoped,
+            detail=detail,
+        )
+    except Exception:  # noqa: BLE001 — the audit writer must never fail a fault request
+        logger.exception("practice faults: audit write failed")
