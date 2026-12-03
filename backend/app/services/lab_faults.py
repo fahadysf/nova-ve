@@ -40,7 +40,7 @@ from typing import Any
 
 from app.schemas.user import UserRead
 from app.services import audit_service
-from app.services.console_recording import lab_recordings_sidecar
+from app.services.console_recording import ASSISTANT_FOLDER, lab_recordings_sidecar
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +83,7 @@ class FaultError(Exception):
 
 
 def faults_path(lab_file: Path) -> Path:
-    return lab_recordings_sidecar(Path(lab_file)) / ".assistant" / FAULTS_FILE
+    return lab_recordings_sidecar(Path(lab_file)) / ASSISTANT_FOLDER / FAULTS_FILE
 
 
 class StoreUnreadable(Exception):

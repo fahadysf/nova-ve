@@ -49,6 +49,8 @@ from app.schemas.user import UserRead
 from app.services.async_utils import notify_after_mutation, run_mutation, wait_for_mutation
 from app.services.guacamole_db_service import GuacamoleDatabaseError, GuacamoleDatabaseService
 from app.services.console_recording import (
+    ASSISTANT_FOLDER,
+    lab_recordings_sidecar,
     attachment_problem,
     get_console_recorder,
     lab_recordings_dir,
@@ -4303,15 +4305,18 @@ async def move_lab(
             lab_id = recording_lab_id(source, data if isinstance(data, dict) else {})
             source_recordings = lab_recordings_dir(source, lab_id)
             target_recordings = lab_recordings_dir(target, lab_id)
+            # The assistant's per-lab stores (#564: practice faults and task progress) move with the lab.
+            source_assistant = lab_recordings_sidecar(source) / ASSISTANT_FOLDER
+            target_assistant = lab_recordings_sidecar(target) / ASSISTANT_FOLDER
         except ValueError as e:
             return {"code": 400, "status": "fail", "message": str(e)}
-        if target.exists() or target_recordings.exists():
+        if target.exists() or target_recordings.exists() or (source_assistant.exists() and target_assistant.exists()):
             return {
                 "code": 409,
                 "status": "fail",
                 "message": "A lab or recordings folder already exists at the destination (60039).",
             }
-        lab_moved = relays_relocated = False
+        lab_moved = relays_relocated = assistant_moved = False
         recorder = get_console_recorder()
         try:
             # Lazy-create the target folder, including Shared on first use.
@@ -4321,6 +4326,10 @@ async def move_lab(
             if source_recordings.exists():
                 target_recordings.parent.mkdir(parents=True, exist_ok=True)
                 source_recordings.rename(target_recordings)
+            if source_assistant.exists():
+                target_assistant.parent.mkdir(parents=True, exist_ok=True)
+                source_assistant.rename(target_assistant)
+                assistant_moved = True
             recorder.relocate_lab(source, target)
             relays_relocated = True
             if lab is not None:
@@ -4333,6 +4342,9 @@ async def move_lab(
             if lab_moved and target_recordings.exists():
                 source_recordings.parent.mkdir(parents=True, exist_ok=True)
                 target_recordings.rename(source_recordings)
+            if assistant_moved and target_assistant.exists() and not source_assistant.exists():
+                source_assistant.parent.mkdir(parents=True, exist_ok=True)
+                target_assistant.rename(source_assistant)
             if lab_moved:
                 shutil.move(str(target), str(source))
             if relays_relocated:

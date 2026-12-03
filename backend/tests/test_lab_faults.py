@@ -1105,3 +1105,70 @@ async def injected_on_r2(client, service):
     assert (await apply(client, plan["id"])).status_code == 200
     (record,) = [stored for stored in stored_records() if stored["node_id"] == 2]
     return plan, record
+
+
+# -- a lab move takes the assistant's stores with it -------------------------------------------------------------------
+
+
+MOVED = "team/moved/existing.json"
+
+
+async def move_lab(client, folder="team/moved"):
+    response = await client.post(f"/api/labs/_/{LAB}/move", json={"target_folder": folder})
+    assert response.status_code == 200 and response.json()["status"] == "success", response.text
+
+
+async def test_faults_follow_their_lab_when_it_moves(client, faults, autonomous_on, labs):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+    await auto_turn(client, service, conversation_id, use(call("inject_fault", **fault_args())), say("Done."))
+    (record,) = stored_records()
+    task_id = f"fault:{record['fault_id']}"
+    service.checker.outputs[(1, "show ip ospf neighbor")] = "FULL"
+    assert (await client.post(f"{TASKS}/{task_id}/steps/1/check")).json()["data"]["status"] == "done"
+
+    await move_lab(client)
+
+    moved_file = get_settings().LABS_DIR.resolve() / MOVED
+    assert not lab_faults.faults_path(lab_file()).exists() and lab_faults.faults_path(moved_file).exists()
+    faults_url, tasks_url = f"/api/labs/{MOVED}/faults", f"/api/labs/{MOVED}/tasks"
+    (shown,) = (await client.get(faults_url)).json()["data"]["faults"]
+    assert shown["fault_id"] == record["fault_id"] and shown["state"] == "active"
+    assert [task["id"] for task in (await client.get(tasks_url)).json()["data"]["tasks"]] == [task_id]
+    progress = (await client.get(f"{tasks_url}/progress")).json()["data"]
+    assert progress["tasks"][task_id]["1"]["status"] == "done"
+    # The session still names the old path: its summary finds the lab by its id and keeps the diff hidden.
+    assert (await summary_node(client, grant["id"]))["diff"] == HIDDEN
+
+    revealed = await client.post(f"{faults_url}/{record['fault_id']}/reveal", json={"confirm": True})
+    assert revealed.status_code == 200 and revealed.json()["data"]["lines"] == FAULT_LINES
+    plan = (await client.post(f"{faults_url}/{record['fault_id']}/restore")).json()["data"]["plan"]
+    assert (await apply(client, plan["id"], {"confirm": True})).status_code == 200
+    assert service.engine.restores[-1]["checkpoint"] == record["checkpoint"]
+    assert lab_faults._load(lab_faults.faults_path(moved_file))[0]["state"] == "restored"
+
+
+async def test_task_progress_follows_its_lab_when_it_moves(client, faults, labs):
+    service = faults
+    lab = json.loads((labs / LAB).read_text())
+    lab["tasks"] = [{"id": 1, "title": "OSPF", "steps": [{"id": 1, "text": "Neighbors", "checks": CHECKS}]}]
+    write_lab(labs, LAB, lab)
+    service.checker.outputs[(1, "show ip ospf neighbor")] = "FULL"
+    assert (await client.post(f"{TASKS}/1/steps/1/check")).json()["data"]["status"] == "done"
+
+    await move_lab(client)
+
+    progress = (await client.get(f"/api/labs/{MOVED}/tasks/progress")).json()["data"]
+    assert progress["tasks"]["1"]["1"]["status"] == "done"
+
+
+async def test_a_move_onto_a_leftover_assistant_folder_is_refused(client, faults, labs):
+    service = faults
+    await injected(client, service)
+    leftover = lab_faults.faults_path(get_settings().LABS_DIR.resolve() / MOVED)
+    leftover.parent.mkdir(parents=True)
+    leftover.write_text(json.dumps({"faults": []}))
+    response = await client.post(f"/api/labs/_/{LAB}/move", json={"target_folder": "team/moved"})
+    assert response.json()["code"] == 409
+    # Nothing moved: the lab and its faults stay where they were.
+    assert (labs / LAB).exists() and len(stored_records()) == 1

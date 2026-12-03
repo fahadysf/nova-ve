@@ -45,7 +45,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Valida
 from app.config import get_settings
 from app.schemas.user import UserRead
 from app.services import audit_service, console_profiles
-from app.services.console_recording import lab_recordings_sidecar
+from app.services.console_recording import ASSISTANT_FOLDER, lab_recordings_sidecar
 from app.services.lab_console_commands import ConsoleCommandError, get_console_command_service
 from app.services.lab_service import LabService, locked_lab_async
 from app.services.snippet_definitions import SnippetDefinitionError, _compile_pattern
@@ -506,7 +506,7 @@ def _lock_for(path: Path) -> asyncio.Lock:
 
 def progress_path(lab_file: Path, username: str) -> Path:
     digest = hashlib.sha256(username.encode()).hexdigest()[:16]
-    return lab_recordings_sidecar(Path(lab_file)) / ".assistant" / "progress" / f"{digest}.json"
+    return lab_recordings_sidecar(Path(lab_file)) / ASSISTANT_FOLDER / "progress" / f"{digest}.json"
 
 
 def _empty(lab_id: str) -> dict:
