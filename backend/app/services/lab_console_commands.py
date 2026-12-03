@@ -49,8 +49,9 @@ Safety rules, in order:
   sign-in or enable step, a line behind log lines counts only when its mode
   has a step that types text and is not the mode the run just typed at (user
   EXEC after the sign-in still gets ``enable``); otherwise the run waits as
-  for an unknown line. The idle prompt behind them is redrawn there only once
-  the step timeout passed with nothing more printed.
+  for an unknown line. There the idle prompt behind them is redrawn with the
+  redisplay key at once, but with ``^C`` only once the step timeout passed
+  with nothing more printed.
 * **Secrets.** Password keystrokes go to the device only: no cast ``"i"``
   event, no log line, no audit field, no result field. The enable secret is
   typed only right after this run's own ``enable``; a sign-in password prompt
@@ -1633,13 +1634,14 @@ class _Prepare:
                 # sign-in or the enable password prompt): the run ends here
                 # instead, even at the IOS post-boot banner (whose RETURN
                 # would submit a line of the sign-in). An idle prompt behind
-                # log lines is redrawn (below) only once the step timeout
-                # passed with nothing more printed: a prompt in a post-login
-                # banner may come before the shell reads its input. Otherwise
-                # a line the console has finished drawing goes on to the wake
-                # keys as before.
+                # log lines is redrawn (below) with the redisplay key at once
+                # (IOS Ctrl-R only redraws the line), but with ^C only once
+                # the step timeout passed with nothing more printed: a prompt
+                # in a post-login banner may come before the shell reads its
+                # input. Otherwise a line the console has finished drawing
+                # goes on to the wake keys as before.
                 answer_by, sign_in = awaiting
-                if sign_in or (not line.strip() and hidden is None):
+                if (sign_in and (hidden is None or not self.redisplay_key)) or (not line.strip() and hidden is None):
                     if answered.is_set():
                         wake_silent = False  # the last wake key's answer counts (below)
                     answered.clear()

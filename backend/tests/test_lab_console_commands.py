@@ -733,14 +733,10 @@ class _LogsAfterPrompt(FakeIol):
     ],
 )
 @pytest.mark.asyncio
-async def test_a_log_line_after_the_prompt_is_seen_through_and_the_prompt_redrawn(
-    make_env, monkeypatch, make_fake, saved, keys,
-):
+async def test_a_log_line_after_the_prompt_is_seen_through_and_the_prompt_redrawn(make_env, make_fake, saved, keys):
     """A log line printed after a prompt the profile knows does not hide it:
-    the run redraws the idle prompt with Ctrl-R. At attach it does so at once;
-    after a sign-in or enable step only once the step timeout passed with
-    nothing more printed."""
-    monkeypatch.setattr(lcc, "PREPARE_STEP_TIMEOUT", 1.0)
+    the run redraws the idle prompt with Ctrl-R and goes on at once, after a
+    sign-in or enable step too (Ctrl-R only redraws the line)."""
     env = await make_env(make_fake())
     if saved:
         console_logins.set_login(LAB_ID, NODE_UUID, username=saved[0], password=saved[1])
@@ -749,14 +745,33 @@ async def test_a_log_line_after_the_prompt_is_seen_through_and_the_prompt_redraw
 
     result = await env.run(["show vrrp"])
 
-    elapsed = loop.time() - started
     assert (result.status, result.reason) == ("succeeded", None), result
     assert _keys(env).startswith(keys)
-    if keys.startswith("\x03"):
-        # Wake keys (^C waits 2 s for an answer, Ctrl-R as long) and the step timeout before the redraw.
-        assert 1.0 <= elapsed < 8.0
-    else:
-        assert elapsed < 2.0
+    # Wake keys aside (^C waits 2 s for an answer, Ctrl-R as long), no waiting for a prompt that was drawn.
+    assert loop.time() - started < (8.0 if keys.startswith("\x03") else 2.0)
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_log_line_after_the_prompt_of_an_ios_sign_in_is_redrawn_at_once_on_the_shipped_profile(
+    make_env, monkeypatch,
+):
+    """The shipped IOS profile with the production step timeout: a log line
+    (%SEC_LOGIN, PRIV_AUTH) after ``Router#`` that follows the password is
+    redrawn with Ctrl-R at once, not after the step timeout."""
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    assert lcc.PREPARE_STEP_TIMEOUT == 15.0
+    env = await make_env(_LogsAfterPrompt(setup=False, console_login=("admin", "Pw-1"), silent_interrupt=True))
+    console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1")
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.status, result.reason) == ("succeeded", None), result
+    assert _keys(env).startswith("\x03\x12\radmin\rPw-1\r\x12terminal length 0\r")
+    # ^C and Ctrl-R wait 2 s each for an answer; the step timeout is 15 s.
+    assert loop.time() - started < 8.0
     await env.settled()
 
 
