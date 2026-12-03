@@ -894,3 +894,14 @@ async def test_a_failed_run_on_a_committing_console_is_recorded_only_when_commit
     assert (len(stored_records()) == 1) is recorded
     if recorded:
         assert stored_records()[0]["partial"] is True
+
+
+async def test_the_fault_is_typed_only_on_the_device_its_checkpoint_saw(client, faults):
+    service = faults
+    # No open console and no earlier run: the request could not confirm the device.
+    plan = await fault_plan(client, service)
+    assert plan["preview"]["diff"]["host"] is None
+    assert (await apply(client, plan["id"])).status_code == 200
+    # The checkpoint ran at "R1#": the configuration run is pinned to that host.
+    assert service.engine.snapshots[0]["expected_host"] is None
+    assert service.engine.calls[0]["expected_host"] == "R1"

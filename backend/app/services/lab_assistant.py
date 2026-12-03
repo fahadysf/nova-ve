@@ -3462,6 +3462,8 @@ class LabAssistantService:
             if not isinstance(taken, dict):
                 return taken
             checkpoint = taken
+            # The checkpoint run saw the device's prompt: the fault is typed only on that same device.
+            expected_host = expected_host or checkpoint["host"]
         extra: dict[str, Any] = {}
         release = None
         if grant is not None:
