@@ -38,6 +38,13 @@ def vyos():
     return load_profiles(SHIPPED)["vyos"]
 
 
+@pytest.fixture()
+def quick_nudge(monkeypatch):
+    """As live (#601), a restored IOS device prints log lines after its next export's prompt and no prompt after
+    them: the redisplay key that brings it back comes within the test profiles' 2 second step timeout."""
+    monkeypatch.setattr(lcc, "NUDGE_QUIET", 0.5)
+
+
 # ---------------------------------------------------------------------------
 # The profile section
 # ---------------------------------------------------------------------------
@@ -290,6 +297,7 @@ async def test_an_export_longer_than_max_chars_is_truncated_and_fails(config_env
     await env.settled()
 
 
+@pytest.mark.usefixtures("quick_nudge")
 @pytest.mark.asyncio
 async def test_ios_restore_replaces_the_configuration_across_a_host_name_change(config_env):
     device = CheckpointIol()
@@ -1280,6 +1288,7 @@ async def auto_plan(service, conversation, turn_, lines):
     return plan
 
 
+@pytest.mark.usefixtures("quick_nudge")
 @pytest.mark.asyncio
 async def test_real_engine_snapshot_then_change_then_diff_then_restore_on_ios(real_auto):
     device = CheckpointIol()
@@ -1592,6 +1601,7 @@ async def test_real_engine_the_gate_keeps_console_configuration_a_card_without_t
     await env.settled()
 
 
+@pytest.mark.usefixtures("quick_nudge")
 @pytest.mark.asyncio
 async def test_real_engine_restore_after_a_failed_change_that_set_a_host_name(real_auto):
     device = CheckpointIol()
@@ -1878,6 +1888,7 @@ async def test_real_engine_stop_during_the_vyos_checkpoint_save_backs_out(real_a
 # -- critic round 3 (#563 part 2) ------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("quick_nudge")
 @pytest.mark.asyncio
 async def test_real_engine_after_a_restore_that_sets_the_host_name_back_the_node_takes_changes_again(real_auto):
     from app.services.lab_assistant import TURN_SUCCEEDED
@@ -1935,6 +1946,7 @@ async def test_real_engine_after_a_vyos_restore_that_sets_the_host_name_back(rea
     await env.settled()
 
 
+@pytest.mark.usefixtures("quick_nudge")
 @pytest.mark.asyncio
 async def test_real_engine_the_device_host_is_the_one_of_the_run_that_ended_last(real_auto):
     """A restore asked for before a later change, but applied after it, tells the host: by applied time."""
@@ -2054,6 +2066,7 @@ def _later(monkeypatch, seconds):
     monkeypatch.setattr(service_module, "_now", lambda: real() + seconds)
 
 
+@pytest.mark.usefixtures("quick_nudge")
 @pytest.mark.parametrize("platform", ["ios", "vyos"])
 @pytest.mark.asyncio
 async def test_real_engine_the_node_host_outlives_the_plans_that_set_it(real_auto, monkeypatch, platform):
@@ -2145,6 +2158,7 @@ async def test_a_node_host_is_forgotten_after_the_conversation_ttl_unless_a_sess
     await env.settled()
 
 
+@pytest.mark.usefixtures("quick_nudge")
 @pytest.mark.asyncio
 async def test_real_engine_the_card_shows_the_host_the_node_shows_now(real_auto):
     device = CheckpointIol()
@@ -2294,6 +2308,7 @@ async def node_plan(service, conversation, turn_, node_id, lines):
     return plan
 
 
+@pytest.mark.usefixtures("quick_nudge")
 @pytest.mark.asyncio
 async def test_real_engine_two_iol_nodes_without_a_uuid_keep_their_own_hosts(real_auto):
     from app.services.lab_assistant import TURN_SUCCEEDED
@@ -2488,3 +2503,246 @@ async def test_real_engine_console_access_turned_off_cancels_an_export(real_auto
     assert device.submitted.count("show running-config") == exports
     await env.settled()
     assert not env.service.busy(ADMIN.username)
+
+
+# ---------------------------------------------------------------------------
+# #601: what the console prints after the export's last line, and log messages inside it
+# ---------------------------------------------------------------------------
+
+ROLLBACK_LOCK = "*Dec  3 04:04:43.049: Rollback:Acquired Configuration lock."
+OSPF_DOWN = ("*Dec  3 04:04:43.346: %OSPF-5-ADJCHG: Process 1, Nbr 10.0.12.2 on Ethernet0/0 from FULL to DOWN, "
+             "Neighbor Down: Interface down or detached")
+IOS_END = re.compile(r"^end$")
+
+
+def ios_prompt(line):
+    return re.fullmatch(r"[A-Za-z0-9_.-]+#[ \t]*", line) is not None
+
+
+@pytest.mark.parametrize("line, is_log", [
+    (ROLLBACK_LOCK, True),
+    (OSPF_DOWN, True),
+    ("*Dec  2 10:00:00.000: %SYS-5-CONFIG_I: Configured from console by console", True),
+    ("000123: Dec  3 04:04:43 UTC: %LINK-3-UPDOWN: Interface Ethernet0/0, changed state to down", True),
+    (".Dec 13 2026 04:04:43.049: Rollback:Released Configuration lock.", True),
+    ("end", False),
+    ("Router#", False),
+    (" description Dec  3 04:04:43.049: %not a log", False),
+    ("banner motd ^CDec  3 04:04:43.049: hello^C", False),
+    ("Dec  3 the meeting: room 4", False),
+    ("Day 2 08:00:00: start of class", False),  # a banner body line: no month name starts it
+    ("*Day 2 08:00:00: start of class", False),
+    ("*Dec  3 04:04:43.049:", False),  # nothing after the time stamp
+])
+def test_async_log_lines_are_told_from_configuration_lines(line, is_log):
+    assert bool(console_profiles.ASYNC_LOG_RE.match(line)) is is_log
+
+
+@pytest.mark.parametrize("text, expected, complete", [
+    # As captured live on IOL 15.7 after `configure replace`: blank line, prompt, two log lines after `end`.
+    (f"hostname Router\n!\nend\n\nRouter#\n{ROLLBACK_LOCK}\n{OSPF_DOWN}\n", "hostname Router\n!\nend\n", True),
+    # Log lines inside the configuration go wherever they are.
+    (f"hostname Router\n{OSPF_DOWN}\n!\n{ROLLBACK_LOCK}\nend\n", "hostname Router\n!\nend\n", True),
+    # A banner line `end` is not the last line: the export is cut after the last one.
+    ("banner motd ^C\nend\n^C\nhostname R\nend\n\nRouter#\n", "banner motd ^C\nend\n^C\nhostname R\nend\n", True),
+    # Cut short: log lines and a prompt after it never make it complete.
+    (f"hostname Router\n!\n\nRouter#\n{ROLLBACK_LOCK}\n", "hostname Router\n!\n", False),
+    # A log line glued to the `end` line is not that line.
+    (f"hostname Router\n!\nend{ROLLBACK_LOCK}\n", f"hostname Router\n!\nend{ROLLBACK_LOCK}\n", False),
+    (f"{ROLLBACK_LOCK}\n", "", False),
+])
+def test_an_ios_export_is_cut_after_end_without_log_lines(text, expected, complete):
+    assert lcc._clean_export(text, IOS_END, ios_prompt) == (expected, complete)
+
+
+def test_a_log_line_can_never_be_the_end_line():
+    # Even a profile whose end pattern a log line would match: log lines are dropped before it is looked for.
+    loose = re.compile(r"^.*lock\.$")
+    assert lcc._clean_export(f"hostname R\n{ROLLBACK_LOCK}\n", loose, ios_prompt) == ("hostname R\n", False)
+
+
+def test_an_export_without_an_end_line_loses_only_its_trailing_prompt_and_log_lines():
+    def vyos_prompt(line):
+        return re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\n$#]*\$[ \t]*", line) is not None
+
+    text = "set system host-name 'R1'\nset interfaces dummy dum1\n\nvyos@R1:~$ \r\nvyos@R1:~$ \n"
+    assert lcc._clean_export(text, None, vyos_prompt) == (
+        "set system host-name 'R1'\nset interfaces dummy dum1\n", True,
+    )
+    # A prompt-like line inside the export stays: only the trailing ones go.
+    assert lcc._clean_export("a\nvyos@R1:~$ \nb\n", None, vyos_prompt) == ("a\nvyos@R1:~$ \nb\n", True)
+
+
+@pytest.mark.usefixtures("quick_nudge")
+@pytest.mark.asyncio
+async def test_ios_restore_export_drops_the_prompt_and_log_lines_after_end(config_env):
+    device = CheckpointIol()
+    device.config_lines = ["interface Loopback1"]
+    env = await config_env(device)
+    taken = await snapshot(env)
+    assert taken.status == "taken"
+    assert (await configure(env, ["interface Loopback77"], expected_host="Router")).status == "applied"
+
+    result = await restore(env, expected_host="Router", snapshot_host="Router")
+
+    assert (result.status, result.reason) == ("restored", None), result
+    # The device printed the prompt and both log lines after `end`, and needed the redisplay key.
+    assert "\x12" in "".join(device.received)
+    assert result.export_text.endswith("!\nend\n")
+    assert "Rollback" not in result.export_text and "%OSPF" not in result.export_text
+    assert "Router#" not in result.export_text
+    assert "$9$" not in result.export_text and "enable secret [redacted]" in result.export_text
+    assert result.export_text == taken.export_text
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_log_lines_in_the_middle_of_an_ios_export_are_dropped(config_env):
+    device = CheckpointIol()
+    device.config_lines = ["interface Loopback1", " ip address 10.9.9.9 255.255.255.255"]
+    original = device.answer
+
+    async def chatty(line, send):
+        if line == "show running-config":
+            rows = device.running_config()
+            await device.emit(send, rows[:8] + [OSPF_DOWN] + rows[8:-1] + [ROLLBACK_LOCK] + rows[-1:])
+            await send(device.prompt())
+            return
+        await original(line, send)
+
+    device.answer = chatty
+    env = await config_env(device)
+
+    result = await snapshot(env)
+
+    assert (result.status, result.reason) == ("taken", None), result
+    assert "Rollback" not in result.export_text and "%OSPF" not in result.export_text
+    assert "interface Loopback1\n ip address 10.9.9.9 255.255.255.255\n!\nend\n" in result.export_text
+    assert result.export_text.endswith("end\n") and "enable secret [redacted]" in result.export_text
+    await env.settled()
+
+
+@pytest.mark.usefixtures("quick_nudge")
+@pytest.mark.asyncio
+async def test_log_lines_and_a_prompt_after_a_cut_short_ios_export_keep_it_incomplete(config_env):
+    device = CheckpointIol()
+    original = device.answer
+
+    async def cut_short(line, send):
+        if line == "show running-config":
+            await device.emit(send, device.running_config()[:-1])  # no `end`
+            await send("\r\n" + device.prompt() + f"\r\n{ROLLBACK_LOCK}\r\n")
+            return
+        await original(line, send)
+
+    device.answer = cut_short
+    env = await config_env(device)
+
+    result = await snapshot(env)
+
+    assert (result.status, result.reason) == ("failed", "export_incomplete")
+    assert device.files == {}
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_vyos_export_ending_with_the_prompt_is_clean(config_env):
+    device = CheckpointVyos()
+    device.committed = ["set interfaces dummy dum1"]
+    original = device.answer
+
+    async def prompt_twice(line, send):
+        if device.mode == "op" and line == "show configuration commands":
+            await device.emit(send, device.commands())
+            await send(device.prompt() + "\r\n" + device.prompt())
+            return
+        await original(line, send)
+
+    device.answer = prompt_twice
+    env = await config_env(device, template="vyos", node_type="qemu")
+
+    result = await env.service.export_config(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+    )
+
+    assert (result.status, result.reason) == ("taken", None), result
+    assert result.export_text == (
+        "set system host-name 'R1'\nset interfaces dummy dum1\n"
+        "set system login user vyos authentication encrypted-password [redacted]\n"
+    ), result.export_text
+    await env.settled()
+
+
+@pytest.mark.usefixtures("quick_nudge")
+@pytest.mark.asyncio
+async def test_real_engine_an_ios_restore_with_log_lines_after_end_leaves_no_difference(real_auto):
+    """The live #563 check on IOL 15.7: after `configure replace … force` the re-export ends with a blank line,
+    `Router#`, `Rollback:Acquired Configuration lock.` and an OSPF adjacency change; the restore matched."""
+    device = CheckpointIol()
+    device.config_lines = ["interface Loopback1"]
+    env, service, conversation, turn_, grant = await real_auto(device)
+    plan = await auto_plan(service, conversation, turn_, ["interface Loopback77"])
+    assert (await service._autonomy_apply(turn_, plan))["status"] == "applied"
+    created = await service.create_restore_plan(ADMIN, grant.id, NODE_ID)
+
+    status, body = await service.apply_plan(ADMIN, created["plan"]["id"], request=None, db=None, confirm=True)
+
+    assert status == 200, body
+    result = body["console_restore"]
+    assert (result["status"], result["reason"]) == ("restored", None), result
+    assert result["remaining_diff"] == {"unified": "", "added": 0, "removed": 0, "truncated": False}
+    assert "\x12" in "".join(device.received)  # the log lines did reach the console after the export
+    (node,) = autonomy.summary(grant, service._plans, 0)["nodes"]
+    assert (node["diff"]["status"], node["diff"]["added"], node["diff"]["removed"]) == ("ok", 0, 0), node["diff"]
+    assert node["diff"]["unified"] == ""
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_multi_line_banner_with_time_stamped_lines_is_kept_and_its_change_diffed(config_env, ios):
+    """A banner body line that looks like a log line but for its first word stays configuration (#601)."""
+    banner = ["banner motd ^C", "Day 2 08:00:00: start of class", "Day 2 12:30:00: lunch", "^C"]
+    device = CheckpointIol()
+    device.config_lines = [*banner, "interface Loopback1"]
+    env = await config_env(device)
+    before = await env.service.export_config(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+    )
+    assert before.status == "taken", before
+    assert "\n".join(banner) + "\ninterface Loopback1\n" in before.export_text
+    device.config_lines[1] = "Day 2 09:00:00: start of class"
+
+    after = await env.service.export_config(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+    )
+
+    assert after.status == "taken" and "Day 2 09:00:00: start of class" in after.export_text, after
+    diff = autonomy.config_diff(before.export_text, after.export_text, ios.snapshot.ignore)
+    assert (diff["added"], diff["removed"]) == (1, 1), diff
+    assert "-Day 2 08:00:00: start of class" in diff["unified"]
+    assert "+Day 2 09:00:00: start of class" in diff["unified"]
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_the_export_is_redacted_and_cleaned_off_the_event_loop(config_env, monkeypatch):
+    import threading
+
+    threads = []
+    original = lcc._clean_export
+
+    def recording(*args, **kwargs):
+        threads.append(threading.current_thread())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lcc, "_clean_export", recording)
+    device = CheckpointIol()
+    env = await config_env(device)
+
+    result = await env.service.export_config(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+    )
+
+    assert result.status == "taken" and "enable secret [redacted]" in result.export_text, result
+    assert threads and threading.main_thread() not in threads
+    await env.settled()
