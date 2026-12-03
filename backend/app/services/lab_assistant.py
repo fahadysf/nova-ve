@@ -1252,6 +1252,20 @@ def _carries_secret(profile: Any, line: str) -> bool:
     return _secret_words(line)
 
 
+def _wiped_nodes(node_ids: list, payload: dict) -> list[int]:
+    """The nodes a wipe really wiped, from its per-node results: those whose outcome is ``applied``. Without
+    per-node results (none, or cut short) only a wipe that succeeded as a whole counts for every node; otherwise none
+    does, so a practice fault is never marked gone on a node that may not have been wiped."""
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    results = data.get("results") if isinstance(data.get("results"), list) else []
+    if results and not data.get("results_truncated"):
+        return [int(entry["node_id"]) for entry in results
+                if isinstance(entry, dict) and entry.get("outcome") == "applied" and str(entry.get("node_id")).isdigit()]
+    if payload.get("status") == "success" and data.get("outcome") == "success":
+        return [int(node_id) for node_id in node_ids if str(node_id).isdigit()]
+    return []
+
+
 def _plan_fault(plan: "Plan") -> dict | None:
     """A practice fault plan's ``{title, checks}`` (#564), or ``None`` for any other plan."""
     fault = (plan.design or {}).get("fault") if plan.kind == KIND_CONSOLE_CONFIG else None
@@ -3256,7 +3270,7 @@ class LabAssistantService:
         if plan.design.get("operation") == "wipe":
             # The wipe deleted the nodes' disks, checkpoint files included.
             self._forget_nodes(plan.lab_id, plan.design.get("node_ids") or [])
-            await self._faults_erased(plan, plan.design.get("node_ids") or [], "node_wiped")
+            await self._faults_erased(plan, _wiped_nodes(plan.design.get("node_ids") or [], payload), "node_wiped")
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "success", 200, False)
         return self._success(plan, replayed=False)

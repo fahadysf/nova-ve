@@ -1239,3 +1239,41 @@ async def test_a_session_restore_undoes_the_faults_put_on_after_its_snapshot(cli
     (after,) = stored_records()
     assert (after["state"], after["restored_reason"]) == ("restored", "superseded_by_restore")
     assert service.engine.restores[0]["checkpoint"] != record["checkpoint"]
+
+
+
+async def test_a_partly_failed_wipe_makes_gone_only_the_faults_of_nodes_it_wiped(client, faults):
+    from app.schemas.lab_operations import LifecycleResponse, LifecycleResult, OutcomeSummary, TargetResult
+
+    service = faults
+    _plan, first = await injected(client, service)
+    _other, second = await injected_on_r2(client, service)
+    _snapshot, _events, result = await request(client, service, "wipe_nodes", node_ids=[1, 2])
+    wipe = service._plans[result["untrusted_data"]["plan_id"]]
+    wipe.status = "applying"
+
+    def target(node_id, outcome):
+        return TargetResult(node_id=node_id, name=f"R{node_id}", type="qemu", outcome=outcome, before="running",
+                            state="stopped" if outcome == "applied" else "running")
+
+    partial = LifecycleResponse(status="partial", message="1 of 2 nodes wiped.", data=LifecycleResult(
+        lab="/" + LAB, revision=4, operation="wipe", scope="selected", outcome="partial",
+        summary=OutcomeSummary(targets=2, applied=1, unchanged=0, failed=1),
+        results=[target(1, "failed"), target(2, "applied")],
+    ))
+    await service._lifecycle_outcome(ALICE, wipe, partial)
+
+    states = {record["fault_id"]: record["state"] for record in stored_records()}
+    assert states == {first["fault_id"]: "active", second["fault_id"]: "gone"}
+
+
+async def test_a_wipe_without_per_node_results_marks_nothing_unless_it_succeeded_whole():
+    from app.services.lab_assistant import _wiped_nodes
+
+    whole = {"status": "success", "data": {"outcome": "success", "results": []}}
+    assert _wiped_nodes([1, 2], whole) == [1, 2]
+    partial = {"status": "partial", "data": {"outcome": "partial", "results": []}}
+    assert _wiped_nodes([1, 2], partial) == []
+    cut = {"status": "partial", "data": {"outcome": "partial", "results_truncated": True,
+                                         "results": [{"node_id": 1, "outcome": "applied"}]}}
+    assert _wiped_nodes([1, 2], cut) == []
