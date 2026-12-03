@@ -24,7 +24,7 @@ The MCP panel shows **Active requests**, **Subscriptions** and **Failed** for th
 | **Model** | Empty | Provider's model identifier, up to 160 characters. Supply the exact model name. For Ollama, install the selected model on its server first, for example with `ollama pull qwen3.5:9b`. |
 | **API Key** | Empty | Enter a key if the endpoint requires it, such as a Meta Model API key for Meta (Muse). A local Ollama endpoint can be used without a key. **Show** and **Hide** control only the text you just typed. A saved key is write-only. The form shows its source and a masked hint. **Clear key** removes a vault key. |
 
-Keys saved here are encrypted at rest in the account-bound vault, with `0700` directory and `0600` file permissions. The key is kept out of the settings file and logs. Leaving the field blank keeps the saved key. When changing the base URL to a different origin (scheme, host or port), enter a new key or clear the stored vault key first. **Test connection** uses the key you type for the test and reuses a stored key only on the saved origin. When using `LAB_ASSISTANT_API_KEY` in the backend environment, set it with `LAB_ASSISTANT_BASE_URL`. The environment key is restricted to that origin, and a vault key takes precedence.
+Keys saved here are encrypted at rest in the account-bound vault, with `0700` directory and `0600` file permissions. The key is kept out of the settings file and logs. Leaving the field blank keeps the saved key. When changing the base URL to a different origin (scheme, host or port), enter a new key or clear the stored vault key first. **Test connection** uses the key you type for the test and reuses a stored key only on the saved origin. See [backend environment fallbacks](#backend-environment-fallbacks) for keys set in the backend environment.
 
 ### Advanced parameters
 
@@ -68,6 +68,8 @@ The backend uses the environment for settings without a saved value. A vault key
 | Model parameters and daily budget | `LAB_ASSISTANT_TEMPERATURE`, `LAB_ASSISTANT_MAX_TOKENS`, `LAB_ASSISTANT_DAILY_LIMIT` |
 | Tool and Review settings | `LAB_ASSISTANT_TOOLS_ENABLED`, `LAB_ASSISTANT_CONSOLE_ENABLED`, `LAB_ASSISTANT_MAX_TOOL_CALLS`, `LAB_ASSISTANT_REVIEW_ROLES` |
 | Autonomous mode | `LAB_ASSISTANT_AUTONOMOUS_ENABLED`, `LAB_ASSISTANT_AUTONOMOUS_ROLES`, `LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES`, `LAB_ASSISTANT_AUTONOMOUS_MAX_PLANS`, `LAB_ASSISTANT_AUTONOMOUS_MAX_CONFIG_LINES` |
+
+`LAB_ASSISTANT_PROTOCOL` accepts `openai_compat` or `anthropic`, and `LAB_ASSISTANT_PROVIDER` accepts the preset IDs `openrouter`, `anthropic`, `openai`, `gemini`, `meta`, `ollama` or `custom`.
 
 Use JSON arrays for the role lists and `MCP_ALLOWED_ORIGINS`.
 

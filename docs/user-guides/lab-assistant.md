@@ -268,7 +268,7 @@ In Review mode, with console access on, you can ask the assistant for a troubles
 You can point the assistant at something you are looking at, instead of copying it into the message.
 
 - **Ask about this output.** Each built-in console tab (the primary console, not the second one) has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values redacted, up to 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
-- **Needs the tools and the console tools.** Asking about a screen needs both settings. Summarizing a recording needs tools and a model that can call them. While the assistant is enabled, the buttons remain visible and are disabled when a required tool setting is off. The reason appears beside the button. If you have no console open on that node, the assistant says so.
+- **Needs the tools and the console tools.** Asking about a screen needs both settings. Summarizing a recording needs tools and a model that can call them. While the assistant is enabled, the buttons remain visible and are disabled when a required tool setting is off. The console **Ask** button shows the reason beside it. The recording **Summarize** button shows the reason in a tooltip and also displays tool-related reasons beside the button. If you have no console open on that node, the assistant says so.
 - **Summarize a recording.** In the recordings list, select a recording and choose **Summarize with the assistant**. The chip names the recording. The server checks you may view it (administrators and the lab's owner see every recording, other users only their own; anything else is "not found"), and the assistant reads it with its recording tool, which is redacted and paged.
 - **Always observe.** A question about a screen or a recording runs in Observe mode whatever mode the panel shows, with no change tools and no Autonomous grant, like a hint.
 - **Drafts.** Under an answer about an attachment, **Draft a snippet** asks for a console snippet (always in Observe mode, because `draft_snippet` is an observe tool, so it never starts an Autonomous turn), and, if you may edit the lab's tasks (administrator or editor), **Draft lab tasks from this** switches to Review mode and asks for tasks as a request you approve (see Writing tasks above).
@@ -345,6 +345,10 @@ See [Setting up](../lab-assistant/setup.md) for the provider, tools and mode set
 
 See [Audit trail](../lab-assistant/security.md#audit-trail) for activity log events.
 
+### Data and risk
+
+See [Data and risk](../lab-assistant/security.md#data-and-risk).
+
 ## Assistant API
 
 The assistant API requires a signed-in session. See [Canvas assistant REST routes](../reference/mcp.md#canvas-assistant) for turns, plans and Autonomous sessions.
@@ -389,7 +393,3 @@ No route accepts a step status. A conversation turn may carry `context: {kind: "
 | `{kind: "recording", recording_id}` | Checks the caller may view the recording (`404 not_found` for another user's recording or one that does not exist) and adds a note naming it; the model reads the text with `read_recording`. |
 
 All three contexts run in Observe mode whatever `mode` is sent. Screen and recording requests need the assistant's tools (`403 tools_disabled`; a recording also gets `409 tools_unsupported` when the model is known not to accept tool calls, since it could not read it); the screen also needs the console tools. Any other key, any text, or a kind that does not exist is refused with `422 invalid_request`. A context needs a lab (`422 invalid_context` without one). The screen text and the recording facts reach the model inside `untrusted_data`, like every tool result. Every note the server adds to your message (these facts, the outcomes of earlier plans, and the tools of the previous answer) comes first, followed by the line `The user's message:` and then your text. The assistant is told that only the text after the first such line is your request, so typing that line yourself changes nothing.
-
-### Data and risk
-
-See [Data and risk](../lab-assistant/security.md#data-and-risk).
