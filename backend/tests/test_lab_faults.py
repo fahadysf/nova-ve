@@ -1571,3 +1571,30 @@ async def test_check_and_reveal_answer_503_when_the_lock_stays_busy(client, faul
     # The global lock handler's answer, not a 500.
     for response in (checked, revealed):
         assert response.status_code == 503 and response.headers.get("retry-after") == "2", response.text
+
+
+
+async def test_a_store_that_cannot_be_opened_is_neither_set_aside_nor_written(client, faults, monkeypatch):
+    import errno
+    from pathlib import Path as RealPath
+
+    service = faults
+    _plan, record = await injected(client, service)
+    path = lab_faults.faults_path(lab_file())
+    good = path.read_text()
+    original = RealPath.open
+
+    def no_handles(self, *args, **kwargs):
+        if self == path:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(RealPath, "open", no_handles)
+    with pytest.raises(OSError):
+        await lab_faults.add_record(lab_file(), a_record())
+    with pytest.raises(OSError):
+        await lab_faults.update_record(lab_file(), record["fault_id"], lambda stored: stored.update(state="gone"),
+                                       lab_id=EXISTING_ID)
+    monkeypatch.setattr(RealPath, "open", original)
+
+    assert path.read_text() == good and not list(path.parent.glob("faults.json.unreadable-*"))

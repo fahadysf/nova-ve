@@ -228,17 +228,20 @@ async def writable_lab_file(lab_file: Path, lab_id: str):
 
 
 def set_aside_unreadable(path: Path) -> None:
-    """Rename a store that exists but cannot be read to ``<name>.unreadable-<time>`` (and log it), so the write that
-    follows starts afresh and never overwrites it."""
-    if not path.exists():
-        return
+    """Rename a store that exists but does not parse (not JSON, or not an object) to ``<name>.unreadable-<time>``
+    (and log it), so the write that follows starts afresh and never overwrites it. Raises the ``OSError`` of a
+    store that cannot be opened or read: the write is refused rather than risk replacing a good store."""
     try:
         with path.open(encoding="utf-8") as handle:
             stored = json.load(handle)
         if isinstance(stored, dict):
             return
-    except (OSError, ValueError):
-        pass
+    except FileNotFoundError:
+        return
+    except ValueError:
+        pass  # not JSON (or not text): set aside below
+    # Any other OSError (out of file handles, permissions, I/O) propagates: the store may be fine, so it is neither
+    # set aside nor written.
     aside = path.with_name(f"{path.name}.unreadable-{time.time_ns()}")
     os.replace(path, aside)
     logger.warning("assistant store %s could not be read: kept as %s, a new one is started", path, aside.name)
