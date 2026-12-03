@@ -537,16 +537,19 @@ describe('SnippetRunsPanel (#429)', () => {
   });
 });
 
-describe('SnippetRunsPanel out-of-scope runs (#463)', () => {
-  it('marks a run that overrode normal applicability, and no other', async () => {
-    const overridden = run({ out_of_scope: ['image'] });
+describe('SnippetRunsPanel image matching', () => {
+  it.each([
+    [['image'], 'Image mismatch'],
+    [['template'], 'Former template allowlist mismatch']
+  ] as const)('marks the recorded mismatch %j', async (outOfScope, label) => {
+    const overridden = run({ out_of_scope: [...outOfScope] });
     listSnippetRuns.mockResolvedValue([overridden, RUN_C]);
     loadSnippetRun.mockImplementation(async (_lab: string, id: string) => (id === overridden.id ? overridden : RUN_C));
     renderPanel();
     await waitFor(() => expect(entryIds()).toHaveLength(2));
 
     await fireEvent.click(entryOf(overridden.id));
-    expect(await screen.findByTestId('snippet-run-out-of-scope')).toHaveTextContent('Out of scope');
+    expect(await screen.findByTestId('snippet-run-out-of-scope')).toHaveTextContent(label);
 
     await fireEvent.click(entryOf(RUN_C.id));
     await waitFor(() => expect(screen.queryByTestId('snippet-run-out-of-scope')).toBeNull());

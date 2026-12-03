@@ -51,7 +51,7 @@ The canvas lives entirely under `src/lib/components/canvas/`. Key files:
 | `NetworkConfigModal.svelte` | Add / edit a network — type (bridge / NAT-Cloud / Bridge-Cloud / shared network joined from another lab), display name, subnet + DHCP fields for bridges, CIDR / DHCP / egress fields for NAT-Cloud, and the shared-network picker. |
 | `NetworkInfoContent.svelte` / `InfoFields.svelte` | Body of the network info panel (members, live DHCP state, sharing). |
 | `RecordButton.svelte` / `RecordingsPanel.svelte` / `RecordingPlayback.svelte` | Console recording control, recording list and asciinema playback. |
-| `SnippetRunner.svelte` / `SnippetRunButton.svelte` / `SnippetRunsPanel.svelte` | Console snippets: picker (template allowlist by default, **Show all** override), per-console run control and run history. |
+| `LabSnippetsPanel.svelte` / `SnippetRunner.svelte` / `SnippetRunsPanel.svelte` | Lab snippet browser and editor, image grouping and per-console run control, and run history. |
 | `InfoPanel.svelte` | One floating draggable info panel. Pointer-capture drag + viewport clamp. |
 | `InfoPanelStack.svelte` | Renders the up-to-4 open info panels in a stack. |
 

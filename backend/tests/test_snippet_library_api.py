@@ -563,6 +563,10 @@ async def test_import_refuses_a_file_that_is_not_utf8(client, store):
 async def test_broken_files_are_reported_and_can_be_inspected_and_removed(client, store):
     _plant(store, "broken.yml", "version: 1\nid: Broken\n")
     _plant(store, "misnamed.yml", CLOCK)
+    invalid_filter = CLOCK.replace("id: show-clock", "id: bad-regex").replace(
+        "console: second", "console: second\nimages: ['regex:/x{4294967295}/']",
+    )
+    _plant(store, "bad-regex.yml", invalid_filter)
     _plant(store, "ios-running-config.yml", RUNNING)
     (store.custom / "linked.yml").symlink_to(store.builtin / "ios-running-config.yml")
     (store.builtin / "shipped-broken.yml").write_text("version: 1\nid: no\n")
@@ -570,11 +574,12 @@ async def test_broken_files_are_reported_and_can_be_inspected_and_removed(client
 
     data = (await client.get(BASE)).json()["data"]
     assert {entry["filename"] for entry in data["invalid"]} == {
-        "broken.yml", "misnamed.yml", "ios-running-config.yml", "shipped-broken.yml",
+        "bad-regex.yml", "broken.yml", "misnamed.yml", "ios-running-config.yml", "shipped-broken.yml",
     }
     assert [entry["id"] for entry in data["snippets"]] == ["ios-running-config"]
     reasons = {entry["filename"]: entry["reason"] for entry in data["invalid"]}
     assert "is missing" in reasons["broken.yml"]
+    assert "images[0] is not a valid regular expression" in reasons["bad-regex.yml"]
     assert reasons["misnamed.yml"] == "The file is named misnamed.yml but declares id 'show-clock'."
     assert "built-in" in reasons["ios-running-config.yml"]
     assert {entry["source"] for entry in data["invalid"] if entry["filename"] == "shipped-broken.yml"} == {"builtin"}
@@ -618,7 +623,7 @@ async def test_saving_over_a_broken_file_repairs_it(client, store):
 # --------------------------------------------------- cache and applicability
 
 @pytest.mark.asyncio
-async def test_library_listing_names_the_templates_that_allow_a_snippet(client, store):
+async def test_library_never_consults_template_allowlists(client, store):
     (store.settings.TEMPLATES_DIR / "qemu").mkdir()
     (store.settings.TEMPLATES_DIR / "qemu" / "csr.yml").write_text(
         "type: qemu\nname: CSR\nconsole_type: telnet\nconsole_snippets: [ios-running-config]\n"
@@ -628,12 +633,9 @@ async def test_library_listing_names_the_templates_that_allow_a_snippet(client, 
     )
     assert (await client.post(BASE, json={"yaml": CLOCK})).json()["code"] == 200
     entries = {entry["id"]: entry for entry in (await client.get(BASE)).json()["data"]["snippets"]}
-    assert entries["ios-running-config"]["used_by"] == [
-        {"type": "qemu", "key": "csr", "name": "CSR"},
-        {"type": "qemu", "key": "veos", "name": "vEOS"},
-    ]
-    assert entries["show-clock"]["used_by"] == [{"type": "qemu", "key": "veos", "name": "vEOS"}]
-    # Deleting the definition leaves the template's allowlist alone.
+    assert {"ios-running-config", "show-clock"} <= entries.keys()
+    assert all(entry["used_by"] == [] for entry in entries.values())
+    # Deleting a definition does not edit a legacy template on disk.
     assert (await client.delete(f"{BASE}/show-clock")).json()["code"] == 200
     assert "show-clock" in (store.settings.USER_TEMPLATES_DIR / "veos.yml").read_text()
 

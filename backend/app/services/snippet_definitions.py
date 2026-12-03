@@ -48,6 +48,7 @@ CAPTURE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VARIABLE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,31}$")
 MODE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 IMAGE_PATTERN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:*?!\[\]-]{0,127}$")
+IMAGE_REGEX_PREFIX = "regex:/"
 PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z][A-Za-z0-9_]*)\s*\}\}")
 # One CLI token: letters, digits and the punctuation interface names and
 # ranges use. No whitespace, quotes, separators or shell metacharacters.
@@ -428,7 +429,7 @@ def _compile_pattern(value: object, where: str) -> re.Pattern[str]:
         _fail(where, "must not contain control characters.")
     try:
         compiled = re.compile(pattern)
-    except re.error as exc:
+    except (re.error, OverflowError) as exc:
         _fail(where, f"is not a valid regular expression ({exc}).")
     import re._parser as sre_parser
 
@@ -451,6 +452,40 @@ def _matches_line(compiled: re.Pattern[str], line: str) -> bool:
     if len(line) > MAX_LINE_FOR_PATTERN:
         return False
     return compiled.fullmatch(line) is not None
+
+
+def _validate_image_regex(pattern: str, where: str) -> None:
+    """Bound the backtracking work when discovery matches many lab images."""
+    import re._parser as parser
+
+    _compile_pattern(pattern, where)
+    single_char = (parser.LITERAL, parser.NOT_LITERAL, parser.ANY, parser.IN, parser.CATEGORY)
+    repeat = (parser.MAX_REPEAT, parser.MIN_REPEAT, parser.POSSESSIVE_REPEAT)
+
+    def complexity(tree: Any) -> tuple[int, int]:
+        repeats, paths = 0, 1
+        for operator, arg in tree:
+            if operator in single_char or operator is parser.AT:
+                continue
+            if operator in repeat and len(arg[2]) == 1 and arg[2][0][0] in single_char:
+                repeats += 1
+            elif operator is parser.SUBPATTERN and not arg[2] & re.IGNORECASE:
+                count, choices = complexity(arg[-1])
+                repeats += count
+                paths *= choices
+            elif operator is parser.BRANCH:
+                branches = [complexity(branch) for branch in arg[1]]
+                repeats += max(count for count, _ in branches)
+                paths *= sum(choices for _, choices in branches)
+            else:
+                _fail(where, "image regular expressions may only repeat single characters or character classes "
+                      "and must not use lookarounds, backreferences or turn off case-insensitive matching.")
+        return repeats, paths
+
+    repeats, paths = complexity(parser.parse(pattern))
+    if repeats > 2 or paths > 8:
+        _fail(where, "image regular expressions may use at most two repetitions in each alternative "
+              "and at most eight alternative paths.")
 
 
 # ---------------------------------------------------------------------------
@@ -562,15 +597,21 @@ class SnippetDefinition:
         return tuple(step.capture for step in self.steps if step.capture)
 
     def matches_image(self, image: object) -> bool:
-        """Whether a node image is one this definition declares.
-
-        Without ``images`` every image of an allowed template applies; with
-        it, the image name must match one pattern as a whole.
-        """
+        """Match the whole image name, case-insensitively."""
         if self.images is None:
             return True
-        name = str(image or "").strip().lower()
-        return bool(name) and any(fnmatch.fnmatchcase(name, pattern) for pattern in self.images)
+        name = str(image or "").strip()
+        if not name:
+            return False
+        lowered_name = name.lower()
+        for pattern in self.images:
+            if pattern.startswith(IMAGE_REGEX_PREFIX):
+                compiled = re.compile(pattern[len(IMAGE_REGEX_PREFIX):-1], re.IGNORECASE)
+                if _matches_line(compiled, name):
+                    return True
+            elif fnmatch.fnmatchcase(lowered_name, pattern):
+                return True
+        return False
 
     def canonical(self) -> dict[str, Any]:
         return {
@@ -768,14 +809,21 @@ def _definition_from_mapping(document: object, source: str) -> SnippetDefinition
     images: tuple[str, ...] | None = None
     if document.get("images") is not None:
         entries = _sequence(document["images"], "images", low=1, high=64)
-        lowered: set[str] = set()
+        patterns: list[str] = []
         for index, entry in enumerate(entries):
-            if not isinstance(entry, str) or not IMAGE_PATTERN_RE.fullmatch(entry):
-                _fail(f"images[{index}]", "must be an image name pattern such as iosv*.")
-            if entry.lower() in lowered:
-                _fail(f"images[{index}]", f"repeats {entry!r}.")
-            lowered.add(entry.lower())
-        images = tuple(entry.lower() for entry in entries)
+            where = f"images[{index}]"
+            if not isinstance(entry, str):
+                _fail(where, "must be an image filter such as iosv* or 'regex:/iosv-[0-9]+/'.")
+            if entry.startswith(IMAGE_REGEX_PREFIX) and entry.endswith("/"):
+                _validate_image_regex(entry[len(IMAGE_REGEX_PREFIX):-1], where)
+            elif IMAGE_PATTERN_RE.fullmatch(entry):
+                entry = entry.lower()
+            else:
+                _fail(where, "must be an image filter such as iosv* or 'regex:/iosv-[0-9]+/'.")
+            if entry in patterns:
+                _fail(where, f"repeats {entry!r}.")
+            patterns.append(entry)
+        images = tuple(patterns)
 
     variables: tuple[VariableSpec, ...] = ()
     if document.get("variables") is not None:

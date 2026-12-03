@@ -155,9 +155,6 @@ export interface LibraryTemplate {
   extras_schema?: NodeCatalogExtraField[];
   paired_parent?: string | null;
   images: LibraryTemplateImage[];
-  /** #429 — snippet ids this template allows on its nodes' consoles. Absent or
-   *  empty means console snippets are disabled for the template. */
-  console_snippets?: string[];
 }
 
 export type LibraryTemplateEdit = {
@@ -176,8 +173,6 @@ export type LibraryTemplateEdit = {
   interface_naming?: TemplateInterfaceNaming | null;
   capabilities?: Partial<TemplateCapabilities>;
   extras?: Record<string, unknown>;
-  /** #429 — replaces the template's snippet allowlist; `[]` disables snippets. */
-  console_snippets?: string[];
 };
 
 // --- Console snippets (#429) ----------------------------------------------
@@ -214,10 +209,7 @@ export interface SnippetLimits {
   settle_seconds: number;
 }
 
-/**
- * What puts a definition outside a node's normal applicability (#463): its
- * template does not allow it, or the definition names other images.
- */
+/** Image mismatch, or a legacy template restriction recorded in older runs. */
 export type SnippetScopeIssue = 'template' | 'image';
 
 /** A definition the node may run, with its revision and typed variable schema. */
@@ -233,8 +225,17 @@ export interface SnippetSummary {
   captures: string[];
   variables: SnippetVariable[];
   limits: SnippetLimits;
-  /** Empty unless the list was asked for with `show_all` (#463). */
+  /** Image mismatch for the target node or lab. */
   out_of_scope?: SnippetScopeIssue[];
+}
+
+export interface LabSnippetSummary extends SnippetSummary {
+  matching_node_ids: number[];
+}
+
+export interface LabSnippets {
+  snippets: LabSnippetSummary[];
+  reason: 'feature_disabled' | null;
 }
 
 export type SnippetUnavailableReason =
@@ -376,12 +377,6 @@ export interface SnippetFileContent {
   truncated: boolean;
 }
 
-export interface SnippetLibraryRef {
-  type: string;
-  key: string;
-  name: string;
-}
-
 export interface SnippetLibraryEntry {
   id: string;
   name: string;
@@ -397,8 +392,6 @@ export interface SnippetLibraryEntry {
   read_only: boolean;
   /** Modification time of the definition file, ISO UTC; null when unknown. */
   updated_iso: string | null;
-  /** Templates whose allowlist names this snippet. */
-  used_by: SnippetLibraryRef[];
 }
 
 export interface SnippetLibraryInvalid {

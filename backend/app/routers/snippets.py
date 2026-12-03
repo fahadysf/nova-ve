@@ -4,15 +4,16 @@
 """Console snippets API (#429): eligibility, preview, runs and their artifacts.
 
 Routes live under ``/api/labs`` and must be included BEFORE ``labs.router``
-so the ``/snippets`` suffixes win over the lab catch-all, like recordings.
+so discovery and run paths win over the lab catch-all, like recordings.
 
-Two groups:
+Three groups:
 
 * Node console — ``GET /{lab}/nodes/{node}/snippets`` lists what the caller's
   attached built-in console may run and which relay it is bound to (by the
   optional ``attachment`` nonce), ``POST …/preview`` resolves the typed
   variables into commands, and ``POST …/runs`` starts an asynchronous run on
   that exact relay. Nothing is written to a console before every check passes.
+* Lab discovery — list definitions with matching lab node IDs.
 * Lab history — list, read, cancel, download, view and delete runs. Visibility
   follows the recordings policy: the run's actor, the lab owner and admins.
   Every endpoint checks it on its own.
@@ -29,7 +30,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -136,7 +137,6 @@ async def node_snippets(
     node_id: int,
     console: ConsoleRole = "primary",
     attachment: str | None = None,
-    show_all: bool = False,
     current_user: UserRead = Depends(get_current_user),
 ):
     """Snippets the caller's attached console may run, and the relay it is bound to.
@@ -146,10 +146,8 @@ async def node_snippets(
     same account never resolve to each other's console; without it (older
     clients) the latest relay for the user and node is used.
 
-    By default only the snippets the node's template allows for this console
-    and image are listed. ``show_all`` lists every snippet written for the
-    console; each entry's ``out_of_scope`` then names why it would not normally
-    apply (``template``, ``image``).
+    Lists every definition written for this console role, with image matches
+    first. ``out_of_scope`` flags an image mismatch.
     """
     if (denied := _html5_denied(current_user)) is not None:
         return denied
@@ -170,17 +168,29 @@ async def node_snippets(
         username=current_user.username,
         recorder=get_console_recorder(),
         attachment=attachment or None,
-        show_all=show_all,
     )
     return _ok("OK", answer)
+
+
+@router.get("/{lab_path:path}/snippet-catalog", dependencies=[LAB_ACCESS])
+def lab_snippets(
+    lab_path: str,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """List snippets with the IDs of the lab's nodes whose images match."""
+    if (denied := _html5_denied(current_user)) is not None:
+        return denied
+    lab = _lab(current_user, lab_path)
+    if isinstance(lab, dict):
+        return lab
+    _, _, lab_data = lab
+    return _ok("OK", get_snippet_runner().lab_snippets(lab_data))
 
 
 class PreviewBody(BaseModel):
     variables: dict[str, Any] = Field(default_factory=dict)
     revision: str = Field(min_length=1, max_length=64)
     console: ConsoleRole = "primary"
-    # Explicit override of the template allowlist and image match (#463).
-    show_all: StrictBool = False
 
 
 class StartBody(PreviewBody):
@@ -215,7 +225,6 @@ async def preview_snippet(
             snippet_id=snippet_id,
             revision=body.revision,
             variables=body.variables,
-            show_all=body.show_all,
         )
     except SnippetStartError as exc:
         return _start_error(exc)
@@ -233,8 +242,8 @@ async def start_snippet_run(
     """Start a run on the caller's attached console and return it immediately.
 
     The run takes exclusive control of that console until it ends. Refusals
-    carry a ``reason``: a snippet that does not apply (without ``show_all``), a
-    changed definition, a busy or replaced console, a restarted node, a console
+    carry a ``reason``: an unavailable definition, a changed definition,
+    a busy or replaced console, a restarted node, a console
     that is not at an idle prompt, missing privilege or invalid variables.
     Nothing is sent in any of those cases.
     """
@@ -264,7 +273,6 @@ async def start_snippet_run(
             runtime_generation=body.runtime_generation,
             recorder=get_console_recorder(),
             audit=context,
-            show_all=body.show_all,
         )
     except SnippetStartError as exc:
         return _start_error(exc)
@@ -282,7 +290,7 @@ async def start_snippet_run(
             "snippet_name": run["snippet_name"],
             "revision": run["snippet_revision"],
             "step_count": run["step_count"],
-            # Present only when the caller overrode normal applicability.
+            # Present only when the node's image did not match.
             **({"out_of_scope": run["out_of_scope"]} if run["out_of_scope"] else {}),
         },
     )

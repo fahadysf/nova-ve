@@ -481,15 +481,8 @@
     return $labState.networks[String(decoded.id)] ?? null;
   })();
   $: menuSharing = menuNetwork ? networkSharing(menuNetwork) : null;
-  // #429 — console roles of the menu's node that can run a snippet: running,
-  // a text console for the role, and a template that allows at least one.
   $: menuSnippetRoles = menuNode
-    ? (['primary', 'second'] as const).filter((role) =>
-        nodeOffersSnippetRun(
-          menuNode,
-          role,
-          nodeCatalog?.templates.find((entry) => entry.key === menuNode.template)
-        ))
+    ? (['primary', 'second'] as const).filter((role) => nodeOffersSnippetRun(menuNode, role))
     : [];
   $: menuConfigurable = menuNetwork ? networkConfigurable(menuNetwork) : false;
   $: menuDhcp = menuNetwork ? dhcpToggle(menuNetwork) : null;

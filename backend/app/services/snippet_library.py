@@ -461,9 +461,8 @@ class SnippetLibraryService:
 
     def library(self) -> dict[str, Any]:
         state = self.load()
-        usage = self._usage()
         return {
-            "snippets": [self._entry(record, usage) for record in state.definitions],
+            "snippets": [self._entry(record) for record in state.definitions],
             "invalid": [
                 {"filename": record.filename, "source": record.source, "reason": record.reason}
                 for record in state.invalid
@@ -478,7 +477,7 @@ class SnippetLibraryService:
 
     def detail(self, snippet_id: str) -> dict[str, Any]:
         record = self._record(snippet_id)
-        return {**self._entry(record, self._usage()), "yaml": self._text(record)}
+        return {**self._entry(record), "yaml": self._text(record)}
 
     def definition_text(self, snippet_id: str) -> bytes:
         return self._text(self._record(snippet_id)).encode("utf-8")
@@ -546,7 +545,7 @@ class SnippetLibraryService:
             record = self._record(snippet_id, state)
             if record.source == BUILTIN:
                 raise SnippetReadOnly(f"{snippet_id!r} is a built-in definition and cannot be deleted.")
-            entry = self._entry(record, self._usage())
+            entry = self._entry(record)
             self._unlink(record.path)
             return entry
 
@@ -612,24 +611,7 @@ class SnippetLibraryService:
 
     # -- helpers ---------------------------------------------------------
     @staticmethod
-    def _usage() -> dict[str, list[dict[str, str]]]:
-        """Templates whose ``console_snippets`` allowlist names each snippet."""
-        # Imported here: template_service is the heavy module and must not
-        # have to import this one.
-        from app.services.template_service import TemplateService
-
-        usage: dict[str, list[dict[str, str]]] = {}
-        for template in TemplateService()._load_templates():
-            for snippet_id in getattr(template, "console_snippets", None) or ():
-                usage.setdefault(snippet_id, []).append(
-                    {"type": template.type, "key": template.key, "name": template.name}
-                )
-        for references in usage.values():
-            references.sort(key=lambda reference: (reference["type"], reference["key"]))
-        return usage
-
-    @staticmethod
-    def _entry(record: DefinitionRecord, usage: dict[str, list[dict[str, str]]]) -> dict[str, Any]:
+    def _entry(record: DefinitionRecord) -> dict[str, Any]:
         definition = record.definition
         return {
             "id": definition.id,
@@ -644,7 +626,7 @@ class SnippetLibraryService:
             "step_count": len(definition.steps),
             "read_only": record.source == BUILTIN,
             "updated_iso": _iso(record.modified),
-            "used_by": usage.get(definition.id, []),
+            "used_by": [],  # Deprecated. Read by older clients after upgrade.
         }
 
     def _record(self, snippet_id: str, state: LibraryState | None = None) -> DefinitionRecord:

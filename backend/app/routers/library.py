@@ -21,10 +21,6 @@ noted:
 * ``GET  /api/library/icons`` — the shared icon library with metadata (#422);
   readable by every signed-in user, like the icon endpoint itself.
 * ``POST /api/library/icons`` — upload a validated PNG or SVG icon (admin).
- * ``console_snippets`` on a template is its snippet allowlist (#429): read
-   with the template and replaced by ``PATCH`` (``[]`` offers none by default).
-   The snippet definitions themselves live behind ``/api/library/snippets``
-   (``app.routers.snippet_library``).
 """
 
 from __future__ import annotations
@@ -103,9 +99,6 @@ class TemplateEditBody(BaseModel):
     # #422 — a registered icon file name assigns the template's icon; an
     # explicit null clears it so the template uses its category default.
     icon: str | None = None
-    # #429 — replaces the template's snippet allowlist; with `[]` (or null)
-    # the template's nodes offer no snippet by default.
-    console_snippets: list[str] | None = None
     cpulimit: int | None = Field(default=None, ge=0)
     image_aliases: list[str] | None = None
     interface_naming: dict[str, Any] | None = None
@@ -151,7 +144,6 @@ async def list_library_templates(
                 "extras": {field["key"]: extras[field["key"]] for field in extras_schema if field["key"] in extras},
                 "extras_schema": extras_schema,
                 "paired_parent": template.get("paired_parent"),
-                "console_snippets": template["console_snippets"],
                 "images": template["images"],
             }
         )

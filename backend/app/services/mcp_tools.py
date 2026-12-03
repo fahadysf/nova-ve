@@ -1490,7 +1490,7 @@ TOOLS = {
         "This never attaches or types. open is false when no console is open. profile is null for read-only console "
         "access with best-effort generic redaction.", "console:config", NodeTarget, _read_console),
     "export_running_config": Tool("Export running configuration using the packaged read-only snippet.", "console:config", HeadlessExport, _export_running_config, idempotent=False),
-    "run_readonly_snippet": Tool("Run a supported, read-only template snippet.", "console:config", HeadlessRun, _run_readonly_snippet, idempotent=False),
+    "run_readonly_snippet": Tool("Run a supported, read-only snippet matching the node's image.", "console:config", HeadlessRun, _run_readonly_snippet, idempotent=False),
     "request_console_config": Tool("Request signed-in review of a versioned configuration snippet.", "console:config", HeadlessSnippet, _request_console_config, False, False),
     "get_console_approval": Tool("Read the state of a configuration approval.", "console:config", ConsoleApprovalTarget, _get_console_approval),
     "apply_console_config": Tool("Apply the exact approved node and snippet parameters.", "console:config", ConsoleWrite, _apply_console_config, False, destructive=True),

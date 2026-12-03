@@ -31,7 +31,6 @@ from app.services.snippet_library import SnippetLibraryService
 from tests.test_console_snippets import CONFIG, LAB_ID, NODE_ID, seed_runtime, until
 from tests.test_lab_console_automation import (  # noqa: F401 — ``console_env`` is a fixture
     HeadlessIos,
-    allow,
     attach_browser,
     console_env,
     lab_document,
@@ -161,7 +160,6 @@ async def env(console_env, monkeypatch):  # noqa: F811
     })
     lab_file = write_lab()
     NodeRuntimeService.reset_registry()
-    allow(monkeypatch, "ios-running-config")
     events = []
 
     async def record(event, **fields):
@@ -209,15 +207,9 @@ def test_the_command_vocabulary_is_fixed_and_private():
     ({"type": "iol"}, False),
     ({"image": "vios-adventerprisek9"}, False),
 ])
-def test_only_declared_templates_and_images_are_supported(monkeypatch, changes, expected):
-    allow(monkeypatch, "ios-running-config")
+def test_only_declared_templates_and_images_are_supported(changes, expected):
     node = {**lab_document()["nodes"][str(NODE_ID)], **changes}
     assert startup.supports(node) is expected
-
-
-def test_a_template_without_the_console_recipe_is_unsupported(monkeypatch):
-    allow(monkeypatch, "show-clock")
-    assert startup.supports(lab_document()["nodes"][str(NODE_ID)]) is False
 
 
 def test_comparison_ignores_the_preamble_only():
@@ -372,7 +364,6 @@ async def test_old_and_in_sync_reads_cannot_be_approved(env, monkeypatch):
         env.request(run_id)
     assert caught.value.reason == "read_expired"
     monkeypatch.undo()
-    allow(monkeypatch, "ios-running-config")
     seed_runtime(monkeypatch, env.node.server.sockets[0].getsockname()[1])
     env.node.startup = [*STARTUP_HEADER, *BODY]
     await settled(env.base, env.recorder)

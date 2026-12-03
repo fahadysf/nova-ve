@@ -34,6 +34,7 @@ from tests.test_console_snippets import (
     RUNNING,
     FakeIos,
     FakeLibrary,
+    clock,
     definition,
     make_harness,
     teardown,
@@ -45,10 +46,10 @@ NODE = f"{BASE}/nodes/{NODE_ID}/snippets"
 RUNS = f"{BASE}/snippets/runs"
 
 
-def override_user(monkeypatch, username="admin", role="admin", folder="/"):
+def override_user(monkeypatch, username="admin", role="admin", folder="/", html5=True):
     monkeypatch.setitem(
         app.dependency_overrides, get_current_user,
-        lambda: SimpleNamespace(username=username, role=role, folder=folder, html5=True),
+        lambda: SimpleNamespace(username=username, role=role, folder=folder, html5=html5),
     )
 
 
@@ -96,7 +97,6 @@ async def harness(tmp_path, monkeypatch):
     get_settings.cache_clear()
     harness = await make_harness(
         get_settings().LABS_DIR / "test-lab.json", monkeypatch, FakeLibrary(definition(RUNNING)), FakeIos(),
-        "ios-running-config",
     )
     await harness.press_return()
     yield harness
@@ -166,6 +166,7 @@ async def test_lab_access_scope_applies_to_every_snippet_route(harness, monkeypa
     async with client() as http:
         responses = [
             await http.get(f"{NODE}?console=primary"),
+            await http.get(f"{BASE}/snippet-catalog"),
             await http.post(f"{NODE}/ios-running-config/preview", json=body),
             await http.post(f"{NODE}/ios-running-config/runs", json=body),
             await http.get(RUNS),
@@ -175,7 +176,7 @@ async def test_lab_access_scope_applies_to_every_snippet_route(harness, monkeypa
             await http.get(f"{RUNS}/{'0' * 32}/files/running-config/content"),
             await http.delete(f"{RUNS}/{'0' * 32}"),
         ]
-    assert [response.status_code for response in responses] == [403] * 9
+    assert [response.status_code for response in responses] == [403] * 10
     assert harness.node.commands == [""]
 
 
@@ -239,7 +240,7 @@ async def test_start_returns_the_run_and_the_outcome_is_readable(harness, monkey
 
 
 @pytest.mark.asyncio
-async def test_show_all_discovers_previews_and_runs_an_image_mismatched_snippet(harness, monkeypatch, audit_events):
+async def test_node_discovery_preview_and_run_include_image_mismatches(harness, monkeypatch, audit_events):
     override_user(monkeypatch)
     install(monkeypatch, harness)
     lab = json.loads(harness.lab_file.read_text())
@@ -248,29 +249,69 @@ async def test_show_all_discovers_previews_and_runs_an_image_mismatched_snippet(
     body = start_body(harness)
     preview_url, runs_url = f"{NODE}/ios-running-config/preview", f"{NODE}/ios-running-config/runs"
     async with client() as http:
-        filtered = (await http.get(f"{NODE}?console=primary&attachment={NONCE}")).json()["data"]
-        everything = (await http.get(f"{NODE}?console=primary&attachment={NONCE}&show_all=true")).json()["data"]
-        hidden = await http.post(preview_url, json=body)
-        shown = await http.post(preview_url, json={**body, "show_all": True})
-        loose = await http.post(preview_url, json={**body, "show_all": "yes"})
-        refused = await http.post(runs_url, json=body)
-        started = await http.post(runs_url, json={**body, "show_all": True})
+        listed = (await http.get(f"{NODE}?console=primary&attachment={NONCE}")).json()["data"]
+        preview = await http.post(preview_url, json=body)
+        started = await http.post(runs_url, json=body)
         assert started.json()["code"] == 200, started.text
         run_id = started.json()["data"]["id"]
         assert await until(lambda: not harness.service.is_active(run_id))
         final = (await http.get(f"{RUNS}/{run_id}")).json()["data"]
 
-    assert filtered["snippets"] == [] and filtered["reason"] == "no_snippets"
-    assert everything["reason"] is None and everything["console_session"] == harness.session.session_id
-    assert [(item["id"], item["out_of_scope"]) for item in everything["snippets"]] == [("ios-running-config", ["image"])]
-    assert hidden.json()["code"] == 404 and hidden.json()["data"] == {"reason": "snippet_ineligible"}
-    assert shown.json()["data"]["out_of_scope"] == ["image"]
-    assert loose.status_code == 422  # the override is an explicit boolean
-    assert refused.json()["data"] == {"reason": "no_snippets"}
+    assert listed["reason"] is None and listed["console_session"] == harness.session.session_id
+    assert [(item["id"], item["out_of_scope"]) for item in listed["snippets"]] == [("ios-running-config", ["image"])]
+    assert preview.json()["data"]["out_of_scope"] == ["image"]
     assert final["status"] == "succeeded" and final["out_of_scope"] == ["image"]
     assert harness.node.commands.count("show running-config") == 1
     started_events = [event for event in audit_events if event.event == "snippet.run"]
     assert [event.detail["out_of_scope"] for event in started_events] == [["image"]]
+
+
+@pytest.mark.asyncio
+async def test_lab_snippet_catalog_groups_by_any_node_image_and_honors_access(harness, monkeypatch):
+    install(monkeypatch, harness)
+    lab = json.loads(harness.lab_file.read_text())
+    lab["nodes"].update({
+        "4": {"id": 4, "image": "veos-4"},
+        "5": {"id": 5, "image": "VEOS-4"},
+    })
+    nested = harness.lab_file.parent / "Shared" / "nodes" / "mixed.json"
+    nested.parent.mkdir(parents=True)
+    nested.write_text(json.dumps(lab))
+    url = "/api/labs/Shared/nodes/mixed.json/snippet-catalog"
+    harness.service._library = FakeLibrary(
+        clock("nonmatching", extra="images: ['iosv*']"),
+        definition(RUNNING),
+        clock("eos", console="second", extra="images: ['regex:/veos-[0-9]+/']"),
+        clock("all-images"),
+    )
+    async with client() as http:
+        assert (await http.get(url)).status_code == 401
+        override_user(monkeypatch, username="editor", role="editor", html5=False)
+        assert (await http.get(url)).json()["code"] == 403
+
+        override_user(monkeypatch, username="editor", role="editor", folder="/users/editor")
+        listed = (await http.get(url)).json()["data"]
+        assert listed["reason"] is None
+        assert [
+            (entry["id"], entry["matching_node_ids"], entry["out_of_scope"])
+            for entry in listed["snippets"]
+        ] == [
+            ("ios-running-config", [NODE_ID], []),
+            ("eos", [4, 5], []),
+            ("all-images", [NODE_ID, 4, 5], []),
+            ("nonmatching", [], ["image"]),
+        ]
+
+        # A definition edit and the next discovery use the new matching rules.
+        harness.service._library.items["nonmatching"] = clock("nonmatching", extra="images: ['veos*']")
+        refreshed = (await http.get(url)).json()["data"]["snippets"]
+        assert refreshed[0]["id"] == "nonmatching"
+        assert refreshed[0]["matching_node_ids"] == [4, 5]
+
+        monkeypatch.setenv("CONSOLE_SNIPPETS_ENABLED", "false")
+        get_settings.cache_clear()
+        disabled = (await http.get(url)).json()["data"]
+        assert disabled == {"snippets": [], "reason": "feature_disabled"}
 
 
 @pytest.mark.asyncio
@@ -673,7 +714,7 @@ async def test_html5_launch_passes_the_attachment_nonce_to_the_relay(html5_lab, 
 async def test_with_recording_off_every_telnet_console_is_still_relayed_for_snippets(html5_lab):
     settings, launched = html5_lab
     settings.RECORDINGS_ENABLED = False  # recording off, snippets on
-    # No template allowlist is consulted: Show all can run on any text console (#463).
+    # Snippets can be used on any supported text console.
     response = await labs.node_html5("sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0))
     assert response.status_code == 307 and len(launched) == 1
 

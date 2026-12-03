@@ -1081,6 +1081,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_NODE}/iol-snapshot",
             f"{_NODE}/recording",
             f"{_NODE}/snippets",
+            f"{_LAB}/snippet-catalog",
             f"{_LAB}/recordings",
             f"{_LAB}/snippets/runs",
             f"{_RECORDING}/cast",

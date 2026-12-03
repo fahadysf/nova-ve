@@ -9,8 +9,7 @@ A request names a node and up to ten CLI commands. The node's console profile
 classes the caller allows run, and the profile turns them into a snippet
 definition at run time (paging off, one capture per command, paging restored).
 That definition never enters the snippet library: a private view of the engine
-(:class:`_CommandRunner`) offers it for this one run, so template allowlists of
-ordinary snippet runs stay exactly as they are.
+(:class:`_CommandRunner`) offers it for this one run.
 
 Safety rules, in order:
 
@@ -650,8 +649,7 @@ class _CommandRunner(SnippetRunService):
     """The run engine offering only this run's synthesized definition.
 
     It shares the process runner's live-run table, so run limits, history,
-    cancel and shutdown treat these runs like every other run. Only this view
-    skips the template allowlist, and only for the definition it was built for.
+    cancel and shutdown treat these runs like every other run.
     Every capture is redacted with ``profile`` before it is written, and a run
     that fails after sending anything is brought back to its prompt and has
     paging restored (:meth:`_recover`).
@@ -671,7 +669,7 @@ class _CommandRunner(SnippetRunService):
         self.timed_out: set[str] = set()
 
     def _offered(  # type: ignore[override]
-        self, node: Mapping[str, Any], console: str, library: Any, show_all: bool = False,
+        self, node: Mapping[str, Any], console: str, library: Any,
     ) -> list[tuple[SnippetDefinition, list[str]]]:
         return [(self.definition, [])] if console == self.definition.console else []
 

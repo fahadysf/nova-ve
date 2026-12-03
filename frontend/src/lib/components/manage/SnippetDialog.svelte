@@ -113,7 +113,7 @@
             <div class="flex gap-2"><dt class="shrink-0 text-gray-500">Captures</dt><dd class="min-w-0 break-words font-mono text-gray-200">{snippet.captures.length ? snippet.captures.join(', ') : '—'}</dd></div>
             <div class="flex gap-2 sm:col-span-2">
               <dt class="shrink-0 text-gray-500">Steps</dt>
-              <dd class="min-w-0 text-gray-200">{snippet.step_count}{#if snippet.used_by.length}{' · '}allowed by {snippet.used_by.map((ref) => ref.name).join(', ')}{/if}</dd>
+              <dd class="min-w-0 text-gray-200">{snippet.step_count}</dd>
             </div>
           </dl>
         {/if}
@@ -141,7 +141,7 @@
           {#if readOnly}
             Built-in snippets are read-only. Export this definition to base a custom snippet on it.
           {:else}
-            The <code>id</code> sets the file name and what templates allow. Commands may use
+            The <code>id</code> sets the file name. The <code>images</code> filters determine which image names match. Commands may use
             <code>{'{{name}}'}</code> placeholders for declared variables only. Never include login or enable
             secrets: definitions, inputs and captured output are stored as configuration data.
           {/if}
