@@ -176,8 +176,9 @@
   // This turn fell back to answering without tools: read the status when it ends, to show the banner (#624).
   let toolsNoticeSeen = false;
   let toolsUnavailableMessage: string | null = null;
+  // A tool step means the remembered rejection no longer applies to this turn.
   $: toolsBannerMessage = toolsUnavailableMessage ??
-    (status?.tools?.provider_rejects_tools ? status.tools.provider_rejects_tools_message : null);
+    (!steps.length && status?.tools?.provider_rejects_tools ? status.tools.provider_rejects_tools_message : null);
   // What the assistant may do in the next turn, and the requests it made for approval (#562).
   let mode: AssistantMode = 'observe';
   let reviewPlans: Record<string, AssistantAnyPlan> = {};
@@ -485,7 +486,7 @@
 
   let statusRequest = 0;
 
-  async function loadStatus() {
+  async function loadStatus({ quiet = false } = {}) {
     const request = ++statusRequest;
     try {
       const loaded = await loadLabAssistantStatus(labId);
@@ -497,7 +498,7 @@
       adoptOwnGrant(status.autonomy_grant ?? null);
     } catch (failure) {
       if (destroyed || request !== statusRequest) return;
-      statusError = messageOf(failure, 'Could not reach the lab assistant.');
+      if (!quiet) statusError = messageOf(failure, 'Could not reach the lab assistant.');
     }
   }
 
@@ -696,7 +697,7 @@
         // changed since it was reported.
         if (toolsNoticeSeen || status?.tools?.provider_rejects_tools) {
           toolsNoticeSeen = false;
-          void loadStatus();
+          void loadStatus({ quiet: true });
         }
         if (turn) {
           adoptTurn({ ...turn, steps, status: (data as { status: AssistantTurn['status'] }).status,
@@ -1170,7 +1171,7 @@
   {#if statusError}
     <div class={`px-3 py-3 ${tab === 'tasks' ? 'hidden' : ''}`}>
       <p role="alert" class="text-xs text-red-300" data-testid="assistant-status-error">{statusError}</p>
-      <button type="button" class={`${buttonClass} mt-2`} on:click={loadStatus}>Try again</button>
+      <button type="button" class={`${buttonClass} mt-2`} on:click={() => void loadStatus()}>Try again</button>
     </div>
   {:else if !status}
     <p role="status" class={`px-3 py-3 text-xs text-gray-400 ${tab === 'tasks' ? 'hidden' : ''}`}>Checking the assistant…</p>

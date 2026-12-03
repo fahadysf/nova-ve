@@ -678,8 +678,21 @@ async def test_a_later_400_is_a_provider_error_not_a_fallback(client, make_servi
     assert legacy.calls == [] and not event(events, "notice")
 
 
-@pytest.mark.parametrize("verdict", [True, None, TimeoutError("probe timed out")])
-async def test_an_unconfirmed_refusal_falls_back_for_this_turn_only(client, make_service, verdict, engine, issued):
+@pytest.mark.parametrize(
+    ("verdict", "notice_guidance"),
+    [
+        pytest.param(True, "If it keeps happening, start a new conversation.", id="accepted"),
+        pytest.param(None, "Try again. If it keeps happening, check that your provider supports tool calling.", id="unanswered"),
+        pytest.param(
+            TimeoutError("probe timed out"),
+            "Try again. If it keeps happening, check that your provider supports tool calling.",
+            id="timeout",
+        ),
+    ],
+)
+async def test_an_unconfirmed_refusal_falls_back_for_this_turn_only(
+    client, make_service, verdict, notice_guidance, engine, issued,
+):
     legacy = FakeModel()
     legacy.reply = {"reply": "From the summary.", "design": None}
     service = make_service(model.ProviderError("tools_unsupported", "no", 422), say("Tools work."), legacy=legacy, probe=verdict)
@@ -687,9 +700,8 @@ async def test_an_unconfirmed_refusal_falls_back_for_this_turn_only(client, make
     assert first["status"] == "succeeded" and first["reply"] == "From the summary."
     assert [entry["data"] for entry in event(events, "notice")] == [{
         "reason": "tools_unavailable_for_answer",
-        "message": lab_assistant_service.TOOLS_UNAVAILABLE_MESSAGE,
+        "message": "The assistant could not use tools for this answer and replied without them. " + notice_guidance,
     }]
-    assert "could not use tools for this answer" in lab_assistant_service.TOOLS_UNAVAILABLE_MESSAGE
     assert service._tools_unsupported == {}
     assert (await tools_view(client))["provider_rejects_tools_message"] is None
     await assert_revoked(engine, issued)
@@ -730,10 +742,11 @@ async def test_the_notice_and_the_status_carry_the_one_tools_unsupported_message
     legacy = FakeModel()
     legacy.reply = {"reply": "From the summary.", "design": None}
     service = make_service(model.ProviderError("tools_unsupported", "no", 400), legacy=legacy, probe=False)
-    message = lab_assistant_service.TOOLS_UNSUPPORTED_MESSAGE
-    # Plain wording: what is lost, and what to do. No provider detail in it.
-    assert "provider rejected tool calls" in message and "answered without tools" in message
-    assert "right now" in message and "Settings → Lab automation" in message
+    message = (
+        "This provider rejected tool calls, so the assistant answers without tools and cannot inspect or change "
+        "the lab right now. If you need tool calling, an administrator can choose a provider and model that support "
+        "it in System → Settings → MCP & AI Lab Assistant."
+    )
     for private in ("model.test", "test-model", "test-key", "http"):
         assert private not in message
 

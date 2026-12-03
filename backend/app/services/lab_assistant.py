@@ -93,11 +93,16 @@ MAX_PROGRESS_EVENTS = 60
 # How long an endpoint that refused tool definitions goes straight to the single-shot path.
 TOOLS_UNSUPPORTED_TTL_SECONDS = 3600.0
 TOOLS_UNSUPPORTED_GUIDANCE = (
-    "If you need tool calling, choose a provider and model that support it in Settings → Lab automation."
+    "If you need tool calling, an administrator can choose a provider and model that support it "
+    "in System → Settings → MCP & AI Lab Assistant."
 )
 TOOLS_UNSUPPORTED_MESSAGE = (
-    "This provider rejected tool calls, so the assistant answered without tools. "
-    "It cannot inspect the lab or change it directly right now. " + TOOLS_UNSUPPORTED_GUIDANCE
+    "This provider rejected tool calls, so the assistant answers without tools and cannot inspect or change "
+    "the lab right now. " + TOOLS_UNSUPPORTED_GUIDANCE
+)
+TOOLS_ACCEPTED_BUT_UNAVAILABLE_MESSAGE = (
+    "The assistant could not use tools for this answer and replied without them. "
+    "If it keeps happening, start a new conversation."
 )
 TOOLS_UNAVAILABLE_MESSAGE = (
     "The assistant could not use tools for this answer and replied without them. "
@@ -2203,8 +2208,15 @@ class LabAssistantService:
                     await loop.run()
                     return
                 except agent.ToolsUnsupported as unsupported:
-                    confirmed_rejection = unsupported.confirmed
-                    fallback_notice = self._TOOLS_UNSUPPORTED_NOTICE if confirmed_rejection else self._TOOLS_UNAVAILABLE_NOTICE
+                    confirmed_rejection = unsupported.probe_result is False
+                    if confirmed_rejection:
+                        fallback_notice = self._TOOLS_UNSUPPORTED_NOTICE
+                    else:
+                        fallback_notice = {
+                            "reason": "tools_unavailable_for_answer",
+                            "message": TOOLS_ACCEPTED_BUT_UNAVAILABLE_MESSAGE
+                            if unsupported.probe_result is True else TOOLS_UNAVAILABLE_MESSAGE,
+                        }
         messages = model.build_messages(
             lab=lab_context,
             catalog=model.bounded_catalog_context(snapshot),
@@ -2297,10 +2309,6 @@ class LabAssistantService:
     _TOOLS_UNSUPPORTED_NOTICE = {
         "reason": "tools_unsupported",
         "message": TOOLS_UNSUPPORTED_MESSAGE,
-    }
-    _TOOLS_UNAVAILABLE_NOTICE = {
-        "reason": "tools_unavailable_for_answer",
-        "message": TOOLS_UNAVAILABLE_MESSAGE,
     }
 
     def _tools_known_unsupported(self, provider: model.ProviderSettings) -> bool:

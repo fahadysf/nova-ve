@@ -146,9 +146,8 @@ describe('LabAssistant before sending', () => {
 });
 
 const TOOLS_MESSAGE =
-  'This provider rejected tool calls, so the assistant answered without tools. ' +
-  'It cannot inspect the lab or change it directly right now. ' +
-  'If you need tool calling, choose a provider and model that support it in Settings → Lab automation.';
+  'This provider rejected tool calls, so the assistant answers without tools and cannot inspect or change the lab right now. ' +
+  'If you need tool calling, an administrator can choose a provider and model that support it in System → Settings → MCP & AI Lab Assistant.';
 
 const TOOLS_UNAVAILABLE_MESSAGE =
   'The assistant could not use tools for this answer and replied without them. ' +
@@ -207,6 +206,32 @@ describe('LabAssistant when the provider rejects tools', () => {
     expect(await screen.findByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_UNAVAILABLE_MESSAGE);
     expect(loadLabAssistantStatus).toHaveBeenCalledTimes(1);
     await send('Try again');
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+  });
+
+  it('keeps the reply and previous status when the turn-end refresh fails', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(rejectingStatus()).mockRejectedValue(new Error('Could not reach the lab assistant.'));
+    renderPanel();
+    await send();
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'Answer from the lab summary.', at: null } });
+    await emit('done', { status: 'succeeded' });
+
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId('assistant-status-error')).toBeNull();
+    expect(screen.getByTestId('assistant-log')).toHaveTextContent('Answer from the lab summary.');
+    expect(screen.getByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
+    expect(screen.getByTestId('assistant-form')).toBeInTheDocument();
+  });
+
+  it('hides a stale rejection banner as soon as a tool step arrives', async () => {
+    loadLabAssistantStatus.mockResolvedValue(rejectingStatus());
+    renderPanel();
+    await screen.findByTestId('assistant-tools-banner');
+    await send();
+    expect(screen.getByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
+    await emit('step', { step: step({ tool: 'get_lab', label: 'Read lab' }) });
+
+    expect(screen.getByTestId('assistant-log')).toHaveTextContent('Read lab');
     expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
   });
 
