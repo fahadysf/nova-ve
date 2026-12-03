@@ -15,6 +15,7 @@ import pytest
 from app.config import get_settings
 from app.routers.labs import _recording_lab_file
 from app.services import lab_assistant_agent as agent
+from app.services import lab_assistant_model as model
 from app.services import lab_console_commands as lcc
 from app.services.console_recording import lab_recordings_dir, recording_lab_id
 from tests.test_lab_assistant import BASE, EXISTING_ID
@@ -32,7 +33,7 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     who,
 )
 from tests.test_lab_assistant import parse_sse
-from tests.test_lab_assistant_review import turn
+from tests.test_lab_assistant_review import said, turn
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
 from tests.test_lab_tasks import LAB, console, seed  # noqa: F401 - fixtures
 from tests.test_snippet_library_api import RUNNING, store  # noqa: F401 - fixture
@@ -87,7 +88,9 @@ async def test_the_screen_note_is_built_by_the_server_from_the_callers_console(c
     service = make_service(say("That is a connected route."))
     await finish(service, await start(client, CONSOLE))
     request = sent(service)
-    assert "directly connected" in request and request.endswith("Explain this output.")
+    assert "directly connected" in request and request.endswith(said("Explain this output."))
+    # The server's note comes first; only the text after the marker is the user's (#609).
+    assert request.startswith("The user asks about the output") and request.count(model.USER_MESSAGE_MARKER) == 1
     # Packaged as untrusted data, with the node named by the server.
     note = json.loads(request.split("\n", 2)[1])["untrusted_data"]["console_output"]
     assert (note["node"], note["node_id"], note["screen"]) == ("R1", 1, SCREEN)
@@ -174,7 +177,7 @@ async def test_a_recording_note_names_it_and_the_scope_is_enforced(client, who, 
     await finish(service, await start(client, {"kind": "recording", "recording_id": mine}, "Summarize this."))
     request = sent(service)
     note = json.loads(request.split("\n", 2)[1])["untrusted_data"]["recording"]
-    assert note["recording_id"] == mine and "read_recording" in request and request.endswith("Summarize this.")
+    assert note["recording_id"] == mine and "read_recording" in request and request.endswith(said("Summarize this."))
     assert "hello" not in json.dumps(note)  # the model reads the text itself, redacted and paged
 
     # Another user's recording is not there for alice; nor is one that does not exist.
