@@ -444,6 +444,20 @@ async def test_import_writes_every_document_or_none(client, store, audit_events)
 
 
 @pytest.mark.asyncio
+async def test_import_and_export_preserve_a_strict_echo_requirement(client, store):
+    strict = CLOCK + "require_echo: true\n"
+    assert (await client.post(f"{BASE}/import", **_upload(strict))).json()["data"] == {
+        "imported": ["show-clock"],
+    }
+
+    exported = await client.get(f"{BASE}/show-clock/export")
+    assert exported.status_code == 200
+    definition = parse_snippet_definition(exported.text)
+    assert definition.require_echo
+    assert definition.revision == parse_snippet_definition(strict).revision
+
+
+@pytest.mark.asyncio
 async def test_import_needs_overwrite_to_replace_a_different_definition(client, store):
     assert (await client.post(BASE, json={"yaml": CLOCK})).json()["code"] == 200
     changed = CLOCK.replace("Show clock", "Changed")

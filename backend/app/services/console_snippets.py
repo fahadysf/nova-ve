@@ -244,6 +244,57 @@ def tail_line(raw: str) -> str | None:
     return clean_console_text(raw).rsplit("\n", 1)[-1]
 
 
+def _after_prompt_redraws(line: str, prompt: str) -> str | None:
+    """Return the text after one or more copies of the exact prompt."""
+    if not prompt or not line.startswith(prompt):
+        return None
+    offset = len(prompt)
+    while offset < len(line):
+        if line.startswith(prompt, offset):
+            offset += len(prompt)
+        elif line[offset] in " \t":
+            offset += 1
+        else:
+            break
+    return line[offset:]
+
+
+def _manual_capture_response(text: str, prompt: str, command: str) -> tuple[str, bool]:
+    """Discard opening framing while preserving lines within the actual response."""
+    wrapped_command = r"(?:\n)?".join(re.escape(char) for char in command)
+    echo = re.compile(wrapped_command + r"[ \t]*\n")
+    start = 0
+    echoed = False
+    while start < len(text):
+        end = text.find("\n", start)
+        if end == -1:
+            end = len(text)
+        line = text[start:end].rstrip(" \t")
+        redraw = _after_prompt_redraws(line, prompt)
+        command_start = start + (len(line) - len(redraw) if redraw is not None else 0)
+        if match := echo.match(text, command_start):
+            echoed = True
+            start = match.end()
+            continue
+        if line.strip() and (redraw is None or not command.startswith(redraw)):
+            break
+        start = end + 1
+    return text[start:], echoed
+
+
+def _without_trailing_prompt_redraws(text: str, prompt: str) -> str:
+    """The returning prompt can be displayed repeatedly before it settles."""
+    end = len(text)
+    while end:
+        line_end = end - 1 if text[end - 1] == "\n" else end
+        line_start = text.rfind("\n", 0, line_end) + 1
+        line = text[line_start:line_end].rstrip(" \t")
+        if line.strip() and _after_prompt_redraws(line, prompt) != "":
+            break
+        end = line_start
+    return text[:end]
+
+
 def _sanitize_line(line: str, limit: int = 160) -> str:
     return " ".join(clean_console_text(line).split())[:limit]
 
@@ -454,6 +505,7 @@ class _Run:
     started: float = 0.0
     deadline: float = 0.0
     mode: str = PROMPT_MODE
+    step_prompt: str = ""
     scanned: int = 0
     task: asyncio.Task | None = None
     finalized: bool = False
@@ -995,8 +1047,10 @@ class SnippetRunService:
             self._check(run)
             age = session.console_output_age
             if age is not None and age >= settle and not session.console_input_pending:
-                kind = matcher.classify(tail_line(session.console_tail) or "", prefer_modes=run.config_write)
+                prompt = tail_line(session.console_tail) or ""
+                kind = matcher.classify(prompt, prefer_modes=run.config_write)
                 if kind == run.mode:
+                    run.step_prompt = prompt.rstrip(" \t")
                     return
                 raise self._prompt_failure(kind, f"{what} was not sent")
             now = loop.time()
@@ -1035,6 +1089,13 @@ class SnippetRunService:
         self._persist(run)
         return entry
 
+    # The internal runners keep their existing input-confirmation and capture
+    # rules, including the assistant's handling of redacted configuration.
+    _internal_capture = False
+
+    def _uses_internal_capture(self, run: _Run) -> bool:
+        return self._internal_capture or bool(run.record.get("headless"))
+
     async def _read_until_prompt(self, run: _Run, step: RenderedStep | None, timeout: float,
                                  *, expected: str = PROMPT_MODE) -> str:
         """Wait for a validated prompt and return the response before it.
@@ -1052,13 +1113,20 @@ class SnippetRunService:
         loop = asyncio.get_running_loop()
         deadline = min(loop.time() + timeout, run.deadline)
         what = self._label(step)
+        capture_command = step.command if step and step.capture and not self._uses_internal_capture(run) else None
+        manual_capture = capture_command is not None
+        needs_response = manual_capture and not run.definition.require_echo
+        expected_prompt = run.step_prompt if manual_capture and expected == run.mode else ""
+        timeout_message = (
+            f"{what} did not return to the same prompt after producing a response within {timeout:g} seconds."
+            if needs_response and expected_prompt
+            else f"{what} did not return to the prompt within {timeout:g} seconds."
+        )
         while True:
             self._check(run)
             now = loop.time()
             if now >= deadline:
-                raise RunFailure(
-                    "prompt_timeout", f"{what} did not return to the prompt within {timeout:g} seconds."
-                )
+                raise RunFailure("prompt_timeout", timeout_message)
             text = stream.text
             if len(text) > limits.max_output_bytes:
                 raise RunFailure(
@@ -1076,20 +1144,26 @@ class SnippetRunService:
             kind = matcher.classify(tail, prefer_modes=run.config_write)
             if kind is not None and kind != expected:
                 raise self._prompt_failure(kind, what)
-            if kind == expected:
-                if deadline - now < limits.settle_seconds:
-                    raise RunFailure(
-                        "prompt_timeout",
-                        f"{what} reached the prompt too late to confirm it within {timeout:g} seconds.",
-                    )
-                if not await stream.wait_change(stream.version, limits.settle_seconds):
-                    return text[: len(text) - len(tail)]
-                continue
-            if not await stream.wait_change(stream.version, deadline - now):
-                raise RunFailure(
-                    "prompt_timeout",
-                    f"{what} did not show a prompt the snippet recognizes within {timeout:g} seconds.",
+            if kind == expected and (not expected_prompt or tail.rstrip(" \t") == expected_prompt):
+                response = (
+                    _without_trailing_prompt_redraws(complete, tail.rstrip(" \t"))
+                    if manual_capture else complete
                 )
+                # A quiet redisplay can arrive before the device produces any
+                # payload. Use the same framing rules that will publish it.
+                if not needs_response or _manual_capture_response(
+                    response, run.step_prompt, capture_command or ""
+                )[0]:
+                    if deadline - now < limits.settle_seconds:
+                        raise RunFailure(
+                            "prompt_timeout",
+                            f"{what} reached the prompt too late to confirm it within {timeout:g} seconds.",
+                        )
+                    if not await stream.wait_change(stream.version, limits.settle_seconds):
+                        return response
+                    continue
+            if not await stream.wait_change(stream.version, deadline - now):
+                raise RunFailure("prompt_timeout", timeout_message)
 
     async def _execute(self, run: _Run) -> None:
         session, stream, record = run.session, run.stream, run.record
@@ -1165,14 +1239,22 @@ class SnippetRunService:
 
     def _capture(self, run: _Run, step: RenderedStep, response: str) -> str:
         """The response without setup output, the command echo and the prompt."""
-        echo = re.compile(r"(?m)^" + r"(?:\n)?".join(re.escape(char) for char in (step.command or "")) + r"[^\n]*\n")
-        found = echo.search(response)
-        if found is None:
+        command = step.command or ""
+        internal_capture = self._uses_internal_capture(run)
+        if internal_capture:
+            require_echo = True
+            wrapped_command = r"(?:\n)?".join(re.escape(char) for char in command)
+            match = re.search(r"(?m)^" + wrapped_command + r"[^\n]*\n", response)
+            echoed = match is not None
+            body = response[match.end() :] if match is not None else response
+        else:
+            require_echo = run.definition.require_echo
+            body, echoed = _manual_capture_response(response, run.step_prompt, command)
+        if require_echo and not echoed:
             raise RunFailure(
                 "echo_missing",
                 f"{self._label(step)} did not echo its command, so the output could not be separated reliably.",
             )
-        body = response[found.end() :]
         if step.ends_with:
             # The validated completion boundary: the response must end with
             # the last line that matches, so a cut-off response is never
@@ -1192,7 +1274,7 @@ class SnippetRunService:
                 )
             body = body[:cut]
         text = body.strip("\n")
-        if not text:
+        if not text or (not internal_capture and not text.strip()):
             raise RunFailure("incomplete_capture", f"{self._label(step)} returned no output, so nothing was saved.")
         return text + "\n"
 

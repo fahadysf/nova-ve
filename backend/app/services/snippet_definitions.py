@@ -585,6 +585,7 @@ class SnippetDefinition:
     limits: SnippetLimits
     steps: tuple[Step, ...]
     restore: tuple[RestoreStep, ...]
+    require_echo: bool = False
 
     @property
     def revision(self) -> str:
@@ -626,6 +627,7 @@ class SnippetDefinition:
             "modes": dict(self.modes),
             "errors": list(self.errors),
             "pager": self.pager,
+            **({"require_echo": True} if self.require_echo else {}),
             "limits": self.limits.as_json(),
             "steps": [
                 {
@@ -786,7 +788,7 @@ def _definition_from_mapping(document: object, source: str) -> SnippetDefinition
         document, source,
         allowed=(
             "version", "id", "name", "description", "console", "images", "variables",
-            "prompt", "modes", "errors", "pager", "limits", "steps", "restore",
+            "prompt", "modes", "errors", "pager", "require_echo", "limits", "steps", "restore",
         ),
         required=("version", "id", "name", "console", "prompt", "errors", "steps"),
     )
@@ -858,6 +860,10 @@ def _definition_from_mapping(document: object, source: str) -> SnippetDefinition
     if document.get("pager") is not None:
         pager = _compile_pattern(document["pager"], "pager").pattern
 
+    require_echo = document.get("require_echo", False)
+    if not isinstance(require_echo, bool):
+        _fail("require_echo", "must be a boolean (true or false).")
+
     limits = _parse_limits(document.get("limits", {}))
 
     step_bodies = _sequence(document["steps"], "steps", low=1, high=64)
@@ -899,6 +905,7 @@ def _definition_from_mapping(document: object, source: str) -> SnippetDefinition
         limits=limits,
         steps=steps,
         restore=restore,
+        require_echo=require_echo,
     )
 
 

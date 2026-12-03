@@ -655,6 +655,8 @@ class _CommandRunner(SnippetRunService):
     paging restored (:meth:`_recover`).
     """
 
+    _internal_capture = True
+
     def __init__(self, base: SnippetRunService, definition: SnippetDefinition, *, profile: Any,
                  interruptible: frozenset[str] = frozenset(), interrupt_key: str = INTERRUPT_KEY) -> None:
         super().__init__(library=_Library(definition))

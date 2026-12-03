@@ -71,7 +71,8 @@ A failure is always explicit, and only a fully captured response is ever saved.
 | Reason | Meaning |
 |---|---|
 | Command error | The device answered a step with an error line. The message quotes it. |
-| Incomplete capture | The response stopped before the line the snippet expects last, so it was cut off and was not saved. |
+| Incomplete capture | The response had no output to save or stopped before the snippet’s expected final line. |
+| Command echo missing | The definition requires a recognizable echo of the command before saving its output. |
 | Unexpected paging | Output paged although the snippet expected one continuous response. |
 | Login required / privilege required | The console dropped to a login or non-privileged prompt during the run. |
 | Timeout | A step or the whole run took longer than the snippet's limits. A prompt only counts after a full quiet interval, and that interval has to fit inside the step's time. |
@@ -133,6 +134,7 @@ modes:                        # other prompts the snippet recognizes
 errors:
   - '(?m)^[ \t]*% .*$'        # a line matching this fails the step
 pager: '(?im)^[ \t]*--more.*$'
+require_echo: false           # optional, defaults to false
 limits:
   step_timeout: 60            # seconds per step
   run_timeout: 180            # seconds for the whole run
@@ -155,6 +157,7 @@ restore:                      # run after a successful run
 - **Patterns match one whole console line.** Keep them simple: a pattern may not nest one repetition inside another (`(a+)+`) or repeat the same atom twice in a row (`a*a*`), because they run on the server's event loop. Write them in single quotes so `\t` stays a regex escape.
 - **Variables are substituted into command text only** — never into patterns, labels or file names — in a single literal pass. An `integer` or `float` must be a number (not `true`/`false`) within `min` and `max`. A `string` is one word of letters, digits and `. _ : / -` (up to 64 characters), optionally narrowed by `min_length`, `max_length` and `pattern`. An unknown variable, a missing required one, or a value outside its limits refuses the run before anything is sent.
 - **Steps are declarative:** `command` lines or a bounded `wait`. A command is one printable line with no line breaks. `capture` names the response to save; `ends_with` is its required last line. `when_mode` runs a step only when the console is at that mode.
+- **Captures use the returning prompt.** The runner collects output after sending the command and strips a recognizable command echo at the start of the response. By default, a capture requires actual output even when the console provides no recognizable echo. The prompt must stay quiet for the settle window, and a prompt redraw by itself provides no output to save. Use `require_echo: true` at the definition root if every capture in this snippet needs an echo to delimit its response. Internal console automation keeps its strict echo checks.
 - **Every step must end at `prompt`.** Use a `when_mode` step such as `end` to leave another mode first.
 - **Limits are bounded:** a step waits at most 300 seconds, a run at most 900, a step's output at most 4 MiB.
 
