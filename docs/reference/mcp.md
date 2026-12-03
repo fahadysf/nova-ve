@@ -115,7 +115,7 @@ These tools need `console:config`, the HTML5 console right on the account behind
 
 A run that did not finish reports a `status` other than `success` with a `reason`, and lists the commands that did not run in `not_run`. A failed run interrupts the running command and restores console paging; a setting it could not restore is listed in `unresolved_settings`. While the assistant runs a command on a console the user has open, the user's tab shows a banner and the keys they type are ignored (dropped, not held) until the run ends.
 
-A run can also be refused before anything is typed. Refusal reasons:
+A run can also be refused before any command runs. Except where noted, nothing was typed. Refusal reasons:
 
 | Reason | Status | Meaning |
 | --- | --- | --- |
@@ -126,6 +126,7 @@ A run can also be refused before anything is typed. Refusal reasons:
 | `run_in_progress` | 409 | Another console run of the same user is still in progress. Runs go one at a time. |
 | `console_in_use` | 409 | Another user's console session holds the console. |
 | `login_required` | 409 | The console asks for a sign-in and none is saved for the node. |
+| `login_failed` | 409 | The sign-in or the enable secret was typed once and the device rejected it (the saved values, or the template's defaults). Nothing more was typed. |
 
 Secret-looking values are redacted in everything the assistant or an MCP client reads through nova-ve's console tools: command output, saved captures (`read_console_capture`), recordings (`read_recording`), run messages (`get_console_run`, `cancel_console_run`), node logs (`get_node_logs`) and console screens (`read_console`). Redaction uses the node's console profile and, for every node, the patterns of all shipped profiles. `get_console_run` and `cancel_console_run` return only `id`, `node_id`, `node_name`, `snippet_id`, `status`, `reason`, `message`, `started_at`, `finished_at`, `captures`, `unresolved_settings` and `headless`: never a run's commands or variables. Stored recordings and captures on the server keep the original text. The inline capture text that `export_running_config`, `run_readonly_snippet` and the startup-configuration tools return is not redacted. `read_console` and `GET {node}/console/screen` need console snippets enabled, like the commands route, and each read is recorded in the activity log by lab and node only, never the text.
 

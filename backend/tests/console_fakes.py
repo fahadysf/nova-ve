@@ -88,6 +88,7 @@ class _Console:
         self.empty = {"show ip bgp summary"}      # commands that print nothing at all
         self.extra: dict[str, list[str]] = {}    # command -> the lines it prints
         self.aborts = 0
+        self.bytewise = False                   # one byte per write, as a real serial console sends (#610)
         self._send = None                       # the connected client's writer, for unprompted output
 
     @property
@@ -106,8 +107,9 @@ class _Console:
 
     async def shell(self, reader, writer) -> None:
         async def send(text: str) -> None:
-            writer.write(text)
-            await writer.drain()
+            for chunk in (text if self.bytewise else [text]):
+                writer.write(chunk)
+                await writer.drain()
 
         self._send = send
         try:
@@ -245,14 +247,29 @@ class FakeIol(_Console):
     the ``%SYS-5-CONFIG_I`` message after the prompt on ``end``, without
     reprinting the prompt, as IOS without ``logging synchronous`` does.
     ``write memory`` saves ``config_lines`` into ``saved``.
+
+    ``console_login`` (#610) is the user name and password of a console line
+    with ``login local``: the console waits at ``Username:`` printed before the
+    attachment, ^C and Ctrl-R draw nothing there, RETURN asks again, and the
+    password signs in to ``Router#``. ``password_delay`` is how long AAA takes
+    to ask for a password (the sign-in's or ``enable``'s), ``reject_delay`` how
+    long it waits before ``% Login invalid``.
     """
 
-    SILENT_MODES = frozenset({"enable_password", "remote_password", "remote_enable"})
+    SILENT_MODES = frozenset({"enable_password", "remote_password", "remote_enable", "console_password"})
     ABORT_KEY = "\x1e"  # Ctrl-Shift-6
 
     def __init__(self, *, setup: bool = True, enable_secret: str | None = None, mode: str = "exec",
-                 remote_login: bool = False, silent_interrupt: bool = False, config_log: bool = False) -> None:
+                 remote_login: bool = False, silent_interrupt: bool = False, config_log: bool = False,
+                 console_login: tuple[str, str] | None = None, password_delay: float = 0.0,
+                 reject_delay: float = 0.0, enable_reprompt: bool = False) -> None:
         super().__init__()
+        # A wrong enable secret asks again (``Password:``), as IOS does up to three times.
+        self.enable_reprompt = enable_reprompt
+        self.console_login = console_login
+        self.login_name = ""
+        self.password_delay = password_delay
+        self.reject_delay = reject_delay
         self.config_log = config_log
         self.config_lines: list[str] = []
         self.confirming = ""
@@ -265,7 +282,7 @@ class FakeIol(_Console):
         self.silent_interrupt = silent_interrupt
         self.setup = setup
         self.enable_secret = enable_secret
-        self.mode = "setup" if setup else mode
+        self.mode = "setup" if setup else ("console_user" if console_login else mode)
         self.remote_login = remote_login
         self.terminal_length = 24
 
@@ -276,7 +293,7 @@ class FakeIol(_Console):
             "odd": "Router(odd/mode)#", "tcl": "Router(tcl)#", "confirm": "This removes all username related configuration. [confirm]",
             "yesno": "% Do you really want to replace them? [yes/no]: ",
             "remote_user": "Username: ", "remote_password": "Password: ", "remote_exec": "R2>",
-            "remote_enable": "Password: ",
+            "remote_enable": "Password: ", "console_user": "Username: ", "console_password": "Password: ",
         }.get(self.mode, "").replace("Router", self.hostname)
 
     async def on_connect(self, send) -> None:
@@ -286,7 +303,7 @@ class FakeIol(_Console):
     async def interrupt(self, send) -> None:
         if self.mode == "setup":
             await send("\r\n" + IOL_SETUP.lstrip("\r\n"))
-        elif self.mode == "banner":
+        elif self.mode in ("banner", "console_user", "console_password"):
             return
         elif self.mode == "enable_password":
             self.mode = "exec"
@@ -323,7 +340,7 @@ class FakeIol(_Console):
 
     async def redisplay(self, send) -> None:
         # An ended session (the banner state) has no line to redraw: IOS stays silent.
-        if self.mode == "banner":
+        if self.mode in ("banner", "console_user", "console_password"):
             return
         if self.mode == "pager":
             await self._leave_pager(send)
@@ -343,7 +360,26 @@ class FakeIol(_Console):
             self.mode = "exec"
             await send(self.prompt())
             return
+        if mode == "console_user":
+            if line:
+                self.login_name = line
+                await asyncio.sleep(self.password_delay)
+                self.mode = "console_password"
+            await send(self.prompt())
+            return
+        if mode == "console_password":
+            if (self.login_name, line) == self.console_login:
+                self.mode = "privileged"
+            else:
+                await asyncio.sleep(self.reject_delay)
+                self.mode = "console_user"
+                await send("% Login invalid\r\n\r\n")
+            await send(self.prompt())
+            return
         if mode == "enable_password":
+            if line != self.enable_secret and self.enable_reprompt:
+                await send(self.prompt())
+                return
             self.mode = "privileged" if line == self.enable_secret else "exec"
             if self.mode == "exec":
                 await send("% Access denied\r\n\r\n")
@@ -414,6 +450,7 @@ class FakeIol(_Console):
             pass
         elif line == "enable":
             if self.enable_secret:
+                await asyncio.sleep(self.password_delay)
                 self.mode = "enable_password"
             else:
                 self.mode = "privileged"
@@ -467,6 +504,14 @@ class FakeVyos(_Console):
     prompt ``vyos@R1:~$``. ``set terminal length``, ``show vrrp`` and
     ``ping <host> count <n>`` answer.
 
+    ``agetty`` (#610) is the live VyOS serial console: a sign-in prompt
+    printed before the attachment shows nothing, ^C draws nothing, RETURN on
+    an empty user name redraws ``\\r\\r\\nvyos login: ``, and every byte goes
+    out on its own. ``logout_screen`` prints what the console showed after
+    the last sign-out on attach. ``password_delay`` is how long ``login``
+    takes to ask for the password and ``reject_delay`` how long PAM waits
+    before ``Login incorrect``.
+
     Configuration mode (#562): ``configure`` shows ``[edit]`` and
     ``vyos@R1#``. ``set``/``delete``/``comment`` lines collect in ``pending``
     (a ``set bad…`` or ``delete bad…`` line fails as VyOS reports it);
@@ -478,8 +523,14 @@ class FakeVyos(_Console):
     SILENT_MODES = frozenset({"password"})
 
     def __init__(self, *, banner: bool = True, username: str = "vyos", password: str = "vyos",
-                 host: str = "R1", escapes: bool = False) -> None:
+                 host: str = "R1", escapes: bool = False, agetty: bool = False, logout_screen: bool = False,
+                 password_delay: float = 0.0, reject_delay: float = 0.0) -> None:
         super().__init__()
+        self.agetty = agetty
+        self.bytewise = agetty
+        self.logout_screen = logout_screen
+        self.password_delay = password_delay
+        self.reject_delay = reject_delay
         self.host = host
         # As a real VyOS 2026.11 console: bracketed-paste switches around each
         # prompt (ESC[?2004h, ESC[?2004l on Enter) and ESC[m / ESC[K in output.
@@ -505,6 +556,8 @@ class FakeVyos(_Console):
         return "\x1b[?2004h" + text if self.escapes and self.mode in ("op", "config") else text
 
     def newline(self) -> str:
+        if self.agetty and self.mode == "login":
+            return "\r\r\n"  # agetty's new line, with the terminal's CR before its LF
         return "\x1b[?2004l\r\n" if self.escapes and self.mode in ("op", "config") else "\r\n"
 
     def _end(self) -> str:
@@ -512,10 +565,14 @@ class FakeVyos(_Console):
         return "\x1b[K\x1b[m\r\n" if self.escapes else "\r\n"
 
     async def on_connect(self, send) -> None:
-        if self.banner:
+        if self.logout_screen:
+            await send("\rlogout\r\n\r\r\nWelcome to VyOS - vyos ttyS0\r\n\r\n" + self.prompt())
+        elif self.banner:
             await send("\r\nWelcome to VyOS - R1 ttyS0\r\n\r\n" + self.prompt())
 
     async def interrupt(self, send) -> None:
+        if self.agetty and self.mode == "login":
+            return
         if self.mode == "password":
             self.mode = "login"
         await send("\r\n" + self.prompt())
@@ -524,6 +581,7 @@ class FakeVyos(_Console):
         if self.mode == "login":
             if line:
                 self.login_name = line
+                await asyncio.sleep(self.password_delay)
                 self.mode = "password"
             await send(self.prompt())
             return
@@ -532,6 +590,7 @@ class FakeVyos(_Console):
                 self.mode = "op"
                 await send("Welcome to VyOS!\r\n\r\n" + self.prompt())
             else:
+                await asyncio.sleep(self.reject_delay)
                 self.mode = "login"
                 await send("\r\nLogin incorrect\r\n" + self.prompt())
             return
