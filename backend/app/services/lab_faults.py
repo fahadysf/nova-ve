@@ -33,10 +33,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import logging
 import re
 import secrets
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -130,26 +132,19 @@ async def hidden_nodes(lab_file: Path, lab_id: str) -> set[int] | None:
         return await asyncio.to_thread(_hidden_nodes, path, lab_id)
 
 
-def lab_file_for(scoped: str, lab_id: str) -> Path | None:
-    """The lab file of the lab ``lab_id``: at ``scoped`` when it is still there, else wherever it was moved or
-    renamed to under the labs folder; ``None`` when it is nowhere. Reads lab files: call it off the event loop."""
+def _identity_of(path: Path) -> str | None:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return str(data.get("id") or "") if isinstance(data, dict) else None
+
+
+def _scan_for(lab_id: str) -> Path | None:
+    """Wherever the lab ``lab_id`` is under the labs folder now (it was moved or renamed), or ``None``."""
     from app.config import get_settings
-    from app.routers.labs import _recording_lab_file
     from app.services.console_recording import RECORDINGS_FOLDER
 
-    def identity(path: Path) -> str | None:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        return str(data.get("id") or "") if isinstance(data, dict) else None
-
-    try:
-        here = _recording_lab_file(scoped)
-    except (PermissionError, ValueError, OSError):
-        here = None
-    if here is not None and here.is_file() and identity(here) == lab_id:
-        return here
     labs_dir = Path(get_settings().LABS_DIR).resolve()
     if not lab_id or not labs_dir.is_dir():
         return None
@@ -157,9 +152,63 @@ def lab_file_for(scoped: str, lab_id: str) -> Path | None:
         relative = path.relative_to(labs_dir).parts[:-1]
         if any(part.startswith(".") or part == RECORDINGS_FOLDER for part in relative) or path.name.endswith(".bak.json"):
             continue
-        if identity(path) == lab_id:
+        if _identity_of(path) == lab_id:
             return path
     return None
+
+
+def resolve_lab_file(lab_file: Path, lab_id: str) -> Path | None:
+    """The lab file whose sidecar holds the stores written for lab ``lab_id``: ``lab_file`` while a lab file is
+    there (the stores sit beside the path; a lab replaced at the path keeps its predecessor's records, which then
+    read as gone), else wherever the lab ``lab_id`` was moved to; ``None`` when it is nowhere. Reads lab files:
+    call it off the event loop."""
+    lab_file = Path(lab_file)
+    if lab_file.is_file():
+        return lab_file
+    return _scan_for(lab_id)
+
+
+def lab_file_for(scoped: str, lab_id: str) -> Path | None:
+    """The lab file of the lab ``lab_id``: at ``scoped`` when it is still there, else wherever it was moved or
+    renamed to under the labs folder; ``None`` when it is nowhere. Reads lab files: call it off the event loop."""
+    from app.routers.labs import _recording_lab_file
+
+    try:
+        here = _recording_lab_file(scoped)
+    except (PermissionError, ValueError, OSError):
+        here = None
+    if here is not None and here.is_file() and _identity_of(here) == lab_id:
+        return here
+    return _scan_for(lab_id)
+
+
+class LabGone(Exception):
+    """The lab a store belongs to is nowhere any more (deleted): nothing is written for it."""
+
+
+@asynccontextmanager
+async def writable_lab_file(lab_file: Path, lab_id: str):
+    """The lab file to write a store of lab ``lab_id`` next to, held under the lab's membership lock.
+
+    A move or a delete holds the same lock, so none runs between the check and the write: a write that comes late
+    follows the lab to where it was moved, and never creates the sidecar of a lab file that no longer exists.
+    Raises :class:`LabGone` when the lab is nowhere.
+    """
+    from app.config import get_settings
+    from app.services.lab_service import lab_membership_lock
+
+    labs_dir = Path(get_settings().LABS_DIR).resolve()
+    for _attempt in range(3):
+        target = await asyncio.to_thread(resolve_lab_file, lab_file, lab_id)
+        if target is None:
+            raise LabGone(str(lab_file))
+        async with lab_membership_lock(str(target.relative_to(labs_dir))):
+            # Moved again while the lock was awaited: look again.
+            if await asyncio.to_thread(resolve_lab_file, target, lab_id) == target:
+                yield target
+                return
+        lab_file = target
+    raise LabGone(str(lab_file))
 
 
 def _number(value: Any) -> bool:
@@ -273,33 +322,46 @@ async def open_count(lab_file: Path, lab_id: str) -> int:
 
 
 async def add_record(lab_file: Path, record: dict) -> None:
-    """Store a new record (after its fault was typed). Never refused: the fault is already on the device."""
-    path = faults_path(lab_file)
+    """Store a new record (after its fault was typed). Never refused for its count: the fault is already on the
+    device. Written where the lab is now (see :func:`writable_lab_file`); raises :class:`LabGone` when it is gone."""
+    async with writable_lab_file(lab_file, str(record.get("lab_id"))) as target:
+        path = faults_path(target)
 
-    def work() -> None:
-        records, bad = _read(path)
-        records.append(record)
-        _store(path, _trim(records, str(record.get("lab_id"))), bad)
+        def work() -> None:
+            records, bad = _read(path)
+            records.append(record)
+            _store(path, _trim(records, str(record.get("lab_id"))), bad)
 
-    async with _lock(path):
-        await asyncio.to_thread(work)
+        async with _lock(path):
+            await asyncio.to_thread(work)
 
 
-async def update_record(lab_file: Path, fault_id: str, change) -> dict | None:
-    """Apply ``change(record)`` to one record under the file's lock; returns the stored record, or ``None``."""
-    path = faults_path(lab_file)
+async def update_record(lab_file: Path, fault_id: str, change, *, lab_id: str | None = None) -> dict | None:
+    """Apply ``change(record)`` to one record under the file's lock; returns the stored record, or ``None`` (no
+    such record, or its lab is gone). Written where the lab is now (see :func:`writable_lab_file`)."""
+    if lab_id is None:
+        lab_id = next((str(record.get("lab_id")) for record in await read_records(lab_file)
+                       if record["fault_id"] == fault_id), None)
+        if lab_id is None:
+            return None
+    try:
+        async with writable_lab_file(lab_file, lab_id) as target:
+            path = faults_path(target)
 
-    def work() -> dict | None:
-        records, bad = _read(path)
-        for record in records:
-            if record["fault_id"] == fault_id:
-                change(record)
-                _store(path, records, bad)
-                return dict(record)
+            def work() -> dict | None:
+                records, bad = _read(path)
+                for record in records:
+                    if record["fault_id"] == fault_id:
+                        change(record)
+                        _store(path, records, bad)
+                        return dict(record)
+                return None
+
+            async with _lock(path):
+                return await asyncio.to_thread(work)
+    except LabGone:
+        logger.warning("practice faults: the lab of fault %s is gone; the record was not updated", fault_id)
         return None
-
-    async with _lock(path):
-        return await asyncio.to_thread(work)
 
 
 def new_record(

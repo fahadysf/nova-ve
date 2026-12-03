@@ -3301,7 +3301,7 @@ class LabAssistantService:
                         if stored.get("state") in lab_faults.OPEN_STATES:
                             stored["state"], stored["gone_reason"] = lab_faults.GONE, reason
 
-                    await lab_faults.update_record(lab_file, record["fault_id"], erased)
+                    await lab_faults.update_record(lab_file, record["fault_id"], erased, lab_id=str(record.get("lab_id")))
         except Exception:  # noqa: BLE001 — the wipe happened; a stale fault record is only shown as open
             logger.exception("lab assistant plan %s: practice faults of the wiped nodes could not be updated", plan.id)
 
@@ -3995,7 +3995,7 @@ class LabAssistantService:
                 stored["state"] = lab_faults.GONE
 
         if record.get("state") not in (lab_faults.GONE, lab_faults.RESTORED):
-            await lab_faults.update_record(lab_file, record["fault_id"], gone)
+            await lab_faults.update_record(lab_file, record["fault_id"], gone, lab_id=str(record.get("lab_id")))
             await lab_faults.audit("assistant.fault_restore", user.username, scoped, {
                 "fault_id": record["fault_id"], "lab_id": record.get("lab_id"), "node_id": record.get("node_id"),
                 "plan_id": None, "reason": "fault_gone",
@@ -4155,7 +4155,7 @@ class LabAssistantService:
                 stored["state"], stored["restored_at"] = lab_faults.RESTORED, time.time()
 
             try:
-                await lab_faults.update_record(lab_file, record["fault_id"], restored)
+                await lab_faults.update_record(lab_file, record["fault_id"], restored, lab_id=str(record.get("lab_id")))
             except Exception:  # noqa: BLE001 — the device was restored; the plan must still report that
                 logger.exception("lab assistant plan %s: the practice fault record could not be updated", plan.id)
         await lab_faults.audit("assistant.fault_restore", user.username, plan.target, {
@@ -4182,7 +4182,7 @@ class LabAssistantService:
                             stored["state"], stored["restored_at"] = lab_faults.RESTORED, time.time()
                             stored["restored_reason"] = "superseded_by_restore"
 
-                    await lab_faults.update_record(lab_file, record["fault_id"], superseded)
+                    await lab_faults.update_record(lab_file, record["fault_id"], superseded, lab_id=str(record.get("lab_id")))
                     await lab_faults.audit("assistant.fault_restore", user.username, plan.target, {
                         "fault_id": record["fault_id"], "lab_id": record.get("lab_id"), "node_id": node_id,
                         "plan_id": plan.id, "reason": "superseded_by_restore",

@@ -1359,3 +1359,69 @@ async def test_a_deleted_labs_assistant_stores_go_and_never_block_a_move(client,
 
     assert moved.status_code == 200 and moved.json()["status"] == "success", moved.text
     assert [entry["lab_id"] for entry in stored_records()] == [OTHER_ID]
+
+
+# -- late writes follow the lab; unreadable stores are kept aside ---------------------------------------------------
+
+
+def moved_file():
+    return get_settings().LABS_DIR.resolve() / MOVED
+
+
+async def test_a_fault_write_after_a_move_follows_the_lab(client, faults):
+    service = faults
+    _plan, record = await injected(client, service)
+    old = lab_file()
+    await move_lab(client)
+
+    await lab_faults.add_record(old, a_record(created_at=9.0))
+    changed = await lab_faults.update_record(old, record["fault_id"], lambda stored: stored.update(state="revealed"),
+                                             lab_id=EXISTING_ID)
+
+    assert changed is not None and changed["state"] == "revealed"
+    assert not lab_faults.faults_path(old).parent.exists()
+    moved = lab_faults._load(lab_faults.faults_path(moved_file()))
+    assert len(moved) == 2 and {entry["state"] for entry in moved} == {"active", "revealed"}
+
+
+async def test_a_progress_write_after_a_move_follows_the_lab(client, faults):
+    service = faults
+    old = lab_file()
+    await move_lab(client)
+
+    await lab_tasks.record_hint(old, EXISTING_ID, "alice", 1, 1, "nudge")
+
+    assert not lab_tasks.progress_path(old, "alice").parent.exists()
+    stored = json.loads(lab_tasks.progress_path(moved_file(), "alice").read_text())
+    assert stored["tasks"]["1"]["1"]["hints"] == ["nudge"]
+
+
+async def test_a_write_waiting_on_a_move_lands_where_the_lab_went(client, faults, labs):
+    from app.services.lab_service import lab_membership_lock
+
+    old, new = lab_file(), moved_file()
+    async with lab_membership_lock(LAB):
+        fault_write = asyncio.create_task(lab_faults.add_record(old, a_record()))
+        progress_write = asyncio.create_task(lab_tasks.record_hint(old, EXISTING_ID, "alice", 1, 1, "nudge"))
+        await asyncio.sleep(0.1)
+        # Both wait for the lock the move holds.
+        assert not fault_write.done() and not progress_write.done()
+        new.parent.mkdir(parents=True)
+        old.rename(new)
+    await asyncio.wait_for(asyncio.gather(fault_write, progress_write), 5)
+
+    assert not (labs / "team" / ".recordings" / "existing.json" / ".assistant").exists()
+    assert len(lab_faults._load(lab_faults.faults_path(new))) == 1
+    assert lab_tasks.progress_path(new, "alice").exists()
+
+
+async def test_nothing_is_written_for_a_lab_that_is_gone(client, faults, labs):
+    old = lab_file()
+    old.unlink()
+
+    with pytest.raises(lab_faults.LabGone):
+        await lab_faults.add_record(old, a_record())
+    await lab_tasks.record_hint(old, EXISTING_ID, "alice", 1, 1, "nudge")
+    assert await lab_faults.update_record(old, "a" * 32, lambda stored: None, lab_id=EXISTING_ID) is None
+
+    assert not (labs / "team" / ".recordings").exists()

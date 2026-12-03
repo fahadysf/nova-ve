@@ -553,27 +553,54 @@ async def read_progress(lab_file: Path, lab_id: str, username: str) -> dict:
 
 
 async def reset_progress(lab_file: Path, lab_id: str, username: str) -> dict:
-    path = progress_path(lab_file, username)
-    async with _lock_for(path):
-        record = _empty(lab_id)
-        await asyncio.to_thread(_store, path, record)
-        return record
+    from app.services import lab_faults
+
+    record = _empty(lab_id)
+    try:
+        # Where the lab is now, under its membership lock: a reset during a move follows the lab (#564).
+        async with lab_faults.writable_lab_file(lab_file, lab_id) as target:
+            path = progress_path(target, username)
+
+            def work() -> None:
+                _store(path, record)
+
+            async with _lock_for(path):
+                await asyncio.to_thread(work)
+    except lab_faults.LabGone:
+        logger.warning("lab tasks: the lab of %s is gone; progress was not reset", lab_file)
+    return record
 
 
-async def _update(lab_file: Path, lab_id: str, username: str, task_id: int, step_id: int, change) -> dict:
-    """Apply ``change`` to one step's progress entry under the file's lock; returns the stored entry."""
-    path = progress_path(lab_file, username)
+async def _update(lab_file: Path, lab_id: str, username: str, task_id: int | str, step_id: int, change) -> dict:
+    """Apply ``change`` to one step's progress entry under the file's lock; returns the stored entry.
 
-    def work() -> dict:
-        record = _load(path, lab_id)
+    Written where the lab is now, under its membership lock (a write that comes during a move follows the lab and
+    never recreates the old sidecar). When the lab is gone, nothing is written and the changed entry is returned all
+    the same.
+    """
+    from app.services import lab_faults
+
+    def changed(record: dict) -> dict:
         entry = record["tasks"].setdefault(str(task_id), {}).setdefault(str(step_id), {"hints": []})
         entry.setdefault("hints", [])
         change(entry)
-        _store(path, record)
         return entry
 
-    async with _lock_for(path):
-        return await asyncio.to_thread(work)
+    try:
+        async with lab_faults.writable_lab_file(lab_file, lab_id) as target:
+            path = progress_path(target, username)
+
+            def work() -> dict:
+                record = _load(path, lab_id)
+                entry = changed(record)
+                _store(path, record)
+                return entry
+
+            async with _lock_for(path):
+                return await asyncio.to_thread(work)
+    except lab_faults.LabGone:
+        logger.warning("lab tasks: the lab of %s is gone; progress was not written", lab_file)
+        return changed(_empty(lab_id))
 
 
 async def record_hint(lab_file: Path, lab_id: str, username: str, task_id: int, step_id: int, level: str) -> None:

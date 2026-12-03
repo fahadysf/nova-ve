@@ -116,7 +116,7 @@ async def reveal_fault(
         if stored.get("state") == lab_faults.ACTIVE and state == lab_faults.ACTIVE:
             stored["state"] = lab_faults.REVEALED
 
-    stored = await lab_faults.update_record(lab_file, fault_id, reveal) or record
+    stored = await lab_faults.update_record(lab_file, fault_id, reveal, lab_id=str(record.get("lab_id"))) or record
     await lab_faults.audit("assistant.fault_reveal", current_user.username, scoped, {
         "fault_id": fault_id, "lab_id": record.get("lab_id"), "node_id": record.get("node_id"),
         "lines": len(record.get("lines") or []),
