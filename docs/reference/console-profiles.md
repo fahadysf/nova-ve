@@ -171,9 +171,9 @@ The optional `snapshot` section lets the lab assistant's [Autonomous mode](../us
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `export` | yes | Exactly one command that prints the configuration as text. It must be a command the profile classes [read-only](#verbs). Its output is redacted like any command output and kept in the backend's memory only, never in the run's files. |
+| `export` | yes | Exactly one command that prints the configuration as text. It must be a command the profile classes [read-only](#verbs). Its output is redacted like any command output and kept in the backend's memory only, never in the run's files. Before it is kept or compared, asynchronous log lines such as `*Dec  3 04:04:43.049: Rollback:Acquired Configuration lock.` are dropped wherever they appear, and so are blank lines and prompt lines at its end. |
 | `export_errors` | no | Up to 32 patterns for the device rejecting the export command, such as `% Invalid input`. Without it, the profile's `errors` are used. They are looked for only in the first 4 lines of the answer (from the echo), not counting asynchronous log messages such as `*Dec  3 10:00:00.001: %LINK-3-UPDOWN: …`: the configuration itself may hold any text, such as a banner line that starts with `% `, and is never checked for errors. |
-| `export_end` | no | A pattern for a line a complete export contains, such as IOS `end`. An export without it was cut short and fails the snapshot (`export_incomplete`). |
+| `export_end` | no | A pattern for the last line of a complete export, such as IOS `end`. The export is cut after the last line that matches, so a prompt or log lines the console printed after it are not kept. An export without such a line was cut short and fails the snapshot (`export_incomplete`). A log line never counts as that line. |
 | `max_chars` | no | The longest export kept, from 1024 to `limits.max_output_bytes` (default 200000, or `max_output_bytes` when smaller). A longer export fails the snapshot, and nothing after it runs. |
 | `ignore` | no | Up to 32 patterns for lines left out when two exports are compared, such as timestamps or byte counts. |
 | `checkpoint` | no | Up to 8 steps that copy the running configuration to a file on the device. |

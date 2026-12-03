@@ -518,6 +518,34 @@ def _prompt_host(prompt: str) -> str:
     return re.split(r"[(:#$> ]", line, maxsplit=1)[0]
 
 
+def _clean_export(text: str, end: re.Pattern[str] | None, is_prompt: Callable[[str], bool]) -> tuple[str, bool]:
+    """An export's (redacted) text as it is kept and compared, and whether it is complete (#601).
+
+    Asynchronous log lines (:data:`console_profiles.ASYNC_LOG_RE`) are dropped
+    wherever they are. With ``end``, the text is cut after the last line
+    matching it (kept); without such a line the export is incomplete. A log
+    line is dropped before ``end`` is looked for, so it can neither be nor
+    hide that line. Then trailing blank lines and prompt lines (a prompt the
+    console printed again, such as IOS ``Router#`` before a log message) go.
+    Lines are only ever dropped, never changed: the result holds nothing the
+    redacted ``text`` did not.
+    """
+    lines = [line for line in text.split("\n") if not console_profiles.ASYNC_LOG_RE.match(line)]
+    complete = True
+    if end is not None:
+        last = None
+        for index, line in enumerate(lines):
+            if len(line) <= MAX_LINE_FOR_PATTERN and end.fullmatch(line.strip("\r")):
+                last = index
+        if last is None:
+            complete = False
+        else:
+            del lines[last + 1:]
+    while lines and (not lines[-1].strip() or is_prompt(lines[-1].strip("\r"))):
+        lines.pop()
+    return ("\n".join(lines) + "\n" if lines else ""), complete
+
+
 def _redact_line(profile: Any, line: str) -> str:
     """A configuration line redacted as its echo at a configuration prompt.
 
@@ -1067,16 +1095,17 @@ class _ConfigRunner(_CommandRunner):
             )
         last = self.last.get(item.phase) == step.index
         if item.phase == "export":
-            # Redacted off the event loop; kept in memory for the caller only, never published to a file.
-            self.export_text = await self._captured(run, step, response)
+            # Redacted off the event loop; kept in memory for the caller only, never published to a file. Then
+            # without log messages and without what the console printed after its last line (#601).
+            redacted = await self._captured(run, step, response)
+            self.export_text, complete = _clean_export(
+                redacted, self.export_end, lambda line: run.matcher.classify(line) == PROMPT_MODE,
+            )
             limit = getattr(getattr(self.profile, "snapshot", None), "max_chars", None)
             if limit is not None and len(self.export_text) > limit:
                 # Nothing after it runs (no checkpoint of a configuration the snapshot cannot hold).
                 raise RunFailure("export_truncated", f"{label} is longer than the profile's {limit} characters.")
-            if self.export_end is not None and not any(
-                len(line) <= MAX_LINE_FOR_PATTERN and self.export_end.fullmatch(line.strip("\r"))
-                for line in self.export_text.split("\n")
-            ):
+            if not complete:
                 # Cut short (no `end` line on IOS): never kept, and nothing after it runs.
                 raise RunFailure("export_incomplete", f"{label} ended before its last line.")
         elif item.phase == "restore":

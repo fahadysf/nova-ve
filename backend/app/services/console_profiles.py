@@ -163,8 +163,13 @@ _SNAPSHOT_KEYS = (
 #: banner line starting with ``% ``. Asynchronous log lines (:data:`ASYNC_LOG_RE`) are not counted.
 EXPORT_ERROR_LINES = 4
 #: An asynchronous log message a console may print at any time, such as IOS
-#: ``*Dec  3 10:00:00.001: %LINK-3-UPDOWN: ...`` (with or without the leading ``*`` or a sequence number).
-ASYNC_LOG_RE = re.compile(r"^[ \t]*(?:[0-9]+: )?[*.]?[A-Z][a-z]{2} +[0-9]{1,2} [0-9:.]+(?: [A-Z]{2,5})?: %")
+#: ``*Dec  3 10:00:00.001: %LINK-3-UPDOWN: ...`` or, without a ``%`` facility, the
+#: ``*Dec  3 04:04:43.049: Rollback:Acquired Configuration lock.`` of ``configure replace`` (with or without
+#: the leading ``*`` or ``.``, a sequence number, a year or a time zone). Exports drop such lines (#601).
+ASYNC_LOG_RE = re.compile(
+    r"^[ \t]*(?:[0-9]+: )?[*.]?[A-Z][a-z]{2} +[0-9]{1,2} (?:[0-9]{4} )?[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?: [A-Z]{2,5})?: \S"
+)
 #: The one placeholder snapshot flows may use: the device file name the server generated.
 SNAPSHOT_PLACEHOLDER = "{{snapshot}}"
 #: Every checkpoint file name the server generates, and the only names a flow is ever rendered with.
@@ -324,8 +329,10 @@ class SnapshotRules:
     the answer that are not asynchronous log messages (the device rejecting
     the command); nothing else of the configuration is checked for errors.
     With ``export_end``, an export without a line matching it is incomplete
-    and fails the snapshot. ``ignore`` patterns drop lines (timestamps, byte counts) before
-    two exports are compared. ``checkpoint`` (optional) copies the running
+    and fails the snapshot; one with it is cut after the last such line.
+    Asynchronous log lines (:data:`ASYNC_LOG_RE`) and a trailing prompt are
+    dropped from every export before it is kept (#601). ``ignore`` patterns
+    drop lines (timestamps, byte counts) before two exports are compared. ``checkpoint`` (optional) copies the running
     configuration to a file on the device; a line of its answer matching
     ``checkpoint_errors`` (or the ``config`` errors) fails it. ``restore``
     (only with ``checkpoint``) replaces the running configuration with that
@@ -339,7 +346,7 @@ class SnapshotRules:
     ignore: tuple[str, ...] = ()
     #: ``None`` when the section declares none: the profile's ``errors`` then apply (in the same window).
     export_errors: tuple[str, ...] | None = None
-    #: A line the export must contain to be complete (IOS ``end``), or ``None``.
+    #: A line the export must contain to be complete and is cut after (IOS ``end``), or ``None``.
     export_end: str | None = None
     checkpoint: tuple[SnapshotStep, ...] = ()
     checkpoint_errors: tuple[str, ...] = ()

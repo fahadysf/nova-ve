@@ -606,6 +606,13 @@ class FakeVyos(_Console):
 
 IOS_COPIED = "1011 bytes copied in 0.004 secs (252750 bytes/sec)\r\n"
 IOS_REPLACED = "Total number of passes: 1\r\nRollback Done\r\n\r\n"
+#: What a live IOL 15.7 printed after ``configure replace … force`` (#601): asynchronous lines that reached the
+#: console only during the next export, after its ``end`` line and the prompt.
+IOS_REPLACE_LOGS = (
+    "*Dec  3 04:04:43.049: Rollback:Acquired Configuration lock.",
+    "*Dec  3 04:04:43.346: %OSPF-5-ADJCHG: Process 1, Nbr 10.0.12.2 on Ethernet0/0 from FULL to DOWN, "
+    "Neighbor Down: Interface down or detached",
+)
 
 
 class CheckpointIol(FakeIol):
@@ -624,6 +631,10 @@ class CheckpointIol(FakeIol):
     back and prints ``Rollback Done``; a missing file prints ``Error: Could
     not open file unix:<f> for reading``; ``replace_aborts`` prints
     ``Rollback aborted after 5 passes``. Files stay, as on a real device.
+    As on the live device (#601), the next ``show running-config`` after a
+    replace ends with a blank line and the prompt, then
+    :data:`IOS_REPLACE_LOGS` (``replace_logs``) and no new prompt until the
+    redisplay key.
     """
 
     def __init__(self, **kwargs) -> None:
@@ -635,6 +646,8 @@ class CheckpointIol(FakeIol):
         self.copy_fails = False
         self.replace_aborts = False
         self.overwrites = 0
+        self.replace_logs: tuple[str, ...] = IOS_REPLACE_LOGS
+        self._pending_logs: tuple[str, ...] = ()
         self.secret_line = "enable secret 9 $9$abcdefghijklmn$opqrstuvwxyz0123456789ABCDEFGH"
 
     def running_config(self) -> list[str]:
@@ -701,6 +714,12 @@ class CheckpointIol(FakeIol):
             if line == "show running-config":
                 await self.paused(line)
                 await self.emit(send, self.running_config())
+                logs, self._pending_logs = self._pending_logs, ()
+                if logs:
+                    # IOS without `logging synchronous`: the blank line and prompt, each log line on a line of
+                    # its own, and no prompt after them.
+                    await send("\r\n" + self.prompt() + "".join(f"\r\n{log}" for log in logs) + "\r\n")
+                    return
                 await send(self.prompt())
                 return
             if copy:
@@ -718,6 +737,7 @@ class CheckpointIol(FakeIol):
                     return
                 self.hostname, lines = self.files[name]
                 self.config_lines = list(lines)
+                self._pending_logs = self.replace_logs
                 await send(IOS_REPLACED + self.prompt())
                 return
         await super().answer(line, send)
