@@ -4005,7 +4005,8 @@ class LabAssistantService:
                     or float(record.get("snapshot_taken_at") or 0) != binding.get("taken_at")):
                 return None, "The practice fault this restore was reviewed for was restored, or is gone."
             return SimpleNamespace(checkpoint=record["checkpoint"], host=record.get("snapshot_host"), export_text=None,
-                                   ignore=(), fault=record, snapshot=None), None
+                                   ignore=(), fault=record, snapshot=None,
+                                   taken_at=float(record["snapshot_taken_at"])), None
         grant = self._grants.get(str(binding.get("grant_id") or ""))
         snapshot = grant.snapshots.get(node_id) if grant is not None and grant.user == user.username else None
         if (
@@ -4014,7 +4015,8 @@ class LabAssistantService:
         ):
             return None, "The snapshot this restore was reviewed for is no longer available."
         return SimpleNamespace(checkpoint=snapshot.checkpoint, host=snapshot.host, export_text=snapshot.export_text,
-                               ignore=snapshot.ignore, fault=None, snapshot=snapshot), None
+                               ignore=snapshot.ignore, fault=None, snapshot=snapshot,
+                               taken_at=float(snapshot.taken_at)), None
 
     async def _apply_console_restore(self, user: UserRead, plan: Plan, scoped: str, data: dict) -> tuple[int, dict]:
         """Restore the node's configuration from the bound snapshot's checkpoint file as ``user``, once.
@@ -4091,6 +4093,9 @@ class LabAssistantService:
             snapshot.after_status, snapshot.after_reason = "ok", None
         if source.fault is not None:
             await self._fault_restored(user, plan, lab_file, source.fault, result.status == lcc.RESTORE_DONE)
+        if result.status == lcc.RESTORE_DONE:
+            await self._faults_superseded(user, plan, lab_file, node_id, source.taken_at,
+                                          (source.fault or {}).get("fault_id"))
         view = {
             "status": result.status, "reason": result.reason, "message": result.message, "run_id": result.run_id,
             "via": result.via, "prompt": result.prompt, "discarded": result.discarded, "saved": False,
@@ -4136,6 +4141,33 @@ class LabAssistantService:
             "fault_id": record["fault_id"], "lab_id": record.get("lab_id"), "node_id": record.get("node_id"),
             "plan_id": plan.id,
         }, outcome="success" if done else "failed")
+
+    async def _faults_superseded(
+        self, user: UserRead, plan: Plan, lab_file: Any, node_id: int, taken_at: float, restored_id: str | None,
+    ) -> None:
+        """After a restore of ``node_id`` to a checkpoint taken at ``taken_at`` (a fault's or an Autonomous
+        session's): every other open fault on that node whose own checkpoint is later was put on the device after
+        that point, so the restore undid it too. It is ``restored`` (``restored_reason: superseded_by_restore``).
+        Faults with an earlier checkpoint stay as they are."""
+        from app.services import lab_faults
+
+        try:
+            for record in await lab_faults.read_records(lab_file):
+                if (record["fault_id"] != restored_id and record["node_id"] == node_id
+                        and record.get("lab_id") == plan.lab_id and record.get("state") in lab_faults.OPEN_STATES
+                        and float(record["snapshot_taken_at"]) > taken_at):
+                    def superseded(stored: dict) -> None:
+                        if stored.get("state") in lab_faults.OPEN_STATES:
+                            stored["state"], stored["restored_at"] = lab_faults.RESTORED, time.time()
+                            stored["restored_reason"] = "superseded_by_restore"
+
+                    await lab_faults.update_record(lab_file, record["fault_id"], superseded)
+                    await lab_faults.audit("assistant.fault_restore", user.username, plan.target, {
+                        "fault_id": record["fault_id"], "lab_id": record.get("lab_id"), "node_id": node_id,
+                        "plan_id": plan.id, "reason": "superseded_by_restore",
+                    })
+        except Exception:  # noqa: BLE001 — the restore happened; a stale record only shows a fault as still open
+            logger.exception("lab assistant plan %s: practice faults the restore undid could not be updated", plan.id)
 
     def _scrub_console_plan(self, plan: Plan) -> None:
         """Once a console configuration plan can no longer be approved, keep only each line's first word.

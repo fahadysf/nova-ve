@@ -380,6 +380,8 @@ def public_view(record: dict, state: str) -> dict:
         "restored_at": _iso(record.get("restored_at")),
         # Why a fault is gone when the server knows: its node was wiped or removed through the assistant.
         "gone_reason": record.get("gone_reason") if isinstance(record.get("gone_reason"), str) else None,
+        # A fault undone by the restore of an earlier checkpoint on its node.
+        "restored_reason": record.get("restored_reason") if isinstance(record.get("restored_reason"), str) else None,
     }
 
 

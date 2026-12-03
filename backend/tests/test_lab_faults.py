@@ -1172,3 +1172,70 @@ async def test_a_move_onto_a_leftover_assistant_folder_is_refused(client, faults
     assert response.json()["code"] == 409
     # Nothing moved: the lab and its faults stay where they were.
     assert (labs / LAB).exists() and len(stored_records()) == 1
+
+
+# -- a restore undoes the faults put on after its checkpoint ----------------------------------------------------------
+
+
+async def two_faults_on_r1(client, service):
+    first = await fault_plan(client, service, title="First")
+    assert (await apply(client, first["id"])).status_code == 200
+    second = await fault_plan(client, service, title="Second", lines=["interface Ethernet0/2", "shutdown"])
+    assert (await apply(client, second["id"])).status_code == 200
+    a, b = sorted(stored_records(), key=lambda record: record["snapshot_taken_at"])
+    assert (a["title"], b["title"]) == ("First", "Second") and a["snapshot_taken_at"] < b["snapshot_taken_at"]
+    return a, b
+
+
+async def restore_fault(client, fault_id):
+    plan = (await restore(client, fault_id)).json()["data"]["plan"]
+    response = await apply(client, plan["id"], {"confirm": True})
+    assert response.status_code == 200, response.text
+
+
+async def test_restoring_an_earlier_fault_also_restores_a_later_one_on_the_node(client, faults, audit_events):
+    service = faults
+    a, b = await two_faults_on_r1(client, service)
+
+    await restore_fault(client, a["fault_id"])
+
+    states = {record["fault_id"]: record for record in stored_records()}
+    assert states[a["fault_id"]]["state"] == "restored" and states[a["fault_id"]].get("restored_reason") is None
+    assert (states[b["fault_id"]]["state"], states[b["fault_id"]]["restored_reason"]) == ("restored", "superseded_by_restore")
+    shown = {fault["fault_id"]: fault for fault in await listed(client)}
+    assert shown[b["fault_id"]]["restored_reason"] == "superseded_by_restore"
+    # B's own restore is no longer offered: the device is already back before it.
+    assert (await restore(client, b["fault_id"])).json()["reason"] == "fault_restored"
+    assert len(service.engine.restores) == 1
+    await service.settle()
+    reasons = [event.detail.get("reason") for event in events_named(audit_events, "assistant.fault_restore")]
+    assert sorted(reasons, key=str) == sorted([None, "superseded_by_restore"], key=str)
+
+
+async def test_restoring_a_later_fault_leaves_an_earlier_one_open(client, faults):
+    service = faults
+    a, b = await two_faults_on_r1(client, service)
+
+    await restore_fault(client, b["fault_id"])
+
+    states = {record["fault_id"]: record["state"] for record in stored_records()}
+    assert states == {a["fault_id"]: "active", b["fault_id"]: "restored"}
+    # A is still on the device (its checkpoint is earlier): it can be restored next.
+    await restore_fault(client, a["fault_id"])
+    assert {record["state"] for record in stored_records()} == {"restored"}
+
+
+async def test_a_session_restore_undoes_the_faults_put_on_after_its_snapshot(client, faults, autonomous_on):
+    service = faults
+    grant, conversation_id = await grant_on(client)
+    await auto_turn(client, service, conversation_id, use(call("inject_fault", **fault_args())), say("Done."))
+    (record,) = stored_records()
+
+    response = await client.post(f"{BASE}/autonomy/{grant['id']}/nodes/1/restore")
+    assert response.status_code == 201, response.text
+    plan = response.json()["data"]["plan"]
+    assert (await apply(client, plan["id"], {"confirm": True})).status_code == 200
+
+    (after,) = stored_records()
+    assert (after["state"], after["restored_reason"]) == ("restored", "superseded_by_restore")
+    assert service.engine.restores[0]["checkpoint"] != record["checkpoint"]
