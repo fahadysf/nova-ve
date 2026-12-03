@@ -182,6 +182,8 @@
   // The task panel (#564) is a tab, shown when the lab has tasks or the user may write them.
   let tab: 'chat' | 'tasks' = 'chat';
   let tasksAvailable = false;
+  // Counts practice faults applied in this panel: each one makes the Tasks tab read its lists again.
+  let tasksReload = 0;
   // Whether the user may write the lab's tasks: only then is "Draft lab tasks from this" offered.
   let tasksEditable = false;
 
@@ -503,6 +505,10 @@
     // An answer that predates the plan's end must not make it wait or run again.
     const known = reviewPlans[next.id];
     if (known && isTerminalPlanStatus(known.status) && !isTerminalPlanStatus(next.status)) return;
+    // A practice fault just typed (#564) is a new task and a new fault: the Tasks tab reads them again.
+    if (next.kind === 'console_config' && next.preview.fault && next.status === 'applied' && known?.status !== 'applied') {
+      tasksReload += 1;
+    }
     reviewPlans = { ...reviewPlans, [next.id]: next };
   }
 
@@ -1125,6 +1131,7 @@
         {labRevision}
         consoleEnabled={!!status.tools?.console}
         onAskHint={askHint}
+        reloadKey={tasksReload}
         onAvailable={(available) => (tasksAvailable = available)}
         onEditable={(editable) => (tasksEditable = editable)}
       />

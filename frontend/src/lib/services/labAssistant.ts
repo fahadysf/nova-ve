@@ -489,11 +489,25 @@ export interface AssistantConsoleConfigPreview {
   summary: string;
   destructive: boolean;
   changes_device: boolean;
+  /** A practice fault (#564): the card names the exercise and keeps the lines behind a toggle. */
+  fault?: boolean;
   diff: {
     node: { node_id: number; name: string };
     profile: { id: string; name: string };
     /** Exactly as they will be typed; `first-word [redacted]` once the plan has ended. */
     lines: { index: number; line: string }[];
+    /** A practice fault's title, and the checks that tell it is fixed (shown only behind the spoiler toggle). */
+    fault?: {
+      title: string;
+      checks: number;
+      check_list?: {
+        node_id: number;
+        node: string;
+        command: string;
+        match: 'all' | 'any';
+        expect: { pattern: string; present: boolean }[];
+      }[];
+    };
     save: boolean;
     apply_mode: 'line_by_line' | 'commit';
     /** How this platform applies the lines, in words. */
@@ -526,6 +540,8 @@ export interface AssistantConsoleRestorePreview {
     taken_at: number;
     checkpoint_file: string;
     save: false;
+    /** Restoring a practice fault (#564): back to the checkpoint saved right before it was typed. */
+    fault?: { fault_id: string; title: string };
   };
 }
 
@@ -792,7 +808,8 @@ export type AutonomySummaryNode = {
   checkpoint_file: string | null;
   saved_during_run: boolean;
   diff: AutonomyConfigDiff & {
-    status: 'ok' | 'not_refreshed' | 'unavailable';
+    /** `hidden` (reason `practice_fault`): a practice fault on the node is active and unrevealed (#564). */
+    status: 'ok' | 'not_refreshed' | 'unavailable' | 'hidden';
     reason: string | null;
     as_of: number | null;
   };

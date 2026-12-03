@@ -1629,6 +1629,7 @@ async def test_stop_also_cancels_a_hint_turn_running_in_the_grants_conversation(
     stopped = await client.post(f"{BASE}/autonomy/{grant['id']}/stop")
     assert stopped.status_code == 200
     assert auto._turns[turn_id].status == "cancelled"
+    await auto.settle()  # the hint is recorded in the background
 
 
 @pytest.mark.parametrize("kind", ["console_output", "recording"])

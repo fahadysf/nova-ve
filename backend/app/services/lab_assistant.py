@@ -900,6 +900,18 @@ class _ConsoleConfigArgs(BaseModel):
     save: bool = Field(default=False, strict=True)
 
 
+class _FaultArgs(BaseModel):
+    """``inject_fault`` (#564 part 5c): configuration lines that break something on purpose, a title for the
+    exercise and the read-only checks that pass once it is fixed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: _PositiveId
+    lines: list[Annotated[str, Field(max_length=1024)]] = Field(min_length=1, max_length=20)
+    title: str = Field(min_length=1, max_length=120)
+    checks: list[Any] = Field(min_length=1, max_length=4)
+
+
 class _SaveConfigArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1178,9 +1190,113 @@ def _console_note(plan: Plan, outcome: str) -> dict:
     return note
 
 
-def _config_digest(salt: str, profile_id: str, lines: list[str], save: bool) -> str:
-    payload = json.dumps({"profile": profile_id, "lines": lines, "save": bool(save)}, sort_keys=True, ensure_ascii=False)
+def _config_digest(salt: str, profile_id: str, lines: list[str], save: bool, fault: dict | None = None) -> str:
+    """The binding of a console configuration plan: its profile, exact lines and save flag, and for a practice fault
+    (#564) its title and checks too."""
+    body: dict[str, Any] = {"profile": profile_id, "lines": lines, "save": bool(save)}
+    if fault is not None:
+        body["fault"] = fault
+    payload = json.dumps(body, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256((salt + payload).encode()).hexdigest()
+
+
+#: Words that introduce a credential on the platforms with console profiles: the keywords of both shipped profiles'
+#: ``redact`` lists (IOS and VyOS), hyphenated compounds the devices also take (``area-password``,
+#: ``domain-password``, ``preshared-key``) and earlier additions. Consoles accept abbreviations, so a word that is a
+#: prefix of any of them is treated as one (see :func:`_secret_words`).
+_SECRET_WORDS = (
+    # IOS redact list.
+    "secret", "password", "key-string", "pre-shared-key", "pre-share", "server-key", "authentication-key",
+    "authentication", "wpa-psk", "community", "community-map", "set-key", "session-key", "message-digest-key",
+    "md5", "spi", "key",
+    # VyOS redact list.
+    "plaintext-password", "encrypted-password", "passphrase", "pre-shared-secret", "private-key", "md5-key",
+    "token", "cak", "ckn",
+    # Compounds and earlier additions.
+    "area-password", "domain-password", "preshared-key", "auth", "priv", "psk",
+    # PINs (smart cards, tokens, SIMs).
+    "user-pin", "admin-pin", "so-pin", "pin",
+)
+#: The first letters of the keywords: a one-letter word among them may be an abbreviation of one.
+_SECRET_INITIALS = frozenset(keyword[0] for keyword in _SECRET_WORDS)
+#: ``snmp-server host|user|community ...`` carries a community string or user credentials however it is abbreviated.
+_SNMP_SECRET_WORDS = ("host", "user", "community")
+#: Leading command verbs that are not part of what is configured (VyOS ``set``/``delete``, IOS ``no``, also
+#: repeated): the words after them are the line (``set`` would otherwise read as an abbreviation of ``set-key``).
+_COMMAND_VERBS = ("set", "delete", "no")
+
+
+def _secret_word(word: str) -> bool:
+    """A word that may be a credential keyword: one letter among :data:`_SECRET_INITIALS`, or two or more letters
+    that are a prefix of a keyword."""
+    word = word.strip("'\"").lower()
+    if len(word) == 1:
+        return word in _SECRET_INITIALS
+    return len(word) >= 2 and any(keyword.startswith(word) for keyword in _SECRET_WORDS)
+
+
+_AREA_ID = re.compile(r"[0-9]+|[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
+
+
+def _safe_in_context(words: list[str], index: int) -> bool:
+    """A few exact words that begin a keyword but are common in teaching configurations, allowed where their
+    context shows they are not one: ``area`` before an area id (``area 0``, ``area 0.0.0.1``; ``area-password``
+    begins with it), ``domain`` before ``name``, ``lookup`` or ``list`` (``domain-password``), and ``to``
+    (``token``). Abbreviations (``ar``, ``dom``) and every other word are checked as before. Known limit: an IS-IS
+    ``area`` password that looks like an area id passes."""
+    word = words[index]
+    following = words[index + 1] if index + 1 < len(words) else ""
+    if word == "area":
+        return bool(_AREA_ID.fullmatch(following))
+    if word == "domain":
+        return following in ("name", "lookup", "list")
+    return word == "to"
+
+
+def _secret_words(line: str) -> bool:
+    words = [word.strip("'\"").lower() for word in line.split()]
+    while words and words[0] in _COMMAND_VERBS:
+        words = words[1:]
+    if any(_secret_word(word) and not _safe_in_context(words, index) for index, word in enumerate(words)):
+        return True
+    return (
+        len(words) > 1 and len(words[0]) >= 3 and "snmp-server".startswith(words[0])
+        and any(keyword.startswith(words[1]) for keyword in _SNMP_SECRET_WORDS)
+    )
+
+
+def _carries_secret(profile: Any, line: str) -> bool:
+    """Whether ``line`` may carry a credential: the console would redact part of it (the profile's own patterns or
+    the generic ones), or one of its words is a credential keyword or an abbreviation of one (see
+    :data:`_SECRET_WORDS`; every word counts, the first too, as IOS ``password X`` under a line, and a one-letter
+    word among the keywords' initials), or an SNMP host, user or community line. Best effort: it refuses lines that
+    look like credentials; the record such a line would end up in is shown only to its creator, the lab's owner and
+    administrators."""
+    from app.services import console_profiles
+
+    if console_profiles.redact_output(profile, line) != line or console_profiles.redact_generic(line) != line:
+        return True
+    return _secret_words(line)
+
+
+def _wiped_nodes(node_ids: list, payload: dict) -> list[int]:
+    """The nodes a wipe really wiped, from its per-node results: those whose outcome is ``applied``. Without
+    per-node results (none, or cut short) only a wipe that succeeded as a whole counts for every node; otherwise none
+    does, so a practice fault is never marked gone on a node that may not have been wiped."""
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    results = data.get("results") if isinstance(data.get("results"), list) else []
+    if results and not data.get("results_truncated"):
+        return [int(entry["node_id"]) for entry in results
+                if isinstance(entry, dict) and entry.get("outcome") == "applied" and str(entry.get("node_id")).isdigit()]
+    if payload.get("status") == "success" and data.get("outcome") == "success":
+        return [int(node_id) for node_id in node_ids if str(node_id).isdigit()]
+    return []
+
+
+def _plan_fault(plan: "Plan") -> dict | None:
+    """A practice fault plan's ``{title, checks}`` (#564), or ``None`` for any other plan."""
+    fault = (plan.design or {}).get("fault") if plan.kind == KIND_CONSOLE_CONFIG else None
+    return fault if isinstance(fault, dict) else None
 
 
 def _console_binding_problem(plan: Plan, nodes: dict) -> str | None:
@@ -1194,10 +1310,12 @@ def _console_binding_problem(plan: Plan, nodes: dict) -> str | None:
     if profile is None or profile.config is None or profile.id != binding.get("profile"):
         return "The node's console profile changed since this plan was reviewed."
     lines, save = list(plan.design.get("lines") or []), bool(plan.design.get("save"))
-    if _config_digest(str(binding.get("salt")), profile.id, lines, save) != binding.get("digest"):
+    if _config_digest(str(binding.get("salt")), profile.id, lines, save, _plan_fault(plan)) != binding.get("digest"):
         return "The configuration lines differ from the ones reviewed."
     if any(not item["allowed"] for item in console_profiles.explain_config_lines(profile, lines)):
         return "The node's console profile no longer allows these lines."
+    if _plan_fault(plan) is not None and any(_carries_secret(profile, str(line)) for line in lines):
+        return "The node's console profile now treats part of these lines as a secret."
     return None
 
 
@@ -1661,15 +1779,21 @@ class LabAssistantService:
             self.disclose_console(turn, conversation)
         turn.task = asyncio.create_task(self._run_turn(turn, conversation, text), name=f"lab-assistant-{turn.id}")
         if hint_args is not None:
-            # Only an accepted turn counts as a hint asked for. This await comes after the turn is registered: the
-            # admission checks above and the registration share no await, so concurrent starts cannot slip past them.
-            from app.services import lab_tasks
-
-            try:
-                await lab_tasks.record_hint(*hint_args)
-            except Exception:  # noqa: BLE001 — the hint log must never fail a turn that is already running
-                logger.exception("lab assistant turn %s: recording the hint failed", turn.id)
+            # Only an accepted turn counts as a hint asked for. Recorded in the background, after the turn is
+            # registered: a busy lab lock (the write waits up to a minute) never holds the request that starts it.
+            task = asyncio.create_task(self._record_hint(turn.id, hint_args))
+            self._audit_tasks.add(task)
+            task.add_done_callback(self._audit_tasks.discard)
         return self._turn_view(turn)
+
+    @staticmethod
+    async def _record_hint(turn_id: str, hint_args: tuple) -> None:
+        from app.services import lab_tasks
+
+        try:
+            await lab_tasks.record_hint(*hint_args)
+        except Exception:  # noqa: BLE001 — the hint log must never fail a turn that is already running
+            logger.exception("lab assistant turn %s: recording the hint failed", turn_id)
 
     def disclose_console(self, turn: "Turn", conversation: "Conversation") -> None:
         """Tell the user, once per conversation, that console output goes to the model provider."""
@@ -2557,7 +2681,7 @@ class LabAssistantService:
             return await self._lifecycle_draft(scoped, data, tool.split("_", 1)[0], args)
         if tool == "set_link_state":
             return await self._link_draft(user, scoped, data, args)
-        if tool in ("apply_console_config", "save_node_config"):
+        if tool in ("apply_console_config", "save_node_config", "inject_fault"):
             return await self._console_config_draft(user, scoped, data, tool, args)
         if tool == "propose_tasks":
             return await self._tasks_draft(user, scoped, data, args)
@@ -2580,9 +2704,14 @@ class LabAssistantService:
         if not agent.console_available(self._settings(), scoped, user):
             raise AssistantRefusal(403, "console_disabled", "Console access for the assistant is off, or this account "
                                    "may not use the built-in consoles.")
+        fault: dict | None = None
         if tool == "save_node_config":
             request = _parsed(_SaveConfigArgs, args)
             lines, save = [], True
+        elif tool == "inject_fault":
+            request = _parsed(_FaultArgs, args)
+            lines, save = list(request.lines), False
+            fault = self._fault_draft(request, data)
         else:
             request = _parsed(_ConsoleConfigArgs, args)
             lines, save = list(request.lines), request.save
@@ -2593,9 +2722,27 @@ class LabAssistantService:
                 422, "config_unsupported",
                 f"{_node_name(node, request.node_id)}'s console profile does not allow configuration through the console.",
             )
+        if fault is not None:
+            await self._fault_room(scoped, data)
+        if fault is not None and (profile.snapshot is None or not profile.snapshot.checkpoint
+                                  or not profile.snapshot.restore):
+            # A fault is typed only once the node's configuration is saved to a file it can be restored from.
+            raise AssistantRefusal(
+                422, "snapshot_required",
+                f"{profile.name} consoles cannot save a checkpoint of the configuration to restore it from, so no "
+                "practice fault can be put on this node.",
+            )
         if save and not profile.flows.save:
             raise AssistantRefusal(422, "save_unsupported", f"{profile.name} consoles have no way to save the configuration.")
         explained = console_profiles.explain_config_lines(profile, lines)
+        if fault is not None:
+            # A fault's lines are stored and revealed later: one the console would redact (a key, a secret, a
+            # community) is a credential and is refused, even where the profile lets it be typed.
+            explained = [
+                {**item, "allowed": False, "reason": "a practice fault cannot carry a secret"}
+                if item["allowed"] and _carries_secret(profile, str(item["line"])) else item
+                for item in explained
+            ]
         refused = [item for item in explained if not item["allowed"]]
         if refused:
             raise DesignRejected(
@@ -2637,7 +2784,12 @@ class LabAssistantService:
         else:
             text.append("  device not confirmed: no open console or earlier run shows the node's prompt")
         text.append("  this changes the device's configuration")
-        if normalized:
+        if fault is not None:
+            text[0] = f'  lab "{target["name"]}" ({scoped}): practice fault on {name} ({profile.name}): {fault["title"]}'
+            text.insert(len(text) - 1, "  the configuration is saved to a checkpoint file on the device first, so the "
+                                       "fault can be restored; without the checkpoint nothing is typed")
+            summary = f"Inject a practice fault on {name}: {fault['title']}"
+        elif normalized:
             summary = f"{len(normalized)} configuration line{'s' if len(normalized) != 1 else ''} on {name}" + (
                 " and save" if save else "")
         else:
@@ -2660,14 +2812,63 @@ class LabAssistantService:
                 "device_source": device["source"],
             },
         }
+        design: dict[str, Any] = {"node_id": request.node_id, "lines": normalized, "save": save}
+        if fault is not None:
+            # The card names the exercise and keeps the lines behind a "spoils the exercise" toggle.
+            design["fault"] = fault
+            preview["fault"] = True
+            nodes = data.get("nodes") or {}
+            preview["diff"]["fault"] = {
+                "title": fault["title"], "checks": len(fault["checks"]),
+                # What tells the fault is fixed, for the approver (behind the same toggle as the lines).
+                "check_list": [
+                    {"node_id": check["node_id"], "node": _node_name(nodes.get(str(check["node_id"])) or {},
+                                                                    check["node_id"]),
+                     "command": check["command"], "match": check["match"], "expect": check["expect"]}
+                    for check in fault["checks"]
+                ],
+            }
         return {
-            "kind": KIND_CONSOLE_CONFIG, "design": {"node_id": request.node_id, "lines": normalized, "save": save},
+            "kind": KIND_CONSOLE_CONFIG, "design": design,
             "preview": preview, "nodes": [_bound_node(request.node_id, node)], "destructive": False,
             "binding": {"profile": profile.id, "salt": salt,
-                        "digest": _config_digest(salt, profile.id, normalized, save),
+                        "digest": _config_digest(salt, profile.id, normalized, save, fault),
                         "expected_host": device["host"]},
             "scrub_tails": _scrub_targets(profile, normalized),
         }
+
+    @staticmethod
+    async def _fault_room(scoped: str, data: dict) -> None:
+        """Refuse a new practice fault (``409 too_many_faults``) while the lab holds the most open ones it may."""
+        from app.routers.labs import _recording_lab_file
+        from app.services import lab_faults, lab_tasks
+
+        lab_file = _recording_lab_file(scoped)
+        if await lab_faults.open_count(lab_file, lab_tasks.lab_identity(lab_file, data)) >= lab_faults.MAX_FAULTS:
+            raise AssistantRefusal(
+                409, "too_many_faults",
+                f"This lab already has {lab_faults.MAX_FAULTS} practice faults on its devices: restore some first.",
+            )
+
+    @staticmethod
+    def _fault_draft(request: "_FaultArgs", data: dict) -> dict:
+        """A practice fault's ``{title, checks}``: a one-line plain title, and checks the tasks' own rules accept
+        (an existing node, a read-only command under its console profile, safe patterns)."""
+        from app.services import lab_tasks
+
+        title = " ".join(request.title.split())
+        if not title or any(ord(char) < 32 or ord(char) == 127 for char in request.title.replace("\t", " ")):
+            raise DesignRejected(
+                "The title must be one line of plain text.", [{"loc": ["title"], "message": "one line of plain text"}],
+                reason="invalid_request",
+            )
+        try:
+            checks = lab_tasks.validate_checks(request.checks, data, max_checks=4)
+        except lab_tasks.TaskError as exc:
+            raise DesignRejected(
+                exc.message, [{"loc": [exc.path or "checks"], "message": exc.message}], reason=exc.reason,
+            ) from None
+        return {"title": title, "checks": checks}
 
     async def _settings_draft(self, user: UserRead, scoped: str, data: dict, tool: str, args: dict) -> dict:
         """Node or interface settings as an edit batch, drafted by the shared edit operation."""
@@ -2939,7 +3140,9 @@ class LabAssistantService:
             }]
             return
         try:
-            if plan.kind == KIND_CONSOLE_RESTORE:
+            if plan.kind == KIND_CONSOLE_RESTORE and (plan.binding or {}).get("fault_id"):
+                draft = await self._refresh_fault_restore(user, scoped, data, str(plan.binding["fault_id"]))
+            elif plan.kind == KIND_CONSOLE_RESTORE:
                 draft = await self._restore_draft(user, scoped, data, (plan.binding or {}).get("grant_id"),
                                                   int(plan.design["node_id"]))
             else:
@@ -3100,9 +3303,33 @@ class LabAssistantService:
         if plan.design.get("operation") == "wipe":
             # The wipe deleted the nodes' disks, checkpoint files included.
             self._forget_nodes(plan.lab_id, plan.design.get("node_ids") or [])
+            await self._faults_erased(plan, _wiped_nodes(plan.design.get("node_ids") or [], payload), "node_wiped")
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "success", 200, False)
         return self._success(plan, replayed=False)
+
+    async def _faults_erased(self, plan: Plan, node_ids: list, reason: str) -> None:
+        """After a wipe or a removal through the assistant (#564): the practice faults on those nodes are ``gone``.
+        A wipe resets the node's configuration, fault included, and deletes its checkpoint file, so there is
+        nothing left to fix or to restore; the record stays for its history (``gone_reason``)."""
+        from app.routers.labs import _recording_lab_file
+        from app.services import lab_faults
+
+        wanted = {int(node_id) for node_id in node_ids if str(node_id).isdigit()}
+        if not wanted or not plan.lab_id:
+            return
+        try:
+            lab_file = _recording_lab_file(plan.target)
+            for record in await lab_faults.read_records(lab_file):
+                if (record["node_id"] in wanted and record.get("lab_id") == plan.lab_id
+                        and record.get("state") in lab_faults.OPEN_STATES):
+                    def erased(stored: dict) -> None:
+                        if stored.get("state") in lab_faults.OPEN_STATES:
+                            stored["state"], stored["gone_reason"] = lab_faults.GONE, reason
+
+                    await lab_faults.update_record(lab_file, record["fault_id"], erased, lab_id=str(record.get("lab_id")))
+        except Exception:  # noqa: BLE001 — the wipe happened; a stale fault record is only shown as open
+            logger.exception("lab assistant plan %s: practice faults of the wiped nodes could not be updated", plan.id)
 
     def _forget_nodes(self, lab_id: str | None, node_ids: list) -> None:
         """After a wipe or a removal through the assistant (#563): drop those nodes' snapshots from every
@@ -3211,6 +3438,7 @@ class LabAssistantService:
         plan.result_status = 200
         plan.result = {"node_id": node_id, "revision": body.get("revision"), "message": message}
         self._forget_nodes(plan.lab_id, [node_id])
+        await self._faults_erased(plan, [node_id], "node_removed")
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "success", 200, False)
         return self._success(plan, replayed=False)
@@ -3329,6 +3557,22 @@ class LabAssistantService:
         lab_id = recording_lab_id(lab_file, data)
         # Only Autonomous mode's own attempt is tied to the grant (and held by Stop); an approval by the user is not.
         grant = self._grants.get(plan.grant_id or "") if plan.actor == "autonomy" else None
+        checkpoint: dict | None = None
+        if _plan_fault(plan) is not None:
+            try:
+                await self._fault_room(scoped, data)
+            except AssistantRefusal as exc:
+                plan.status = PLAN_PROPOSED
+                return await self._retryable_failure(user, plan, exc.status, exc.reason, exc.message)
+            # A practice fault (#564): the node's configuration goes to a checkpoint file on the device first, in
+            # Review mode too; without it nothing is typed.
+            taken = await self._fault_checkpoint(user, plan, lab_file, lab_id, data, node_id, profile, expected_host,
+                                                 record, grant)
+            if not isinstance(taken, dict):
+                return taken
+            checkpoint = taken
+            # The checkpoint run saw the device's prompt: the fault is typed only on that same device.
+            expected_host = expected_host or checkpoint["host"]
         extra: dict[str, Any] = {}
         release = None
         if grant is not None:
@@ -3414,6 +3658,8 @@ class LabAssistantService:
                                                                else expected_host)}
         self._remember_host(plan, plan.binding["final_host"])
         if shown.status == "applied":
+            if checkpoint is not None:
+                view["fault"] = await self._record_fault(user, plan, lab_file, data, checkpoint)
             plan.status, plan.errors = PLAN_APPLIED, []
             plan.result_status, plan.result = 200, view
             self._credit(plan, False)
@@ -3426,11 +3672,127 @@ class LabAssistantService:
         message = view["message"] or (
             "The run is still ending; its record tells how it ends." if shown.status == "pending"
             else "The configuration run failed.")
+        if checkpoint is not None and shown.changes_sent and kept:
+            # Part of a practice fault reached the device and stayed (a platform that commits discards a failed
+            # run's lines unless they were committed): it is recorded (partial), to be revealed and restored like a
+            # whole one.
+            view["fault"] = await self._record_fault(user, plan, lab_file, data, checkpoint, lines=shown.lines)
         plan.status, plan.result_status = PLAN_FAILED, 409
         plan.result = {**view, "code": 409, "reason": reason, "message": message}
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "failed", 409, False)
         return self._stored(plan, 409, replayed=False)
+
+    async def _fault_checkpoint(
+        self, user: UserRead, plan: Plan, lab_file: Any, lab_id: str, data: dict, node_id: int, profile: Any,
+        expected_host: str | None, audit: Any, grant: autonomy.AutonomyGrant | None,
+    ) -> dict | tuple[int, dict]:
+        """Save the node's configuration to a new checkpoint file on the device before a practice fault is typed.
+
+        Returns ``{checkpoint, taken_at, host, profile_id}``, or the refusal to answer with: ``snapshot_required``
+        (409) when the profile has no checkpoint and restore steps or the checkpoint could not be written. Nothing
+        of the configuration is typed either way, so the plan stays approvable. Under an Autonomous grant the run
+        is the grant's (Stop cancels it), and Stop since the checks refuses it before anything is typed.
+        """
+        from app.services import console_profiles
+        from app.services import lab_console_commands as lcc
+
+        rules = getattr(profile, "snapshot", None)
+        if profile is None or rules is None or not rules.checkpoint or not rules.restore:
+            plan.status = PLAN_PROPOSED
+            return await self._retryable_failure(
+                user, plan, 409, "snapshot_required",
+                "The node's console profile cannot save a checkpoint to restore the fault from; nothing was typed.",
+            )
+        held = self._autonomy_hold(plan)
+        if held is not None:
+            return await self._autonomy_refused(user, plan, held)
+        name = console_profiles.new_snapshot_name()
+        started = release = None
+        if grant is not None:
+            started, release = self._grant_run(grant, lab_file, lab_id, lambda: self._autonomy_hold(plan) is not None)
+        try:
+            result = await lcc.get_console_command_service().snapshot(
+                user=user, lab_file=lab_file, lab_id=lab_id, lab_data=data, node_id=node_id, checkpoint_name=name,
+                audit=audit, on_started=started, expected_host=expected_host,
+            )
+        except lcc.ConsoleCommandError as exc:
+            plan.status = PLAN_PROPOSED
+            return await self._retryable_failure(
+                user, plan, 409, "snapshot_required",
+                f"The node's configuration could not be saved to a checkpoint first ({exc.reason.replace('_', ' ')}); "
+                "nothing was typed. Approve again once the console is free.",
+            )
+        finally:
+            if release is not None:
+                release()
+        if result.status != lcc.SNAPSHOT_TAKEN or not result.checkpoint_ok:
+            if grant is not None:
+                held = self._autonomy_hold(plan)
+                if held is not None:
+                    return await self._autonomy_refused(user, plan, held)
+            plan.status = PLAN_PROPOSED
+            reason = str(result.reason or "checkpoint_failed").replace("_", " ")
+            return await self._retryable_failure(
+                user, plan, 409, "snapshot_required",
+                f"The node's configuration could not be saved to a checkpoint first ({reason}); nothing was typed.",
+            )
+        return {
+            "checkpoint": name, "taken_at": _now(), "profile_id": profile.id,
+            "host": lcc._prompt_host(result.prompt) if result.prompt else None,
+        }
+
+    async def _record_fault(
+        self, user: UserRead, plan: Plan, lab_file: Any, data: dict, checkpoint: dict, *, lines: Any = None,
+    ) -> dict:
+        """Store the record of a practice fault that was just typed, and audit it (ids and counts only).
+
+        ``lines`` are the per-line outcomes of a run that failed after it typed something: the record is then
+        ``partial``, with the indexes of the lines that reached the device (``None`` when the run cannot tell).
+        Returns what the plan's result says of it: ``{fault_id, recorded}``. A record that cannot be written leaves
+        the fault on the device with no record: the result says so, and the server log has why.
+        """
+        from app.services import lab_faults, lab_tasks
+
+        fault = _plan_fault(plan) or {}
+        bound = plan.nodes[0] if plan.nodes else {"node_id": int(plan.design["node_id"]), "name": "", "identity": []}
+        record = lab_faults.new_record(
+            lab_id=lab_tasks.lab_identity(lab_file, data), node_id=int(plan.design["node_id"]),
+            node_name=str(bound["name"]), node_identity=list(bound["identity"]), title=str(fault.get("title") or ""),
+            lines=[str(line) for line in plan.design.get("lines") or []], checks=list(fault.get("checks") or []),
+            checkpoint=checkpoint["checkpoint"], snapshot_taken_at=checkpoint["taken_at"],
+            snapshot_host=checkpoint["host"], profile_id=checkpoint["profile_id"], created_by=plan.user,
+            plan_id=plan.id,
+        )
+        if lines is not None:
+            from app.services import lab_console_commands as lcc
+
+            statuses = [entry.status for entry in lines]
+            record["partial"] = True
+            # A line is known to have reached the device unless the run says it was never sent.
+            record["sent_lines"] = (
+                [entry.index for entry in lines if entry.status != lcc.LINE_NOT_SENT] if statuses else None
+            )
+        from app.services.lab_lock import LabLockTimeout
+
+        try:
+            await lab_faults.add_record(lab_file, record)
+        except LabLockTimeout:
+            logger.error("lab assistant plan %s: the practice fault on node %s was typed, but its record could not be "
+                         "written: the lab's lock stayed busy for %ss", plan.id, record["node_id"],
+                         int(lab_faults.LOCK_DEADLINE_SECONDS))
+            return {"fault_id": None, "recorded": False, "reason": "lab_lock_timeout"}
+        except lab_faults.LabGone:
+            logger.error("lab assistant plan %s: the practice fault was typed, but its lab is gone: no record", plan.id)
+            return {"fault_id": None, "recorded": False, "reason": "lab_gone"}
+        except Exception:  # noqa: BLE001 — the fault was typed; the plan must still report that
+            logger.exception("lab assistant plan %s: the practice fault record could not be written", plan.id)
+            return {"fault_id": None, "recorded": False, "reason": "record_write_failed"}
+        await lab_faults.audit("assistant.fault_inject", user.username, plan.target, {
+            "fault_id": record["fault_id"], "lab_id": record["lab_id"], "node_id": record["node_id"],
+            "lines": len(record["lines"]), "plan_id": plan.id, "partial": bool(record["partial"]),
+        })
+        return {"fault_id": record["fault_id"], "recorded": True, "partial": bool(record["partial"])}
 
     async def _restore_draft(
         self, user: UserRead, scoped: str, data: dict, grant_id: str | None, node_id: int,
@@ -3536,6 +3898,183 @@ class LabAssistantService:
         self._schedule_plan_audit(user.username, plan)
         return {"plan": self._plan_view(plan)}
 
+    async def _fault_restore_draft(self, user: UserRead, scoped: str, data: dict, record: dict) -> dict:
+        """A restore of a practice fault's node to the checkpoint saved right before the fault (#564), checked
+        against the lab ``data``; nothing is typed here. Refusals raise AssistantRefusal."""
+        from app.routers import lab_operations as ops
+        from app.services import console_profiles
+
+        if host_net.sandbox_mode():
+            raise AssistantRefusal(
+                409, "unavailable_in_sandbox", "This instance runs in sandbox mode: node consoles are not reachable.",
+            )
+        if not agent.console_available(self._settings(), scoped, user):
+            raise AssistantRefusal(403, "console_disabled", "Console access for the assistant is off, or this account "
+                                   "may not use the built-in consoles.")
+        node_id = int(record["node_id"])
+        node = (data.get("nodes") or {}).get(str(node_id))
+        bound = _bound_node(node_id, node) if isinstance(node, dict) else None
+        if bound is None:
+            raise AssistantRefusal(409, "fault_gone", "The fault's node is no longer in the lab.")
+        profile = console_profiles.profile_for_node(node)
+        if profile is None or profile.id != record.get("profile_id") or profile.snapshot is None \
+                or not profile.snapshot.restore:
+            raise AssistantRefusal(409, "snapshot_unrestorable", "The node's console profile can no longer restore it.")
+        state = (await ops._snapshot(ops.NodeRuntimeService(), str(data.get("id") or ""), [node_id]))[node_id]
+        if state["state"] != "running":
+            raise AssistantRefusal(
+                409, "node_not_running", f"{bound['name']} is {state['state']}: start it before restoring it.",
+            )
+        target = _lab_target(data, scoped)
+        taken = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(record["snapshot_taken_at"])))
+        title = " ".join(str(record.get("title") or "").split())
+        text = [
+            f'  lab "{target["name"]}" ({scoped}): restore the configuration of {bound["name"]} ({profile.name})',
+            f"  to how it was right before the practice fault \"{title}\" ({taken}),",
+            f"  from the checkpoint file {record['checkpoint']} on the device",
+            "  replaces the running configuration; nothing is saved to the startup configuration",
+            "  changes made on the device since the fault are undone too",
+        ]
+        return {
+            "kind": KIND_CONSOLE_RESTORE, "design": {"node_id": node_id, "fault_id": record["fault_id"]},
+            "preview": {
+                "kind": KIND_CONSOLE_RESTORE, "target": target, "text": "\n".join(text),
+                "summary": f"restore {bound['name']}'s configuration from before the practice fault", "destructive": True,
+                "changes_device": True,
+                "diff": {
+                    "node": {"node_id": node_id, "name": bound["name"]},
+                    "profile": {"id": profile.id, "name": profile.name},
+                    "taken_at": int(float(record["snapshot_taken_at"])), "checkpoint_file": record["checkpoint"],
+                    "save": False, "fault": {"fault_id": record["fault_id"], "title": title},
+                },
+            },
+            "nodes": [bound], "destructive": True,
+            "binding": {"fault_id": record["fault_id"], "profile": profile.id,
+                        "taken_at": float(record["snapshot_taken_at"]), "checkpoint": record["checkpoint"]},
+        }
+
+    async def _refresh_fault_restore(self, user: UserRead, scoped: str, data: dict, fault_id: str) -> dict:
+        """"Check again" for a practice fault's restore: the record as it is now, drafted again."""
+        from app.routers.labs import _recording_lab_file
+        from app.services import lab_faults, lab_tasks
+
+        try:
+            lab_file = _recording_lab_file(scoped)
+            async with self._db() as db:
+                record = await lab_faults.find(user, scoped, lab_file, db, fault_id,
+                                               lab_tasks.lab_identity(lab_file, data))
+        except (lab_faults.FaultError, PermissionError):
+            raise AssistantRefusal(404, "not_found", "That practice fault does not exist.") from None
+        if lab_faults.state_of(record, lab_tasks.lab_identity(lab_file, data), data) not in lab_faults.OPEN_STATES:
+            raise AssistantRefusal(409, "fault_gone", "This practice fault was restored, or is gone.")
+        return await self._fault_restore_draft(user, scoped, data, record)
+
+    async def create_fault_restore_plan(
+        self, user: UserRead, scoped: str, lab_file: Any, data: dict, fault_id: str, db: Any,
+    ) -> dict:
+        """A ``console_restore`` plan back to a practice fault's checkpoint (#564), from the fault's record.
+
+        Works after the conversation is gone and after a restart: everything it needs is in the record. Applied
+        like any restore, with ``{"confirm": true}``; never automatically. Open to the fault's creator, the lab's
+        owner and administrators (``404`` for anyone else). A fault whose lab was replaced, or whose node was
+        removed or replaced, is marked ``gone`` and answers ``409 fault_gone``.
+        """
+        from app.services import lab_faults, lab_tasks
+
+        self._require_enabled()
+        if agent.MODE_REVIEW not in agent.allowed_modes(self._settings(), user):
+            raise AssistantRefusal(403, "mode_not_allowed", "Restoring a node needs the review mode.")
+        try:
+            record = await lab_faults.find(user, scoped, lab_file, db, fault_id, lab_tasks.lab_identity(lab_file, data))
+        except lab_faults.FaultError as exc:
+            raise AssistantRefusal(exc.status, exc.reason, exc.message) from None
+        lab_id = lab_tasks.lab_identity(lab_file, data)
+        state = lab_faults.state_of(record, lab_id, data)
+        if state == lab_faults.RESTORED:
+            raise AssistantRefusal(409, "fault_restored", "This practice fault was already restored.")
+        if state == lab_faults.GONE:
+            await self._fault_gone(user, scoped, lab_file, record)
+            raise AssistantRefusal(
+                409, "fault_gone", "The lab or the node this fault was put on was replaced or removed: it cannot be "
+                                   "restored from its checkpoint.",
+            )
+        self._purge()
+        now = _now()
+        for existing in self._plans.values():
+            # The same request again: the restore already waiting for this user's confirmation.
+            if (existing.kind == KIND_CONSOLE_RESTORE and existing.user == user.username
+                    and (existing.binding or {}).get("fault_id") == fault_id and existing.status == PLAN_PROPOSED
+                    and now <= existing.expires_at and not existing.stale):
+                return {"plan": self._plan_view(existing)}
+        if self._open_plans(fault_id) >= MAX_OPEN_PLANS:
+            raise AssistantRefusal(409, "too_many_plans", f"{MAX_OPEN_PLANS} restore plans of this fault already wait.")
+        draft = await self._fault_restore_draft(user, scoped, data, record)
+        plan = Plan(
+            # The fault's id stands in for a conversation: the plan outlives any conversation that made the fault.
+            id=secrets.token_hex(16), user=user.username, conversation_id=fault_id,
+            design=draft["design"], target=scoped, preview=draft["preview"], created_at=now,
+            expires_at=now + PLAN_TTL_SECONDS, kind=KIND_CONSOLE_RESTORE, lab_id=str(data.get("id") or ""),
+            revision=_revision(data), review=True, tool=RESTORE_TOOL,
+            args={"node_id": int(record["node_id"]), "fault_id": fault_id},
+            nodes=draft["nodes"], destructive=True, binding=draft["binding"],
+        )
+        self._plans[plan.id] = plan
+        self._schedule_plan_audit(user.username, plan)
+        return {"plan": self._plan_view(plan)}
+
+    async def _fault_gone(self, user: UserRead, scoped: str, lab_file: Any, record: dict) -> None:
+        """Mark a fault ``gone`` (its lab or node is not the one it was put on), once, and audit it."""
+        from app.services import lab_faults
+
+        def gone(stored: dict) -> None:
+            if stored.get("state") != lab_faults.RESTORED:
+                stored["state"] = lab_faults.GONE
+
+        if record.get("state") not in (lab_faults.GONE, lab_faults.RESTORED):
+            await lab_faults.update_record(lab_file, record["fault_id"], gone, lab_id=str(record.get("lab_id")))
+            await lab_faults.audit("assistant.fault_restore", user.username, scoped, {
+                "fault_id": record["fault_id"], "lab_id": record.get("lab_id"), "node_id": record.get("node_id"),
+                "plan_id": None, "reason": "fault_gone",
+            }, outcome="failed")
+
+    async def _restore_source(self, user: UserRead, plan: Plan, scoped: str, data: dict) -> tuple[Any, str | None]:
+        """What a restore plan restores, as ``(source, None)``, or ``(None, why it no longer can)``.
+
+        ``source`` has ``checkpoint``, ``host`` (the snapshot's host name), ``export_text`` and ``ignore`` (to
+        compare the configuration after the restore; a practice fault keeps no export) and ``fault`` (its record,
+        for a fault's restore).
+        """
+        from app.routers.labs import _recording_lab_file
+        from app.services import lab_faults, lab_tasks
+
+        binding = plan.binding or {}
+        node_id = int(plan.design["node_id"])
+        if binding.get("fault_id"):
+            try:
+                lab_file = _recording_lab_file(scoped)
+                async with self._db() as db:
+                    record = await lab_faults.find(user, scoped, lab_file, db, str(binding["fault_id"]),
+                                                   lab_tasks.lab_identity(lab_file, data))
+            except (lab_faults.FaultError, PermissionError):
+                return None, "The practice fault this restore was reviewed for is no longer available."
+            state = lab_faults.state_of(record, lab_tasks.lab_identity(lab_file, data), data)
+            if (state not in lab_faults.OPEN_STATES or record.get("checkpoint") != binding.get("checkpoint")
+                    or float(record.get("snapshot_taken_at") or 0) != binding.get("taken_at")):
+                return None, "The practice fault this restore was reviewed for was restored, or is gone."
+            return SimpleNamespace(checkpoint=record["checkpoint"], host=record.get("snapshot_host"), export_text=None,
+                                   ignore=(), fault=record, snapshot=None,
+                                   taken_at=float(record["snapshot_taken_at"])), None
+        grant = self._grants.get(str(binding.get("grant_id") or ""))
+        snapshot = grant.snapshots.get(node_id) if grant is not None and grant.user == user.username else None
+        if (
+            snapshot is None or snapshot.status != autonomy.SNAPSHOT_TAKEN or snapshot.taken_at != binding.get("taken_at")
+            or snapshot.checkpoint != binding.get("checkpoint") or not snapshot.checkpoint
+        ):
+            return None, "The snapshot this restore was reviewed for is no longer available."
+        return SimpleNamespace(checkpoint=snapshot.checkpoint, host=snapshot.host, export_text=snapshot.export_text,
+                               ignore=snapshot.ignore, fault=None, snapshot=snapshot,
+                               taken_at=float(snapshot.taken_at)), None
+
     async def _apply_console_restore(self, user: UserRead, plan: Plan, scoped: str, data: dict) -> tuple[int, dict]:
         """Restore the node's configuration from the bound snapshot's checkpoint file as ``user``, once.
 
@@ -3555,18 +4094,11 @@ class LabAssistantService:
                 user, plan, 403, "console_disabled",
                 "Console access for the assistant is off, or this account may not use the built-in consoles.",
             )
-        binding = plan.binding or {}
         node_id = int(plan.design["node_id"])
-        grant = self._grants.get(str(binding.get("grant_id") or ""))
-        snapshot = grant.snapshots.get(node_id) if grant is not None and grant.user == user.username else None
-        if (
-            snapshot is None or snapshot.status != autonomy.SNAPSHOT_TAKEN or snapshot.taken_at != binding.get("taken_at")
-            or snapshot.checkpoint != binding.get("checkpoint") or not snapshot.checkpoint
-        ):
+        source, problem = await self._restore_source(user, plan, scoped, data)
+        if source is None:
             plan.status = PLAN_PROPOSED
-            return await self._stale_failure(
-                user, plan, "The snapshot this restore was reviewed for is no longer available.",
-            )
+            return await self._stale_failure(user, plan, str(problem))
         state = (await ops._snapshot(ops.NodeRuntimeService(), str(plan.lab_id), [node_id]))[node_id]["state"]
         if state != "running":
             plan.status = PLAN_PROPOSED
@@ -3594,8 +4126,8 @@ class LabAssistantService:
         try:
             result = await lcc.get_console_command_service().restore_snapshot(
                 user=user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, data), lab_data=data, node_id=node_id,
-                checkpoint_name=snapshot.checkpoint, expected_host=device["host"] or snapshot.host,
-                snapshot_host=snapshot.host, audit=record,
+                checkpoint_name=source.checkpoint, expected_host=device["host"] or source.host,
+                snapshot_host=source.host, audit=record,
             )
         except lcc.ConsoleCommandError as exc:
             plan.status = PLAN_PROPOSED
@@ -3607,14 +4139,20 @@ class LabAssistantService:
                 result.message or "Nothing was restored; the plan can be approved again.",
             )
         remaining = None
+        snapshot = source.snapshot
         # Only an export that completed (no reason: not cut short, not truncated) is compared or kept.
-        if result.export_text is not None and not result.truncated and result.reason is None:
+        if snapshot is not None and result.export_text is not None and not result.truncated and result.reason is None:
             # Off the event loop: a diff of two large exports takes a while.
             remaining = await asyncio.to_thread(
                 autonomy.config_diff, snapshot.export_text or "", result.export_text, snapshot.ignore,
             )
             snapshot.after_text, snapshot.after_at, snapshot.after_diff = result.export_text, _now(), remaining
             snapshot.after_status, snapshot.after_reason = "ok", None
+        if source.fault is not None:
+            await self._fault_restored(user, plan, lab_file, source.fault, result.status == lcc.RESTORE_DONE)
+        if result.status == lcc.RESTORE_DONE:
+            await self._faults_superseded(user, plan, lab_file, node_id, source.taken_at,
+                                          (source.fault or {}).get("fault_id"))
         view = {
             "status": result.status, "reason": result.reason, "message": result.message, "run_id": result.run_id,
             "via": result.via, "prompt": result.prompt, "discarded": result.discarded, "saved": False,
@@ -3623,7 +4161,7 @@ class LabAssistantService:
         # The host the node shows from now on, for the next request's device check: a restore puts the snapshot's
         # host name back; a failed one leaves the one it started at.
         start_host = lcc._prompt_host(result.prompt) if result.prompt else None
-        final_host = (snapshot.host if result.status == lcc.RESTORE_DONE else start_host) or start_host
+        final_host = (source.host if result.status == lcc.RESTORE_DONE else start_host) or start_host
         if final_host:
             plan.binding = {**(plan.binding or {}), "final_host": final_host}
             self._remember_host(plan, final_host)
@@ -3643,6 +4181,50 @@ class LabAssistantService:
         self._detach_plan(plan)
         await self._audit_apply(user, plan, "failed", 409, False)
         return self._stored(plan, 409, replayed=False)
+
+    async def _fault_restored(self, user: UserRead, plan: Plan, lab_file: Any, record: dict, done: bool) -> None:
+        """After a practice fault's restore ran: ``restored`` when it succeeded; audited either way (ids only)."""
+        from app.services import lab_faults
+
+        if done:
+            def restored(stored: dict) -> None:
+                stored["state"], stored["restored_at"] = lab_faults.RESTORED, time.time()
+
+            try:
+                await lab_faults.update_record(lab_file, record["fault_id"], restored, lab_id=str(record.get("lab_id")))
+            except Exception:  # noqa: BLE001 — the device was restored; the plan must still report that
+                logger.exception("lab assistant plan %s: the practice fault record could not be updated", plan.id)
+        await lab_faults.audit("assistant.fault_restore", user.username, plan.target, {
+            "fault_id": record["fault_id"], "lab_id": record.get("lab_id"), "node_id": record.get("node_id"),
+            "plan_id": plan.id,
+        }, outcome="success" if done else "failed")
+
+    async def _faults_superseded(
+        self, user: UserRead, plan: Plan, lab_file: Any, node_id: int, taken_at: float, restored_id: str | None,
+    ) -> None:
+        """After a restore of ``node_id`` to a checkpoint taken at ``taken_at`` (a fault's or an Autonomous
+        session's): every other open fault on that node whose own checkpoint is later was put on the device after
+        that point, so the restore undid it too. It is ``restored`` (``restored_reason: superseded_by_restore``).
+        Faults with an earlier checkpoint stay as they are."""
+        from app.services import lab_faults
+
+        try:
+            for record in await lab_faults.read_records(lab_file):
+                if (record["fault_id"] != restored_id and record["node_id"] == node_id
+                        and record.get("lab_id") == plan.lab_id and record.get("state") in lab_faults.OPEN_STATES
+                        and float(record["snapshot_taken_at"]) > taken_at):
+                    def superseded(stored: dict) -> None:
+                        if stored.get("state") in lab_faults.OPEN_STATES:
+                            stored["state"], stored["restored_at"] = lab_faults.RESTORED, time.time()
+                            stored["restored_reason"] = "superseded_by_restore"
+
+                    await lab_faults.update_record(lab_file, record["fault_id"], superseded, lab_id=str(record.get("lab_id")))
+                    await lab_faults.audit("assistant.fault_restore", user.username, plan.target, {
+                        "fault_id": record["fault_id"], "lab_id": record.get("lab_id"), "node_id": node_id,
+                        "plan_id": plan.id, "reason": "superseded_by_restore",
+                    })
+        except Exception:  # noqa: BLE001 — the restore happened; a stale record only shows a fault as still open
+            logger.exception("lab assistant plan %s: practice faults the restore undid could not be updated", plan.id)
 
     def _scrub_console_plan(self, plan: Plan) -> None:
         """Once a console configuration plan can no longer be approved, keep only each line's first word.
@@ -3760,7 +4342,8 @@ class LabAssistantService:
         conversation = self._conversations.get(plan.conversation_id)
         if conversation is None:
             return
-        if plan.kind == KIND_CONSOLE_CONFIG and isinstance(plan.result, dict) and "lines" in plan.result:
+        if plan.kind == KIND_CONSOLE_CONFIG and isinstance(plan.result, dict) and "lines" in plan.result \
+                and _plan_fault(plan) is None:
             conversation.pending_outcomes.append(_console_note(plan, outcome))
             del conversation.pending_outcomes[: max(0, len(conversation.pending_outcomes) - MAX_OUTCOME_NOTES)]
             return
@@ -4909,8 +5492,35 @@ class LabAssistantService:
             await asyncio.wait({task}, timeout=2.0)
         return autonomy.grant_view(grant, _now())
 
-    def grant_summary(self, user: UserRead, grant_id: str) -> dict:
-        return autonomy.summary(self._user_grant(user, grant_id), self._plans, _now())
+    async def grant_summary(self, user: UserRead, grant_id: str) -> dict:
+        grant = self._user_grant(user, grant_id)
+        return await self._hide_fault_diffs(grant, autonomy.summary(grant, self._plans, _now()))
+
+    async def _hide_fault_diffs(self, grant: autonomy.AutonomyGrant, summary: dict) -> dict:
+        """The summary with the diff of each node that carries an active, unrevealed practice fault (#564) hidden:
+        the diff would show the fault's change. Once the fault is revealed or restored the diff shows again."""
+        from app.services import lab_faults
+
+        hide_all = False
+        hidden: set[int] = set()
+        try:
+            # By the lab's identity: a lab moved or renamed since the session began keeps its faults (and store).
+            lab_file = await asyncio.to_thread(lab_faults.lab_file_for, grant.lab_path, grant.lab_id)
+            found = await lab_faults.hidden_nodes(lab_file, grant.lab_id) if lab_file is not None else set()
+            if found is None:
+                raise lab_faults.StoreUnreadable("a set-aside record names no node")
+            hidden = found
+        except (lab_faults.StoreUnreadable, PermissionError, OSError, ValueError, TypeError, KeyError):
+            # Whether a node has a fault is unknown: hide every diff rather than show one.
+            logger.warning("lab assistant grant %s: the practice fault store could not be read", grant.id)
+            hide_all = True
+        for node in summary.get("nodes") or []:
+            if hide_all or node.get("node_id") in hidden:
+                node["diff"] = {
+                    "status": "hidden", "reason": "practice_fault", "as_of": None, "unified": "", "added": 0,
+                    "removed": 0, "truncated": False,
+                }
+        return summary
 
     def _grant_live_reason(self, grant: autonomy.AutonomyGrant | None) -> str | None:
         """Checks 3 to 5 of an automatic apply, without awaiting: the grant is active, not expired, and allowed."""
@@ -5042,6 +5652,14 @@ class LabAssistantService:
     def _autonomy_result(plan: Plan) -> dict | None:
         """What the model is told an apply did: ids, counts and the server's own messages, never device text."""
         result = plan.result if isinstance(plan.result, dict) else {}
+        if _plan_fault(plan) is not None and plan.status in (PLAN_APPLIED, PLAN_FAILED):
+            # A practice fault (#564): whether it was typed and recorded, never its lines or the device's answers.
+            counts = result.get("counts") or {}
+            return {
+                **{key: result.get(key) for key in ("status", "reason", "committed", "rolled_back")},
+                "lines": counts.get("lines"), "lines_ok": counts.get("ok"),
+                "recorded": bool((result.get("fault") or {}).get("recorded")),
+            }
         if plan.kind == KIND_CONSOLE_CONFIG and plan.status in (PLAN_APPLIED, PLAN_FAILED):
             # Each line's first word, status and (redacted, scrubbed) device answer; never the full lines.
             return {
@@ -5419,7 +6037,7 @@ class LabAssistantService:
         ]
         if node_ids:
             await self._export_nodes(grant, user, node_ids, autonomy.WRAP_UP_SECONDS)
-        return autonomy.summary(grant, self._plans, _now())
+        return await self._hide_fault_diffs(grant, autonomy.summary(grant, self._plans, _now()))
 
     def _schedule_autonomy_audit(
         self, action: str, actor: str, detail: dict, *, outcome: str = "success", lab: str | None = None,

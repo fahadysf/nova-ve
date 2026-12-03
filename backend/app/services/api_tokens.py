@@ -1234,6 +1234,11 @@ REST_SESSION_ONLY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", f"{_LAB}/tasks/progress/reset"),
         ("POST", f"{_LAB}/tasks/{{task_id}}/steps/{{step_id}}/check"),
         ("POST", f"{_LAB}/tasks/{{task_id}}/steps/{{step_id}}/hint"),
+        # Practice faults (#564): revealing one gives its answer away and restoring one types on a console; both
+        # are a person's own decisions, and so is reading the list.
+        ("GET", f"{_LAB}/faults"),
+        ("POST", f"{_LAB}/faults/{{fault_id}}/reveal"),
+        ("POST", f"{_LAB}/faults/{{fault_id}}/restore"),
     }
 )
 

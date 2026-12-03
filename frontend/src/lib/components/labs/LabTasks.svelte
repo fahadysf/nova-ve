@@ -12,10 +12,15 @@
   Hints come in three levels. An authored hint is shown as written; where the
   author wrote none, the panel offers to ask the assistant, which answers in
   the conversation and still changes no status. The full solution asks first.
+
+  A practice fault (#564) is listed as a task of its own while it is on the
+  device: its one step is checked the same way, and it has no hints. The
+  faults themselves (reveal, restore) are listed below the tasks.
 -->
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import { CircleCheck, CircleHelp, CircleX, Lightbulb, LoaderCircle, Pencil, TriangleAlert } from 'lucide-svelte';
+  import LabFaults from './LabFaults.svelte';
   import LabTasksEditor from './LabTasksEditor.svelte';
   import {
     HINT_LABELS,
@@ -24,6 +29,7 @@
     checkBlockedReason,
     checkStep,
     describeReason,
+    isFaultTask,
     loadProgress,
     loadTasks,
     requestHint,
@@ -33,6 +39,7 @@
     taskCounts,
     type CheckResult,
     type HintLevel,
+    type ListedTask,
     type Progress,
     type StepStatus,
     type Task,
@@ -53,6 +60,8 @@
   export let onAvailable: (available: boolean) => void = () => {};
   /** Tells the parent whether the user may write the lab's tasks (the server's ``editable``). */
   export let onEditable: (editable: boolean) => void = () => {};
+  /** Changes when something outside the panel added a task (a practice fault was typed): the lists are read again. */
+  export let reloadKey = 0;
 
   const buttonClass =
     'inline-flex items-center gap-1 rounded-md border border-gray-700 px-2 py-1 text-[11px] text-gray-300 hover:border-blue-500 hover:text-white focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400 disabled:cursor-not-allowed disabled:opacity-40';
@@ -75,13 +84,20 @@
   let hintErrors: Record<string, string> = {};
   let resetting = false;
   let editButton: HTMLButtonElement | undefined;
+  let faultCount = 0;
 
-  $: tasks = data?.tasks ?? [];
-  $: onAvailable(tasks.length > 0 || !!data?.editable);
+  // The student's list: authored tasks, then the practice faults' (#564).
+  $: tasks = (data?.tasks ?? []) as ListedTask[];
+  $: onAvailable(tasks.length > 0 || !!data?.editable || faultCount > 0);
   $: onEditable(!!data?.editable);
   $: if (labRevision !== loadedRevision && !loading) void load();
+  let loadedKey = reloadKey;
+  $: if (reloadKey !== loadedKey && !loading) {
+    loadedKey = reloadKey;
+    void load();
+  }
 
-  const key = (taskId: number, stepId: number) => `${taskId}:${stepId}`;
+  const key = (taskId: number | string, stepId: number) => `${taskId}:${stepId}`;
   const nodeName = (id: number) => nodes.find((node) => node.id === id)?.name || `node ${id}`;
   const messageOf = (failure: unknown, fallback: string) =>
     failure instanceof Error && failure.message ? failure.message : fallback;
@@ -126,7 +142,7 @@
     return `inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${tone}`;
   }
 
-  function chipText(status: StepStatus, taskId: number, stepId: number): string {
+  function chipText(status: StepStatus, taskId: number | string, stepId: number): string {
     const reason = stepProgress(progress, taskId, stepId)?.reason;
     return status === 'error' && reason ? `${STATUS_TEXT.error}: ${describeReason(reason)}` : STATUS_TEXT[status];
   }
@@ -135,7 +151,7 @@
     return checkBlockedReason({ consoleEnabled, assistantEnabled: true, hasChecks: step.checks.length > 0 });
   }
 
-  async function check(task: Task, step: Task['steps'][number]) {
+  async function check(task: ListedTask, step: Task['steps'][number]) {
     const id = key(task.id, step.id);
     if (checking[id] || blocked(step)) return;
     checking = { ...checking, [id]: true };
@@ -158,8 +174,11 @@
     }
   }
 
-  async function hint(task: Task, step: Task['steps'][number], level: HintLevel, confirmed = false) {
-    const id = key(task.id, step.id);
+  async function hint(task: ListedTask, step: Task['steps'][number], level: HintLevel, confirmed = false) {
+    // A practice fault's task has no hints (and no buttons for them).
+    if (typeof task.id !== 'number') return;
+    const taskId = task.id;
+    const id = key(taskId, step.id);
     hintErrors = { ...hintErrors, [id]: '' };
     if (!step.hints_available?.[level]) {
       // No authored hint at this level: the assistant may be asked, in the conversation.
@@ -168,7 +187,7 @@
         return;
       }
       confirmingSolution = { ...confirmingSolution, [id]: false };
-      onAskHint({ task_id: task.id, step_id: step.id, level, confirm: confirmed });
+      onAskHint({ task_id: taskId, step_id: step.id, level, confirm: confirmed });
       return;
     }
     if (level === 'solution' && !confirmed) {
@@ -177,7 +196,7 @@
     }
     confirmingSolution = { ...confirmingSolution, [id]: false };
     try {
-      const served = await requestHint(labId, task.id, step.id, level, confirmed);
+      const served = await requestHint(labId, taskId, step.id, level, confirmed);
       if (destroyed) return;
       shownHints = { ...shownHints, [id]: { ...(shownHints[id] ?? {}), [level]: served.text } };
       await refreshProgress();
@@ -282,6 +301,11 @@
       {@const counts = taskCounts(task, progress)}
       <article class="space-y-2 rounded-md border border-gray-800 bg-gray-950/50 px-2.5 py-2" data-testid="task" data-task-id={task.id}>
         <header>
+          {#if isFaultTask(task)}
+            <p class="mb-0.5 inline-flex items-center gap-1 rounded-full border border-amber-500/50 px-2 py-0.5 text-[10px] font-medium text-amber-200" data-testid="task-fault-badge">
+              <TriangleAlert class="h-3 w-3" aria-hidden="true" />Practice fault
+            </p>
+          {/if}
           <h4 class="break-words font-semibold text-gray-100">{task.title}</h4>
           <p class="text-[10px] text-gray-400" data-testid="task-counts">{counts.done} of {counts.total} steps done</p>
           {#if task.body}<p class="mt-1 whitespace-pre-wrap break-words text-gray-300">{task.body}</p>{/if}
@@ -312,6 +336,7 @@
                 >
                   {#if checking[id]}<LoaderCircle class="h-3 w-3 animate-spin" aria-hidden="true" />Checking…{:else}Check my work{/if}
                 </button>
+                {#if !isFaultTask(task)}
                 <span class="inline-flex items-center gap-1" role="group" aria-label="Hints">
                   <Lightbulb class="h-3 w-3 text-gray-400" aria-hidden="true" />
                   {#each HINT_LEVELS as level (level)}
@@ -324,6 +349,7 @@
                     >{HINT_LABELS[level]}</button>
                   {/each}
                 </span>
+                {/if}
               </div>
               {#if why}<p id={`why-${id}`} class="text-[10px] text-gray-400" data-testid="step-check-blocked">{why}</p>{/if}
               {#if stepErrors[id]}<p role="alert" class="text-red-300" data-testid="step-error">{stepErrors[id]}</p>{/if}
@@ -368,5 +394,8 @@
         </ol>
       </article>
     {/each}
+  {/if}
+  {#if !editing}
+    <LabFaults {labId} {labRevision} {reloadKey} onCount={(count) => (faultCount = count)} onChanged={load} />
   {/if}
 </section>

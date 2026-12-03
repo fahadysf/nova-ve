@@ -81,6 +81,9 @@ REASONS = {
     "budget_exhausted": "The change budget of this Autonomous session is used up.",
     "snapshot_failed": "The configuration snapshot of the node could not be taken, so nothing was typed: the "
                        "change waits for the user's approval.",
+    "snapshot_required": "A practice fault is typed only after the node's configuration was saved to a checkpoint "
+                         "file it can be restored from, and that failed: nothing was typed, and the fault waits for "
+                         "the user's approval.",
     "halted": "Automatic changes stopped earlier in this answer.",
     "apply_uncertain": "The change ended without an answer: it may or may not have been made. Check the lab; "
                        "applying the same plan again returns its result.",

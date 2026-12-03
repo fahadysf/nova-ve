@@ -562,6 +562,7 @@ async def test_asking_the_assistant_for_a_hint_adds_a_server_note_and_changes_no
     assert "Check the neighbor table" in request and "no commands and no values" in request
     assert "Configure area 0." not in json.dumps(service.script.calls[0]["messages"])
     assert request.endswith("Give me a hint")
+    await service.settle()  # the hint is recorded in the background
     progress = (await client.get(f"{URL}/progress")).json()["data"]["tasks"]["1"]["1"]
     assert progress["hints"] == ["nudge"] and "status" not in progress
 
@@ -918,6 +919,7 @@ async def test_a_hint_turn_does_not_pass_a_stale_done_to_the_model(client, who, 
     await service._turns[response.json()["data"]["id"]].task
     request = service.script.calls[0]["messages"][-1]["content"]
     assert '"status": "not_checked"' in request and '"status": "done"' not in request
+    await service.settle()  # the hint is recorded in the background
 
 
 async def test_a_refused_hint_turn_records_no_hint(client, who, labs, console, make_service, monkeypatch):
@@ -996,6 +998,7 @@ async def test_concurrent_hint_turns_on_several_labs_admit_exactly_one(client, w
     for turn in list(service._turns.values()):
         if turn.task is not None:
             await turn.task
+    await service.settle()  # the hint is recorded in the background
     # Only the admitted turn recorded a hint.
     recorded = [
         name for name in names if lab_tasks.progress_path(labs / name, who["user"].username).exists()
@@ -1021,6 +1024,7 @@ async def test_concurrent_hint_turns_in_one_conversation_admit_exactly_one(clien
             await turn.task
     users = [message for message in conversation.messages if message.role == "user"]
     assert len(users) == 2
+    await service.settle()  # the hint is recorded in the background
 
 
 async def test_a_hint_turn_runs_in_observe_mode_whatever_the_client_sends(client, who, labs, console, make_service):
@@ -1032,3 +1036,35 @@ async def test_a_hint_turn_runs_in_observe_mode_whatever_the_client_sends(client
     await record.task
     assert record.mode == "observe" and record.grant_id is None
     assert "update_node" not in service.script.calls[0]["tools"] and "propose_tasks" not in service.script.calls[0]["tools"]
+    await service.settle()  # the hint is recorded in the background
+
+
+async def test_a_hint_turn_starts_promptly_while_the_lab_lock_is_busy(client, who, labs, console, make_service):
+    """Recording the hint waits for the lab's lock in the background, never in the request that starts the turn."""
+    import asyncio
+    import time
+
+    from app.services.lab_service import locked_lab_async
+
+    seed(labs)
+    service = make_service(say("Look at the neighbor table."))
+    released = asyncio.Event()
+
+    async def hold():
+        async with locked_lab_async(LAB):
+            await released.wait()
+
+    holder = asyncio.create_task(hold())
+    await asyncio.sleep(0.1)
+    started = time.monotonic()
+    response = await client.post(f"{BASE}/turns", json=hint_body())
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 202, response.text
+    assert elapsed < 2.0, elapsed
+    released.set()
+    await holder
+    await service._turns[response.json()["data"]["id"]].task
+    await service.settle()
+    progress = (await client.get(f"{URL}/progress")).json()["data"]["tasks"]["1"]["1"]
+    assert progress["hints"] == ["nudge"]

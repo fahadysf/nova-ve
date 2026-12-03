@@ -63,6 +63,8 @@ CAST_WIDTH = 120
 CAST_HEIGHT = 30
 PENDING_ATTACH_TIMEOUT = 120.0
 RECORDINGS_FOLDER = ".recordings"
+#: The lab assistant's per-lab stores in a lab's sidecar (#564: task progress, practice faults); moves with the lab.
+ASSISTANT_FOLDER = ".assistant"
 RECORDING_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(cast|log)$")
 # #429 — per-launch console attachment nonce (canvas-generated, 128-bit).
 ATTACHMENT_RE = re.compile(r"^[0-9a-f]{32}$")

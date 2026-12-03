@@ -91,7 +91,9 @@ OBSERVE_LOCAL_TOOLS = frozenset({
 CHECK_TOOLS = frozenset({"check_my_work"})
 # Console configuration requests (#562): review mode, console access on, and a node whose console profile
 # allows configuration. Lines are checked now and typed on the device only after the user approves them.
-CONSOLE_CONFIG_TOOLS = frozenset({"apply_console_config", "save_node_config"})
+# ``inject_fault`` (#564) is one too: lines that break something on purpose for a practice exercise, typed only
+# after the node's configuration was saved to a checkpoint file. Listing or revealing faults is never a tool.
+CONSOLE_CONFIG_TOOLS = frozenset({"apply_console_config", "save_node_config", "inject_fault"})
 # Every review request: each stores a plan awaiting approval.
 REQUEST_TOOLS = REVIEW_TOOLS | CONSOLE_CONFIG_TOOLS
 LOCAL_TOOLS = OBSERVE_LOCAL_TOOLS | REQUEST_TOOLS | CHECK_TOOLS
@@ -279,7 +281,8 @@ _NO_CONSOLE = (
 _WITH_CONSOLE = "run configuration commands"
 _WITH_CONSOLE_CONFIG = "type configuration commands on a console yourself (ask for them with apply_console_config)"
 _CONSOLE_CONFIG_RULES = """
-Console configuration ({config_mode}): to change a running node's configuration, call apply_console_config with node_id and the configuration lines exactly as typed in configuration mode, one command per line (at most 50), and save: true only when the user asked to save. Do not include the commands that enter or leave configuration mode, commit or save (configure, configure terminal, end, commit, exit at the top level, write memory, save): nova-ve types those itself. To only save the running configuration, call save_node_config. {config_approval} A refusal lists each refused line's index and reason: fix those lines and ask again. On Cisco IOS lines take effect one by one as typed and are not rolled back on an error; on VyOS they are committed at the end and discarded on an error. Results come back with each line's status and the device's (redacted) answers."""
+Console configuration ({config_mode}): to change a running node's configuration, call apply_console_config with node_id and the configuration lines exactly as typed in configuration mode, one command per line (at most 50), and save: true only when the user asked to save. Do not include the commands that enter or leave configuration mode, commit or save (configure, configure terminal, end, commit, exit at the top level, write memory, save): nova-ve types those itself. To only save the running configuration, call save_node_config. {config_approval} A refusal lists each refused line's index and reason: fix those lines and ask again. On Cisco IOS lines take effect one by one as typed and are not rolled back on an error; on VyOS they are committed at the end and discarded on an error. Results come back with each line's status and the device's (redacted) answers.
+Practice faults: only when the user asks for a troubleshooting exercise, call inject_fault with node_id, the configuration lines that cause the fault (at most 20, the same rules as apply_console_config), a short title that names the symptom and not the cause, and 1 to 4 checks (node_id, a read-only show command, expect patterns, match) that pass once the fault is fixed. nova-ve saves the node's configuration to a checkpoint file before typing the fault and refuses it (snapshot_required) when it cannot. The fault then appears as a task "Practice fault: <title>". Never reveal or hint at what a fault changed, in this answer or later, unless the user has revealed it: the user reveals or restores a fault from the Faults list in the Tasks tab, which you cannot do."""
 _CONFIG_APPROVAL = "Every request shows the user the exact lines; they are typed on the device only if the user approves."
 _CONFIG_AUTONOMOUS = (
     "A request is typed on the device without asking (its result says status \"applied\" or \"failed\") when the "
@@ -318,7 +321,7 @@ How to work:
 - Propose at most one thing at a time with propose_lab_build (a complete NEW lab), propose_lab_edit (additions, renames and removals in the open lab) or propose_layout (new canvas positions in the open lab). If a proposal is rejected, the tool result lists the reasons: fix them and propose again. Do not claim a change happened: it only happens when the user applies the plan.
 - Without an open lab ("open_lab_path" is null) only propose_lab_build applies; tools that need a lab are unavailable.
 - Teaching: when the user asks about console output or a recording, explain it plainly and say what to try next. If they want something kept, offer draft_snippet (a reusable console snippet; it only checks and shows a draft, nothing is saved or run) or, in review mode, propose_tasks (guided lab tasks). Never claim a snippet or tasks were saved.
-- Guided tasks: get_tasks lists the open lab's tasks and the user's progress on each step. Task status comes only from check_my_work; never say a step is done unless check_my_work returned done in this turn. When asked for a hint, give only what the requested level allows and never reveal an answer the user did not ask for.
+- Guided tasks: get_tasks lists the open lab's tasks and the user's progress on each step. Task status comes only from check_my_work; never say a step is done unless check_my_work returned done in this turn. When asked for a hint, give only what the requested level allows and never reveal an answer the user did not ask for. A task whose id starts with "fault:" is a practice fault: you see only its title; check it with check_my_work (step 1) like any task, and never guess at or reveal what the fault changed.
 {console_rules}
 
 Proposal rules:
@@ -727,10 +730,11 @@ def _local_specs() -> list[model.ToolSpec]:
             model.ToolSpec(
                 "check_my_work",
                 "Run one task step's check on the lab's nodes (read-only commands) and read the verdict from the device "
-                "output: done, not_done or error with a reason. The only way to learn whether a step is done.",
+                "output: done, not_done or error with a reason. The only way to learn whether a step is done. task_id "
+                "is a task's number, or a practice fault's \"fault:...\" id (step 1).",
                 {
                     "type": "object",
-                    "properties": {"task_id": _INT, "step_id": _INT},
+                    "properties": {"task_id": {"type": ["integer", "string"]}, "step_id": _INT},
                     "required": ["task_id", "step_id"],
                     "additionalProperties": False,
                 },
@@ -810,6 +814,20 @@ def _review_specs() -> list[model.ToolSpec]:
                 ("node_id", "lines"), node_id=_INT,
                 lines={"type": "array", "items": _STR, "minItems": 1, "maxItems": 50},
                 save={"type": "boolean"},
+            ),
+        ),
+        model.ToolSpec(
+            "inject_fault",
+            "Request a PRACTICE FAULT on a RUNNING node for a troubleshooting exercise: configuration lines that break "
+            "something (at most 20; lines only, as for apply_console_config), a title naming the symptom (not the "
+            "cause, at most 120 characters) and 1-4 checks {node_id, command (read-only show command), expect: "
+            "[{pattern, present}], match: all|any} that pass once the fault is fixed. The node's configuration is "
+            "saved to a checkpoint first. Never tell the user what it changed." + _APPROVAL,
+            obj(
+                ("node_id", "lines", "title", "checks"), node_id=_INT,
+                lines={"type": "array", "items": _STR, "minItems": 1, "maxItems": 20},
+                title={"type": "string", "maxLength": 120},
+                checks={"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 4},
             ),
         ),
         model.ToolSpec(
@@ -1164,6 +1182,8 @@ class AgentLoop:
             return f"Check what {subject}'s console allows" if subject else "Check what a console allows"
         if name == "check_my_work":
             task, step = args.get("task_id"), args.get("step_id")
+            if isinstance(task, str) and task.startswith("fault:"):
+                return "Check the practice fault"
             return f"Check task {task} step {step}" if isinstance(task, int) and isinstance(step, int) else "Check a task step"
         if name in REQUEST_TOOLS:
             return self._review_label(name, args, subject) + ": checking"
@@ -1219,6 +1239,8 @@ class AgentLoop:
             return f"Type {count} on {subject}" if subject else f"Type {count} on a node"
         if name == "save_node_config":
             return f"Save {subject}'s configuration" if subject else "Save a node's configuration"
+        if name == "inject_fault":
+            return f"Inject a practice fault on {subject}" if subject else "Inject a practice fault"
         if name == "propose_tasks":
             tasks = args.get("tasks")
             return f"Draft {len(tasks)} lab task{'s' if len(tasks) != 1 else ''}" if isinstance(tasks, list) else "Draft lab tasks"
@@ -1277,10 +1299,16 @@ class AgentLoop:
         if name not in CONSOLE_CONFIG_TOOLS or not isinstance(args, dict):
             return args
         shown: dict[str, Any] = {"node_id": args.get("node_id")}
-        if name == "apply_console_config":
+        if name in ("apply_console_config", "inject_fault"):
             lines = args.get("lines")
             shown["lines"] = f"{len(lines)} lines" if isinstance(lines, list) else "not a list"
+        if name == "apply_console_config":
             shown["save"] = args.get("save", False)
+        if name == "inject_fault":
+            # The title names the exercise; the checks would give the fault away like its lines.
+            shown["title"] = args.get("title")
+            checks = args.get("checks")
+            shown["checks"] = f"{len(checks)} checks" if isinstance(checks, list) else "not a list"
         return shown
 
     def _new_step(self, name: str, args: dict) -> dict:
@@ -1559,7 +1587,7 @@ class AgentLoop:
         ``check_my_work`` only starts the server's check of the step; the verdict it returns comes from what the
         devices answered, and nothing in the conversation can set it.
         """
-        from app.services import lab_tasks
+        from app.services import lab_faults, lab_tasks
         from app.services.lab_assistant import AssistantRefusal
 
         svc, turn = self.service, self.turn
@@ -1569,21 +1597,29 @@ class AgentLoop:
         try:
             scoped = svc._scoped_target(turn.principal, self.conversation.lab, turn.credential)
             if call.name == "check_my_work":
+                task_id = call.args.get("task_id")
+                fault_task = isinstance(task_id, str) and lab_faults.TASK_ID_RE.fullmatch(task_id) is not None
                 if set(call.args) != {"task_id", "step_id"} or not all(
-                    isinstance(call.args[key], int) and not isinstance(call.args[key], bool) for key in call.args
+                    (isinstance(call.args[key], int) and not isinstance(call.args[key], bool))
+                    or (key == "task_id" and fault_task) for key in call.args
                 ):
-                    call.body = _error(422, "Send task_id and step_id as integers.")
+                    call.body = _error(422, "Send task_id and step_id as integers (a practice fault's task_id as its "
+                                            "\"fault:...\" id).")
                     return
                 credential = getattr(turn.credential, "credential_id", None)
-                result = await lab_tasks.get_task_checker().check(
-                    user=turn.principal, scoped=scoped, task_id=call.args["task_id"], step_id=call.args["step_id"],
-                    settings=svc._settings(), credential_id=credential,
-                )
+                async with svc._db() as db:
+                    result = await lab_tasks.get_task_checker().check(
+                        user=turn.principal, scoped=scoped, task_id=task_id, step_id=call.args["step_id"],
+                        settings=svc._settings(), credential_id=credential, db=db,
+                    )
                 call.ok, call.body = True, {key: result[key] for key in ("status", "reason", "evidence")}
                 return
             lab_file, data = await lab_tasks.load_lab(scoped)
-            progress = await lab_tasks.read_progress(lab_file, lab_tasks.lab_identity(lab_file, data), turn.user)
-            call.ok, call.body = True, {"tasks": lab_tasks.model_view(lab_tasks.read_tasks(data), progress)}
+            lab_id = lab_tasks.lab_identity(lab_file, data)
+            progress = await lab_tasks.read_progress(lab_file, lab_id, turn.user)
+            async with svc._db() as db:
+                faults = await lab_faults.open_tasks(turn.principal, scoped, lab_file, data, db, lab_id)
+            call.ok, call.body = True, {"tasks": lab_tasks.model_view(lab_tasks.read_tasks(data), progress, faults)}
         except lab_tasks.TaskError as exc:
             call.body = _error(exc.status, exc.message, reason=exc.reason)
         except AssistantRefusal as exc:
@@ -1625,8 +1661,10 @@ class AgentLoop:
             "plan_id": plan.id,
             "kind": plan.kind,
             "status": "awaiting_approval",
-            # A task list's text holds hints and patterns of the tasks it replaces: the model gets the summary only.
-            "preview": plan.preview.get("summary") if plan.kind == "tasks" else model.clip(plan.preview.get("text"), 2500),
+            # A task list's text holds hints and patterns of the tasks it replaces, and a practice fault's its lines:
+            # the model gets the summary only.
+            "preview": plan.preview.get("summary") if plan.kind == "tasks" or plan.preview.get("fault")
+            else model.clip(plan.preview.get("text"), 2500),
         }
         if self.mode == MODE_AUTONOMOUS:
             await self._autonomy(call, plan)

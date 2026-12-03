@@ -70,6 +70,9 @@
   function diffNote(node: AutonomySummaryNode): string {
     if (node.snapshot === 'none') return 'No snapshot: this console profile cannot export.';
     if (node.snapshot === 'failed') return `No snapshot: it failed${node.reason ? ` (${node.reason.replace(/_/g, ' ')})` : ''}, so nothing was typed.`;
+    if (node.diff.status === 'hidden') {
+      return 'Hidden: a practice fault is active on this node. Reveal or restore it to see the changes.';
+    }
     if (node.diff.status === 'not_refreshed') return 'Not compared yet: refresh the diffs.';
     const reason = node.diff.reason ?? '';
     return DIFF_REASON_TEXT[reason] ?? (reason ? `Not available: ${reason.replace(/_/g, ' ')}.` : 'Not available.');
