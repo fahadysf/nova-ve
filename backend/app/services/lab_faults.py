@@ -8,8 +8,10 @@ server applies only after it saved the node's configuration to a checkpoint
 file on the device. Once the fault's lines were typed, the record written here
 is what makes the exercise last beyond the conversation and the process:
 
-* **Reveal** returns the lines the fault typed (they passed the console
-  profile's deny rules, so they carry no credentials).
+* **Reveal** returns the lines the fault typed. They passed the console
+  profile's deny rules and a best-effort filter that refuses lines that look
+  like credentials (see ``lab_assistant._carries_secret``); the record is
+  shown only to the fault's creator, the lab's owner and administrators.
 * **Restore** asks for a ``console_restore`` plan against the stored checkpoint
   file; the user approves it like any restore.
 * **The synthetic task** ``fault:<fault_id>`` lists the fault's checks in the

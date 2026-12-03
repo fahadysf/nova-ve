@@ -285,40 +285,55 @@ async def test_a_profile_without_a_checkpoint_never_gets_a_fault(client, faults,
 # -- what a fault may contain ----------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("line,secret", [
+IOS_LINES = [
     ("snmp-server comm X RO", True), ("neighbor 10.0.0.2 pass X", True), ("ip ospf authentication-k X", True),
     ("ip ospf message-d 1 md5 X", True), ("pass X", True), ("username u secret X", True),
+    ("snmp-server user u g v3 auth sha X priv aes 128 Y", True),
+    ("standby 1 a X", True), ("standby 1 a text X", True), ("tacacs-server k X", True), ("radius-server k X", True),
+    ("ppp chap p X", True), ("vrrp 1 a X", True), ("snmp-server h 10.0.0.9 X", True), ("snmp-s ho 10.0.0.9 X", True),
+    ("crypto ipsec spi 256 esp sha1 X", True), ("set-key X", True), ("no password", True),
+    # Critic round 3: every word counts, the first after the verbs too.
+    ("crypto ikev2 keyring KR", False), ("peer R2", False), ("p X", True), ("area-passw X", True), ("domain-p X", True),
+    ("ar X", True), ("dom X", True), ("no p X", True), ("no no p X", True),
+    ("crypto isakmp client configuration group G", False), ("k X", True),
+    # Harmless lines refused all the same (documented).
+    ("set community 65000:100", True), ("match community 10", True), ("key chain K1", True),
+    ("ip ospf authentication null", True), ("ip ospf authentication message-digest", True),
+    ("network 10.0.0.0 0.0.0.255 area 0", True), ("ip domain name lab", True), ("description uplink to R2", True),
+    ("ip ospf network point-to-point", False),
+    # Harmless lines that stay allowed.
+    ("interface Ethernet0/1", False), ("shutdown", False), ("ip ospf cost 777", False),
+    ("ip address 10.0.0.1 255.255.255.0", False), ("router ospf 1", False), ("passive-interface Ethernet0/1", False),
+    ("ip ospf priority 0", False), ("snmp-server location lab", False), ("ip ospf hello-interval 5", False),
+    ("standby 1 ip 10.0.0.254", False), ("vrrp 1 priority 120", False),
+]
+VYOS_LINES = [
     ("set system login user u authentication plaintext-password X", True),
     ("set system login user u authentication encrypted-password X", True),
     ("set vpn ipsec authentication psk P secret X", True),
     ("set vpn ipsec site-to-site peer P authentication pre-shared-secret X", True),
-    ("set service snmp community X authorization ro", True), ("snmp-server user u g v3 auth sha X priv aes 128 Y", True),
-    # Critic round 2: IOS one-letter abbreviations and SNMP hosts.
-    ("standby 1 a X", True), ("standby 1 a text X", True), ("tacacs-server k X", True), ("radius-server k X", True),
-    ("ppp chap p X", True), ("vrrp 1 a X", True), ("snmp-server h 10.0.0.9 X", True), ("snmp-s ho 10.0.0.9 X", True),
-    # VyOS keywords from its redact list, abbreviated.
+    ("set service snmp community X authorization ro", True),
     ("set interfaces wireguard wg0 private X", True), ("set interfaces wireguard wg0 private-ke X", True),
     ("set interfaces wireless wlan0 security wpa passphr X", True), ("set interfaces ethernet eth0 mka ca X", True),
     ("set interfaces ethernet eth0 mka ckn X", True), ("set service https api keys id x key X", True),
-    ("set protocols bgp neighbor 10.0.0.2 password X", True), ("set protocols ospf area 0 authentication md5", True),
-    ("crypto ipsec spi 256 esp sha1 X", True), ("set system login user u authentication otp key X", True),
-    ("set-key X", True), ("no password", True),
-    # Harmless lines refused all the same (documented).
-    ("set community 65000:100", True), ("match community 10", True), ("key chain K1", True),
-    ("ip ospf authentication null", True), ("ip ospf authentication message-digest", True),
-    # Harmless lines that stay allowed.
-    ("snmp-server location lab", False), ("ip ospf hello-interval 5", False), ("standby 1 ip 10.0.0.254", False),
-    ("set interfaces ethernet eth1 address 10.0.0.1/24", False), ("vrrp 1 priority 120", False),
-    ("interface Ethernet0/1", False), ("shutdown", False), ("ip ospf cost 777", False),
-    ("ip address 10.0.0.1 255.255.255.0", False), ("set interfaces ethernet eth1 disable", False),
-    ("router ospf 1", False), ("network 10.0.0.0 0.0.0.255 area 0", False), ("passive-interface Ethernet0/1", False),
-    ("set protocols ospf area 0 network 10.0.0.0/24", False), ("ip ospf priority 0", False),
-])
-async def test_credential_words_and_their_abbreviations(line, secret):
+    ("set protocols bgp neighbor 10.0.0.2 password X", True), ("set system login user u authentication otp key X", True),
+    # Critic round 3.
+    ("set vpn ipsec site-to-site peer R2 pres X", True), ("set vpn ipsec site-to-site peer R2 presh X", True),
+    ("set vpn ipsec site-to-site peer R2 preshared-k X", True),
+    # Refused all the same (documented): OSPF areas read as an abbreviation of area-password.
+    ("set protocols ospf area 0 network 10.0.0.0/24", True),
+    # Allowed.
+    ("set interfaces ethernet eth1 disable", False), ("set interfaces ethernet eth1 address 10.0.0.1/24", False),
+    ("set protocols ospf interface eth1 cost 50", False), ("delete interfaces ethernet eth1 disable", False),
+]
+
+
+@pytest.mark.parametrize("profile,line,secret", [("ios", *case) for case in IOS_LINES]
+                         + [("vyos", *case) for case in VYOS_LINES])
+async def test_credential_words_and_their_abbreviations(profile, line, secret):
     from app.services.lab_assistant import _carries_secret
 
-    assert _carries_secret(profiles()["ios"], line) is secret, line
-
+    assert _carries_secret(profiles()[profile], line) is secret, line
 
 
 @pytest.mark.parametrize("over,reason", [
@@ -332,6 +347,12 @@ async def test_credential_words_and_their_abbreviations(line, secret):
     ({"lines": ["interface Ethernet0/1", "ip ospf message-d 1 md5 S3cr3t-Pa55"]}, "lines_refused"),
     ({"lines": ["line vty 0 4", "pass S3cr3t-Pa55"]}, "lines_refused"),
     ({"lines": ["key chain K1", "key 1", "key-string S3cr3t-Pa55"]}, "lines_refused"),
+    # Critic round 3: credential lines inside a block.
+    ({"lines": ["crypto ikev2 keyring KR", "peer R2", "p S3cr3t-Pa55"]}, "lines_refused"),
+    ({"lines": ["crypto isakmp client configuration group G", "k S3cr3t-Pa55"]}, "lines_refused"),
+    ({"lines": ["router isis", "area-passw S3cr3t-Pa55"]}, "lines_refused"),
+    ({"lines": ["router isis", "domain-p S3cr3t-Pa55"]}, "lines_refused"),
+    ({"lines": ["interface Ethernet0/1", "no no p S3cr3t-Pa55"]}, "lines_refused"),
     ({"lines": ["username admin privilege 15 secret 0 hunter22"]}, "lines_refused"),
     ({"lines": ["do reload"]}, "lines_refused"),
     ({"lines": ["x"] * 21}, "invalid_request"),
@@ -352,6 +373,11 @@ async def test_fault_lines_and_checks_pass_the_same_rules(client, faults, over, 
     assert not service._plans and service.engine.calls == []
     # A refused credential line never comes back in the refusal.
     assert "S3cr3t-Pa55" not in json.dumps(result) and "hunter22" not in json.dumps(result)
+    if any("S3cr3t-Pa55" in line for line in over.get("lines") or []):
+        # Refused for the credential, wherever the line sits in the block.
+        index = next(i for i, line in enumerate(over["lines"]) if "S3cr3t-Pa55" in line)
+        refused = {tuple(field["loc"]): field["message"] for field in result["untrusted_details"]["fields"]}
+        assert refused.get(("lines", index)) == "a practice fault cannot carry a secret", result
 
 
 # -- the record ------------------------------------------------------------------------------------------------------

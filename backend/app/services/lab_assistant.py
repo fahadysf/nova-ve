@@ -1200,30 +1200,37 @@ def _config_digest(salt: str, profile_id: str, lines: list[str], save: bool, fau
     return hashlib.sha256((salt + payload).encode()).hexdigest()
 
 
-#: Words that introduce a credential on the platforms with console profiles (IOS, VyOS): every keyword their
-#: ``redact`` lists name. Consoles accept abbreviations (IOS ``pass``, ``comm``, ``authentication-k``), so a word that
-#: is a prefix of one of them, of two characters or more, counts too.
+#: Words that introduce a credential on the platforms with console profiles: the keywords of both shipped profiles'
+#: ``redact`` lists (IOS and VyOS), hyphenated compounds the devices also take (``area-password``,
+#: ``domain-password``, ``preshared-key``) and earlier additions. Consoles accept abbreviations, so a word that is a
+#: prefix of any of them is treated as one (see :func:`_secret_words`).
 _SECRET_WORDS = (
-    "password", "secret", "key", "key-string", "community", "community-map", "authentication-key",
-    "message-digest-key", "md5", "md5-key", "pre-shared-key", "pre-shared-secret", "plaintext-password",
-    "encrypted-password", "passphrase", "private-key", "server-key", "session-key", "set-key", "wpa-psk", "auth",
-    "priv", "psk", "token", "cak", "ckn", "spi",
+    # IOS redact list.
+    "secret", "password", "key-string", "pre-shared-key", "pre-share", "server-key", "authentication-key",
+    "authentication", "wpa-psk", "community", "community-map", "set-key", "session-key", "message-digest-key",
+    "md5", "spi", "key",
+    # VyOS redact list.
+    "plaintext-password", "encrypted-password", "passphrase", "pre-shared-secret", "private-key", "md5-key",
+    "token", "cak", "ckn",
+    # Compounds and earlier additions.
+    "area-password", "domain-password", "preshared-key", "auth", "priv", "psk",
 )
-#: One-letter words IOS expands to a credential keyword after the first word (``standby 1 a X``,
-#: ``tacacs-server k X``, ``ppp chap p X``): a, c, e, k, m, p and s begin the keywords above.
-_SECRET_LETTERS = frozenset("acekmps")
+#: The first letters of the keywords: a one-letter word among them may be an abbreviation of one.
+_SECRET_INITIALS = frozenset(keyword[0] for keyword in _SECRET_WORDS)
 #: ``snmp-server host|user|community ...`` carries a community string or user credentials however it is abbreviated.
 _SNMP_SECRET_WORDS = ("host", "user", "community")
+#: Leading command verbs that are not part of what is configured (VyOS ``set``/``delete``, IOS ``no``, also
+#: repeated): the words after them are the line (``set`` would otherwise read as an abbreviation of ``set-key``).
+_COMMAND_VERBS = ("set", "delete", "no")
 
 
 def _secret_word(word: str) -> bool:
+    """A word that may be a credential keyword: one letter among :data:`_SECRET_INITIALS`, or two or more letters
+    that are a prefix of a keyword."""
     word = word.strip("'\"").lower()
+    if len(word) == 1:
+        return word in _SECRET_INITIALS
     return len(word) >= 2 and any(keyword.startswith(word) for keyword in _SECRET_WORDS)
-
-
-#: Leading command verbs that are not part of what is configured (VyOS ``set``/``delete``, IOS ``no``): the words
-#: after them are read as the line (``set`` would otherwise read as an abbreviation of ``set-key``).
-_COMMAND_VERBS = ("set", "delete", "no")
 
 
 def _secret_words(line: str) -> bool:
@@ -1231,8 +1238,6 @@ def _secret_words(line: str) -> bool:
     while words and words[0] in _COMMAND_VERBS:
         words = words[1:]
     if any(_secret_word(word) for word in words):
-        return True
-    if any(word in _SECRET_LETTERS for word in words[1:]):
         return True
     return (
         len(words) > 1 and len(words[0]) >= 4 and "snmp-server".startswith(words[0])
@@ -1243,8 +1248,10 @@ def _secret_words(line: str) -> bool:
 def _carries_secret(profile: Any, line: str) -> bool:
     """Whether ``line`` may carry a credential: the console would redact part of it (the profile's own patterns or
     the generic ones), or one of its words is a credential keyword or an abbreviation of one (see
-    :data:`_SECRET_WORDS`; every word counts, the first too, as IOS ``password X`` under a line), a one-letter word
-    after the first that IOS expands to one (:data:`_SECRET_LETTERS`), or an SNMP host, user or community line."""
+    :data:`_SECRET_WORDS`; every word counts, the first too, as IOS ``password X`` under a line, and a one-letter
+    word among the keywords' initials), or an SNMP host, user or community line. Best effort: it refuses lines that
+    look like credentials; the record such a line would end up in is shown only to its creator, the lab's owner and
+    administrators."""
     from app.services import console_profiles
 
     if console_profiles.redact_output(profile, line) != line or console_profiles.redact_generic(line) != line:
