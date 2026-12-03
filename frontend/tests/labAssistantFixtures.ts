@@ -579,6 +579,8 @@ export function tasksPlan(overrides: Partial<AssistantTasksPlan> = {}): Assistan
 
 export const RESTORE_PLAN_ID = '5e'.repeat(16);
 export const CHECKPOINT_FILE = 'nova-0123456789ab.cfg';
+export const RESTORE_STARTUP_NOTE =
+  'A restore does not touch the startup configuration. This session saved R1, so its startup configuration holds the saved changes and a reload brings them back. A save after the restore saves the restored running configuration, which may differ from the original startup configuration, because the snapshot covers only the running configuration.';
 
 /** One node of an Autonomous summary (#563): R1, snapshot taken with a checkpoint, a diff of two added lines. */
 export function summaryNode(overrides: Partial<AutonomySummaryNode> = {}): AutonomySummaryNode {
@@ -621,7 +623,8 @@ export function consoleRestorePlan(overrides: Record<string, unknown> = {}): Ass
         profile: { id: 'ios', name: 'Cisco IOS family' },
         taken_at: 1_700_000_010,
         checkpoint_file: CHECKPOINT_FILE,
-        save: false
+        save: false,
+        startup_note: RESTORE_STARTUP_NOTE
       },
       text: `  restore the configuration of R1 to its snapshot, from the checkpoint file ${CHECKPOINT_FILE} on the device`
     },

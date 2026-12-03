@@ -131,6 +131,26 @@ _TASK_KINDS = (KIND_LIFECYCLE, KIND_LINK, KIND_NODE_REMOVE, KIND_CONSOLE_CONFIG,
 _NAME_BOUND_KINDS = (KIND_LIFECYCLE, KIND_CONSOLE_CONFIG, KIND_CONSOLE_RESTORE)
 # The tool name a restore plan records: no model is ever offered it.
 RESTORE_TOOL = "restore_node_config"
+
+
+def _restore_startup_note(name: str, session_saved: bool | None) -> str:
+    """Plain words on what a restore leaves of the node's startup configuration (#602), for the card, the plan text
+    and the API. A restore replaces the running configuration only (``configure replace`` on IOS, ``load`` and
+    ``commit`` on VyOS) and never saves, so the startup configuration is as it was before the restore.
+    ``session_saved`` is ``True`` when the Autonomous session saved this node, ``False`` when it did not (as far as
+    the plan knows), and ``None`` for a practice fault's restore, which has no session."""
+    if session_saved is True:
+        first = (f"This session saved {name}, so its startup configuration holds the saved changes and a reload "
+                 "brings them back.")
+    elif session_saved is False:
+        first = (f"If this session saved {name}, its startup configuration holds the saved changes and a reload "
+                 "brings them back.")
+    else:
+        first = (f"If {name}'s configuration was saved after the checkpoint, its startup configuration holds the "
+                 "saved changes and a reload brings them back.")
+    return (f"A restore does not touch the startup configuration. {first} A save after the restore saves the "
+            "restored running configuration, which may differ from the original startup configuration, because the "
+            "snapshot covers only the running configuration.")
 # Device output of each configuration line kept in an outcome note for the model, and the note's whole size.
 CONSOLE_NOTE_OUTPUT_CHARS = 300
 CONSOLE_NOTE_CHARS = 1500
@@ -3852,10 +3872,12 @@ class LabAssistantService:
             )
         target = _lab_target(data, scoped)
         taken = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(snapshot.taken_at))
+        startup_note = _restore_startup_note(bound["name"], node_id in autonomy._saved_nodes(grant, self._plans))
         text = [
             f'  lab "{target["name"]}" ({scoped}): restore the configuration of {bound["name"]} ({profile.name})',
             f"  to its snapshot of {taken}, from the checkpoint file {snapshot.checkpoint} on the device",
             "  replaces the running configuration; nothing is saved to the startup configuration",
+            f"  {startup_note}",
             "  lab changes (nodes, links, settings) are not reverted",
         ]
         return {
@@ -3868,6 +3890,7 @@ class LabAssistantService:
                     "node": {"node_id": node_id, "name": bound["name"]},
                     "profile": {"id": profile.id, "name": profile.name},
                     "taken_at": int(snapshot.taken_at), "checkpoint_file": snapshot.checkpoint, "save": False,
+                    "startup_note": startup_note,
                 },
             },
             "nodes": [bound], "destructive": True,
@@ -3940,11 +3963,13 @@ class LabAssistantService:
         target = _lab_target(data, scoped)
         taken = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(record["snapshot_taken_at"])))
         title = " ".join(str(record.get("title") or "").split())
+        startup_note = _restore_startup_note(bound["name"], None)
         text = [
             f'  lab "{target["name"]}" ({scoped}): restore the configuration of {bound["name"]} ({profile.name})',
             f"  to how it was right before the practice fault \"{title}\" ({taken}),",
             f"  from the checkpoint file {record['checkpoint']} on the device",
             "  replaces the running configuration; nothing is saved to the startup configuration",
+            f"  {startup_note}",
             "  changes made on the device since the fault are undone too",
         ]
         return {
@@ -3957,7 +3982,8 @@ class LabAssistantService:
                     "node": {"node_id": node_id, "name": bound["name"]},
                     "profile": {"id": profile.id, "name": profile.name},
                     "taken_at": int(float(record["snapshot_taken_at"])), "checkpoint_file": record["checkpoint"],
-                    "save": False, "fault": {"fault_id": record["fault_id"], "title": title},
+                    "save": False, "startup_note": startup_note,
+                    "fault": {"fault_id": record["fault_id"], "title": title},
                 },
             },
             "nodes": [bound], "destructive": True,
