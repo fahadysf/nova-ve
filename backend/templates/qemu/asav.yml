@@ -8,7 +8,7 @@ cpu: 1
 ram: 2048
 ethernet: 8
 console_type: telnet
-qemu_options: -machine type=pc-1.0,accel=kvm -nodefconfig -nodefaults -display none -vga std -rtc base=utc
+qemu_options: -machine type=pc,accel=kvm -no-user-config -nodefaults -display none -vga std -rtc base=utc -cpu host
 capabilities:
   machine: pc
   hotplug: false

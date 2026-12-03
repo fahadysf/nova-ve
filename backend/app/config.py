@@ -123,6 +123,14 @@ class Settings(BaseSettings):
     LAB_ASSISTANT_MAX_TOOL_CALLS: int = 24
     # Console tools for the assistant (#561): read-only commands on running nodes.
     LAB_ASSISTANT_CONSOLE_ENABLED: bool = False
+    # Review mode (#562): roles that may let the assistant request changes for approval.
+    LAB_ASSISTANT_REVIEW_ROLES: list[str] = ["admin", "editor", "user"]
+    # Autonomous mode (#563): off by default; roles that may opt in per conversation, and the caps of one opt-in.
+    LAB_ASSISTANT_AUTONOMOUS_ENABLED: bool = False
+    LAB_ASSISTANT_AUTONOMOUS_ROLES: list[str] = ["admin"]
+    LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES: int = 30
+    LAB_ASSISTANT_AUTONOMOUS_MAX_PLANS: int = 20
+    LAB_ASSISTANT_AUTONOMOUS_MAX_CONFIG_LINES: int = 200
 
     # QEMU / System
     QEMU_BINARY: str = "/usr/bin/qemu-system-x86_64"
@@ -496,6 +504,12 @@ EDITABLE_SETTING_KEYS = (
     "LAB_ASSISTANT_TOOLS_ENABLED",
     "LAB_ASSISTANT_MAX_TOOL_CALLS",
     "LAB_ASSISTANT_CONSOLE_ENABLED",
+    "LAB_ASSISTANT_REVIEW_ROLES",
+    "LAB_ASSISTANT_AUTONOMOUS_ENABLED",
+    "LAB_ASSISTANT_AUTONOMOUS_ROLES",
+    "LAB_ASSISTANT_AUTONOMOUS_MAX_MINUTES",
+    "LAB_ASSISTANT_AUTONOMOUS_MAX_PLANS",
+    "LAB_ASSISTANT_AUTONOMOUS_MAX_CONFIG_LINES",
 )
 
 # Operational settings that require a backend restart to take effect (#265).

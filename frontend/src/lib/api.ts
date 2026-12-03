@@ -24,6 +24,8 @@ export class ApiError extends Error {
   reason?: string;
   /** Raw error payload body (#436), e.g. dependency lists on 409 refusals. */
   data?: unknown;
+  /** Where in the request the server blames, e.g. `tasks[0].steps[1].checks[0].command` (#564). */
+  path?: string;
 
   constructor(
     message: string,
@@ -36,6 +38,7 @@ export class ApiError extends Error {
       source?: string;
       reason?: string;
       data?: unknown;
+      path?: string;
     }
   ) {
     super(message);
@@ -44,6 +47,7 @@ export class ApiError extends Error {
     this.source = options?.source;
     this.reason = options?.reason;
     this.data = options?.data;
+    this.path = options?.path;
     this.name = 'ApiError';
     this.statusCode = options?.statusCode ?? 0;
     this.responseCode = options?.responseCode;
@@ -124,12 +128,14 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
           conflicting_cidr?: string;
           source?: string;
           reason?: string;
+          path?: string;
           data?: { reason?: string } & Record<string, unknown> | null;
         };
         throw new ApiError(payload.message || 'Request failed.', {
           statusCode: response.status,
           responseCode: payload.code,
           field: detail.field,
+          path: typeof detail.path === 'string' ? detail.path : undefined,
           conflictingCidr: detail.conflicting_cidr,
           source: detail.source,
           // #436 F7: ClusterError.envelope() puts `reason` at the top

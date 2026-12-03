@@ -38,6 +38,31 @@ describe('formatInterfaceName — single-string form (back-compat)', () => {
 	});
 });
 
+describe('formatInterfaceName — {bay}/{unit} (#580)', () => {
+	const cases: [string, number, string][] = [
+		['e{bay}/{unit}', 0, 'e0/0'],
+		['e{bay}/{unit}', 3, 'e0/3'],
+		['e{bay}/{unit}', 4, 'e1/0'],
+		['e{bay}/{unit}', 7, 'e1/3'],
+		['e{bay}/{unit}', 63, 'e15/3'],
+		// relative to the trailing entry, like {n}
+		['Ma0,Et{bay}/{unit}', 0, 'Ma0'],
+		['Ma0,Et{bay}/{unit}', 1, 'Et0/0'],
+		['Ma0,Et{bay}/{unit}', 5, 'Et1/0'],
+		['{bay}.{unit}-{n}-{port}', 5, '1.1-5-6'],
+	];
+
+	it.each(cases)('formatInterfaceName(%s, %d) → %s', (scheme, index, expected) => {
+		expect(formatInterfaceName(scheme, index)).toBe(expected);
+	});
+
+	it('accepts {bay} and {unit} as placeholders', () => {
+		expect(validateInterfaceNamingScheme('e{bay}/{unit}')).toBeNull();
+		expect(validateInterfaceNamingScheme('Ma0,Et{bay}/{unit}')).toBeNull();
+		expect(validateInterfaceNamingScheme('Ma{bay},Et{unit}')).toMatch(/fixed name/);
+	});
+});
+
 describe('formatInterfaceName — comma-separated list (#179)', () => {
 	const cases: [string, number, string][] = [
 		// fixed name + trailing format with relative {n}

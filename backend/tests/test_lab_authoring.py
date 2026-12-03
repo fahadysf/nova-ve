@@ -330,7 +330,7 @@ async def test_clone_copies_the_design_with_fresh_identity_and_no_runtime_state(
     assert data["id"] == result["lab"]["id"] != SOURCE_ID
     assert data["meta"]["name"] == "Routing two" and data["meta"]["description"] == "Practice"
     assert data["meta"]["revision"] == result["revision"] == 1
-    assert "last_node_id" not in data["meta"] and "session" not in data
+    assert data["meta"]["last_node_id"] == 3 and "session" not in data  # #599: backfilled from the highest node
     assert sorted(data["nodes"]) == ["1", "3"] and sorted(data["networks"]) == ["2", "4"]
     node = data["nodes"]["1"]
     assert node["status"] == 0 and node["cpu"] == 2

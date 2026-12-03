@@ -11,6 +11,7 @@ reaches a host, a device or a database.
 import asyncio
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -151,6 +152,13 @@ class Env:
 
 @pytest_asyncio.fixture()
 async def env(console_env, monkeypatch):  # noqa: F811
+    # The fixture's loopback console answers without hardware latency. Keep
+    # the real startup recipes and prompt checks with shorter quiet windows.
+    monkeypatch.setattr(lca, "MIN_SETTLE", 0.1)
+    monkeypatch.setattr(startup, "DEFINITIONS", {
+        snippet_id: replace(snippet, limits=replace(snippet.limits, settle_seconds=0.1))
+        for snippet_id, snippet in startup.DEFINITIONS.items()
+    })
     lab_file = write_lab()
     NodeRuntimeService.reset_registry()
     allow(monkeypatch, "ios-running-config")

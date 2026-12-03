@@ -21,12 +21,7 @@ import os
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.services import host_net
-from app.services.lab_service import (
-    _high_water_mark,
-    _max_int_key,
-    _max_link_number,
-    _set_high_water,
-)
+from app.services.lab_service import keep_ids_retired
 from app.services.link_utils import _endpoint_key, _link_pair_key
 from app.services.network_service import LINUX_BRIDGE_TYPE, managed_kind
 from app.services.shared_network_service import is_member, members_of
@@ -215,17 +210,6 @@ def _check_no_host_network(live: dict, network_id: int, record: dict, path: str)
         )
 
 
-def _keep_ids_retired(candidate: dict) -> None:
-    """Record the ids in use before any is freed, so none is handed out again (#332)."""
-    for field, current in (
-        ("last_node_id", _max_int_key(candidate["nodes"])),
-        ("last_network_id", _max_int_key(candidate["networks"])),
-        ("last_link_id", _max_link_number(candidate)),
-    ):
-        if current > _high_water_mark(candidate, field):
-            _set_high_water(candidate, field, current)
-
-
 def _release_address(candidate: dict, link: dict, ends: list[dict], path: str) -> None:
     """Free the address a removed link holds, in this same write."""
     runtime = link.get("runtime")
@@ -323,7 +307,7 @@ def remove(removals: EditRemovals, candidate: dict, live: dict) -> dict:
         isinstance(candidate.get(section), dict) for section in ("nodes", "networks")
     ):
         raise _unreadable()
-    _keep_ids_retired(candidate)
+    keep_ids_retired(candidate)
     removed["links"] = _remove_links(removals, candidate, live)
     seen: set[int] = set()
     for index, spec in enumerate(removals.nodes):

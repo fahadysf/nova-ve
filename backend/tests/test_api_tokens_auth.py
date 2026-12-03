@@ -20,6 +20,7 @@ application's own routes rather than stand-ins.
   someone decides otherwise.
 """
 
+import json
 import time
 import uuid
 from types import SimpleNamespace
@@ -509,6 +510,11 @@ class TestRestAllowlist:
             ("GET", "/api/lab-assistant/status"),
             ("POST", "/api/lab-assistant/turns"),
             ("DELETE", "/api/lab-assistant/plans/some-id"),
+            # #563: an Autonomous grant is the signed-in user's own opt-in; no token creates, reads or stops one.
+            ("POST", "/api/lab-assistant/autonomy"),
+            ("GET", "/api/lab-assistant/autonomy/abc123"),
+            ("POST", "/api/lab-assistant/autonomy/abc123/stop"),
+            ("GET", "/api/lab-assistant/autonomy/abc123/summary"),
         ],
     )
     async def test_session_only_routes_refuse_even_a_full_administrator_token(self, http, engine, method, path):
@@ -966,3 +972,61 @@ async def test_token_batch_routes_refuse_node_launch_overrides(http, engine, lab
     assert result.json()["detail"]["reason"] == "node_launch_settings_denied"
     assert target.read_bytes() == before
     assert not list(get_settings().LABS_DIR.rglob("New-lab.json"))
+
+
+# ---------------------------------------------------------------------------
+# Node settings in an edit batch (#562), with a real token
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestEditSettingsWithAToken:
+    EDITS = "/api/labs/lanes/alpha/routers.json/edits"
+
+    @staticmethod
+    def write_routers(labs):
+        node = {
+            "id": 1, "name": "R1", "type": "qemu", "template": "router", "image": "router-1.0", "console": "telnet",
+            "status": 0, "delay": 0, "cpu": 1, "ram": 128, "ethernet": 2, "left": 10, "top": 10, "icon": "Router.png",
+            "width": "0", "config": "", "config_list": [], "sat": 0, "computed_sat": 0,
+            "interfaces": [{"index": 0, "name": "eth0"}, {"index": 1, "name": "eth1"}], "extras": {"uuid": "u-1"},
+        }
+        document = {
+            "schema": 2, "id": "33333333-3333-3333-3333-333333333333", "viewport": {"x": 0, "y": 0, "zoom": 1.0},
+            "meta": {"name": "Routers", "revision": 3}, "nodes": {"1": node}, "networks": {}, "links": [],
+            "defaults": {"link_style": "orthogonal"},
+        }
+        path = labs / "lanes/alpha/routers.json"
+        path.write_text(json.dumps(document))
+        return path
+
+    async def test_a_labs_write_token_changes_settings_through_the_real_route(self, http, engine, labs):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, scopes=["labs:write"])
+        path = self.write_routers(labs)
+
+        response = await http.post(self.EDITS, params={"mode": "apply"}, headers=bearer(raw), json={
+            "expected_revision": 3, "settings": [{"node_id": 1, "cpu": 2, "ram": 256}],
+        })
+
+        assert response.status_code == 201, response.text
+        assert [change["field"] for change in response.json()["data"]["diff"]["changed"]] == ["cpu", "ram"]
+        saved = json.loads(path.read_text())
+        assert (saved["nodes"]["1"]["cpu"], saved["nodes"]["1"]["ram"], saved["meta"]["revision"]) == (2, 256, 4)
+
+    async def test_a_token_may_not_set_launch_overrides_or_reach_beyond_labs_write(self, http, engine, labs):
+        seed(engine, user_row("alice"))
+        writer = await mint(engine, scopes=["labs:write"])
+        reader = await mint(engine, scopes=["labs:read"])
+        path = self.write_routers(labs)
+        before = path.read_bytes()
+
+        refused = await http.post(self.EDITS, params={"mode": "apply"}, headers=bearer(writer), json={
+            "expected_revision": 3, "settings": [{"node_id": 1, "extras": {"qemu_options": "-x"}}],
+        })
+        assert refused.status_code == 422, refused.text
+        read_only = await http.post(self.EDITS, params={"mode": "apply"}, headers=bearer(reader), json={
+            "expected_revision": 3, "settings": [{"node_id": 1, "cpu": 2}],
+        })
+        assert read_only.status_code == 403 and auth_reason(read_only) == "insufficient_scope", read_only.text
+        assert path.read_bytes() == before

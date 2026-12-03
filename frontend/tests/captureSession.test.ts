@@ -19,20 +19,21 @@ import {
   cancelCapture,
   captureSession,
   dismissCaptureResult,
+  downloadLastCapture,
   resetCaptureSession,
   startCapture,
 } from '$lib/services/captureSession';
 import CaptureStatusBar from '$lib/components/CaptureStatusBar.svelte';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 
-function pcapResponse(): Response {
+function pcapResponse(packets = 17): Response {
   return new Response('pcap-bytes', {
     status: 200,
     headers: {
       'Content-Type': PCAP_MEDIA_TYPE,
       'Content-Disposition': 'attachment; filename="node3-if2-x.pcap"',
       'X-Capture-Stop-Reason': 'duration',
-      'X-Capture-Packets': '17',
+      'X-Capture-Packets': String(packets),
     },
   });
 }
@@ -77,8 +78,8 @@ describe('captureSession (#436 F6)', () => {
     await waitFor(() => expect(get(captureSession)?.status).toBe('cancelled'));
   });
 
-  it('keeps the outcome visible until explicitly dismissed, and reports it', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => pcapResponse()));
+  it('keeps the saved PCAP and visible outcome until explicitly dismissed', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => pcapResponse(0)));
     const createUrl = vi.fn(() => 'blob:pcap');
     const revokeUrl = vi.fn();
     vi.stubGlobal('URL', Object.assign(class extends URL {}, {
@@ -87,10 +88,21 @@ describe('captureSession (#436 F6)', () => {
     }));
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
 
-    startCapture(target, { durationS: 10, interfaceName: 'Gi3', nodeName: 'edge-1' });
+    startCapture(target, {
+      durationS: 10, interfaceName: 'Gi3', nodeName: 'edge-1', capturePoint: 'host TAP of edge-1 Gi3',
+    });
     await waitFor(() => expect(get(captureSession)?.status).toBe('saved'));
-    expect(get(captureSession)?.message).toContain('node3-if2-x.pcap');
-    expect(click).toHaveBeenCalled();
+    const session = get(captureSession)!;
+    expect(session.message).toContain('node3-if2-x.pcap');
+    expect(session.capturePoint).toBe('host TAP of edge-1 Gi3');
+    expect(session.result).toMatchObject({
+      filename: 'node3-if2-x.pcap', packets: 0, stopReason: 'duration',
+      blob: { size: 10, type: PCAP_MEDIA_TYPE },
+    });
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(downloadLastCapture()).toBe(true);
+    expect(click).toHaveBeenCalledTimes(2);
+    expect(createUrl).toHaveBeenLastCalledWith(session.result?.blob);
 
     // Persistent: the bar stays with the saved outcome.
     render(CaptureStatusBar);
@@ -101,6 +113,8 @@ describe('captureSession (#436 F6)', () => {
     await fireEvent.click(within(bar).getByTestId('capture-session-dismiss'));
     expect(screen.queryByTestId('capture-session-bar')).toBeNull();
     expect(get(captureSession)).toBeNull();
+    expect(downloadLastCapture()).toBe(false);
+    expect(click).toHaveBeenCalledTimes(2);
     click.mockRestore();
   });
 
@@ -157,11 +171,12 @@ describe('captureSession (#436 F6)', () => {
     expect(get(captureSession)).toBeNull();
   });
 
-  it('dismiss is refused while a capture is running', async () => {
+  it('cannot dismiss or download a capture while it is running', async () => {
     pendingCapture();
     startCapture(target, { durationS: 10, interfaceName: 'Gi3' });
     dismissCaptureResult();
-    expect(get(captureSession)?.status).toBe('capturing');
+    expect(get(captureSession)).toMatchObject({ status: 'capturing', result: null });
+    expect(downloadLastCapture()).toBe(false);
     cancelCapture();
     await waitFor(() => expect(get(captureSession)?.status).toBe('cancelled'));
   });

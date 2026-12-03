@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -31,6 +31,41 @@ _ID = Path(min_length=1, max_length=64, pattern=r"^[0-9a-f]+$")
 SSE_HEADERS = {"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"}
 
 
+class HintContext(BaseModel):
+    """A hint asked for from the task panel. The server reads the step itself; the client sends only which one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["hint"]
+    task_id: int = Field(ge=1)
+    step_id: int = Field(ge=1)
+    level: Literal["nudge", "command", "solution"]
+    # The full solution is asked for twice, like the hint route's.
+    confirm: StrictBool = False
+
+
+class ConsoleOutputContext(BaseModel):
+    """"Ask about this output" (#564): the node whose open console the server reads itself. The screen text is never sent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["console_output"]
+    node_id: StrictInt = Field(ge=1)
+
+
+class RecordingContext(BaseModel):
+    """"Summarize this recording" (#564): the id only. The server checks the caller may view it and the model reads it with its own tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["recording"]
+    recording_id: str = Field(min_length=3, max_length=200, pattern=r"^[0-9]+--[A-Za-z0-9._-]+$")
+
+
+# What a turn may be started from. Every member forbids extra keys, so no client text can ride along.
+_CONTEXT = TypeAdapter(Annotated[HintContext | ConsoleOutputContext | RecordingContext, Field(discriminator="kind")])
+
+
 class TurnRequest(BaseModel):
     """One user message. ``lab`` is the lab the assistant is open in, if any."""
 
@@ -39,7 +74,44 @@ class TurnRequest(BaseModel):
     message: str = Field(min_length=1, max_length=model.MAX_REQUEST_CHARS * 10)
     conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
     lab: str | None = Field(default=None, max_length=1024)
-    mode: Literal["observe"] = "observe"
+    mode: Literal["observe", "review", "autonomous"] = "observe"
+    # Checked in the route, so a refusal is a ``422 invalid_request`` like the other bad requests.
+    context: Any = None
+
+
+class ApplyRequest(BaseModel):
+    """An apply names nothing but the plan; a plan that deletes data needs ``confirm`` as a second confirmation.
+
+    ``revision`` is the lab revision of the review the user approved. When
+    given it must still be the plan's: "Check again" binds a plan to the lab as
+    it is now, and an approval of the earlier review must not apply that.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: bool = False
+    revision: int | None = Field(default=None, ge=0)
+    # The plan's ``binding_version`` the user approved: "Check again" may re-bind a plan without a new revision.
+    binding_version: int | None = Field(default=None, ge=1)
+
+
+class AutonomyRequest(BaseModel):
+    """Turn Autonomous mode on for one conversation and the lab open in it (#563).
+
+    ``confirm`` must be ``true``: the user's explicit acknowledgement that
+    changes are applied without asking. Omitted limits take the
+    administrator's caps; larger ones are refused.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str | None = Field(default=None, max_length=64, pattern=r"^[0-9a-f]+$|^$")
+    lab: str = Field(min_length=1, max_length=1024)
+    minutes: StrictInt | None = None
+    max_plans: StrictInt | None = None
+    max_config_lines: StrictInt | None = None
+    # Anything but JSON ``true`` is refused by the service as ``invalid_request``, never coerced.
+    confirm: Any = None
 
 
 def _credential(request: Request) -> Any:
@@ -81,11 +153,17 @@ async def start_turn(
     request: Request,
     current_user: UserRead = Depends(get_current_user),
 ):
-    """Ask the configured model. It may read the lab through read-only tools first (observe mode). Progress, tool steps and the result arrive on the turn's event stream; planning never changes a lab."""
+    """Ask the configured model. It may read the lab through read-only tools first (observe mode); in review mode it may also request changes, each stored as a plan the user approves (`403 mode_not_allowed` for a mode this user may not use). Progress, tool steps and the result arrive on the turn's event stream; planning never changes a lab."""
+    context = None
+    if body.context is not None:
+        try:
+            context = _CONTEXT.validate_python(body.context).model_dump()
+        except ValidationError:
+            return _failure(422, "invalid_request", "The request context is not one the assistant accepts.")
     try:
         data = await lab_assistant.start_turn(
             current_user, body.message, conversation_id=body.conversation_id or None, lab=body.lab, credential=_credential(request),
-            mode=body.mode, app=request.app,
+            mode=body.mode, app=request.app, context=context,
         )
     except AssistantRefusal as exc:
         return _refusal(exc)
@@ -187,12 +265,19 @@ async def refresh_plan(
 async def apply_plan(
     plan_id: Annotated[str, _ID],
     request: Request,
+    body: ApplyRequest | None = None,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Applies the stored plan once, exactly as reviewed. The body is empty: the content comes from the plan. A build creates the lab through the same operation as `POST /api/labs/build?mode=apply`, nodes stopped; a layout moves existing objects through the same operation as `PUT /api/labs/{lab}/layout`, with the reviewed revision as `If-Match`, so a concurrent edit refuses it (`plan_stale`); an edit sends the stored batch through the same operation as `POST /api/labs/{lab}/edits?mode=apply`, bound to the reviewed lab and revision and keyed by the plan. A repeated call returns the stored outcome. An edit that failed without saving, or ended without an answer (`apply_uncertain`), stays confirmable."""
+    """Applies the stored plan once, exactly as reviewed. The body is empty: the content comes from the plan. A build creates the lab through the same operation as `POST /api/labs/build?mode=apply`, nodes stopped; a layout moves existing objects through the same operation as `PUT /api/labs/{lab}/layout`, with the reviewed revision as `If-Match`, so a concurrent edit refuses it (`plan_stale`); an edit sends the stored batch through the same operation as `POST /api/labs/{lab}/edits?mode=apply`, bound to the reviewed lab and revision and keyed by the plan. A repeated call returns the stored outcome. An edit that failed without saving, or ended without an answer (`apply_uncertain`), stays confirmable.
+
+Review-mode plans (#562) start, stop or wipe nodes, set a link endpoint, or remove a node, as the signed-in user, once: a second call while one runs answers `busy`. A plan that removes a node or wipes nodes needs the body `{"confirm": true}` (otherwise `confirm_required`). An optional `revision` names the lab revision of the review being approved, and `binding_version` the plan's `binding_version` it showed; when the plan was checked again since (another revision or binding), the call answers `plan_changed` and applies nothing. A plan whose lab or nodes changed since the review answers `plan_stale` and changes nothing; check it again, then approve again."""
     try:
-        status, payload = await lab_assistant.apply_plan(current_user, plan_id, request=request, db=db)
+        status, payload = await lab_assistant.apply_plan(
+            current_user, plan_id, request=request, db=db, confirm=bool(body and body.confirm),
+            revision=body.revision if body is not None else None,
+            binding_version=body.binding_version if body is not None else None,
+        )
     except AssistantRefusal as exc:
         return _refusal(exc)
     if status >= 400:
@@ -202,7 +287,7 @@ async def apply_plan(
         "build": "Lab created." if status == 201 else "Plan already applied.",
         "layout": "Layout updated." if not payload.get("replayed") else "Plan already applied.",
         "edit": "Lab updated." if not payload.get("replayed") else "Plan already applied.",
-    }.get(kind, "Plan applied.")
+    }.get(kind, "Plan applied." if not payload.get("replayed") else "Plan already applied.")
     return _ok(status, payload, message)
 
 
@@ -217,3 +302,86 @@ async def discard_plan(
     except AssistantRefusal as exc:
         return _refusal(exc)
     return _ok(200, data, "Plan discarded.")
+
+
+@router.post("/autonomy", status_code=201, summary="Turn Autonomous mode on for a conversation")
+async def create_autonomy(
+    body: AutonomyRequest,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Opt in to Autonomous mode (#563) for one conversation and its lab, for a limited time and number of changes: the plans the assistant's review tools store are then applied without asking, as you, except removals, wipes, external networks and new labs. Console configuration is applied too when console access is on, within the line budget and only after a snapshot of the node's configuration. Needs `{"confirm": true}`; a new conversation is started when none is named. One live session per user (`409 grant_active`); it is never extended. Refusals: `422 invalid_request`, `403 mode_not_allowed`, `404 not_found`, `403 access_denied`, `404 lab_not_found`."""
+    try:
+        data = await lab_assistant.create_grant(
+            current_user, lab=body.lab, conversation_id=body.conversation_id or None, minutes=body.minutes,
+            max_plans=body.max_plans, max_config_lines=body.max_config_lines, confirm=body.confirm,
+        )
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(201, data, "Autonomous mode is on.")
+
+
+@router.get("/autonomy/{grant_id}", summary="One Autonomous mode session")
+async def get_autonomy(
+    grant_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """The session's state, expiry and budgets. A session another user owns, or one lost to a restart, answers `404`."""
+    try:
+        data = lab_assistant.grant(current_user, grant_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Autonomous session loaded.")
+
+
+@router.post("/autonomy/{grant_id}/stop", summary="Stop Autonomous mode")
+async def stop_autonomy(
+    grant_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Ends the session at once and cancels its running answer: nothing more is applied. Safe to repeat."""
+    try:
+        data = await lab_assistant.stop_grant(current_user, grant_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Autonomous mode stopped.")
+
+
+@router.get("/autonomy/{grant_id}/summary", summary="Changes made in an Autonomous mode session")
+async def autonomy_summary(
+    grant_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Every plan of the session with its outcome, and the topology changes applied, with hints for undoing them. A node with an active practice fault that was not revealed shows its diff as `hidden` (reason `practice_fault`)."""
+    try:
+        data = await lab_assistant.grant_summary(current_user, grant_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Autonomous session summary.")
+
+
+@router.post("/autonomy/{grant_id}/summary/refresh", summary="Export the changed nodes again")
+async def refresh_autonomy_summary(
+    grant_id: Annotated[str, _ID],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Exports the configuration of each node the session changed through its console once more and returns the summary with fresh diffs. A node that cannot be exported says why in its `diff`. `409 run_in_progress` while one of your console runs is going on."""
+    try:
+        data = await lab_assistant.refresh_grant_summary(current_user, grant_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(200, data, "Autonomous session summary refreshed.")
+
+
+@router.post("/autonomy/{grant_id}/nodes/{node_id}/restore", status_code=201,
+             summary="Ask to restore a node to its snapshot")
+async def restore_autonomy_node(
+    grant_id: Annotated[str, _ID],
+    node_id: Annotated[int, Path(ge=1, le=100_000)],
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Creates a `console_restore` plan that puts the node's running configuration back to the session's snapshot, from the checkpoint file on the device. Nothing runs until you apply the plan with `{"confirm": true}` (`POST /plans/{id}/apply`); it is never applied automatically and saves nothing, and the plan's `preview.diff.startup_note` says what that leaves in the startup configuration. Refusals: `404 no_snapshot`, `409 snapshot_unrestorable`, `409 node_not_running`, `403 console_disabled`, `403 mode_not_allowed`, `409 too_many_plans`."""
+    try:
+        data = await lab_assistant.create_restore_plan(current_user, grant_id, node_id)
+    except AssistantRefusal as exc:
+        return _refusal(exc)
+    return _ok(201, data, "Restore plan ready for your confirmation.")

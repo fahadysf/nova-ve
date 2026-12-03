@@ -36,6 +36,9 @@ export function createNodeCatalogLoader(
     let nextRefreshDelayMs = fallbackDelayMs;
     try {
       const catalog = await options.load();
+      if (!Array.isArray(catalog?.templates)) {
+        throw new Error('Node catalog response must contain a templates array');
+      }
       if (catalog.pending === true) {
         nextRefreshDelayMs = retryDelayMs;
       }

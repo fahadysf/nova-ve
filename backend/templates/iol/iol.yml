@@ -12,5 +12,11 @@ cpu: 1
 ram: 1024
 ethernet: 4
 console_type: telnet
+# The device numbers its Ethernet interfaces bay/unit, four units to a bay
+# (Ethernet0/0 .. Ethernet0/3, Ethernet1/0, ...); the runtime's NETMAP uses
+# the same split, so index n is e{n // 4}/{n % 4} on the canvas and the device.
+interface_naming:
+  format: "e{bay}/{unit}"
+  ports_per_bay: 4
 # Console profile (#561): how the server drives the console.
 console_profile: ios

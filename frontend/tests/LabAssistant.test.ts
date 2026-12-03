@@ -19,8 +19,8 @@ import { ApiError } from '$lib/api';
 import type { AssistantEventHandlers, AssistantTurnEventName } from '$lib/services/labAssistant';
 import LabAssistant from '$lib/components/labs/LabAssistant.svelte';
 import {
-  CONVERSATION_ID, EDIT_PLAN_ID, LAB, LAYOUT_PLAN_ID, PLAN_ID, TURN_ID, buildResult, editPlan, editResult, layoutPlan,
-  layoutResult, plan, status, step, turn, usage
+  CONVERSATION_ID, EDIT_PLAN_ID, LAB, LAYOUT_PLAN_ID, PLAN_ID, REVIEW_PLAN_ID, TURN_ID, buildResult, editPlan, editResult,
+  layoutPlan, layoutResult, nodeRemovePlan, plan, reviewEditPlan, status, step, turn, usage
 } from './labAssistantFixtures';
 
 const loadLabAssistantStatus = vi.fn();
@@ -142,6 +142,106 @@ describe('LabAssistant before sending', () => {
     loadLabAssistantStatus.mockResolvedValue(status());
     await fireEvent.click(screen.getByText('Try again'));
     expect(await screen.findByTestId('assistant-form')).toBeTruthy();
+  });
+});
+
+const TOOLS_MESSAGE =
+  'This provider rejected tool calls, so the assistant answers without tools and cannot inspect or change the lab right now. ' +
+  'If you need tool calling, an administrator can choose a provider and model that support it in System → Settings → MCP & AI Lab Assistant.';
+
+const TOOLS_UNAVAILABLE_MESSAGE =
+  'The assistant could not use tools for this answer and replied without them. ' +
+  'Try again. If it keeps happening, check that your provider supports tool calling.';
+
+function rejectingStatus() {
+  const base = status();
+  return status({
+    tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, provider_rejects_tools: true, provider_rejects_tools_message: TOOLS_MESSAGE },
+    provider: base.provider
+  });
+}
+
+describe('LabAssistant when the provider rejects tools', () => {
+  it('shows the server message as a banner before anything is asked, without provider detail', async () => {
+    loadLabAssistantStatus.mockResolvedValue(rejectingStatus());
+    renderPanel();
+    const banner = await screen.findByTestId('assistant-tools-banner');
+    expect(banner).toHaveTextContent(TOOLS_MESSAGE);
+    expect(banner).not.toHaveTextContent('model.test');
+    expect(banner).not.toHaveTextContent('test-model');
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+  });
+
+  it('shows no banner before or after a normal answer', async () => {
+    loadLabAssistantStatus.mockResolvedValue(
+      status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24, provider_rejects_tools: false, provider_rejects_tools_message: null } })
+    );
+    renderPanel();
+    await send();
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'The lab is empty.', at: null } });
+    await emit('done', { status: 'succeeded' });
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+  });
+
+  it('shows the confirmed notice once as the status banner after the turn ends', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(status()).mockResolvedValue(rejectingStatus());
+    renderPanel();
+    await send();
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+    await emit('notice', { reason: 'tools_unsupported', message: TOOLS_MESSAGE });
+    expect(screen.getByTestId('assistant-notice')).toHaveTextContent(TOOLS_MESSAGE);
+    // The status is read when the turn ends, not while it still counts as running.
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(1);
+    await emit('done', { status: 'succeeded' });
+    expect(await screen.findByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
+    expect(screen.queryByTestId('assistant-notice')).toBeNull();
+  });
+
+  it('shows the softer banner for one answer and clears it when the user tries again', async () => {
+    renderPanel();
+    await send();
+    await emit('notice', { reason: 'tools_unavailable_for_answer', message: TOOLS_UNAVAILABLE_MESSAGE });
+    await emit('done', { status: 'succeeded' });
+    expect(await screen.findByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_UNAVAILABLE_MESSAGE);
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(1);
+    await send('Try again');
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+  });
+
+  it('keeps the reply and previous status when the turn-end refresh fails', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(rejectingStatus()).mockRejectedValue(new Error('Could not reach the lab assistant.'));
+    renderPanel();
+    await send();
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'Answer from the lab summary.', at: null } });
+    await emit('done', { status: 'succeeded' });
+
+    expect(loadLabAssistantStatus).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId('assistant-status-error')).toBeNull();
+    expect(screen.getByTestId('assistant-log')).toHaveTextContent('Answer from the lab summary.');
+    expect(screen.getByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
+    expect(screen.getByTestId('assistant-form')).toBeInTheDocument();
+  });
+
+  it('hides a stale rejection banner as soon as a tool step arrives', async () => {
+    loadLabAssistantStatus.mockResolvedValue(rejectingStatus());
+    renderPanel();
+    await screen.findByTestId('assistant-tools-banner');
+    await send();
+    expect(screen.getByTestId('assistant-tools-banner')).toHaveTextContent(TOOLS_MESSAGE);
+    await emit('step', { step: step({ tool: 'get_lab', label: 'Read lab' }) });
+
+    expect(screen.getByTestId('assistant-log')).toHaveTextContent('Read lab');
+    expect(screen.queryByTestId('assistant-tools-banner')).toBeNull();
+  });
+
+  it('clears the banner when the status stops reporting the rejection', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(rejectingStatus()).mockResolvedValue(status());
+    renderPanel();
+    await screen.findByTestId('assistant-tools-banner');
+    await send();
+    await emit('done', { status: 'succeeded' });
+    await waitFor(() => expect(screen.queryByTestId('assistant-tools-banner')).toBeNull());
   });
 });
 
@@ -697,6 +797,102 @@ describe('LabAssistant tool activity', () => {
     expect(notices[0]).toHaveAttribute('data-reason', 'tools_unsupported');
   });
 
+  it('shows the no-request line as plain secondary text apart from the reply, once', async () => {
+    renderPanel();
+    await send();
+    const line = 'No change request was created by this reply.';
+    const notice = { reason: 'no_request_created', message: line };
+    await emit('notice', notice);
+    await emit('message', { message: { id: 'm9', role: 'assistant', text: `I requested it.\n\n${line}`, at: null, notices: [notice] } });
+    await emit('done', { status: 'succeeded' });
+    const note = screen.getByTestId('assistant-claim-note');
+    expect(note).toHaveTextContent(line);
+    expect(note).toHaveAttribute('data-reason', 'no_request_created');
+    // No warning look: no alert box, no warning colour, no icon.
+    expect(screen.queryByTestId('assistant-notice')).toBeNull();
+    expect(note.className).toContain('text-gray-400');
+    expect(note.className).not.toMatch(/amber|red|border/);
+    expect(note.querySelector('svg')).toBeNull();
+    const reply = screen.getAllByTestId('assistant-message').find((entry) => entry.getAttribute('data-role') === 'assistant');
+    expect(reply).toHaveTextContent('I requested it.');
+    // The bubble carries the model's words only: the line shows once, under it.
+    expect(screen.getByTestId('assistant-log').textContent?.split(line).length).toBe(2);
+  });
+
+  it('shows the unknown-id warning in the warning style, after the plain line', async () => {
+    renderPanel();
+    await send();
+    const line = 'No change request was created by this reply.';
+    const warning = "This answer names a request ID that is not one of this conversation's requests.";
+    await emit('message', {
+      message: {
+        id: 'm9', role: 'assistant', text: `Plan abc is awaiting approval.\n\n${line}\n\n${warning}`, at: null,
+        notices: [{ reason: 'no_request_created', message: line }, { reason: 'unverified_claim', message: warning }]
+      }
+    });
+    const alert = screen.getByTestId('assistant-notice');
+    expect(alert).toHaveAttribute('data-reason', 'unverified_claim');
+    expect(alert).toHaveTextContent(warning);
+    expect(alert.className).toContain('amber');
+    expect(screen.getByTestId('assistant-claim-note')).toHaveTextContent(line);
+    const reply = screen.getAllByTestId('assistant-message').find((entry) => entry.getAttribute('data-role') === 'assistant');
+    expect(reply?.querySelector('.whitespace-pre-wrap')?.textContent).toBe('Plan abc is awaiting approval.');
+  });
+
+  it('keeps each reply\'s own line across turns', async () => {
+    renderPanel();
+    await send();
+    const first = 'No change request was created by this reply.';
+    const second = 'No new change request was created by this reply. 1 earlier request still waits for your approval.';
+    await emit('message', {
+      message: { id: 'a1', role: 'assistant', text: `I requested it.\n\n${first}`, at: null, notices: [{ reason: 'no_request_created', message: first }] }
+    });
+    await emit('done', { status: 'succeeded' });
+    typeRequest('Again');
+    startAssistantTurn.mockResolvedValue(turn({ id: 'cd'.repeat(16) }));
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await emit('notice', { reason: 'no_request_created', message: second });
+    await emit('message', {
+      message: { id: 'a2', role: 'assistant', text: `I created a change request.\n\n${second}`, at: null, notices: [{ reason: 'no_request_created', message: second }] }
+    });
+    await emit('done', { status: 'succeeded' });
+    const notes = screen.getAllByTestId('assistant-claim-note');
+    expect(notes.map((entry) => entry.textContent?.trim())).toEqual([first, second]);
+    expect(screen.queryByTestId('assistant-notice')).toBeNull();
+  });
+
+  it('escapes the text of a line instead of rendering it', async () => {
+    renderPanel();
+    await send();
+    const line = '<img src=x onerror=alert(1)>';
+    await emit('message', {
+      message: { id: 'a1', role: 'assistant', text: `Hi\n\n${line}`, at: null, notices: [{ reason: 'no_request_created', message: line }] }
+    });
+    const note = screen.getByTestId('assistant-claim-note');
+    expect(note.textContent).toBe(line);
+    expect(note.querySelector('img')).toBeNull();
+  });
+
+  it('shows stored lines under the reply of a reloaded conversation', async () => {
+    const line = 'No change request was created by this reply.';
+    window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'lab', path: '/' + LAB }, messages: [
+        { id: 'm1', role: 'user', text: 'Start vyos-2', at: null },
+        {
+          id: 'm2', role: 'assistant', text: `I requested it.\n\n${line}`, at: null,
+          notices: [{ reason: 'no_request_created', message: line }]
+        }
+      ],
+      plan: null, active_turn_id: null, turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits
+    });
+    renderPanel();
+    expect(await screen.findByText('I requested it.')).toBeTruthy();
+    const note = screen.getByTestId('assistant-claim-note');
+    expect(note).toHaveTextContent(line);
+    expect(screen.getByTestId('assistant-log').textContent?.split(line).length).toBe(2);
+  });
+
   it('keeps a visible Stop button while the turn runs and cancels through it', async () => {
     cancelAssistantTurn.mockResolvedValue(turn({ status: 'cancelled', reason: 'cancelled', message: 'The request was cancelled.' }));
     renderPanel();
@@ -816,5 +1012,301 @@ describe('LabAssistant activity of earlier replies', () => {
     await send();
     await emit('message', { message: { id: 'm9', role: 'assistant', text: 'R1 is stopped.', at: null, steps: [compact()] } });
     expect(screen.getByTestId('assistant-step')).toHaveAttribute('data-status', 'ok');
+  });
+});
+
+
+describe('LabAssistant review mode (#562)', () => {
+  const both = () =>
+    status({ tools: { enabled: true, modes: ['observe', 'review'], max_tool_calls: 24 } });
+
+  /** A step that stored a request awaiting approval, as the stream delivers it: the plan first, then the step. */
+  async function requestChange(review = reviewEditPlan()): Promise<void> {
+    await emit('plan', { plan: review });
+    await emit('step', {
+      step: {
+        id: 'update-1', tool: 'update_node', label: 'Change R1: awaiting approval', status: 'ok',
+        summary: 'Waiting for your approval', detail: null, plan_id: review.id, plan_kind: review.kind
+      }
+    });
+  }
+
+  it('offers only the modes the server allows, observe first and chosen by default', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    renderPanel();
+    const selector = await screen.findByTestId('assistant-mode-selector');
+    expect(within(selector).getAllByRole('button').map((button) => button.textContent)).toEqual(['Observe', 'Review']);
+    expect(screen.getByTestId('assistant-mode-observe')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('assistant-mode-review')).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByTestId('assistant-mode-chip')).toBeNull();
+    expect(screen.queryByTestId('assistant-review-hint')).toBeNull();
+  });
+
+  it('keeps the small Read-only label and no control when only observe is allowed', async () => {
+    loadLabAssistantStatus.mockResolvedValue(status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24 } }));
+    renderPanel();
+    expect(await screen.findByTestId('assistant-mode-chip')).toHaveTextContent('Read-only');
+    expect(screen.queryByTestId('assistant-mode-selector')).toBeNull();
+  });
+
+  it('sends the chosen mode with each turn and says changes need approval', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    renderPanel();
+    await screen.findByTestId('assistant-mode-selector');
+    await fireEvent.click(screen.getByTestId('assistant-mode-review'));
+    expect(screen.getByTestId('assistant-mode-review')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('assistant-review-hint')).toHaveTextContent('Changes need your approval');
+
+    await send('Give R1 2 GB of memory and four interfaces');
+    expect(startAssistantTurn).toHaveBeenLastCalledWith({
+      message: 'Give R1 2 GB of memory and four interfaces', conversation_id: null, lab: LAB, mode: 'review'
+    });
+    // Mode is per turn: the control waits while a turn runs, and the choice survives into the next one.
+    expect(screen.getByTestId('assistant-mode-observe')).toBeDisabled();
+    await emit('done', { status: 'succeeded' });
+    expect(screen.getByTestId('assistant-mode-review')).toHaveAttribute('aria-pressed', 'true');
+    await fireEvent.click(screen.getByTestId('assistant-mode-observe'));
+    await send('Just look');
+    expect(startAssistantTurn).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'observe' }));
+  });
+
+  it('restores the mode of the conversation it loads, when that mode is still allowed', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'none' }, messages: [], plan: null, plans: [], mode: 'review', active_turn_id: null,
+      turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits
+    });
+    renderPanel();
+    await waitFor(() => expect(screen.getByTestId('assistant-mode-review')).toHaveAttribute('aria-pressed', 'true'));
+  });
+
+  it('falls back to observe when the stored mode is no longer allowed', async () => {
+    loadLabAssistantStatus.mockResolvedValue(status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24 } }));
+    window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'none' }, messages: [], plan: null, mode: 'review', active_turn_id: null,
+      turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits
+    });
+    renderPanel();
+    await screen.findByTestId('assistant-mode-chip');
+    await send('Look');
+    expect(startAssistantTurn).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'observe' }));
+  });
+
+  it('explains a refused mode, returns to observe and reads the allowed modes again', async () => {
+    loadLabAssistantStatus.mockResolvedValueOnce(both());
+    renderPanel();
+    await screen.findByTestId('assistant-mode-selector');
+    loadLabAssistantStatus.mockResolvedValue(status({ tools: { enabled: true, modes: ['observe'], max_tool_calls: 24 } }));
+    startAssistantTurn.mockRejectedValue(new ApiError('Review mode is not available to your role.', { statusCode: 403, reason: 'mode_not_allowed' }));
+    await fireEvent.click(screen.getByTestId('assistant-mode-review'));
+    await send('Change R1');
+    expect(await screen.findByTestId('assistant-error')).toHaveTextContent('Review mode is not available to your role.');
+    await screen.findByTestId('assistant-mode-chip');
+    expect(screen.queryByTestId('assistant-mode-selector')).toBeNull();
+    expect(screen.queryByTestId('assistant-progress')).toBeNull();
+  });
+
+  it('shows the approval card under the step that requested it, not in the proposal section', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    const { onPlan } = renderPanel();
+    await screen.findByTestId('assistant-mode-selector');
+    await fireEvent.click(screen.getByTestId('assistant-mode-review'));
+    await send('Give R1 2 GB of memory');
+    await emit('step', {
+      step: { id: 'update-1', tool: 'update_node', label: 'Change R1', status: 'running', summary: null, detail: null }
+    });
+    expect(screen.queryByTestId('approval-card')).toBeNull();
+    await requestChange();
+
+    const row = screen.getByTestId('assistant-step');
+    expect(within(row).getByTestId('approval-card')).toHaveAttribute('data-plan-id', REVIEW_PLAN_ID);
+    expect(within(row).getByTestId('approval-summary')).toHaveTextContent('Change R1: 2 settings');
+    expect(screen.queryByTestId('assistant-plan')).toBeNull();
+    expect(onPlan).not.toHaveBeenCalled();
+  });
+
+  it('keeps a proposal in the plan section while a review request has its card', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    renderPanel();
+    await send('Add R3 and give R1 more memory');
+    await requestChange();
+    await emit('plan', { plan: plan() });
+    await emit('done', { status: 'succeeded' });
+    expect(await screen.findByTestId('assistant-plan')).toHaveAttribute('data-kind', 'build');
+    expect(screen.getByTestId('approval-card')).toBeTruthy();
+  });
+
+  it('approves in place, tells the page the lab changed, and keeps the outcome on the card', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    const result = { plan_id: REVIEW_PLAN_ID, kind: 'edit', replayed: false, edit: { base_revision: 4, revision: 5 } };
+    applyAssistantPlan.mockResolvedValue(result);
+    const { onApplied } = renderPanel();
+    await send('Give R1 2 GB of memory');
+    await requestChange();
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applied'));
+    expect(applyAssistantPlan).toHaveBeenCalledWith(REVIEW_PLAN_ID, { revision: 4 });
+    expect(onApplied).toHaveBeenCalledWith(result);
+    expect(startAssistantTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an approval that is running when the reply arrives and the card is rebuilt', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    let finish: (value: unknown) => void = () => {};
+    applyAssistantPlan.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const { onApplied } = renderPanel();
+    await send('Give R1 2 GB of memory');
+    await requestChange();
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applying'));
+
+    // The reply lands: the activity moves above it and the card is built again.
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'Waiting for your approval.', at: null } });
+    await emit('done', { status: 'succeeded' });
+    const rebuilt = screen.getByTestId('approval-card');
+    expect(rebuilt).toHaveAttribute('data-status', 'applying');
+    expect(screen.queryByTestId('approval-approve')).toBeNull();
+
+    const result = { plan_id: REVIEW_PLAN_ID, kind: 'edit', replayed: false, edit: { base_revision: 4, revision: 5 } };
+    finish(result);
+    await waitFor(() => expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applied'));
+    expect(screen.getByTestId('approval-outcome')).toHaveTextContent('Applied: lab is now at revision 5.');
+    expect(screen.queryByTestId('approval-approve')).toBeNull();
+    expect(onApplied).toHaveBeenCalledTimes(1);
+    expect(onApplied).toHaveBeenCalledWith(result);
+  });
+
+  it('is not put back to waiting by a replayed plan event or an older conversation snapshot', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    applyAssistantPlan.mockResolvedValue({
+      plan_id: REVIEW_PLAN_ID, kind: 'edit', replayed: false, edit: { base_revision: 4, revision: 5 }
+    });
+    renderPanel();
+    await send('Give R1 2 GB of memory');
+    await requestChange();
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applied'));
+
+    // A panel reopened while the turn runs gets the stream from its start: the plan as created.
+    await emit('plan', { plan: reviewEditPlan() });
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applied');
+    expect(screen.queryByTestId('approval-approve')).toBeNull();
+    expect(screen.queryByTestId('approval-expiry')).toBeNull();
+  });
+
+  it('does not let a snapshot taken before the server saw the apply undo it while it runs', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    applyAssistantPlan.mockReturnValue(new Promise(() => {}));
+    renderPanel();
+    await send('Give R1 2 GB of memory');
+    await requestChange();
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applying'));
+    // The stream is lost and the conversation is read again: the server has not registered the apply yet.
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'none' }, plan: null, plans: [reviewEditPlan()], mode: 'review', active_turn_id: TURN_ID,
+      turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits, messages: []
+    });
+    await act(async () => stream?.onClosed());
+    await waitFor(() => expect(loadAssistantConversation).toHaveBeenCalled());
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applying');
+  });
+
+  it('does not put a finished request back to waiting when a conversation read that predates it arrives', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    applyAssistantPlan.mockResolvedValue({
+      plan_id: REVIEW_PLAN_ID, kind: 'edit', replayed: false, edit: { base_revision: 4, revision: 5 }
+    });
+    renderPanel();
+    await send('Give R1 2 GB of memory');
+    await requestChange();
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applied'));
+
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'none' }, plan: null, plans: [reviewEditPlan()], mode: 'review', active_turn_id: TURN_ID,
+      turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits, messages: []
+    });
+    await act(async () => stream?.onClosed());
+    await waitFor(() => expect(loadAssistantConversation).toHaveBeenCalled());
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applied');
+    expect(screen.queryByTestId('approval-approve')).toBeNull();
+  });
+
+  it('tells a rebuilt card why the request changed, as the card it replaced would have', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    let refuse: (failure: unknown) => void = () => {};
+    applyAssistantPlan.mockReturnValue(new Promise((_resolve, reject) => (refuse = reject)));
+    const moved = reviewEditPlan({ lab: { ...reviewEditPlan().lab, revision: 6 } });
+    moved.preview.text = '~ R1 ram: 4096 -> 2048';
+    loadAssistantPlan.mockResolvedValue(moved);
+    renderPanel();
+    await send('Give R1 2 GB of memory');
+    await requestChange();
+    await fireEvent.click(screen.getByTestId('approval-approve'));
+    await waitFor(() => expect(screen.getByTestId('approval-card')).toHaveAttribute('data-status', 'applying'));
+
+    // The reply lands and the card is built again before the server answers.
+    await emit('message', { message: { id: 'm1', role: 'assistant', text: 'Waiting for your approval.', at: null } });
+    await emit('done', { status: 'succeeded' });
+    refuse(new ApiError('This request changed since you reviewed it; review it again', { statusCode: 409, reason: 'plan_changed' }));
+
+    await waitFor(() => expect(screen.getByTestId('approval-text')).toHaveTextContent('4096 -> 2048'));
+    expect(screen.getByTestId('approval-error')).toHaveTextContent('This request changed since you reviewed it');
+    expect(screen.getByTestId('approval-rechecked')).toBeTruthy();
+    expect(screen.getByTestId('approval-approve')).not.toBeDisabled();
+  });
+
+  it('offers only Observe when no lab is open, whatever the server allows', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    renderPanel({ labId: null, labName: '' });
+    expect(await screen.findByTestId('assistant-mode-chip')).toHaveTextContent('Read-only');
+    expect(screen.queryByTestId('assistant-mode-selector')).toBeNull();
+    await send('Build a lab');
+    expect(startAssistantTurn).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'observe' }));
+  });
+
+  it('shows the cards of earlier turns from the conversation, in their last state', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    window.sessionStorage.setItem(`lab-assistant:conversation:${LAB}`, CONVERSATION_ID);
+    const removed = nodeRemovePlan({ status: 'applied', valid: false, result: { node_id: 2, revision: 5, message: 'Removed R2.' } });
+    loadAssistantConversation.mockResolvedValue({
+      id: CONVERSATION_ID, target: { kind: 'none' }, plan: null, plans: [removed], mode: 'review', active_turn_id: null,
+      turns_used: 1, max_turns: 20, usage: usage(), limits: status().limits,
+      messages: [
+        { id: 'u1', role: 'user', text: 'Remove R2', at: null },
+        {
+          id: 'a1', role: 'assistant', text: 'Waiting for your approval.', at: null,
+          steps: [{
+            id: 'remove-1', tool: 'remove_node', label: 'Remove R2: awaiting approval', status: 'ok',
+            summary: 'Waiting for your approval', plan_id: removed.id, plan_kind: 'node_remove'
+          }]
+        }
+      ]
+    });
+    renderPanel();
+    const card = await screen.findByTestId('approval-card');
+    expect(card).toHaveAttribute('data-kind', 'node_remove');
+    expect(card).toHaveAttribute('data-status', 'applied');
+    expect(screen.getByTestId('approval-outcome')).toHaveTextContent('Applied: Removed R2.');
+  });
+
+  it('reads back a request the stream dropped once the turn is over', async () => {
+    loadLabAssistantStatus.mockResolvedValue(both());
+    loadAssistantPlan.mockResolvedValue(reviewEditPlan());
+    renderPanel();
+    await send('Give R1 2 GB of memory');
+    await emit('step', {
+      step: {
+        id: 'update-1', tool: 'update_node', label: 'Change R1: awaiting approval', status: 'ok', summary: null, detail: null,
+        plan_id: REVIEW_PLAN_ID, plan_kind: 'edit'
+      }
+    });
+    expect(screen.queryByTestId('approval-card')).toBeNull();
+    await emit('reset', turn({ status: 'succeeded', plan_ids: [REVIEW_PLAN_ID], mode: 'review' }));
+    await screen.findByTestId('approval-card');
+    expect(loadAssistantPlan).toHaveBeenCalledWith(REVIEW_PLAN_ID);
   });
 });

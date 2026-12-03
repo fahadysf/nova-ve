@@ -25,6 +25,8 @@ from app.routers import (
     lab_link_runtime,
     lab_operations,
     lab_startup_config,
+    lab_faults,
+    lab_tasks,
     labs,
     library,
     links,
@@ -144,6 +146,9 @@ app.include_router(lab_console_commands.router)
 app.include_router(lab_edits.router)
 app.include_router(lab_operations.history_router)
 app.include_router(lab_startup_config.router)
+# #564: /tasks suffix routes must precede the labs catch-all.
+app.include_router(lab_tasks.router)
+app.include_router(lab_faults.router)
 app.include_router(labs.router)
 app.include_router(listing.router)
 # #429: the snippet definition library (/api/library/snippets) precedes the

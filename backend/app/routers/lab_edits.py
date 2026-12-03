@@ -1,7 +1,7 @@
 """Revision-bound atomic edits to a lab that already exists (#438).
 
 ``POST /api/labs/{lab_path}/edits?mode=validate|apply`` takes one bounded
-batch: removals, renames, layout, plain-text canvas notes, and template nodes,
+batch: removals, renames, node settings, layout, plain-text canvas notes, and template nodes,
 plain L2 bridges and links that address new objects by a batch alias and
 existing ones by id.
 Validate drafts the batch against one snapshot and writes nothing. Apply
@@ -47,6 +47,7 @@ from app.services.lab_annotations import Annotation, AnnotationDiff, read_annota
 from app.services.lab_auto_layout import LayoutOptions, preview_layout
 from app.services.lab_edits import EditError, EditOutcome, LabEditBatch, apply_edit, read_lab, validate_edit
 from app.services.lab_service import LabIdExhaustedError, _validate_lab_membership_path
+from app.services.resource_quota import ResourceQuotaError, resource_quota_service
 from app.services.ws_hub import ws_hub
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,26 @@ class EditMoved(BaseModel):
     networks: list[int]
 
 
+class EditNodeChange(BaseModel):
+    node_id: int
+    node: str
+    field: str
+    before: Any = None
+    after: Any = None
+
+
+class EditInterfaceChange(EditNodeChange):
+    index: int
+
+
+class EditRestartRequired(BaseModel):
+    """A running node that was given settings which apply when it next starts."""
+
+    node_id: int
+    node: str
+    fields: list[str]
+
+
 class EditRemovedNode(BaseModel):
     id: int
     name: str
@@ -138,6 +159,10 @@ class EditDiff(BaseModel):
     defaults: dict[str, str] | None
     # Defaulted for receipts saved before notes existed, as ``removed`` is.
     annotations: AnnotationDiff = Field(default_factory=AnnotationDiff)
+    # Defaulted for receipts saved before node settings existed.
+    changed: list[EditNodeChange] = Field(default_factory=list)
+    interfaces_changed: list[EditInterfaceChange] = Field(default_factory=list)
+    restart_required: list[EditRestartRequired] = Field(default_factory=list)
 
 
 class EditResult(BaseModel):
@@ -169,6 +194,8 @@ class EditFailure(BaseModel):
     revision: int | None = None
     path: str | None = None
     node_id: int | None = None
+    interface_index: int | None = None
+    suggested_mac: str | None = None
     lab_path: str | None = None
 
 
@@ -191,6 +218,14 @@ def _audit_detail(outcome: EditOutcome, batch: LabEditBatch) -> dict:
     }
     if any(removed.values()):
         detail["removed"] = removed
+    if batch.settings:
+        # Counts only: the values are node configuration, not part of the trail.
+        detail["settings"] = {
+            "nodes": len({change["node_id"] for change in diff.get("changed") or []}),
+            "fields": len(diff.get("changed") or []),
+            "interfaces": len(diff.get("interfaces_changed") or []),
+            "restart_required": len(diff.get("restart_required") or []),
+        }
     notes = diff.get("annotations") or {}
     if any(notes.values()):
         # Ids only: note text is lab content, not part of the trail.
@@ -215,6 +250,16 @@ async def _announce(user: UserRead, filename: str, batch: LabEditBatch, outcome:
     await ws_hub.publish(filename, "topology_updated", {"revision": revision})
 
 
+async def _owner_limits(db: AsyncSession, filename: str, batch: LabEditBatch) -> tuple[int, int] | None:
+    """The lab owner's per-node cpu and ram limits, read only when the batch can change them."""
+    if not batch.add.nodes and not any("cpu" in s.model_fields_set or "ram" in s.model_fields_set for s in batch.settings):
+        return None
+    try:
+        return await resource_quota_service.owner_limits(db, filename)
+    except ResourceQuotaError as exc:
+        raise EditError(409, "quota_unresolved", f"{exc} Nothing was changed.") from exc
+
+
 @router.post(
     "/{lab_path:path}/edits", dependencies=[LAB_ACCESS], response_model=EditResponse,
     responses={201: {"model": EditResponse}, 409: {"model": EditFailure}, 412: {"model": EditFailure}},
@@ -233,7 +278,10 @@ async def edit_lab(
 
     Validate drafts the batch against one snapshot and writes nothing. Apply
     saves it as exactly one revision and reports the new one; nodes it adds
-    are stopped and nothing is changed on the host. Removals are explicit,
+    are stopped and nothing is changed on the host. `settings` changes an
+    existing node as `PUT /nodes/{id}` does: a running node takes cpu, ram and
+    delay for its next start (listed under `restart_required`) and must be
+    stopped for image, ethernet and the console modes. Removals are explicit,
     refused for anything a host still holds, and for nodes and networks need a
     signed-in session. Send the reviewed body unchanged with an
     `Idempotency-Key` to recover a lost reply.
@@ -254,12 +302,14 @@ async def edit_lab(
             await cluster_service.require_state(db)
         if_match = request.headers.get("if-match")
         if_match = if_match.strip().strip('"') if if_match is not None else None
+        limits = await _owner_limits(db, filename, batch)
         if mode == "validate":
-            outcome = await validate_edit(filename, batch, user=current_user, if_match=if_match)
+            outcome = await validate_edit(filename, batch, user=current_user, if_match=if_match, limits=limits)
         else:
             # The save runs to its end even if the caller goes away mid-write.
             outcome, cancelled = await apply_edit(
                 filename, batch, user=current_user, idempotency_key=idempotency_key, if_match=if_match,
+                limits=limits,
             )
             if not outcome.replayed:
                 await notify_after_mutation(_announce(current_user, filename, batch, outcome), cancelled)

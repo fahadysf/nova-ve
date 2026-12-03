@@ -196,3 +196,20 @@ def audit_events(monkeypatch):
 
     monkeypatch.setattr(audit_service, "record_batch", _capture)
     return events
+
+
+@pytest.fixture(autouse=True)
+def _unregistered_quota_owner(monkeypatch):
+    """The suite has no database: an edit batch finds no registered lab owner, so no per-node limit.
+
+    A test of the limit replaces ``ResourceQuotaService.owner_limits`` itself.
+    """
+    from app.services.resource_quota import ResourceQuotaService, resource_quota_service
+
+    async def no_owner(self, db, filename):
+        return None
+
+    # An instance-level patch, once undone, leaves the class method it saw pinned
+    # on the shared instance and hides every later class patch: drop it.
+    vars(resource_quota_service).pop("owner_limits", None)
+    monkeypatch.setattr(ResourceQuotaService, "owner_limits", no_owner)

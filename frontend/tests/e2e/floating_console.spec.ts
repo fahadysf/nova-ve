@@ -13,7 +13,8 @@ async function setUpConsoleLab(
   page: Page,
   secondNode = false,
   onWebSocket?: (socket: WebSocketRoute) => void,
-  onNodes?: (nodes: Record<string, { id: number; name: string; left: number }>) => void
+  onNodes?: (nodes: Record<string, { id: number; name: string; left: number }>) => void,
+  assistantToolsOff = false
 ) {
   const router = {
     id: 1, name: nodeName, type: 'qemu', template: 'linux', image: 'linux',
@@ -23,6 +24,11 @@ async function setUpConsoleLab(
   await page.route('**/api/**', async (route) => {
     const { pathname } = new URL(route.request().url());
     const ok = (data: unknown) => route.fulfill({ json: { code: 200, status: 'success', data } });
+    if (assistantToolsOff && pathname === '/api/lab-assistant/status') return ok({
+      enabled: true, configured: true, provider: { url: 'http://llm.test', model: 'm' }, usage: null,
+      active_requests: 0, limits: {}, can_send: true, blocked_reason: null, target: null,
+      tools: { enabled: false, modes: [], max_tool_calls: 0 }
+    });
     if (pathname === '/api/auth') return ok({ username: 'admin', role: 'admin', html5: true });
     if (pathname === labApi) return ok({ id: 'lab-id', name: 'Console fixture lab', path: labPath, revision: 1 });
     if (pathname === `${labApi}/nodes`) {
@@ -380,3 +386,45 @@ test('a topology reconnect and resnapshot preserve two tabbed consoles and keybo
   await workspace.getByRole('button', { name: 'Close console workspace' }).click();
   await expect.poll(() => closeReports.length).toBe(2);
 });
+
+// #597 — at phone width every toolbar action stays inside the window and
+// clickable, with the assistant on (tools off) so the toolbar is widest.
+for (const layout of ['Tabbed', 'Floating'] as const) {
+  test(`every ${layout} console toolbar control is reachable at 390px`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    // The layout toggle is not shown at phone width; the mode is a cookie.
+    await page.context().addCookies([{
+      name: 'novaVeConsoleMode', value: layout.toLowerCase(), url: 'http://localhost:5173'
+    }]);
+    await setUpConsoleLab(page, false, undefined, undefined, true);
+    await clickNodeConsole(page, 1);
+    const dialog = layout === 'Tabbed'
+      ? page.getByRole('dialog', { name: 'Console workspace' })
+      : page.getByRole('dialog', { name: `Console window for ${nodeName}` });
+    await expect(dialog).toBeVisible();
+    const ask = dialog.getByRole('button', { name: /Ask the assistant about this output/ });
+    await expect(ask).toBeVisible();
+
+    const box = await visibleBounds(dialog);
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(390);
+
+    const toolbar = dialog.getByRole('toolbar');
+    const controls = toolbar.locator('button:visible, select:visible');
+    const count = await controls.count();
+    expect(count).toBeGreaterThanOrEqual(8);
+    for (let i = 0; i < count; i++) {
+      const control = controls.nth(i);
+      const label = await control.evaluate((el) => el.getAttribute('aria-label') ?? el.id ?? el.tagName);
+      const hit = await control.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return {
+          inside: r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 && r.bottom <= window.innerHeight,
+          reachable: !!top && (top === el || el.contains(top))
+        };
+      });
+      expect(hit, `toolbar control "${label}" is on-screen and hit-testable`).toEqual({ inside: true, reachable: true });
+    }
+  });
+}

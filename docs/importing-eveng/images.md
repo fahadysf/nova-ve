@@ -25,6 +25,8 @@ Each vendor directory (`/opt/unetlab/addons/qemu/<vendor-ver>/`) is treated as o
 
 **Media selection** happens at node start, not in the importer: the runtime looks in the image directory for the canonical file names `hda.qcow2` (boot disk) and `cdrom.iso` (ISO) and otherwise takes the lexicographically first `*.qcow2` or `*.iso`. See the destination layout in [Migrating from EVE-NG](../migrating-from-eve-ng.md#required-qemu-destination-layout).
 
+A pre-installed VyOS image whose NICs come up as `eth1`, `eth2` needs cleaning first; see [VyOS disk images](../user-guides/adding-nodes.md#vyos-disk-images-interface-names-start-at-eth1).
+
 ## Dynamips images
 
 Each `*.image` file under `addons/dynamips/` becomes a single-file image: it is moved to `dynamips/<image_stem>/<image>.image` and symlinked back at its original path. Non-`.image` files in that directory are skipped.

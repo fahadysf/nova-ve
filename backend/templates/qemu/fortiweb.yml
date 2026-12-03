@@ -1,0 +1,20 @@
+type: qemu
+name: Fortinet FortiWeb
+description: Fortinet FortiWeb
+icon_type: firewall
+image_aliases:
+  - "fortinet-fwb-*"
+  - "fortiweb-*"
+  - "-fwb-"
+cpu: 2
+ram: 4096
+ethernet: 4
+console_type: telnet
+qemu_nic: virtio-net-pci
+qemu_options: -machine type=pc,accel=kvm -no-user-config -nodefaults -display none -vga std -rtc base=utc
+capabilities:
+  machine: pc
+  hotplug: false
+  max_nics: 8
+interface_naming:
+  format: port{port}

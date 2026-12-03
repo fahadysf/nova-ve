@@ -136,6 +136,7 @@ describe('nodeOffersSnippetRun', () => {
     expect(nodeOffersSnippetRun(node({ console: 'vnc' }), 'primary', catalogEntry(['x']))).toBe(false);
     expect(nodeOffersSnippetRun(node(), 'second', catalogEntry(['x']))).toBe(false);
     expect(nodeOffersSnippetRun(node({ secondConsole: 'vnc' }), 'second', catalogEntry(['x']))).toBe(false);
+    expect(nodeOffersSnippetRun(node({ secondConsole: 'rdp' }), 'second', catalogEntry(['x']))).toBe(false);
     expect(nodeOffersSnippetRun(node({ secondConsole: 'telnet' }), 'second', catalogEntry(['x']))).toBe(true);
   });
 

@@ -246,6 +246,7 @@ def test_v2_round_trip_identity(patched_loader_settings):
     # #245: write_lab_json_static bumps the machine-owned meta.revision on
     # every write (0 → 1 for a fixture without one).
     expected_persisted.setdefault("meta", {})["revision"] = 1
+    expected_persisted["meta"]["last_node_id"] = max(int(key) for key in expected_persisted["nodes"])  # #599
 
     LabService.write_lab_json_static("round-trip.json", copy.deepcopy(lab_data))
 
