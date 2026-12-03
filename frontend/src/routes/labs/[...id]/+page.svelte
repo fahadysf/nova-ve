@@ -206,6 +206,8 @@
     'inline-flex h-7 w-7 items-center justify-center rounded-md border border-gray-800 bg-gray-950/80 text-gray-300 transition hover:border-blue-500/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
   const compactActionButtonClass =
     'inline-flex items-center rounded-md border border-gray-800 bg-gray-950/80 px-2.5 py-1.5 text-[10px] uppercase tracking-[0.18em] text-gray-300 transition hover:border-blue-500/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-40';
+  const stackedActionButtonClass =
+    'inline-flex w-full items-center justify-center rounded-md border border-gray-800 bg-gray-950/80 px-2 py-1 text-[10px] uppercase tracking-[0.16em] text-gray-300 transition hover:border-blue-500/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-40 md:justify-start';
   const chromePillClass =
     'inline-flex items-center rounded-full border border-gray-700/80 bg-gray-950/80 px-2.5 py-1 text-[9px] uppercase tracking-[0.18em] text-gray-300';
   $: labId = $page.params.id ?? '';
@@ -1564,28 +1566,30 @@
             <span class="hidden md:inline">Assistant</span>
           </button>
         {/if}
-        <button
-          type="button"
-          data-testid="open-recordings"
-          aria-label="Lab recordings"
-          title="Lab recordings"
-          class={`${compactActionButtonClass} shrink-0 gap-1.5 self-center`}
-          on:click={() => (recordingsTarget = { nodeId: null })}
-        >
-          <ListVideo class="h-4 w-4" aria-hidden="true" />
-          <span class="hidden md:inline">Recordings</span>
-        </button>
-        <button
-          type="button"
-          data-testid="open-lab-snippets"
-          aria-label="Snippets"
-          title="Snippets"
-          class={`${compactActionButtonClass} shrink-0 gap-1.5 self-center`}
-          on:click={() => (labSnippetsOpen = true)}
-        >
-          <ListChecks class="h-4 w-4" aria-hidden="true" />
-          <span class="hidden md:inline">Snippets</span>
-        </button>
+        <div class="flex shrink-0 flex-col gap-1 self-center" data-testid="lab-header-utility-stack">
+          <button
+            type="button"
+            data-testid="open-recordings"
+            aria-label="Lab recordings"
+            title="Lab recordings"
+            class={`${stackedActionButtonClass} gap-1.5`}
+            on:click={() => (recordingsTarget = { nodeId: null })}
+          >
+            <ListVideo class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span class="hidden md:inline">Recordings</span>
+          </button>
+          <button
+            type="button"
+            data-testid="open-lab-snippets"
+            aria-label="Snippets"
+            title="Snippets"
+            class={`${stackedActionButtonClass} gap-1.5`}
+            on:click={() => (labSnippetsOpen = true)}
+          >
+            <ListChecks class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span class="hidden md:inline">Snippets</span>
+          </button>
+        </div>
         <div class="hidden shrink-0 items-center gap-2 md:flex">
           <div class="flex flex-col gap-1 rounded-xl border border-gray-800 bg-gray-950/70 px-3 py-2">
             <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">External console</div>
