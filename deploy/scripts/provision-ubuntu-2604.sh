@@ -776,7 +776,7 @@ run apt-get update
 # NOTE: we do NOT install the apt ``dynamips`` package. Ubuntu's stock
 # 0.2.14 (built Dec 2025 for resolute) segfaults on ``vm start`` for
 # c3725 in hypervisor mode — confirmed reproducer logged with a core
-# dump but no useful stderr. We build the GNS3 community fork (0.2.24,
+# dump but no useful stderr. We build the GNS3 community fork (0.2.26,
 # many crash fixes) from source instead via ``install_dynamips``.
 # ``cmake``, ``libelf-dev``, ``libpcap-dev`` are Dynamips/uBridge build deps.
 # ``libcap2-bin`` provides setcap so uBridge can attach TAP/raw sockets when
@@ -815,7 +815,7 @@ run apt-get install -y --no-install-recommends \
   lib32stdc++6 \
   lib32z1
 
-# Build + install dynamips 0.2.24 (GNS3 community fork). Idempotent:
+# Build + install dynamips 0.2.26 (GNS3 community fork). Idempotent:
 # skipped if /usr/local/bin/dynamips is already at that version or
 # newer. See note above for why we don't use the apt package.
 install_bridge_cloud_helpers() {
@@ -1385,7 +1385,7 @@ bridge_cloud_reboot_now() {
 
 install_dynamips() {
   local target=/usr/local/bin/dynamips
-  local desired_version="0.2.24"
+  local desired_version="0.2.26"
   if [[ -x "${target}" ]] && "${target}" --version 2>&1 | grep -q "${desired_version}"; then
     echo "dynamips ${desired_version} already installed at ${target}; skipping build."
     return 0
