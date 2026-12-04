@@ -1,5 +1,24 @@
 # Troubleshooting
 
+## Diagnostics bundle
+
+When an install misbehaves — for example the browser shows the default Caddy
+welcome page instead of the app — collect everything support needs in one go:
+
+```bash
+sudo bash /var/lib/nova-ve/nova-ve-git/deploy/scripts/collect-diagnostics.sh
+```
+
+The script never restarts services or changes configuration; its only writes
+are the bundle and tarball under `/tmp`. It is safe to run on a half-installed
+host. It writes a `nova-ve-diagnostics-<host>-<timestamp>-*/.tar.gz` under
+`/tmp` containing service status and journals, the Caddy config and webroot
+state, HTTP probes of `/`, `/api/health` and `/html5/` (plus the backend
+directly on `127.0.0.1:8000`), the backend env file with secret values
+redacted, package versions and docker/guacamole status. Open `REPORT.txt` inside the
+bundle first: it flags the common failure modes automatically. Send the
+tarball back for analysis.
+
 ## First-touch diagnostics
 
 ```bash
