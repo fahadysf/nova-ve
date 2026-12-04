@@ -1395,6 +1395,11 @@ install_dynamips() {
   if [[ ! -d "${src}/.git" ]]; then
     run git clone --depth=1 --branch=v"${desired_version}" \
       https://github.com/GNS3/dynamips.git "${src}"
+  elif [[ "$(git -C "${src}" describe --tags --exact-match 2>/dev/null)" != "v${desired_version}" ]]; then
+    # Existing checkout is pinned to an older tag; move it to the desired one
+    # or the rebuild below would reinstall the old version.
+    run git -C "${src}" fetch --depth=1 origin "refs/tags/v${desired_version}"
+    run git -C "${src}" checkout --force FETCH_HEAD
   fi
   run bash -c "cd '${src}' && mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_NVRAM_EXPORT=ON >/dev/null && make -j\$(nproc) >/dev/null"
   run install -m 0755 "${src}/build/stable/dynamips" "${target}"
