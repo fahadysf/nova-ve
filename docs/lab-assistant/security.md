@@ -34,7 +34,7 @@ An Autonomous session needs your explicit opt-in for one conversation and its op
 
 On the first automatic console change to a node, the assistant uses its profile's snapshot support to export the running configuration and create a checkpoint if supported. A failed snapshot leaves the change on an approval card. A configuration-capable profile can omit snapshot support, in which case the session reports that no snapshot is available. A practice fault always needs a restorable checkpoint. A **Restore** requires approval and replaces running configuration. The startup configuration stays as last saved.
 
-A console lease gives the run control of keyboard input. Keys typed by the viewer during the lease are dropped. They are never buffered or replayed. The console's **Stop assistant** button targets that lease. See [If you already have the console open](../user-guides/lab-assistant.md#if-you-already-have-the-console-open).
+A console lease gives a run or prompt probe control of keyboard input. Keys typed by the viewer during the lease are dropped. They are never buffered or replayed. The console shows **Stop assistant** only for stoppable runs. The console returns keyboard control when a prompt probe ends. See [If you already have the console open](../user-guides/lab-assistant.md#if-you-already-have-the-console-open).
 
 ## Audit trail
 
@@ -44,7 +44,7 @@ Autonomous mode adds `assistant.autonomy.grant` (a session turned on, or refused
 
 Practice faults add `assistant.fault_inject` (the fault ID, the lab ID, the node ID, the number of lines, the plan ID and whether it is partial), `assistant.fault_reveal` (the fault, lab and node IDs and the number of lines) and `assistant.fault_restore` (the fault, lab and node IDs and the restore plan's ID, with the outcome; a fault found gone is recorded with the reason `fault_gone`). The fault's checkpoint is a `console.snapshot` event, and a restore an `assistant.apply` event of kind `console_restore`. None of them holds the fault's lines, its checks or the checkpoint file's name.
 
-Settings changes are recorded as `system.lab_automation`. The console screen REST route records `console.screen` with the lab, node and whether a screen was open. The event omits screen text. A successful request to stop a leased run records `console_run.stopped_by_user`.
+Settings changes are recorded as `system.lab_automation`. The console screen REST route records `console.screen` with the lab, node and whether a screen was open. A prompt probe records `console.prompt_probe` with the node, console connection type, number of Enter presses, outcome and profile. These events omit screen text. A successful request to stop a leased run records `console_run.stopped_by_user`.
 
 ## Data and risk
 

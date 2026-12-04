@@ -631,16 +631,19 @@ def _redact(profile: console_profiles.ConsoleProfile | None, text: str) -> str:
 
 _HOST_TOKEN = r"[\w.-]+"
 _PROMPT_HOST_PATTERNS = tuple(re.compile(pattern) for pattern in (
-    rf"(?P<host>{_HOST_TOKEN})(?:\(config[^)]*\))?[>#]",
-    rf"{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?::.*)?[>#$]",
-    rf"RP/(?:{_HOST_TOKEN}/)*CPU\d+:(?P<host>{_HOST_TOKEN})#",
-    rf"\[{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?:[ \t]+[^\]]*)?\][#$]",
+    rf"(?P<host>{_HOST_TOKEN})(?:\(config[^)]*\))?[ \t]*[>#]",
+    rf"(?:{_HOST_TOKEN}:)?{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?:\([^)]*\)|:[^\n>#$]*)?[>#$]",
+    rf"RP/(?:{_HOST_TOKEN}/)*CPU\d+:(?P<host>{_HOST_TOKEN})(?:\(config[^)]*\))?#",
+    rf"\[{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?:[ \t]+[^\]]*)?\][ \t]*[>#$]",
+    rf"(?P<host>{_HOST_TOKEN}):[^\n>#$]*[#$]",
 ))
 _HOST_LIKE_TOKEN = re.compile(_HOST_TOKEN)
+_PROMPT_TERMINATORS = ">#$%]"
+_PROBE_SHOW_PROMPT = "Open the node's console, return it to a visible idle prompt, and retry with the console open."
 _UNSAFE_PROBE_LINE = re.compile(
-    r"\[confirm\]|\b(?:yes[ \t]*/[ \t]*no|y[ \t]*/[ \t]*n)\b|--[ \t]*more[ \t]*--"
-    r"|\b(?:password|passphrase|username|login)[ \t]*:"
-    r"|\b(?:password|passphrase|username|login)\b[^:]*:[ \t]*$|(?:\?|\]:|\?\])[ \t]*$",
+    r"\[confirm\]|\b(?:yes[ \t]*[/,][ \t]*no|y[ \t]*/[ \t]*n|y(?:es)?[ \t]+or[ \t]+no?)\b"
+    r"|-{2,}[ \t(]*more\b|\b(?:password|pass[ \t]*phrase|secret|user[ \t]*name|login)"
+    r"\b(?:[ \t]*:|[^:]*:[ \t]*$)|(?:\?|\]:|\?\])[ \t]*$",
     re.IGNORECASE,
 )
 
@@ -667,9 +670,12 @@ def derive_prompt_patterns(observed_line: str) -> tuple[str | None, str | None, 
 
     exact = verified(re.escape(line))
     span = next((match.span("host") for pattern in _PROMPT_HOST_PATTERNS if (match := pattern.fullmatch(line))), None)
-    if span is None and line[-1] in ">#$%]":
-        # Keep the terminator literal. Prefer the last token when lengths tie.
-        token = max(_HOST_LIKE_TOKEN.finditer(line[:-1]), key=lambda m: (len(m[0]), m.start()), default=None)
+    if span is None and line[-1] in _PROMPT_TERMINATORS:
+        stem = line[:-1].rstrip()
+        # Keep the terminator literal and favor the host position over token length.
+        token = max(_HOST_LIKE_TOKEN.finditer(stem), key=lambda m: (
+            m.start() > 0 and stem[m.start() - 1] == "@", m.end() == len(stem), len(m[0]), m.start(),
+        ), default=None)
         span = token.span() if token else None
     if span is None:
         return exact, None, "no_host"
@@ -682,16 +688,39 @@ def _probe_line_unsafe(line: str, pagers: Sequence[re.Pattern[str]]) -> bool:
     return bool(_UNSAFE_PROBE_LINE.search(line) or any(pager.fullmatch(line) for pager in pagers))
 
 
-def _probe_screen_unsafe(text: str, pagers: Sequence[re.Pattern[str]]) -> bool:
-    """Blank lines and asynchronous logs can leave an earlier question on the screen."""
-    lines = text.split("\n")
-    current = lines[-1]
-    if _probe_line_unsafe(current, pagers):
-        return True
-    if current.strip() and not console_profiles.ASYNC_LOG_RE.match(current):
-        return False
-    last = next((line for line in reversed(lines[:-1]) if line.strip() and not console_profiles.ASYNC_LOG_RE.match(line)), "")
-    return _probe_line_unsafe(last, pagers)
+def _probe_current_line(text: str) -> str | None:
+    """Find the current line even when blank lines or asynchronous logs follow it."""
+    return next((line for line in reversed(text.split("\n"))
+                 if line.strip() and not console_profiles.ASYNC_LOG_RE.match(line)), None)
+
+
+def _require_probe_idle(
+    session: RecordingSession, prompts: Sequence[re.Pattern[str]], pagers: Sequence[re.Pattern[str]],
+    *, check_browser_input: bool = False,
+) -> str:
+    """Require visible evidence of an idle input line before sending Enter."""
+    screen = _clean_recording_tail(session.console_tail)
+    current = _probe_current_line(screen)
+    if current is None:
+        raise ConsoleCommandError("console_not_idle", _PROBE_SHOW_PROMPT)
+    if _probe_line_unsafe(current, pagers) or _probe_line_unsafe(screen.rsplit("\n", 1)[-1], pagers):
+        raise ConsoleCommandError("unsafe_line")
+    position = session.console_input_position if check_browser_input else None
+    if position is not None:
+        # An echo can clear input_pending. Look for the prompt on a fresh line after the browser input.
+        after_input = clean_console_text(session.console_tail[position:]).partition("\n")[2]
+        if _probe_current_line(after_input) != current:
+            raise ConsoleCommandError("user_typing")
+    line = current.rstrip()
+    if IOS_STARTUP_BANNER.fullmatch(line):
+        return current
+    if len(line) <= MAX_LINE_FOR_PATTERN and line[-1] in _PROMPT_TERMINATORS:
+        # A command can itself end in a prompt character.
+        if not any(pattern.fullmatch(line, 0, end) for end in range(1, len(line)) for pattern in prompts):
+            return current
+    if position is not None:
+        raise ConsoleCommandError("user_typing")
+    raise ConsoleCommandError("console_not_idle", _PROBE_SHOW_PROMPT)
 
 
 def _clean_recording_tail(tail: str) -> str:
@@ -2750,6 +2779,9 @@ class ConsoleCommandService:
                 raise _refusal(exc) from None
             try:
                 profile = console_profiles.profile_for_node(target.node)
+                prompts = _PROMPT_HOST_PATTERNS
+                if profile is not None:
+                    prompts += tuple(re.compile(pattern) for pattern in (profile.prompt, *profile.modes.values()))
                 pagers = tuple(
                     re.compile(item.pager, re.IGNORECASE)
                     for item in console_profiles.load_profiles().values() if item.pager
@@ -2778,9 +2810,9 @@ class ConsoleCommandService:
                     session, owner = attached.session, attached.owner
                     await self._probe_quiet(session)
                 else:
-                    owner = await self._acquire_probe_console(session, automation, endpoint, profile, pagers)
+                    owner = await self._acquire_probe_console(session, automation, endpoint, prompts, pagers)
                 lease.take()
-                repeated = await self._probe_session(session, owner, pagers, detail)
+                repeated = await self._probe_session(session, owner, prompts, pagers, detail)
                 try:
                     redacted = _redact(profile, _clean_recording_tail(session.console_tail))
                 except (console_profiles.ConsoleProfileError, OSError, UnicodeError):
@@ -2825,7 +2857,7 @@ class ConsoleCommandService:
     @staticmethod
     async def _acquire_probe_console(
         session: RecordingSession, automation: LabConsoleAutomationService, endpoint: tuple[str, int],
-        profile: console_profiles.ConsoleProfile | None, pagers: Sequence[re.Pattern[str]],
+        prompts: Sequence[re.Pattern[str]], pagers: Sequence[re.Pattern[str]],
     ) -> object:
         if (session.target_host, session.target_port) != endpoint:
             raise ConsoleCommandError("console_unavailable", "The open console is stale. Reopen it and try again.")
@@ -2838,19 +2870,7 @@ class ConsoleCommandService:
             raise ConsoleCommandError("user_typing")
         if endpoint in automation._pending or automation._recorder().endpoint_attached(*endpoint, exclude=session):
             raise ConsoleCommandError("console_in_use")
-        if _probe_screen_unsafe(clean_console_text(session.console_tail), pagers):
-            raise ConsoleCommandError("unsafe_line")
-        # An echo clears input_pending even if the user never pressed Enter.
-        # Require a returning prompt on a fresh line after their last input.
-        position = session.console_input_position
-        if position is not None:
-            after_input = clean_console_text(session.console_tail[position:])
-            current = after_input.rsplit("\n", 1)[-1]
-            if "\n" not in after_input or not (
-                any(pattern.fullmatch(current.rstrip()) for pattern in _PROMPT_HOST_PATTERNS)
-                or (profile is not None and _matches_line(re.compile(profile.prompt), current))
-            ):
-                raise ConsoleCommandError("user_typing")
+        _require_probe_idle(session, prompts, pagers, check_browser_input=True)
         owner = object()
         if not session.acquire_console(owner):
             raise ConsoleCommandError("console_in_use")
@@ -2858,7 +2878,8 @@ class ConsoleCommandService:
 
     @staticmethod
     async def _probe_session(
-        session: RecordingSession, owner: object, pagers: Sequence[re.Pattern[str]], detail: dict[str, Any],
+        session: RecordingSession, owner: object, prompts: Sequence[re.Pattern[str]],
+        pagers: Sequence[re.Pattern[str]], detail: dict[str, Any],
     ) -> bool:
         """Require two fresh redraws. Silence cannot repeat the line already on screen."""
         loop = asyncio.get_running_loop()
@@ -2875,15 +2896,7 @@ class ConsoleCommandService:
             session.set_output_tap(owner, on_output)
             seen: set[str] = set()
             for _ in range(MAX_PROBE_PRESSES):
-                screen = clean_console_text(session.console_tail)
-                if not screen:
-                    # A silent attach may hide a half-entered command from a
-                    # previous viewer. A printed blank line is observable.
-                    raise ConsoleCommandError(
-                        "console_not_idle", "The console has shown no output. Open it and return it to an idle prompt.",
-                    )
-                if _probe_screen_unsafe(screen, pagers):
-                    raise ConsoleCommandError("unsafe_line")
+                _require_probe_idle(session, prompts, pagers)
                 answered.clear()
                 response = ""
                 detail["presses"] += 1
@@ -2903,10 +2916,10 @@ class ConsoleCommandService:
                         return False
                     await ConsoleCommandService._probe_quiet(session)
                     reply = clean_console_text(response).split("\n")
-                    current = tail_line(session.console_tail) or ""
-                    if _probe_line_unsafe(current, pagers) or any(_probe_line_unsafe(line, pagers) for line in reply):
+                    if any(_probe_line_unsafe(line, pagers) for line in reply):
                         raise ConsoleCommandError("unsafe_line")
-                    if current.strip() and current == reply[-1]:
+                    current = _require_probe_idle(session, prompts, pagers)
+                    if current == reply[-1]:
                         break
                     # A newline may be the Enter echo. Give the device time to
                     # actually redraw before sending anything again.

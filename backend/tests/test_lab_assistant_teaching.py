@@ -300,6 +300,40 @@ async def test_draft_checks_only_its_nodes_prompt_from_this_turn(client, who, la
     assert next_result["prompt_check"] == {"node_id": 1, "matches": None, "reason": "not_probed"}
 
 
+async def test_draft_reports_a_redacted_probe_as_uncheckable(client, who, labs, console, make_service, monkeypatch):
+    seed(labs)
+    observed = "API_TOKEN=[redacted]"
+
+    async def probe(**kwargs):
+        return {"node_id": 1, "via": "shared", "presses": 2, "reason": "redacted", "observed_line": observed,
+                "suggested": None, "exact": None, "lines": [observed], "profile": None, "note": None}
+
+    monkeypatch.setattr(lcc, "get_console_command_service", lambda: SimpleNamespace(probe_prompt=probe))
+    service = make_service(use(call("probe_console_prompt", node_id=1)),
+                           use(call("draft_snippet", yaml=RUNNING, node_id=1)), say("Here is the draft."))
+
+    await turn(client, service, "Make a snippet", mode="observe")
+
+    result = payload(tool_messages(service.script.calls[-1])[-1])["untrusted_data"]
+    assert result["prompt_check"] == {"node_id": 1, "matches": None, "reason": "redacted"}
+
+
+async def test_probe_refusal_tells_the_model_to_use_the_open_console(client, who, labs, console, make_service, monkeypatch):
+    seed(labs)
+
+    async def probe(**kwargs):
+        raise lcc.ConsoleCommandError("console_not_idle", lcc._PROBE_SHOW_PROMPT)
+
+    monkeypatch.setattr(lcc, "get_console_command_service", lambda: SimpleNamespace(probe_prompt=probe))
+    service = make_service(use(call("probe_console_prompt", node_id=1)), say("Open the console first."))
+
+    await turn(client, service, "Probe the prompt", mode="observe")
+
+    result = payload(tool_messages(service.script.calls[-1])[-1])
+    assert result["error"] == {"code": 409, "reason": "console_not_idle"}
+    assert "visible idle prompt" in result["untrusted_message"] and "with the console open" in result["untrusted_message"]
+
+
 async def test_saving_a_drafted_snippet_needs_an_administrator(client, who, labs, console, store, make_service):
     seed(labs)
     service = make_service(use(call("draft_snippet", yaml=RUNNING.replace("ios-running-config", "drafted-one"))), say("Draft."))

@@ -26,8 +26,13 @@ from tests.test_lab_console_commands import cmd_env, make_env  # noqa: F401
     ("vyos@vyos:~$ ", "vyos@branch-2:~$ "),
     ("admin@vmx>", "admin@vmx2>"),
     ("RP/0/RP0/CPU0:xr1#", "RP/0/RP0/CPU0:xr2#"),
+    ("RP/0/RP0/CPU0:xr1(config)#", "RP/0/RP0/CPU0:xr2(config)#"),
     ("admin@PA-VM>", "admin@PA-VM2>"),
+    ("admin@PA-VM(active)> ", "admin@PA-VM2(active)> "),
+    ("A:admin@node# ", "A:admin@new-node# "),
     ("[root@host ~]# ", "[root@host-2 ~]# "),
+    ("group:short%", "group:new-host%"),
+    ("group:operator@short (system)%", "group:operator@new-host (system)%"),
     ("lab-host (system)%", "new-host (system)%"),
 ])
 def test_regexes_match_the_observation_and_only_suggested_generalizes(line, other):
@@ -121,7 +126,7 @@ class PromptReplies(FakeIol):
 
 @pytest.mark.asyncio
 async def test_probe_stops_at_three_unrepeated_redraws(make_env):
-    fake = PromptReplies("\r\n", "R1#", "R2#", "R3#")
+    fake = PromptReplies("R0#", "R1#", "R2#", "R3#")
     env = await make_env(fake)
     result = await probe(env)
     assert result["presses"] == 3 and fake.received == ["\r"] * 3
@@ -139,17 +144,72 @@ async def test_probe_stops_when_enter_echoes_a_newline_without_a_redraw(make_env
     assert result["reason"] == "no_repeated_prompt" and result["observed_line"] is None
 
 
+ASYNC_LOG = "*Dec  3 10:00:00.001: %LINK-3-UPDOWN"
+
+
 @pytest.mark.asyncio
-async def test_probe_does_not_submit_an_unseen_line_left_by_an_earlier_viewer(make_env):
-    fake = FakeIol(setup=False, mode="privileged")
-    fake.typed = "unfinished-command"
-    env = await make_env(fake)
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize(("screen", "pending"), [
+    ("", "unfinished-command"), ("\r\n", "unfinished-command"), (f"\r\n{ASYNC_LOG}\r\n", "unfinished-command"),
+    ("Router#clear ip bgp *", "clear ip bgp *"), (f"\r\n{ASYNC_LOG}\r\nRouter#clear ip bgp *", "clear ip bgp *"),
+    ("Router#show output #", "show output #"), (f"Router#show output #\r\n{ASYNC_LOG}\r\n", "show output #"),
+])
+async def test_probe_does_not_submit_input_left_by_an_earlier_viewer(make_env, shared, screen, pending):
+    fake = PromptReplies(screen)
+    fake.typed = pending
+    env = await make_env(fake, template="unknown")
+    if shared:
+        session, viewer = await env.browser()
+        if screen:
+            await viewer.wait_for(screen)
+        assert session.console_input_position is None
 
     with pytest.raises(lcc.ConsoleCommandError) as refused:
         await probe(env)
 
     assert refused.value.reason == "console_not_idle"
-    assert not fake.received and fake.typed == "unfinished-command" and not env.recorder._sessions
+    assert "visible idle prompt" in refused.value.message and "with the console open" in refused.value.message
+    assert fake.received == fake.submitted == [] and fake.typed == pending
+    assert env.reports[0][1]["presses"] == 0
+    if shared:
+        assert not session.console_busy
+    else:
+        assert not env.recorder._sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line", [
+    "FGVM01 # ", "[admin@MikroTik] > ", "localhost:~# ", "admin@PA-VM(active)> ",
+    "RP/0/RP0/CPU0:xr1(config)#", "lab-host (system)%", "R1#",
+])
+async def test_shared_probe_accepts_idle_prompt_redrawn_after_browser_input(make_env, line):
+    fake = PromptReplies(line, line, line, line)
+    env = await make_env(fake, template="unknown")
+    session, viewer = await env.browser()
+    await viewer.wait_for(line)
+    await viewer.type("\r")
+    assert await until(lambda: session.console_tail.endswith(f"\r\n{line}"))
+    assert session.console_input_position is not None
+
+    result = await probe(env)
+
+    assert result["observed_line"] == line and result["presses"] == 2
+    assert fake.received == ["\r"] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line", ["control prompt%", "config context]"])
+async def test_probe_refuses_typed_text_after_profile_prompt_or_mode(make_env, monkeypatch, line):
+    profiles = dict(console_profiles.load_profiles())
+    profiles["ios"] = replace(profiles["ios"], prompt=r"^control prompt%$", modes={"config": r"^config context\]$"})
+    monkeypatch.setattr(console_profiles, "load_profiles", lambda: profiles)
+    fake = PromptReplies(line + "pending #")
+    env = await make_env(fake)
+
+    with pytest.raises(lcc.ConsoleCommandError, match="visible idle prompt") as refused:
+        await probe(env)
+
+    assert refused.value.reason == "console_not_idle" and fake.received == []
 
 
 @pytest.mark.asyncio
@@ -157,6 +217,8 @@ async def test_probe_does_not_submit_an_unseen_line_left_by_an_earlier_viewer(ma
     "Reload? [CONFIRM] ", "Continue yes/no", "Reboot? (Y/N)", "Reboot y/n", "\x1b[7m--More--\x1b[0m",
     "Host LOGIN: ", "Username:", "PASSWORD: ", "Enter passphrase for key: ", "Proceed?  ", "Answer [default]: ",
     "Proceed [?] ", "Press SPACE for more ", "Reload [confirm]\r\n*Dec  3 10:00:00.001: %LINK-3-UPDOWN\r\n",
+    "Discard uncommitted changes? [yes,no] (yes) ", "---(more 45%)---", "(y or n)",
+    "Enter enable secret: ", "Enter PEM pass phrase:",
 ])
 async def test_probe_refuses_actionable_current_lines_without_sending(make_env, monkeypatch, line):
     # Even an unprofiled node needs every profile's pager rule, including its required space.
@@ -186,6 +248,27 @@ async def test_probe_stops_if_a_press_drew_a_question_even_with_later_output(mak
     assert refused.value.reason == "unsafe_line" and fake.received == ["\r"]
     assert env.reports[0][1]["presses"] == 1
     assert not env.recorder._sessions and not env.automation.active_count()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize("line", ["Router#pending", f"Router#pending #\r\n{ASYNC_LOG}\r\n"])
+async def test_probe_stops_if_a_press_drew_a_non_idle_line(make_env, shared, line):
+    fake = PromptReplies("Router#", line)
+    env = await make_env(fake)
+    if shared:
+        session, viewer = await env.browser()
+        await viewer.wait_for(fake.initial)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await probe(env)
+
+    assert refused.value.reason == "console_not_idle" and fake.received == ["\r"]
+    assert env.reports[0][1]["presses"] == 1
+    if shared:
+        assert not session.console_busy
+    else:
+        assert not env.recorder._sessions
 
 
 @pytest.mark.asyncio
@@ -295,7 +378,7 @@ async def test_probe_releases_shared_console_on_write_error(make_env, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("template", ["iol", "unknown"])
 async def test_probe_redacts_the_tail_and_withholds_patterns_for_a_redacted_prompt(make_env, template):
-    fake = PromptReplies("enable secret 9 device-secret\r\n", "API_TOKEN=prompt-secret#", "API_TOKEN=prompt-secret#")
+    fake = PromptReplies("enable secret 9 device-secret\r\nR1#", "API_TOKEN=prompt-secret#", "API_TOKEN=prompt-secret#")
     env = await make_env(fake, template=template)
 
     result = await probe(env)

@@ -780,7 +780,8 @@ def _local_specs() -> list[model.ToolSpec]:
                 "probe_console_prompt",
                 "Probe the idle prompt of a running node in the open lab. Takes the console briefly and presses Enter "
                 "up to three times. Returns the observed prompt and suggested regex, with redacted console lines. "
-                "Works without a console profile. Call before drafting a snippet for this device type.",
+                "Works without a console profile. Call before drafting a snippet for this device type. If the console "
+                "has no visible idle prompt, ask the user to open it and leave it at the idle prompt before retrying.",
                 {
                     "type": "object", "properties": {"node_id": {"type": "integer", "minimum": 1}},
                     "required": ["node_id"], "additionalProperties": False,
@@ -1079,7 +1080,7 @@ class AgentLoop:
         self.allowed = allowed_tools(self.mode, self.console, self.console_config)
         self.specs = tool_specs(self.mode, self.console, self.console_config)
         self.results = ResultStore()
-        self.prompt_observations: dict[int, str] = {}
+        self.prompt_observations: dict[int, str | None] = {}
         self.read_grant: api_tokens.AssistantGrant | None = None
         self.acting_grant: api_tokens.AssistantGrant | None = None
         self.deadline = time.monotonic() + TOOL_TURN_TIMEOUT_SECONDS
@@ -1676,7 +1677,9 @@ class AgentLoop:
         except lab_console_commands.ConsoleCommandError as exc:
             call.body = _error(exc.code, exc.message, reason=exc.reason)
             return
-        if result.get("observed_line"):
+        if result.get("reason") == "redacted":
+            self.prompt_observations[node_id] = None
+        elif result.get("observed_line"):
             self.prompt_observations[node_id] = result["observed_line"]
         call.ok, call.body = True, result
 
@@ -1712,7 +1715,8 @@ class AgentLoop:
         if node_id is not None:
             observed = self.prompt_observations.get(node_id)
             if observed is None:
-                call.body["prompt_check"] = {"node_id": node_id, "matches": None, "reason": "not_probed"}
+                reason = "redacted" if node_id in self.prompt_observations else "not_probed"
+                call.body["prompt_check"] = {"node_id": node_id, "matches": None, "reason": reason}
             else:
                 prompt = snippet_definitions._compile_pattern(definition.prompt, "prompt")
                 call.body["prompt_check"] = {
