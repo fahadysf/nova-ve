@@ -44,7 +44,7 @@ Autonomous mode adds `assistant.autonomy.grant` (a session turned on, or refused
 
 Practice faults add `assistant.fault_inject` (the fault ID, the lab ID, the node ID, the number of lines, the plan ID and whether it is partial), `assistant.fault_reveal` (the fault, lab and node IDs and the number of lines) and `assistant.fault_restore` (the fault, lab and node IDs and the restore plan's ID, with the outcome; a fault found gone is recorded with the reason `fault_gone`). The fault's checkpoint is a `console.snapshot` event, and a restore an `assistant.apply` event of kind `console_restore`. None of them holds the fault's lines, its checks or the checkpoint file's name.
 
-Settings changes are recorded as `system.lab_automation`. The console screen REST route records `console.screen` with the lab, node and whether a screen was open. A prompt probe records `console.prompt_probe` with the node, console connection type, number of Enter presses, outcome and profile. These events omit screen text. A successful request to stop a leased run records `console_run.stopped_by_user`.
+Settings changes are recorded as `system.lab_automation`. The console screen REST route records `console.screen` with the lab, node and whether a screen was open. A prompt probe records `console.prompt_probe` with the node, console connection type, number of Enter presses, outcome and profile. The `redisplay` field is `true` if the probe attempted to send Ctrl-R and `false` otherwise. These events omit screen text. A successful request to stop a leased run records `console_run.stopped_by_user`.
 
 ## Data and risk
 

@@ -257,7 +257,7 @@ async def test_draft_checks_only_its_nodes_prompt_from_this_turn(client, who, la
     async def probe(**kwargs):
         probe_calls.append(kwargs)
         await kwargs["audit"]("console.prompt_probe", {"node_id": 1, "via": "shared", "presses": 2,
-                                                      "outcome": "success", "profile": None})
+                                                      "redisplay": False, "outcome": "success", "profile": None})
         return {"node_id": 1, "via": "shared", "presses": 2, "observed_line": observed,
                 "suggested": suggestion, "exact": r"^R1\#\s*$", "lines": [observed], "profile": None, "note": None}
 
@@ -293,6 +293,7 @@ async def test_draft_checks_only_its_nodes_prompt_from_this_turn(client, who, la
     assert len(probe_calls) == len(audits) == 1
     assert probe_calls[0]["user"].username == "alice" and probe_calls[0]["lab_id"] == EXISTING_ID
     assert audits[0]["actor"] == "alice" and audits[0]["target_id"] == 1
+    assert audits[0]["detail"]["redisplay"] is False
     assert observed not in json.dumps(audits[0])
 
     await turn(client, service, "Draft again", mode="observe", conversation_id=snapshot["conversation_id"])

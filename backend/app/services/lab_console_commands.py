@@ -638,15 +638,15 @@ _PROMPT_HOST_PATTERNS = tuple(re.compile(rf"{pattern}[ \t]*") for pattern in (
     rf"(?P<host>{_HOST_TOKEN}):[^\n>#$]*[#$]",
 ))
 _HOST_LIKE_TOKEN = re.compile(_HOST_TOKEN)
-_PROMPT_TERMINATORS = ">#$%]"
+_PROMPT_TERMINATORS = ">#$%]❯"
 _PROBE_SHOW_PROMPT = "Open the node's console, return it to a visible idle prompt, and retry with the console open."
 _UNSAFE_PROBE_LINE = re.compile(
     r"\[confirm\]|\b(?:yes[ \t]*[/,][ \t]*no|y[ \t]*/[ \t]*n|y(?:es)?[ \t]+or[ \t]+no?)\b"
-    r"|(?<!-)-{2,}[ \t(]*more\b|(?:\?|\]:|\?\])[ \t]*$",
+    r"|(?<!-)-{2,}[ \t(]*more\b|(?:\?|\]:|\?\])[ \t]*$|\s\[[^\[\]]*\][ \t]*$",
     re.IGNORECASE,
 )
 _PROBE_SIGN_IN_LABEL = re.compile(r"(?<!\S)(?:password|pass[ \t]*phrase|secret|user[ \t]*name|login)\b", re.IGNORECASE)
-_PROBE_TEXT_AFTER_MARKER = re.compile(r"[>#$%\]][ \t]+\S")
+_PROBE_TEXT_AFTER_MARKER = re.compile(r"[>#$%\]❯][ \t]*\S")
 
 
 def derive_prompt_patterns(observed_line: str) -> tuple[str | None, str | None, str | None]:
@@ -2785,7 +2785,7 @@ class ConsoleCommandService:
         """Observe repeated idle lines with Enter and, on silence, the profile's redisplay key."""
         lab_file, console, username = Path(lab_file), "primary", user.username
         detail: dict[str, Any] = {
-            "node_id": node_id, "via": None, "presses": 0, "outcome": "error", "profile": None,
+            "node_id": node_id, "via": None, "presses": 0, "redisplay": False, "outcome": "error", "profile": None,
         }
         try:
             if not getattr(user, "html5", True):
@@ -2923,6 +2923,8 @@ class ConsoleCommandService:
                 if is_enter:
                     _require_probe_idle(session, prompts, pagers)
                     detail["presses"] += 1
+                else:
+                    detail["redisplay"] = True
                 answered.clear()
                 response = ""
                 # Do not yield between the safety check and send_console's write.

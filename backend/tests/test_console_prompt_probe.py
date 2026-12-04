@@ -85,7 +85,7 @@ async def test_probe_stops_at_two_idle_redraws_and_releases(make_env, shared):
     assert result["suggested"] == r"^[\w.-]+\#\s*$"
     assert fake.received[received:] == ["\r", "\r"]
     assert env.reports == [("console.prompt_probe", {
-        "node_id": NODE_ID, "via": via, "presses": 2, "outcome": "success", "profile": profile,
+        "node_id": NODE_ID, "via": via, "presses": 2, "redisplay": False, "outcome": "success", "profile": profile,
     })]
     assert await until(lambda: [event["active"] for event in lease_events(head)] == [True, False])
     assert all("lease_id" not in event for event in lease_events(head))
@@ -164,15 +164,15 @@ def test_probe_prompt_prefix_scan_is_bounded_on_an_unclosed_bracket():
     ("", "unfinished-command", "console_not_idle"),
     ("\r\n", "unfinished-command", "console_not_idle"),
     (f"\r\n{ASYNC_LOG}\r\n", "unfinished-command", "console_not_idle"),
-    ("Router#clear ip bgp *", "clear ip bgp *", "console_not_idle"),
-    (f"\r\n{ASYNC_LOG}\r\nRouter#clear ip bgp *", "clear ip bgp *", "console_not_idle"),
-    ("Router#show output #", "show output #", "console_not_idle"),
+    ("Router#clear ip bgp *", "clear ip bgp *", "unsafe_line"),
+    (f"\r\n{ASYNC_LOG}\r\nRouter#clear ip bgp *", "clear ip bgp *", "unsafe_line"),
+    ("Router#show output #", "show output #", "unsafe_line"),
     (f"Router#show output #\r\n{ASYNC_LOG}\r\n", "show output #", "console_not_idle"),
     ("/ # rm -rf /data #", "rm -rf /data #", "unsafe_line"),
     ("bash-5.1$ make clean >", "make clean >", "unsafe_line"),
     ("$ kill -9 1 #", "kill -9 1 #", "unsafe_line"),
     ("%SYS-1-CPURISINGTHRESHOLD: Utilization(Total/Intr): 92%/1%\r\n", "clear ip bgp *", "console_not_idle"),
-    ("kernel: an asynchronous message [123.456]\r\n", "reboot", "console_not_idle"),
+    ("kernel: an asynchronous message [123.456]\r\n", "reboot", "unsafe_line"),
 ])
 async def test_probe_does_not_submit_input_left_by_an_earlier_viewer(make_env, shared, screen, pending, reason):
     fake = PromptReplies(screen)
@@ -202,7 +202,9 @@ async def test_probe_does_not_submit_input_left_by_an_earlier_viewer(make_env, s
 @pytest.mark.parametrize("shared", [True, False])
 @pytest.mark.parametrize("line", [
     "FGVM01 # ", "[admin@MikroTik] > ", "localhost:~# ", "admin@PA-VM(active)> ",
-    "RP/0/RP0/CPU0:xr1(config)#", "lab-host (system)%", "<HUAWEI>", "admin@login:~$ ", "R1#",
+    "RP/0/RP0/CPU0:xr1(config)#", "admin@vmx>", "vyos@vyos:~$ ", "lab-host (system)%",
+    "<HUAWEI>", "[~HUAWEI]", "[*HUAWEI-GigabitEthernet0/0/1]", "admin@login:~$ ",
+    "R1#", "❯ ", "bash-5.1$ ", "/ # ", "$ ",
 ])
 async def test_probe_accepts_a_visible_idle_prompt(make_env, shared, line):
     fake = PromptReplies(line, line, line, line)
@@ -217,12 +219,13 @@ async def test_probe_accepts_a_visible_idle_prompt(make_env, shared, line):
     result = await probe(env)
 
     assert result["observed_line"] == line and result["presses"] == 2
+    assert sd._matches_line(sd._compile_pattern(result["exact"], "prompt"), line)
     assert fake.received == ["\r"] * (3 if shared else 2)
 
 
 @pytest.mark.asyncio
 async def test_probe_reports_an_unrecognized_prompt_redrawn_after_browser_input(make_env):
-    line = "❯ "
+    line = "λ "
     fake = PromptReplies(line, line)
     env = await make_env(fake, template="unknown")
     session, viewer = await env.browser()
@@ -243,9 +246,10 @@ async def test_probe_reports_an_unrecognized_prompt_redrawn_after_browser_input(
 @pytest.mark.parametrize("shared", [True, False])
 @pytest.mark.parametrize("line", [
     "Overwrite existing file? [y]", "Save changes? [yes]", "Continue? [Y]", "Reload? [confirm]",
+    "Enter port number [22]", "Save configuration [yes]", "Choose an option [1]",
 ])
 async def test_probe_refuses_bracketed_defaults_on_ios(make_env, shared, line):
-    fake = PromptReplies(line)
+    fake = PromptReplies(line, line, line)
     env = await make_env(fake)
     if shared:
         session, viewer = await env.browser()
@@ -257,7 +261,7 @@ async def test_probe_refuses_bracketed_defaults_on_ios(make_env, shared, line):
 
     assert refused.value.reason == "unsafe_line"
     assert fake.received == fake.submitted == []
-    assert env.reports[0][1]["presses"] == 0
+    assert env.reports[0][1]["presses"] == 0 and env.reports[0][1]["redisplay"] is False
 
 
 @pytest.mark.asyncio
@@ -277,8 +281,10 @@ async def test_probe_recognizes_a_known_prompt_before_trailing_noise(make_env, s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shared", [True, False])
-async def test_probe_redisplays_a_silent_ios_console_once_before_enter(make_env, shared):
+@pytest.mark.parametrize("mode", ["privileged", "pager"])
+async def test_probe_redisplays_a_silent_ios_console_once_before_enter(make_env, shared, mode):
     fake = PromptReplies("", "Router#", "Router#")
+    fake.mode = mode
     env = await make_env(fake)
     if shared:
         await env.browser()
@@ -287,7 +293,45 @@ async def test_probe_redisplays_a_silent_ios_console_once_before_enter(make_env,
 
     assert result["observed_line"] == "Router#" and result["presses"] == 2
     assert fake.received == ["\x12", "\r", "\r"] and fake.submitted == ["", ""]
-    assert env.reports[0][1]["outcome"] == "success"
+    assert fake.mode == "privileged"
+    assert env.reports == [("console.prompt_probe", {
+        "node_id": NODE_ID, "via": "shared" if shared else "headless", "presses": 2, "redisplay": True,
+        "outcome": "success", "profile": "ios",
+    })]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize("redisplay", [False, True])
+@pytest.mark.parametrize(("prompt", "pending"), [
+    ("<HUAWEI>", "display cur | i #"),
+    ("[R1]#", "show run | i #"),
+    ("R1 lab(config)#", "banner motd #"),
+    ("Router(odd/mode)#", "x #"),
+    ("R1 lab#", "show run | i #"),
+    ("❯ ", "show output #"),
+])
+async def test_probe_never_submits_pending_input_at_an_unprofiled_prompt(make_env, shared, redisplay, prompt, pending):
+    class PendingInput(PromptReplies):
+        def prompt(self):
+            return prompt
+
+    line = prompt + pending
+    fake = PendingInput("" if redisplay else line, prompt, prompt)
+    fake.typed = pending
+    env = await make_env(fake, template="iol" if redisplay else "unknown")
+    if shared:
+        _, viewer = await env.browser()
+        if not redisplay:
+            await viewer.wait_for(line)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await probe(env)
+
+    assert refused.value.reason == "unsafe_line"
+    assert fake.received == (["\x12"] if redisplay else [])
+    assert fake.submitted == [] and fake.typed == pending
+    assert env.reports[0][1]["presses"] == 0 and env.reports[0][1]["redisplay"] is redisplay
 
 
 @pytest.mark.asyncio
@@ -303,7 +347,7 @@ async def test_probe_redisplays_but_does_not_submit_silent_ios_pending_input(mak
     with pytest.raises(lcc.ConsoleCommandError) as refused:
         await probe(env)
 
-    assert refused.value.reason == "console_not_idle"
+    assert refused.value.reason == "unsafe_line"
     assert fake.received == ["\x12"] and fake.submitted == [] and fake.typed == "clear ip bgp *"
     assert env.reports[0][1]["presses"] == 0
 
@@ -340,10 +384,12 @@ async def test_probe_sends_nothing_to_a_silent_vyos_console(make_env, shared):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("line", ["control prompt%", "config context]"])
+@pytest.mark.parametrize("line", ["localhost:control prompt%", "localhost:config context]"])
 async def test_probe_refuses_typed_text_after_profile_prompt_or_mode(make_env, monkeypatch, line):
     profiles = dict(console_profiles.load_profiles())
-    profiles["ios"] = replace(profiles["ios"], prompt=r"^control prompt%$", modes={"config": r"^config context\]$"})
+    profiles["ios"] = replace(
+        profiles["ios"], prompt=r"^localhost:control prompt%$", modes={"config": r"^localhost:config context\]$"},
+    )
     monkeypatch.setattr(console_profiles, "load_profiles", lambda: profiles)
     fake = PromptReplies(line + "pending #")
     env = await make_env(fake)
@@ -394,8 +440,10 @@ async def test_probe_stops_if_a_press_drew_a_question_even_with_later_output(mak
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shared", [True, False])
-@pytest.mark.parametrize("line", ["Router#pending", f"Router#pending #\r\n{ASYNC_LOG}\r\n"])
-async def test_probe_stops_if_a_press_drew_a_non_idle_line(make_env, shared, line):
+@pytest.mark.parametrize(("line", "reason"), [
+    ("Router#pending", "unsafe_line"), (f"Router#pending #\r\n{ASYNC_LOG}\r\n", "console_not_idle"),
+])
+async def test_probe_stops_if_a_press_drew_a_non_idle_line(make_env, shared, line, reason):
     fake = PromptReplies("Router#", line)
     env = await make_env(fake)
     if shared:
@@ -405,7 +453,7 @@ async def test_probe_stops_if_a_press_drew_a_non_idle_line(make_env, shared, lin
     with pytest.raises(lcc.ConsoleCommandError) as refused:
         await probe(env)
 
-    assert refused.value.reason == "console_not_idle" and fake.received == ["\r"]
+    assert refused.value.reason == reason and fake.received == ["\r"]
     assert env.reports[0][1]["presses"] == 1
     if shared:
         assert not session.console_busy
