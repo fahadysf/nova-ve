@@ -26,6 +26,7 @@ from tests.test_lab_console_commands import cmd_env, make_env  # noqa: F401
     ("R1#", "R2#"),
     ("R1(config-if)#", "R2(config-if)#"),
     ("vyos@vyos:~$ ", "vyos@branch-2:~$ "),
+    ("user@host:~/dir$ ", "user@host-2:~/dir$ "),
     ("admin@vmx>", "admin@vmx2>"),
     ("RP/0/RP0/CPU0:xr1#", "RP/0/RP0/CPU0:xr2#"),
     ("RP/0/RP0/CPU0:xr1(config)#", "RP/0/RP0/CPU0:xr2(config)#"),
@@ -33,6 +34,7 @@ from tests.test_lab_console_commands import cmd_env, make_env  # noqa: F401
     ("admin@PA-VM(active)> ", "admin@PA-VM2(active)> "),
     ("A:admin@node# ", "A:admin@new-node# "),
     ("[root@host ~]# ", "[root@host-2 ~]# "),
+    ("[admin@MikroTik] > ", "[admin@MikroTik-2] > "),
     ("group:short%", "group:new-host%"),
     ("group:operator@short (system)%", "group:operator@new-host (system)%"),
     ("lab-host (system)%", "new-host (system)%"),
@@ -149,8 +151,9 @@ async def test_probe_stops_when_enter_echoes_a_newline_without_a_redraw(make_env
 ASYNC_LOG = "*Dec  3 10:00:00.001: %LINK-3-UPDOWN"
 
 
-def test_probe_prompt_prefix_scan_is_bounded_on_an_unclosed_bracket():
-    line = "[a@b" + " " * 506 + "#"
+@pytest.mark.parametrize("prefix", ["[a@b", "[a@b:", "a@b" + " " * 250 + "["])
+def test_probe_prompt_prefix_scan_is_bounded_on_an_unclosed_bracket(prefix):
+    line = prefix.ljust(sd.MAX_LINE_FOR_PATTERN - 1) + "#"
     session = SimpleNamespace(console_tail=line)
     started = time.process_time()
     for _ in range(4):
@@ -202,6 +205,7 @@ async def test_probe_does_not_submit_input_left_by_an_earlier_viewer(make_env, s
 @pytest.mark.parametrize("shared", [True, False])
 @pytest.mark.parametrize("line", [
     "FGVM01 # ", "[admin@MikroTik] > ", "localhost:~# ", "admin@PA-VM(active)> ",
+    "[root@host ~]# ", "user@host:~/dir$ ",
     "RP/0/RP0/CPU0:xr1(config)#", "admin@vmx>", "vyos@vyos:~$ ", "lab-host (system)%",
     "<HUAWEI>", "[~HUAWEI]", "[*HUAWEI-GigabitEthernet0/0/1]", "admin@login:~$ ",
     "R1#", "❯ ", "bash-5.1$ ", "/ # ", "$ ",
@@ -221,6 +225,55 @@ async def test_probe_accepts_a_visible_idle_prompt(make_env, shared, line):
     assert result["observed_line"] == line and result["presses"] == 2
     assert sd._matches_line(sd._compile_pattern(result["exact"], "prompt"), line)
     assert fake.received == ["\r"] * (3 if shared else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize(("template", "line", "other", "suggested"), [
+    ("cpsg", "[Expert@gw-1:0]# ", "[Expert@gw-2.example:0]# ", r"^\[Expert@[\w.-]+:0\]\#\s*$"),
+    ("vcenter", "root@vcsa [ ~ ]# ", "root@vcsa-2.example [ ~ ]# ", r"^root@[\w.-]+\ \[\ \~\ \]\#\s*$"),
+])
+async def test_probe_generalizes_only_the_host_in_a_bracketed_prompt(make_env, shared, template, line, other, suggested):
+    fake = PromptReplies(line, line, line)
+    env = await make_env(fake, template=template, node_type="qemu")
+    if shared:
+        _, viewer = await env.browser()
+        await viewer.wait_for(line)
+
+    result = await probe(env)
+
+    assert result["via"] == ("shared" if shared else "headless")
+    assert result["observed_line"] == line and result["presses"] == 2
+    assert result["suggested"] == suggested
+    pattern = sd._compile_pattern(result["suggested"], "prompt")
+    assert sd._matches_line(pattern, line) and sd._matches_line(pattern, other)
+    assert fake.received == ["\r", "\r"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize(("template", "prompt", "pending"), [
+    ("cpsg", "[Expert@gw-1:0]# ", "rm -rf /x #"),
+    ("cpsg", "[Expert@gw-1:0]#", "reboot #"),
+    ("vcenter", "root@vcsa [ ~ ]# ", "reboot #"),
+    ("vcenter", "root@vcsa [ ~ ]#", "x #"),
+])
+async def test_probe_refuses_pending_input_after_a_bracketed_prompt(make_env, shared, template, prompt, pending):
+    line = prompt + pending
+    fake = PromptReplies(line)
+    fake.typed = pending
+    env = await make_env(fake, template=template, node_type="qemu")
+    if shared:
+        _, viewer = await env.browser()
+        await viewer.wait_for(line)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await probe(env)
+
+    assert refused.value.reason == "unsafe_line"
+    assert fake.received == fake.submitted == [] and fake.typed == pending
+    report = env.reports[0][1]
+    assert (report["via"], report["presses"]) == ("shared" if shared else "headless", 0)
 
 
 @pytest.mark.asyncio

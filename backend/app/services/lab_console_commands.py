@@ -632,9 +632,9 @@ def _redact(profile: console_profiles.ConsoleProfile | None, text: str) -> str:
 _HOST_TOKEN = r"[\w.-]+"
 _PROMPT_HOST_PATTERNS = tuple(re.compile(rf"{pattern}[ \t]*") for pattern in (
     rf"(?P<host>{_HOST_TOKEN})(?:\(config[^)]*\))?[ \t]*[>#]",
-    rf"(?:{_HOST_TOKEN}:)?{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?:\([^)]*\)|:[^\n>#$]*)?[>#$]",
+    rf"(?:{_HOST_TOKEN}:)?{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?:\([^)]*\)|:[^\n>#$]*|[ \t]+\[[^\]\n]*\])?[>#$]",
     rf"RP/(?:{_HOST_TOKEN}/)*CPU\d+:(?P<host>{_HOST_TOKEN})(?:\(config[^)]*\))?#",
-    rf"\[{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?:[ \t][^\]]*)?\][ \t]*[>#$]",
+    rf"\[{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?:[ \t:][^\]]*)?\][ \t]*[>#$]",
     rf"(?P<host>{_HOST_TOKEN}):[^\n>#$]*[#$]",
 ))
 _HOST_LIKE_TOKEN = re.compile(_HOST_TOKEN)
