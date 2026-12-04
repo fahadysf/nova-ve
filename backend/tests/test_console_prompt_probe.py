@@ -4,7 +4,9 @@
 """Prompt probes on the real relay with simulated IOS and VyOS consoles."""
 
 import asyncio
+import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -147,14 +149,32 @@ async def test_probe_stops_when_enter_echoes_a_newline_without_a_redraw(make_env
 ASYNC_LOG = "*Dec  3 10:00:00.001: %LINK-3-UPDOWN"
 
 
+def test_probe_prompt_prefix_scan_is_bounded_on_an_unclosed_bracket():
+    line = "[a@b" + " " * 506 + "#"
+    session = SimpleNamespace(console_tail=line)
+    started = time.process_time()
+    for _ in range(4):
+        assert lcc._require_probe_idle(session, lcc._PROMPT_HOST_PATTERNS, ()) == line
+    assert time.process_time() - started < 0.2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shared", [True, False])
-@pytest.mark.parametrize(("screen", "pending"), [
-    ("", "unfinished-command"), ("\r\n", "unfinished-command"), (f"\r\n{ASYNC_LOG}\r\n", "unfinished-command"),
-    ("Router#clear ip bgp *", "clear ip bgp *"), (f"\r\n{ASYNC_LOG}\r\nRouter#clear ip bgp *", "clear ip bgp *"),
-    ("Router#show output #", "show output #"), (f"Router#show output #\r\n{ASYNC_LOG}\r\n", "show output #"),
+@pytest.mark.parametrize(("screen", "pending", "reason"), [
+    ("", "unfinished-command", "console_not_idle"),
+    ("\r\n", "unfinished-command", "console_not_idle"),
+    (f"\r\n{ASYNC_LOG}\r\n", "unfinished-command", "console_not_idle"),
+    ("Router#clear ip bgp *", "clear ip bgp *", "console_not_idle"),
+    (f"\r\n{ASYNC_LOG}\r\nRouter#clear ip bgp *", "clear ip bgp *", "console_not_idle"),
+    ("Router#show output #", "show output #", "console_not_idle"),
+    (f"Router#show output #\r\n{ASYNC_LOG}\r\n", "show output #", "console_not_idle"),
+    ("/ # rm -rf /data #", "rm -rf /data #", "unsafe_line"),
+    ("bash-5.1$ make clean >", "make clean >", "unsafe_line"),
+    ("$ kill -9 1 #", "kill -9 1 #", "unsafe_line"),
+    ("%SYS-1-CPURISINGTHRESHOLD: Utilization(Total/Intr): 92%/1%\r\n", "clear ip bgp *", "console_not_idle"),
+    ("kernel: an asynchronous message [123.456]\r\n", "reboot", "console_not_idle"),
 ])
-async def test_probe_does_not_submit_input_left_by_an_earlier_viewer(make_env, shared, screen, pending):
+async def test_probe_does_not_submit_input_left_by_an_earlier_viewer(make_env, shared, screen, pending, reason):
     fake = PromptReplies(screen)
     fake.typed = pending
     env = await make_env(fake, template="unknown")
@@ -167,8 +187,9 @@ async def test_probe_does_not_submit_input_left_by_an_earlier_viewer(make_env, s
     with pytest.raises(lcc.ConsoleCommandError) as refused:
         await probe(env)
 
-    assert refused.value.reason == "console_not_idle"
-    assert "visible idle prompt" in refused.value.message and "with the console open" in refused.value.message
+    assert refused.value.reason == reason
+    if reason == "console_not_idle":
+        assert "visible idle prompt" in refused.value.message and "with the console open" in refused.value.message
     assert fake.received == fake.submitted == [] and fake.typed == pending
     assert env.reports[0][1]["presses"] == 0
     if shared:
@@ -178,12 +199,31 @@ async def test_probe_does_not_submit_input_left_by_an_earlier_viewer(make_env, s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
 @pytest.mark.parametrize("line", [
     "FGVM01 # ", "[admin@MikroTik] > ", "localhost:~# ", "admin@PA-VM(active)> ",
-    "RP/0/RP0/CPU0:xr1(config)#", "lab-host (system)%", "R1#",
+    "RP/0/RP0/CPU0:xr1(config)#", "lab-host (system)%", "<HUAWEI>", "admin@login:~$ ", "R1#",
 ])
-async def test_shared_probe_accepts_idle_prompt_redrawn_after_browser_input(make_env, line):
+async def test_probe_accepts_a_visible_idle_prompt(make_env, shared, line):
     fake = PromptReplies(line, line, line, line)
+    env = await make_env(fake, template="unknown")
+    if shared:
+        session, viewer = await env.browser()
+        await viewer.wait_for(line)
+        await viewer.type("\r")
+        assert await until(lambda: session.console_tail.endswith(f"\r\n{line}"))
+        assert session.console_input_position is not None
+
+    result = await probe(env)
+
+    assert result["observed_line"] == line and result["presses"] == 2
+    assert fake.received == ["\r"] * (3 if shared else 2)
+
+
+@pytest.mark.asyncio
+async def test_probe_reports_an_unrecognized_prompt_redrawn_after_browser_input(make_env):
+    line = "❯ "
+    fake = PromptReplies(line, line)
     env = await make_env(fake, template="unknown")
     session, viewer = await env.browser()
     await viewer.wait_for(line)
@@ -191,10 +231,112 @@ async def test_shared_probe_accepts_idle_prompt_redrawn_after_browser_input(make
     assert await until(lambda: session.console_tail.endswith(f"\r\n{line}"))
     assert session.console_input_position is not None
 
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await probe(env)
+
+    assert refused.value.reason == "console_not_idle"
+    assert fake.received == ["\r"] and fake.submitted == [""]
+    assert env.reports[0][1]["presses"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+@pytest.mark.parametrize("line", [
+    "Overwrite existing file? [y]", "Save changes? [yes]", "Continue? [Y]", "Reload? [confirm]",
+])
+async def test_probe_refuses_bracketed_defaults_on_ios(make_env, shared, line):
+    fake = PromptReplies(line)
+    env = await make_env(fake)
+    if shared:
+        session, viewer = await env.browser()
+        await viewer.wait_for(line)
+        assert session.console_input_position is None
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await probe(env)
+
+    assert refused.value.reason == "unsafe_line"
+    assert fake.received == fake.submitted == []
+    assert env.reports[0][1]["presses"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+async def test_probe_recognizes_a_known_prompt_before_trailing_noise(make_env, shared):
+    fake = PromptReplies(f"Router#\r\n{ASYNC_LOG}\r\n", "Router#", "Router#")
+    env = await make_env(fake)
+    if shared:
+        _, viewer = await env.browser()
+        await viewer.wait_for(fake.initial)
+
     result = await probe(env)
 
-    assert result["observed_line"] == line and result["presses"] == 2
-    assert fake.received == ["\r"] * 3
+    assert result["observed_line"] == "Router#" and result["presses"] == 2
+    assert fake.received == ["\r", "\r"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+async def test_probe_redisplays_a_silent_ios_console_once_before_enter(make_env, shared):
+    fake = PromptReplies("", "Router#", "Router#")
+    env = await make_env(fake)
+    if shared:
+        await env.browser()
+
+    result = await probe(env)
+
+    assert result["observed_line"] == "Router#" and result["presses"] == 2
+    assert fake.received == ["\x12", "\r", "\r"] and fake.submitted == ["", ""]
+    assert env.reports[0][1]["outcome"] == "success"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+async def test_probe_redisplays_but_does_not_submit_silent_ios_pending_input(make_env, shared):
+    fake = PromptReplies("")
+    fake.hostname = "R1"
+    fake.typed = "clear ip bgp *"
+    env = await make_env(fake)
+    if shared:
+        await env.browser()
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await probe(env)
+
+    assert refused.value.reason == "console_not_idle"
+    assert fake.received == ["\x12"] and fake.submitted == [] and fake.typed == "clear ip bgp *"
+    assert env.reports[0][1]["presses"] == 0
+
+
+@pytest.mark.asyncio
+async def test_probe_sends_only_one_redisplay_if_ios_stays_silent(make_env, monkeypatch):
+    monkeypatch.setattr(lcc, "PROBE_REPLY_TIMEOUT", 0.2)
+    fake = PromptReplies("")
+    fake.mode = "banner"  # This mode does not respond to Ctrl-R.
+    env = await make_env(fake)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await probe(env)
+
+    assert refused.value.reason == "console_not_idle"
+    assert fake.received == ["\x12"] and fake.submitted == []
+    assert env.reports[0][1]["presses"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+async def test_probe_sends_nothing_to_a_silent_vyos_console(make_env, shared):
+    fake = PromptReplies("")
+    env = await make_env(fake, template="vyos", node_type="qemu")
+    if shared:
+        await env.browser()
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await probe(env)
+
+    assert refused.value.reason == "console_not_idle"
+    assert fake.received == fake.submitted == []
+    assert env.reports[0][1]["profile"] == "vyos" and env.reports[0][1]["presses"] == 0
 
 
 @pytest.mark.asyncio

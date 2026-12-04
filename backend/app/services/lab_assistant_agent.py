@@ -779,7 +779,8 @@ def _local_specs() -> list[model.ToolSpec]:
             model.ToolSpec(
                 "probe_console_prompt",
                 "Probe the idle prompt of a running node in the open lab. Takes the console briefly and presses Enter "
-                "up to three times. Returns the observed prompt and suggested regex, with redacted console lines. "
+                "up to three times. On silent Cisco IOS consoles, first sends Ctrl-R once to redraw the current line. "
+                "Returns the observed prompt and suggested regex, with redacted console lines. "
                 "Works without a console profile. Call before drafting a snippet for this device type. If the console "
                 "has no visible idle prompt, ask the user to open it and leave it at the idle prompt before retrying.",
                 {

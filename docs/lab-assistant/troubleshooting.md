@@ -31,7 +31,7 @@ The assistant panel, approval cards, console banner and API results show why a r
 | `console_in_use` | Another viewer or run is using this console. Wait for it to finish or close. |
 | `user_typing` or `user_busy` | Finish or clear the pending input and return the console to its idle prompt. |
 | `console_not_idle` | Open the node's console, bring it to a visible idle prompt, and retry with the console open. |
-| `unsafe_line` | The prompt probe stopped at a question, pager, or sign-in prompt. Handle it in the console, then retry from the idle prompt. |
+| `unsafe_line` | The prompt probe saw a question, pager, sign-in prompt, or possible pending input. Handle it in the console, then retry from the idle prompt. |
 | `run_in_progress` | Wait for your other console command run to finish. |
 | `login_required` or `login_failed` | Save or check the node's console sign-in. A rejected sign-in stops the run before it types anything further. |
 | `privilege_required` | Enter privileged mode in your open console or close it and check the saved **Enable secret** for a hidden session. |
