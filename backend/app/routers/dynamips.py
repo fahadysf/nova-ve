@@ -93,7 +93,7 @@ async def calibrate(
 
     Boots a throwaway Dynamips VM against the image, waits ~90s for
     IOS to settle, harvests candidates via the hypervisor's
-    ``vm extract_idle_pc`` command, caches the first candidate under
+    ``vm get_idle_pc_prop`` command, caches the first candidate under
     the image's SHA-256, and returns the chosen value plus the full
     candidate list.
 

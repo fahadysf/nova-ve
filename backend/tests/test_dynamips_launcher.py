@@ -525,6 +525,32 @@ def test_purge_vm_uses_clean_delete_for_calibration() -> None:
     assert "vm clean_delete calibrate_x" in client.commands
 
 
+def test_extract_idle_pc_candidates_triggers_discovery() -> None:
+    """#662: ``vm show_idle_pc_prop`` only reads the proposal list, which
+    nothing populates; the hypervisor's discovery routine (~10 s of PC
+    sampling) runs only for ``vm get_idle_pc_prop``. Calibration must use
+    the latter or it always comes back empty.
+    """
+
+    class _IdlePcClient(_RecordingClient):
+        def request(self, command: str):  # noqa: ANN202
+            self.commands.append(command)
+
+            class _R:
+                ok = True
+                lines = ["0x60c09aa0 [51]", "0x614afe24 [66]", "OK"]
+
+            return _R()
+
+    client = _IdlePcClient()
+    candidates = DynamipsLauncher._extract_idle_pc_candidates(
+        client,  # type: ignore[arg-type]
+        "calibrate_x",
+    )
+    assert client.commands == ["vm get_idle_pc_prop calibrate_x 0"]
+    assert candidates == ["0x60c09aa0", "0x614afe24"]
+
+
 # ---- Slot inventory + interface→slot/port mapping tests ------------------
 
 
