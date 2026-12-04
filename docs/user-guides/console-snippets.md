@@ -2,7 +2,7 @@
 
 A **console snippet** runs a reviewed set of commands on a running node's built-in text console and saves the output of chosen steps as text files — for example the running configuration — without recording the whole session and without any agent inside the node.
 
-A snippet only ever runs on **your own open console**: it takes over that console's input until it finishes, and it never opens a connection of its own.
+In the lab, a snippet uses **your own open console** and reserves its input until the run finishes. See the [Console snippets reference](../reference/snippets/index.md) for YAML fields, complete examples, capture behavior, and API routes.
 
 ## What a run needs
 
@@ -32,7 +32,7 @@ Administrators can use **New snippet** or **Edit** here to open the YAML editor 
 
 While the run is going:
 
-- It alone talks to the console. Keystrokes you type are ignored — they are not queued, so nothing replays afterwards. If the same node console is open in another window, that window's keystrokes are held off too, and it cannot start a run of its own.
+- The runner reserves input on the built-in console. Keystrokes typed there or in another built-in window for the same console are dropped, and that window cannot start a competing run. Direct external-console clients can still compete for the device console.
 - Nothing is sent on trust. Before every command — after a wait, before a restore — the run checks again that the console sits quietly at the expected prompt; if the device has moved on by itself (a mode change, a pager, a login prompt), the run stops without sending.
 - A `wait` step lasts its whole duration even if the console prints meanwhile; only cancelling, losing the console or the run's time limit end it early.
 - The panel shows which step is running and lets you **cancel**. Closing the panel does not cancel; the toolbar button shows the run and reopens it.
@@ -82,7 +82,7 @@ A failure is always explicit, and only a fully captured response is ever saved.
 | Cancelled | You cancelled it. |
 | Interrupted | The backend restarted while it was running. |
 
-After a successful run the snippet restores the session settings it changed (the shipped profile sets `terminal length` back to 24). After a failure nothing more is sent, so the run reports any setting it could not restore.
+After the main steps succeed, the runner attempts the definition’s restore commands. The run panel lists settings it could not restore. See [Restores and cancellation](../reference/snippets/execution.md#restores-and-cancellation).
 
 ## Run history
 
@@ -114,67 +114,15 @@ The record is written before every command leaves and again once it is confirmed
 
 Administrators manage definitions under **Library → Snippets**. Shipped definitions are read-only; you can view and export them, and create your own. Custom definitions can be created, edited, imported from and exported to YAML, and deleted. A definition that fails validation stays unavailable — the page says why — and never affects other definitions.
 
-A definition is one YAML document:
+<a id="rules"></a>
 
-```yaml
-version: 1
-id: ios-interface-config      # stable definition ID
-name: Interface configuration
-console: primary              # primary | second
-images: [csr1000v*]           # optional: only these images
-variables:                    # optional: typed values for the command text
-  interface:
-    type: string              # integer | float | string
-    default: GigabitEthernet1
-prompt: '(?m)^[A-Za-z0-9_.-]+#[ \t]*$'    # the prompt every step must end at
-modes:                        # other prompts the snippet recognizes
-  exec: '(?m)^[A-Za-z0-9_.-]+>[ \t]*$'
-  config: '(?m)^[A-Za-z0-9_.-]+\(config(-[A-Za-z0-9_-]+)?\)#?[ \t]*$'
-  login: '(?im)^[ \t]*(username|user name|password|login)[^\n]*:[ \t]*$'
-errors:
-  - '(?m)^[ \t]*% .*$'        # a line matching this fails the step
-pager: '(?im)^[ \t]*--more.*$'
-require_echo: false           # optional, defaults to false
-limits:
-  step_timeout: 60            # seconds per step
-  run_timeout: 180            # seconds for the whole run
-  max_output_bytes: 2097152   # per step
-  settle_seconds: 0.5         # silence that confirms a prompt
-steps:
-  - command: end              # only run from configuration mode
-    when_mode: config
-  - command: terminal length 0
-  - command: show running-config interface {{interface}}
-    capture: interface-config # save this response as interface-config.txt
-    ends_with: '^end$'        # …only if it ends with this line
-restore:                      # run after a successful run
-  - command: terminal length 24
-    label: terminal length
-```
+Start with a complete [example definition](../reference/snippets/examples.md), then use the [YAML reference](../reference/snippets/definition.md) to adjust the image filters, console role, prompt, variables, and captures for your device. Review the rendered commands in the lab before running the snippet.
 
-### Rules
+<a id="verified-profile"></a>
 
-- **Patterns match one whole console line.** Keep them simple: a pattern may not nest one repetition inside another (`(a+)+`) or repeat the same atom twice in a row (`a*a*`), because they run on the server's event loop. Write them in single quotes so `\t` stays a regex escape.
-- **Variables are substituted into command text only** — never into patterns, labels or file names — in a single literal pass. An `integer` or `float` must be a number (not `true`/`false`) within `min` and `max`. A `string` is one word of letters, digits and `. _ : / -` (up to 64 characters), optionally narrowed by `min_length`, `max_length` and `pattern`. An unknown variable, a missing required one, or a value outside its limits refuses the run before anything is sent.
-- **Steps are declarative:** `command` lines or a bounded `wait`. A command is one printable line with no line breaks. `capture` names the response to save; `ends_with` is its required last line. `when_mode` runs a step only when the console is at that mode.
-- **Captures use the returning prompt.** The runner collects output after sending the command and strips a recognizable command echo at the start of the response. By default, a capture requires actual output even when the console provides no recognizable echo. The prompt must stay quiet for the settle window, and a prompt redraw by itself provides no output to save. Use `require_echo: true` at the definition root if every capture in this snippet needs an echo to delimit its response. Internal console automation keeps its strict echo checks.
-- **Every step must end at `prompt`.** Use a `when_mode` step such as `end` to leave another mode first.
-- **Limits are bounded:** a step waits at most 300 seconds, a run at most 900, a step's output at most 4 MiB.
+For the shipped Cisco CSR 1000V recipes, see the [IOS-XE example and built-in notes](../reference/snippets/examples.md#ios-xe-capture-one-interfaces-configuration).
 
-!!! warning "Treat definitions and captures as configuration data"
-    Never put a console, enable or login password in a definition — a run never needs one, because it only starts from a prompt you already reached. Captured output is whatever the device prints, which for a configuration includes secrets, so it is stored with owner-only file permissions and is visible only to the run's actor, the lab owner and administrators.
-
-## Verified profile
-
-The shipped **Running configuration** snippet was verified on a Cisco CSR 1000V (IOS-XE) image: from the privileged EXEC prompt, `terminal length 0` followed by `show running-config` returns the configuration ending with the `end` line, and then the prompt.
-
-Image requirements for that profile:
-
-- the console is at the privileged EXEC prompt when the run starts;
-- `terminal length 0` disables paging for the session;
-- `show running-config` ends with a line that is exactly `end`.
-
-The shipped definitions match `csr1000v*` images. Other IOS-family images (IOSv, IOSvL2, IOL) show these definitions under **Other snippets**. To adapt a definition, export it, adjust `images` and any device-specific prompt, error and pager patterns, then import it as a custom definition. **Interface configuration** shows a typed variable in use: it expects `show running-config interface <name>` to end with `end` in the same way.
+For prompt and output problems, see [Execution and capture](../reference/snippets/execution.md). Treat definitions, run history, and capture files as configuration data that can contain secrets.
 
 ## What is logged
 

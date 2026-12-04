@@ -126,7 +126,7 @@ Project-specific terms, in alphabetical order.
 :   The 0-based ordinal slot position on a network pill. Slot 0 is the lexicographically-first attached link; slot N (where N is the link count) is the always-open free slot.
 
 **Snippet**
-:   A reviewed command sequence run against a node's built-in console, with chosen outputs saved as captures. See [Console snippets](../user-guides/console-snippets.md).
+:   A reviewed command sequence run against a node's built-in console, with chosen outputs saved as captures. See the [Console snippets reference](snippets/index.md).
 
 **Template**
 :   A YAML file that pre-fills the parameters of a new node: built in under `backend/templates/<type>/`, or imported, edited and hand-authored under `/var/lib/nova-ve/templates/<type>/` (legacy JSON files are still read).

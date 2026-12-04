@@ -205,6 +205,8 @@ For synchronous lifecycle, move, instructions and wiring, send the expected iden
 
 ## Headless console and configuration
 
+For operator-driven runs and the YAML definition format, see the [Console snippets reference](snippets/index.md).
+
 Use a `console:config` token. On a locally hosted Telnet node with console snippets enabled, call `get_headless_console` to check support and see the snippets that match its image. `export_running_config` uses the packaged running-config snippet when it matches the image. `run_readonly_snippet` takes an allowed snippet ID, its revision and validated variables. Use the run ID with `get_console_run` to check progress or `cancel_console_run` to stop a pending run. Use the run ID and capture name to read an output artifact when available. Inline configuration and capture text returned by `export_running_config`, `run_readonly_snippet` and startup-configuration tools can contain unredacted secrets.
 
 A configuration change requires `request_console_config`, followed by signed-in approval in **Account → Profile → MCP tab → Console configuration approvals**. The reviewer sees the lab, node, exact snippet effects, and expiry. Use `apply_console_config` with the approval ID after the reviewer approves it. Changes to the lab, node, or snippet invalidate the approval. Operations send only image-matched snippets over a locally owned relay.

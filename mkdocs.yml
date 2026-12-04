@@ -119,6 +119,12 @@ nav:
   - Reference:
       - reference/index.md
       - Full-lab build API: reference/lab-build-api.md
+      - Console snippets:
+          - reference/snippets/index.md
+          - YAML definition: reference/snippets/definition.md
+          - Examples: reference/snippets/examples.md
+          - Execution and capture: reference/snippets/execution.md
+          - HTTP API: reference/snippets/api.md
       - CLI — import-eveng-templates: reference/cli-import-eveng.md
       - Filesystem layout: reference/filesystem.md
       - Glossary: reference/glossary.md
