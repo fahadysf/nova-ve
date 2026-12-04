@@ -1026,7 +1026,7 @@ async def _drop(*args, **kwargs):
 # The assistant loop
 # ---------------------------------------------------------------------------
 
-CONSOLE_TOOLS = ["run_console_command", "run_console_commands", "read_console", "get_console_profile"]
+CONSOLE_TOOLS = ["run_console_command", "run_console_commands", "read_console", "get_console_profile", "probe_console_prompt"]
 
 
 @pytest.fixture
@@ -1072,18 +1072,24 @@ async def test_the_prompt_tells_the_model_what_the_console_allows(client, make_s
     on = service.script.calls[1]["messages"][0]["content"]
     assert "Console access:" in on and "get_console_profile first" in on
     assert "run_console_commands batch" in on and "never invent it" in on
+    assert "call probe_console_prompt on a running node" in on and "pass that node_id to draft_snippet" in on
     assert "Never try to change configuration" in on and "not available to you" not in on
 
 
 @pytest.mark.asyncio
 async def test_a_console_call_with_the_setting_off_is_refused_before_it_runs(client, make_service, service):
     fake = service
-    turn_service = make_service(use(call("run_console_command", lab=LAB, node_id=1, command="show vrrp")), say("no console"))
+    turn_service = make_service(
+        use(call("run_console_command", lab=LAB, node_id=1, command="show vrrp"), call("probe_console_prompt", node_id=1)),
+        say("no console"),
+    )
 
     turn, _ = await run_turn(client, turn_service)
 
-    assert turn["steps"][0]["status"] == "refused"
-    assert payload(tool_messages(turn_service.script.calls[1])[0])["error"]["reason"] == "not_in_mode"
+    assert [step["status"] for step in turn["steps"]] == ["refused", "refused"]
+    assert [payload(message)["error"]["reason"] for message in tool_messages(turn_service.script.calls[1])] == [
+        "not_in_mode", "not_in_mode",
+    ]
     assert fake.runs == []
 
 
