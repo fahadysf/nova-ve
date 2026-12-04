@@ -1397,9 +1397,12 @@ install_dynamips() {
       https://github.com/GNS3/dynamips.git "${src}"
   elif [[ "$(git -C "${src}" describe --tags --exact-match 2>/dev/null)" != "v${desired_version}" ]]; then
     # Existing checkout is pinned to an older tag; move it to the desired one
-    # or the rebuild below would reinstall the old version.
-    run git -C "${src}" fetch --depth=1 origin "refs/tags/v${desired_version}"
-    run git -C "${src}" checkout --force FETCH_HEAD
+    # or the rebuild below would reinstall the old version. Store the tag
+    # locally (plain FETCH_HEAD fetches don't) so the describe check above
+    # passes on the next run.
+    run git -C "${src}" fetch --depth=1 origin \
+      "refs/tags/v${desired_version}:refs/tags/v${desired_version}"
+    run git -C "${src}" checkout --force "refs/tags/v${desired_version}"
   fi
   run bash -c "cd '${src}' && mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_NVRAM_EXPORT=ON >/dev/null && make -j\$(nproc) >/dev/null"
   run install -m 0755 "${src}/build/stable/dynamips" "${target}"
