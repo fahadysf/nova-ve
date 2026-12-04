@@ -654,7 +654,7 @@ class DynamipsLauncher:
         retry_wait_s: float = 20.0,
     ) -> dict[str, Any]:
         """Boot a throwaway VM against ``image_path``, harvest idle-PC
-        candidates via the hypervisor's ``vm extract_idle_pc`` command,
+        candidates via the hypervisor's ``vm get_idle_pc_prop`` command,
         cache the first candidate keyed by image SHA-256, and return
         a result record.
 
@@ -754,14 +754,17 @@ class DynamipsLauncher:
     def _extract_idle_pc_candidates(
         client: HypervisorClient, vm_name: str
     ) -> list[str]:
-        """Ask dynamips for idle-PC candidates on CPU 0 of ``vm_name``.
+        """Run idle-PC discovery on CPU 0 of ``vm_name`` and return the
+        candidate PCs.
 
-        Stock dynamips 0.2.14 has no ``vm extract_idle_pc`` command
-        (that's a GNS3-fork addition). The shipping idle-PC discovery
-        path is ``vm show_idle_pc_prop <vm> <cpu_id>`` which prints
-        candidate PCs as 101-data lines like ``0x60c09320 [12]``.
+        ``vm get_idle_pc_prop <vm> <cpu_id>`` runs the hypervisor's
+        discovery routine (~10 s of PC sampling, well inside the read
+        timeout) and prints each candidate as a 101-data line like
+        ``0x60c09320 [12]``. ``vm show_idle_pc_prop`` has identical
+        output but only reads the proposal list, which nothing else
+        populates — it never yields candidates on its own (#662).
         """
-        reply = client.request(f"vm show_idle_pc_prop {vm_name} 0")
+        reply = client.request(f"vm get_idle_pc_prop {vm_name} 0")
         candidates: list[str] = []
         for line in reply.lines:
             text = line.strip()
