@@ -21,6 +21,8 @@ client — the position guacd holds for a browser — then hands the relay to th
 engine exactly as the snippets router does for a browser. The attachment never
 writes keystrokes itself except at most one fixed *wake* keystroke before the
 first prompt is verified (``_arm``), and it is always closed when the run ends.
+Prompt probes use the same relay and exclusive input ownership without a
+snippet definition, plan or wake keystroke.
 
 Safety rules, in order:
 
@@ -58,7 +60,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping, TypeVar
 
 import telnetlib3
 
@@ -420,21 +422,15 @@ def lab_revision(data: Mapping[str, Any]) -> int:
 
 
 @dataclass
-class AttachedConsole:
-    """A headless attachment: the relay, the loopback client on it and the
-    plan that is about to run. Closed exactly once, by :meth:`aclose`."""
+class _ConsoleAttachment:
+    """The relay and its loopback client, closed exactly once by :meth:`aclose`."""
 
     service: "LabConsoleAutomationService"
     target: _Target
-    definition: SnippetDefinition
-    kind: str
-    plan: RenderedPlan
-    revision: object
     session: RecordingSession
-    generation: str
+    generation: str = ""
     writer: Any = None
     drain: asyncio.Task | None = None
-    wake: str | None = None
     bytes_seen: int = 0
     closed: bool = False
     owner: object | None = None
@@ -449,21 +445,22 @@ class AttachedConsole:
             self.owner = None
         if self.drain is not None:
             self.drain.cancel()
-        if self.writer is not None:
-            try:
-                self.writer.close()
-            except Exception:  # noqa: BLE001 — closing must never fail the cleanup
-                pass
-            # Let the relay end the way it does for a browser that disconnects:
-            # its pumps see the client leave and it closes the session itself.
-            with suppress(TimeoutError):
-                await asyncio.wait_for(self._await_closed(), CLOSE_TIMEOUT)
         try:
-            await asyncio.wait_for(self.session.close(), CLOSE_TIMEOUT)
-        except Exception:  # noqa: BLE001 — reported, never raised: cleanup runs in a finally
-            _logger.warning("headless console %s: the relay did not close cleanly", self.session.session_id, exc_info=True)
+            if self.writer is not None:
+                try:
+                    self.writer.close()
+                except Exception:  # noqa: BLE001 — closing must never fail the cleanup
+                    pass
+                # Let the relay end as it does for a browser that disconnects.
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._await_closed(), CLOSE_TIMEOUT)
         finally:
-            self.service._active.pop(self.session.session_id, None)
+            try:
+                await asyncio.wait_for(self.session.close(), CLOSE_TIMEOUT)
+            except Exception:  # noqa: BLE001 — reported, never raised: cleanup runs in a finally
+                _logger.warning("headless console %s: the relay did not close cleanly", self.session.session_id, exc_info=True)
+            finally:
+                self.service._active.pop(self.session.session_id, None)
 
     async def _await_closed(self) -> None:
         while self.session.status()["console_active"]:
@@ -471,10 +468,24 @@ class AttachedConsole:
         await asyncio.sleep(2 * POLL)
 
 
+@dataclass(kw_only=True)
+class AttachedConsole(_ConsoleAttachment):
+    """A headless relay prepared for a rendered snippet plan."""
+
+    definition: SnippetDefinition
+    kind: str
+    plan: RenderedPlan
+    revision: object
+    wake: str | None = None
+
+
+_Attachment = TypeVar("_Attachment", bound=_ConsoleAttachment)
+
+
 @dataclass
 class _Active:
     username: str
-    attached: AttachedConsole
+    attached: _ConsoleAttachment
     run_id: str | None = None
     task: asyncio.Task | None = None
 
@@ -645,7 +656,7 @@ class LabConsoleAutomationService:
 
     def _target(
         self, lab_file: Path, lab_id: str, lab_data: Mapping[str, Any], node_id: int, console: str, username: str,
-        *, require_running: bool = True,
+        *, require_running: bool = True, require_snippet: bool = True,
     ) -> _Target:
         """Resolve the node and its loopback console endpoint, or refuse.
 
@@ -653,7 +664,8 @@ class LabConsoleAutomationService:
         order the module docstring lists, so an attachment and an approval
         request refuse for the same reasons. Without ``require_running`` the
         runtime is not asked: an approval can be requested for a node that is
-        started later, and the attach re-checks everything.
+        started later, and the attach re-checks everything. A probe skips
+        snippet discovery with ``require_snippet=False``.
         """
         if not get_settings().CONSOLE_SNIPPETS_ENABLED:
             raise HeadlessRefusal("feature_disabled")
@@ -665,7 +677,8 @@ class LabConsoleAutomationService:
         runtime_lab_id = str(lab_data.get("id") or lab_id)
         # Before anything asks for a console: a node another host owns is
         # never reached from here, and its console would be asked of the cluster.
-        if NodeRuntimeService().remote_placement(runtime_lab_id, node_id) is not None:
+        runtime = NodeRuntimeService()
+        if runtime.remote_placement(runtime_lab_id, node_id) is not None:
             raise HeadlessRefusal("node_not_local")
         lab_name = str((lab_data.get("meta") or {}).get("name") or lab_file.stem)
         common: dict[str, Any] = dict(
@@ -678,14 +691,22 @@ class LabConsoleAutomationService:
             if console == "second" and not node.get("second_console"):
                 raise HeadlessRefusal("console_unavailable")
             return _Target(host=RELAY_LISTEN_HOST, port=0, **common)
-        summary = runner.eligible(
-            lab_file=lab_file, lab_id=lab_id, lab_data=lab_data, node_id=node_id, console=console,
-            username=username, recorder=self._recorder(), library=runner.definitions(),
-        )
-        if summary["reason"] is not None:
-            # For a named snippet, an empty console list means ineligible.
-            raise HeadlessRefusal("snippet_ineligible" if summary["reason"] == "no_snippets" else summary["reason"])
+        if require_snippet:
+            summary = runner.eligible(
+                lab_file=lab_file, lab_id=lab_id, lab_data=lab_data, node_id=node_id, console=console,
+                username=username, recorder=self._recorder(), library=runner.definitions(),
+            )
+            if summary["reason"] is not None:
+                # For a named snippet, an empty console list means ineligible.
+                raise HeadlessRefusal("snippet_ineligible" if summary["reason"] == "no_snippets" else summary["reason"])
+        elif not runtime.is_node_running(runtime_lab_id, node_id):
+            raise HeadlessRefusal("node_stopped")
         info = runner._console_info(lab_data, node_id, console) or {}
+        if not require_snippet:
+            if not info:
+                raise HeadlessRefusal("console_unavailable")
+            if info["console"] != "telnet":
+                raise HeadlessRefusal("console_not_telnet")
         host, port = str(info.get("host") or ""), int(info.get("port") or 0)
         if host not in LOOPBACK_HOSTS or not 0 < port < 65536:
             raise HeadlessRefusal("console_not_local")
@@ -754,31 +775,45 @@ class LabConsoleAutomationService:
         closed again; nothing stays open. ``builtin_only`` restricts the run
         to a shipped definition (the export operation).
         """
-        recorder = self._recorder()
         target = self._target(lab_file, lab_id, lab_data, node_id, console, username)
         definition, kind, plan = self._plan(target, snippet_id, revision, variables, kinds, builtin_only=builtin_only)
+
+        def make_attachment(session: RecordingSession) -> AttachedConsole:
+            return AttachedConsole(
+                service=self, target=target, session=session, definition=definition, kind=kind, plan=plan, revision=revision,
+            )
+
+        return await self._attach_relay(target, make_attachment, prepare=self._arm)
+
+    async def attach_for_probe(self, target: _Target) -> _ConsoleAttachment:
+        """Lease the target relay without arming it or sending any keystrokes."""
+        return await self._attach_relay(target, lambda session: _ConsoleAttachment(self, target, session))
+
+    async def _attach_relay(
+        self, target: _Target, make_attachment: Callable[[RecordingSession], _Attachment], *,
+        prepare: Callable[[_Attachment], Awaitable[None]] | None = None,
+    ) -> _Attachment:
+        """Reserve the endpoint until the session is registered, then connect and take input."""
+        recorder = self._recorder()
         endpoint = (target.host, target.port)
         if (endpoint in self._pending
                 or any((active.attached.target.host, active.attached.target.port) == endpoint
                        for active in self._active.values())
                 or recorder.endpoint_attached(*endpoint) is not None):
             raise HeadlessRefusal("console_busy", _MESSAGES["console_busy_browser"])
-        self._check_active(username)
-        self._pending[endpoint] = username
+        self._check_active(target.username)
+        self._pending[endpoint] = target.username
         try:
             session = await recorder.start_session(
-                lab_id=lab_id, lab_file=lab_file, lab_name=target.lab_name, node_id=node_id,
-                node_name=str(target.node.get("name") or f"node-{node_id}"), target_host=target.host,
-                target_port=target.port, username=username, mode=console, listen_host=RELAY_LISTEN_HOST,
+                lab_id=target.lab_id, lab_file=target.lab_file, lab_name=target.lab_name, node_id=target.node_id,
+                node_name=str(target.node.get("name") or f"node-{target.node_id}"), target_host=target.host,
+                target_port=target.port, username=target.username, mode=target.console, listen_host=RELAY_LISTEN_HOST,
                 attachment=secrets.token_hex(16), headless=True,
             )
             if session is None:
                 raise HeadlessRefusal("console_unavailable", "The console relay is not available on this instance.")
-            attached = AttachedConsole(
-                service=self, target=target, definition=definition, kind=kind, plan=plan, revision=revision,
-                session=session, generation="",
-            )
-            self._active[session.session_id] = _Active(username=username, attached=attached)
+            attached = make_attachment(session)
+            self._active[session.session_id] = _Active(username=target.username, attached=attached)
         finally:
             self._pending.pop(endpoint, None)
         try:
@@ -796,8 +831,9 @@ class LabConsoleAutomationService:
             if recorder.endpoint_attached(*endpoint, exclude=session) is not None or not session.acquire_console(owner):
                 raise HeadlessRefusal("console_busy", _MESSAGES["console_busy_browser"])
             attached.owner = owner
-            await self._arm(attached)
-            generation = NodeRuntimeService().runtime_generation(target.runtime_lab_id, node_id)
+            if prepare is not None:
+                await prepare(attached)
+            generation = NodeRuntimeService().runtime_generation(target.runtime_lab_id, target.node_id)
             if generation is None:
                 raise HeadlessRefusal("node_stopped")
             attached.generation = generation
@@ -806,7 +842,7 @@ class LabConsoleAutomationService:
             raise
         return attached
 
-    async def _drain(self, reader: Any, attached: AttachedConsole) -> None:
+    async def _drain(self, reader: Any, attached: _ConsoleAttachment) -> None:
         """Read the relay's output so it never blocks on an unread client.
 
         Nothing is kept: the run's own stream observes the same output. Only
@@ -836,7 +872,7 @@ class LabConsoleAutomationService:
             await asyncio.sleep(min(POLL, max(deadline - loop.time(), 0.0)))
 
     @staticmethod
-    async def _await_ready(attached: AttachedConsole) -> None:
+    async def _await_ready(attached: _ConsoleAttachment) -> None:
         session = attached.session
         loop = asyncio.get_running_loop()
         deadline = loop.time() + ATTACH_TIMEOUT
@@ -938,7 +974,7 @@ class LabConsoleAutomationService:
         attached = active.attached
         run_id = active.run_id
         try:
-            if run_id is not None:
+            if run_id is not None and isinstance(attached, AttachedConsole):
                 runner = self._runner()
                 task = runner.run_task(lab_file=attached.target.lab_file, lab_id=attached.target.lab_id, run_id=run_id)
                 if task is not None:

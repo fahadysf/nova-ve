@@ -18,6 +18,8 @@ New labs, node removal, node wipes, actions that connect the lab to external net
 
 The assistant can read the tail of your own open console even on a node without a console profile. A supported profile is required to run commands. While the AI agent controls your console, keys you type are ignored. Use **Stop assistant** on the console banner to stop the run. See [Console access](../user-guides/lab-assistant.md#console-access) and [Console profiles](../reference/console-profiles.md).
 
+When drafting a console snippet for a device in the open lab, the assistant uses `probe_console_prompt` on a running node of that type if it has console access. The probe works with or without a console profile. It presses Enter up to three times to observe a repeated idle prompt and suggest a pattern that accepts other hostnames of the same form. The draft tool checks the pattern against the prompt observed in the same answer.
+
 Use **Tasks** for guided steps, hints and **Check my work**, which runs the author's read-only checks on the device. A practice fault gives you a real configuration problem to diagnose. You can reveal the change or request a restore to its checkpoint. See [Guided tasks](../user-guides/lab-assistant.md#guided-tasks).
 
 ## Quick start for administrators

@@ -242,9 +242,62 @@ async def test_draft_snippet_reports_errors_and_attaches_no_draft(client, who, l
     first = results[0]["untrusted_data"]
     assert first["valid"] is False and first["errors"] and first["definition"] is None
     assert results[1]["untrusted_data"]["valid"] is False
-    assert "too_large" in json.dumps(results[2]) and "Send exactly one argument" in json.dumps(results[3])
+    assert "too_large" in json.dumps(results[2]) and 'Send "yaml"' in results[3]["untrusted_message"]
     steps = [item for item in snapshot["steps"] if item["tool"] == "draft_snippet"]
     assert steps and all("draft" not in item for item in steps)
+
+
+async def test_draft_checks_only_its_nodes_prompt_from_this_turn(client, who, labs, console, make_service, monkeypatch):
+    seed(labs)
+    observed = "R1# "
+    suggestion = r"^[\w.-]+\#\s*$"
+    probe_calls = []
+    audits = []
+
+    async def probe(**kwargs):
+        probe_calls.append(kwargs)
+        await kwargs["audit"]("console.prompt_probe", {"node_id": 1, "via": "shared", "presses": 2,
+                                                      "outcome": "success", "profile": None})
+        return {"node_id": 1, "via": "shared", "presses": 2, "observed_line": observed,
+                "suggested": suggestion, "exact": r"^R1\#\s*$", "lines": [observed], "profile": None, "note": None}
+
+    async def record(action, **fields):
+        if action == "console.prompt_probe":
+            audits.append(fields)
+
+    monkeypatch.setattr(lcc, "get_console_command_service", lambda: SimpleNamespace(probe_prompt=probe))
+    monkeypatch.setattr(agent.audit_service, "record", record)
+    for mode in agent.MODES:
+        for enabled in (False, True):
+            assert ("probe_console_prompt" in {spec.name for spec in agent.tool_specs(mode, enabled)}) is enabled
+    assert "probe_console_prompt" not in agent.PLAN_TOOLS
+
+    draft = RUNNING.replace(r"(?m)^[A-Za-z0-9_.-]+#[ \t]*$", suggestion)
+    wrong = draft.replace(suggestion, "^R1#$")  # the trailing space is part of the observed line
+    service = make_service(
+        use(call("probe_console_prompt", node_id=1)),
+        use(call("draft_snippet", yaml=draft, node_id=1), call("draft_snippet", yaml=wrong, node_id=1),
+            call("draft_snippet", yaml=draft, node_id=2)),
+        say("Here is the draft."),
+        use(call("draft_snippet", yaml=draft, node_id=1)), say("Here is another draft."),
+    )
+    snapshot, _ = await turn(client, service, "Make a snippet", mode="observe")
+    probe_result, *draft_results = [payload(item)["untrusted_data"] for item in tool_messages(service.script.calls[2])]
+    assert probe_result["suggested"] == suggestion
+    assert [item["prompt_check"] for item in draft_results] == [
+        {"node_id": 1, "observed_line": observed, "matches": True},
+        {"node_id": 1, "observed_line": observed, "matches": False},
+        {"node_id": 2, "matches": None, "reason": "not_probed"},
+    ]
+    assert snapshot["steps"][0]["label"] == "Probe R1's console prompt"
+    assert len(probe_calls) == len(audits) == 1
+    assert probe_calls[0]["user"].username == "alice" and probe_calls[0]["lab_id"] == EXISTING_ID
+    assert audits[0]["actor"] == "alice" and audits[0]["target_id"] == 1
+    assert observed not in json.dumps(audits[0])
+
+    await turn(client, service, "Draft again", mode="observe", conversation_id=snapshot["conversation_id"])
+    next_result = payload(tool_messages(service.script.calls[-1])[-1])["untrusted_data"]
+    assert next_result["prompt_check"] == {"node_id": 1, "matches": None, "reason": "not_probed"}
 
 
 async def test_saving_a_drafted_snippet_needs_an_administrator(client, who, labs, console, store, make_service):

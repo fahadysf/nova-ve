@@ -150,7 +150,16 @@ from app.services.lab_console_automation import (
     node_identity,
 )
 from app.services.node_runtime_service import NodeRuntimeService
-from app.services.snippet_definitions import MAX_LINE_FOR_PATTERN, PROMPT_MODE, RenderedPlan, SnippetDefinition
+from app.services.snippet_definitions import (
+    MAX_LINE_FOR_PATTERN,
+    PATTERN_MAX,
+    PROMPT_MODE,
+    RenderedPlan,
+    SnippetDefinition,
+    SnippetDefinitionError,
+    _compile_pattern,
+    _matches_line,
+)
 from app.services.snippet_library import BUILTIN
 
 _logger = logging.getLogger("nova-ve.lab_console_commands")
@@ -173,6 +182,8 @@ PREPARE_STEP_TIMEOUT = 15.0  # longest wait for the device to answer one step
 PREPARE_TIMEOUT = 60.0      # the whole prepare phase
 SHARED_QUIET_WINDOW = 2.0   # how long a shared console may keep printing before it is refused
 SEND_TIMEOUT = 5.0
+PROBE_REPLY_TIMEOUT = 2.0  # no further key if a redraw has not begun by then
+MAX_PROBE_PRESSES = 3
 MAX_PREPARE_SENDS = 8
 MAX_WAKES = 4  # boot-banner RETURN, ^C, the redisplay key, and one RETURN after silence
 MAX_REDRAWS = 2  # redraws of an idle prompt that log lines printed after it hide
@@ -343,6 +354,7 @@ _MESSAGES = {
         "The console is waiting for an answer to a question ([confirm] or [yes/no]). Answer it in the console, "
         "then try again."
     ),
+    "unsafe_line": "The console may act on Enter. Return it to an idle prompt before probing.",
     "console_disconnected": "The console session closed while it was being prepared.",
     "console_unresponsive": "The console stopped accepting input.",
     "no_active_run": "No assistant run holds this console now. If the banner stays, reload the page and try again.",
@@ -615,6 +627,77 @@ def _redact(profile: console_profiles.ConsoleProfile | None, text: str) -> str:
     if profile is not None:
         text = console_profiles.redact_output(profile, text)
     return console_profiles.redact_generic(text)
+
+
+_HOST_TOKEN = r"[\w.-]+"
+_PROMPT_HOST_PATTERNS = tuple(re.compile(pattern) for pattern in (
+    rf"(?P<host>{_HOST_TOKEN})(?:\(config[^)]*\))?[>#]",
+    rf"{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?::.*)?[>#$]",
+    rf"RP/(?:{_HOST_TOKEN}/)*CPU\d+:(?P<host>{_HOST_TOKEN})#",
+    rf"\[{_HOST_TOKEN}@(?P<host>{_HOST_TOKEN})(?:[ \t]+[^\]]*)?\][#$]",
+))
+_HOST_LIKE_TOKEN = re.compile(_HOST_TOKEN)
+_UNSAFE_PROBE_LINE = re.compile(
+    r"\[confirm\]|\b(?:yes[ \t]*/[ \t]*no|y[ \t]*/[ \t]*n)\b|--[ \t]*more[ \t]*--"
+    r"|\b(?:password|passphrase|username|login)[ \t]*:"
+    r"|\b(?:password|passphrase|username|login)\b[^:]*:[ \t]*$|(?:\?|\]:|\?\])[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def derive_prompt_patterns(observed_line: str) -> tuple[str | None, str | None, str | None]:
+    """Return the exact pattern, hostname-generalized pattern and optional reason for a redacted idle line."""
+    if any(marker in observed_line for marker in (
+        console_profiles.REDACTED, console_profiles.REDACTED_KEY_BLOCK, console_profiles.WITHHELD_LINE,
+    )):
+        return None, None, "redacted"
+    line = observed_line.rstrip()
+    if not line:
+        return None, None, "no_prompt"
+
+    def verified(body: str) -> str | None:
+        pattern = rf"^{body}\s*$"
+        if len(pattern) <= PATTERN_MAX:
+            try:
+                if _matches_line(_compile_pattern(pattern, "prompt"), observed_line):
+                    return pattern
+            except SnippetDefinitionError:
+                pass
+        return None
+
+    exact = verified(re.escape(line))
+    span = next((match.span("host") for pattern in _PROMPT_HOST_PATTERNS if (match := pattern.fullmatch(line))), None)
+    if span is None and line[-1] in ">#$%]":
+        # Keep the terminator literal. Prefer the last token when lengths tie.
+        token = max(_HOST_LIKE_TOKEN.finditer(line[:-1]), key=lambda m: (len(m[0]), m.start()), default=None)
+        span = token.span() if token else None
+    if span is None:
+        return exact, None, "no_host"
+    start, end = span
+    suggested = verified(re.escape(line[:start]) + _HOST_TOKEN + re.escape(line[end:]))
+    return exact, suggested, None if exact and suggested else "pattern_invalid"
+
+
+def _probe_line_unsafe(line: str, pagers: Sequence[re.Pattern[str]]) -> bool:
+    return bool(_UNSAFE_PROBE_LINE.search(line) or any(pager.fullmatch(line) for pager in pagers))
+
+
+def _probe_screen_unsafe(text: str, pagers: Sequence[re.Pattern[str]]) -> bool:
+    """Blank lines and asynchronous logs can leave an earlier question on the screen."""
+    lines = text.split("\n")
+    current = lines[-1]
+    if _probe_line_unsafe(current, pagers):
+        return True
+    if current.strip() and not console_profiles.ASYNC_LOG_RE.match(current):
+        return False
+    last = next((line for line in reversed(lines[:-1]) if line.strip() and not console_profiles.ASYNC_LOG_RE.match(line)), "")
+    return _probe_line_unsafe(last, pagers)
+
+
+def _clean_recording_tail(tail: str) -> str:
+    """Drop a clipped first line, which may start inside a redaction keyword."""
+    text = clean_console_text(tail)
+    return text.partition("\n")[2] if len(tail) >= CONSOLE_TAIL_CHARS else text
 
 
 def _refusal(exc: SnippetStartError) -> ConsoleCommandError:
@@ -1835,10 +1918,10 @@ class _Prepare:
 class _Lease:
     """One ``console_lease`` announcement pair: active once, inactive once."""
 
-    def __init__(self, lab_file: Path, node_id: int, console: str) -> None:
+    def __init__(self, lab_file: Path, node_id: int, console: str, *, stoppable: bool = True) -> None:
         self.lab_file, self.node_id, self.console = lab_file, node_id, console
-        # The lease is announced during preparation, before there is an engine run id.
-        self.id = uuid4().hex
+        # Only runs advertise a Stop id. The short probe is cancelled with its caller.
+        self.id = uuid4().hex if stoppable else None
         self.active = False
 
     def take(self) -> None:
@@ -2646,7 +2729,194 @@ class ConsoleCommandService:
         except Exception:  # noqa: BLE001 — the audit hook must never fail the run
             _logger.exception("assistant console run %s: audit hook failed", run_id)
 
-    # -- reading ---------------------------------------------------------------
+    # -- prompt probe and reading ----------------------------------------------
+
+    async def probe_prompt(
+        self, *, user: UserRead, lab_file: str | Path, lab_id: str, lab_data: Mapping[str, Any], node_id: int,
+        audit: Callable[[str, dict[str, Any]], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Observe repeated idle lines with Enter alone. No snippet is planned or started."""
+        lab_file, console, username = Path(lab_file), "primary", user.username
+        detail: dict[str, Any] = {
+            "node_id": node_id, "via": None, "presses": 0, "outcome": "error", "profile": None,
+        }
+        try:
+            if not getattr(user, "html5", True):
+                raise ConsoleCommandError("html5_disabled")
+            automation = self._automation()
+            try:
+                target = automation._target(lab_file, lab_id, lab_data, node_id, console, username, require_snippet=False)
+            except SnippetStartError as exc:
+                raise _refusal(exc) from None
+            try:
+                profile = console_profiles.profile_for_node(target.node)
+                pagers = tuple(
+                    re.compile(item.pager, re.IGNORECASE)
+                    for item in console_profiles.load_profiles().values() if item.pager
+                )
+            except (console_profiles.ConsoleProfileError, OSError, UnicodeError):
+                raise ConsoleCommandError("redaction_unavailable") from None
+            detail["profile"] = profile.id if profile is not None else None
+            if self.busy(username):
+                raise ConsoleCommandError("run_in_progress")
+            self._busy.add(username)
+            lease = _Lease(lab_file, node_id, console, stoppable=False)
+            attached = None
+            owner = None
+            try:
+                recorder = automation._recorder()
+                session = recorder.find_attached(lab_file, lab_id, node_id, console, username)
+                detail["via"] = VIA_SHARED if session is not None else VIA_HEADLESS
+                endpoint = (target.host, target.port)
+                if endpoint in automation._pending or recorder.endpoint_attached(*endpoint, exclude=session) is not None:
+                    raise ConsoleCommandError("console_in_use")
+                if session is None:
+                    try:
+                        attached = await automation.attach_for_probe(target)
+                    except SnippetStartError as exc:
+                        raise _refusal(exc) from None
+                    session, owner = attached.session, attached.owner
+                    await self._probe_quiet(session)
+                else:
+                    owner = await self._acquire_probe_console(session, automation, endpoint, profile, pagers)
+                lease.take()
+                repeated = await self._probe_session(session, owner, pagers, detail)
+                try:
+                    redacted = _redact(profile, _clean_recording_tail(session.console_tail))
+                except (console_profiles.ConsoleProfileError, OSError, UnicodeError):
+                    raise ConsoleCommandError("redaction_unavailable") from None
+                lines = redacted.split("\n")[-10:] if redacted else []
+                observed = lines[-1] if repeated and lines else None
+                exact, suggested, reason = derive_prompt_patterns(observed) if observed is not None else (
+                    None, None, "no_repeated_prompt",
+                )
+                detail["outcome"] = reason or "success"
+                return {
+                    "node_id": node_id, "via": detail["via"], "observed_line": observed, "exact": exact,
+                    "suggested": suggested, "lines": lines, "presses": detail["presses"], "profile": detail["profile"],
+                    "note": "This node has no console profile. The probe used best-effort generic redaction."
+                    if profile is None else None,
+                    **({"reason": reason} if reason else {}),
+                }
+            finally:
+                try:
+                    if attached is not None:
+                        await attached.aclose()
+                    elif owner is not None:
+                        session.release_console(owner)
+                finally:
+                    lease.give_back()
+                    self._busy.discard(username)
+        except ConsoleCommandError as exc:
+            detail["outcome"] = exc.reason
+            raise
+        except asyncio.CancelledError:
+            detail["outcome"] = "cancelled"
+            raise
+        finally:
+            await self._audit(audit, "console.prompt_probe", detail, None)
+
+    @staticmethod
+    async def _probe_quiet(session: RecordingSession) -> None:
+        deadline = asyncio.get_running_loop().time() + SHARED_QUIET_WINDOW
+        if not await _Prepare._quiet(session, PREPARE_SETTLE, deadline):
+            raise ConsoleCommandError("console_not_idle", "The console is still printing. Try again when it is quiet.")
+
+    @staticmethod
+    async def _acquire_probe_console(
+        session: RecordingSession, automation: LabConsoleAutomationService, endpoint: tuple[str, int],
+        profile: console_profiles.ConsoleProfile | None, pagers: Sequence[re.Pattern[str]],
+    ) -> object:
+        if (session.target_host, session.target_port) != endpoint:
+            raise ConsoleCommandError("console_unavailable", "The open console is stale. Reopen it and try again.")
+        if session.endpoint_busy:
+            raise ConsoleCommandError("console_in_use")
+        if session.console_input_pending:
+            raise ConsoleCommandError("user_typing")
+        await ConsoleCommandService._probe_quiet(session)
+        if session.console_input_pending:
+            raise ConsoleCommandError("user_typing")
+        if endpoint in automation._pending or automation._recorder().endpoint_attached(*endpoint, exclude=session):
+            raise ConsoleCommandError("console_in_use")
+        if _probe_screen_unsafe(clean_console_text(session.console_tail), pagers):
+            raise ConsoleCommandError("unsafe_line")
+        # An echo clears input_pending even if the user never pressed Enter.
+        # Require a returning prompt on a fresh line after their last input.
+        position = session.console_input_position
+        if position is not None:
+            after_input = clean_console_text(session.console_tail[position:])
+            current = after_input.rsplit("\n", 1)[-1]
+            if "\n" not in after_input or not (
+                any(pattern.fullmatch(current.rstrip()) for pattern in _PROMPT_HOST_PATTERNS)
+                or (profile is not None and _matches_line(re.compile(profile.prompt), current))
+            ):
+                raise ConsoleCommandError("user_typing")
+        owner = object()
+        if not session.acquire_console(owner):
+            raise ConsoleCommandError("console_in_use")
+        return owner
+
+    @staticmethod
+    async def _probe_session(
+        session: RecordingSession, owner: object, pagers: Sequence[re.Pattern[str]], detail: dict[str, Any],
+    ) -> bool:
+        """Require two fresh redraws. Silence cannot repeat the line already on screen."""
+        loop = asyncio.get_running_loop()
+        answered = asyncio.Event()
+        response = ""
+
+        def on_output(data: str) -> None:
+            nonlocal response
+            response = (response + data)[-CONSOLE_TAIL_CHARS:]
+            answered.set()
+
+        try:
+            # Releasing the console also clears its output tap.
+            session.set_output_tap(owner, on_output)
+            seen: set[str] = set()
+            for _ in range(MAX_PROBE_PRESSES):
+                screen = clean_console_text(session.console_tail)
+                if not screen:
+                    # A silent attach may hide a half-entered command from a
+                    # previous viewer. A printed blank line is observable.
+                    raise ConsoleCommandError(
+                        "console_not_idle", "The console has shown no output. Open it and return it to an idle prompt.",
+                    )
+                if _probe_screen_unsafe(screen, pagers):
+                    raise ConsoleCommandError("unsafe_line")
+                answered.clear()
+                response = ""
+                detail["presses"] += 1
+                # Do not yield between the safety check and send_console's write.
+                try:
+                    async with asyncio.timeout(SEND_TIMEOUT):
+                        await session.send_console(owner, WAKE_RETURN)
+                except (ConsoleStalled, TimeoutError):
+                    raise ConsoleCommandError("console_unresponsive") from None
+                deadline = loop.time() + PROBE_REPLY_TIMEOUT
+                while True:
+                    try:
+                        await asyncio.wait_for(answered.wait(), max(deadline - loop.time(), 0))
+                    except TimeoutError:
+                        if not session.ready:
+                            raise ConsoleCommandError("console_disconnected") from None
+                        return False
+                    await ConsoleCommandService._probe_quiet(session)
+                    reply = clean_console_text(response).split("\n")
+                    current = tail_line(session.console_tail) or ""
+                    if _probe_line_unsafe(current, pagers) or any(_probe_line_unsafe(line, pagers) for line in reply):
+                        raise ConsoleCommandError("unsafe_line")
+                    if current.strip() and current == reply[-1]:
+                        break
+                    # A newline may be the Enter echo. Give the device time to
+                    # actually redraw before sending anything again.
+                    answered.clear()
+                if current in seen:
+                    return True
+                seen.add(current)
+            return False
+        except ConsoleUnavailable:
+            raise ConsoleCommandError("console_disconnected") from None
 
     def read_console(
         self, *, user: UserRead, lab_file: str | Path, lab_id: str, node_id: int,
@@ -2670,13 +2940,7 @@ class ConsoleCommandService:
         session = recorder.find_attached(Path(lab_file), lab_id, node_id, "primary", user.username)
         if session is None:
             return {"open": False, "text": "", "output_age_s": None, "input_pending": False, "leased": False, **details}
-        tail = session.console_tail
-        text = clean_console_text(tail)
-        if len(tail) >= CONSOLE_TAIL_CHARS:
-            # The tail was cut at an arbitrary character: its first line may
-            # start inside a keyword (``cret 0 X``) that no redaction would
-            # recognize, so it is dropped whole.
-            text = text.partition("\n")[2]
+        text = _clean_recording_tail(session.console_tail)
         try:
             # At most CONSOLE_TAIL_CHARS: quick enough for the event loop.
             text = _redact(profile, text)

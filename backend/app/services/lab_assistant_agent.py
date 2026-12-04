@@ -73,9 +73,11 @@ OBSERVE_REGISTRY_TOOLS = frozenset({
     "list_console_runs", "get_console_run", "read_console_capture", "get_headless_console", "host_capacity",
     "api_get",
 })
-# Console tools (#561): run read-only and diagnostic commands on nodes, read an open console. Offered only
+# Console tools (#561, #655): run read-only and diagnostic commands, read a screen or probe a prompt. Offered only
 # when the console setting is on, a lab is open and the user may use the built-in consoles.
-CONSOLE_TOOLS = frozenset({"run_console_command", "run_console_commands", "read_console", "get_console_profile"})
+CONSOLE_TOOLS = frozenset({
+    "run_console_command", "run_console_commands", "read_console", "get_console_profile", "probe_console_prompt",
+})
 # Review tools (#562): each checks a change without making it and stores it as a plan awaiting the user's approval.
 # They share names with registry tools, but the assistant only ever runs its own (local) version.
 REVIEW_TOOLS = frozenset({
@@ -96,7 +98,7 @@ CHECK_TOOLS = frozenset({"check_my_work"})
 CONSOLE_CONFIG_TOOLS = frozenset({"apply_console_config", "save_node_config", "inject_fault"})
 # Every review request: each stores a plan awaiting approval.
 REQUEST_TOOLS = REVIEW_TOOLS | CONSOLE_CONFIG_TOOLS
-LOCAL_TOOLS = OBSERVE_LOCAL_TOOLS | REQUEST_TOOLS | CHECK_TOOLS
+LOCAL_TOOLS = OBSERVE_LOCAL_TOOLS | REQUEST_TOOLS | CHECK_TOOLS | {"probe_console_prompt"}
 PROPOSAL_TOOLS = frozenset({"propose_lab_build", "propose_lab_edit", "propose_layout"})
 # Local tools whose success is a stored plan.
 PLAN_TOOLS = PROPOSAL_TOOLS | REQUEST_TOOLS
@@ -297,6 +299,9 @@ _CONSOLE_RULES = (
     "your answer, never invent it, and say when a command failed or a node was unavailable. The reasons "
     "console_in_use, user_typing, user_busy and login_required mean the user must close, stop typing in, leave "
     "configuration mode on or sign in to that console. run_in_progress means wait for your earlier run. "
+    "Before draft_snippet for a device in the open lab, call probe_console_prompt on a running node of that type, "
+    "base the snippet's prompt on suggested, and pass that node_id to draft_snippet. The probe works without "
+    "a profile. If the probe cannot suggest a pattern, say what it found and whether the prompt was verified. "
     "no_profile means commands cannot run on that node. The user's open console can still be read with "
     "best-effort generic redaction. Explain that limit to the user when the screen result has a null profile. "
     "not_run lists commands that did not run, and unresolved_settings lists console settings that could not be "
@@ -334,7 +339,7 @@ How to work:
 - Keep replies concise. Write plain text: the panel shows replies as-is and does not render Markdown, so no **bold**, headings or tables; short lines and simple "- " lists are fine. Ask at most one short question, and only when something essential is missing; otherwise choose sensible defaults and mention them.
 - Propose at most one thing at a time with propose_lab_build (a complete NEW lab), propose_lab_edit (additions, renames and removals in the open lab) or propose_layout (new canvas positions in the open lab). If a proposal is rejected, the tool result lists the reasons: fix them and propose again. Do not claim a change happened: it only happens when the user applies the plan.
 - Without an open lab ("open_lab_path" is null) only propose_lab_build applies; tools that need a lab are unavailable.
-- Teaching: when the user asks about console output or a recording, explain it plainly and say what to try next. If they want something kept, offer draft_snippet (a reusable console snippet; it only checks and shows a draft, nothing is saved or run) or, in review mode, propose_tasks (guided lab tasks). Never claim a snippet or tasks were saved.
+- Teaching: when the user asks about console output or a recording, explain it plainly and say what to try next. If they want something kept, offer draft_snippet (a reusable console snippet; it only checks and shows a draft, nothing is saved or run) or, in review mode, propose_tasks (guided lab tasks). When probe_console_prompt is available, call it on a running node of the device type in the open lab before drafting a snippet, use its suggested pattern for prompt when present, and pass that node_id to draft_snippet. Never claim a snippet or tasks were saved.
 - Guided tasks: get_tasks lists the open lab's tasks and the user's progress on each step. Task status comes only from check_my_work; never say a step is done unless check_my_work returned done in this turn. When asked for a hint, give only what the requested level allows and never reveal an answer the user did not ask for. A task whose id starts with "fault:" is a practice fault: you see only its title; check it with check_my_work (step 1) like any task, and never guess at or reveal what the fault changed.
 {console_rules}
 
@@ -772,12 +777,25 @@ def _local_specs() -> list[model.ToolSpec]:
                 {"type": "object", "properties": {}, "additionalProperties": False},
             ),
             model.ToolSpec(
+                "probe_console_prompt",
+                "Probe the idle prompt of a running node in the open lab. Takes the console briefly and presses Enter "
+                "up to three times. Returns the observed prompt and suggested regex, with redacted console lines. "
+                "Works without a console profile. Call before drafting a snippet for this device type.",
+                {
+                    "type": "object", "properties": {"node_id": {"type": "integer", "minimum": 1}},
+                    "required": ["node_id"], "additionalProperties": False,
+                },
+            ),
+            model.ToolSpec(
                 "draft_snippet",
                 "Check a console snippet definition (YAML) and show it as a draft. Saves and runs nothing. "
-                "Returns {valid, errors, definition}.",
+                "Pass the node_id used by probe_console_prompt to check the draft's prompt against that observation.",
                 {
                     "type": "object",
-                    "properties": {"yaml": {"type": "string", "description": "One snippet definition as YAML."}},
+                    "properties": {
+                        "yaml": {"type": "string", "description": "One snippet definition as YAML."},
+                        "node_id": {"type": "integer", "minimum": 1},
+                    },
                     "required": ["yaml"],
                     "additionalProperties": False,
                 },
@@ -1061,6 +1079,7 @@ class AgentLoop:
         self.allowed = allowed_tools(self.mode, self.console, self.console_config)
         self.specs = tool_specs(self.mode, self.console, self.console_config)
         self.results = ResultStore()
+        self.prompt_observations: dict[int, str] = {}
         self.read_grant: api_tokens.AssistantGrant | None = None
         self.acting_grant: api_tokens.AssistantGrant | None = None
         self.deadline = time.monotonic() + TOOL_TURN_TIMEOUT_SECONDS
@@ -1233,6 +1252,8 @@ class AgentLoop:
             return self._console_batch_label(args)
         if name == "read_console":
             return f"Read {subject}'s console screen" if subject else "Read a console screen"
+        if name == "probe_console_prompt":
+            return f"Probe {subject}'s console prompt" if subject else "Probe a console prompt"
         if name == "get_console_profile":
             return f"Check what {subject}'s console allows" if subject else "Check what a console allows"
         if name == "check_my_work":
@@ -1533,13 +1554,8 @@ class AgentLoop:
         if grant is None:
             call.body = _error(403, "Open a lab first: this tool works on the lab the assistant is open in.", reason="no_open_lab")
             return
-        # The grant is read again for every call: it may have been revoked, or the account changed role or lifecycle.
-        async with self.service._db() as db:
-            principal = await api_tokens.lookup_pat(db, grant.principal.id)
+        principal = await self._lookup_grant(call, grant)
         if principal is None:
-            # A grant past its expiry is the turn running out of time; anything else is revocation or a changed account.
-            expired = int(time.time()) >= grant.principal.expires_at
-            self._access_lost(call, TURN_EXPIRED if expired else ACCESS_CHANGED)
             return
         request = SimpleNamespace(app=self.turn.app, state=SimpleNamespace(api_token=principal), headers={}, client=None)
         args = self._open_lab_args(tool, call.args)
@@ -1551,6 +1567,16 @@ class AgentLoop:
                 call.ok, call.body = True, result["structuredContent"]["data"]
         except (KeyError, IndexError, ValueError, TypeError):
             call.body = _error(502, "The tool returned an unreadable result.")
+
+    async def _lookup_grant(self, call: _Call, grant: api_tokens.AssistantGrant) -> api_tokens.PatPrincipal | None:
+        """Resolve a tool's grant again so a changed account or revoked grant stops the turn."""
+        async with self.service._db() as db:
+            principal = await api_tokens.lookup_pat(db, grant.principal.id)
+        if principal is None:
+            # A grant past its expiry is the turn running out of time; anything else is revocation or a changed account.
+            expired = int(time.time()) >= grant.principal.expires_at
+            self._access_lost(call, TURN_EXPIRED if expired else ACCESS_CHANGED)
+        return principal
 
     def _access_lost(self, call: _Call, stop: tuple[str, str, str] | None = None) -> None:
         if not self.access_changed:
@@ -1575,6 +1601,9 @@ class AgentLoop:
             return
         if call.name == "draft_snippet":
             self._draft_snippet(call)
+            return
+        if call.name == "probe_console_prompt":
+            await self._probe_console_prompt(call)
             return
         field, create = {
             "propose_lab_build": ("design", svc._create_plan),
@@ -1612,17 +1641,60 @@ class AgentLoop:
             # A new lab is never applied: the gate keeps a build a card (other_lab), like every ineligible plan.
             await self._autonomy(call, plan)
 
+    async def _probe_console_prompt(self, call: _Call) -> None:
+        """Probe only the open lab with the turn's lab-bound console grant."""
+        from app.services import lab_console_commands, lab_tasks
+        from app.services.console_recording import recording_lab_id
+        from app.services.lab_assistant import AssistantRefusal
+
+        node_id = call.args.get("node_id")
+        if set(call.args) != {"node_id"} or type(node_id) is not int or node_id < 1:
+            call.body = _error(422, 'Send exactly one argument, "node_id", as a positive integer.')
+            return
+        grant, lab = self.acting_grant, self.conversation.lab
+        if grant is None or lab is None:
+            call.body = _error(403, "Open a lab first to probe its console prompt.", reason="no_open_lab")
+            return
+        principal = await self._lookup_grant(call, grant)
+        if principal is None:
+            return
+        svc = self.service
+        user = principal.user
+        if not console_available(svc._settings(), lab, user):
+            call.body = _error(403, "This turn may not use the built-in consoles.", reason="console_disabled")
+            return
+        try:
+            scoped = svc._scoped_target(user, lab, principal)
+            lab_file, data = await lab_tasks.load_lab(scoped)
+            result = await lab_console_commands.get_console_command_service().probe_prompt(
+                user=user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, data), lab_data=data, node_id=node_id,
+                audit=svc._console_audit(user, scoped, data, node_id),
+            )
+        except (lab_tasks.TaskError, AssistantRefusal) as exc:
+            call.body = _error(exc.status, exc.message, reason=exc.reason)
+            return
+        except lab_console_commands.ConsoleCommandError as exc:
+            call.body = _error(exc.code, exc.message, reason=exc.reason)
+            return
+        if result.get("observed_line"):
+            self.prompt_observations[node_id] = result["observed_line"]
+        call.ok, call.body = True, result
+
     def _draft_snippet(self, call: _Call) -> None:
         """``draft_snippet`` (#564): check a snippet definition and show it. Nothing is saved or run.
 
-        Saving is the user's click on the card, through the admin-only library route; the result here is only
-        what the parser says. A valid draft rides on the step so the panel can offer it.
+        Saving is the user's click on the card, through the admin-only library route. A valid draft rides on the
+        step so the panel can offer it. The prompt check uses only observations from this turn.
         """
         from app.services import snippet_definitions
 
         text = call.args.get("yaml")
-        if set(call.args) != {"yaml"} or not isinstance(text, str) or not text.strip():
-            call.body = _error(422, 'Send exactly one argument, "yaml", as the definition text.')
+        node_id = call.args.get("node_id")
+        if set(call.args) - {"yaml", "node_id"} or not isinstance(text, str) or not text.strip():
+            call.body = _error(422, 'Send "yaml" as the definition text and optionally "node_id".')
+            return
+        if "node_id" in call.args and (type(node_id) is not int or node_id < 1):
+            call.body = _error(422, 'Send "node_id" as a positive integer.')
             return
         if len(text.encode()) > MAX_DRAFT_SNIPPET_BYTES:
             call.body = _error(422, f"Keep a draft under {MAX_DRAFT_SNIPPET_BYTES} bytes.", reason="too_large")
@@ -1637,6 +1709,16 @@ class AgentLoop:
         call.step["draft"] = {"yaml": text, "id": definition.id, "name": definition.name}
         call.body = {"valid": True, "errors": [], "definition": definition.canonical(),
                      "note": "Valid. Nothing was saved or run: the user saves it from the card if they are an administrator."}
+        if node_id is not None:
+            observed = self.prompt_observations.get(node_id)
+            if observed is None:
+                call.body["prompt_check"] = {"node_id": node_id, "matches": None, "reason": "not_probed"}
+            else:
+                prompt = snippet_definitions._compile_pattern(definition.prompt, "prompt")
+                call.body["prompt_check"] = {
+                    "node_id": node_id, "observed_line": observed,
+                    "matches": snippet_definitions._matches_line(prompt, observed),
+                }
 
     async def _tasks(self, call: _Call) -> None:
         """``get_tasks`` and ``check_my_work`` (#564), for the lab the conversation is open in.
