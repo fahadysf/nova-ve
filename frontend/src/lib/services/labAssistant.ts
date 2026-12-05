@@ -1741,6 +1741,27 @@ export function storeConversation(storage: Storage | null | undefined, labId: st
   }
 }
 
+export const ASSISTANT_ENTER_TO_SEND_KEY = 'nova-ve:assistant-shift-enter';
+
+/** Per-browser chat submit preference (#671): false keeps Enter as newline. */
+export function readEnterToSendPreference(storage: Storage | null | undefined): boolean {
+  try {
+    return storage?.getItem(ASSISTANT_ENTER_TO_SEND_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function storeEnterToSendPreference(storage: Storage | null | undefined, enabled: boolean): void {
+  try {
+    if (!storage) return;
+    if (enabled) storage.setItem(ASSISTANT_ENTER_TO_SEND_KEY, '1');
+    else storage.removeItem(ASSISTANT_ENTER_TO_SEND_KEY);
+  } catch {
+    // Private-mode storage failures are non-fatal.
+  }
+}
+
 const APPLY_REFUSALS: Record<string, string> = {
   busy: 'This plan is already being applied.',
   confirm_required: 'This plan deletes data. Confirm it a second time to apply it.',
