@@ -120,9 +120,10 @@ RE_BRIDGE_NAME = re.compile(r"^nove[a-f0-9]{4}(n[0-9]{1,5}|mg)\Z")
 RE_NETWORK_BRIDGE_NAME = re.compile(r"^nove[a-f0-9]{4}n[0-9]{1,5}\Z")
 
 # Host-owned bridges created by the provision script for Bridge-Cloud
-# networks.  Lab-side verbs MUST NOT accept these; only the dedicated
-# link-master-host verb does.
-RE_HOST_BRIDGE_NAME = re.compile(r"^br-eth[0-9]+$")
+# networks.  Destructive and lab-side verbs MUST NOT accept these; only
+# ``link-master-host`` (attach), ``reconcile-taps`` (with ``host_bridge=True``),
+# and ``link-up`` (bring admin-UP) accept them.  Capped to IFNAMSIZ (15 chars).
+RE_HOST_BRIDGE_NAME = re.compile(r"^br-eth[0-9]{1,9}\Z")
 
 # TAP (QEMU): nve<lab_hash:04x>d<node 1-3>i<iface 1-2>     max 13
 RE_TAP_NAME = re.compile(r"^nve[a-f0-9]{4}d[0-9]{1,3}i[0-9]{1,2}$")
@@ -177,9 +178,11 @@ def validate_network_bridge_name(value: str) -> str:
 def validate_host_bridge_name(value: str) -> str:
     """Validate names for host-owned ``br-eth*`` bridges.
 
-    Accepted by exactly one verb (``link-master-host``).  Lab-side verbs
-    continue to use ``validate_bridge_name`` / ``validate_iface_name`` and
-    refuse anything matching ``RE_HOST_BRIDGE_NAME``.
+    Accepted only by ``link-master-host``, ``reconcile-taps`` (with
+    ``host_bridge=True``), and ``link-up``.  Destructive and lab-side verbs
+    continue to use ``validate_bridge_name`` / ``validate_iface_name`` (with
+    ``allow_host_bridge=False``) and refuse anything matching
+    ``RE_HOST_BRIDGE_NAME``.
     """
     return _check_regex(value, RE_HOST_BRIDGE_NAME, "host_bridge_name")
 
@@ -192,16 +195,25 @@ def validate_veth_name(value: str, *, label: str = "veth_name") -> str:
     return _check_regex(value, RE_VETH_NAME, label)
 
 
-def validate_iface_name(value: str, *, label: str = "iface_name") -> str:
+def validate_iface_name(
+    value: str,
+    *,
+    label: str = "iface_name",
+    allow_host_bridge: bool = False,
+) -> str:
     """Accept any nova-ve-owned interface name (TAP, veth, or bridge).
 
     Bridges are accepted so generic verbs like ``link-up`` / ``link-del``
-    can target a bridge without needing a bridge-specific verb.
+    can target a bridge without needing a bridge-specific verb.  When
+    ``allow_host_bridge=True`` (used only by ``cmd_link_up``), host-owned
+    ``br-eth*`` bridges are also accepted so Bridge-Cloud paths can ensure
+    the bridge is admin-UP without widening destructive or lab-only verbs.
     """
     if (
         RE_TAP_NAME.match(value)
         or RE_VETH_NAME.match(value)
         or RE_BRIDGE_NAME.match(value)
+        or (allow_host_bridge and RE_HOST_BRIDGE_NAME.match(value))
     ):
         return value
     raise _ValidationError(label)
@@ -610,7 +622,7 @@ def cmd_link_netns(args: argparse.Namespace) -> int:
 
 
 def cmd_link_up(args: argparse.Namespace) -> int:
-    iface = validate_iface_name(args.iface)
+    iface = validate_iface_name(args.iface, allow_host_bridge=True)
     return _ip("link", "set", iface, "up")
 
 

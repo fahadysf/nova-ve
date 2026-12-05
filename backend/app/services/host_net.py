@@ -564,9 +564,10 @@ def bridge_fingerprint_remove(name: str) -> None:
 RE_BRIDGE_NAME = re.compile(r"\Anove[a-f0-9]{4}n[0-9]{1,5}\Z")
 
 # Host-owned bridges created by the provision script for Bridge-Cloud
-# networks.  Lab-side helpers MUST refuse to operate on these names; the
-# dedicated ``link_master_host`` / ``link-master-host`` privileged-helper
-# verb is the only path allowed to touch them.
+# networks.  Destructive and lab-side helpers MUST refuse to operate on
+# these names; only ``link_master_host`` / ``link-master-host``,
+# ``reconcile-taps`` (with ``host_bridge=True``), and ``link_up`` /
+# ``link-up`` may target them.
 _RE_HOST_IFACE = re.compile(r"[A-Za-z0-9_.-]{1,15}")
 RE_HOST_BRIDGE_NAME = re.compile(r"\Abr-eth[0-9]+\Z")
 
