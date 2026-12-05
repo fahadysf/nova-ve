@@ -59,6 +59,7 @@
     isAutonomyHaltReason,
     planIsApplicable,
     planSecondsLeft,
+    readEnterToSendPreference,
     readStoredConversation,
     refreshAssistantPlan,
     replyText,
@@ -69,6 +70,7 @@
     startAssistantTurn,
     stepFromEvent,
     storeConversation,
+    storeEnterToSendPreference,
     subscribeAssistantTurn,
     upsertStep,
     usableMode,
@@ -154,6 +156,7 @@
   let turn: AssistantTurn | null = null;
   let progress: AssistantProgress | null = null;
   let draft = '';
+  let enterToSend = readEnterToSendPreference(browserLocalStorage());
   // What the next request is about (a console screen or a recording): the server reads it, the chip only names it.
   let attachment: AssistantAttachment | null = null;
   let appliedRequestId = 0;
@@ -847,6 +850,27 @@
     }
   }
 
+  function browserLocalStorage(): Storage | null {
+    try {
+      return typeof window !== 'undefined' ? window.localStorage ?? null : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function handleEnterToSendChange() {
+    storeEnterToSendPreference(browserLocalStorage(), enterToSend);
+  }
+
+  function handleInputKeydown(event: KeyboardEvent) {
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+    const modSend = (event.ctrlKey || event.metaKey) && !event.altKey;
+    const plainEnterSend = enterToSend && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
+    if (!modSend && !plainEnterSend) return;
+    event.preventDefault();
+    if (!event.repeat && canSend) void send();
+  }
+
   async function cancel() {
     if (!turn || turn.status !== 'running' || cancelling) return;
     cancelling = true;
@@ -1053,6 +1077,7 @@
   }
 
   onMount(() => {
+    enterToSend = readEnterToSendPreference(browserLocalStorage());
     void loadStatus().then(() => void restore());
     inputElement?.focus();
   });
@@ -1451,11 +1476,34 @@
           ? (mode === 'autonomous' && grantHere ? 'Ask for a change to this lab…' : 'Describe the lab you need…')
           : describeBlockedReason(status.blocked_reason)}
         disabled={!status.can_send && !running}
+        aria-describedby={enterToSend ? 'assistant-enter-hint' : undefined}
+        on:keydown={handleInputKeydown}
         class="w-full resize-none rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5 text-xs text-gray-100 outline-none focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
         data-testid="assistant-input"
       ></textarea>
-      <div class="mt-1.5 flex items-center justify-between gap-2">
-        <span class="text-[10px] text-gray-400" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
+      {#if enterToSend}
+        <p id="assistant-enter-hint" class="mt-1 text-[10px] text-gray-400" data-testid="assistant-enter-hint">
+          Enter to send, Shift+Enter for newline
+        </p>
+      {/if}
+      <div class="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+          <span class="text-[10px] text-gray-400" data-testid="assistant-counter">{draft.length} / {status.limits.max_request_chars}</span>
+          <label
+            class="inline-flex cursor-pointer select-none items-center gap-1 text-[10px] text-gray-400 hover:text-gray-200"
+            title="Enter to send, Shift+Enter for newline (Ctrl+Enter always sends)"
+          >
+            <input
+              type="checkbox"
+              bind:checked={enterToSend}
+              on:change={handleEnterToSendChange}
+              aria-label="Enter to send"
+              class="h-3 w-3 rounded border-gray-700 bg-gray-950 accent-blue-500 focus-visible:outline focus-visible:outline-1 focus-visible:outline-blue-400"
+              data-testid="assistant-enter-to-send"
+            />
+            <span>Enter to send</span>
+          </label>
+        </div>
         <div class="flex gap-2">
           {#if conversation && !running && !applied}
             {#if grantHere}

@@ -16,7 +16,13 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api';
-import type { AssistantEventHandlers, AssistantTurnEventName } from '$lib/services/labAssistant';
+import {
+  ASSISTANT_ENTER_TO_SEND_KEY,
+  readEnterToSendPreference,
+  storeEnterToSendPreference,
+  type AssistantEventHandlers,
+  type AssistantTurnEventName
+} from '$lib/services/labAssistant';
 import LabAssistant from '$lib/components/labs/LabAssistant.svelte';
 import {
   CONVERSATION_ID, EDIT_PLAN_ID, LAB, LAYOUT_PLAN_ID, PLAN_ID, REVIEW_PLAN_ID, TURN_ID, buildResult, editPlan, editResult,
@@ -94,6 +100,7 @@ function renderPanel(props: Record<string, unknown> = {}) {
 beforeEach(() => {
   vi.resetAllMocks();
   window.sessionStorage.clear();
+  window.localStorage?.clear();
   stream = null;
   loadLabAssistantStatus.mockResolvedValue(status());
   startAssistantTurn.mockResolvedValue(turn());
@@ -1308,5 +1315,117 @@ describe('LabAssistant review mode (#562)', () => {
     await emit('reset', turn({ status: 'succeeded', plan_ids: [REVIEW_PLAN_ID], mode: 'review' }));
     await screen.findByTestId('approval-card');
     expect(loadAssistantPlan).toHaveBeenCalledWith(REVIEW_PLAN_ID);
+  });
+});
+
+describe('LabAssistant Enter-to-send (#671)', () => {
+  it('defaults to unchecked: Enter and Shift+Enter allow newline, Send button and Ctrl+Enter send', async () => {
+    renderPanel();
+    await screen.findByTestId('assistant-provider');
+    const toggle = screen.getByTestId('assistant-enter-to-send') as HTMLInputElement;
+    const input = screen.getByTestId('assistant-input');
+
+    expect(toggle.checked).toBe(false);
+    expect(screen.queryByTestId('assistant-enter-hint')).toBeNull();
+    expect(input).not.toHaveAttribute('aria-describedby');
+
+    typeRequest('First line');
+    const enterAllowed = await fireEvent.keyDown(input, { key: 'Enter' });
+    expect(enterAllowed).toBe(true);
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+
+    const shiftEnterAllowed = await fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+    expect(shiftEnterAllowed).toBe(true);
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(startAssistantTurn).toHaveBeenCalledWith(expect.objectContaining({ message: 'First line' })));
+    await emit('done', { status: 'succeeded' });
+
+    typeRequest('Second line');
+    const ctrlEnterAllowed = await fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    expect(ctrlEnterAllowed).toBe(false);
+    await waitFor(() => expect(startAssistantTurn).toHaveBeenCalledWith(expect.objectContaining({ message: 'Second line' })));
+  });
+
+  it('persists the toggle in localStorage and restores it on remount', async () => {
+    const first = renderPanel();
+    await screen.findByTestId('assistant-provider');
+    const toggle = screen.getByTestId('assistant-enter-to-send') as HTMLInputElement;
+
+    await fireEvent.click(toggle);
+    expect(toggle.checked).toBe(true);
+    expect(window.localStorage.getItem(ASSISTANT_ENTER_TO_SEND_KEY)).toBe('1');
+    expect(screen.getByTestId('assistant-enter-hint')).toHaveTextContent('Enter to send, Shift+Enter for newline');
+    expect(screen.getByTestId('assistant-input')).toHaveAttribute('aria-describedby', 'assistant-enter-hint');
+
+    first.unmount();
+    renderPanel();
+    await screen.findByTestId('assistant-provider');
+    const restoredToggle = screen.getByTestId('assistant-enter-to-send') as HTMLInputElement;
+    expect(restoredToggle.checked).toBe(true);
+    expect(screen.getByTestId('assistant-enter-hint')).toBeTruthy();
+
+    await fireEvent.click(restoredToggle);
+    expect(restoredToggle.checked).toBe(false);
+    expect(window.localStorage.getItem(ASSISTANT_ENTER_TO_SEND_KEY)).toBeNull();
+    expect(screen.queryByTestId('assistant-enter-hint')).toBeNull();
+  });
+
+  it('sends on Enter when checked, keeps Shift+Enter as newline, and respects IME and canSend', async () => {
+    window.localStorage.setItem(ASSISTANT_ENTER_TO_SEND_KEY, '1');
+    renderPanel();
+    await screen.findByTestId('assistant-provider');
+    const input = screen.getByTestId('assistant-input');
+
+    // Empty or whitespace draft: canSend is false, so Enter does not send.
+    typeRequest('   ');
+    expect(await fireEvent.keyDown(input, { key: 'Enter' })).toBe(false);
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+
+    // Shift+Enter inserts newline without sending.
+    typeRequest('Build two routers');
+    expect(await fireEvent.keyDown(input, { key: 'Enter', shiftKey: true })).toBe(true);
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+
+    // IME composition must not send or swallow Enter.
+    expect(await fireEvent.keyDown(input, { key: 'Enter', isComposing: true })).toBe(true);
+    expect(startAssistantTurn).not.toHaveBeenCalled();
+
+    // Plain Enter sends when canSend is true.
+    expect(await fireEvent.keyDown(input, { key: 'Enter' })).toBe(false);
+    await waitFor(() =>
+      expect(startAssistantTurn).toHaveBeenCalledWith(expect.objectContaining({ message: 'Build two routers' }))
+    );
+
+    // While a turn is running, canSend is false so Enter does not start another turn.
+    typeRequest('Another message');
+    expect(await fireEvent.keyDown(input, { key: 'Enter' })).toBe(false);
+    expect(startAssistantTurn).toHaveBeenCalledTimes(1);
+
+    // Finish the turn and verify Meta+Enter sends while Alt+Enter and key repeat do not.
+    await emit('done', { status: 'succeeded' });
+    expect(await fireEvent.keyDown(input, { key: 'Enter', altKey: true })).toBe(true);
+    expect(await fireEvent.keyDown(input, { key: 'Enter', repeat: true })).toBe(false);
+    expect(startAssistantTurn).toHaveBeenCalledTimes(1);
+
+    expect(await fireEvent.keyDown(input, { key: 'Enter', metaKey: true })).toBe(false);
+    await waitFor(() =>
+      expect(startAssistantTurn).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'Another message' }))
+    );
+  });
+
+  it('handles unavailable or throwing storage safely in preference helpers', () => {
+    expect(readEnterToSendPreference(null)).toBe(false);
+    expect(() => storeEnterToSendPreference(null, true)).not.toThrow();
+
+    const brokenStorage = {
+      getItem: () => { throw new Error('denied'); },
+      setItem: () => { throw new Error('denied'); },
+      removeItem: () => { throw new Error('denied'); }
+    } as unknown as Storage;
+    expect(readEnterToSendPreference(brokenStorage)).toBe(false);
+    expect(() => storeEnterToSendPreference(brokenStorage, true)).not.toThrow();
+    expect(() => storeEnterToSendPreference(brokenStorage, false)).not.toThrow();
   });
 });
