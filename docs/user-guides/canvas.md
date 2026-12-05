@@ -64,7 +64,7 @@ The minimap is collapsed to a small **Minimap** chip in the bottom-right corner 
 
 ## Hover focus
 
-Hovering a node **pulses the outline** of the hovered node and every node it is (directly or through a network) connected to — the outline color animates between light and dark on both the node card and its icon container, so the related set stands out. Nothing else changes: other nodes and links keep their normal look.
+Hovering a node **pulses the border** of the hovered node and every node it is (directly or through a network) connected to — the node card's own border color animates between light and dark, so the related set stands out without anything drawn outside the card. Nothing else changes: other nodes and links keep their normal look.
 
 ## Run-state ring
 

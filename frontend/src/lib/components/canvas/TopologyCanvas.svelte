@@ -671,9 +671,9 @@
 
   // #275 (revision): hover focus — while a node is hovered (and no wire
   // drag is in flight) the related set — the hovered node and its
-  // connected nodes — pulses its outlines instead of dimming everything
-  // else. Class changes touch only the few related nodes, never the
-  // N-1 remainder, and edges are left untouched.
+  // connected nodes — pulses its card borders (#670) instead of dimming
+  // everything else. Class changes touch only the few related nodes, never
+  // the N-1 remainder, and edges are left untouched.
   const HOVER_CLEAR_GRACE_MS = 120;
   let hoverFocusId: string | null = null;
   let focusedId: string | null = null;
@@ -3965,24 +3965,23 @@
     border-color: var(--accent-hover);
   }
 
-  /* #275 (revision): hover focus pulses only the related set's outer card
-     outlines (#c0c0c0 <-> #606060). Outline — not border or box-shadow — so
-     the #274 run-state ring and the card's layout/hit area stay untouched. */
+  /* #275 (revision), #670: hover focus pulses only the related set's own card
+     border (#c0c0c0 <-> #606060). The card's border is the pulsating element —
+     nothing is drawn outside the node rectangle. Border colour only, never
+     width: the card's layout/hit area and the port anchors stay untouched. */
   :global {
     @keyframes nv-focus-pulse {
       0%,
       100% {
-        outline-color: var(--focus-pulse-strong);
+        border-color: var(--focus-pulse-strong);
       }
       50% {
-        outline-color: var(--focus-pulse-soft);
+        border-color: var(--focus-pulse-soft);
       }
     }
   }
 
   :global(.svelte-flow__node.nv-focus-pulse) :global(.nb-card) {
-    outline: 2px solid var(--focus-pulse-strong);
-    outline-offset: 2px;
     animation: nv-focus-pulse 2s ease-in-out infinite;
   }
 

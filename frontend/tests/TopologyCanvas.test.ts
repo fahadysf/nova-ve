@@ -1528,7 +1528,7 @@ describe('TopologyCanvas minimap collapse (#273)', () => {
 describe('TopologyCanvas hover focus (#275)', () => {
   const caps = { hotplug: false, max_nics: 8, machine: 'pc' } as TemplateCapabilities;
 
-  it('pulses only the outer card from white to half-brightness over two seconds', () => {
+  it('pulses only the card border itself from white to half-brightness over two seconds', () => {
     const source = readFileSync(
       resolve(process.cwd(), 'src/lib/components/canvas/TopologyCanvas.svelte'),
       'utf8'
@@ -1539,10 +1539,13 @@ describe('TopologyCanvas hover focus (#275)', () => {
     );
 
     // #421: the pulse reads tokens whose Dark values are the historical literals.
-    expect(pulseStyles).toContain('outline-color: var(--focus-pulse-strong)');
-    expect(pulseStyles).toContain('outline-color: var(--focus-pulse-soft)');
-    expect(pulseStyles).toContain('outline: 2px solid var(--focus-pulse-strong)');
+    expect(pulseStyles).toContain('border-color: var(--focus-pulse-strong)');
+    expect(pulseStyles).toContain('border-color: var(--focus-pulse-soft)');
     expect(pulseStyles).toContain('animation: nv-focus-pulse 2s ease-in-out infinite');
+    // #670: the card's own border pulses — no outline box outside the rectangle,
+    // and never a border-width change (it would shift the port anchors).
+    expect(pulseStyles).not.toContain('outline');
+    expect(pulseStyles).not.toContain('border-width');
     expect(pulseStyles).not.toContain("[data-testid='node-icon-container']");
   });
 
