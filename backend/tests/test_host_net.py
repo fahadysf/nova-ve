@@ -307,6 +307,15 @@ def test_bridge_del_refuses_br_eth(monkeypatch) -> None:
     assert "host-owned" in str(ei.value)
 
 
+def test_link_up_invokes_helper_for_host_bridge(monkeypatch) -> None:
+    recorded: list[tuple[str, ...]] = []
+    monkeypatch.setattr(host_net, "_invoke_helper", lambda *a: recorded.append(a))
+
+    host_net.link_up("br-eth0")
+
+    assert recorded == [("link-up", "br-eth0")]
+
+
 def test_host_bridge_name_regex_rejects_injection() -> None:
     # Accepted shapes
     assert host_net.RE_HOST_BRIDGE_NAME.match("br-eth0")

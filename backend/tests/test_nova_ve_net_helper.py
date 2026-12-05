@@ -1873,3 +1873,70 @@ def test_link_master_rejects_random_iface(helper):
     rc = helper.main(["link-master", "eth0", "novec0den1"])
     assert rc == 2
     assert not helper._test_calls
+
+
+# ---------------------------------------------------------------------------
+# Host-owned Bridge-Cloud bridges (br-eth*): link-up only (#667)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bridge", ["br-eth0", "br-eth1", "br-eth10"])
+def test_link_up_accepts_host_bridge(helper, bridge):
+    rc = helper.main(["link-up", bridge])
+    assert rc == 0
+    assert helper._test_calls
+    assert helper._test_calls[-1][1:] == ["link", "set", bridge, "up"]
+
+
+@pytest.mark.parametrize(
+    "bad_iface",
+    [
+        "eth0",
+        "docker0",
+        "br-foo",
+        "br-eth",
+        "br-eth-0",
+        "br-eth0\n",
+        "br-eth1234567890",
+        "br-eth0; rm -rf /",
+        "BR-ETH0",
+    ],
+)
+def test_link_up_rejects_non_host_bridge_names(helper, bad_iface):
+    rc = helper.main(["link-up", bad_iface])
+    assert rc == 2, f"link-up unexpectedly accepted {bad_iface!r}"
+    assert not helper._test_calls
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["bridge-add", "br-eth0"],
+        ["bridge-del", "br-eth0"],
+        ["tap-add", "br-eth0"],
+        ["tap-del", "br-eth0"],
+        ["link-del", "br-eth0"],
+        ["link-master", "nvec0ded1i2", "br-eth0"],
+        ["link-master", "br-eth0", "novec0den1"],
+        ["link-master-host", "br-eth0", "br-eth1"],
+        ["link-set-nomaster", "br-eth0"],
+        ["bridge-addr-add", "br-eth0", "10.255.0.1/24"],
+        ["bridge-addr-del", "br-eth0", "10.255.0.1/24"],
+    ],
+)
+def test_lab_and_destructive_verbs_still_reject_host_bridge(helper, argv):
+    rc = helper.main(argv)
+    assert rc == 2, f"{argv} unexpectedly accepted br-eth0"
+    assert not helper._test_calls
+
+
+def test_pid_verbs_still_reject_host_bridge(helper):
+    _seed_pid(helper, 4242)
+    for argv in (
+        ["link-netns", "br-eth0", "4242"],
+        ["link-set-name-in-netns", "4242", "br-eth0", "eth1"],
+    ):
+        helper._test_calls.clear()
+        rc = helper.main(argv)
+        assert rc == 2, f"{argv} unexpectedly accepted br-eth0"
+        assert not helper._test_calls
