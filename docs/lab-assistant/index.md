@@ -16,9 +16,17 @@ New labs, node removal, node wipes, actions that connect the lab to external net
 
 ## Work with consoles and tasks
 
-The assistant can read the tail of your own open console even on a node without a console profile. A supported profile is required to run commands. While the AI agent controls your console, keys you type are ignored. Use **Stop assistant** on the console banner to stop the run. See [Console access](../user-guides/lab-assistant.md#console-access) and [Console profiles](../reference/console-profiles.md).
+With console access enabled and HTML5 console permission, the assistant can use these console tools in any mode.
 
-When drafting a console snippet for a device in the open lab, the assistant uses `probe_console_prompt` on a running node of that type if it has console access. The probe presses Enter up to three times to observe a repeated idle prompt. On a silent Cisco IOS console, it can first press Ctrl-R once to redraw the current line. At a `--More--` pager, Ctrl-R ends the listing. For other devices, open the console and leave it at a visible idle prompt before retrying. The probe suggests a pattern that accepts other hostnames of the same form, and the draft tool checks the pattern against the prompt observed in the same answer.
+- `read_console` reads a redacted screen tail from your own open console, even on a node without a console profile.
+- `open_console` opens a running node's built-in console in the current lab page. It defaults to the primary console and can also open the second console if the node has one. It waits up to 15 seconds for the browser console to connect, then returns a redacted screen tail. On a newly opened, blank console it may press Enter up to three times, stopping when a line appears. If the console is already attached, it reads the screen without opening a tab or sending keys.
+- `run_console_command` and `run_console_commands` run allowed commands using a supported console profile. They can connect in the background when you have no console open.
+- `get_console_profile` shows which commands and console operations a profile supports.
+- `probe_console_prompt` observes the device's idle prompt for a snippet draft.
+
+The assistant can open a console when it needs a screen or a visible prompt. A text console connected through the built-in relay supports attachment detection, screen reads and wake. While the assistant controls console input, keys you type are ignored. Use **Stop assistant** on the console banner to stop a command run. See [Console access](../user-guides/lab-assistant.md#console-access) and [Console profiles](../reference/console-profiles.md).
+
+When drafting a console snippet for a device in the open lab, the assistant uses `probe_console_prompt` on a running node of that type if it has console access. The probe presses Enter up to three times to observe a repeated idle prompt. On a silent Cisco IOS console, it can first press Ctrl-R once to redraw the current line. At a `--More--` pager, Ctrl-R ends the listing. If the prompt stays hidden, bring the console to a visible idle prompt and retry. The probe suggests a pattern that accepts other hostnames of the same form, and the draft tool checks the pattern against the prompt observed in the same answer.
 
 Use **Tasks** for guided steps, hints and **Check my work**, which runs the author's read-only checks on the device. A practice fault gives you a real configuration problem to diagnose. You can reveal the change or request a restore to its checkpoint. See [Guided tasks](../user-guides/lab-assistant.md#guided-tasks).
 

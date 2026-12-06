@@ -118,6 +118,42 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('LabAssistant opening a console', () => {
+  const labRecordId = 'eaef2c65-4ac7-4e2c-bd3d-848e4f470bb1';
+  const request = { lab_id: labRecordId, node_id: 2, console: 'second' };
+
+  function renderConsolePanel() {
+    const onOpenConsole = vi.fn();
+    renderPanel({
+      labRecordId,
+      labNodes: [{ id: 2, name: 'Running' }, { id: 3, name: 'Stopped' }],
+      consoleNodeIds: [2],
+      onOpenConsole
+    });
+    return onOpenConsole;
+  }
+
+  it('passes the running node and console mode to the lab page', async () => {
+    const onOpenConsole = renderConsolePanel();
+    await send('Open the second console');
+    await emit('open_console', request);
+    expect(onOpenConsole).toHaveBeenCalledOnce();
+    expect(onOpenConsole).toHaveBeenCalledWith(2, 'second');
+  });
+
+  it.each([
+    ['another lab', { lab_id: 'other-lab' }],
+    ['an unknown node', { node_id: 99 }],
+    ['a stopped node', { node_id: 3 }],
+    ['an invalid console mode', { console: 'external' }]
+  ])('ignores a request for %s', async (_description, change) => {
+    const onOpenConsole = renderConsolePanel();
+    await send('Open a console');
+    await emit('open_console', { ...request, ...change });
+    expect(onOpenConsole).not.toHaveBeenCalled();
+  });
+});
+
 describe('LabAssistant before sending', () => {
   it('says where requests go and what is left of today’s usage, and names the lab it is about', async () => {
     renderPanel();

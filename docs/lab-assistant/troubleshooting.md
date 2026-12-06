@@ -28,10 +28,11 @@ The assistant panel, approval cards, console banner and API results show why a r
 | --- | --- |
 | `no_profile` | The template lacks a supported console profile for commands. Open your own console to let the assistant read its screen. See [Console profiles](../reference/console-profiles.md). |
 | `node_stopped`, `console_not_telnet`, `console_unavailable`, `node_not_local` or `console_not_local` | Check that the node is running on the controller with a supported local text console. |
-| `console_in_use` | Another viewer or run is using this console. Wait for it to finish or close. |
+| `not_opened` | The built-in console did not connect before the wait expired. Keep the assistant panel open in the lab, check that the node is running, then retry. You can also open the built-in console yourself and ask again. |
+| `console_in_use` | Another viewer or run holds the console. Retry after the viewer closes it or the run finishes. |
 | `user_typing` or `user_busy` | Finish or clear the pending input and return the console to its idle prompt. |
 | `console_not_idle` | Open the node's console, bring it to a visible idle prompt, and retry with the console open. |
-| `unsafe_line` | The prompt probe saw a question, pager, sign-in prompt, or possible pending input. Handle it in the console, then retry from the idle prompt. |
+| `unsafe_line` | The prompt probe or console wake saw a question, pager, sign-in prompt or possible pending input. Handle it in the console, then retry from the idle prompt. |
 | `run_in_progress` | Wait for your other console command run to finish. |
 | `login_required` or `login_failed` | Save or check the node's console sign-in. A rejected sign-in stops the run before it types anything further. |
 | `privilege_required` | Enter privileged mode in your open console or close it and check the saved **Enable secret** for a hidden session. |
@@ -45,7 +46,9 @@ The assistant panel, approval cards, console banner and API results show why a r
 | `stopped_by_user` | Someone stopped the run. Check the result for any effects before trying again. |
 | `time_budget` | A multi-node command request ran out of time. Retry the remaining nodes in smaller groups. |
 
-An open console read can also return `open: false`. Open the node's built-in console yourself and ask again.
+A screen read can also return `open: false` when your console is disconnected. The assistant can open the built-in console and retry the read while you have its panel open in that lab.
+
+A graphical console can open in the browser while the tool reports `not_opened`. The tool detects attachment through the text console relay.
 
 ## Approvals and Autonomous sessions
 

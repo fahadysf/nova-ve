@@ -55,7 +55,7 @@ import secrets
 import itertools
 import time
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -408,6 +408,7 @@ class Turn:
     usage: dict | None = None
     journal: deque = field(default_factory=lambda: deque(maxlen=MAX_JOURNAL_EVENTS))
     seq: int = 0
+    open_console_seq: int | None = None
     updated: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
     finished_at: float | None = None
@@ -2072,12 +2073,22 @@ class LabAssistantService:
 
     def _emit(self, turn: Turn, event: str, data: Any) -> None:
         conversation = self._conversations.get(turn.conversation_id)
-        if conversation is not None and conversation.scrub_tails and event != "plan":
+        if conversation is not None and conversation.scrub_tails and event not in ("plan", "open_console"):
             # A console plan of this conversation ended: what is sent from now on never repeats its lines.
             data = self._scrubber(conversation)(data)
         turn.seq += 1
         turn.journal.append((turn.seq, event, json.dumps(data, ensure_ascii=False)))
         turn.updated.set()
+
+    @contextmanager
+    def _console_open_request(self, turn: Turn, data: dict):
+        """Replay the browser action only while its tool is waiting for an attachment."""
+        self._emit(turn, "open_console", data)
+        turn.open_console_seq = turn.seq
+        try:
+            yield
+        finally:
+            turn.open_console_seq = None
 
     async def events(self, user: UserRead, turn_id: str, last_event_id: int | None = None):
         """Server-sent events of one turn, replaying from ``last_event_id``."""
@@ -2096,7 +2107,8 @@ class LabAssistantService:
             if pending:
                 for seq, event, data in pending:
                     cursor = seq
-                    yield self._sse(seq, event, data)
+                    if event != "open_console" or seq == turn.open_console_seq:
+                        yield self._sse(seq, event, data)
                 continue
             # Return only once everything up to the current sequence was sent.
             if turn.status != TURN_RUNNING:
@@ -4401,6 +4413,9 @@ class LabAssistantService:
             turn.steps[:] = scrub(turn.steps)
             journal = deque(maxlen=turn.journal.maxlen)
             for seq, event, data in turn.journal:
+                if event == "open_console":
+                    journal.append((seq, event, data))
+                    continue
                 try:
                     payload = json.loads(data)
                 except ValueError:

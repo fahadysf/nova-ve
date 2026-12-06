@@ -77,6 +77,7 @@ OBSERVE_REGISTRY_TOOLS = frozenset({
 # when the console setting is on, a lab is open and the user may use the built-in consoles.
 CONSOLE_TOOLS = frozenset({
     "run_console_command", "run_console_commands", "read_console", "get_console_profile", "probe_console_prompt",
+    "open_console",
 })
 # Review tools (#562): each checks a change without making it and stores it as a plan awaiting the user's approval.
 # They share names with registry tools, but the assistant only ever runs its own (local) version.
@@ -98,7 +99,7 @@ CHECK_TOOLS = frozenset({"check_my_work"})
 CONSOLE_CONFIG_TOOLS = frozenset({"apply_console_config", "save_node_config", "inject_fault"})
 # Every review request: each stores a plan awaiting approval.
 REQUEST_TOOLS = REVIEW_TOOLS | CONSOLE_CONFIG_TOOLS
-LOCAL_TOOLS = OBSERVE_LOCAL_TOOLS | REQUEST_TOOLS | CHECK_TOOLS | {"probe_console_prompt"}
+LOCAL_TOOLS = OBSERVE_LOCAL_TOOLS | REQUEST_TOOLS | CHECK_TOOLS | {"probe_console_prompt", "open_console"}
 PROPOSAL_TOOLS = frozenset({"propose_lab_build", "propose_lab_edit", "propose_layout"})
 # Local tools whose success is a stored plan.
 PLAN_TOOLS = PROPOSAL_TOOLS | REQUEST_TOOLS
@@ -299,6 +300,10 @@ _CONSOLE_RULES = (
     "your answer, never invent it, and say when a command failed or a node was unavailable. The reasons "
     "console_in_use, user_typing, user_busy and login_required mean the user must close, stop typing in, leave "
     "configuration mode on or sign in to that console. run_in_progress means wait for your earlier run. "
+    "If read_console returns open: false or probe_console_prompt refuses with console_not_idle, call open_console "
+    "for that node, then retry when it opens or is already open. If the open fails or the prompt still needs "
+    "attention, tell the user what to do in the console. Open a console only when needed: commands already run "
+    "in the background. "
     "Before draft_snippet for a device in the open lab, call probe_console_prompt on a running node of that type, "
     "base the snippet's prompt on suggested, and pass that node_id to draft_snippet. The probe works without "
     "a profile. If the probe cannot suggest a pattern, say what it found and whether the prompt was verified. "
@@ -781,10 +786,24 @@ def _local_specs() -> list[model.ToolSpec]:
                 "Probe the idle prompt of a running node in the open lab. Takes the console briefly and presses Enter "
                 "up to three times. On silent Cisco IOS consoles, first sends Ctrl-R once to redraw the current line. "
                 "Returns the observed prompt and suggested regex, with redacted console lines. "
-                "Works without a console profile. Call before drafting a snippet for this device type. If the console "
-                "has no visible idle prompt, ask the user to open it and leave it at the idle prompt before retrying.",
+                "Works without a console profile. Call before drafting a snippet for this device type. If the probe "
+                "refuses with console_not_idle, use open_console before retrying.",
                 {
                     "type": "object", "properties": {"node_id": {"type": "integer", "minimum": 1}},
+                    "required": ["node_id"], "additionalProperties": False,
+                },
+            ),
+            model.ToolSpec(
+                "open_console",
+                "Open a running node's built-in console in the user's lab page and wait for it to attach. "
+                "A newly attached blank console may receive up to three Enter presses. Returns a redacted screen "
+                "and whether the console opened or was already open.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "node_id": {"type": "integer", "minimum": 1},
+                        "console": {"type": "string", "enum": ["primary", "second"], "default": "primary"},
+                    },
                     "required": ["node_id"], "additionalProperties": False,
                 },
             ),
@@ -1254,6 +1273,8 @@ class AgentLoop:
             return self._console_batch_label(args)
         if name == "read_console":
             return f"Read {subject}'s console screen" if subject else "Read a console screen"
+        if name == "open_console":
+            return f"Open {subject}'s console" if subject else "Open a console"
         if name == "probe_console_prompt":
             return f"Probe {subject}'s console prompt" if subject else "Probe a console prompt"
         if name == "get_console_profile":
@@ -1607,6 +1628,9 @@ class AgentLoop:
         if call.name == "probe_console_prompt":
             await self._probe_console_prompt(call)
             return
+        if call.name == "open_console":
+            await self._open_console(call)
+            return
         field, create = {
             "propose_lab_build": ("design", svc._create_plan),
             "propose_lab_edit": ("edits", svc._create_edit_plan),
@@ -1643,19 +1667,30 @@ class AgentLoop:
             # A new lab is never applied: the gate keeps a build a card (other_lab), like every ineligible plan.
             await self._autonomy(call, plan)
 
-    async def _probe_console_prompt(self, call: _Call) -> None:
-        """Probe only the open lab with the turn's lab-bound console grant."""
-        from app.services import lab_console_commands, lab_tasks
-        from app.services.console_recording import recording_lab_id
-        from app.services.lab_assistant import AssistantRefusal
+    async def _open_console(self, call: _Call) -> None:
+        node_id, console = call.args.get("node_id"), call.args.get("console", "primary")
+        if (set(call.args) - {"node_id", "console"} or type(node_id) is not int or node_id < 1
+                or console not in ("primary", "second")):
+            call.body = _error(422, 'Send a positive integer "node_id" and optionally "console" ("primary" or "second").')
+            return
+        await self._current_lab_console(call, node_id, console=console)
 
+    async def _probe_console_prompt(self, call: _Call) -> None:
         node_id = call.args.get("node_id")
         if set(call.args) != {"node_id"} or type(node_id) is not int or node_id < 1:
             call.body = _error(422, 'Send exactly one argument, "node_id", as a positive integer.')
             return
+        await self._current_lab_console(call, node_id)
+
+    async def _current_lab_console(self, call: _Call, node_id: int, *, console: str | None = None) -> None:
+        """Run a local console tool against the open lab with its lab-bound grant."""
+        from app.services import lab_console_commands, lab_tasks
+        from app.services.console_recording import recording_lab_id
+        from app.services.lab_assistant import AssistantRefusal
+
         grant, lab = self.acting_grant, self.conversation.lab
         if grant is None or lab is None:
-            call.body = _error(403, "Open a lab first to probe its console prompt.", reason="no_open_lab")
+            call.body = _error(403, "Open a lab first to use its console.", reason="no_open_lab")
             return
         principal = await self._lookup_grant(call, grant)
         if principal is None:
@@ -1668,10 +1703,18 @@ class AgentLoop:
         try:
             scoped = svc._scoped_target(user, lab, principal)
             lab_file, data = await lab_tasks.load_lab(scoped)
-            result = await lab_console_commands.get_console_command_service().probe_prompt(
+            commands = lab_console_commands.get_console_command_service()
+            kwargs = dict(
                 user=user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, data), lab_data=data, node_id=node_id,
                 audit=svc._console_audit(user, scoped, data, node_id),
             )
+            if console is not None:
+                call.body = await commands.open_console(
+                    **kwargs, console=console, request_open=lambda data: svc._console_open_request(self.turn, data),
+                )
+                call.ok = True
+                return
+            result = await commands.probe_prompt(**kwargs)
         except (lab_tasks.TaskError, AssistantRefusal) as exc:
             call.body = _error(exc.status, exc.message, reason=exc.reason)
             return

@@ -1118,8 +1118,8 @@
       return null;
     }
 
-    // ``builtin`` forces the embedded console: a snippet can only run on the
-    // built-in relay, whatever the external-console preference is.
+    // Snippets and the assistant use the built-in relay even when the
+    // external-console preference is on.
     if ($externalConsoleStore === 'on' && !options.builtin) {
       if (await launchExternalConsole(node, mode)) {
         return null;
@@ -1784,7 +1784,13 @@
               labId={isLabIndexRoute ? null : labId}
               labName={$labState.meta?.name || labId}
               labNodes={nodeList.map((node) => ({ id: node.id, name: node.name ?? '' }))}
+              labRecordId={$labState.labId === labId ? ($labState.meta?.id ?? null) : null}
+              consoleNodeIds={runningConsoleNodes.map((node) => node.id)}
               labRevision={$labState.revision}
+              onOpenConsole={(nodeId, mode) => {
+                const node = $labState.nodes[nodeId];
+                if (node) void openConsole(node, mode, { builtin: true });
+              }}
               onClose={closeAssistant}
               onPlan={(plan) => (assistantPlan = plan)}
               onApplied={(result) => {

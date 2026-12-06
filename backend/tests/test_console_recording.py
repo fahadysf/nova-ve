@@ -356,6 +356,17 @@ async def test_start_session_disabled_returns_none(tmp_path, monkeypatch):
         get_settings.cache_clear()
 
 
+def test_assistant_console_access_requires_the_relay_without_recordings_or_snippets(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "RECORDINGS_ENABLED", False)
+    monkeypatch.setattr(settings, "CONSOLE_SNIPPETS_ENABLED", False)
+    monkeypatch.setattr(settings, "LAB_ASSISTANT_CONSOLE_ENABLED", True)
+    monkeypatch.setattr(settings, "LAB_ASSISTANT_ENABLED", False)
+    assert not ConsoleRecordingService.relay_required(settings)
+    monkeypatch.setattr(settings, "LAB_ASSISTANT_ENABLED", True)
+    assert ConsoleRecordingService.relay_required(settings)
+
+
 def _write_recording(base, node_id=3, name="20261122-120000-abcd1234", *, metadata=None):
     directory = base / "lab-uuid-1" / str(node_id)
     directory.mkdir(parents=True, exist_ok=True)

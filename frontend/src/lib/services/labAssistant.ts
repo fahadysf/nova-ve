@@ -753,6 +753,7 @@ export type AssistantTurnEventName =
   | 'usage'
   | 'step'
   | 'notice'
+  | 'open_console'
   | 'autonomy_summary'
   | 'done';
 
@@ -760,6 +761,12 @@ export type AssistantTurnEvent = {
   id: number | null;
   event: AssistantTurnEventName;
   data: unknown;
+};
+
+export type AssistantOpenConsoleEvent = {
+  lab_id: string;
+  node_id: number;
+  console: 'primary' | 'second';
 };
 
 export type AutonomyGrantState = 'active' | 'stopped' | 'expired' | 'exhausted' | 'revoked';
@@ -1082,6 +1089,7 @@ const EVENT_NAMES: AssistantTurnEventName[] = [
   'usage',
   'step',
   'notice',
+  'open_console',
   'autonomy_summary',
   'done'
 ];

@@ -3,7 +3,7 @@
 
 // Lab editor page tests for the external-console toggle (#269) and Zen mode (#280).
 
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import LabEditorPage from '../src/routes/labs/[...id]/+page.svelte';
@@ -13,6 +13,7 @@ import { toastStore } from '$lib/stores/toasts';
 import { externalConsoleStore } from '$lib/stores/externalConsole';
 import { infoPanels } from '$lib/stores/infoPanels';
 import { setPagePathname, setPageParams } from './mocks/appStores';
+import { status, turn } from './labAssistantFixtures';
 
 const apiRequest = vi.fn();
 
@@ -45,7 +46,7 @@ vi.mock('../src/lib/components/canvas/TopologyCanvas.svelte', async () => {
   return { default: Stub };
 });
 
-const META = { id: 'sample.json', name: 'Sample Lab', path: 'sample.json' };
+const META = { id: 'eaef2c65-4ac7-4e2c-bd3d-848e4f470bb1', name: 'Sample Lab', path: 'sample.json' };
 const NODES = {
   '1': {
     id: 1,
@@ -121,6 +122,7 @@ describe('lab editor controls', () => {
     plantNode(undefined);
     externalConsoleStore.setMode('off');
     infoPanels.reset();
+    vi.unstubAllGlobals();
   });
 
   it('warns about legacy nodes returned by lab reconciliation', async () => {
@@ -337,5 +339,50 @@ describe('lab editor controls', () => {
     await waitFor(() => expect(container.querySelector('iframe')).not.toBeNull());
     const calledPaths = apiRequest.mock.calls.map((call) => String(call[0]));
     expect(calledPaths.some((path) => path.includes('external-console'))).toBe(false);
+  });
+
+  it('opens the assistant’s requested console in the workspace with external mode on', async () => {
+    window.sessionStorage.clear();
+    externalConsoleStore.setMode('on');
+    const stream = Object.assign(new EventTarget(), { close: vi.fn(), lastEventId: '1' });
+    const connect = vi.fn(function () { return stream; });
+    vi.stubGlobal('EventSource', connect);
+    servePath = (path) => {
+      if (path.startsWith('/api/lab-assistant/status')) {
+        return { code: 200, status: 'success', data: status() };
+      }
+      if (path === '/api/lab-assistant/turns') {
+        return { code: 200, status: 'success', data: turn() };
+      }
+      if (path === '/labs/sample.json/faults') {
+        return { code: 200, status: 'success', data: { lab_id: META.id, faults: [] } };
+      }
+      if (path === '/labs/sample.json/tasks') {
+        return { code: 200, status: 'success', data: { lab_id: META.id, revision: 1, tasks: [] } };
+      }
+      if (path === '/labs/sample.json/tasks/progress') {
+        return { code: 200, status: 'success', data: { lab_id: META.id, tasks: {} } };
+      }
+      return labLoadPayloads()[path] ?? { code: 200, status: 'success', data: {} };
+    };
+    render(LabEditorPage);
+    await fireEvent.click(await screen.findByTestId('toggle-lab-assistant'));
+    await screen.findByTestId('assistant-provider');
+    await fireEvent.input(screen.getByTestId('assistant-input'), { target: { value: 'Open the second console' } });
+    await fireEvent.click(screen.getByTestId('assistant-send'));
+    await waitFor(() => expect(connect).toHaveBeenCalledOnce());
+
+    await act(() => {
+      stream.dispatchEvent(new MessageEvent('open_console', {
+        data: JSON.stringify({ lab_id: META.id, node_id: 1, console: 'second' })
+      }));
+    });
+
+    const iframe = await screen.findByTitle('Guacamole console for router-1 (second)');
+    const url = new URL(iframe.getAttribute('src')!, window.location.origin);
+    expect(url.pathname).toBe('/api/labs/sample.json/nodes/1/html5');
+    expect(url.searchParams.get('console')).toBe('second');
+    expect(apiRequest.mock.calls.some(([path]) => String(path).includes('/external-console'))).toBe(false);
+    expect(clickedHrefs).toEqual([]);
   });
 });

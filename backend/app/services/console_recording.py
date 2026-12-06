@@ -697,11 +697,15 @@ class ConsoleRecordingService:
     def relay_required(settings) -> bool:
         """Whether HTML5 telnet consoles go through the relay.
 
-        The relay carries recordings and console snippets (#429). With
-        recording disabled it still exists for snippets, and then refuses to
-        record; with both off, guacd connects to the node directly.
+        The relay carries recordings, console snippets and lab assistant
+        screen access. It can serve the latter two with recording disabled.
         """
-        return bool(settings.RECORDINGS_ENABLED or settings.CONSOLE_SNIPPETS_ENABLED)
+        return bool(
+            getattr(settings, "RECORDINGS_ENABLED", True)
+            or getattr(settings, "CONSOLE_SNIPPETS_ENABLED", True)
+            or (getattr(settings, "LAB_ASSISTANT_ENABLED", False)
+                and getattr(settings, "LAB_ASSISTANT_CONSOLE_ENABLED", False))
+        )
 
     async def start_session(
         self,
