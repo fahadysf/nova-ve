@@ -206,7 +206,7 @@ describe('labAssistant event stream', () => {
     const { source } = setup();
     expect(source.url).toBe('/api/lab-assistant/turns/abc/events');
     expect(source.url).not.toContain('token');
-    for (const name of ['accepted', 'reset', 'progress', 'message', 'plan', 'design_error', 'usage', 'step', 'notice', 'done']) {
+    for (const name of ['accepted', 'reset', 'progress', 'message', 'plan', 'design_error', 'usage', 'step', 'notice', 'open_console', 'done']) {
       expect(source.listenerCount(name)).toBe(1);
     }
   });
@@ -215,9 +215,12 @@ describe('labAssistant event stream', () => {
     const { source, onEvent } = setup();
     source.emit('progress', { received_chars: 12, elapsed_ms: 300 }, '4');
     source.emit('plan', { plan: plan() }, '5');
-    expect(onEvent).toHaveBeenCalledTimes(2);
+    const data = { lab_id: 'lab-id', node_id: 3, console: 'second' };
+    source.emit('open_console', data, '6');
+    expect(onEvent).toHaveBeenCalledTimes(3);
     expect(onEvent.mock.calls[0][0]).toEqual({ id: 4, event: 'progress', data: { received_chars: 12, elapsed_ms: 300 } });
     expect(onEvent.mock.calls[1][0]).toMatchObject({ id: 5, event: 'plan', data: { plan: { kind: 'build' } } });
+    expect(onEvent.mock.calls[2][0]).toEqual({ id: 6, event: 'open_console', data });
   });
 
   it('reports a refused stream once and ignores a reconnecting one', () => {

@@ -91,6 +91,7 @@
     type AssistantMessage,
     type AssistantMode,
     type AssistantNotice,
+    type AssistantOpenConsoleEvent,
     type AssistantPlan,
     type AssistantProgress,
     type AssistantStatus,
@@ -101,11 +102,15 @@
   } from '$lib/services/labAssistant';
   import type { HintLevel } from '$lib/services/labTasks';
 
-  /** Lab the assistant is open in, or null for the labs index. */
+  /** Route path of the open lab, or null for the labs index. */
   export let labId: string | null = null;
   export let labName: string = '';
   /** The open lab's nodes, for the task editor's node choice. */
   export let labNodes: { id: number; name: string }[] = [];
+  /** Lab identity and running nodes from the page's current snapshot. */
+  export let labRecordId: string | null = null;
+  export let consoleNodeIds: number[] = [];
+  export let onOpenConsole: (nodeId: number, mode: AssistantOpenConsoleEvent['console']) => void = () => {};
   export let onClose: () => void = () => {};
   /**
    * Revision of the open lab as the canvas currently holds it. A layout plan
@@ -666,6 +671,17 @@
         if (step) {
           steps = upsertStep(steps, step);
           void scrollLog();
+        }
+        break;
+      }
+      case 'open_console': {
+        const request = event.data as Partial<AssistantOpenConsoleEvent> | null;
+        if (
+          labId && labRecordId && request?.lab_id === labRecordId &&
+          typeof request.node_id === 'number' && consoleNodeIds.includes(request.node_id) &&
+          (request.console === 'primary' || request.console === 'second')
+        ) {
+          onOpenConsole(request.node_id, request.console);
         }
         break;
       }

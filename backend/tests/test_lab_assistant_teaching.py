@@ -7,6 +7,7 @@ The real application serves the turns. The console screen comes from a fake
 service the test scripts, and recordings are real files in the lab's sidecar,
 so the scope rules that answer are the recordings routes' own.
 """
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from app.routers.labs import _recording_lab_file
 from app.services import lab_assistant as lab_assistant_service
 from app.services import lab_assistant_agent as agent
 from app.services import lab_assistant_model as model
+from app.services import lab_console_automation as lca
 from app.services import lab_console_commands as lcc
 from app.services.console_recording import lab_recordings_dir, recording_lab_id
 from tests.test_lab_assistant import BASE, EXISTING_ID
@@ -333,6 +335,61 @@ async def test_probe_refusal_tells_the_model_to_use_the_open_console(client, who
     result = payload(tool_messages(service.script.calls[-1])[-1])
     assert result["error"] == {"code": 409, "reason": "console_not_idle"}
     assert "visible idle prompt" in result["untrusted_message"] and "with the console open" in result["untrusted_message"]
+
+
+@pytest.mark.parametrize("running", [True, False])
+async def test_assistant_streams_open_console_while_waiting_and_reports_precondition_errors(
+    client, labs, console, make_service, monkeypatch, audit_events, running,
+):
+    seed(labs)
+    for mode in agent.MODES:
+        assert "open_console" in agent.allowed_tools(mode, console=True)
+        assert "open_console" not in agent.allowed_tools(mode, console=False)
+    assert "open_console" not in agent.PLAN_TOOLS
+
+    monkeypatch.setattr(lcc, "OPEN_CONSOLE_WAIT", 0.25)
+    monkeypatch.setattr(lcc.NodeRuntimeService, "is_node_running", lambda *_: running)
+    monkeypatch.setattr(lcc.NodeRuntimeService, "console_info", lambda *_, **__: {
+        "host": "127.0.0.1", "port": 12345, "console": "telnet",
+    })
+    recorder = lcc.ConsoleRecordingService()
+    commands = lcc.ConsoleCommandService(automation=lca.LabConsoleAutomationService(recorder=recorder))
+    monkeypatch.setattr(lcc, "get_console_command_service", lambda: commands)
+    service = make_service(use(call("open_console", node_id=1, console="second")), say("The console did not attach."))
+    response = await client.post(f"{BASE}/turns", json={"message": "Open the second console.", "lab": LAB})
+    assert response.status_code == 202, response.text
+    record_ = service._turns[response.json()["data"]["id"]]
+    async with asyncio.timeout(5):
+        events = [event async for chunk in service.events(ALICE, record_.id) for event in parse_sse(chunk)]
+    await record_.task
+    await service.settle()
+
+    open_events = [event["data"] for event in events if event["event"] == "open_console"]
+    assert record_.steps[0]["label"] == "Open R1's console"
+    assert record_.steps[0]["status"] == ("ok" if running else "error")
+    message = tool_messages(service.script.calls[-1])[0]
+    reason = "not_opened" if running else "node_stopped"
+    assert message["is_error"] == (not running)
+    if running:
+        assert open_events == [{"node_id": 1, "console": "second", "lab_id": EXISTING_ID}]
+        result = payload(message)["untrusted_data"]
+        assert (result["opened"], result["already_open"], result["presses"], result["reason"]) == (
+            False, False, 0, reason,
+        )
+    else:
+        assert not open_events
+        assert payload(message)["error"] == {"code": 409, "reason": reason}
+    tool_audit, = [entry for entry in audit_events if entry.event == "assistant.tool"]
+    assert tool_audit.outcome == ("success" if running else "failed")
+    assert tool_audit.detail["tool"] == "open_console"
+    audit, = [entry for entry in audit_events if entry.event == "console.assistant_open"]
+    assert (audit.actor, audit.target_id) == ("alice", 1)
+    assert audit.detail == {
+        "node_type": "qemu", "template": "router",
+        "node_id": 1, "console": "second", "outcome": reason, "already_open": False, "presses": 0,
+    }
+    replay = (await client.get(f"{BASE}/turns/{record_.id}/events")).text
+    assert "event: open_console\n" not in replay
 
 
 async def test_saving_a_drafted_snippet_needs_an_administrator(client, who, labs, console, store, make_service):

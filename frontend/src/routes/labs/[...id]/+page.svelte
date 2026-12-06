@@ -115,6 +115,7 @@
     mode: 'primary' | 'second';
     src: string;
     requestId: number;
+    autoFocus: boolean;
     // #429 — per-launch nonce of the built-in console behind this tab. The
     // HTML5 endpoint hands it to the relay session it creates and the snippet
     // runner sends it back, so a run targets this tab's console and never
@@ -1038,9 +1039,12 @@
   }
 
   /** A console reload: a new relay session, so a new attachment nonce. */
-  function reloadedTab(tab: ConsoleTab): ConsoleTab {
+  function reloadedTab(tab: ConsoleTab, autoFocus = true): ConsoleTab {
     const attachment = newAttachmentNonce();
-    return { ...tab, attachment, src: buildHtml5ConsoleUrl(tab.nodeId, tab.mode, attachment), requestId: Date.now() };
+    return {
+      ...tab, attachment, src: buildHtml5ConsoleUrl(tab.nodeId, tab.mode, attachment),
+      requestId: Date.now(), autoFocus
+    };
   }
 
   function reloadFloatingConsole(tabId: number) {
@@ -1111,15 +1115,15 @@
   async function openConsole(
     node: NodeData,
     mode: 'primary' | 'second' = 'primary',
-    options: { builtin?: boolean } = {}
+    options: { builtin?: boolean; focus?: boolean; reconnect?: boolean } = {}
   ): Promise<ConsoleTab | null> {
     if (node.status !== 2 || node.transientStatus) {
       toastStore.push('Start the node before opening the HTML5 console.');
       return null;
     }
 
-    // ``builtin`` forces the embedded console: a snippet can only run on the
-    // built-in relay, whatever the external-console preference is.
+    // Snippets and the assistant use the built-in relay even when the
+    // external-console preference is on.
     if ($externalConsoleStore === 'on' && !options.builtin) {
       if (await launchExternalConsole(node, mode)) {
         return null;
@@ -1130,6 +1134,7 @@
     const existingTab = consoleWorkspace?.tabs.find(
       (tab) => tab.nodeId === node.id && (tab.mode ?? 'primary') === mode
     );
+    const focus = options.focus ?? true;
     if (existingTab) {
       if (consoleWorkspace?.mode === 'floating') {
         updateFloatingWindow(existingTab.id, { minimized: false });
@@ -1137,8 +1142,15 @@
       } else {
         replaceConsoleWindow((workspace) => ({ ...workspace, minimized: false, activeTabId: existingTab.id }));
       }
+      if (options.reconnect) return reloadConsoleTab(existingTab.id, focus);
+      if (focus && !existingTab.autoFocus) {
+        replaceConsoleWindow((workspace) => ({
+          ...workspace,
+          tabs: workspace.tabs.map((tab) => tab.id === existingTab.id ? { ...tab, autoFocus: true } : tab)
+        }));
+      }
       await tick();
-      focusGuacamoleWindow(existingTab.id);
+      if (focus) focusGuacamoleWindow(existingTab.id);
       return existingTab;
     }
 
@@ -1153,6 +1165,7 @@
       mode,
       src: buildHtml5ConsoleUrl(node.id, mode, attachment),
       requestId: Date.now(),
+      autoFocus: focus,
       attachment,
       floating: defaultFloatingWindowBounds(offsetIndex)
     };
@@ -1164,7 +1177,7 @@
     consoleWorkspace = nextWorkspace;
     void refreshRecordingState(nextTab);
     await tick();
-    focusGuacamoleWindow(nextTab.id);
+    if (focus) focusGuacamoleWindow(nextTab.id);
     return nextTab;
   }
 
@@ -1229,18 +1242,20 @@
     }
   }
 
-  async function reloadConsoleTab(tabId: number) {
-    if (!consoleWorkspace) return;
+  async function reloadConsoleTab(tabId: number, focus = true): Promise<ConsoleTab | null> {
+    if (!consoleWorkspace) return null;
     const targetTab = consoleWorkspace.tabs.find((tab) => tab.id === tabId);
-    if (!targetTab) return;
+    if (!targetTab) return null;
+    const nextTab = reloadedTab(targetTab, focus);
     // A reload opens a fresh console session, which starts unrecorded.
     recordingStates = { ...recordingStates, [targetTab.id]: false };
     consoleWorkspace = {
       ...consoleWorkspace,
       minimized: false,
-      tabs: consoleWorkspace.tabs.map((tab) => (tab.id === targetTab.id ? reloadedTab(tab) : tab))
+      tabs: consoleWorkspace.tabs.map((tab) => (tab.id === targetTab.id ? nextTab : tab))
     };
-    setTimeout(() => focusGuacamoleWindow(targetTab.id), 0);
+    if (focus) setTimeout(() => focusGuacamoleWindow(targetTab.id), 0);
+    return nextTab;
   }
 
   async function reloadConsole() {
@@ -1784,7 +1799,14 @@
               labId={isLabIndexRoute ? null : labId}
               labName={$labState.meta?.name || labId}
               labNodes={nodeList.map((node) => ({ id: node.id, name: node.name ?? '' }))}
+              labRecordId={$labState.labId === labId ? ($labState.meta?.id ?? null) : null}
+              consoleNodeIds={runningConsoleNodes.map((node) => node.id)}
               labRevision={$labState.revision}
+              onOpenConsole={(nodeId, mode) => {
+                const node = $labState.nodes[nodeId];
+                // The server requests an open when this console has no attached relay.
+                if (node) void openConsole(node, mode, { builtin: true, focus: false, reconnect: true });
+              }}
               onClose={closeAssistant}
               onPlan={(plan) => (assistantPlan = plan)}
               onApplied={(result) => {
@@ -1978,6 +2000,7 @@
                     role="presentation"
                     class={`absolute inset-0 h-full w-full ${tab.id === consoleWorkspace.activeTabId ? 'block' : 'hidden'}`}
                     on:mouseenter={() => {
+                      if (!tab.autoFocus) return;
                       if (consoleWorkspace?.activeTabId !== tab.id) {
                         selectConsoleTab(tab.id);
                       } else {
@@ -2000,7 +2023,7 @@
                       class="h-full w-full border-0"
                       on:load={(event) => {
                         trackConsoleFocus(event.currentTarget as HTMLIFrameElement);
-                        if (consoleWorkspace?.activeTabId === tab.id) {
+                        if (tab.autoFocus && consoleWorkspace?.activeTabId === tab.id) {
                           focusGuacamoleWindow(tab.id);
                         }
                       }}
@@ -2134,7 +2157,7 @@
               <div
                 role="presentation"
                 class="relative min-h-0 flex-1 border-t border-gray-950 bg-black"
-                on:mouseenter={() => focusGuacamoleWindow(tab.id)}
+                on:mouseenter={() => { if (tab.autoFocus) focusGuacamoleWindow(tab.id); }}
               >
                 <ConsoleLeaseBanner
                   lease={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
@@ -2149,7 +2172,7 @@
                   data-console-tab-id={tab.id}
                   tabindex="-1"
                   class="h-full w-full border-0"
-                  on:load={() => focusGuacamoleWindow(tab.id)}
+                  on:load={() => { if (tab.autoFocus) focusGuacamoleWindow(tab.id); }}
                 ></iframe>
               </div>
             </div>
