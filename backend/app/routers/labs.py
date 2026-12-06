@@ -50,7 +50,6 @@ from app.services.async_utils import notify_after_mutation, run_mutation, wait_f
 from app.services.guacamole_db_service import GuacamoleDatabaseError, GuacamoleDatabaseService
 from app.services.console_recording import (
     ASSISTANT_FOLDER,
-    ConsoleRecordingService,
     lab_recordings_sidecar,
     attachment_problem,
     get_console_recorder,
@@ -341,8 +340,16 @@ def _can_open_lab(current_user: UserRead, lab_path: str) -> bool:
 
 
 def _console_relay_needed() -> bool:
-    """Whether an HTML5 telnet launch goes through the recording relay."""
-    return ConsoleRecordingService.relay_required(get_settings())
+    """Whether an HTML5 telnet launch goes through the recording relay.
+
+    The relay carries recordings and console snippets. Snippets can run on
+    any supported telnet console. A console takes the direct path when both
+    features are disabled.
+    """
+    settings = get_settings()
+    return bool(
+        getattr(settings, "RECORDINGS_ENABLED", True) or getattr(settings, "CONSOLE_SNIPPETS_ENABLED", True)
+    )
 
 
 def _recording_lab_file(scoped_path: str) -> Path:

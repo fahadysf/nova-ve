@@ -19,10 +19,12 @@ New labs, node removal, node wipes, actions that connect the lab to external net
 With console access enabled and HTML5 console permission, the assistant can use these console tools in any mode.
 
 - `read_console` reads a redacted screen tail from your own open console, even on a node without a console profile.
-- `open_console` opens a running node's built-in console in the current lab page. It defaults to the primary console and can also open the second console if the node has one. It waits up to 15 seconds for the browser console to connect, then returns a redacted screen tail. On a newly opened, blank console it may press Enter up to three times, stopping when a line appears. If the console is already attached, it reads the screen without opening a tab or sending keys.
+- `open_console` opens or reconnects a running node's local built-in text console in the current lab page. It requires console snippets and defaults to the primary console. Select `second` to use a supported secondary console. On a newly attached, blank console it may press Enter up to three times, stopping when a line appears. If the console is already attached, it reads the screen without opening a tab or sending keys.
 - `run_console_command` and `run_console_commands` run allowed commands using a supported console profile. They can connect in the background when you have no console open.
 - `get_console_profile` shows which commands and console operations a profile supports.
 - `probe_console_prompt` observes the device's idle prompt for a snippet draft.
+
+An `open_console` result includes `opened`, `already_open`, the number of Enter `presses`, a `screen` with redacted `text`, `profile` and `note`, and a `reason` when applicable. A 15-second attachment timeout returns `opened: false` with `reason: "not_opened"`. If input checks stop the wake after attachment, the result still has `opened: true` and reports the reason. Precondition failures such as `node_stopped` and `console_in_use` before attachment return tool errors.
 
 The assistant can open a console when it needs a screen or a visible prompt. A text console connected through the built-in relay supports attachment detection, screen reads and wake. While the assistant controls console input, keys you type are ignored. Use **Stop assistant** on the console banner to stop a command run. See [Console access](../user-guides/lab-assistant.md#console-access) and [Console profiles](../reference/console-profiles.md).
 

@@ -28,7 +28,7 @@ The assistant panel, approval cards, console banner and API results show why a r
 | --- | --- |
 | `no_profile` | The template lacks a supported console profile for commands. Open your own console to let the assistant read its screen. See [Console profiles](../reference/console-profiles.md). |
 | `node_stopped`, `console_not_telnet`, `console_unavailable`, `node_not_local` or `console_not_local` | Check that the node is running on the controller with a supported local text console. |
-| `not_opened` | The built-in console did not connect before the wait expired. Keep the assistant panel open in the lab, check that the node is running, then retry. You can also open the built-in console yourself and ask again. |
+| `not_opened` | The lab page did not attach your built-in console within 15 seconds. This can happen when the lab page is closed or you are using only the API. Open the lab in a browser and retry from its assistant panel. |
 | `console_in_use` | Another viewer or run holds the console. Retry after the viewer closes it or the run finishes. |
 | `user_typing` or `user_busy` | Finish or clear the pending input and return the console to its idle prompt. |
 | `console_not_idle` | Open the node's console, bring it to a visible idle prompt, and retry with the console open. |
@@ -46,9 +46,7 @@ The assistant panel, approval cards, console banner and API results show why a r
 | `stopped_by_user` | Someone stopped the run. Check the result for any effects before trying again. |
 | `time_budget` | A multi-node command request ran out of time. Retry the remaining nodes in smaller groups. |
 
-A screen read can also return `open: false` when your console is disconnected. The assistant can open the built-in console and retry the read while you have its panel open in that lab.
-
-A graphical console can open in the browser while the tool reports `not_opened`. The tool detects attachment through the text console relay.
+A screen read returns `open: false` when you have no attached built-in console for that node. The assistant can open or reconnect it and retry the read while you have its panel open in the lab.
 
 ## Approvals and Autonomous sessions
 

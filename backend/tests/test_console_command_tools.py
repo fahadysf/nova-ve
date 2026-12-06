@@ -1076,6 +1076,8 @@ async def test_the_prompt_tells_the_model_what_the_console_allows(client, make_s
     assert "run_console_commands batch" in on and "never invent it" in on
     assert "call probe_console_prompt on a running node" in on and "pass that node_id to draft_snippet" in on
     assert "read_console returns open: false" in on and "console_not_idle, call open_console" in on
+    assert "returns not_opened" in on and "retry only when they have it open" in on
+    assert "Do not loop on open_console" in on
     assert "commands already run in the background" in on
     assert "Never try to change configuration" in on and "not available to you" not in on
 

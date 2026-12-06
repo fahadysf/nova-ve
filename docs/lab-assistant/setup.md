@@ -46,7 +46,7 @@ Enter an endpoint and model, then select **Test connection**. The test uses the 
 | Setting | Default | Range and effect |
 | --- | --- | --- |
 | **Let the assistant use tools** | On | Lets a model use nova-ve tools. With tools off, the assistant answers from the lab summary and can still draft builds, edits and layouts for confirmation. |
-| **Let the assistant read node consoles** | Off | With tools on, lets accounts with HTML5 console permission open built-in consoles, read open screens, run allowed console commands and request console configuration in write modes. The separate screen-read tool, prompt probes and command runs require console snippets, which are enabled by default (`NOVA_VE_CONSOLE_SNIPPETS_ENABLED`). See [what goes to the provider](security.md#what-is-sent-to-the-model-provider). |
+| **Let the assistant read node consoles** | Off | With tools on, lets accounts with HTML5 console permission read open screens, run allowed console commands and request console configuration in write modes. Live screens and commands use the console snippets engine, which is enabled by default (`NOVA_VE_CONSOLE_SNIPPETS_ENABLED`). See [what goes to the provider](security.md#what-is-sent-to-the-model-provider). |
 | **Review mode roles** | Admin, Editor, User | Choose which roles can use Review. The mode requires tools. |
 | **Maximum tool calls per answer (1–100)** | 24 | Whole number from 1 to 100. At the limit the assistant answers from what it gathered. |
 | **Allow Autonomous mode** | Off | Allows eligible users to opt in for one conversation with an open lab. Requires tools. Turning off Autonomous, the assistant or its tools ends all live grants and stops their answers. |

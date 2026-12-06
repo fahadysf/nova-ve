@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import pytest
 import pytest_asyncio
 
+from app.config import get_settings
 from app.services import lab_console_automation as lca
 from app.services import lab_console_commands as lcc
 from app.services.console_recording import ConsoleRecordingService, RecordingSession
@@ -143,11 +144,39 @@ async def test_open_requires_console_permission_and_a_running_node_in_the_lab(ma
     node_id = NODE_ID + 1 if reason == "node_not_found" else NODE_ID
     user = ADMIN.model_copy(update={"html5": False}) if reason == "html5_disabled" else ADMIN
 
-    result = await lab.open(node_id=node_id, user=user)
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await lab.open(node_id=node_id, user=user)
 
-    assert result["reason"] == reason
-    assert not result["opened"] and not result["already_open"] and result["presses"] == 0
+    assert refused.value.reason == reason
     assert not lab.events
+
+
+@pytest.mark.parametrize("attached", [False, True])
+async def test_open_requires_console_snippets_even_with_an_attached_console(make_console, monkeypatch, attached):
+    lab = make_console()
+    if attached:
+        lab.attach(initial="R1#")
+    monkeypatch.setattr(get_settings(), "CONSOLE_SNIPPETS_ENABLED", False)
+
+    with pytest.raises(lcc.ConsoleCommandError, match="Console automation is disabled") as refused:
+        await lab.open()
+
+    assert refused.value.reason == "feature_disabled"
+    assert not lab.events
+    assert_audit(lab, "feature_disabled")
+
+
+@pytest.mark.parametrize("kind", ["vnc", "rdp"])
+async def test_open_refuses_graphical_consoles_without_an_open_request(make_console, monkeypatch, kind):
+    lab = make_console()
+    seed_runtime(monkeypatch, PRIMARY_PORT, console=kind)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await lab.open()
+
+    assert refused.value.reason == "console_not_telnet"
+    assert not lab.events
+    assert_audit(lab, "console_not_telnet")
 
 
 @pytest.mark.parametrize(("template", "profile"), [("iol", "ios"), ("unknown", None)])
@@ -206,17 +235,17 @@ async def test_open_times_out_without_a_panel_and_requests_the_second_console(ma
 @pytest.mark.parametrize("during_wait", [False, True])
 async def test_open_refuses_an_endpoint_held_by_another_viewer(make_console, during_wait):
     lab = make_console()
-    if during_wait:
-        task = asyncio.create_task(lab.open())
-        await asyncio.wait_for(lab.requested.wait(), 1)
-        _, device = lab.attach(username=OTHER.username)
-        result = await task
-    else:
-        _, device = lab.attach(username=OTHER.username)
-        result = await lab.open()
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        if during_wait:
+            task = asyncio.create_task(lab.open())
+            await asyncio.wait_for(lab.requested.wait(), 1)
+            _, device = lab.attach(username=OTHER.username)
+            await task
+        else:
+            _, device = lab.attach(username=OTHER.username)
+            await lab.open()
 
-    assert result["reason"] == "console_in_use"
-    assert not result["opened"] and not result["already_open"] and result["presses"] == 0
+    assert refused.value.reason == "console_in_use"
     assert bool(lab.events) is during_wait and not device.received
     assert_audit(lab, "console_in_use")
 
@@ -278,6 +307,39 @@ async def test_open_leaves_a_visible_unsafe_line_alone(make_console, line):
     assert result["reason"] == "unsafe_line" and result["presses"] == 0 and not device.received
     assert not session.console_busy and not lab.service.busy(ADMIN.username)
     assert_audit(lab, "unsafe_line")
+
+
+async def test_open_does_not_wake_a_blank_console_after_browser_input(make_console):
+    lab = make_console()
+    task = asyncio.create_task(lab.open())
+    await asyncio.wait_for(lab.requested.wait(), 1)
+    session, device = lab.attach()
+    browser = Stream()
+    browser.feed("partial command", "")
+    await session._pump_input(browser, device)
+    session._observe_output("\r\n")
+    assert not session.console_input_pending and session.console_input_position == 0
+
+    result = await task
+
+    assert result["opened"] and result["presses"] == 0 and result["reason"] == "user_typing"
+    assert not result["screen"]["text"].strip() and device.received == ["partial command"]
+    assert not session.console_busy and not lab.service.busy(ADMIN.username)
+    assert_audit(lab, "user_typing")
+
+
+async def test_open_does_not_wake_a_console_when_the_user_has_a_run_in_progress(make_console):
+    lab = make_console()
+    lab.service._busy.add(ADMIN.username)
+    task = asyncio.create_task(lab.open())
+    await asyncio.wait_for(lab.requested.wait(), 1)
+    session, device = lab.attach()
+
+    result = await task
+
+    assert result["opened"] and result["presses"] == 0 and result["reason"] == "run_in_progress"
+    assert not device.received and not session.console_busy and lab.service.busy(ADMIN.username)
+    assert_audit(lab, "run_in_progress")
 
 
 @pytest.mark.parametrize(("ending", "outcome"), [

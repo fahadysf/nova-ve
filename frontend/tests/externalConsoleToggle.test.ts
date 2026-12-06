@@ -341,9 +341,14 @@ describe('lab editor controls', () => {
     expect(calledPaths.some((path) => path.includes('external-console'))).toBe(false);
   });
 
-  it('opens the assistant’s requested console in the workspace with external mode on', async () => {
+  it.each([
+    ['open', 'tabbed'],
+    ['open', 'floating'],
+    ['reconnect', 'tabbed'],
+    ['reconnect', 'floating'],
+  ] as const)('lets the assistant %s a built-in %s console without moving focus', async (action, layout) => {
+    document.cookie = `novaVeConsoleMode=${layout}; path=/`;
     window.sessionStorage.clear();
-    externalConsoleStore.setMode('on');
     const stream = Object.assign(new EventTarget(), { close: vi.fn(), lastEventId: '1' });
     const connect = vi.fn(function () { return stream; });
     vi.stubGlobal('EventSource', connect);
@@ -366,22 +371,57 @@ describe('lab editor controls', () => {
       return labLoadPayloads()[path] ?? { code: 200, status: 'success', data: {} };
     };
     render(LabEditorPage);
+    const mode = action === 'reconnect' ? 'primary' : 'second';
+    const title = mode === 'second' ? 'Guacamole console for router-1 (second)' : 'Guacamole console for router-1';
+    let existing: HTMLElement | undefined;
+    let originalSrc: string | null = null;
+    if (action === 'reconnect') {
+      plantNode(NODES['1']);
+      await fireEvent.click(await screen.findByTestId('canvas-console-button'));
+      const iframe = await screen.findByTitle(title);
+      expect(iframe).toHaveFocus();
+      existing = iframe;
+      originalSrc = iframe.getAttribute('src');
+    }
+    externalConsoleStore.setMode('on');
     await fireEvent.click(await screen.findByTestId('toggle-lab-assistant'));
     await screen.findByTestId('assistant-provider');
-    await fireEvent.input(screen.getByTestId('assistant-input'), { target: { value: 'Open the second console' } });
+    const input = screen.getByTestId('assistant-input');
+    await fireEvent.input(input, { target: { value: 'Open the console' } });
     await fireEvent.click(screen.getByTestId('assistant-send'));
     await waitFor(() => expect(connect).toHaveBeenCalledOnce());
+    input.focus();
+    if (existing) {
+      await fireEvent.mouseEnter(existing.parentElement!);
+      expect(existing).toHaveFocus();
+      input.focus();
+    }
 
     await act(() => {
       stream.dispatchEvent(new MessageEvent('open_console', {
-        data: JSON.stringify({ lab_id: META.id, node_id: 1, console: 'second' })
+        data: JSON.stringify({ lab_id: META.id, node_id: 1, console: mode })
       }));
     });
 
-    const iframe = await screen.findByTitle('Guacamole console for router-1 (second)');
+    const iframe = await screen.findByTitle(title);
     const url = new URL(iframe.getAttribute('src')!, window.location.origin);
     expect(url.pathname).toBe('/api/labs/sample.json/nodes/1/html5');
-    expect(url.searchParams.get('console')).toBe('second');
+    expect(url.searchParams.get('console')).toBe(mode === 'second' ? 'second' : null);
+    if (existing && originalSrc) {
+      const previousUrl = new URL(originalSrc, window.location.origin);
+      expect(iframe).toBe(existing);
+      expect(url.searchParams.get('attachment')).not.toBe(previousUrl.searchParams.get('attachment'));
+    }
+    expect(input).toHaveFocus();
+    await fireEvent.load(iframe);
+    // Manual reconnects also schedule a focus callback after the DOM updates.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(input).toHaveFocus();
+    // Opening under a stationary pointer can trigger mouseenter as well.
+    await fireEvent.mouseEnter(iframe.parentElement!);
+    expect(input).toHaveFocus();
+    await fireEvent.pointerDown(iframe.closest('[role="dialog"]')!);
+    await waitFor(() => expect(iframe).toHaveFocus());
     expect(apiRequest.mock.calls.some(([path]) => String(path).includes('/external-console'))).toBe(false);
     expect(clickedHrefs).toEqual([]);
   });

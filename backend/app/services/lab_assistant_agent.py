@@ -301,8 +301,10 @@ _CONSOLE_RULES = (
     "console_in_use, user_typing, user_busy and login_required mean the user must close, stop typing in, leave "
     "configuration mode on or sign in to that console. run_in_progress means wait for your earlier run. "
     "If read_console returns open: false or probe_console_prompt refuses with console_not_idle, call open_console "
-    "for that node, then retry when it opens or is already open. If the open fails or the prompt still needs "
-    "attention, tell the user what to do in the console. Open a console only when needed: commands already run "
+    "for that node, then retry when it opens or is already open. If open_console returns not_opened, ask the user "
+    "to open the lab page in their browser and retry only when they have it open. Do not loop on open_console. "
+    "For other refusals or a prompt that still needs attention, tell the user what to do in the console. "
+    "Open a console only when needed: commands already run "
     "in the background. "
     "Before draft_snippet for a device in the open lab, call probe_console_prompt on a running node of that type, "
     "base the snippet's prompt on suggested, and pass that node_id to draft_snippet. The probe works without "
@@ -795,9 +797,10 @@ def _local_specs() -> list[model.ToolSpec]:
             ),
             model.ToolSpec(
                 "open_console",
-                "Open a running node's built-in console in the user's lab page and wait for it to attach. "
-                "A newly attached blank console may receive up to three Enter presses. Returns a redacted screen "
-                "and whether the console opened or was already open.",
+                "Open or reconnect a running node's local built-in text console in the user's lab page. "
+                "A newly attached blank console may receive up to three Enter presses. Returns opened, already_open, "
+                "presses, a redacted screen, and a reason if attachment timed out (not_opened) or the wake stopped. "
+                "If the console cannot be requested, returns a tool error.",
                 {
                     "type": "object",
                     "properties": {
@@ -1709,22 +1712,22 @@ class AgentLoop:
                 audit=svc._console_audit(user, scoped, data, node_id),
             )
             if console is not None:
-                call.body = await commands.open_console(
+                result = await commands.open_console(
                     **kwargs, console=console, request_open=lambda data: svc._console_open_request(self.turn, data),
                 )
-                call.ok = True
-                return
-            result = await commands.probe_prompt(**kwargs)
+            else:
+                result = await commands.probe_prompt(**kwargs)
         except (lab_tasks.TaskError, AssistantRefusal) as exc:
             call.body = _error(exc.status, exc.message, reason=exc.reason)
             return
         except lab_console_commands.ConsoleCommandError as exc:
             call.body = _error(exc.code, exc.message, reason=exc.reason)
             return
-        if result.get("reason") == "redacted":
-            self.prompt_observations[node_id] = None
-        elif result.get("observed_line"):
-            self.prompt_observations[node_id] = result["observed_line"]
+        if console is None:
+            if result.get("reason") == "redacted":
+                self.prompt_observations[node_id] = None
+            elif result.get("observed_line"):
+                self.prompt_observations[node_id] = result["observed_line"]
         call.ok, call.body = True, result
 
     def _draft_snippet(self, call: _Call) -> None:

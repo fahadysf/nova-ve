@@ -149,7 +149,7 @@ from app.services.lab_console_automation import (
     get_console_automation,
     node_identity,
 )
-from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
+from app.services.node_runtime_service import NodeRuntimeService
 from app.services.snippet_definitions import (
     MAX_LINE_FOR_PATTERN,
     PATTERN_MAX,
@@ -2837,36 +2837,28 @@ class ConsoleCommandService:
         try:
             if not getattr(user, "html5", True):
                 raise ConsoleCommandError("html5_disabled")
-            node = (lab_data.get("nodes") or {}).get(str(node_id))
-            if not isinstance(node, dict):
-                raise ConsoleCommandError("node_not_found")
-            runtime = NodeRuntimeService()
-            if not runtime.is_node_running(lab_id, node_id):
-                raise ConsoleCommandError("node_stopped")
             automation = self._automation()
-            recorder = automation._recorder()
-            key = (lab_file, lab_id, node_id, console, username)
-            session = recorder.find_attached(*key)
-            detail["already_open"] = session is not None
-            profile = _screen_profile(node)
+            try:
+                target = automation._target(lab_file, lab_id, lab_data, node_id, console, username, require_snippet=False)
+            except SnippetStartError as exc:
+                if exc.reason == "node_missing":
+                    raise ConsoleCommandError("node_not_found", exc.message, code=exc.code) from None
+                raise _refusal(exc) from None
+            profile = _screen_profile(target.node)
             screen = _console_screen(profile)
-            if session is None:
-                try:
-                    info = await asyncio.to_thread(runtime.console_info, dict(lab_data), node_id, mode=console)
-                except NodeRuntimeError:
-                    raise ConsoleCommandError(
-                        "console_unavailable" if runtime.is_node_running(lab_id, node_id) else "node_stopped",
-                    ) from None
-                endpoint = (info["host"], int(info["port"]))
-                # The browser may have attached on its own while the endpoint was being resolved.
-                session = recorder.find_attached(*key)
-                detail["already_open"] = session is not None
+            endpoint = (target.host, target.port)
+            key = (lab_file, lab_id, node_id, console, username)
+            session = automation._recorder().find_attached(*key)
+            detail["already_open"] = session is not None
             if session is None:
                 if _endpoint_in_use(automation, endpoint):
                     raise ConsoleCommandError("console_in_use")
                 with request_open({"node_id": node_id, "console": console, "lab_id": lab_id}):
                     session = await self._wait_for_open_console(automation, endpoint, key)
-                opened = True
+                opened = session is not None
+                if not opened:
+                    reason = "not_opened"
+            if opened:
                 try:
                     prompts, pagers = _probe_patterns(profile)
                     async with self._prompt_console(
@@ -2875,10 +2867,13 @@ class ConsoleCommandService:
                         await self._wake_open_console(session, owner, prompts, pagers, detail)
                 except ConsoleCommandError as exc:
                     reason = exc.reason
-            screen = _console_screen(profile, session)
+            if session is not None:
+                screen = _console_screen(profile, session)
             detail["outcome"] = reason or ("opened" if opened else "already_open")
         except ConsoleCommandError as exc:
             detail["outcome"] = reason = exc.reason
+            if not opened and not detail["already_open"]:
+                raise
         except asyncio.CancelledError:
             detail["outcome"] = "cancelled"
             raise
@@ -2892,7 +2887,7 @@ class ConsoleCommandService:
     @staticmethod
     async def _wait_for_open_console(
         automation: LabConsoleAutomationService, endpoint: tuple[str, int], key: tuple[Path, str, int, str, str],
-    ) -> RecordingSession:
+    ) -> RecordingSession | None:
         recorder = automation._recorder()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + OPEN_CONSOLE_WAIT
@@ -2904,7 +2899,7 @@ class ConsoleCommandService:
                 raise ConsoleCommandError("console_in_use")
             remaining = deadline - loop.time()
             if remaining <= 0:
-                raise ConsoleCommandError("not_opened")
+                return None
             await asyncio.sleep(min(OPEN_CONSOLE_POLL, remaining))
 
     @staticmethod
