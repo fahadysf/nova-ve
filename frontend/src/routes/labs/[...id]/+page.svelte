@@ -115,7 +115,7 @@
     mode: 'primary' | 'second';
     src: string;
     requestId: number;
-    autoFocus: boolean;
+    focusGuard: { previous: HTMLElement | null } | null;
     // #429 — per-launch nonce of the built-in console behind this tab. The
     // HTML5 endpoint hands it to the relay session it creates and the snippet
     // runner sends it back, so a run targets this tab's console and never
@@ -273,6 +273,7 @@
     }
     updateFloatingWindow(tabId, { minimized: false });
     bringFloatingWindowToFront(tabId);
+    allowConsoleFocus(tabId);
     setTimeout(() => focusGuacamoleWindow(tabId), 0);
   }
   function handleConsoleClose(tabId: number) {
@@ -293,6 +294,7 @@
     updateFloatingWindow(tabId, { minimized: false });
     const tab = consoleWorkspace?.tabs.find((candidate) => candidate.id === tabId);
     if (tab && !tab.floating.maximized) toggleFloatingMaximize(tabId);
+    allowConsoleFocus(tabId);
     setTimeout(() => focusGuacamoleWindow(tabId), 0);
   }
   $: summaryStats = [
@@ -825,17 +827,115 @@
 
   const consoleFocusTargets = new WeakMap<HTMLIFrameElement, HTMLElement>();
 
-  function trackConsoleFocus(iframe: HTMLIFrameElement) {
-    consoleFocusTargets.delete(iframe);
-    iframe.contentDocument?.addEventListener('focusin', (event) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.focus && target !== iframe.contentDocument?.body) {
-        consoleFocusTargets.set(iframe, target);
+  function allowConsoleFocus(tabId: number) {
+    if (!consoleWorkspace?.tabs.some((tab) => tab.id === tabId && tab.focusGuard)) return;
+    replaceConsoleWindow((workspace) => ({
+      ...workspace,
+      tabs: workspace.tabs.map((tab) =>
+        tab.id === tabId ? { ...tab, focusGuard: null } : tab
+      )
+    }));
+  }
+
+  function labFocusTarget(target: EventTarget | null, excludedFrame?: HTMLIFrameElement | null): HTMLElement | null {
+    if (!(target instanceof HTMLElement) || target === document.body || target === excludedFrame) return null;
+    if (target instanceof HTMLIFrameElement && consoleWorkspace?.tabs.some(
+      (tab) => tab.focusGuard && String(tab.id) === target.dataset.consoleTabId
+    )) return null;
+    return target;
+  }
+
+  function trackConsoleFocus(
+    iframe: HTMLIFrameElement,
+    { tab, rememberTarget = false }: { tab: ConsoleTab; rememberTarget?: boolean }
+  ) {
+    function listen({ id, focusGuard }: ConsoleTab) {
+      if (!focusGuard && !rememberTarget) return;
+      const listeners = new AbortController();
+      const options = { capture: true, signal: listeners.signal };
+      let frameListeners: AbortController | undefined;
+
+      // Moving into a child document can blur the parent before its activeElement is updated.
+      function restoreFocus() {
+        queueMicrotask(() => {
+          if (!focusGuard || listeners.signal.aborted || document.activeElement !== iframe ||
+              !consoleWorkspace?.tabs.some((tab) => tab.focusGuard === focusGuard)) return;
+          if (focusGuard.previous?.isConnected) focusGuard.previous.focus({ preventScroll: true });
+          if (document.activeElement === iframe) iframe.blur();
+        });
       }
-    });
+
+      function onFramePointerDown() {
+        allowConsoleFocus(id);
+        focusGuacamoleWindow(id);
+      }
+
+      function trackFrameDocument() {
+        frameListeners?.abort();
+        frameListeners = new AbortController();
+        const frameDocument = iframe.contentDocument;
+        frameDocument?.addEventListener('focusin', (event) => {
+          const target = event.target as HTMLElement | null;
+          if (rememberTarget && target?.focus && target !== frameDocument.body) {
+            consoleFocusTargets.set(iframe, target);
+          }
+          if (focusGuard) restoreFocus();
+        }, { capture: true, signal: frameListeners.signal });
+        if (focusGuard) {
+          if (frameDocument) {
+            // The first same-origin document can receive input before load. Stable
+            // callbacks let us also bind a new window on navigation without duplicates.
+            iframe.contentWindow?.addEventListener('pointerdown', onFramePointerDown, options);
+            iframe.contentWindow?.addEventListener('focus', restoreFocus, options);
+          }
+          restoreFocus();
+        }
+      }
+
+      if (focusGuard) {
+        document.addEventListener('focusin', (event) => {
+          const target = labFocusTarget(event.target);
+          if (target) focusGuard.previous = target;
+        }, options);
+        iframe.addEventListener('focus', restoreFocus, options);
+        window.addEventListener('blur', () => {
+          queueMicrotask(() => {
+            if (listeners.signal.aborted) return;
+            const target = labFocusTarget(document.activeElement);
+            if (target) focusGuard.previous = target;
+          });
+          restoreFocus();
+        }, { signal: listeners.signal });
+      }
+      iframe.addEventListener('load', () => {
+        consoleFocusTargets.delete(iframe);
+        trackFrameDocument();
+      }, options);
+      trackFrameDocument();
+      return () => {
+        listeners.abort();
+        frameListeners?.abort();
+      };
+    }
+
+    let cleanup = listen(tab);
+    return {
+      update({ tab: nextTab }: { tab: ConsoleTab }) {
+        if (nextTab.attachment === tab.attachment && nextTab.focusGuard === tab.focusGuard) return;
+        cleanup?.();
+        if (nextTab.attachment !== tab.attachment) consoleFocusTargets.delete(iframe);
+        tab = nextTab;
+        cleanup = listen(tab);
+      },
+      destroy() {
+        cleanup?.();
+      }
+    };
   }
 
   function focusGuacamoleWindow(tabId?: number, attempts = 4) {
+    const targetId = tabId ?? activeConsoleTabState?.id;
+    if (consoleWorkspace?.tabs.some((tab) => tab.id === targetId && tab.focusGuard)) return;
     const iframe = consoleIframe(tabId);
     if (!iframe) {
       if (attempts > 0) {
@@ -859,6 +959,7 @@
   }
 
   function focusConsoleWorkspace() {
+    if (consoleWorkspace?.activeTabId != null) allowConsoleFocus(consoleWorkspace.activeTabId);
     setTimeout(() => focusGuacamoleWindow(activeConsoleTabState?.id), 0);
   }
 
@@ -1039,11 +1140,12 @@
   }
 
   /** A console reload: a new relay session, so a new attachment nonce. */
-  function reloadedTab(tab: ConsoleTab, autoFocus = true): ConsoleTab {
+  function reloadedTab(tab: ConsoleTab, focus = true): ConsoleTab {
     const attachment = newAttachmentNonce();
     return {
       ...tab, attachment, src: buildHtml5ConsoleUrl(tab.nodeId, tab.mode, attachment),
-      requestId: Date.now(), autoFocus
+      requestId: Date.now(),
+      focusGuard: focus ? null : { previous: labFocusTarget(document.activeElement, consoleIframe(tab.id)) }
     };
   }
 
@@ -1143,12 +1245,7 @@
         replaceConsoleWindow((workspace) => ({ ...workspace, minimized: false, activeTabId: existingTab.id }));
       }
       if (options.reconnect) return reloadConsoleTab(existingTab.id, focus);
-      if (focus && !existingTab.autoFocus) {
-        replaceConsoleWindow((workspace) => ({
-          ...workspace,
-          tabs: workspace.tabs.map((tab) => tab.id === existingTab.id ? { ...tab, autoFocus: true } : tab)
-        }));
-      }
+      if (focus) allowConsoleFocus(existingTab.id);
       await tick();
       if (focus) focusGuacamoleWindow(existingTab.id);
       return existingTab;
@@ -1165,7 +1262,7 @@
       mode,
       src: buildHtml5ConsoleUrl(node.id, mode, attachment),
       requestId: Date.now(),
-      autoFocus: focus,
+      focusGuard: focus ? null : { previous: labFocusTarget(document.activeElement) },
       attachment,
       floating: defaultFloatingWindowBounds(offsetIndex)
     };
@@ -1197,6 +1294,7 @@
         const existingTab = consoleWorkspace?.tabs.find((tab) => tab.nodeId === node.id);
         if (existingTab) {
           replaceConsoleWindow((workspace) => ({ ...workspace, minimized: false, activeTabId: existingTab.id }));
+          allowConsoleFocus(existingTab.id);
           await tick();
           focusGuacamoleWindow(existingTab.id);
           return;
@@ -1209,6 +1307,7 @@
 
   async function selectConsoleTab(tabId: number) {
     if (!consoleWorkspace) return;
+    allowConsoleFocus(tabId);
     consoleWorkspace = { ...consoleWorkspace, activeTabId: tabId };
     await tick();
     focusGuacamoleWindow(tabId);
@@ -1964,7 +2063,7 @@
                     <button
                       type="button"
                       class="px-2 py-0.5 text-[10px] uppercase tracking-[0.18em]"
-                      on:pointerdown|stopPropagation
+                      on:pointerdown|stopPropagation={() => allowConsoleFocus(tab.id)}
                       on:click={() => selectConsoleTab(tab.id)}
                     >
                       {#if recordingStates[tab.id]}
@@ -2000,7 +2099,7 @@
                     role="presentation"
                     class={`absolute inset-0 h-full w-full ${tab.id === consoleWorkspace.activeTabId ? 'block' : 'hidden'}`}
                     on:mouseenter={() => {
-                      if (!tab.autoFocus) return;
+                      if (tab.focusGuard) return;
                       if (consoleWorkspace?.activeTabId !== tab.id) {
                         selectConsoleTab(tab.id);
                       } else {
@@ -2021,9 +2120,9 @@
                       data-console-tab-id={tab.id}
                       tabindex="-1"
                       class="h-full w-full border-0"
-                      on:load={(event) => {
-                        trackConsoleFocus(event.currentTarget as HTMLIFrameElement);
-                        if (tab.autoFocus && consoleWorkspace?.activeTabId === tab.id) {
+                      use:trackConsoleFocus={{ tab, rememberTarget: true }}
+                      on:load={() => {
+                        if (!tab.focusGuard && consoleWorkspace?.activeTabId === tab.id) {
                           focusGuacamoleWindow(tab.id);
                         }
                       }}
@@ -2051,6 +2150,7 @@
             aria-label={`Console window for ${tab.nodeName}`}
             class="pointer-events-auto fixed overflow-hidden rounded-2xl border border-gray-700 bg-gray-900/95 shadow-2xl"
             style={`left: ${tab.floating.x}px; top: ${tab.floating.y}px; width: ${tab.floating.width}px; height: ${tab.floating.height}px; z-index: ${zIndex}; display: ${tab.floating.minimized ? 'none' : 'flex'};`}
+            on:pointerdown|capture={() => allowConsoleFocus(tab.id)}
             on:pointerdown={() => {
               bringFloatingWindowToFront(tab.id);
               setTimeout(() => focusGuacamoleWindow(tab.id), 0);
@@ -2157,7 +2257,7 @@
               <div
                 role="presentation"
                 class="relative min-h-0 flex-1 border-t border-gray-950 bg-black"
-                on:mouseenter={() => { if (tab.autoFocus) focusGuacamoleWindow(tab.id); }}
+                on:mouseenter={() => { if (!tab.focusGuard) focusGuacamoleWindow(tab.id); }}
               >
                 <ConsoleLeaseBanner
                   lease={$consoleLeases[consoleLeaseKey(tab.nodeId, tab.mode)]}
@@ -2172,7 +2272,8 @@
                   data-console-tab-id={tab.id}
                   tabindex="-1"
                   class="h-full w-full border-0"
-                  on:load={() => { if (tab.autoFocus) focusGuacamoleWindow(tab.id); }}
+                  use:trackConsoleFocus={{ tab }}
+                  on:load={() => { if (!tab.focusGuard) focusGuacamoleWindow(tab.id); }}
                 ></iframe>
               </div>
             </div>
