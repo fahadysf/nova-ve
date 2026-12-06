@@ -346,7 +346,7 @@ describe('lab editor controls', () => {
     ['open', 'floating'],
     ['reconnect', 'tabbed'],
     ['reconnect', 'floating'],
-  ] as const)('lets the assistant %s a built-in %s console without moving focus', async (action, layout) => {
+  ] as const)('keeps page focus on assistant %s in the %s console', async (action, layout) => {
     document.cookie = `novaVeConsoleMode=${layout}; path=/`;
     window.sessionStorage.clear();
     const stream = Object.assign(new EventTarget(), { close: vi.fn(), lastEventId: '1' });
@@ -378,7 +378,7 @@ describe('lab editor controls', () => {
     if (action === 'reconnect') {
       plantNode(NODES['1']);
       await fireEvent.click(await screen.findByTestId('canvas-console-button'));
-      const iframe = await screen.findByTitle(title);
+      const iframe = await screen.findByTitle<HTMLIFrameElement>(title);
       expect(iframe).toHaveFocus();
       existing = iframe;
       originalSrc = iframe.getAttribute('src');
@@ -397,13 +397,14 @@ describe('lab editor controls', () => {
       input.focus();
     }
 
+    const windowListeners = vi.spyOn(window, 'addEventListener');
     await act(() => {
       stream.dispatchEvent(new MessageEvent('open_console', {
         data: JSON.stringify({ lab_id: META.id, node_id: 1, console: mode })
       }));
     });
 
-    const iframe = await screen.findByTitle(title);
+    const iframe = await screen.findByTitle<HTMLIFrameElement>(title);
     const url = new URL(iframe.getAttribute('src')!, window.location.origin);
     expect(url.pathname).toBe('/api/labs/sample.json/nodes/1/html5');
     expect(url.searchParams.get('console')).toBe(mode === 'second' ? 'second' : null);
@@ -413,6 +414,10 @@ describe('lab editor controls', () => {
       expect(url.searchParams.get('attachment')).not.toBe(previousUrl.searchParams.get('attachment'));
     }
     expect(input).toHaveFocus();
+    const frameDocument = iframe.contentDocument!;
+    const frameListeners = vi.spyOn(frameDocument, 'addEventListener');
+    const blurOptions = windowListeners.mock.calls.find(([type]) => type === 'blur')?.[2];
+    expect(blurOptions).toHaveProperty('signal.aborted', false);
     await fireEvent.load(iframe);
     // Manual reconnects also schedule a focus callback after the DOM updates.
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -420,8 +425,60 @@ describe('lab editor controls', () => {
     // Opening under a stationary pointer can trigger mouseenter as well.
     await fireEvent.mouseEnter(iframe.parentElement!);
     expect(input).toHaveFocus();
-    await fireEvent.pointerDown(iframe.closest('[role="dialog"]')!);
-    await waitFor(() => expect(iframe).toHaveFocus());
+
+    await act(() => iframe.focus());
+    expect(input).toHaveFocus();
+
+    const consoleInput = frameDocument.createElement('input');
+    if (!frameDocument.body) {
+      const root = frameDocument.documentElement ?? frameDocument.appendChild(frameDocument.createElement('html'));
+      root.appendChild(frameDocument.createElement('body'));
+    }
+    frameDocument.body.append(consoleInput);
+    await act(() => consoleInput.focus());
+    expect(input).toHaveFocus();
+
+    const toggle = screen.getByTestId('external-console-toggle');
+    toggle.focus();
+    await act(() => {
+      // Exercise window blur without the iframe's own focus handler.
+      document.addEventListener('focus', (event) => event.stopPropagation(), { capture: true, once: true });
+      iframe.focus();
+      window.dispatchEvent(new Event('blur'));
+    });
+    expect(toggle).toHaveFocus();
+
+    const temporaryInput = document.createElement('input');
+    input.after(temporaryInput);
+    temporaryInput.focus();
+    temporaryInput.remove();
+    await act(() => iframe.focus());
+    expect(document.body).toHaveFocus();
+
+    const pointerSignal = () => frameListeners.mock.calls.filter(([type]) => type === 'pointerdown').at(-1)?.[2];
+    const firstLoadOptions = pointerSignal();
+    expect(firstLoadOptions).toHaveProperty('signal.aborted', false);
+    await fireEvent.load(iframe);
+    expect(firstLoadOptions).toHaveProperty('signal.aborted', true);
+    const secondLoadOptions = pointerSignal();
+    expect(secondLoadOptions).toHaveProperty('signal.aborted', false);
+
+    if (action === 'open') {
+      await fireEvent.pointerDown(consoleInput);
+      expect(iframe).toHaveFocus();
+      await act(() => consoleInput.focus());
+      expect(iframe).toHaveFocus();
+      expect(consoleInput).toHaveFocus();
+    } else {
+      const dialog = iframe.closest<HTMLElement>('[role="dialog"]')!;
+      const close = layout === 'tabbed' ? 'Close console workspace' : 'Close router-1 console';
+      await fireEvent.click(within(dialog).getByRole('button', { name: close }));
+      expect(iframe).not.toBeInTheDocument();
+    }
+    expect(secondLoadOptions).toHaveProperty('signal.aborted', true);
+    expect(blurOptions).toHaveProperty('signal.aborted', true);
+    frameListeners.mockRestore();
+    windowListeners.mockRestore();
     expect(apiRequest.mock.calls.some(([path]) => String(path).includes('/external-console'))).toBe(false);
     expect(clickedHrefs).toEqual([]);
   });
