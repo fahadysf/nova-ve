@@ -109,6 +109,60 @@ def test_public_wrapper_verbs_shape_expected_helper_argv(
     assert recorded == [expected_argv]
 
 
+def test_console_proxy_start_default_args_shape_argv(monkeypatch) -> None:
+    recorded: list[tuple[str, ...]] = []
+
+    def fake_invoke_helper(verb: str, *invoke_args: str) -> SimpleNamespace:
+        recorded.append((verb, *invoke_args))
+        return SimpleNamespace(stdout="9998\n")
+
+    monkeypatch.setattr(host_net, "_invoke_helper", fake_invoke_helper)
+
+    assert host_net.console_proxy_start(0, 40001, 80) == 9998
+    assert recorded == [("console-proxy-start", "0", "40001", "80")]
+
+
+
+def test_console_proxy_start_emits_extended_flags(monkeypatch) -> None:
+    recorded: list[tuple[str, ...]] = []
+
+    def fake_invoke_helper(verb: str, *invoke_args: str) -> SimpleNamespace:
+        recorded.append((verb, *invoke_args))
+        return SimpleNamespace(stdout="9999\n")
+
+    monkeypatch.setattr(host_net, "_invoke_helper", fake_invoke_helper)
+
+    pid = host_net.console_proxy_start(
+        0,
+        40001,
+        80,
+        log_id="a" * 32,
+        protocol="udp",
+        target_ip="172.16.42.15",
+        bind_bridge="noveabcdmg",
+        watch_pid=5555,
+    )
+
+    assert pid == 9999
+    assert recorded == [
+        (
+            "console-proxy-start",
+            "0",
+            "40001",
+            "80",
+            "--log-id",
+            "a" * 32,
+            "--proto",
+            "udp",
+            "--target-ip",
+            "172.16.42.15",
+            "--bind-bridge",
+            "noveabcdmg",
+            "--watch-pid",
+            "5555",
+        )
+    ]
+
 def test_qemu_process_signal_rejects_unknown_signal() -> None:
     with pytest.raises(ValueError):
         host_net.qemu_process_signal(4242, "hup")
@@ -383,3 +437,234 @@ def test_link_state_tolerates_missing_flags(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(host_net, "_SYSFS_NET", base)
     # exists + master still reported; admin-up degrades to False.
     assert host_net.link_state("nve1234n1i0") == (True, "nve1lab-net1", False)
+
+
+# ---------------------------------------------------------------------------
+# OOB isolated netns helpers, wrappers, and orphan sweeps
+# ---------------------------------------------------------------------------
+
+
+def test_oob_naming_and_lease_read_helpers(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(host_net, "get_instance_id", lambda: "inst-oob")
+    lease_root = tmp_path / "oob-leases"
+    monkeypatch.setenv("NOVA_VE_OOB_LEASE_ROOT", str(lease_root))
+
+    h = host_net._lab_hash("lab-oob", "inst-oob")
+    ns = host_net.oob_netns_name("lab-oob", 999)
+    br = host_net.oob_glue_bridge_name("lab-oob", 999)
+    hv = host_net.oob_veth_host_name("lab-oob", 999)
+    pv = host_net.oob_veth_peer_name("lab-oob", 999)
+
+    assert ns == f"nve-{h:04x}-d999-oob"
+    assert br == f"nove{h:04x}m999"
+    assert hv == f"nve{h:04x}d999mh"
+    assert pv == f"nve{h:04x}d999mp"
+    assert len(br) <= 14
+    assert len(hv) <= 14
+    assert len(pv) <= 14
+    assert host_net.oob_lease_path("lab-oob", 999) == lease_root / f"{ns}.json"
+
+    # Missing -> None
+    assert host_net.read_oob_lease("lab-oob", 999) is None
+
+    # Valid lease -> dict
+    lease_root.mkdir(parents=True)
+    lease_path = lease_root / f"{ns}.json"
+    lease_path.write_text(json.dumps({"status": "bound", "target_ip": "192.168.50.1"}))
+    assert host_net.read_oob_lease("lab-oob", 999) == {"status": "bound", "target_ip": "192.168.50.1"}
+
+    # Oversized -> None
+    lease_path.write_text(json.dumps({"status": "bound", "pad": "x" * 20000}))
+    assert host_net.read_oob_lease("lab-oob", 999) is None
+
+    # Symlink -> None (O_NOFOLLOW)
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps({"status": "bound", "target_ip": "192.168.50.1"}))
+    lease_path.unlink()
+    lease_path.symlink_to(real)
+    assert host_net.read_oob_lease("lab-oob", 999) is None
+
+
+def test_oob_wrappers_and_console_proxy_start_shape_helper_argv(monkeypatch) -> None:
+    recorded: list[tuple[str, ...]] = []
+
+    def fake_invoke_helper(verb: str, *invoke_args: str) -> SimpleNamespace:
+        recorded.append((verb, *invoke_args))
+        return SimpleNamespace(stdout="8844\n" if (verb == "console-proxy-start" or (verb == "oob-netns-setup" and "--dhcp-client" in invoke_args)) else "")
+
+    monkeypatch.setattr(host_net, "_invoke_helper", fake_invoke_helper)
+
+    assert host_net.oob_netns_setup(
+        "nve-abcd-d1-oob",
+        "noveabcdm1",
+        "nveabcdd1mh",
+        "nveabcdd1mp",
+        5555,
+        dhcp_client=True,
+        dhcp_target="192.168.50.1",
+        mac="52:54:00:11:22:33",
+    ) == 8844
+    assert host_net.oob_netns_setup(
+        "nve-abcd-d2-oob",
+        "noveabcdm2",
+        "nveabcdd2mh",
+        "nveabcdd2mp",
+        5556,
+        host_cidr="192.168.1.1/24",
+    ) == 0
+    host_net.oob_netns_cleanup("nve-abcd-d1-oob", "noveabcdm1", "nveabcdd1mh")
+    assert host_net.console_proxy_start(
+        0,
+        40010,
+        443,
+        watch_pid=5555,
+        oob_netns="nve-abcd-d1-oob",
+        lease_mode=True,
+    ) == 8844
+    assert host_net.console_proxy_start(
+        0,
+        40011,
+        443,
+        target_ip="127.0.0.1",
+        watch_pid=5555,
+        oob_netns="nve-abcd-d1-oob",
+        lease_mode=True,
+    ) == 8844
+
+    assert recorded == [
+        (
+            "oob-netns-setup",
+            "nve-abcd-d1-oob",
+            "noveabcdm1",
+            "nveabcdd1mh",
+            "nveabcdd1mp",
+            "5555",
+            "--dhcp-client",
+            "--dhcp-target",
+            "192.168.50.1",
+            "--mac",
+            "52:54:00:11:22:33",
+        ),
+        (
+            "oob-netns-setup",
+            "nve-abcd-d2-oob",
+            "noveabcdm2",
+            "nveabcdd2mh",
+            "nveabcdd2mp",
+            "5556",
+            "--host-cidr",
+            "192.168.1.1/24",
+        ),
+        ("oob-netns-cleanup", "nve-abcd-d1-oob", "noveabcdm1", "nveabcdd1mh"),
+        (
+            "console-proxy-start",
+            "0",
+            "40010",
+            "443",
+            "--watch-pid",
+            "5555",
+            "--netns",
+            "nve-abcd-d1-oob",
+            "--lease-mode",
+        ),
+        (
+            "console-proxy-start",
+            "0",
+            "40011",
+            "443",
+            "--target-ip",
+            "127.0.0.1",
+            "--watch-pid",
+            "5555",
+            "--netns",
+            "nve-abcd-d1-oob",
+            "--lease-mode",
+        ),
+    ]
+
+def test_oob_sweeps_clean_node_lab_bridges_ifaces_and_orphan_netns(monkeypatch) -> None:
+    monkeypatch.setattr(host_net, "get_instance_id", lambda: "inst-sweep")
+    known_lab = "lab-keep"
+    orphan_lab = "lab-gone"
+
+    keep_ns = host_net.oob_netns_name(known_lab, 1)
+    orphan_ns = host_net.oob_netns_name(orphan_lab, 4)
+    orphan_br = host_net.oob_glue_bridge_name(orphan_lab, 4)
+    orphan_hv = host_net.oob_veth_host_name(orphan_lab, 4)
+
+    keep_br = host_net.oob_glue_bridge_name(known_lab, 1)
+    keep_hv = host_net.oob_veth_host_name(known_lab, 1)
+    keep_mt = host_net.mgmt_tap_name(known_lab, 1)
+
+    def fake_run(argv):
+        if argv[1:] == ["netns", "list"]:
+            return SimpleNamespace(returncode=0, stdout=f"{keep_ns} (id: 0)\n{orphan_ns} (id: 1)\n", stderr="")
+        if argv[1:] == ["-o", "link", "show"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"1: {keep_br}: <>\n2: {keep_hv}@if3: <>\n3: {keep_mt}: <>\n4: {orphan_br}: <>\n5: {orphan_hv}@if6: <>\n",
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    cleanups: list[tuple[str, str, str]] = []
+    deleted_links: list[str] = []
+    monkeypatch.setattr(host_net, "_run", fake_run)
+    monkeypatch.setattr(host_net, "oob_netns_cleanup", lambda ns, br, hv: cleanups.append((ns, br, hv)))
+    monkeypatch.setattr(host_net, "try_link_del", lambda name: deleted_links.append(name))
+    monkeypatch.setattr(host_net, "try_bridge_del", lambda name: pytest.fail(f"glue bridge {name} must use oob_netns_cleanup"))
+
+    # Orphan sweeps must leave known_lab untouched and sweep orphan_lab via oob_netns_cleanup
+    removed_bridges = host_net.sweep_orphan_bridges({known_lab})
+    assert removed_bridges == [orphan_br]
+    assert cleanups == [(orphan_ns, orphan_br, orphan_hv)]
+
+    cleanups.clear()
+    removed_ifaces = host_net.sweep_orphan_ifaces({known_lab})
+    assert removed_ifaces == [orphan_hv]
+    assert cleanups == [(orphan_ns, orphan_br, orphan_hv)]
+
+    cleanups.clear()
+    removed_netns = host_net.sweep_orphan_oob_netns({known_lab})
+    assert removed_netns == [orphan_ns]
+    assert cleanups == [(orphan_ns, orphan_br, orphan_hv)]
+
+    # Node sweep for known_lab node 1 cleans OOB netns + mt TAP
+    cleanups.clear()
+    removed_node = host_net.sweep_node_host_ifaces(known_lab, 1)
+    assert set(removed_node) == {keep_hv, keep_mt}
+    assert cleanups == [(keep_ns, keep_br, keep_hv)]
+    assert deleted_links == [keep_mt]
+
+    # Lab sweep cleans OOB netns + mt TAP
+    cleanups.clear()
+    deleted_links.clear()
+    removed_lab = host_net.sweep_lab_host_ifaces(known_lab)
+    assert set(removed_lab) == {keep_hv, keep_mt}
+    assert cleanups == [(keep_ns, keep_br, keep_hv)]
+    assert deleted_links == [keep_mt]
+
+
+def test_sweep_node_host_ifaces_cleans_leftover_oob_bridge_or_netns_without_veth(monkeypatch) -> None:
+    monkeypatch.setattr(host_net, "get_instance_id", lambda: "inst-sweep")
+    ns = host_net.oob_netns_name("lab-remnant", 6)
+    br = host_net.oob_glue_bridge_name("lab-remnant", 6)
+    hv = host_net.oob_veth_host_name("lab-remnant", 6)
+
+    def fake_run(argv):
+        if argv[1:] == ["netns", "list"]:
+            return SimpleNamespace(returncode=0, stdout=f"{ns} (id: 0)\n", stderr="")
+        if argv[1:] == ["-o", "link", "show"]:
+            return SimpleNamespace(returncode=0, stdout=f"1: {br}: <>\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    cleanups: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(host_net, "_run", fake_run)
+    monkeypatch.setattr(host_net, "oob_netns_cleanup", lambda n, b, h: cleanups.append((n, b, h)))
+
+    removed = host_net.sweep_node_host_ifaces("lab-remnant", 6)
+    assert cleanups == [(ns, br, hv)]
+    assert set(removed) == {br, ns}
+
+    monkeypatch.setenv("NOVA_VE_SANDBOX_MODE", "1")
+    assert host_net.sweep_orphan_oob_netns(set()) == []

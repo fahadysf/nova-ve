@@ -6,6 +6,7 @@
   import type { ComponentType } from 'svelte';
   import { Container, Cpu, HardDrive, Network } from 'lucide-svelte';
   import type {
+    ConsoleMode,
     NodeCatalog,
     NodeCatalogExtraField,
     NodeCatalogPairedTemplate,
@@ -17,6 +18,13 @@
   import { apiGetData, apiRequest } from '$lib/api';
   import { clusterEnabledStore, loadPlacementOptions, placementHostIdPayload, placementReasonLines, isClusterUnavailable } from '$lib/services/cluster';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
+  import {
+    isTruthyMgmt,
+    isValidIpv4,
+    normalizeMgmtMode,
+    normalizeMgmtNicPosition,
+    validateOobMgmtConfig,
+  } from '$lib/services/oobMgmt';
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
 
   export let open = false;
@@ -29,8 +37,18 @@
 
   type NodeTypeKey = NodeData['type'];
   type ConsoleModeValue = NodeData['console'];
-  type SecondaryConsoleValue = NonNullable<NodeData['secondConsole']>;
+  type SecondaryConsoleValue = ConsoleMode;
   type ConsoleOption = { value: ConsoleModeValue; label: string };
+  type EnvEntry = { key: string; value: string; has_value?: boolean; clear_value?: boolean };
+  type PortForwardDraft = {
+    id: string;
+    protocol: 'tcp' | 'udp';
+    host_port: number | string;
+    target_port: number | string;
+    interface_index: number | string | null;
+    target_ip: string;
+    console_role: 'primary' | 'second' | null;
+  };
   type ExtrasMap = Record<string, unknown>;
   type IourcStatus = {
     installed: boolean;
@@ -99,20 +117,39 @@
     { key: 'iol', label: 'IOL', icon: Network },
     { key: 'dynamips', label: 'Dynamips', icon: HardDrive },
   ];
+  const SIX_PROTOCOL_OPTIONS: ReadonlyArray<ConsoleOption> = [
+    { value: 'telnet', label: 'telnet' },
+    { value: 'vnc', label: 'vnc' },
+    { value: 'rdp', label: 'rdp' },
+    { value: 'ssh', label: 'ssh' },
+    { value: 'http', label: 'http' },
+    { value: 'https', label: 'https' },
+  ];
   const CONSOLE_OPTIONS_BY_TYPE: Record<NodeTypeKey, ReadonlyArray<ConsoleOption>> = {
-    qemu: [
-      { value: 'vnc', label: 'vnc' },
-      { value: 'telnet', label: 'telnet' },
-    ],
-    docker: [
-      { value: 'telnet', label: 'telnet' },
-      { value: 'vnc', label: 'vnc' },
-      { value: 'rdp', label: 'RDP' },
-    ],
+    qemu: SIX_PROTOCOL_OPTIONS,
+    docker: SIX_PROTOCOL_OPTIONS,
     iol: [{ value: 'telnet', label: 'telnet' }],
     iou: [{ value: 'telnet', label: 'telnet' }],
     dynamips: [{ value: 'telnet', label: 'telnet' }],
   };
+  const DEFAULT_FORWARD_PORTS: Record<string, number> = {
+    rdp: 3389,
+    ssh: 22,
+    http: 80,
+    https: 443,
+  };
+  const DEDICATED_EXTRAS_KEYS = new Set([
+    'mgmt_access',
+    'mgmt_nic_position',
+    'mgmt_nic_index',
+    'mgmt_mode',
+    'mgmt_static_cidr',
+    'mgmt_host_ip',
+    'mgmt_dhcp_target',
+    'port_forwards',
+  ]);
+  const SAVED_SECRET_PLACEHOLDER = '(saved — leave blank to keep)';
+  const MAX_PORT_FORWARDS = 32;
   const DEFAULT_INTERFACE_NAMING = '';
   const DOCKER_INTERFACE_NAMING_FIXED = 'eth{n}';
 
@@ -227,11 +264,7 @@
   // except the chosen primary, plus an explicit "none". A paired-template
   // serial primary allows any standard mode as its secondary.
   const SECONDARY_NONE_VALUE = '';
-  const ALL_SECONDARY_MODES: ReadonlyArray<ConsoleOption> = [
-    { value: 'telnet', label: 'telnet' },
-    { value: 'vnc', label: 'vnc' },
-    { value: 'rdp', label: 'RDP' },
-  ] as ReadonlyArray<ConsoleOption>;
+  const ALL_SECONDARY_MODES: ReadonlyArray<ConsoleOption> = SIX_PROTOCOL_OPTIONS;
 
   function secondConsoleOptionsFor(type: NodeTypeKey, primary: ConsoleModeValue): Array<{ value: string; label: string }> {
     const supported = primary === 'serial'
@@ -241,6 +274,324 @@
         );
     const options = supported.filter((mode) => mode.value !== primary);
     return [{ value: SECONDARY_NONE_VALUE, label: 'none' }, ...options];
+  }
+
+  function supportsPortForwards(type: NodeTypeKey): boolean {
+    return type === 'qemu' || type === 'docker';
+  }
+
+  function isPlatformDesktopTemplate(): boolean {
+    const key = (mode === 'edit' && node ? node.template : selectedTemplate?.key) ?? '';
+    const type = mode === 'edit' && node ? node.type : selectedTemplate?.type ?? selectedType;
+    return type === 'docker' && (key === 'desktop' || key === 'browser');
+  }
+
+  function portForwardsList(source: ExtrasMap = extras): PortForwardDraft[] {
+    const raw = source.port_forwards;
+    if (!Array.isArray(raw)) return [];
+    const seenIds = new Set<string>();
+    return raw
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object')
+      .map((entry, idx) => {
+        let id = String(entry.id ?? '').trim() || `rule-${idx}`;
+        while (seenIds.has(id)) {
+          id = `${id}-${idx}`;
+        }
+        seenIds.add(id);
+        return {
+          id,
+          protocol: entry.protocol === 'udp' ? 'udp' : 'tcp',
+          host_port: entry.host_port === undefined || entry.host_port === null ? 0 : (entry.host_port as number | string),
+          target_port: entry.target_port === undefined || entry.target_port === null ? '' : (entry.target_port as number | string),
+          interface_index:
+            entry.interface_index === undefined || entry.interface_index === null || entry.interface_index === ''
+              ? null
+              : (entry.interface_index as number | string),
+          target_ip: String(entry.target_ip ?? ''),
+          console_role:
+            entry.console_role === 'primary' || entry.console_role === 'second'
+              ? entry.console_role
+              : null,
+        };
+      });
+  }
+
+  function consoleRuleTargetPort(role: 'primary' | 'second', source: ExtrasMap = extras): string {
+    const match = portForwardsList(source).find((rule) => rule.console_role === role);
+    if (!match || match.target_port === '' || match.target_port === null || match.target_port === undefined) {
+      return '';
+    }
+    return String(match.target_port);
+  }
+  function syncConsolePortForward(
+    role: 'primary' | 'second',
+    nextMode: string,
+    explicitPort?: string,
+    options: { markDirty?: boolean } = {},
+  ) {
+    const activeType = mode === 'edit' && node ? node.type : selectedTemplate?.type ?? selectedType;
+    if (!supportsPortForwards(activeType)) return;
+    const shouldMarkDirty = options.markDirty !== false;
+    const writeForwards = (nextRules: PortForwardDraft[]) => {
+      if (shouldMarkDirty) {
+        setExtra('port_forwards', nextRules);
+      } else {
+        extras = { ...extras, port_forwards: nextRules };
+      }
+    };
+
+    const current = portForwardsList();
+    const withoutRole = current.filter((rule) => rule.console_role !== role);
+    const existing = current.find((rule) => rule.console_role === role);
+    const normalizedMode = String(nextMode || '').trim().toLowerCase();
+    if (!normalizedMode || normalizedMode === 'serial') {
+      if (existing) {
+        writeForwards(withoutRole);
+      }
+      return;
+    }
+
+    const trimmedPort = explicitPort !== undefined ? explicitPort.trim() : undefined;
+    if (normalizedMode === 'telnet' || normalizedMode === 'vnc') {
+      if (trimmedPort === undefined || trimmedPort === '') {
+        if (existing) {
+          writeForwards(withoutRole);
+        }
+        return;
+      }
+      const parsed = /^-?\d+$/.test(trimmedPort) ? Number(trimmedPort) : Number.NaN;
+      const targetPort: number | string = Number.isSafeInteger(parsed) ? parsed : trimmedPort;
+      const updatedRule: PortForwardDraft = existing
+        ? { ...existing, protocol: 'tcp', target_port: targetPort }
+        : {
+            id: `console-${role}`,
+            protocol: 'tcp',
+            host_port: 0,
+            target_port: targetPort,
+            interface_index: null,
+            target_ip: '',
+            console_role: role,
+          };
+      writeForwards([...withoutRole, updatedRule]);
+      return;
+    }
+
+    if (normalizedMode === 'rdp' && isPlatformDesktopTemplate() && (trimmedPort === undefined || trimmedPort === '')) {
+      if (existing) {
+        writeForwards(withoutRole);
+      }
+      return;
+    }
+
+    const fallbackPort = DEFAULT_FORWARD_PORTS[normalizedMode];
+    if (!fallbackPort) return;
+    let targetPort: number | string = fallbackPort;
+    if (trimmedPort !== undefined && trimmedPort !== '') {
+      const parsed = /^-?\d+$/.test(trimmedPort) ? Number(trimmedPort) : Number.NaN;
+      targetPort = Number.isSafeInteger(parsed) ? parsed : trimmedPort;
+    }
+    const updatedRule: PortForwardDraft = existing
+      ? { ...existing, protocol: 'tcp', target_port: targetPort }
+      : {
+          id: `console-${role}`,
+          protocol: 'tcp',
+          host_port: 0,
+          target_port: targetPort,
+          interface_index: null,
+          target_ip: '',
+          console_role: role,
+        };
+    writeForwards([...withoutRole, updatedRule]);
+  }
+
+  let nextForwardSeq = 0;
+  function nextForwardRuleId(existing: ReadonlyArray<{ id: string }>): string {
+    const used = new Set(existing.map((rule) => rule.id));
+    let candidate = '';
+    do {
+      nextForwardSeq += 1;
+      candidate = `fwd-${nextForwardSeq}`;
+    } while (used.has(candidate));
+    return candidate;
+  }
+
+  function addPortForwardRule() {
+    const current = portForwardsList();
+    if (current.length >= MAX_PORT_FORWARDS) return;
+    setExtra('port_forwards', [
+      ...current,
+      {
+        id: nextForwardRuleId(current),
+        protocol: 'tcp',
+        host_port: 0,
+        target_port: 8080,
+        interface_index: null,
+        target_ip: '',
+        console_role: null,
+      },
+    ]);
+  }
+
+  function updatePortForwardRule(index: number, patch: Partial<PortForwardDraft>) {
+    const current = portForwardsList();
+    const target = current[index];
+    if (!target) return;
+    const next = current.slice();
+    next[index] = {
+      ...target,
+      ...patch,
+      protocol: target.console_role ? 'tcp' : (patch.protocol ?? target.protocol),
+    };
+    setExtra('port_forwards', next);
+  }
+  function removePortForwardRule(index: number) {
+    const current = portForwardsList();
+    if (!current[index]) return;
+    const next = current.slice();
+    next.splice(index, 1);
+    setExtra('port_forwards', next);
+  }
+
+  function mgmtValidationError(
+    nodeType: NodeTypeKey,
+    ethCount: number,
+    source: ExtrasMap,
+  ): string | null {
+    return validateOobMgmtConfig({
+      nodeType,
+      ethernet: ethCount,
+      mgmtEnabled: isTruthyMgmt(source.mgmt_access),
+      mgmtPosition: normalizeMgmtNicPosition(source.mgmt_nic_position),
+      mgmtIndex: source.mgmt_nic_index,
+      mgmtMode: nodeType === 'qemu' ? (source.mgmt_mode ?? 'dhcp_client') : 'dhcp_client',
+      mgmtStaticCidr: source.mgmt_static_cidr,
+      mgmtHostIp: source.mgmt_host_ip,
+      mgmtDhcpTarget: source.mgmt_dhcp_target,
+    });
+  }
+
+  function parseStrictInt(raw: unknown): number | null {
+    if (typeof raw === 'number') {
+      return Number.isSafeInteger(raw) ? raw : null;
+    }
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!/^-?\d+$/.test(trimmed)) return null;
+      const parsed = Number(trimmed);
+      return Number.isSafeInteger(parsed) ? parsed : null;
+    }
+    return null;
+  }
+
+  function portForwardsValidationError(
+    nodeType: NodeTypeKey,
+    source: ExtrasMap,
+  ): string | null {
+    if (!supportsPortForwards(nodeType)) return null;
+    const rules = portForwardsList(source);
+    if (rules.length > MAX_PORT_FORWARDS) {
+      return `At most ${MAX_PORT_FORWARDS} port forward rules are allowed per node.`;
+    }
+    const seenRoles = new Set<string>();
+    const seenHostBindings = new Set<string>();
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i];
+      const label = `Port forward #${i + 1}`;
+      if (rule.console_role) {
+        if (rule.protocol !== 'tcp') {
+          return `${label}: console-bound rules must use tcp.`;
+        }
+        if (seenRoles.has(rule.console_role)) {
+          return `Duplicate port_forwards console_role: ${rule.console_role}.`;
+        }
+        seenRoles.add(rule.console_role);
+      }
+      const tp = parseStrictInt(rule.target_port);
+      if (tp === null || tp < 1 || tp > 65535) {
+        return `${label}: target port must be an integer between 1 and 65535.`;
+      }
+      const hp = parseStrictInt(rule.host_port);
+      if (hp === null || (hp !== 0 && (hp < 1024 || hp > 65535))) {
+        return `${label}: host port must be 0 (auto) or an integer between 1024 and 65535.`;
+      }
+      if (hp > 0) {
+        const key = `${rule.protocol}:${hp}`;
+        if (seenHostBindings.has(key)) {
+          return `Duplicate port forward host binding: ${rule.protocol}/${hp}.`;
+        }
+        seenHostBindings.add(key);
+      }
+      if (rule.interface_index !== null && rule.interface_index !== undefined && rule.interface_index !== '') {
+        const ifaceIdx = parseStrictInt(rule.interface_index);
+        if (ifaceIdx === null || ifaceIdx < 0) {
+          return `${label}: interface index must be a non-negative integer.`;
+        }
+      }
+      const ip = rule.target_ip.trim();
+      if (ip !== '') {
+        if (!isValidIpv4(ip)) {
+          return `${label}: target IP must be a valid IPv4 address.`;
+        }
+        if (nodeType !== 'docker' && ip.startsWith('127.')) {
+          return `${label}: target IP cannot be 127.0.0.0/8 for non-Docker nodes.`;
+        }
+      }
+    }
+    return null;
+  }
+
+  function setMgmtAccess(value: string) {
+    setExtra('mgmt_access', value);
+    if (value === 'true' && !extras.mgmt_nic_position) {
+      setExtra('mgmt_nic_position', 'last');
+    }
+  }
+
+  function setMgmtNicPosition(value: string) {
+    setExtra('mgmt_nic_position', value);
+    if (value === 'manual' && (extras.mgmt_nic_index === undefined || extras.mgmt_nic_index === null || extras.mgmt_nic_index === '')) {
+      setExtra('mgmt_nic_index', 0);
+    }
+  }
+
+  function setMgmtMode(value: string) {
+    const nextMode = normalizeMgmtMode(currentConsoleType, value);
+    setExtra('mgmt_mode', nextMode);
+  }
+
+  function activeCredentialProtocols(
+    primary: string,
+    secondary: string,
+  ): Array<{ proto: 'rdp' | 'vnc' | 'ssh' | 'telnet'; label: string }> {
+    const chosen = new Set<string>([primary, secondary].filter(Boolean));
+    const defs: Array<{ proto: 'rdp' | 'vnc' | 'ssh' | 'telnet'; label: string }> = [
+      { proto: 'rdp', label: 'RDP' },
+      { proto: 'vnc', label: 'VNC' },
+      { proto: 'ssh', label: 'SSH' },
+      { proto: 'telnet', label: 'Telnet' },
+    ];
+    return defs.filter((item) => chosen.has(item.proto));
+  }
+
+  function isCredentialSaved(proto: 'rdp' | 'vnc' | 'ssh' | 'telnet'): boolean {
+    return Boolean(extras[`has_${proto}_password`]);
+  }
+
+  function toggleClearPassword(proto: 'rdp' | 'vnc' | 'ssh' | 'telnet', checked: boolean) {
+    const clearKey = `clear_${proto}_password`;
+    const next: ExtrasMap = { ...extras };
+    if (checked) {
+      next[clearKey] = true;
+      next[`${proto}_password`] = '';
+      extras = next;
+      markDirty(`extras.${clearKey}`);
+    } else {
+      delete next[clearKey];
+      extras = next;
+      const nextDirty = { ...dirty };
+      delete nextDirty[`extras.${clearKey}`];
+      dirty = nextDirty;
+    }
   }
 
   function displayedCapabilitiesFor(template: NodeCatalogTemplate | undefined) {
@@ -493,6 +844,12 @@
     }
     extras = nextExtras;
     applyImageConsoleDefaults(template, { overrideExisting: true });
+    if ((force || !dirty.consoleMode) && !portForwardsList(nextExtras).some((r) => r.console_role === 'primary')) {
+      syncConsolePortForward('primary', consoleMode, undefined, { markDirty: false });
+    }
+    if ((force || !dirty.secondConsoleChoice) && !portForwardsList(nextExtras).some((r) => r.console_role === 'second')) {
+      syncConsolePortForward('second', secondConsoleChoice, undefined, { markDirty: false });
+    }
   }
 
   function isStoppedOnly(field: string): boolean {
@@ -523,12 +880,17 @@
     extras = { ...extras, vnc_port: vncPort };
   }
 
-  function envEntries(value: unknown): Array<{ key: string; value: string }> {
+  function envEntries(value: unknown): EnvEntry[] {
     if (Array.isArray(value)) {
       return value.map((entry) => {
         if (entry && typeof entry === 'object') {
-          const obj = entry as { key?: string; value?: string };
-          return { key: String(obj.key ?? ''), value: String(obj.value ?? '') };
+          const obj = entry as Partial<EnvEntry>;
+          return {
+            key: String(obj.key ?? ''),
+            value: String(obj.value ?? ''),
+            ...(obj.has_value ? { has_value: true } : {}),
+            ...(obj.clear_value ? { clear_value: true } : {}),
+          };
         }
         return { key: '', value: '' };
       });
@@ -536,7 +898,7 @@
     return [];
   }
 
-  function envSet(key: string, entries: Array<{ key: string; value: string }>) {
+  function envSet(key: string, entries: EnvEntry[]) {
     setExtra(key, entries);
   }
 
@@ -555,10 +917,31 @@
     if (!next[index]) {
       return;
     }
-    next[index] = { ...next[index], [field]: value };
+    const updated: EnvEntry = { ...next[index], [field]: value };
+    if (field === 'key' && updated.has_value && updated.value === '') {
+      delete updated.has_value;
+      delete updated.clear_value;
+    }
+    if (field === 'value' && value !== '') {
+      delete updated.clear_value;
+    }
+    next[index] = updated;
     envSet(key, next);
   }
 
+  function envToggleClear(key: string, index: number, checked: boolean) {
+    const next = envEntries(extras[key]).slice();
+    if (!next[index]) return;
+    const updated: EnvEntry = { ...next[index] };
+    if (checked) {
+      updated.clear_value = true;
+      updated.value = '';
+    } else {
+      delete updated.clear_value;
+    }
+    next[index] = updated;
+    envSet(key, next);
+  }
   function selectType(type: NodeTypeKey) {
     if (mode === 'edit' || type === selectedType) {
       return;
@@ -622,7 +1005,7 @@
     // #208c — interfaceNamingError gates only the single-node form. The
     // paired-template path doesn't surface the freeform interface-naming
     // input, so a stale validation error there must NOT block submission.
-    if (!pairedActive && interfaceNamingError) return;
+    if (!pairedActive && (interfaceNamingError || mgmtConfigError || portForwardsError)) return;
     if (placementCreateBlocked) return;
     if (mode === 'edit' && node) {
       // #639 — While running, only send fields editable at runtime so echoed
@@ -747,10 +1130,31 @@
   $: currentConsoleType = mode === 'edit' && node ? node.type : selectedTemplate?.type ?? selectedType;
   $: consoleOptions = consoleOptionsForType(currentConsoleType, consoleMode);
   $: secondConsoleOptions = secondConsoleOptionsFor(currentConsoleType, consoleMode);
+  $: genericExtrasSchema = activeExtrasSchema.filter((field) => !DEDICATED_EXTRAS_KEYS.has(field.key));
+  $: primaryTargetPortValue = consoleRuleTargetPort('primary', extras);
+  $: secondTargetPortValue = consoleRuleTargetPort('second', extras);
+  $: credentialProtocols = activeCredentialProtocols(consoleMode, secondConsoleChoice);
+  $: mgmtEnabled = isTruthyMgmt(extras.mgmt_access);
+  $: mgmtPosition = normalizeMgmtNicPosition(extras.mgmt_nic_position);
+  $: mgmtMode = normalizeMgmtMode(currentConsoleType, extras.mgmt_mode);
+  $: mgmtConfigError = mgmtValidationError(currentConsoleType, ethernet, extras);
+  $: portForwardRows = portForwardsList(extras);
+  $: portForwardsError = portForwardsValidationError(currentConsoleType, extras);
   // A secondary equal to the (possibly changed) primary is meaningless —
   // reset the choice instead of submitting an invalid pair.
   $: if (secondConsoleChoice !== SECONDARY_NONE_VALUE && secondConsoleChoice === consoleMode) {
     secondConsoleChoice = SECONDARY_NONE_VALUE;
+    syncConsolePortForward('second', '');
+  }
+  $: if (
+    supportsPortForwards(currentConsoleType) &&
+    !(mode === 'edit' && node?.status === 2) &&
+    !isStoppedOnly('extras') &&
+    mgmtEnabled &&
+    Number(ethernet) === 0 &&
+    mgmtPosition === 'first'
+  ) {
+    setExtra('mgmt_nic_position', 'last');
   }
   $: visibleTemplates = catalog ? templatesForType(selectedType) : [];
   $: visiblePairedTemplates = catalog ? pairedTemplates() : [];
@@ -1209,7 +1613,10 @@
                 <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Console</div>
                 <select
                   bind:value={consoleMode}
-                  on:change={() => markDirty('consoleMode')}
+                  on:change={(event) => {
+                    markDirty('consoleMode');
+                    syncConsolePortForward('primary', (event.currentTarget as HTMLSelectElement).value);
+                  }}
                   disabled={isStoppedOnly('console')}
                   class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
                 >
@@ -1217,13 +1624,36 @@
                     <option value={option.value}>{option.label}</option>
                   {/each}
                 </select>
+                {#if supportsPortForwards(currentConsoleType) && consoleMode !== 'serial'}
+                  <div class="mt-2">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Primary guest port</div>
+                    <input
+                      type="number"
+                      min="1"
+                      max="65535"
+                      data-testid="primary-console-target-port"
+                      aria-label="Primary guest port"
+                      value={primaryTargetPortValue}
+                      placeholder={consoleMode === 'telnet' || consoleMode === 'vnc'
+                        ? 'Built-in channel (blank)'
+                        : String(DEFAULT_FORWARD_PORTS[consoleMode] ?? '')}
+                      disabled={isStoppedOnly('extras')}
+                      on:input={(event) =>
+                        syncConsolePortForward('primary', consoleMode, (event.currentTarget as HTMLInputElement).value)}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1 text-xs text-slate-100 disabled:text-slate-500"
+                    />
+                  </div>
+                {/if}
               </label>
 
               <label class="block">
                 <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Second console</div>
                 <select
                   bind:value={secondConsoleChoice}
-                  on:change={() => markDirty('secondConsoleChoice')}
+                  on:change={(event) => {
+                    markDirty('secondConsoleChoice');
+                    syncConsolePortForward('second', (event.currentTarget as HTMLSelectElement).value);
+                  }}
                   disabled={isStoppedOnly('second_console')}
                   class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
                   data-testid="node-second-console"
@@ -1232,6 +1662,26 @@
                     <option value={option.value}>{option.label}</option>
                   {/each}
                 </select>
+                {#if supportsPortForwards(currentConsoleType) && secondConsoleChoice}
+                  <div class="mt-2">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">2nd guest port</div>
+                    <input
+                      type="number"
+                      min="1"
+                      max="65535"
+                      data-testid="second-console-target-port"
+                      aria-label="Second guest port"
+                      value={secondTargetPortValue}
+                      placeholder={secondConsoleChoice === 'telnet' || secondConsoleChoice === 'vnc'
+                        ? 'Built-in channel (blank)'
+                        : String(DEFAULT_FORWARD_PORTS[secondConsoleChoice] ?? '')}
+                      disabled={isStoppedOnly('extras')}
+                      on:input={(event) =>
+                        syncConsolePortForward('second', secondConsoleChoice, (event.currentTarget as HTMLInputElement).value)}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1 text-xs text-slate-100 disabled:text-slate-500"
+                    />
+                  </div>
+                {/if}
               </label>
             </div>
 
@@ -1239,6 +1689,130 @@
               {#key node.id}
                 <NodeConsoleLogin labId={labPath} nodeId={node.id} />
               {/key}
+            {/if}
+
+            {#if supportsPortForwards(currentConsoleType) && credentialProtocols.length > 0}
+              <div class="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/40 p-4" data-testid="console-credentials-panel">
+                <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Console credentials</div>
+                <div class="grid gap-4 md:grid-cols-2">
+                  {#each credentialProtocols as item (item.proto)}
+                    {@const pwKey = `${item.proto}_password`}
+                    {@const userKey = `${item.proto}_username`}
+                    {@const saved = isCredentialSaved(item.proto)}
+                    {@const clearing = Boolean(extras[`clear_${item.proto}_password`])}
+                    <div class="space-y-2 rounded-xl border border-slate-800/80 bg-slate-950/60 p-3">
+                      <div class="text-xs font-medium text-slate-200">{item.label}</div>
+                      <label class="block">
+                        <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">{item.label} username</div>
+                        <input
+                          type="text"
+                          value={String(extras[userKey] ?? '')}
+                          on:input={(event) => setExtra(userKey, (event.currentTarget as HTMLInputElement).value)}
+                          aria-label={`${item.label} username`}
+                          disabled={isStoppedOnly('extras')}
+                          class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                        />
+                      </label>
+                      <label class="block">
+                        <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">{item.label} password</div>
+                        <input
+                          type="password"
+                          value={String(extras[pwKey] ?? '')}
+                          placeholder={saved && !clearing ? SAVED_SECRET_PLACEHOLDER : ''}
+                          on:input={(event) => {
+                            const val = (event.currentTarget as HTMLInputElement).value;
+                            const next: ExtrasMap = { ...extras, [pwKey]: val };
+                            delete next[`clear_${item.proto}_password`];
+                            extras = next;
+                            markDirty(`extras.${pwKey}`);
+                          }}
+                          aria-label={`${item.label} password`}
+                          disabled={isStoppedOnly('extras') || clearing}
+                          class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                        />
+                      </label>
+                      {#if saved}
+                        <label class="flex items-center gap-2 text-xs text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={clearing}
+                            data-testid={`clear-${item.proto}-password`}
+                            disabled={isStoppedOnly('extras')}
+                            on:change={(event) => toggleClearPassword(item.proto, (event.currentTarget as HTMLInputElement).checked)}
+                          />
+                          Clear password
+                        </label>
+                      {/if}
+                      {#if item.proto === 'rdp'}
+                        <div class="grid gap-2 sm:grid-cols-2">
+                          <label class="block">
+                            <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">RDP security</div>
+                            <select
+                              value={String(extras.rdp_security ?? 'any')}
+                              on:change={(event) => setExtra('rdp_security', (event.currentTarget as HTMLSelectElement).value)}
+                              aria-label="RDP security"
+                              disabled={isStoppedOnly('extras')}
+                              class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                            >
+                              <option value="any">any</option>
+                              <option value="nla">nla</option>
+                              <option value="nla-ext">nla-ext</option>
+                              <option value="tls">tls</option>
+                              <option value="rdp">rdp</option>
+                            </select>
+                          </label>
+                          <label class="block">
+                            <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">RDP domain</div>
+                            <input
+                              type="text"
+                              value={String(extras.rdp_domain ?? '')}
+                              on:input={(event) => setExtra('rdp_domain', (event.currentTarget as HTMLInputElement).value)}
+                              aria-label="RDP domain"
+                              disabled={isStoppedOnly('extras')}
+                              class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                            />
+                          </label>
+                        </div>
+                        <label class="flex items-center gap-2 text-xs text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={String(extras.rdp_ignore_cert ?? 'true') !== 'false'}
+                            disabled={isStoppedOnly('extras')}
+                            on:change={(event) =>
+                              setExtra('rdp_ignore_cert', (event.currentTarget as HTMLInputElement).checked ? 'true' : 'false')}
+                          />
+                          Ignore RDP certificate
+                        </label>
+                      {:else if item.proto === 'telnet'}
+                        <div class="grid gap-2 sm:grid-cols-2">
+                          <label class="block">
+                            <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Username prompt regex</div>
+                            <input
+                              type="text"
+                              value={String(extras.telnet_username_regex ?? '')}
+                              on:input={(event) => setExtra('telnet_username_regex', (event.currentTarget as HTMLInputElement).value)}
+                              aria-label="Telnet username regex"
+                              disabled={isStoppedOnly('extras')}
+                              class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                            />
+                          </label>
+                          <label class="block">
+                            <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Password prompt regex</div>
+                            <input
+                              type="text"
+                              value={String(extras.telnet_password_regex ?? '')}
+                              on:input={(event) => setExtra('telnet_password_regex', (event.currentTarget as HTMLInputElement).value)}
+                              aria-label="Telnet password regex"
+                              disabled={isStoppedOnly('extras')}
+                              class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                            />
+                          </label>
+                        </div>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              </div>
             {/if}
 
             {#if iourcRelevant}
@@ -1316,7 +1890,7 @@
                     bind:value={ethernet}
                     on:input={() => markDirty('ethernet')}
                     type="number"
-                    min="1"
+                    min="0"
                     disabled={isStoppedOnly('ethernet')}
                     class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
                   />
@@ -1380,6 +1954,240 @@
                 </label>
               {/if}
             </div>
+
+            {#if supportsPortForwards(currentConsoleType)}
+              <div class="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/40 p-4" data-testid="oob-mgmt-panel">
+                <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Out-of-band management</div>
+                <div class="grid gap-4 md:grid-cols-3">
+                  <label class="block">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Management access</div>
+                    <select
+                      value={mgmtEnabled ? 'true' : 'false'}
+                      on:change={(event) => setMgmtAccess((event.currentTarget as HTMLSelectElement).value)}
+                      aria-label="Management access"
+                      disabled={isStoppedOnly('extras')}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                    >
+                      <option value="false">Disabled</option>
+                      <option value="true">Enabled</option>
+                    </select>
+                  </label>
+                  <label class="block">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Management NIC position</div>
+                    <select
+                      value={mgmtPosition}
+                      on:change={(event) => setMgmtNicPosition((event.currentTarget as HTMLSelectElement).value)}
+                      aria-label="Management NIC position"
+                      disabled={isStoppedOnly('extras') || !mgmtEnabled}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                    >
+                      <option value="last">Last (after business NICs)</option>
+                      <option value="first" disabled={Number(ethernet) === 0}>First (NIC 0)</option>
+                      <option value="manual">Manual NIC index</option>
+                    </select>
+                  </label>
+                  {#if mgmtPosition === 'manual'}
+                    <label class="block">
+                      <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Management NIC index</div>
+                      <input
+                        type="number"
+                        min="0"
+                        max={ethernet}
+                        value={extras.mgmt_nic_index ?? 0}
+                        on:input={(event) => {
+                          const raw = (event.currentTarget as HTMLInputElement).value;
+                          setExtra('mgmt_nic_index', raw === '' ? '' : Number(raw));
+                        }}
+                        aria-label="Management NIC index"
+                        disabled={isStoppedOnly('extras') || !mgmtEnabled}
+                        class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                      />
+                    </label>
+                  {/if}
+                </div>
+                {#if currentConsoleType === 'qemu' && mgmtEnabled}
+                  <div class="grid gap-4 md:grid-cols-3">
+                    <label class="block">
+                      <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Management mode</div>
+                      <select
+                        value={mgmtMode}
+                        on:change={(event) => setMgmtMode((event.currentTarget as HTMLSelectElement).value)}
+                        aria-label="Management mode"
+                        disabled={isStoppedOnly('extras')}
+                        class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                      >
+                        <option value="dhcp_client">Device waits for DHCP (shared OOB bridge)</option>
+                        <option value="dhcp_server">Device provides DHCP (isolated per-node)</option>
+                        <option value="static">Device uses static address (isolated per-node)</option>
+                      </select>
+                    </label>
+                    {#if mgmtMode === 'static'}
+                      <label class="block">
+                        <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Device static IP / CIDR</div>
+                        <input
+                          type="text"
+                          value={String(extras.mgmt_static_cidr ?? '')}
+                          on:input={(event) => setExtra('mgmt_static_cidr', (event.currentTarget as HTMLInputElement).value)}
+                          placeholder="192.168.1.99/24"
+                          aria-label="Device static IP / CIDR"
+                          disabled={isStoppedOnly('extras')}
+                          class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                        />
+                      </label>
+                      <label class="block">
+                        <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Host peer IP (optional)</div>
+                        <input
+                          type="text"
+                          value={String(extras.mgmt_host_ip ?? '')}
+                          on:input={(event) => setExtra('mgmt_host_ip', (event.currentTarget as HTMLInputElement).value)}
+                          placeholder="Auto (e.g. .1 / .254)"
+                          aria-label="Host peer IP (optional)"
+                          disabled={isStoppedOnly('extras')}
+                          class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                        />
+                      </label>
+                    {:else if mgmtMode === 'dhcp_server'}
+                      <label class="block">
+                        <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Device target IP</div>
+                        <input
+                          type="text"
+                          value={String(extras.mgmt_dhcp_target ?? '')}
+                          on:input={(event) => setExtra('mgmt_dhcp_target', (event.currentTarget as HTMLInputElement).value)}
+                          placeholder="gateway (auto from DHCP router/server)"
+                          aria-label="Device target IP"
+                          disabled={isStoppedOnly('extras')}
+                          class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                        />
+                      </label>
+                    {/if}
+                  </div>
+                {/if}
+                {#if mgmtConfigError}
+                  <div class="text-xs text-red-400" role="alert">{mgmtConfigError}</div>
+                {/if}
+              </div>
+
+              <div class="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/40 p-4" data-testid="port-forwards-panel">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Port forwards ({portForwardRows.length}/{MAX_PORT_FORWARDS})</div>
+                  <button
+                    type="button"
+                    class="rounded-lg border border-slate-800 px-3 py-1 text-xs text-slate-300 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+                    on:click={addPortForwardRule}
+                    disabled={isStoppedOnly('extras') || portForwardRows.length >= MAX_PORT_FORWARDS}
+                  >
+                    Add port forward
+                  </button>
+                </div>
+                {#if portForwardRows.length === 0}
+                  <div class="text-xs text-slate-500">No explicit port forwards configured.</div>
+                {:else}
+                  <div class="space-y-2">
+                    {#each portForwardRows as rule, index (rule.id)}
+                      <div class="grid grid-cols-1 gap-2 rounded-xl border border-slate-800/80 bg-slate-950/60 p-2 sm:grid-cols-[auto_5.5rem_6rem_6rem_5.5rem_1fr_auto] sm:items-center">
+                        <div class="text-[11px] font-medium text-slate-300">
+                          {#if rule.console_role === 'primary'}
+                            <span class="rounded bg-blue-500/20 px-1.5 py-0.5 text-[10px] text-blue-300">[Primary]</span>
+                          {:else if rule.console_role === 'second'}
+                            <span class="rounded bg-purple-500/20 px-1.5 py-0.5 text-[10px] text-purple-300">[2nd]</span>
+                          {:else}
+                            <span class="text-[10px] text-slate-500">Custom</span>
+                          {/if}
+                        </div>
+                        <select
+                          value={rule.protocol}
+                          data-testid={`port-forward-protocol-${index}`}
+                          aria-label={`Port forward protocol ${index + 1}`}
+                          disabled={isStoppedOnly('extras') || Boolean(rule.console_role)}
+                          on:change={(event) =>
+                            updatePortForwardRule(index, {
+                              protocol: (event.currentTarget as HTMLSelectElement).value === 'udp' ? 'udp' : 'tcp',
+                            })}
+                          class="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-100 disabled:text-slate-500"
+                        >
+                          <option value="tcp">tcp</option>
+                          <option value="udp">udp</option>
+                        </select>
+                        <input
+                          type="number"
+                          min="0"
+                          max="65535"
+                          data-testid={`port-forward-host-port-${index}`}
+                          aria-label={`Port forward host port ${index + 1}`}
+                          value={rule.host_port}
+                          placeholder="0=auto"
+                          disabled={isStoppedOnly('extras')}
+                          on:input={(event) => {
+                            const raw = (event.currentTarget as HTMLInputElement).value;
+                            updatePortForwardRule(index, {
+                              host_port: raw === '' ? '' : Number(raw),
+                            });
+                          }}
+                          class="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-100 disabled:text-slate-500"
+                        />
+                        <input
+                          type="number"
+                          min="1"
+                          max="65535"
+                          data-testid={`port-forward-target-port-${index}`}
+                          aria-label={`Port forward target port ${index + 1}`}
+                          value={rule.target_port}
+                          disabled={isStoppedOnly('extras')}
+                          on:input={(event) => {
+                            const raw = (event.currentTarget as HTMLInputElement).value;
+                            updatePortForwardRule(index, {
+                              target_port: raw === '' ? '' : Number(raw),
+                            });
+                          }}
+                          class="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-100 disabled:text-slate-500"
+                        />
+                        <input
+                          type="number"
+                          min="0"
+                          data-testid={`port-forward-iface-${index}`}
+                          aria-label={`Port forward interface index ${index + 1}`}
+                          value={rule.interface_index ?? ''}
+                          placeholder="iface"
+                          disabled={isStoppedOnly('extras')}
+                          on:input={(event) => {
+                            const raw = (event.currentTarget as HTMLInputElement).value;
+                            updatePortForwardRule(index, {
+                              interface_index: raw === '' ? null : Number(raw),
+                            });
+                          }}
+                          class="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-100 disabled:text-slate-500"
+                        />
+                        <input
+                          type="text"
+                          data-testid={`port-forward-target-ip-${index}`}
+                          aria-label={`Port forward target IP ${index + 1}`}
+                          value={rule.target_ip ?? ''}
+                          placeholder="target IP (optional)"
+                          disabled={isStoppedOnly('extras')}
+                          on:input={(event) =>
+                            updatePortForwardRule(index, {
+                              target_ip: (event.currentTarget as HTMLInputElement).value,
+                            })}
+                          class="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-xs text-slate-100 disabled:text-slate-500"
+                        />
+                        <button
+                          type="button"
+                          class="rounded-lg border border-slate-800 px-2 py-1 text-xs text-slate-400 transition hover:border-rose-500/40 hover:text-rose-200 disabled:opacity-50"
+                          on:click={() => removePortForwardRule(index)}
+                          disabled={isStoppedOnly('extras')}
+                          aria-label={`Remove port forward ${index + 1}`}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+                {#if portForwardsError}
+                  <div class="text-xs text-red-400" role="alert">{portForwardsError}</div>
+                {/if}
+              </div>
+            {/if}
 
             {#if placementBoxVisible}
               <!-- #436 — cluster compute host. Three states (F1): an absent
@@ -1472,13 +2280,13 @@
               </div>
             {/if}
 
-            {#if activeExtrasSchema.length > 0}
+            {#if genericExtrasSchema.length > 0}
               <div class="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/40 p-4">
                 <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">
                   {selectedTemplate?.type ?? ''} options
                 </div>
                 <div class="grid gap-4 md:grid-cols-3">
-                  {#each activeExtrasSchema as field (field.key)}
+                  {#each genericExtrasSchema as field (field.key)}
                     {#if field.type === 'textarea' || field.type === 'env'}
                       <div class="md:col-span-3">
                         <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">{field.label}</div>
@@ -1507,11 +2315,23 @@
                                 <input
                                   value={entry.value}
                                   on:input={(event) => envUpdate(field.key, index, 'value', (event.target as HTMLInputElement).value)}
-                                  placeholder="value"
+                                  placeholder={entry.has_value && !entry.clear_value ? SAVED_SECRET_PLACEHOLDER : 'value'}
                                   aria-label={`${field.label} value ${index + 1}`}
-                                  disabled={isExtraDisabled(field)}
+                                  disabled={isExtraDisabled(field) || Boolean(entry.clear_value)}
                                   class="flex-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 text-xs text-slate-100 disabled:text-slate-500"
                                 />
+                                {#if entry.has_value}
+                                  <label class="flex items-center gap-1 text-[11px] text-slate-300">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(entry.clear_value)}
+                                      data-testid={`clear-env-value-${index}`}
+                                      disabled={isExtraDisabled(field)}
+                                      on:change={(event) => envToggleClear(field.key, index, (event.currentTarget as HTMLInputElement).checked)}
+                                    />
+                                    Clear
+                                  </label>
+                                {/if}
                                 <button
                                   type="button"
                                   class="rounded-lg border border-slate-800 px-2 py-1 text-xs text-slate-400 transition hover:border-rose-500/40 hover:text-rose-200"
@@ -1660,7 +2480,7 @@
               type="submit"
               disabled={submitting || placementCreateBlocked || (pairedActive
                 ? !selectedPairedTemplate || selectedPairedTemplate.valid === false
-                : !selectedTemplate || !image || !!interfaceNamingError)}
+                : !selectedTemplate || !image || !!interfaceNamingError || !!mgmtConfigError || !!portForwardsError)}
               class="rounded-full border border-blue-500/40 bg-blue-500/15 px-4 py-2 text-sm text-blue-100 transition hover:bg-blue-500/25 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {#if submitting}

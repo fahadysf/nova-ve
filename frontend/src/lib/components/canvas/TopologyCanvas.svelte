@@ -1127,13 +1127,41 @@
    * the first interface that is neither link-connected nor attached to a
    * network, mirroring PortLayer's firstAvailableEntry selection exactly.
    */
+  function reservedMgmtInterfaceIndexForNode(node: NodeData): number | null {
+    const extras = (node.extras ?? {}) as Record<string, unknown>;
+    const enabled = ['true', '1', 'yes', 'on'].includes(
+      String(extras['mgmt_access'] ?? '').trim().toLowerCase()
+    );
+    if (!enabled) return null;
+    const ethernet = node.interfaces?.length ?? node.ethernet ?? 0;
+    const pos = String(extras['mgmt_nic_position'] ?? 'last').trim().toLowerCase();
+    if (pos === 'first') {
+      return ethernet > 0 ? 0 : null;
+    }
+    if (pos === 'manual') {
+      const rawIdx = extras['mgmt_nic_index'];
+      const parsed =
+        typeof rawIdx === 'number'
+          ? rawIdx
+          : typeof rawIdx === 'string' && /^\d+$/.test(rawIdx.trim())
+            ? Number.parseInt(rawIdx.trim(), 10)
+            : Number.NaN;
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed < ethernet) {
+        return parsed;
+      }
+    }
+    return null;
+  }
+
   function firstFreeInterfaceDefaultPosition(node: NodeData): PortPosition | null {
     const interfaces = node.interfaces ?? [];
     if (interfaces.length === 0) return null;
     const connected = new Set(connectedInterfaceIndexesForNode(node));
-    const index = interfaces.findIndex(
-      (iface, i) => !connected.has(iface.index ?? i) && (iface.network_id ?? 0) <= 0
-    );
+    const reservedMgmtIndex = reservedMgmtInterfaceIndexForNode(node);
+    const index = interfaces.findIndex((iface, i) => {
+      const ifaceIndex = iface.index ?? i;
+      return !connected.has(ifaceIndex) && (iface.network_id ?? 0) <= 0 && ifaceIndex !== reservedMgmtIndex;
+    });
     if (index < 0) return null;
     return placeInterfaces(interfaces.length)[index] ?? null;
   }
@@ -1238,6 +1266,7 @@
           nodeId: node.id,
           interfaces: node.interfaces ?? [],
           connectedInterfaceIndexes: connectedInterfaceIndexesForNode(node),
+          reservedMgmtInterfaceIndex: reservedMgmtInterfaceIndexForNode(node),
           portPositionsByInterfaceIndex: connectionPointPositions.node.get(node.id) ?? {},
           portRefsByInterfaceIndex: connectionPointPositions.nodeRefs.get(node.id) ?? {},
           newConnectionPortPosition: connectionPointPositions.nodeOpenSlot.get(node.id) ?? null,

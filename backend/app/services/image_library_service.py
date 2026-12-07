@@ -35,7 +35,10 @@ import yaml
 
 from app.services.lab_paths import iter_lab_json_files
 from app.config import get_settings
-from app.schemas.node import validate_console_mode_for_type
+from app.schemas.node import (
+    validate_console_mode_for_type,
+    validate_node_extras,
+)
 from app.services.icon_library_service import is_registered_icon
 from app.services.template_service import (
     ICON_TYPE_TO_FILENAME,
@@ -114,7 +117,7 @@ def editable_template_extras_schema(
 ) -> list[dict[str, Any]]:
     # CPU limit already has a top-level field. Dynamips platform identifies
     # the appliance and determines its slot schema. UUID and MAC are per-node.
-    excluded = _INSTANCE_EXTRA_FIELDS | {"cpulimit", "platform"}
+    excluded = _INSTANCE_EXTRA_FIELDS | {"cpulimit", "platform", "port_forwards"}
     return [field for field in _extras_schema_for(template_type, extras) if field["key"] not in excluded]
 
 
@@ -299,8 +302,27 @@ def _validate_new_template(
         minimum = 0 if field == "cpulimit" else 1
         if getattr(template, field) < minimum:
             raise TemplateUpdateInvalid(f"{field} must be an integer of at least {minimum}.")
+    _validate_template_oob_extras(template_type, template.ethernet, template.extras)
     return template
 
+
+def _validate_template_oob_extras(
+    template_type: str, ethernet: int, extras: dict[str, Any]
+) -> None:
+    if template_type not in {"qemu", "docker"}:
+        return
+    extras_copy = dict(extras)
+    mgmt_enabled = str(extras_copy.get("mgmt_access", "false")).strip().lower() in {"1", "true", "yes", "on"}
+    if not mgmt_enabled:
+        # Disabled templates tolerate stale out-of-range manual indices and
+        # disabled static/dhcp fields until mgmt_access is re-enabled.
+        extras_copy.pop("mgmt_nic_index", None)
+        if str(extras_copy.get("mgmt_nic_position") or "").strip() == "manual":
+            extras_copy.pop("mgmt_nic_position", None)
+    try:
+        validate_node_extras(extras_copy, node_type=template_type, ethernet=ethernet)
+    except ValueError as exc:
+        raise TemplateUpdateInvalid(str(exc)) from exc
 
 def _patched_template_payload(
     template: TemplateDefinition, updates: dict[str, Any]
@@ -826,6 +848,7 @@ class ImageLibraryService:
                 )
             except TemplateError as exc:
                 raise TemplateUpdateInvalid(f"Edit rejected: {exc}") from exc
+            _validate_template_oob_extras(validated.type, validated.ethernet, validated.extras)
             if template.type == "qemu":
                 _validate_qemu_machine_edit(template, validated)
             try:

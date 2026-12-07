@@ -13,6 +13,7 @@ argv WOULD have been spawned.
 
 from __future__ import annotations
 
+import ipaddress
 import importlib.util
 import io
 import json
@@ -222,6 +223,9 @@ def _seed_pid(mod, pid: int, *, kind: str = "docker", cgroup: str | None = None)
         (pid_dir / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in cmdline) + b"\0")
     else:
         (pid_dir / "comm").write_text("dockerd-shim\n")
+        ns_dir = pid_dir / "ns"
+        ns_dir.mkdir(exist_ok=True)
+        (ns_dir / "net").write_text(f"container {pid} net namespace fixture")
 
 
 # ---------------------------------------------------------------------------
@@ -1431,8 +1435,8 @@ def test_each_size_guard_refuses_an_oversized_legacy_lease_file_on_its_own(helpe
 @pytest.mark.parametrize(
     "argv",
     [
-        # management bridges never run isolated DHCP
-        ["dnsmasq-start", "novec0demg", "10.40.1.254", "10.40.1.128", "10.40.1.253", "--no-router"],
+        # host-owned bridge never runs isolated DHCP
+        ["dnsmasq-start", "br-eth0", "10.40.1.254", "10.40.1.128", "10.40.1.253", "--no-router"],
         # server inside its own scope
         ["dnsmasq-start", "novec0den2", "10.40.1.200", "10.40.1.128", "10.40.1.253", "--no-router"],
     ],
@@ -1467,6 +1471,7 @@ def test_bridge_guard_apply_installs_one_transaction(helper):
     assert lines[5:] == [
         f'add rule {table} in_novec0den2 iifname "novec0den2" meta nfproto ipv4 udp sport 68 udp dport 67 accept',
         f'add rule {table} in_novec0den2 iifname "novec0den2" icmp type echo-reply accept',
+        f'add rule {table} in_novec0den2 iifname "novec0den2" ct state established,related accept',
         f'add rule {table} in_novec0den2 iifname "novec0den2" drop',
         f'add rule {table} fwd_novec0den2 iifname "novec0den2" oifname "novec0den2" accept',
         f'add rule {table} fwd_novec0den2 iifname "novec0den2" drop',
@@ -1577,7 +1582,6 @@ def test_bridge_addr_del_reports_other_listing_failures(helper, monkeypatch):
 @pytest.mark.parametrize(
     "argv",
     [
-        ["bridge-guard-apply", "novec0demg"],
         ["bridge-guard-apply", "br-eth0"],
         ["bridge-guard-apply", "novec0den2; nft flush ruleset"],
         ["bridge-guard-remove", "eth0"],
@@ -1940,3 +1944,814 @@ def test_pid_verbs_still_reject_host_bridge(helper):
         rc = helper.main(argv)
         assert rc == 2, f"{argv} unexpectedly accepted br-eth0"
         assert not helper._test_calls
+
+
+def test_re_tap_name_accepts_mgmt_tap(helper):
+    assert helper.validate_tap_name("nveabcdd12mt") == "nveabcdd12mt"
+    assert helper.main(["tap-add", "nveabcdd12mt"]) == 0
+
+
+@pytest.mark.parametrize("bridge", ["noveabcdmg", "noveabcdn1"])
+def test_guard_script_allows_established_related_before_drop(helper, bridge):
+    _bridge_conf(helper, bridge)
+    assert helper.main(["bridge-guard-apply", bridge]) == 0
+    [(_argv, script)] = helper._test_input_calls
+    lines = script.splitlines()
+    est_rule = f'add rule inet nova_ve_bridge_guard in_{bridge} iifname "{bridge}" ct state established,related accept'
+    drop_rule = f'add rule inet nova_ve_bridge_guard in_{bridge} iifname "{bridge}" drop'
+    assert est_rule in lines
+    assert drop_rule in lines
+    assert lines.index(est_rule) < lines.index(drop_rule)
+
+
+def test_dnsmasq_start_isolated_accepts_mgmt_bridge_and_dhcp_hosts(helper, monkeypatch):
+    rc = _start_dnsmasq(
+        helper,
+        monkeypatch,
+        [
+            "dnsmasq-start",
+            "noveabcdmg",
+            "172.16.42.1",
+            "172.16.42.2",
+            "172.16.42.251",
+            "--no-router",
+            "--dhcp-host",
+            "52:54:00:11:22:33,172.16.42.2",
+            "--dhcp-host",
+            "52:54:00:AA:BB:CC,172.16.42.3",
+        ],
+    )
+    assert rc == 0
+    lines = (helper._dnsmasq_paths("noveabcdmg")[0]).read_text().splitlines()
+    assert "dhcp-host=52:54:00:11:22:33,172.16.42.2" in lines
+    assert "dhcp-host=52:54:00:aa:bb:cc,172.16.42.3" in lines
+
+
+@pytest.mark.parametrize(
+    "bad_dhcp_host",
+    [
+        "52:54:00:11:22:33,172.16.42.2\naddn-hosts=/etc/passwd",
+        "bad-mac,172.16.42.2",
+        "52:54:00:11:22:33,172.16.42.1",
+        "52:54:00:11:22:33,172.16.42.0",
+        "52:54:00:11:22:33,172.16.42.255",
+        "52:54:00:11:22:33,172.16.99.2",
+    ],
+)
+def test_dnsmasq_start_isolated_rejects_invalid_dhcp_host(helper, bad_dhcp_host):
+    rc = helper.main(
+        [
+            "dnsmasq-start",
+            "noveabcdmg",
+            "172.16.42.1",
+            "172.16.42.2",
+            "172.16.42.251",
+            "--no-router",
+            "--dhcp-host",
+            bad_dhcp_host,
+        ]
+    )
+    assert rc == 2
+    assert helper._test_calls == []
+
+
+# ---------------------------------------------------------------------------
+# console-proxy SSRF defense & isolated Dynamips loopback auth
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_ip",
+    [
+        "127.0.0.1",
+        "127.0.0.2",
+        "169.254.169.254",
+        "172.16.42.0",
+        "172.16.42.1",
+        "172.16.42.255",
+        "10.99.0.5",
+        "224.0.0.1",
+        "0.0.0.0",
+        "255.255.255.255",
+    ],
+)
+def test_console_proxy_pid0_rejects_ssrf_and_broadcast_targets(helper, monkeypatch, bad_ip):
+    monkeypatch.setattr(
+        helper,
+        "_bridge_ipv4_interfaces",
+        lambda br: [ipaddress.IPv4Interface("172.16.42.1/24")],
+    )
+    with pytest.raises(helper._ValidationError):
+        helper._validate_bridge_proxy_target("noveabcdmg", bad_ip)
+
+
+def test_console_proxy_pid0_accepts_valid_bridge_subnet_guest_ip(helper, monkeypatch):
+    monkeypatch.setattr(
+        helper,
+        "_bridge_ipv4_interfaces",
+        lambda br: [ipaddress.IPv4Interface("172.16.42.1/24")],
+    )
+    assert helper._validate_bridge_proxy_target("noveabcdmg", "172.16.42.15") == "172.16.42.15"
+
+
+
+def test_console_proxy_pid0_rejects_secondary_bridge_ip(helper, monkeypatch):
+    monkeypatch.setattr(
+        helper,
+        "_bridge_ipv4_interfaces",
+        lambda br: [
+            ipaddress.IPv4Interface("172.16.42.1/24"),
+            ipaddress.IPv4Interface("172.16.42.2/24"),
+        ],
+    )
+    with pytest.raises(helper._ValidationError, match="target_ip_is_bridge_ip"):
+        helper._validate_bridge_proxy_target("noveabcdmg", "172.16.42.2")
+
+def test_console_proxy_start_pid0_non_loopback_requires_bridge_and_qemu_watch_pid(helper, monkeypatch):
+    _seed_pid(helper, 5555, kind="qemu")
+    _seed_pid(helper, 4242, kind="docker")
+    monkeypatch.setattr(
+        helper,
+        "_bridge_ipv4_interfaces",
+        lambda br: [ipaddress.IPv4Interface("172.16.42.1/24")],
+    )
+    # Missing --bind-bridge / --watch-pid rejected
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15"]) == 2
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg"]) == 2
+    # Non-qemu watch-pid rejected for bridge proxy
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg", "--watch-pid", "4242"]) == 2
+    # Bad bridge name rejected
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15", "--bind-bridge", "eth0", "--watch-pid", "5555"]) == 2
+    # Valid qemu watch-pid + bridge + guest IP passes validation and execs proxy
+    execs = []
+    monkeypatch.setattr(helper.os, "access", lambda p, m: True)
+    monkeypatch.setattr(helper.os, "pipe", lambda: (10, 11))
+    fork_values = [9001]
+    monkeypatch.setattr(helper.os, "fork", lambda: fork_values.pop(0))
+    monkeypatch.setattr(helper.os, "setsid", lambda: None)
+    monkeypatch.setattr(helper.os, "open", lambda *a, **k: 3)
+    monkeypatch.setattr(helper.os, "dup2", lambda *a, **k: None)
+    monkeypatch.setattr(helper.os, "close", lambda fd: None)
+    monkeypatch.setattr(helper.os, "write", lambda fd, data: len(data))
+    def fake_execv(path, argv):
+        execs.append((path, argv))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(helper.os, "execv", fake_execv)
+    monkeypatch.setattr(helper.os, "fdopen", lambda fd, mode: io.StringIO("9002\n"))
+    monkeypatch.setattr(helper.os, "waitpid", lambda pid, opts: (pid, 0))
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--proto", "udp", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg", "--watch-pid", "5555"]) == 0
+
+    fork_values[:] = [0, 0]
+    with pytest.raises(SystemExit):
+        helper.main(["console-proxy-start", "0", "40001", "80", "--proto", "udp", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg", "--watch-pid", "5555"])
+    assert execs == [(
+        helper.CONSOLE_PROXY_BIN,
+        [
+            helper.CONSOLE_PROXY_BIN,
+            "0",
+            "40001",
+            "80",
+            "--proto",
+            "udp",
+            "--target-ip",
+            "172.16.42.15",
+            "--bind-bridge",
+            "noveabcdmg",
+            "--watch-pid",
+            "5555",
+        ],
+    )]
+
+    # QEMU pid > 1 MUST be rejected on container netns proxy path (SSRF bypass prevention)
+    assert helper.main(["console-proxy-start", "5555", "20001", "5432", "--target-ip", "127.0.0.1"]) == 2
+    # QEMU watch-pid without matching QMP cmdline must be rejected on bridge proxy
+    (helper._test_proc_root / "5555" / "cmdline").write_bytes(
+        b"/usr/bin/qemu-system-x86_64\x00-qmp\x00unix:/tmp/other.sock,server,nowait\x00"
+    )
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--target-ip", "172.16.42.15", "--bind-bridge", "noveabcdmg", "--watch-pid", "5555"]) == 2
+
+    # Docker pid > 1 rejects --watch-pid and fails closed on missing or host-identical netns
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432", "--watch-pid", "4242"]) == 2
+
+    # Missing <pid>/ns/net fails closed (exit 2)
+    docker_ns_file = helper._test_proc_root / "4242" / "ns" / "net"
+    docker_ns_file.unlink()
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432"]) == 2
+
+    # Same inode as self/ns/net fails closed (exit 2)
+    os.link(helper._test_proc_root / "self" / "ns" / "net", docker_ns_file)
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432"]) == 2
+
+    # Distinct inode passes validation and execs proxy
+    docker_ns_file.unlink()
+    docker_ns_file.write_text("distinct container netns")
+    fork_values[:] = [9001]
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432"]) == 0
+
+def test_dynamips_pid_rejected_by_netns_verbs_and_hypervisor_control_port_blocked(helper, monkeypatch):
+    _seed_pid(helper, 12345, kind="dynamips")
+    (helper._test_proc_root / "12345" / "comm").write_text("dynamips\n")
+    (helper._test_proc_root / "12345" / "cmdline").write_bytes(
+        b"/usr/local/bin/dynamips\x00-H\x00127.0.0.1:7201\x00"
+    )
+
+    # Shared _cgroup_or_comm_matches must NEVER accept dynamips (host netns)
+    assert helper._cgroup_or_comm_matches(12345) is False
+    # Netns verbs and pid>1 console-proxy-start must reject dynamips
+    assert helper.main(["link-netns", "nve0000d1i1p", "12345"]) == 2
+    assert helper.main(["link-set-name-in-netns", "12345", "nve0000d1i1p", "eth0"]) == 2
+    assert helper.main(["addr-add-in-netns", "12345", "eth0", "10.0.0.2/24"]) == 2
+    assert helper.main(["addr-up-in-netns", "12345", "eth0"]) == 2
+    assert helper.main(["read-iface-mac", "12345", "eth0"]) == 2
+    assert helper.main(["console-proxy-start", "12345", "15001", "2001"]) == 2
+
+    # pid=0 127.0.0.1 requires --watch-pid
+    assert helper.main(["console-proxy-start", "0", "15001", "2001"]) == 2
+
+    # Dedicated dynamips watch-pid check rejects hypervisor -H control port
+    with pytest.raises(helper._ValidationError, match="hypervisor control port"):
+        helper._authorize_dynamips_watch_pid("12345", target_port=7201)
+
+
+def test_dynamips_watch_pid_requires_loopback_listen_socket_owned_by_pid(helper, monkeypatch):
+    _seed_pid(helper, 12345, kind="dynamips")
+    (helper._test_proc_root / "12345" / "comm").write_text("dynamips\n")
+    (helper._test_proc_root / "12345" / "cmdline").write_bytes(
+        b"/usr/local/bin/dynamips\x00-H\x00127.0.0.1:7201\x00"
+    )
+    monkeypatch.setattr(helper, "_proc_socket_inodes", lambda pid: {998877})
+    # Port 2001 (0x07D1) owned by inode 998877 in TCP_LISTEN (0A) on 127.0.0.1 (0100007F)
+    monkeypatch.setattr(
+        helper,
+        "_proc_net_tcp_entries",
+        lambda: [("0100007F:07D1", "0A", 998877)],
+    )
+    assert helper._authorize_dynamips_watch_pid("12345", target_port=2001) == 12345
+
+    # Port not owned by that PID's socket inodes is rejected
+    monkeypatch.setattr(
+        helper,
+        "_proc_net_tcp_entries",
+        lambda: [("0100007F:07D1", "0A", 111111)],
+    )
+    with pytest.raises(helper._ValidationError):
+        helper._authorize_dynamips_watch_pid("12345", target_port=2001)
+
+    # Non-LISTEN state is rejected
+    monkeypatch.setattr(
+        helper,
+        "_proc_net_tcp_entries",
+        lambda: [("0100007F:07D1", "01", 998877)],
+    )
+    with pytest.raises(helper._ValidationError):
+        helper._authorize_dynamips_watch_pid("12345", target_port=2001)
+
+    # Reject udp or --bind-bridge on pid=0 loopback proxy
+    monkeypatch.setattr(
+        helper,
+        "_proc_net_tcp_entries",
+        lambda: [("0100007F:07D1", "0A", 998877)],
+    )
+    assert helper.main(["console-proxy-start", "0", "15001", "2001", "--proto", "udp", "--watch-pid", "12345"]) == 2
+    assert helper.main(["console-proxy-start", "0", "15001", "2001", "--bind-bridge", "noveabcdmg", "--watch-pid", "12345"]) == 2
+
+    # Multiple -H flags on dynamips cmdline must be rejected
+    (helper._test_proc_root / "12345" / "cmdline").write_bytes(
+        b"/usr/local/bin/dynamips\x00-H\x00127.0.0.1:7201\x00-H\x000.0.0.0:7202\x00"
+    )
+    with pytest.raises(helper._ValidationError, match="dynamips_watch_pid_cmdline_mismatch"):
+        helper._authorize_dynamips_watch_pid("12345", target_port=2001)
+
+
+def test_dnsmasq_start_rejects_duplicate_dhcp_host_mac_or_ip(helper):
+    for flag_args in (
+        ["--dhcp-host", "52:54:00:aa:bb:01,172.16.10.2", "--dhcp-host", "52:54:00:AA:BB:01,172.16.10.3"],
+        ["--dhcp-host", "52:54:00:aa:bb:01,172.16.10.2", "--dhcp-host", "52:54:00:aa:bb:02,172.16.10.2"],
+    ):
+        assert (
+            helper.main(
+                [
+                    "dnsmasq-start",
+                    "noveabcdmg",
+                    "172.16.10.1",
+                    "172.16.10.10",
+                    "172.16.10.200",
+                    *flag_args,
+                ]
+            )
+            == 2
+        )
+
+
+# ---------------------------------------------------------------------------
+# OOB isolated netns setup, cleanup, and console-proxy-start --netns
+# ---------------------------------------------------------------------------
+
+
+def _seed_oob_qemu(
+    helper,
+    pid: int = 5555,
+    *,
+    lab_id: str = "lab-test",
+    node_id: int = 1,
+    instance_id: str = "inst-oob-test",
+    with_qmp: bool = True,
+) -> tuple[str, str, str, str, str]:
+    id_file = helper.PROC_ROOT.parent / "instance_id"
+    id_file.write_text(instance_id, encoding="ascii")
+    helper.INSTANCE_ID_FILE = id_file
+
+    pids_path: Path = helper._test_pids_path
+    existing = json.loads(pids_path.read_text()) if pids_path.exists() else []
+    existing.append(
+        {
+            "pid": pid,
+            "kind": "qemu",
+            "lab_id": lab_id,
+            "node_id": node_id,
+            "started_at": 0,
+            "generation": 1,
+        }
+    )
+    pids_path.write_text(json.dumps(existing))
+
+    pid_dir = helper._test_proc_root / str(pid)
+    pid_dir.mkdir(parents=True, exist_ok=True)
+    (pid_dir / "cgroup").write_text("0::/system.slice/user.slice\n")
+    (pid_dir / "comm").write_text("qemu-system-x86_64\n")
+    qmp_path = helper.RUNTIME_ROOT / "tmp" / lab_id / str(node_id) / "qmp.sock"
+    cmdline = ["/usr/bin/qemu-system-x86_64"]
+    if with_qmp:
+        cmdline.extend(["-qmp", f"unix:{qmp_path},server,nowait"])
+    (pid_dir / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in cmdline) + b"\0")
+
+    h = helper._lab_hash(lab_id, instance_id)
+    h_hex = f"{h:04x}"
+    ns = f"nve-{h_hex}-d{node_id}-oob"
+    bridge = f"nove{h_hex}m{node_id}"
+    host_veth = f"nve{h_hex}d{node_id}mh"
+    peer_veth = f"nve{h_hex}d{node_id}mp"
+    return h_hex, ns, bridge, host_veth, peer_veth
+
+
+def test_oob_regexes_accept_valid_and_reject_out_of_bounds_or_newlines(helper):
+    assert helper.validate_bridge_name("nove0123m1") == "nove0123m1"
+    assert helper.validate_bridge_name("nove0123m999") == "nove0123m999"
+    assert helper.validate_veth_name("nve0123d1mh") == "nve0123d1mh"
+    assert helper.validate_veth_name("nve0123d999mp") == "nve0123d999mp"
+    assert helper.validate_iface_name("nove0123m12") == "nove0123m12"
+    assert helper.validate_iface_name("nve0123d12mh") == "nve0123d12mh"
+    assert helper.RE_OOB_NETNS.fullmatch("nve-0123-d999-oob")
+    assert not helper.RE_NETWORK_BRIDGE_NAME.match("nove0123m1")
+
+    for bad_br in ("nove0123m", "nove0123m0", "nove0123m1000", "nove0123m1\n", "noveDEADm1"):
+        with pytest.raises(helper._ValidationError):
+            helper.validate_bridge_name(bad_br)
+    for bad_veth in ("nve0123d1m", "nve0123d0mh", "nve0123d1000mh", "nve0123d1mx", "nve0123d1mh\n"):
+        with pytest.raises(helper._ValidationError):
+            helper.validate_veth_name(bad_veth)
+    for bad_ns in (
+        "nve-0123-d0-oob",
+        "nve-0123-d01-oob",
+        "nve-0123-d1000-oob",
+        "nve-0123-d1-oob\n",
+        "../nve-0123-d1-oob",
+    ):
+        with pytest.raises(helper._ValidationError):
+            helper._validate_oob_identity(bad_ns, "nove0123m1", "nve0123d1mh", "nve0123d1mp")
+
+    assert helper.validate_service_bridge_name("nove0123n1") == "nove0123n1"
+    assert helper.validate_service_bridge_name("nove0123mg") == "nove0123mg"
+    with pytest.raises(helper._ValidationError):
+        helper.validate_service_bridge_name("nove0123m1")
+
+def test_oob_netns_setup_static_creates_isolated_topology_and_sets_cidr(helper, monkeypatch):
+    _, ns, bridge, host_veth, peer_veth = _seed_oob_qemu(helper, 5555, lab_id="lab-static", node_id=7)
+    arp_ignore = _bridge_conf(helper, bridge)
+    monkeypatch.setattr(helper, "OOB_LEASE_ROOT", helper.PROC_ROOT.parent / "run" / "oob-leases")
+    orig_capture = helper._run_capture
+    monkeypatch.setattr(
+        helper,
+        "_run_capture",
+        lambda argv: subprocess.CompletedProcess(argv, 1, stdout="", stderr="Device does not exist")
+        if argv[1:4] == ["link", "show", "dev"]
+        else orig_capture(argv),
+    )
+
+    rc = helper.main(
+        [
+            "oob-netns-setup",
+            ns,
+            bridge,
+            host_veth,
+            peer_veth,
+            "5555",
+            "--host-cidr",
+            "192.168.1.1/24",
+            "--mac",
+            "52:54:00:aa:bb:07",
+        ]
+    )
+    assert rc == 0
+    assert arp_ignore.read_text() == "1\n"
+    assert helper._test_input_calls
+    assert [c[1:] for c in helper._test_calls] == [
+        ["link", "add", bridge, "type", "bridge"],
+        ["link", "set", bridge, "up"],
+        ["netns", "add", ns],
+        ["link", "add", host_veth, "type", "veth", "peer", "name", peer_veth],
+        ["link", "set", host_veth, "master", bridge],
+        ["link", "set", host_veth, "up"],
+        ["link", "set", peer_veth, "netns", ns],
+        ["netns", "exec", ns, helper.IP_BIN, "link", "set", "lo", "up"],
+        ["netns", "exec", ns, helper.IP_BIN, "link", "set", "dev", peer_veth, "address", "52:54:00:aa:bb:07"],
+        ["netns", "exec", ns, helper.IP_BIN, "link", "set", peer_veth, "up"],
+        ["netns", "exec", ns, helper.IP_BIN, "addr", "replace", "192.168.1.1/24", "dev", peer_veth],
+    ]
+
+
+def test_oob_netns_setup_rejects_identity_pid_and_mode_mismatches(helper, monkeypatch):
+    h_hex, ns, bridge, host_veth, peer_veth = _seed_oob_qemu(helper, 5555, lab_id="lab-test", node_id=1)
+    other_h, other_ns, other_bridge, other_hv, other_pv = _seed_oob_qemu(
+        helper, 5556, lab_id="lab-other", node_id=2
+    )
+    assert h_hex != other_h
+    _seed_pid(helper, 4242, kind="docker")
+    _bridge_conf(helper, bridge)
+
+    # Cross-object (hash, node_id) mismatches
+    assert helper.main(["oob-netns-setup", ns, other_bridge, host_veth, peer_veth, "5555", "--host-cidr", "192.168.1.1/24"]) == 2
+    assert helper.main(["oob-netns-setup", ns, bridge, other_hv, peer_veth, "5555", "--host-cidr", "192.168.1.1/24"]) == 2
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, other_pv, "5555", "--host-cidr", "192.168.1.1/24"]) == 2
+    # PID belongs to a different lab/node
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5556", "--host-cidr", "192.168.1.1/24"]) == 2
+    assert helper.main(["oob-netns-setup", other_ns, other_bridge, other_hv, other_pv, "5555", "--host-cidr", "192.168.1.1/24"]) == 2
+    # Non-QEMU PID
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "4242", "--host-cidr", "192.168.1.1/24"]) == 2
+    # QMP cmdline mismatch
+    (helper._test_proc_root / "5555" / "cmdline").write_bytes(
+        b"/usr/bin/qemu-system-x86_64\x00-qmp\x00unix:/tmp/wrong.sock,server,nowait\x00"
+    )
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5555", "--host-cidr", "192.168.1.1/24"]) == 2
+    # Restore valid QMP cmdline and check mode/CIDR/target validation
+    _seed_oob_qemu(helper, 5557, lab_id="lab-test", node_id=1)
+    # Missing both --host-cidr and --dhcp-client, or providing both
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5557"]) == 2
+    assert helper.main([
+        "oob-netns-setup", ns, bridge, host_veth, peer_veth, "5557",
+        "--host-cidr", "192.168.1.1/24", "--dhcp-client",
+    ]) == 2
+    assert helper.main([
+        "oob-netns-setup", ns, bridge, host_veth, peer_veth, "5557",
+        "--host-cidr", "192.168.1.1/24", "--dhcp-target", "gateway",
+    ]) == 2
+    for bad_cidr in ("192.168.1.1", "192.168.1.1/31", "192.168.1.1/32", "192.168.1.0/24", "192.168.1.255/24", "0.1.2.3/24", "127.0.0.1/8", "169.254.1.1/16", "224.0.0.1/24"):
+        assert helper.main([
+            "oob-netns-setup", ns, bridge, host_veth, peer_veth, "5557",
+            "--host-cidr", bad_cidr,
+        ]) == 2
+    for bad_target in ("127.0.0.1", "169.254.1.1", "224.0.0.1", "0.0.0.0", "0.1.2.3", "255.255.255.255", "not-ip"):
+        assert helper.main([
+            "oob-netns-setup", ns, bridge, host_veth, peer_veth, "5557",
+            "--dhcp-client", "--dhcp-target", bad_target,
+        ]) == 2
+    # Missing or symlinked instance_id fails closed
+    real_id = helper.PROC_ROOT.parent / "real_instance_id"
+    real_id.write_text("inst-sym\n")
+    helper.INSTANCE_ID_FILE.unlink()
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5557", "--host-cidr", "192.168.1.1/24"]) == 2
+    helper.INSTANCE_ID_FILE.symlink_to(real_id)
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5557", "--host-cidr", "192.168.1.1/24"]) == 2
+    assert helper._test_calls == []
+
+
+def test_oob_netns_setup_dhcp_client_writes_initial_lease_and_spawns_daemon(helper, monkeypatch, capsys):
+    _, ns, bridge, host_veth, peer_veth = _seed_oob_qemu(helper, 5555, lab_id="lab-dhcp", node_id=3)
+    _bridge_conf(helper, bridge)
+    lease_root = helper.PROC_ROOT.parent / "run" / "oob-leases"
+    monkeypatch.setattr(helper, "OOB_LEASE_ROOT", lease_root)
+    dhcp_bin = helper.PROC_ROOT.parent / "nova-ve-oob-dhcp.py"
+    dhcp_bin.write_text("#!/usr/bin/env python3\n")
+    dhcp_bin.chmod(0o755)
+    monkeypatch.setattr(helper, "OOB_DHCP_BIN", str(dhcp_bin))
+
+    execs = []
+    real_open = os.open
+    real_close = os.close
+    real_fdopen = os.fdopen
+    monkeypatch.setattr(helper.os, "pipe", lambda: (1000, 1001))
+    fork_values = [9101]
+    monkeypatch.setattr(helper.os, "fork", lambda: fork_values.pop(0))
+    monkeypatch.setattr(helper.os, "setsid", lambda: None)
+    monkeypatch.setattr(helper.os, "open", lambda path, flags, *a, **k: 1002 if str(path) == os.devnull else real_open(path, flags, *a, **k))
+    monkeypatch.setattr(helper.os, "dup2", lambda *a, **k: None)
+    monkeypatch.setattr(helper.os, "close", lambda fd: None if fd in {1000, 1001, 1002} else real_close(fd))
+    monkeypatch.setattr(helper.os, "write", lambda fd, data: len(data))
+    monkeypatch.setattr(helper.os, "fdopen", lambda fd, mode="r", *a, **k: io.StringIO("9102\n") if fd == 1000 else real_fdopen(fd, mode, *a, **k))
+    monkeypatch.setattr(helper.os, "waitpid", lambda pid, opts: (pid, 0))
+
+    rc = helper.main([
+        "oob-netns-setup", ns, bridge, host_veth, peer_veth, "5555",
+        "--dhcp-client", "--dhcp-target", "192.168.50.1", "--mac", "52:54:00:11:22:33",
+    ])
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "9102"
+    lease_file = lease_root / f"{ns}.json"
+    assert lease_file.exists()
+    lease_data = json.loads(lease_file.read_text())
+    assert lease_data["status"] == "discovering"
+    assert lease_data["netns"] == ns
+    assert lease_data["iface"] == peer_veth
+    assert lease_data["target_ip"] is None
+
+    def fake_execv(path, argv):
+        execs.append((path, argv))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(helper.os, "execv", fake_execv)
+    fork_values[:] = [0, 0]
+    with pytest.raises(SystemExit):
+        helper.main([
+            "oob-netns-setup", ns, bridge, host_veth, peer_veth, "5555",
+            "--dhcp-client", "--dhcp-target", "192.168.50.1", "--mac", "52:54:00:11:22:33",
+        ])
+    assert execs == [(
+        str(dhcp_bin),
+        [
+            str(dhcp_bin),
+            "--netns", ns,
+            "--iface", peer_veth,
+            "--lease-file", str(lease_file),
+            "--watch-pid", "5555",
+            "--dhcp-target", "192.168.50.1",
+            "--mac", "52:54:00:11:22:33",
+        ],
+    )]
+
+
+def test_oob_netns_cleanup_stops_verified_dhcp_daemon_unlinks_lease_and_cleans_kernel_objects(helper, monkeypatch):
+    _, ns, bridge, host_veth, peer_veth = _seed_oob_qemu(helper, 5555, lab_id="lab-clean", node_id=2)
+    arp_ignore = _bridge_conf(helper, bridge)
+    arp_ignore.write_text("1\n")
+    lease_root = helper.PROC_ROOT.parent / "run" / "oob-leases"
+    lease_root.mkdir(parents=True)
+    lease_file = lease_root / f"{ns}.json"
+    lease_file.write_text(json.dumps({"status": "bound"}))
+    monkeypatch.setattr(helper, "OOB_LEASE_ROOT", lease_root)
+    dhcp_bin = helper.PROC_ROOT.parent / "nova-ve-oob-dhcp.py"
+    dhcp_bin.write_text("#!/usr/bin/env python3\n")
+    dhcp_bin.chmod(0o755)
+    monkeypatch.setattr(helper, "OOB_DHCP_BIN", str(dhcp_bin))
+
+    uid = os.geteuid()
+    trusted_py = helper.PROC_ROOT.parent / "trusted-python"
+    trusted_py.write_bytes(b"python")
+    trusted_py.chmod(0o755)
+
+    matching_proc = helper._test_proc_root / "8101"
+    matching_proc.mkdir()
+    (matching_proc / "cmdline").write_bytes(
+        b"\x00".join([b"/usr/bin/python3", str(dhcp_bin).encode(), b"--netns", ns.encode(), b"--iface", peer_veth.encode()]) + b"\x00"
+    )
+    (matching_proc / "exe").symlink_to(trusted_py)
+    (matching_proc / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+
+    other_proc = helper._test_proc_root / "8102"
+    other_proc.mkdir()
+    (other_proc / "cmdline").write_bytes(
+        b"\x00".join([b"/usr/bin/python3", str(dhcp_bin).encode(), b"--netns", b"nve-ffff-d9-oob"]) + b"\x00"
+    )
+    (other_proc / "exe").symlink_to(trusted_py)
+    (other_proc / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+
+    unrelated_proc = helper._test_proc_root / "8103"
+    unrelated_proc.mkdir()
+    (unrelated_proc / "cmdline").write_bytes(
+        b"\x00".join([b"/usr/bin/grep", b"nova-ve-oob-dhcp", b"--netns", ns.encode()]) + b"\x00"
+    )
+    (unrelated_proc / "exe").symlink_to(trusted_py)
+    (unrelated_proc / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+
+    non_root_py = helper.PROC_ROOT.parent / "user-python"
+    non_root_py.write_bytes(b"python")
+    non_root_py.chmod(0o777)
+    non_root_proc = helper._test_proc_root / "8104"
+    non_root_proc.mkdir()
+    (non_root_proc / "cmdline").write_bytes(
+        b"\x00".join([b"/home/user/.venv/bin/python3", str(dhcp_bin).encode(), b"--netns", ns.encode()]) + b"\x00"
+    )
+    (non_root_proc / "exe").symlink_to(non_root_py)
+    other_uid = uid + 1
+    (non_root_proc / "status").write_text(f"Uid:\t{other_uid}\t{other_uid}\t{other_uid}\t{other_uid}\n")
+    signaled = []
+
+    def fake_pidfd_send_signal(pidfd, sig):
+        entry, _inode = helper._test_dnsmasq_handles[pidfd]
+        signaled.append((int(entry.name), sig))
+        shutil.rmtree(entry)
+
+    monkeypatch.setattr(helper.signal, "pidfd_send_signal", fake_pidfd_send_signal)
+
+    rc = helper.main(["oob-netns-cleanup", ns, bridge, host_veth])
+    assert rc == 0
+    assert signaled == [(8101, signal.SIGTERM)]
+    assert not lease_file.exists()
+    assert other_proc.exists()
+    assert unrelated_proc.exists()
+    assert non_root_proc.exists()
+    assert [helper.IP_BIN, "link", "del", host_veth] in helper._test_capture_calls
+    assert [helper.IP_BIN, "link", "del", bridge] in helper._test_capture_calls
+    assert [helper.IP_BIN, "netns", "del", ns] in helper._test_capture_calls
+    assert any(text.endswith(f"delete chain inet nova_ve_bridge_guard fwd_{bridge}\n") for _argv, text in helper._test_input_calls)
+
+
+def test_console_proxy_start_netns_static_and_lease_mode_validation_and_exec(helper, monkeypatch):
+    _, ns, _br, _hv, peer_veth = _seed_oob_qemu(helper, 5555, lab_id="lab-proxy", node_id=1)
+    _, other_ns, _, _, _ = _seed_oob_qemu(helper, 5556, lab_id="lab-other", node_id=1)
+    _seed_pid(helper, 4242, kind="docker")
+    lease_root = helper.PROC_ROOT.parent / "run" / "oob-leases"
+    lease_root.mkdir(parents=True)
+    monkeypatch.setattr(helper, "OOB_LEASE_ROOT", lease_root)
+    monkeypatch.setattr(helper.os, "access", lambda p, m: True)
+
+    def fake_capture(argv):
+        if "netns" in argv and "exec" in argv and "addr" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=(
+                    f"1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n"
+                    f"2: {peer_veth}    inet 192.168.1.1/24 scope global {peer_veth}\\       valid_lft forever preferred_lft forever\n"
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(helper, "_run_capture", fake_capture)
+
+    # Mutual exclusion, loopback, missing watch_pid, docker watch_pid, cross-node hijack, outside subnet, netns own IP
+    assert helper.main(["console-proxy-start", "4242", "40001", "80", "--netns", ns]) == 2
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--netns", ns, "--bind-bridge", "noveabcdmg", "--watch-pid", "5555", "--target-ip", "192.168.1.99"]) == 2
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--netns", ns, "--target-ip", "192.168.1.99"]) == 2
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--netns", ns, "--watch-pid", "4242", "--target-ip", "192.168.1.99"]) == 2
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--netns", other_ns, "--watch-pid", "5555", "--target-ip", "192.168.1.99"]) == 2
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--netns", ns, "--watch-pid", "5555"]) == 2
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--lease-mode", "--watch-pid", "5555"]) == 2
+    for bad_ip in ("127.0.0.1", "192.168.1.1", "192.168.1.0", "192.168.1.255", "10.0.0.5", "169.254.1.5", "224.0.0.1"):
+        assert helper.main(["console-proxy-start", "0", "40001", "80", "--netns", ns, "--watch-pid", "5555", "--target-ip", bad_ip]) == 2
+    assert helper.main(["console-proxy-start", "0", "40001", "80", "--netns", ns, "--lease-mode", "--watch-pid", "5555", "--target-ip", "127.0.0.1"]) == 2
+
+    execs = []
+    real_open = os.open
+    real_close = os.close
+    monkeypatch.setattr(helper.os, "pipe", lambda: (1000, 1001))
+    fork_values = [0, 0]
+    monkeypatch.setattr(helper.os, "fork", lambda: fork_values.pop(0))
+    monkeypatch.setattr(helper.os, "setsid", lambda: None)
+    monkeypatch.setattr(helper.os, "open", lambda path, flags, *a, **k: 1002 if str(path) == os.devnull else real_open(path, flags, *a, **k))
+    monkeypatch.setattr(helper.os, "dup2", lambda *a, **k: None)
+    monkeypatch.setattr(helper.os, "close", lambda fd: None if fd in {1000, 1001, 1002} else real_close(fd))
+    def fake_execv(path, argv):
+        execs.append((path, argv))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(helper.os, "execv", fake_execv)
+
+    # Static mode execs with --netns and --target-ip
+    with pytest.raises(SystemExit):
+        helper.main(["console-proxy-start", "0", "40001", "443", "--netns", ns, "--watch-pid", "5555", "--target-ip", "192.168.1.99"])
+    assert execs[-1] == (
+        helper.CONSOLE_PROXY_BIN,
+        [
+            helper.CONSOLE_PROXY_BIN, "0", "40001", "443",
+            "--target-ip", "192.168.1.99",
+            "--netns", ns,
+            "--watch-pid", "5555",
+        ],
+    )
+
+    # DHCP server lease-mode execs with --netns and --lease-file (no --target-ip)
+    fork_values[:] = [0, 0]
+    with pytest.raises(SystemExit):
+        helper.main(["console-proxy-start", "0", "40002", "443", "--netns", ns, "--lease-mode", "--watch-pid", "5555"])
+    assert execs[-1] == (
+        helper.CONSOLE_PROXY_BIN,
+        [
+            helper.CONSOLE_PROXY_BIN, "0", "40002", "443",
+            "--netns", ns,
+            "--lease-file", str(lease_root / f"{ns}.json"),
+            "--watch-pid", "5555",
+        ],
+    )
+
+
+def test_oob_netns_setup_partial_failure_rollback_and_static_clears_stale_lease(helper, monkeypatch):
+    _, ns, bridge, host_veth, peer_veth = _seed_oob_qemu(helper, 5555, lab_id="lab-roll", node_id=4)
+    _bridge_conf(helper, bridge)
+    lease_root = helper.PROC_ROOT.parent / "run" / "oob-leases"
+    lease_root.mkdir(parents=True)
+    stale_lease = lease_root / f"{ns}.json"
+    stale_lease.write_text(json.dumps({"status": "bound", "target_ip": "192.168.1.99"}))
+    monkeypatch.setattr(helper, "OOB_LEASE_ROOT", lease_root)
+
+    orig_capture = helper._run_capture
+    monkeypatch.setattr(
+        helper,
+        "_run_capture",
+        lambda argv: subprocess.CompletedProcess(argv, 1, stdout="", stderr="Device does not exist")
+        if argv[1:4] == ["link", "show", "dev"]
+        else orig_capture(argv),
+    )
+
+    def fail_on_netns_move(argv):
+        helper._test_calls.append(list(argv))
+        if argv[1:5] == ["link", "set", peer_veth, "netns"]:
+            return 1
+        return 0
+
+    monkeypatch.setattr(helper, "_run", fail_on_netns_move)
+    rc = helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5555", "--host-cidr", "192.168.1.1/24"])
+    assert rc == 1
+    assert not stale_lease.exists()
+    assert [helper.IP_BIN, "link", "del", host_veth] in helper._test_capture_calls
+    assert [helper.IP_BIN, "link", "del", bridge] in helper._test_capture_calls
+    assert [helper.IP_BIN, "netns", "del", ns] in helper._test_capture_calls
+    assert any(f"delete chain inet nova_ve_bridge_guard fwd_{bridge}" in text for _argv, text in helper._test_input_calls)
+
+    # Guard failure on newly-created bridge deletes the bridge too.
+    helper._test_capture_calls.clear()
+    monkeypatch.setattr(helper, "_run", lambda argv: 0)
+    monkeypatch.setattr(helper, "_run_input", lambda argv, text: 1)
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5555", "--host-cidr", "192.168.1.1/24"]) == 1
+    assert [helper.IP_BIN, "link", "del", bridge] in helper._test_capture_calls
+
+    # Static mode clears stale lease JSON on clean setup.
+    monkeypatch.setattr(helper, "_run_input", lambda argv, text: 0)
+    stale_lease.write_text(json.dumps({"status": "bound", "target_ip": "192.168.1.99"}))
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5555", "--host-cidr", "192.168.1.1/24"]) == 0
+    assert not stale_lease.exists()
+
+
+def test_oob_rejects_untrusted_lease_root_untrusted_dhcp_bin_and_glue_bridge_l3_verbs(helper, monkeypatch):
+    _, ns, bridge, host_veth, peer_veth = _seed_oob_qemu(helper, 5555, lab_id="lab-sec", node_id=5)
+    _bridge_conf(helper, bridge)
+    lease_root = helper.PROC_ROOT.parent / "run" / "oob-leases"
+    lease_root.mkdir(parents=True)
+    monkeypatch.setattr(helper, "OOB_LEASE_ROOT", lease_root)
+    dhcp_bin = helper.PROC_ROOT.parent / "nova-ve-oob-dhcp.py"
+    dhcp_bin.write_text("#!/usr/bin/env python3\n")
+    dhcp_bin.chmod(0o777)
+    monkeypatch.setattr(helper, "OOB_DHCP_BIN", str(dhcp_bin))
+
+    # Group/world-writable OOB_DHCP_BIN rejected.
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5555", "--dhcp-client"]) == 1
+
+    # Untrusted OOB_LEASE_ROOT rejected by both setup and console-proxy-start --lease-mode.
+    dhcp_bin.chmod(0o755)
+    lease_root.chmod(0o777)
+    assert helper.main(["oob-netns-setup", ns, bridge, host_veth, peer_veth, "5555", "--dhcp-client"]) == 1
+    assert helper.main(["console-proxy-start", "0", "40001", "443", "--netns", ns, "--lease-mode", "--watch-pid", "5555"]) == 1
+
+    lease_root.chmod(0o755)
+    execs = []
+    real_open = os.open
+    real_close = os.close
+    monkeypatch.setattr(helper.os, "access", lambda p, m: True)
+    monkeypatch.setattr(helper.os, "pipe", lambda: (1000, 1001))
+    fork_values = [0, 0]
+    monkeypatch.setattr(helper.os, "fork", lambda: fork_values.pop(0))
+    monkeypatch.setattr(helper.os, "setsid", lambda: None)
+    monkeypatch.setattr(helper.os, "open", lambda path, flags, *a, **k: 1002 if str(path) == os.devnull else real_open(path, flags, *a, **k))
+    monkeypatch.setattr(helper.os, "dup2", lambda *a, **k: None)
+    monkeypatch.setattr(helper.os, "close", lambda fd: None if fd in {1000, 1001, 1002} else real_close(fd))
+    def fake_execv(path, argv):
+        execs.append((path, argv))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(helper.os, "execv", fake_execv)
+    with pytest.raises(SystemExit):
+        helper.main([
+            "console-proxy-start", "0", "40001", "443",
+            "--netns", ns, "--lease-mode", "--watch-pid", "5555", "--target-ip", "192.168.50.1",
+        ])
+    assert execs[-1] == (
+        helper.CONSOLE_PROXY_BIN,
+        [
+            helper.CONSOLE_PROXY_BIN, "0", "40001", "443",
+            "--target-ip", "192.168.50.1",
+            "--netns", ns,
+            "--lease-file", str(lease_root / f"{ns}.json"),
+            "--watch-pid", "5555",
+        ],
+    )
+
+    # L3 / service verbs reject isolated glue bridges.
+    assert helper.main(["bridge-addr-add", bridge, "172.16.1.1/24"]) == 2
+    assert helper.main(["nat-apply", bridge, "172.16.1.0/24", "eth0"]) == 2
+    assert helper.main(["forward-apply", bridge, "172.16.1.0/24", "eth0"]) == 2
+    assert helper.main(["dnsmasq-start", bridge, "172.16.1.1", "172.16.1.10", "172.16.1.20"]) == 2
+    assert helper.main([
+        "console-proxy-start", "0", "40001", "80",
+        "--target-ip", "172.16.1.10", "--bind-bridge", bridge, "--watch-pid", "5555",
+    ]) == 2

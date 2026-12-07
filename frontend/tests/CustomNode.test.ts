@@ -539,6 +539,52 @@ describe('CustomNode console shortcut buttons and dblclick launch', () => {
   });
 });
 
+describe('CustomNode OOB management interface reservation', () => {
+  it('skips OOB-reserved interface in the new-connection slot and hides slot when only OOB NIC exists', () => {
+    const twoNic = render(CustomNode, {
+      props: {
+        data: {
+          label: 'oob-2nic',
+          nodeId: 11,
+          status: 2,
+          reservedMgmtInterfaceIndex: 0,
+          interfaces: [
+            { index: 0, name: 'eth0', network_id: 0 },
+            { index: 1, name: 'eth1', network_id: 0 },
+          ],
+        },
+      },
+    });
+
+    const slot = twoNic.container.querySelector('[data-port-new-connection="true"]');
+    expect(slot).not.toBeNull();
+    expect(slot?.getAttribute('data-port-interface-index')).toBe('1');
+    expect(twoNic.container.querySelector('[data-testid="port-oob-reserved-badge"]')).toHaveAttribute(
+      'data-port-interface-index',
+      '0'
+    );
+    twoNic.unmount();
+
+    const oneNic = render(CustomNode, {
+      props: {
+        data: {
+          label: 'oob-1nic',
+          nodeId: 12,
+          status: 2,
+          reservedMgmtInterfaceIndex: 0,
+          interfaces: [{ index: 0, name: 'eth0', network_id: 0 }],
+        },
+      },
+    });
+
+    expect(oneNic.container.querySelector('[data-port-new-connection="true"]')).toBeNull();
+    expect(oneNic.container.querySelector('[data-testid="port-oob-reserved-badge"]')).toHaveAttribute(
+      'data-port-interface-index',
+      '0'
+    );
+  });
+});
+
 // ──────────────────────────────────────────────────────────────────────────
 // #436 — opt-in host badge. The canvas passes hostLabel only when the user
 // asked for badges and the node read model carries a cluster placement;

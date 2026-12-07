@@ -23,6 +23,7 @@ from app.services.link_service import (
     InterfaceAlreadyAttachedError,
     LabIdentityChanged,
     LinkContentionError,
+    ManagementInterfaceReservedError,
     LinkRetryConflict,
     link_service,
 )
@@ -146,6 +147,17 @@ async def create_link(
                 "status": "fail",
                 "message": str(exc),
                 "existing_link": exc.existing_link,
+                "node_id": exc.node_id,
+                "interface_index": exc.interface_index,
+            },
+        )
+    except ManagementInterfaceReservedError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "code": 409,
+                "status": "fail",
+                "message": str(exc),
                 "node_id": exc.node_id,
                 "interface_index": exc.interface_index,
             },

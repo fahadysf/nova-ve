@@ -6,8 +6,14 @@
   import { Box, Network, Router, Server, Shield, X } from 'lucide-svelte';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
   import { iconAssetUrl, templateIconChange } from '$lib/services/libraryIcons';
+  import {
+    isTruthyMgmt,
+    normalizeMgmtMode,
+    normalizeMgmtNicPosition,
+    validateOobMgmtConfig,
+  } from '$lib/services/oobMgmt';
   import type {
-    LibraryTemplate, LibraryTemplateEdit, NodeCatalogExtraField, TemplateCapabilities,
+    ConsoleMode, LibraryTemplate, LibraryTemplateEdit, NodeCatalogExtraField, TemplateCapabilities,
     TemplateInterfaceNaming
   } from '$lib/types';
   import TemplateExtraField from './TemplateExtraField.svelte';
@@ -28,8 +34,8 @@
   // category defaults the server falls back to.
   const categoryGlyphs = { router: Router, switch: Network, firewall: Shield, server: Server, host: Server } as const;
   const consolesByType: Record<string, string[]> = {
-    qemu: ['telnet', 'vnc'],
-    docker: ['telnet', 'vnc', 'rdp'],
+    qemu: ['telnet', 'vnc', 'rdp', 'ssh', 'http', 'https'],
+    docker: ['telnet', 'vnc', 'rdp', 'ssh', 'http', 'https'],
     iol: ['telnet'],
     dynamips: ['telnet'],
   };
@@ -77,7 +83,54 @@
   $: namingError = edit.interface_naming === undefined
     ? null
     : validateNaming(draft.namingMode, draft.format, draft.explicit);
-  $: edit = buildEdit(template, draft, extraChanges);
+  $: effectiveMgmtEnabled = isTruthyMgmt(
+    'mgmt_access' in extraChanges ? (extraChanges.mgmt_access ?? 'false') : (template.extras?.mgmt_access ?? 'false')
+  );
+  $: effectiveMgmtPos = normalizeMgmtNicPosition(
+    'mgmt_nic_position' in extraChanges
+      ? (extraChanges.mgmt_nic_position ?? 'last')
+      : (template.extras?.mgmt_nic_position ?? 'last')
+  );
+  $: mgmtIndexDefault = template.extras_schema?.find((field) => field.key === 'mgmt_nic_index')?.default ?? 0;
+  $: effectiveMgmtIndex = 'mgmt_nic_index' in extraChanges
+    ? (extraChanges.mgmt_nic_index ?? mgmtIndexDefault)
+    : (template.extras?.mgmt_nic_index ?? mgmtIndexDefault);
+  $: mgmtModeDefault = template.extras_schema?.find((field) => field.key === 'mgmt_mode')?.default ?? 'dhcp_client';
+  $: effectiveMgmtMode = normalizeMgmtMode(
+    template.type,
+    'mgmt_mode' in extraChanges
+      ? (extraChanges.mgmt_mode ?? mgmtModeDefault)
+      : (template.extras?.mgmt_mode ?? mgmtModeDefault)
+  );
+  $: effectiveMgmtStaticCidr = 'mgmt_static_cidr' in extraChanges
+    ? (extraChanges.mgmt_static_cidr ?? '')
+    : (template.extras?.mgmt_static_cidr ?? '');
+  $: effectiveMgmtHostIp = 'mgmt_host_ip' in extraChanges
+    ? (extraChanges.mgmt_host_ip ?? '')
+    : (template.extras?.mgmt_host_ip ?? '');
+  $: effectiveMgmtDhcpTarget = 'mgmt_dhcp_target' in extraChanges
+    ? (extraChanges.mgmt_dhcp_target ?? 'gateway')
+    : (template.extras?.mgmt_dhcp_target ?? 'gateway');
+  $: oobTemplateError = validateTemplateOob(
+    template.type,
+    draft.ethernet,
+    effectiveMgmtEnabled,
+    effectiveMgmtPos,
+    effectiveMgmtIndex,
+    effectiveMgmtMode,
+    effectiveMgmtStaticCidr,
+    effectiveMgmtHostIp,
+    effectiveMgmtDhcpTarget,
+  );
+  $: edit = buildEdit(
+    template,
+    draft,
+    extraChanges,
+    effectiveMgmtEnabled,
+    effectiveMgmtPos,
+    effectiveMgmtMode,
+    mgmtIndexDefault,
+  );
 
   onMount(() => {
     const opener = document.activeElement;
@@ -107,7 +160,7 @@
   }
 
   function setConsole(value: string) {
-    draft.console_type = value;
+    draft.console_type = value as ConsoleMode;
     if (draft.second_console === value) draft.second_console = '';
   }
 
@@ -132,7 +185,11 @@
   function buildEdit(
     source: LibraryTemplate,
     values: ReturnType<typeof makeDraft>,
-    extras: Record<string, unknown>
+    extras: Record<string, unknown>,
+    mgmtEnabled: boolean,
+    mgmtPos: string,
+    mgmtMode: string,
+    defaultMgmtIndex: unknown,
   ) {
     const fields = {
       name: values.name,
@@ -186,10 +243,101 @@
     // unrelated edits never resend the icon; null clears the assignment.
     Object.assign(changed, templateIconChange(source.custom_icon ?? null, values.icon));
 
-    if (Object.keys(extras).length) changed.extras = extras;
+    const filteredExtras = Object.fromEntries(
+      Object.entries(extras).filter(([key]) => {
+        if (!mgmtEnabled && (
+          key === 'mgmt_nic_position'
+          || key === 'mgmt_nic_index'
+          || key === 'mgmt_mode'
+          || key === 'mgmt_static_cidr'
+          || key === 'mgmt_host_ip'
+          || key === 'mgmt_dhcp_target'
+        )) {
+          return false;
+        }
+        if (key === 'mgmt_nic_index' && mgmtPos !== 'manual') {
+          return false;
+        }
+        if (source.type !== 'qemu' && (
+          key === 'mgmt_mode'
+          || key === 'mgmt_static_cidr'
+          || key === 'mgmt_host_ip'
+          || key === 'mgmt_dhcp_target'
+        )) {
+          return false;
+        }
+        if ((key === 'mgmt_static_cidr' || key === 'mgmt_host_ip') && mgmtMode !== 'static') {
+          return false;
+        }
+        if (key === 'mgmt_dhcp_target' && mgmtMode !== 'dhcp_server') {
+          return false;
+        }
+        return true;
+      })
+    );
+    if (mgmtEnabled && mgmtPos === 'manual') {
+      if (filteredExtras.mgmt_nic_index === null) {
+        if (source.extras?.mgmt_nic_index === defaultMgmtIndex) {
+          delete filteredExtras.mgmt_nic_index;
+        } else {
+          filteredExtras.mgmt_nic_index = defaultMgmtIndex;
+        }
+      } else if (source.extras?.mgmt_nic_index == null && filteredExtras.mgmt_nic_index === undefined) {
+        filteredExtras.mgmt_nic_index = defaultMgmtIndex;
+      }
+    }
+    if (Object.keys(filteredExtras).length) changed.extras = filteredExtras;
     return changed;
   }
 
+  function validateTemplateOob(
+    type: string,
+    ethernet: number,
+    mgmtEnabled: boolean,
+    mgmtPos: ReturnType<typeof normalizeMgmtNicPosition>,
+    mgmtIndex: unknown,
+    mgmtMode: ReturnType<typeof normalizeMgmtMode>,
+    mgmtStaticCidr: unknown,
+    mgmtHostIp: unknown,
+    mgmtDhcpTarget: unknown,
+  ): string | null {
+    const error = validateOobMgmtConfig({
+      nodeType: type,
+      ethernet,
+      mgmtEnabled,
+      mgmtPosition: mgmtPos,
+      mgmtIndex,
+      mgmtMode,
+      mgmtStaticCidr,
+      mgmtHostIp,
+      mgmtDhcpTarget,
+    });
+    return error ? error.replace('when Ethernets is 0.', 'when Interfaces is 0.') : null;
+  }
+
+  function shouldRenderExtraField(
+    field: NodeCatalogExtraField,
+    mgmtEnabled: boolean,
+    mgmtPos: string,
+    mgmtMode: string,
+  ): boolean {
+    if (field.key === 'mgmt_nic_position') {
+      return mgmtEnabled;
+    }
+    if (field.key === 'mgmt_nic_index') {
+      return mgmtEnabled && mgmtPos === 'manual';
+    }
+    if (field.key === 'mgmt_mode') {
+      return template.type === 'qemu' && mgmtEnabled;
+    }
+    if (field.key === 'mgmt_static_cidr' || field.key === 'mgmt_host_ip') {
+      return template.type === 'qemu' && mgmtEnabled && mgmtMode === 'static';
+    }
+    if (field.key === 'mgmt_dhcp_target') {
+      return template.type === 'qemu' && mgmtEnabled && mgmtMode === 'dhcp_server';
+    }
+    return true;
+  }
   function extraValue(field: NodeCatalogExtraField, configured: Record<string, unknown>, changes: Record<string, unknown>) {
     return field.key in changes
       ? (changes[field.key] ?? field.default)
@@ -222,7 +370,7 @@
   }
 
   function submit() {
-    if (saving || namingError || !Object.keys(edit).length) return;
+    if (saving || namingError || oobTemplateError || !Object.keys(edit).length) return;
     dispatch('save', { template, edit });
   }
 </script>
@@ -455,7 +603,7 @@
             <section class="space-y-2 border-t border-gray-800 pt-4" aria-labelledby="template-engine-title">
               <h3 id="template-engine-title" class="text-sm font-semibold text-gray-100">Engine settings</h3>
               <div class="grid gap-3 sm:grid-cols-2">
-                {#each template.extras_schema as field (field.key)}
+                {#each template.extras_schema.filter((field) => shouldRenderExtraField(field, effectiveMgmtEnabled, effectiveMgmtPos, effectiveMgmtMode)) as field (field.key)}
                   <TemplateExtraField {field}
                     value={extraValue(field, template.extras ?? {}, extraChanges)}
                     canReset={field.key in extraChanges ? extraChanges[field.key] !== null : field.key in (template.extras ?? {})}
@@ -468,6 +616,9 @@
       </div>
 
       <footer class="shrink-0 space-y-2 border-t border-gray-800 px-5 py-3">
+        {#if oobTemplateError}
+          <p class="text-sm text-red-300" role="alert">{oobTemplateError}</p>
+        {/if}
         {#if saveError}
           <p class="text-sm text-red-300" role="alert">{saveError}</p>
         {/if}
@@ -475,7 +626,7 @@
           <button type="button" class="rounded-lg border border-gray-700 px-4 py-2 text-xs text-gray-300 transition hover:bg-gray-800 disabled:opacity-50"
             disabled={saving} on:click={() => dispatch('close')}>Cancel</button>
           <button type="submit" class="rounded-lg bg-[var(--primary-action)] px-4 py-2 text-xs font-medium text-white transition hover:bg-[var(--primary-action-hover)] disabled:opacity-50"
-            disabled={saving || Boolean(namingError) || !Object.keys(edit).length} data-testid="template-dialog-save">
+            disabled={saving || Boolean(namingError) || Boolean(oobTemplateError) || !Object.keys(edit).length} data-testid="template-dialog-save">
             {saving ? 'Saving…' : 'Save template'}
           </button>
         </div>

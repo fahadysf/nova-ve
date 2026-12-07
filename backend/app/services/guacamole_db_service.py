@@ -14,7 +14,7 @@ import httpx
 
 from app.config import get_settings
 from app.schemas.user import UserRead
-from app.services.html5_service import DEFAULT_TERMINAL_COLOR_SCHEME, rdp_connection_parameters
+from app.services.html5_service import DEFAULT_TERMINAL_COLOR_SCHEME, build_guacamole_connection_parameters
 
 
 class GuacamoleDatabaseError(Exception):
@@ -106,6 +106,8 @@ class GuacamoleDatabaseService:
         connection_name: str,
         connection_key: str | None = None,
         rdp_password: str | None = None,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
@@ -133,6 +135,8 @@ class GuacamoleDatabaseService:
                         host=target_host,
                         port=port,
                         rdp_password=rdp_password,
+                        credentials=credentials,
+                        rdp_options=rdp_options,
                         color_scheme=color_scheme,
                         font_name=font_name,
                         font_size=font_size,
@@ -194,13 +198,25 @@ class GuacamoleDatabaseService:
         return hashlib.sha256(material).hexdigest()
 
     @staticmethod
-    def _connection_name(current_user: UserRead, connection_key: str, protocol: str) -> str:
+    def _node_key_prefix(lab_id: str, node_id: int) -> str:
+        raw_prefix = f"{lab_id}:{node_id}:".replace(":", "-")
+        if len(raw_prefix) <= 72:
+            return raw_prefix
+        lab_hash = hashlib.sha256(lab_id.encode("utf-8")).hexdigest()[:16]
+        return f"{lab_hash}-{node_id}-"[:72]
+
+    @classmethod
+    def _connection_name(cls, current_user: UserRead, connection_key: str, protocol: str) -> str:
         username = str(current_user.username).strip() or "user"
         base = f"{connection_key}-{protocol}-{username}"
         digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
-        safe_prefix = connection_key.replace(":", "-")[:72]
+        parts = connection_key.split(":", 2)
+        if len(parts) == 3 and parts[1].isascii() and parts[1].isdigit():
+            node_prefix = cls._node_key_prefix(parts[0], int(parts[1]))
+            safe_prefix = f"{node_prefix}{parts[2].replace(':', '-')}"[:72]
+        else:
+            safe_prefix = connection_key.replace(":", "-")[:72]
         return f"{safe_prefix}-{protocol}-{digest}"[:120]
-
     def _client_identifier(self, connection_id: int) -> str:
         raw = f"{connection_id}\0c\0{self.settings.GUACAMOLE_DATA_SOURCE}".encode("utf-8")
         import base64
@@ -310,6 +326,8 @@ class GuacamoleDatabaseService:
         host: str,
         port: int,
         rdp_password: str | None = None,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
@@ -357,6 +375,8 @@ class GuacamoleDatabaseService:
             port=port,
             protocol=protocol,
             rdp_password=rdp_password,
+            credentials=credentials,
+            rdp_options=rdp_options,
             color_scheme=color_scheme,
             font_name=font_name,
             font_size=font_size,
@@ -386,37 +406,62 @@ class GuacamoleDatabaseService:
         port: int,
         protocol: str,
         rdp_password: str | None = None,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
     ) -> dict[str, str]:
-        params = {
-            "hostname": host,
-            "port": str(port),
-        }
-        if protocol == "rdp":
-            params.update(rdp_connection_parameters(rdp_password))
-            return params
+        effective_credentials = credentials
+        if effective_credentials is None and protocol == "rdp" and rdp_password is not None:
+            effective_credentials = {"username": "lab", "password": rdp_password}
+        settings = getattr(self, "settings", None)
+        resolved_font_name = (
+            font_name.strip()
+            if font_name is not None
+            else str(getattr(settings, "GUACAMOLE_TERMINAL_FONT_NAME", "") or "").strip()
+        )
+        resolved_font_size = (
+            font_size
+            if font_size is not None
+            else int(getattr(settings, "GUACAMOLE_TERMINAL_FONT_SIZE", 12) or 12)
+        )
+        return build_guacamole_connection_parameters(
+            host,
+            port,
+            protocol,
+            credentials=effective_credentials,
+            rdp_options=rdp_options,
+            font_name=resolved_font_name,
+            font_size=resolved_font_size,
+            color_scheme=color_scheme,
+            include_telnet_disable_auth=True,
+        )
 
-        params["disable-auth"] = "true"
-
-        if protocol == "telnet":
-            # #283: the default terminal font is operator-configurable;
-            # omit the parameter when unset so guacd uses its own default
-            # instead of an empty (invalid) font name.
-            resolved_font_name = (
-                font_name.strip()
-                if font_name is not None
-                else str(self.settings.GUACAMOLE_TERMINAL_FONT_NAME).strip()
+    async def clear_connection_passwords(self, lab_id: str, node_id: int) -> None:
+        if not self.database_url:
+            return
+        safe_prefix = self._node_key_prefix(lab_id, node_id)
+        escaped_prefix = (
+            safe_prefix.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"{escaped_prefix}%"
+        conn = await asyncpg.connect(self._asyncpg_dsn(), ssl=False)
+        try:
+            await conn.execute(
+                """
+                DELETE FROM guacamole_connection_parameter AS p
+                USING guacamole_connection AS c
+                WHERE p.connection_id = c.connection_id
+                  AND p.parameter_name = 'password'
+                  AND c.connection_name LIKE $1 ESCAPE '\\'
+                """,
+                pattern,
             )
-            if resolved_font_name:
-                params["font-name"] = resolved_font_name
-            resolved_font_size = font_size if font_size is not None else self.settings.GUACAMOLE_TERMINAL_FONT_SIZE
-            params["font-size"] = str(resolved_font_size)
-            params["color-scheme"] = color_scheme
-
-        return params
-
+        finally:
+            await conn.close()
     async def _ensure_connection_permission(self, conn, entity_id: int, connection_id: int) -> None:
         await conn.execute(
             """

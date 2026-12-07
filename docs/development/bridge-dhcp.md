@@ -79,6 +79,7 @@ with NAT-Cloud allocation.
 chain in_<bridge> { type filter hook input priority -10; policy accept;
   iifname "<bridge>" meta nfproto ipv4 udp sport 68 udp dport 67 accept
   iifname "<bridge>" icmp type echo-reply accept
+  iifname "<bridge>" ct state established,related accept
   iifname "<bridge>" drop
 }
 chain fwd_<bridge> { type filter hook forward priority -10; policy accept;
@@ -88,11 +89,13 @@ chain fwd_<bridge> { type filter hook forward priority -10; policy accept;
 }
 ```
 
-Input from the bridge is DHCP only, plus ICMP echo replies so that dnsmasq's
-check that an address is free before offering it works; IPv6 is dropped with
-everything else. Apply also sets `net.ipv4.conf.<bridge>.arp_ignore=1`, so
-the host answers ARP on the bridge only for the server address instead of
-every local address; remove resets it to `0`. A
+Input from the bridge is DHCP, ICMP echo replies (so dnsmasq can check that an
+address is free before offering it), and `ct state established,related` return
+traffic for host-initiated connections such as OOB console/port-forward proxies;
+unsolicited input and IPv6 are dropped. Apply also sets
+`net.ipv4.conf.<bridge>.arp_ignore=1`, so the host answers ARP on the bridge
+only for the server address instead of every local address; remove resets it to
+`0`. A
 drop is final in nftables whatever later chains decide, so routed traffic is
 blocked both ways regardless of the host's forward policy. Frames bridged
 between nodes on the same bridge reach the forward hook only when

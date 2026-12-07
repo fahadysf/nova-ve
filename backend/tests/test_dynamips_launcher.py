@@ -27,6 +27,7 @@ from app.services.runtime.dynamips import (
 def test_hypervisor_launch_binds_to_loopback(monkeypatch) -> None:
     launcher = DynamipsLauncher()
     process = Mock()
+    process.pid = 41000
     process.poll.return_value = None
     spawn = Mock(return_value=process)
     client = Mock()
@@ -40,8 +41,137 @@ def test_hypervisor_launch_binds_to_loopback(monkeypatch) -> None:
 
     assert spawn.call_args.args[0] == [dynamips._DYNAMIPS_BINARY, "-H", "127.0.0.1:17200"]
     client.connect.assert_called_once_with()
+    launcher.shutdown_hypervisor()
 
 
+def test_start_dynamips_node_passes_hypervisor_watch_pid_to_console_proxy(monkeypatch, tmp_path) -> None:
+    from app.services import host_net
+    from app.services.node_runtime_service import NodeRuntimeService
+
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.get_settings",
+        lambda: SimpleNamespace(
+            TMP_DIR=tmp_path / "tmp",
+            LABS_DIR=tmp_path / "labs",
+            IMAGES_DIR=tmp_path / "images",
+            TEMPLATES_DIR=tmp_path / "templates",
+        ),
+    )
+    service = NodeRuntimeService()
+    monkeypatch.setattr(service, "_allocate_console_port", lambda *_a, **_kw: 15005)
+    monkeypatch.setattr(service, "_dynamips_template_for_node", lambda _node: {"platform": "c7200"})
+
+    launcher = SimpleNamespace(
+        start_node=lambda **_kw: {
+            "vm_name": "nv_lab_n1",
+            "vm_id": 1,
+            "platform": "c7200",
+            "console_internal_port": 20005,
+            "hypervisor_port": 17200,
+            "hypervisor_pid": 41009,
+            "work_dir": str(tmp_path / "work"),
+            "tap_names": [],
+            "image": str(tmp_path / "c7200.image"),
+            "idle_pc": "0x123",
+        }
+    )
+    monkeypatch.setattr(DynamipsLauncher, "instance", lambda: launcher)
+
+    proxy_calls: list[dict[str, object]] = []
+
+    def fake_proxy_start(**kwargs):
+        proxy_calls.append(dict(kwargs))
+        return 42009
+
+    monkeypatch.setattr(host_net, "console_proxy_start", fake_proxy_start)
+
+    runtime = service._start_dynamips_node(
+        {"id": "lab-dyn", "links": [], "networks": {}},
+        {"id": 1, "type": "dynamips", "template": "c7200"},
+    )
+
+    assert runtime["console_proxy_pid"] == 42009
+    assert runtime["hypervisor_pid"] == 41009
+    assert proxy_calls == [
+        {
+            "node_pid": 0,
+            "listen_port": 15005,
+            "target_port": 20005,
+            "log_id": host_net.console_proxy_log_id("lab-dyn", 1),
+            "watch_pid": 41009,
+        }
+    ]
+
+
+
+def test_hypervisor_registers_and_unregisters_sentinel_pid(monkeypatch) -> None:
+    from app.services import runtime_pids
+
+    launcher = DynamipsLauncher()
+    proc1 = Mock()
+    proc1.pid = 41001
+    proc1.poll.return_value = None
+    proc2 = Mock()
+    proc2.pid = 41002
+    proc2.poll.return_value = None
+    spawn = Mock(side_effect=[proc1, proc2])
+    client = Mock()
+    monkeypatch.setattr(dynamips.shutil, "which", lambda binary: binary)
+    monkeypatch.setattr(dynamips.subprocess, "Popen", spawn)
+    monkeypatch.setattr(dynamips.socket, "create_connection", MagicMock())
+    monkeypatch.setattr(dynamips, "HypervisorClient", Mock(return_value=client))
+    monkeypatch.setattr(launcher, "_pick_free_tcp_port", lambda: 17200)
+    monkeypatch.setattr(dynamips.atexit, "register", lambda fn: None, raising=False)
+
+    launcher._start_hypervisor()
+    entry = runtime_pids.lookup(41001)
+    assert entry is not None
+    assert entry["kind"] == "dynamips"
+    assert entry["lab_id"] == "__dynamips_hypervisor__"
+    assert entry["node_id"] == 0
+
+    # Simulate old hypervisor exiting before restart: old pid must be unregistered
+    proc1.poll.return_value = 1
+    launcher._start_hypervisor()
+    assert runtime_pids.lookup(41001) is None
+    assert runtime_pids.lookup(41002) is not None
+
+    launcher.shutdown_hypervisor()
+    proc2.terminate.assert_called_once()
+    assert runtime_pids.lookup(41002) is None
+
+
+def test_hypervisor_connect_failure_terminates_proc_and_leaves_state_clean(monkeypatch) -> None:
+    from app.services import runtime_pids
+
+    launcher = DynamipsLauncher()
+    proc = Mock()
+    proc.pid = 41003
+    proc.poll.return_value = None
+    spawn = Mock(return_value=proc)
+    client = Mock()
+    client.connect.side_effect = DynamipsError("connect failed")
+    monkeypatch.setattr(dynamips.shutil, "which", lambda binary: binary)
+    monkeypatch.setattr(dynamips.subprocess, "Popen", spawn)
+    monkeypatch.setattr(dynamips.socket, "create_connection", MagicMock())
+    monkeypatch.setattr(dynamips, "HypervisorClient", Mock(return_value=client))
+    monkeypatch.setattr(launcher, "_pick_free_tcp_port", lambda: 17200)
+
+    with pytest.raises(DynamipsError, match="connect failed"):
+        launcher._start_hypervisor()
+
+    proc.terminate.assert_called_once()
+    proc.wait.assert_called()
+    assert launcher._hypervisor_proc is None
+    assert launcher._hypervisor_port == 0
+    assert launcher._client is None
+    assert runtime_pids.lookup(41003) is None
+
+
+def test_pick_free_tcp_port_callable_from_instance() -> None:
+    port = DynamipsLauncher()._pick_free_tcp_port()
+    assert isinstance(port, int)
+    assert 1024 <= port <= 65535
 @pytest.mark.parametrize(
     ("template", "expected"),
     [({}, 512), ({"platform": "C3725"}, 256), ({"platform": "c7200", "ram": 384}, 384)],
@@ -328,7 +458,7 @@ def test_start_uses_c7200_hardware_options_and_correct_port_order(monkeypatch, t
     monkeypatch.setattr(launcher, "_resolve_image_path", lambda _: tmp_path / "router.image")
     monkeypatch.setattr(launcher, "_pick_free_tcp_port", lambda: 20001)
 
-    launcher.start_node(
+    runtime = launcher.start_node(
         lab_id="fixture", node_id=1, node={"extras": {"dynamips_ethernet_only": ethernet_only}}, console_port=15001,
         template={
             "platform": "c7200", "idlepc": "0x123", "npe": "npe-300", "nvram": 256,
@@ -345,6 +475,7 @@ def test_start_uses_c7200_hardware_options_and_correct_port_order(monkeypatch, t
     assert "vm slot_add_binding nv_fixture_n1 0 0 C7200-IO-FE" not in client.commands
     assert f"vm slot_add_nio_binding nv_fixture_n1 2 0 nv_fixture_n1_i{ethernet_index}" in client.commands
 
+    assert "hypervisor_pid" in runtime
 
 def test_destroy_vm_deletes_named_nios() -> None:
     """``vm delete`` does not free the per-interface NIOs from dynamips'

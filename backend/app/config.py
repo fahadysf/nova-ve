@@ -205,6 +205,18 @@ class Settings(BaseSettings):
         default="35000-40000",
         validation_alias=AliasChoices("CONSOLE_PORT_RANGE_RDP", "NOVA_VE_CONSOLE_PORT_RANGE_RDP"),
     )
+    CONSOLE_PORT_RANGE_SSH: str = Field(
+        default="20001-24999",
+        validation_alias=AliasChoices("CONSOLE_PORT_RANGE_SSH", "NOVA_VE_CONSOLE_PORT_RANGE_SSH"),
+    )
+    CONSOLE_PORT_RANGE_HTTP: str = Field(
+        default="30001-34999",
+        validation_alias=AliasChoices("CONSOLE_PORT_RANGE_HTTP", "NOVA_VE_CONSOLE_PORT_RANGE_HTTP"),
+    )
+    PORT_FORWARD_RANGE: str = Field(
+        default="40001-45000",
+        validation_alias=AliasChoices("PORT_FORWARD_RANGE", "NOVA_VE_PORT_FORWARD_RANGE"),
+    )
 
     # Console session recording (#291). Every in-built (HTML5/Guacamole)
     # telnet console session is relayed through a recording proxy that
@@ -325,6 +337,9 @@ class Settings(BaseSettings):
         "CONSOLE_PORT_RANGE_TELNET",
         "CONSOLE_PORT_RANGE_VNC",
         "CONSOLE_PORT_RANGE_RDP",
+        "CONSOLE_PORT_RANGE_SSH",
+        "CONSOLE_PORT_RANGE_HTTP",
+        "PORT_FORWARD_RANGE",
     )
     @classmethod
     def _validate_console_port_range(cls, value: str) -> str:

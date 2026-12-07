@@ -145,8 +145,8 @@ export interface LibraryTemplate {
   cpu: number;
   ram: number;
   ethernet: number;
-  console_type: string;
-  second_console?: string | null;
+  console_type: ConsoleMode;
+  second_console?: ConsoleMode | null;
   cpulimit: number;
   image_aliases: string[];
   interface_naming?: TemplateInterfaceNaming | null;
@@ -167,8 +167,8 @@ export type LibraryTemplateEdit = {
   ram?: number;
   ethernet?: number;
   cpulimit?: number;
-  console_type?: string;
-  second_console?: string | null;
+  console_type?: ConsoleMode;
+  second_console?: ConsoleMode | null;
   image_aliases?: string[];
   interface_naming?: TemplateInterfaceNaming | null;
   capabilities?: Partial<TemplateCapabilities>;
@@ -873,15 +873,28 @@ export interface LabData {
 
 // --- end v2 schema --------------------------------------------------------
 
+export type ConsoleMode = 'telnet' | 'vnc' | 'rdp' | 'ssh' | 'http' | 'https';
+export type NodeConsoleMode = ConsoleMode | 'serial';
+
+export type PortForwardRule = {
+  id: string;
+  protocol: 'tcp' | 'udp';
+  host_port: number;
+  target_port: number;
+  interface_index?: number | null;
+  target_ip?: string;
+  console_role?: 'primary' | 'second' | null;
+};
+
 export interface NodeData {
   id: number;
   name: string;
   type: 'qemu' | 'docker' | 'iol' | 'iou' | 'dynamips';
   template: string;
   image: string;
-  console: 'telnet' | 'vnc' | 'rdp' | 'serial';
+  console: NodeConsoleMode;
   /** Optional second console mode declared on the template (#268). */
-  secondConsole?: 'telnet' | 'vnc' | 'rdp' | null;
+  secondConsole?: ConsoleMode | null;
   status: 0 | 2;
   transientStatus?: 'starting' | 'stopping';
   delay: number;
@@ -953,8 +966,8 @@ export interface NodeCatalogDefaults {
   cpu: number;
   ram: number;
   ethernet: number;
-  console_type: 'telnet' | 'vnc' | 'rdp' | 'serial';
-  second_console?: string | null;
+  console_type: NodeConsoleMode;
+  second_console?: ConsoleMode | null;
   delay: number;
   cpulimit: number;
   extras?: Record<string, unknown>;
@@ -969,7 +982,7 @@ export interface NodeCatalogExtraFieldOption {
 export interface NodeCatalogExtraField {
   key: string;
   label: string;
-  type: 'text' | 'number' | 'select' | 'textarea' | 'env' | 'readonly';
+  type: 'text' | 'number' | 'select' | 'textarea' | 'env' | 'readonly' | 'port_forwards';
   default?: unknown;
   options?: NodeCatalogExtraFieldOption[];
   placeholder?: string;

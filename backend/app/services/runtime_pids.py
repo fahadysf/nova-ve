@@ -137,7 +137,7 @@ def register(
     """
     if not isinstance(pid, int) or pid <= 0:
         raise ValueError(f"invalid pid: {pid!r}")
-    if kind not in ("docker", "qemu", "iol"):
+    if kind not in ("docker", "qemu", "iol", "dynamips"):
         raise ValueError(f"unknown kind: {kind!r}")
     entry = {
         "pid": pid,

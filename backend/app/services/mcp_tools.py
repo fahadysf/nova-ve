@@ -33,7 +33,7 @@ from app.routers.lab_startup_config import (
 )
 from app.schemas.lab_operations import LAB_ID_HEADER, OperationDetail, OperationPage, OperationRequest
 from app.schemas.network import NetworkType
-from app.schemas.node import ConsoleMode
+from app.schemas.node import ConsoleMode, PrimaryConsoleMode
 from app.services import console_profiles
 from app.services.console_snippets import clean_console_text
 from app.services.lab_auto_layout import LayoutOptions
@@ -235,7 +235,7 @@ class NodeChanges(Args):
     cpu: int | None = Field(default=None, ge=1)
     ram: int | None = Field(default=None, ge=1, description="Megabytes.")
     ethernet: int | None = Field(default=None, ge=0, le=256, description="Number of interfaces.")
-    console: Literal["telnet", "vnc", "rdp", "serial"] | None = None
+    console: PrimaryConsoleMode | None = None
     second_console: ConsoleMode | None = None
     icon: str | None = Field(default=None, max_length=255, pattern=r"^[^/\\\x00]*$")
     delay: int | None = Field(default=None, ge=0)

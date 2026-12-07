@@ -8,6 +8,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -316,97 +317,121 @@ def _drop_bridge_guard_after_delete(bridge: str, context: str) -> None:
 
 
 def _cleanup_lab_network_runtime(data: dict, lab_filename: str) -> None:
-    networks = data.get("networks", {}) or {}
-    if not isinstance(networks, dict):
-        return
-
     lab_id = str(data.get("id") or lab_filename)
-    for raw_network_id, network in networks.items():
-        if not isinstance(network, dict):
-            continue
-        runtime = network.get("runtime") or {}
-        bridge = runtime.get("bridge_name") if isinstance(runtime, dict) else None
-        if not bridge:
-            try:
-                bridge = host_net.bridge_name(lab_id, int(raw_network_id))
-            except Exception:  # noqa: BLE001 - best-effort cleanup path
-                bridge = None
-        if not bridge:
-            continue
+    networks = data.get("networks", {}) or {}
+    if isinstance(networks, dict):
+        for raw_network_id, network in networks.items():
+            _cleanup_single_network_runtime(lab_id, raw_network_id, network)
 
-        # Bridge-Cloud: host-owned bridge.  Never tear it down on lab
-        # cleanup.  Match on both ``network.type`` and ``runtime.driver``
-        # so legacy records without a driver still skip teardown.
-        if (
-            str(network.get("type", "")) == BRIDGE_CLOUD_TYPE
-            or (isinstance(runtime, dict) and runtime.get("driver") == BRIDGE_CLOUD_TYPE)
-        ):
-            logger.info(
-                "delete_lab: host-owned bridge %s preserved (driver=bridge_cloud)",
-                bridge,
-            )
-            continue
-        # #319: a joined network uses another lab's bridge.
-        if is_member(network):
-            logger.info("delete_lab: joined network preserved owner bridge %s", bridge)
-            continue
-        # Defense-in-depth: refuse to delete anything that LOOKS like a
-        # host bridge even if the record's type/driver was stripped.  The
-        # lowest-layer ``host_net.bridge_del`` will refuse too, but this
-        # assertion keeps the cleanup loop from logging spurious
-        # "refusing bridge_del" warnings.
-        assert not str(bridge).startswith("br-eth"), (
-            f"delete_lab: refusing host-owned name {bridge!r}"
-        )
-
-        if str(network.get("type", "")) == NAT_CLOUD_TYPE:
-            config = network.get("config") or {}
-            cidr = str(config.get("cidr") or "")
-            egress = str(
-                runtime.get("egress_interface")
-                or config.get("egress_interface")
-                or ""
-            )
+    try:
+        mgmt_bridge = host_net.mgmt_bridge_name(lab_id)
+    except Exception:  # noqa: BLE001 - best-effort cleanup path
+        mgmt_bridge = None
+    if mgmt_bridge:
+        try:
+            mgmt_present = host_net.bridge_exists(mgmt_bridge)
+        except Exception:  # noqa: BLE001 - best-effort cleanup path
+            mgmt_present = True
+        if mgmt_present:
             try:
-                host_net.dnsmasq_stop(bridge)
+                host_net.dnsmasq_stop(mgmt_bridge)
             except host_net.HostNetError as exc:
                 logger.warning(
                     "delete_lab: dnsmasq_stop(%s) failed during lab cleanup (%s)",
-                    bridge,
+                    mgmt_bridge,
                     exc,
                 )
             try:
-                host_net.forward_remove(bridge, cidr, egress)
+                host_net.bridge_del(mgmt_bridge)
+            except host_net.HostNetEINVAL:
+                logger.info("delete_lab: mgmt bridge %s already absent", mgmt_bridge)
+                _drop_bridge_guard_after_delete(mgmt_bridge, "delete_lab")
             except host_net.HostNetError as exc:
                 logger.warning(
-                    "delete_lab: forward_remove(%s) failed during lab cleanup (%s)",
-                    bridge,
+                    "delete_lab: bridge_del(%s) failed during lab cleanup (%s)",
+                    mgmt_bridge,
                     exc,
                 )
-            try:
-                host_net.nat_remove(bridge)
-            except host_net.HostNetError as exc:
-                logger.warning(
-                    "delete_lab: nat_remove(%s) failed during lab cleanup (%s)",
-                    bridge,
-                    exc,
-                )
+            else:
+                _drop_bridge_guard_after_delete(mgmt_bridge, "delete_lab")
 
-        guard_kept = _cleanup_bridge_dhcp_runtime(bridge, network, "delete_lab")
+
+def _cleanup_single_network_runtime(lab_id: str, raw_network_id: Any, network: Any) -> None:
+    if not isinstance(network, dict):
+        return
+    runtime = network.get("runtime") or {}
+    bridge = runtime.get("bridge_name") if isinstance(runtime, dict) else None
+    if not bridge:
         try:
-            host_net.bridge_del(bridge)
-        except host_net.HostNetEINVAL:
-            logger.info("delete_lab: bridge %s already absent", bridge)
+            bridge = host_net.bridge_name(lab_id, int(raw_network_id))
+        except Exception:  # noqa: BLE001 - best-effort cleanup path
+            bridge = None
+    if not bridge:
+        return
+
+    if (
+        str(network.get("type", "")) == BRIDGE_CLOUD_TYPE
+        or (isinstance(runtime, dict) and runtime.get("driver") == BRIDGE_CLOUD_TYPE)
+    ):
+        logger.info(
+            "delete_lab: host-owned bridge %s preserved (driver=bridge_cloud)",
+            bridge,
+        )
+        return
+    if is_member(network):
+        logger.info("delete_lab: joined network preserved owner bridge %s", bridge)
+        return
+    assert not str(bridge).startswith("br-eth"), (
+        f"delete_lab: refusing host-owned name {bridge!r}"
+    )
+
+    if str(network.get("type", "")) == NAT_CLOUD_TYPE:
+        config = network.get("config") or {}
+        cidr = str(config.get("cidr") or "")
+        egress = str(
+            runtime.get("egress_interface")
+            or config.get("egress_interface")
+            or ""
+        )
+        try:
+            host_net.dnsmasq_stop(bridge)
         except host_net.HostNetError as exc:
             logger.warning(
-                "delete_lab: bridge_del(%s) failed during lab cleanup (%s)",
+                "delete_lab: dnsmasq_stop(%s) failed during lab cleanup (%s)",
                 bridge,
                 exc,
             )
-            continue
-        if guard_kept:
-            _drop_bridge_guard_after_delete(bridge, "delete_lab")
+        try:
+            host_net.forward_remove(bridge, cidr, egress)
+        except host_net.HostNetError as exc:
+            logger.warning(
+                "delete_lab: forward_remove(%s) failed during lab cleanup (%s)",
+                bridge,
+                exc,
+            )
+        try:
+            host_net.nat_remove(bridge)
+        except host_net.HostNetError as exc:
+            logger.warning(
+                "delete_lab: nat_remove(%s) failed during lab cleanup (%s)",
+                bridge,
+                exc,
+            )
 
+    guard_kept = _cleanup_bridge_dhcp_runtime(bridge, network, "delete_lab")
+    try:
+        host_net.bridge_del(bridge)
+    except host_net.HostNetEINVAL:
+        logger.info("delete_lab: bridge %s already absent", bridge)
+    except host_net.HostNetError as exc:
+        logger.warning(
+            "delete_lab: bridge_del(%s) failed during lab cleanup (%s)",
+            bridge,
+            exc,
+        )
+        return
+    if guard_kept:
+        _drop_bridge_guard_after_delete(bridge, "delete_lab")
 
 def _cleanup_lab_node_runtime(data: dict, lab_filename: str) -> Path:
     """Confirm all node stops and return the lab's disk directory."""

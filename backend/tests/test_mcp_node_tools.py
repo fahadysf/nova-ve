@@ -66,8 +66,8 @@ MAIN_REGISTRY = {
     "add_node": ("labs:write", False, False, True, "9fd746261231cda3"),
     "api_get": ("labs:read", True, False, True, "398bfcc80e215854"),
     "apply_console_config": ("console:config", False, True, True, "e0e2d74a6c03ef0d"),
-    "apply_lab_edit": ("labs:write", False, True, True, "089b014735c90177"),
-    "build_lab": ("labs:write", False, False, True, "03f696bd66b87a02"),
+    "apply_lab_edit": ("labs:write", False, True, True, "c55c74767aca51bd"),
+    "build_lab": ("labs:write", False, False, True, "0def53740048ce77"),
     "cancel_console_run": ("console:config", False, False, True, "f209ca2a4a9ec04d"),
     "cancel_lifecycle_operation": ("nodes:run", False, False, True, "a3a27726fa8e0491"),
     "capture_interface": ("console:config", True, False, False, "c12227c619e7d862"),
@@ -122,8 +122,8 @@ MAIN_REGISTRY = {
     "start_nodes": ("nodes:run", False, False, True, "f772ed0f4fe54c74"),
     "stop_nodes": ("nodes:run", False, True, True, "f772ed0f4fe54c74"),
     "submit_lifecycle_operation": ("nodes:run", False, True, True, "23e645f6eb321511"),
-    "validate_lab_build": ("labs:write", True, False, True, "0c85348c09efa394"),
-    "validate_lab_edit": ("labs:write", True, False, True, "23d595be9420b3ad"),
+    "validate_lab_build": ("labs:write", True, False, True, "78643b1eaab48615"),
+    "validate_lab_edit": ("labs:write", True, False, True, "1f9a86341bc0630b"),
     "wait_for_node": ("nodes:run", True, False, True, "1ced1c459bffb914"),
     "whoami": ("labs:read", True, False, True, "370fcb97a46fe7ac"),
     "wipe_nodes": ("nodes:run", False, True, True, "85e89add0c7dcfb1"),
@@ -222,7 +222,7 @@ def test_the_input_shapes_are_as_documented():
 
 
 @pytest.mark.parametrize("changes", [
-    {}, {"cpu": None}, {"cpu": 0}, {"ethernet": 257}, {"console": "ssh"}, {"extras": {"a": "b"}}, {"icon": "a/b.png"},
+    {}, {"cpu": None}, {"cpu": 0}, {"ethernet": 257}, {"console": "spice"}, {"extras": {"a": "b"}}, {"icon": "a/b.png"},
 ])
 async def test_node_changes_are_checked_before_anything_is_sent(client, lab_root, changes):
     write_lab(lab_root)

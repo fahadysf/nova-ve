@@ -228,7 +228,7 @@ async def test_the_audit_row_counts_settings_and_never_carries_values(client, la
     {"node_id": 1, "ram": -1},
     {"node_id": 1, "ethernet": 257},
     {"node_id": 1, "delay": -1},
-    {"node_id": 1, "console": "ssh"},
+    {"node_id": 1, "console": "spice"},
     {"node_id": 1, "icon": "../etc/passwd"},
     {"node_id": 0, "cpu": 2},
     {"node_id": 1, "interfaces": [{"index": 0}]},
@@ -282,17 +282,17 @@ async def test_an_unknown_icon_is_refused_and_a_catalog_icon_accepted(client, la
 
 
 async def test_a_console_the_node_type_lacks_is_refused_with_the_node_routes_message(client, lab_root, trail):
-    write_lab(lab_root)
+    write_lab(lab_root, nodes={"1": {**_node(1, "R1"), "type": "iol"}, "2": _node(2, "R2")})
     report = await refusal(client, lab_root, trail, settings({"node_id": 1, "console": "rdp"}), 422, "invalid_edit")
-    message = "Console mode 'rdp' is not supported for qemu nodes; supported modes: telnet, vnc."
+    message = "Console mode 'rdp' is not supported for iol nodes; supported modes: telnet."
     assert report["message"] == f"settings[0]: {message}"
     put = await client.put(f"/api/labs/{LAB}/nodes/1", json={"console": "rdp"})
     assert put.json()["message"] == message
+    write_lab(lab_root)
     both = await refusal(
         client, lab_root, trail, settings({"node_id": 1, "console": "vnc", "second_console": "vnc"}), 422, "invalid_edit",
     )
     assert "must differ" in both["message"]
-
 
 async def test_a_dynamips_node_ports_follow_its_slots(client, lab_root, trail):
     write_lab(lab_root, nodes={"1": {**_node(1, "R1"), "type": "dynamips"}, "2": _node(2, "R2")})

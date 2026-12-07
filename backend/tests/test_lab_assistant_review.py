@@ -1004,7 +1004,7 @@ ODD_ARGUMENTS = [
     ("update_node", {"node_id": 1, "changes": "ram=512"}, "invalid_request"),
     ("update_node", {"node_id": 1, "changes": {"ram": 512, "colour": "red"}}, "invalid_request"),
     ("update_node", {"node_id": 1, "changes": {"ram": 512}, "why": "x"}, "invalid_request"),
-    ("update_node", {"node_id": 1, "changes": {"console": "ssh"}}, "invalid_request"),
+    ("update_node", {"node_id": 1, "changes": {"console": "spice"}}, "invalid_request"),
     ("update_node", {"node_id": 1, "changes": {"image": "nope"}}, "invalid_edit"),
     ("update_node", {}, "invalid_request"),
     ("update_interface", {"node_id": 1, "interface_index": "0", "changes": {"planned_mac": "x"}}, "invalid_request"),

@@ -860,3 +860,100 @@ async def test_remove_override_reveals_builtin_and_blocks_deleting_shipped_templ
     assert veos["source"] == "builtin"
     assert veos["name"] == "vEOS"
     assert _audited(audit_events, "template.delete")[0].detail["reverted_override"] is True
+
+
+@pytest.mark.asyncio
+async def test_patch_template_validates_oob_mgmt_bounds_and_excludes_port_forwards(client, lib_settings):
+    _seed_veos(lib_settings)
+    endpoint = "/api/library/templates/qemu/veos"
+
+    info = (await client.get("/api/library/templates")).json()["data"]["templates"][0]
+    schema_keys = {field["key"] for field in info["extras_schema"]}
+    assert "port_forwards" not in schema_keys
+    assert {"mgmt_access", "mgmt_nic_position", "mgmt_nic_index"} <= schema_keys
+
+    invalid = await client.patch(endpoint, json={
+        "extras": {"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": 99},
+    })
+    assert invalid.json()["code"] == 422
+
+    valid = await client.patch(endpoint, json={
+        "extras": {"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": 2},
+    })
+    assert valid.json()["code"] == 200
+
+    # Disabling mgmt_access must not fail 422 even when stale manual/out-of-range index remains
+    disabled = await client.patch(endpoint, json={
+        "extras": {"mgmt_access": "false", "mgmt_nic_position": "manual", "mgmt_nic_index": 99},
+    })
+    assert disabled.json()["code"] == 200
+
+    # Re-enabling mgmt_access with stale out-of-range index is rejected with 422
+    reenabled_invalid = await client.patch(endpoint, json={"extras": {"mgmt_access": "true"}})
+    assert reenabled_invalid.json()["code"] == 422
+
+
+@pytest.mark.asyncio
+async def test_library_templates_oob_three_modes_schema_and_validation(client, lib_settings):
+    _seed_veos(lib_settings)
+    docker_dir = lib_settings.TEMPLATES_DIR / "docker"
+    docker_dir.mkdir(parents=True, exist_ok=True)
+    (docker_dir / "alpine.yml").write_text(
+        "type: docker\nname: Alpine\ncpu: 1\nram: 256\nethernet: 1\nconsole_type: telnet\nicon_type: server\ncpulimit: 1\n"
+    )
+
+    listed = (await client.get("/api/library/templates")).json()["data"]["templates"]
+    by_key = {(t["type"], t["key"]): t for t in listed}
+    qemu_keys = {field["key"] for field in by_key[("qemu", "veos")]["extras_schema"]}
+    assert {"mgmt_mode", "mgmt_static_cidr", "mgmt_host_ip", "mgmt_dhcp_target"} <= qemu_keys
+    docker_keys = {field["key"] for field in by_key[("docker", "alpine")]["extras_schema"]}
+    assert "mgmt_mode" not in docker_keys
+
+    # Docker template rejects non-dhcp_client mgmt_mode on creation or patch
+    bad_docker = await client.post("/api/library/templates", json={
+        "type": "docker",
+        "key": "alpine-static",
+        "name": "Alpine Static",
+        "extras": {"mgmt_access": "true", "mgmt_mode": "static", "mgmt_static_cidr": "192.168.1.99/24"},
+    })
+    assert bad_docker.json()["code"] == 422
+
+    qemu_endpoint = "/api/library/templates/qemu/veos"
+    bad_static = await client.patch(qemu_endpoint, json={
+        "extras": {"mgmt_access": "true", "mgmt_mode": "static", "mgmt_static_cidr": "192.168.1.99"},
+    })
+    assert bad_static.json()["code"] == 422
+
+    bad_host = await client.patch(qemu_endpoint, json={
+        "extras": {
+            "mgmt_access": "true",
+            "mgmt_mode": "static",
+            "mgmt_static_cidr": "192.168.1.99/24",
+            "mgmt_host_ip": "192.168.1.99",
+        },
+    })
+    assert bad_host.json()["code"] == 422
+
+    ok_static = await client.patch(qemu_endpoint, json={
+        "extras": {
+            "mgmt_access": "true",
+            "mgmt_mode": "static",
+            "mgmt_static_cidr": "192.168.1.99/24",
+            "mgmt_host_ip": "192.168.1.50",
+        },
+    })
+    assert ok_static.json()["code"] == 200
+
+    # Disabling mgmt_access tolerates stale invalid static fields; re-enabling rejects with 422
+    stale_disabled = await client.patch(qemu_endpoint, json={
+        "extras": {
+            "mgmt_access": "false",
+            "mgmt_mode": "static",
+            "mgmt_static_cidr": "not-a-cidr",
+            "mgmt_host_ip": "not-an-ip",
+        },
+    })
+    assert stale_disabled.json()["code"] == 200
+
+    reenable_bad = await client.patch(qemu_endpoint, json={"extras": {"mgmt_access": "true"}})
+    assert reenable_bad.json()["code"] == 422

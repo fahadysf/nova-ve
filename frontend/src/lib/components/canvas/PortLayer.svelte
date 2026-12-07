@@ -13,6 +13,7 @@
   export let nodeName: string | undefined = undefined;
   export let interfaces: NodeInterface[] = [];
   export let connectedInterfaceIndexes: number[] = [];
+  export let reservedMgmtInterfaceIndex: number | null = null;
   export let portPositionsByInterfaceIndex: Record<string, PortPosition> = {};
   export let portRefsByInterfaceIndex: Record<string, NodeConnectionPointRef> = {};
   /** Canvas-computed position for the dotted new-connection slot (#258). */
@@ -57,8 +58,18 @@
         interfaceIndex: iface.index ?? index,
         connected: connectedSet.has(iface.index ?? index) || (iface.network_id ?? 0) > 0,
       }))
-      .find((entry) => !entry.connected) ?? null;
-
+      .find((entry) => !entry.connected && entry.interfaceIndex !== reservedMgmtInterfaceIndex) ?? null;
+  $: reservedMgmtEntry =
+    reservedMgmtInterfaceIndex === null
+      ? null
+      : interfaces
+          .map((iface, index) => ({
+            iface,
+            index,
+            interfaceIndex: iface.index ?? index,
+            connected: connectedSet.has(iface.index ?? index) || (iface.network_id ?? 0) > 0,
+          }))
+          .find((entry) => !entry.connected && entry.interfaceIndex === reservedMgmtInterfaceIndex) ?? null;
   function handlePortMouseDown(detail: {
     event: MouseEvent;
     nodeId: number;
@@ -107,6 +118,29 @@
         on:port:mouseenter={(e) => dispatch('port:mouseenter', e.detail)}
         on:port:mouseleave={(e) => dispatch('port:mouseleave', e.detail)}
       />
+    </div>
+  {/if}
+  {#if reservedMgmtEntry}
+    {@const mgmtPort = resolvedPorts[reservedMgmtEntry.index]}
+    <div
+      class="pointer-events-none absolute z-10"
+      style={mgmtPort.side === 'top'
+        ? `top: 0; left: ${(mgmtPort.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`
+        : mgmtPort.side === 'right'
+          ? `right: 0; top: ${(mgmtPort.offset * 100).toFixed(2)}%; transform: translate(50%, -50%);`
+          : mgmtPort.side === 'bottom'
+            ? `bottom: 0; left: ${(mgmtPort.offset * 100).toFixed(2)}%; transform: translate(-50%, 50%);`
+            : `left: 0; top: ${(mgmtPort.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`}
+      data-port-node-id={nodeId}
+      data-port-interface-index={reservedMgmtEntry.interfaceIndex}
+      data-port-oob-reserved="true"
+      data-testid="port-oob-reserved-badge"
+      title={`Interface ${reservedMgmtEntry.iface.name} reserved for OOB management`}
+      aria-label={`OOB management interface ${reservedMgmtEntry.iface.name}`}
+    >
+      <span class="block rounded border border-amber-400/70 bg-amber-950/90 px-1 py-px font-mono text-[7px] leading-none text-amber-200 shadow-sm">
+        OOB
+      </span>
     </div>
   {/if}
 </div>

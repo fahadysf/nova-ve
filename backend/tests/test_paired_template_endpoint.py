@@ -1873,21 +1873,20 @@ def test_206iter3_node_update_accepts_serial_console():
     update = NodeUpdate(console="serial")
     assert update.console == "serial"
 
-    # Other valid values still accepted.
-    for v in ("telnet", "vnc", "rdp"):
+    # Other canonical console modes accepted.
+    for v in ("telnet", "vnc", "rdp", "ssh", "http", "https"):
         assert NodeUpdate(console=v).console == v
 
 
 def test_206iter3_node_update_rejects_unknown_console():
     """Widening NodeUpdate.console to allow ``serial`` must NOT open the
-    door to arbitrary console types — anything outside the four-value enum
-    still 422s."""
+    door to arbitrary console types — unsupported values still 422."""
     import pydantic
 
     from app.schemas.node import NodeUpdate
 
     with pytest.raises(pydantic.ValidationError):
-        NodeUpdate(console="ssh")
+        NodeUpdate(console="spice")
 
 
 @pytest.mark.asyncio

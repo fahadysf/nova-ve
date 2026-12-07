@@ -1972,6 +1972,55 @@ describe('TopologyCanvas console shortcut projection and double-click isolation'
   });
 });
 
+describe('TopologyCanvas OOB management interface slot reservation', () => {
+  const capabilities = { hotplug: false, max_nics: 8, machine: 'pc' } as TemplateCapabilities;
+
+  it('skips OOB-reserved interface 0 when computing free connection slot and omits slot on 1-NIC OOB node', async () => {
+    const twoNicOob: NodeData = {
+      ...makeNode(1, 'OOB-2', 2, capabilities, 2),
+      extras: { mgmt_access: 'true', mgmt_nic_position: 'first' },
+    };
+    const oneNicOob: NodeData = {
+      ...makeNode(2, 'OOB-1', 2, capabilities, 1),
+      extras: { mgmt_access: 'true', mgmt_nic_position: 'first' },
+    };
+
+    labState.reset();
+    labState.applySnapshot({
+      nodes: { '1': twoNicOob, '2': oneNicOob },
+      networks: {},
+      topology: [],
+      links: [],
+      defaults: { link_style: 'orthogonal' },
+    });
+
+    render(TopologyCanvas, {
+      props: {
+        labId: 'lab-oob-slot',
+      },
+    });
+
+    await tick();
+    await tick();
+
+    const flow = screen.getByTestId('svelte-flow-mock');
+    const nodes = JSON.parse(flow.getAttribute('data-flow-nodes') ?? '[]') as Array<{
+      id: string;
+      data?: {
+        reservedMgmtInterfaceIndex?: number | null;
+        newConnectionPortPosition?: { side: string; offset: number } | null;
+      };
+    }>;
+
+    const flowTwo = nodes.find((entry) => entry.id === 'node1');
+    const flowOne = nodes.find((entry) => entry.id === 'node2');
+    expect(flowTwo?.data?.reservedMgmtInterfaceIndex).toBe(0);
+    expect(flowTwo?.data?.newConnectionPortPosition).toEqual({ side: 'left', offset: 0 });
+    expect(flowOne?.data?.reservedMgmtInterfaceIndex).toBe(0);
+    expect(flowOne?.data?.newConnectionPortPosition).toBeNull();
+  });
+});
+
 describe('TopologyCanvas theme artwork (#421)', () => {
   const apiMock = vi.mocked(apiRequest);
   const hotplug = { hotplug: true, max_nics: 8, machine: 'q35' as const };

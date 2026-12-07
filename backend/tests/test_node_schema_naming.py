@@ -7,7 +7,16 @@ import pytest
 from pydantic import ValidationError
 
 from app.routers.labs import _default_interfaces, _resize_interfaces
-from app.schemas.node import NodeBase, NodeCreate, NodeBatchCreate, NodeFromTemplate
+from app.schemas.node import (
+    MGMT_MODES,
+    NodeBase,
+    NodeBatchCreate,
+    NodeCreate,
+    NodeFromTemplate,
+    NodeUpdate,
+    resolve_mgmt_host_cidr,
+    validate_mgmt_dhcp_target,
+)
 from app.services.template_service import (
     TemplateError,
     _validate_interface_naming,
@@ -179,16 +188,16 @@ class TestNodeCreateValidator:
         )
         assert nc.interface_naming_scheme == "eth{n}"
 
-    def test_qemu_rejects_rdp_console(self):
-        with pytest.raises(ValidationError) as exc_info:
-            NodeCreate(
-                name="win",
-                type="qemu",
-                template="win",
-                image="win",
-                console="rdp",
-            )
-        assert "Console mode 'rdp' is not supported for qemu nodes" in str(exc_info.value)
+    @pytest.mark.parametrize("console_mode", ["telnet", "vnc", "rdp", "ssh", "http", "https"])
+    def test_qemu_accepts_all_six_consoles(self, console_mode):
+        nc = NodeCreate(
+            name="n1",
+            type="qemu",
+            template="win",
+            image="win",
+            console=console_mode,
+        )
+        assert nc.console == console_mode
 
     def test_docker_accepts_rdp_console(self):
         nc = NodeCreate(
@@ -223,16 +232,16 @@ class TestNodeBatchCreateValidator:
         )
         assert nb.interface_naming_scheme == "eth{n}"
 
-    def test_qemu_rejects_rdp_console(self):
-        with pytest.raises(ValidationError) as exc_info:
-            NodeBatchCreate(
-                name_prefix="win",
-                type="qemu",
-                template="win",
-                image="win",
-                console="rdp",
-            )
-        assert "Console mode 'rdp' is not supported for qemu nodes" in str(exc_info.value)
+    @pytest.mark.parametrize("console_mode", ["telnet", "vnc", "rdp", "ssh", "http", "https"])
+    def test_qemu_accepts_all_six_consoles(self, console_mode):
+        nb = NodeBatchCreate(
+            name_prefix="win",
+            type="qemu",
+            template="win",
+            image="win",
+            console=console_mode,
+        )
+        assert nb.console == console_mode
 
     def test_docker_accepts_rdp_console(self):
         nb = NodeBatchCreate(
@@ -246,16 +255,16 @@ class TestNodeBatchCreateValidator:
 
 
 class TestNodeFromTemplateValidator:
-    def test_qemu_rejects_rdp_console_override(self):
-        with pytest.raises(ValidationError) as exc_info:
-            NodeFromTemplate(
-                template_type="qemu",
-                template_key="win",
-                name="win",
-                image="win",
-                console="rdp",
-            )
-        assert "Console mode 'rdp' is not supported for qemu nodes" in str(exc_info.value)
+    @pytest.mark.parametrize("console_mode", ["telnet", "vnc", "rdp", "ssh", "http", "https"])
+    def test_qemu_accepts_all_six_console_overrides(self, console_mode):
+        request = NodeFromTemplate(
+            template_type="qemu",
+            template_key="win",
+            name="win",
+            image="win",
+            console=console_mode,
+        )
+        assert request.console == console_mode
 
     def test_docker_accepts_rdp_console_override(self):
         request = NodeFromTemplate(
@@ -266,6 +275,354 @@ class TestNodeFromTemplateValidator:
             console="rdp",
         )
         assert request.console == "rdp"
+
+    def test_iol_rejects_ssh_console_override(self):
+        with pytest.raises(ValidationError) as exc_info:
+            NodeFromTemplate(
+                template_type="iol",
+                template_key="iol",
+                name="iol-1",
+                image="i86bi.bin",
+                console="ssh",
+            )
+        assert "Console mode 'ssh' is not supported for iol nodes" in str(exc_info.value)
+
+
+class TestNodeExtrasValidation:
+    def test_rejects_invalid_rdp_security(self):
+        with pytest.raises(ValidationError, match="rdp_security"):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="win",
+                image="win",
+                extras={"rdp_security": "bogus"},
+            )
+
+    def test_rejects_port_forward_target_port_zero(self):
+        with pytest.raises(ValidationError, match="target_port"):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={"port_forwards": [{"protocol": "tcp", "host_port": 0, "target_port": 0}]},
+            )
+
+    def test_rejects_port_forward_privileged_host_port(self):
+        with pytest.raises(ValidationError, match="host_port"):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={"port_forwards": [{"protocol": "tcp", "host_port": 80, "target_port": 80}]},
+            )
+
+    def test_rejects_more_than_32_port_forwards(self):
+        rules = [
+            {"id": f"r{i}", "protocol": "tcp", "host_port": 0, "target_port": 8000 + i}
+            for i in range(33)
+        ]
+        with pytest.raises(ValidationError, match="32"):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={"port_forwards": rules},
+            )
+
+    def test_rejects_duplicate_console_role_and_udp_console_role(self):
+        with pytest.raises(ValidationError, match="console_role"):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={
+                    "port_forwards": [
+                        {"protocol": "tcp", "host_port": 0, "target_port": 22, "console_role": "primary"},
+                        {"protocol": "tcp", "host_port": 0, "target_port": 2222, "console_role": "primary"},
+                    ]
+                },
+            )
+        with pytest.raises(ValidationError, match="tcp"):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={
+                    "port_forwards": [
+                        {"protocol": "udp", "host_port": 0, "target_port": 22, "console_role": "primary"},
+                    ]
+                },
+            )
+
+    def test_rejects_mgmt_nic_position_first_when_ethernet_zero(self):
+        with pytest.raises(ValidationError, match="ethernet"):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                ethernet=0,
+                extras={"mgmt_access": "true", "mgmt_nic_position": "first"},
+            )
+
+    def test_rejects_qemu_loopback_target_ip(self):
+        with pytest.raises(ValidationError, match="target_ip"):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={
+                    "port_forwards": [
+                        {"protocol": "tcp", "host_port": 0, "target_port": 22, "target_ip": "127.0.0.1"}
+                    ]
+                },
+            )
+
+    def test_omitted_ethernet_allows_mgmt_nic_index_for_template_resolution(self):
+        nc = NodeCreate(
+            name="n1",
+            type="qemu",
+            template="linux",
+            image="linux",
+            extras={"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": 3},
+        )
+        assert nc.extras["mgmt_nic_index"] == 3
+
+    @pytest.mark.parametrize("bad_val", [True, False, 1.5])
+    def test_rejects_bool_and_float_for_ports_and_mgmt_nic_index(self, bad_val):
+        with pytest.raises(ValidationError):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={"port_forwards": [{"protocol": "tcp", "host_port": bad_val, "target_port": 22}]},
+            )
+        with pytest.raises(ValidationError):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={"port_forwards": [{"protocol": "tcp", "host_port": 0, "target_port": bad_val}]},
+            )
+        with pytest.raises(ValidationError):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={"mgmt_access": "true", "mgmt_nic_position": "manual", "mgmt_nic_index": bad_val},
+            )
+
+    def test_rejects_empty_rdp_security_and_normalizes_ignore_cert_and_port_forwards(self):
+        with pytest.raises(ValidationError, match="rdp_security"):
+            NodeCreate(
+                name="n1",
+                type="qemu",
+                template="win",
+                image="win",
+                extras={"rdp_security": ""},
+            )
+        nc = NodeCreate(
+            name="n1",
+            type="qemu",
+            template="win",
+            image="win",
+            extras={
+                "rdp_ignore_cert": False,
+                "port_forwards": [{"protocol": "tcp", "host_port": 0, "target_port": 3389, "target_ip": " 10.0.0.2 "}],
+            },
+        )
+        assert nc.extras["rdp_ignore_cert"] == "false"
+        assert nc.extras["port_forwards"][0]["target_ip"] == "10.0.0.2"
+
+    def test_node_update_allows_docker_loopback_target_ip(self):
+        upd = NodeUpdate(
+            extras={
+                "port_forwards": [
+                    {"protocol": "tcp", "host_port": 0, "target_port": 8080, "target_ip": "127.0.0.1"}
+                ]
+            }
+        )
+        assert upd.extras["port_forwards"][0]["target_ip"] == "127.0.0.1"
+
+    def test_oob_mgmt_mode_static_and_dhcp_server_validation_and_normalization(self):
+        assert MGMT_MODES == frozenset({"dhcp_client", "dhcp_server", "static"})
+        assert resolve_mgmt_host_cidr("192.168.1.99/24") == ("192.168.1.99/24", "192.168.1.99", "192.168.1.1/24")
+        assert resolve_mgmt_host_cidr("192.168.1.1/24") == ("192.168.1.1/24", "192.168.1.1", "192.168.1.254/24")
+        assert resolve_mgmt_host_cidr("10.0.0.1/30") == ("10.0.0.1/30", "10.0.0.1", "10.0.0.2/30")
+        assert resolve_mgmt_host_cidr("10.0.0.2/30") == ("10.0.0.2/30", "10.0.0.2", "10.0.0.1/30")
+        assert resolve_mgmt_host_cidr("192.168.1.99/24", "192.168.1.50") == (
+            "192.168.1.99/24",
+            "192.168.1.99",
+            "192.168.1.50/24",
+        )
+        assert resolve_mgmt_host_cidr("1.0.0.1/1") == ("1.0.0.1/1", "1.0.0.1", "1.0.0.0/1")
+        assert resolve_mgmt_host_cidr("128.0.0.1/1") == ("128.0.0.1/1", "128.0.0.1", "128.0.0.2/1")
+        assert resolve_mgmt_host_cidr("128.0.0.2/1") == ("128.0.0.2/1", "128.0.0.2", "128.0.0.1/1")
+        assert resolve_mgmt_host_cidr("126.255.255.254/1") == (
+            "126.255.255.254/1",
+            "126.255.255.254",
+            "1.0.0.0/1",
+        )
+        assert validate_mgmt_dhcp_target("") == "gateway"
+        assert validate_mgmt_dhcp_target("GATEWAY") == "gateway"
+        assert validate_mgmt_dhcp_target(" 10.10.20.1 ") == "10.10.20.1"
+
+        for bad_cidr in (
+            "",
+            "192.168.1.99",
+            "192.168.1.0/24",
+            "192.168.1.255/24",
+            "192.168.1.1/31",
+            "192.168.1.1/32",
+            "127.0.0.1/24",
+            "169.254.1.2/16",
+            "224.0.0.1/24",
+            "0.0.0.1/24",
+            "240.0.0.1/24",
+        ):
+            with pytest.raises(ValueError):
+                resolve_mgmt_host_cidr(bad_cidr)
+
+        for bad_host in ("192.168.1.99", "192.168.1.0", "192.168.1.255", "192.168.2.1", "not-ip"):
+            with pytest.raises(ValueError):
+                resolve_mgmt_host_cidr("192.168.1.99/24", bad_host)
+
+        for bad_target in ("127.0.0.1", "169.254.1.1", "224.0.0.1", "0.0.0.0", "255.255.255.255", "240.0.0.1", "bad"):
+            with pytest.raises(ValueError):
+                validate_mgmt_dhcp_target(bad_target)
+
+        nc = NodeCreate(
+            name="fad",
+            type="qemu",
+            template="fortiadc",
+            image="fortiadc",
+            extras={
+                "mgmt_access": "true",
+                "mgmt_mode": " STATIC ",
+                "mgmt_static_cidr": " 192.168.1.99/24 ",
+                "mgmt_host_ip": " 192.168.1.50 ",
+            },
+        )
+        assert nc.extras["mgmt_mode"] == "static"
+        assert nc.extras["mgmt_static_cidr"] == "192.168.1.99/24"
+        assert nc.extras["mgmt_host_ip"] == "192.168.1.50"
+
+        with pytest.raises(ValidationError, match="mgmt_mode"):
+            NodeCreate(
+                name="d1",
+                type="docker",
+                template="alpine",
+                image="alpine",
+                extras={"mgmt_access": "true", "mgmt_mode": "static", "mgmt_static_cidr": "192.168.1.99/24"},
+            )
+        with pytest.raises(ValidationError, match="mgmt_mode"):
+            NodeCreate(
+                name="d2",
+                type="docker",
+                template="alpine",
+                image="alpine",
+                extras={"mgmt_access": "false", "mgmt_mode": "dhcp_server"},
+            )
+
+        upd = NodeUpdate(
+            extras={
+                "mgmt_access": "true",
+                "mgmt_mode": "static",
+                "mgmt_static_cidr": "192.168.1.99/24",
+            }
+        )
+        assert upd.extras["mgmt_mode"] == "static"
+        upd_ws = NodeUpdate(
+            extras={
+                "mgmt_access": "true",
+                "mgmt_mode": "static",
+                "mgmt_static_cidr": "192.168.1.99/24",
+                "mgmt_host_ip": "   ",
+            }
+        )
+        assert upd_ws.extras["mgmt_host_ip"] == ""
+
+    def test_from_template_and_batch_create_oob_three_modes_validation(self):
+        nft = NodeFromTemplate(
+            template_type="qemu",
+            template_key="fortiadc",
+            name="fad-1",
+            image="fortiadc",
+            extras={
+                "mgmt_access": "true",
+                "mgmt_mode": "static",
+                "mgmt_static_cidr": "192.168.1.99/24",
+                "mgmt_host_ip": "  ",
+            },
+        )
+        assert nft.extras["mgmt_host_ip"] == ""
+
+        nbc = NodeBatchCreate(
+            name_prefix="fad",
+            count=2,
+            type="qemu",
+            template="fortiadc",
+            image="fortiadc",
+            extras={
+                "mgmt_access": "true",
+                "mgmt_mode": "dhcp_server",
+                "mgmt_dhcp_target": " 10.10.0.1 ",
+            },
+        )
+        assert nbc.extras["mgmt_dhcp_target"] == "10.10.0.1"
+
+        with pytest.raises(ValidationError, match="mgmt_mode"):
+            NodeFromTemplate(
+                template_type="docker",
+                template_key="alpine",
+                name="d-ft",
+                image="alpine",
+                extras={"mgmt_access": "true", "mgmt_mode": "static", "mgmt_static_cidr": "192.168.1.99/24"},
+            )
+
+        with pytest.raises(ValidationError, match="mgmt_mode"):
+            NodeBatchCreate(
+                name_prefix="d",
+                count=2,
+                type="docker",
+                template="alpine",
+                image="alpine",
+                extras={"mgmt_access": "true", "mgmt_mode": "dhcp_server"},
+            )
+
+        disabled = NodeCreate(
+            name="q-off",
+            type="qemu",
+            template="linux",
+            image="linux",
+            extras={
+                "mgmt_access": "false",
+                "mgmt_mode": "static",
+                "mgmt_static_cidr": "bad-cidr",
+                "mgmt_host_ip": "bad-ip",
+                "mgmt_dhcp_target": "bad-target",
+            },
+        )
+        assert disabled.extras["mgmt_mode"] == "static"
+
+        with pytest.raises(ValidationError, match="mgmt_static_cidr"):
+            NodeCreate(
+                name="q-on-bad",
+                type="qemu",
+                template="linux",
+                image="linux",
+                extras={"mgmt_access": "true", "mgmt_mode": "static", "mgmt_static_cidr": "bad-cidr"},
+            )
 
 
 # ---------------------------------------------------------------------------
