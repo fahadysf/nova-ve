@@ -23,7 +23,7 @@ Anything outside these four addon trees is ignored. To slim down a long-running 
 
 Each vendor directory (`/opt/unetlab/addons/qemu/<vendor-ver>/`) is treated as one image. **Every file** inside it is moved to the matching `qemu/<vendor-ver>/` destination — `.qcow2` boot disks, `cdrom.iso` install media, and any vendor-specific helper files. The destination preserves filenames byte-for-byte so a QEMU-launched node sees the same disk geometry it saw under EVE-NG.
 
-**Media selection** happens at node start, not in the importer: the runtime looks in the image directory for the canonical file names `hda.qcow2` (boot disk) and `cdrom.iso` (ISO) and otherwise takes the lexicographically first `*.qcow2` or `*.iso`. See the destination layout in [Migrating from EVE-NG](../migrating-from-eve-ng.md#required-qemu-destination-layout).
+**Media selection** happens at node start, not in the importer: the runtime looks in the image directory for the canonical file names `hda.qcow2` (boot disk) and `cdrom.iso` (ISO) and otherwise takes the lexicographically first `*.qcow2` or `*.iso`. An image with several disks named `<bus><slot>.qcow2` attaches each disk on the bus in its file name (`hd`, `virtio`, `sata`, `virtide`, `scsi`, `lsi`, `megasas`), plus every `*.iso` file. See the destination layout in [Migrating from EVE-NG](../migrating-from-eve-ng.md#required-qemu-destination-layout).
 
 A pre-installed VyOS image whose NICs come up as `eth1`, `eth2` needs cleaning first; see [VyOS disk images](../user-guides/adding-nodes.md#vyos-disk-images-interface-names-start-at-eth1).
 

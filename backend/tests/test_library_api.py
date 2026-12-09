@@ -862,37 +862,37 @@ async def test_remove_override_reveals_builtin_and_blocks_deleting_shipped_templ
     assert _audited(audit_events, "template.delete")[0].detail["reverted_override"] is True
 
 
-def test_nonstandard_and_symlink_qemu_image_directories_are_not_available(tmp_path, monkeypatch):
+def test_symlinked_and_plain_named_qemu_media_keep_an_image_available(tmp_path, monkeypatch):
     from app.services.image_library_service import ImageLibraryService
     from app.services.template_service import TemplateService
 
     images_dir = tmp_path / "images"
     real_dir = tmp_path / "external"
     real_dir.mkdir(parents=True)
-    real_disk = real_dir / "virtioa.qcow2"
+    real_disk = real_dir / "disk.qcow2"
     real_disk.write_bytes(b"QFI\xfb" + b"\x00" * 64)
 
-    symlink_image_dir = images_dir / "qemu" / "vyos-symlink-only"
-    symlink_image_dir.mkdir(parents=True)
-    (symlink_image_dir / "cdrom.iso").symlink_to(real_disk)
+    linked_dir = images_dir / "qemu" / "linked"
+    linked_dir.mkdir(parents=True)
+    (linked_dir / "cdrom.iso").symlink_to(real_disk)
+
+    plain_dir = images_dir / "qemu" / "plain"
+    plain_dir.mkdir(parents=True)
+    (plain_dir / "a.qcow2").write_bytes(b"QFI\xfb" + b"\x00" * 64)
+
+    empty_dir = images_dir / "qemu" / "empty"
+    empty_dir.mkdir(parents=True)
+    (empty_dir / "notes.txt").write_bytes(b"no media")
 
     svc = TemplateService()
     monkeypatch.setattr(svc, "images_dir", images_dir)
-    assert svc._image_info(symlink_image_dir, template_type="qemu") is None
-
-    nonstandard_dir = images_dir / "qemu" / "nonstandard-only"
-    nonstandard_dir.mkdir(parents=True)
-    (nonstandard_dir / "a.qcow2").write_bytes(b"QFI\xfb" + b"\x00" * 64)
-    assert svc._image_info(nonstandard_dir, template_type="qemu") is None
-
-    iol_dir = images_dir / "iol" / "i86bi-demo"
-    iol_dir.mkdir(parents=True)
-    (iol_dir / "i86bi.bin").write_bytes(b"iol")
-    assert svc._image_info(iol_dir, template_type="iol") is not None
+    assert svc._image_info(linked_dir, template_type="qemu") is not None
+    assert svc._image_info(plain_dir, template_type="qemu") is not None
+    assert svc._image_info(empty_dir, template_type="qemu") is None
 
     lib_svc = ImageLibraryService()
     monkeypatch.setattr(lib_svc, "images_dir", images_dir)
     scanned = {item["name"]: item for item in lib_svc._scan_filesystem_images()}
-    assert scanned["vyos-symlink-only"]["state"] == "missing"
-    assert scanned["nonstandard-only"]["state"] == "missing"
-    assert scanned["i86bi-demo"]["state"] == "available"
+    assert scanned["linked"]["state"] == "available"
+    assert scanned["plain"]["state"] == "available"
+    assert scanned["empty"]["state"] == "missing"

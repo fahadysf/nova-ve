@@ -18,8 +18,11 @@ from app.services.node_runtime_service import (
     _dir_tree_bytes,
     discover_qemu_media,
     has_valid_qemu_media,
+    iter_qemu_media_candidates,
+    plan_qemu_disks,
 )
 from app.services.template_service import TemplateService
+from tests.conftest import _stub_host_net_for_qemu_start
 
 
 def _touch_qcow2(path: Path) -> None:
@@ -44,7 +47,7 @@ def _service(tmp_path: Path) -> NodeRuntimeService:
     return svc
 
 
-def test_discover_ignores_nonstandard_multiletter_and_all_symlinks(tmp_path: Path) -> None:
+def test_discover_takes_bus_and_slot_from_file_names_and_follows_symlinks(tmp_path: Path) -> None:
     img_dir = tmp_path / "qemu" / "multi"
     _touch_qcow2(img_dir / "hda.qcow2")
     _touch_qcow2(img_dir / "virtioa.qcow2")
@@ -56,8 +59,24 @@ def test_discover_ignores_nonstandard_multiletter_and_all_symlinks(tmp_path: Pat
     (img_dir / "real.iso").write_bytes(b"\x00" * 16)
 
     disks, isos = discover_qemu_media(tmp_path, "multi")
-    assert [d.filename for d in disks] == ["hda.qcow2", "virtioa.qcow2"]
-    assert [p.name for p in isos] == ["real.iso"]
+
+    assert [(d.bus, d.slot_letter, d.filename) for d in disks] == [
+        ("hd", "a", "hda.qcow2"),
+        ("virtio", "a", "virtioa.qcow2"),
+        ("virtio", "b", "virtiob.qcow2"),
+    ]
+    assert [p.name for p in isos] == ["cdrom.iso", "real.iso"]
+
+
+def test_an_image_without_a_bus_named_disk_has_one_disk_whose_bus_comes_from_the_node(tmp_path: Path) -> None:
+    img_dir = tmp_path / "qemu" / "plain"
+    _touch_qcow2(img_dir / "zeta.qcow2")
+    _touch_qcow2(img_dir / "alpha.qcow2")
+
+    disks, _ = discover_qemu_media(tmp_path, "plain")
+
+    assert [(d.bus, d.slot_letter, d.filename) for d in disks] == [("virtio", "a", "alpha.qcow2")]
+    assert plan_qemu_disks({"extras": {"disk_bus": "ide"}}, disks)[0][0].bus == "ide"
 
 
 def test_discover_sorts_all_seven_buses_deterministically(tmp_path: Path) -> None:
@@ -96,11 +115,10 @@ def test_discover_case_collision_raises_listing_both_filenames(tmp_path: Path, m
     img_dir.mkdir(parents=True)
 
     class _FakeEntry:
+        suffix = ".qcow2"
+
         def __init__(self, name: str) -> None:
             self.name = name
-
-        def is_symlink(self) -> bool:
-            return False
 
         def is_file(self) -> bool:
             return True
@@ -118,6 +136,7 @@ def test_discover_case_collision_raises_listing_both_filenames(tmp_path: Path, m
     msg = str(exc_info.value)
     assert "hda.qcow2" in msg
     assert "HDA.qcow2" in msg
+    assert [path.name for path in iter_qemu_media_candidates(tmp_path, "case-clash")] == ["hda.qcow2", "HDA.qcow2"]
 
 
 def test_pc_and_q35_sata_7_disks_chunk_6_plus_1_and_q35_never_emits_unit_1(tmp_path: Path) -> None:
@@ -308,41 +327,27 @@ def test_bootindex_respects_dc_vs_cd_effective_order(tmp_path: Path) -> None:
     assert "ide-cd,bus=ide.1,unit=0,drive=drive-cd-0,id=cd-0,bootindex=2" in cd_joined
 
 
-def test_legacy_single_disk_virtioa_overlay_migrates_atomically(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_single_disk_keeps_the_virtioa_overlay_and_takes_its_bus_from_the_node(tmp_path: Path) -> None:
     svc = _service(tmp_path)
-    img_dir = tmp_path / "images" / "qemu" / "router"
-    base = img_dir / "hda.qcow2"
+    base = tmp_path / "images" / "qemu" / "router" / "hda.qcow2"
     _touch_qcow2(base)
     work_dir = tmp_path / "work"
     work_dir.mkdir()
-    legacy = work_dir / "virtioa.qcow2"
-    legacy.write_bytes(b"LEGACY-CONFIG")
-
-    monkeypatch.setattr(svc, "_qcow2_backing_file", lambda _p: str(base))
+    (work_dir / "virtioa.qcow2").write_bytes(b"EXISTING-CONFIG")
     disks, isos = discover_qemu_media(tmp_path / "images", "router")
-    result = svc._ensure_qemu_overlays(work_dir, {"extras": {}}, disks, isos)
-    assert result[0][1] == work_dir / "hda.qcow2"
-    assert (work_dir / "hda.qcow2").read_bytes() == b"LEGACY-CONFIG"
-    assert not legacy.exists()
+
+    result = svc._ensure_qemu_overlays(work_dir, {"extras": {"disk_bus": "ide"}}, disks, isos)
+
+    assert [(spec.bus, path) for spec, path in result] == [("ide", work_dir / "virtioa.qcow2")]
+    assert (work_dir / "virtioa.qcow2").read_bytes() == b"EXISTING-CONFIG"
 
 
-@pytest.mark.parametrize(
-    ("disk_bus", "expected_filename"),
-    [
-        ("virtio", "virtioa.qcow2"),
-        ("sata", "sataa.qcow2"),
-        ("ide", "hda.qcow2"),
-        ("scsi", "scsia.qcow2"),
-        ("lsi", "lsia.qcow2"),
-        ("megasas", "megasasa.qcow2"),
-        ("virtide", "virtidea.qcow2"),
-    ],
-)
-def test_pure_iso_blank_install_disk_supports_all_7_buses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disk_bus: str, expected_filename: str
+@pytest.mark.parametrize("disk_bus", ["virtio", "sata", "ide", "scsi", "lsi", "megasas", "virtide"])
+def test_an_iso_only_image_gets_a_blank_virtioa_overlay_on_the_configured_bus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disk_bus: str
 ) -> None:
     svc = _service(tmp_path)
-    img_dir = tmp_path / "images" / "qemu" / f"iso-{disk_bus}"
+    img_dir = tmp_path / "images" / "qemu" / "installer"
     img_dir.mkdir(parents=True)
     (img_dir / "setup.iso").write_bytes(b"ISO")
     work_dir = tmp_path / "work" / disk_bus
@@ -355,15 +360,15 @@ def test_pure_iso_blank_install_disk_supports_all_7_buses(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("app.services.node_runtime_service.subprocess.run", fake_run)
-    disks, isos = discover_qemu_media(tmp_path / "images", f"iso-{disk_bus}")
+    disks, isos = discover_qemu_media(tmp_path / "images", "installer")
+
     result = svc._ensure_qemu_overlays(work_dir, {"extras": {"disk_bus": disk_bus}}, disks, isos)
-    assert len(result) == 1
-    assert result[0][0].filename == expected_filename
-    assert result[0][1] == work_dir / expected_filename
-    assert result[0][1].exists()
+
+    assert [(spec.bus, path) for spec, path in result] == [(disk_bus, work_dir / "virtioa.qcow2")]
+    assert (work_dir / "virtioa.qcow2").read_bytes() == b"BLANK-QCOW2"
 
 
-def test_filename_bus_ignores_extras_disk_bus_and_preview_is_dry_run(tmp_path: Path) -> None:
+def test_a_multi_disk_image_takes_buses_from_file_names_and_preview_is_dry_run(tmp_path: Path) -> None:
     svc = _service(tmp_path)
     img_dir = tmp_path / "images" / "qemu" / "pan"
     _touch_qcow2(img_dir / "virtioa.qcow2")
@@ -410,13 +415,16 @@ def test_has_valid_qemu_media_and_template_scope_do_not_break_iol_or_dynamips(
     (templates_dir / "iol").mkdir(parents=True)
     (templates_dir / "dynamips").mkdir(parents=True)
 
-    (images_dir / "qemu" / "bad" / "a.qcow2").write_bytes(b"bad")
+    (images_dir / "qemu" / "bad" / "notes.txt").write_bytes(b"no disk and no ISO")
     (images_dir / "qemu" / "good" / "hda.qcow2").write_bytes(b"good")
+    (images_dir / "qemu" / "linked").mkdir()
+    (images_dir / "qemu" / "linked" / "hda.qcow2").symlink_to(images_dir / "qemu" / "good" / "hda.qcow2")
     (images_dir / "iol" / "i86bi" / "i86bi.bin").write_bytes(b"iol")
     (images_dir / "dynamips" / "c7200" / "c7200.image").write_bytes(b"dyn")
 
     assert has_valid_qemu_media(images_dir / "qemu" / "bad") is False
     assert has_valid_qemu_media(images_dir / "qemu" / "good") is True
+    assert has_valid_qemu_media(images_dir / "qemu" / "linked") is True
 
     settings = SimpleNamespace(
         IMAGES_DIR=images_dir,
@@ -433,12 +441,13 @@ def test_has_valid_qemu_media_and_template_scope_do_not_break_iol_or_dynamips(
     tsvc = TemplateService()
     assert tsvc._image_info(images_dir / "qemu" / "bad", template_type="qemu") is None
     assert tsvc._image_info(images_dir / "qemu" / "good", template_type="qemu") is not None
+    assert tsvc._image_info(images_dir / "qemu" / "linked", template_type="qemu") is not None
     assert tsvc._image_info(images_dir / "iol" / "i86bi", template_type="iol") is not None
     assert tsvc._image_info(images_dir / "dynamips" / "c7200", template_type="dynamips") is not None
 
     inv = {item["name"]: item for item in ImageLibraryService()._scan_filesystem_images()}
     assert inv["bad"]["state"] == "missing"
-    assert inv["good"]["state"] == "available"
+    assert inv["linked"]["state"] == "available"
     assert inv["i86bi"]["state"] == "available"
     assert inv["c7200"]["state"] == "available"
 
@@ -471,63 +480,93 @@ def test_disk_usage_aggregates_all_qcow2_and_runtime_recovers_overlay_paths_and_
     assert recovered["cdrom_path"] == "/images/qemu/r1/install.iso"
 
 
-def test_legacy_migration_relative_backing_mismatch_and_no_qemu_img_fallback(
+def _image_with_two_disks(tmp_path: Path) -> tuple[NodeRuntimeService, list, list]:
+    img_dir = tmp_path / "images" / "qemu" / "router"
+    _touch_qcow2(img_dir / "hda.qcow2")
+    _touch_qcow2(img_dir / "hdb.qcow2")
+    disks, isos = discover_qemu_media(tmp_path / "images", "router")
+    return _service(tmp_path), disks, isos
+
+
+def _fake_qemu_img(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(cmd, **_kwargs):
+        Path(cmd[-1]).write_bytes(b"FRESH")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("app.services.node_runtime_service.subprocess.run", fake_run)
+
+
+def test_an_image_that_gained_disks_adopts_the_single_overlay_by_backing_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    svc = _service(tmp_path)
-    img_dir = tmp_path / "images" / "qemu" / "router"
-    base = img_dir / "hda.qcow2"
-    other_base = img_dir / "other.qcow2"
-    _touch_qcow2(base)
-    _touch_qcow2(other_base)
-    disks, isos = discover_qemu_media(tmp_path / "images", "router")
-
-    # 1. Relative backing-filename resolved relative to legacy.parent (work_dir), NOT cwd.
-    work_rel = tmp_path / "tmp" / "lab-rel" / "1"
-    work_rel.mkdir(parents=True)
-    legacy_rel = work_rel / "virtioa.qcow2"
-    legacy_rel.write_bytes(b"REL-OVERLAY")
-    rel_backing = "../../../images/qemu/router/hda.qcow2"
-    monkeypatch.setattr(svc, "_qcow2_backing_file", lambda _p: rel_backing)
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    node = {"image": "router", "extras": {}}
     monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    _fake_qemu_img(monkeypatch)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"KEPT-CONFIG")
+    monkeypatch.setattr(svc, "_qcow2_backing_file", lambda _p: "../../../images/qemu/router/hda.qcow2")
     monkeypatch.chdir(tmp_path)
-    res_rel = svc._ensure_qemu_overlays(work_rel, {"extras": {}}, disks, isos)
-    assert res_rel[0][1] == work_rel / "hda.qcow2"
-    assert (work_rel / "hda.qcow2").read_bytes() == b"REL-OVERLAY"
-    assert not legacy_rel.exists()
 
-    # 2. Mismatched backing file must NOT migrate legacy virtioa.qcow2.
-    work_mis = tmp_path / "tmp" / "lab-mis" / "1"
-    work_mis.mkdir(parents=True)
-    legacy_mis = work_mis / "virtioa.qcow2"
-    legacy_mis.write_bytes(b"FOREIGN-OVERLAY")
-    monkeypatch.setattr(svc, "_qcow2_backing_file", lambda _p: str(other_base))
-    monkeypatch.setattr(
-        "app.services.node_runtime_service.subprocess.run",
-        lambda cmd, **_kw: (Path(cmd[-1]).write_bytes(b"FRESH"), SimpleNamespace(returncode=0, stdout="", stderr=""))[1],
-    )
-    res_mis = svc._ensure_qemu_overlays(work_mis, {"extras": {}}, disks, isos)
-    assert res_mis[0][1] == work_mis / "hda.qcow2"
-    assert (work_mis / "hda.qcow2").read_bytes() == b"FRESH"
-    assert legacy_mis.exists()
+    result = svc._ensure_qemu_overlays(work, node, disks, isos)
 
-    # 3. No qemu-img fallback: migrates only when no other .qcow2 exists in work_dir.
+    assert [(path.name, path.read_bytes()) for _, path in result] == [
+        ("hda.qcow2", b"KEPT-CONFIG"),
+        ("hdb.qcow2", b"FRESH"),
+    ]
+
+
+def test_a_single_overlay_backed_by_no_disk_of_the_image_stops_the_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    other = tmp_path / "images" / "qemu" / "elsewhere" / "other.qcow2"
+    _touch_qcow2(other)
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    monkeypatch.setattr(svc, "_qcow2_backing_file", lambda _p: str(other))
+    _fake_qemu_img(monkeypatch)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"FOREIGN-CONFIG")
+
+    with pytest.raises(NodeRuntimeError, match="not a disk of the image"):
+        svc._ensure_qemu_overlays(work, {"image": "router", "extras": {}}, disks, isos)
+
+    assert sorted(path.name for path in work.iterdir()) == ["virtioa.qcow2"]
+    assert (work / "virtioa.qcow2").read_bytes() == b"FOREIGN-CONFIG"
+
+
+def test_a_single_overlay_with_an_unreadable_backing_file_stops_the_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, disks, isos = _image_with_two_disks(tmp_path)
     monkeypatch.setattr(svc, "_resolve_binary", lambda _b: None)
-    monkeypatch.setattr(svc, "_qcow2_backing_file", lambda _p: None)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"UNVERIFIED-CONFIG")
 
-    work_blocked = tmp_path / "tmp" / "lab-noimg-blocked" / "1"
-    work_blocked.mkdir(parents=True)
-    (work_blocked / "virtioa.qcow2").write_bytes(b"KEEP-ME")
-    (work_blocked / "EXTRA.QCOW2").write_bytes(b"OTHER")
-    svc._ensure_qemu_overlays(work_blocked, {"extras": {}}, disks, isos)
-    assert (work_blocked / "virtioa.qcow2").exists()
+    with pytest.raises(NodeRuntimeError, match="could not read"):
+        svc._ensure_qemu_overlays(work, {"image": "router", "extras": {}}, disks, isos)
 
-    work_ok = tmp_path / "tmp" / "lab-noimg-ok" / "1"
-    work_ok.mkdir(parents=True)
-    (work_ok / "virtioa.qcow2").write_bytes(b"MIGRATE-NOIMG")
-    svc._ensure_qemu_overlays(work_ok, {"extras": {}}, disks, isos)
-    assert (work_ok / "hda.qcow2").read_bytes() == b"MIGRATE-NOIMG"
-    assert not (work_ok / "virtioa.qcow2").exists()
+    assert (work / "virtioa.qcow2").read_bytes() == b"UNVERIFIED-CONFIG"
+
+
+def test_a_node_that_already_ran_with_several_disks_keeps_its_overlays(tmp_path: Path) -> None:
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"LEFT-OVER")
+    (work / "hda.qcow2").write_bytes(b"CONFIG-A")
+    (work / "hdb.qcow2").write_bytes(b"CONFIG-B")
+
+    result = svc._ensure_qemu_overlays(work, {"image": "router", "extras": {}}, disks, isos)
+
+    assert [(path.name, path.read_bytes()) for _, path in result] == [
+        ("hda.qcow2", b"CONFIG-A"),
+        ("hdb.qcow2", b"CONFIG-B"),
+    ]
+    assert (work / "virtioa.qcow2").read_bytes() == b"LEFT-OVER"
 
 
 def test_effective_boot_order_precedence_and_last_wins() -> None:
@@ -678,3 +717,65 @@ def test_mixed_bus_bootindex_prefers_lowest_slot_a_over_higher_slot_earlier_bus(
     )
     assert "ide-hd,bus=ide.0,unit=0,drive=drive-sata-0,id=sata-0,bootindex=1" in q35_joined
     assert "id=virtiob,bootindex=" not in q35_joined
+
+
+def _preview_tokens(svc: NodeRuntimeService, node: dict, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    _stub_host_net_for_qemu_start(monkeypatch)
+    monkeypatch.setattr(svc, "_qemu_host_mtu", lambda nic_model, bridge: None)
+    lab_data = {"id": "lab-preview", "nodes": {"1": {**node, "id": 1, "type": "qemu"}}, "networks": {}, "links": []}
+    with patch("app.services.node_runtime_service.get_settings", return_value=svc.settings), patch(
+        "app.services.node_runtime_service.qemu_versions.default_version", return_value="11.1.3"
+    ), patch("app.services.node_runtime_service.qemu_versions._cached_binary_version", return_value="11.1.3"):
+        preview = svc.qemu_command_preview(lab_data, 1)
+    return [entry["token"] for entry in preview["tokens"]]
+
+
+@pytest.mark.parametrize("machine", ["pc", "q35"])
+def test_a_single_disk_node_keeps_its_drive_and_boot_order_argv(
+    tmp_path: Path, machine: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "plain"
+    _touch_qcow2(img_dir / "virtioa.qcow2")
+    (img_dir / "install.iso").write_bytes(b"ISO")
+    node = {
+        "name": "R1", "image": "plain", "console": "telnet", "ethernet": 3,
+        "firstmac": "00:50:00:00:00:00", "machine_override": machine,
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    drive = tokens.index("-drive")
+    assert tokens[drive : drive + 2] == [
+        "-drive", "file=<work-dir>/virtioa.qcow2,if=virtio,cache=writeback,format=qcow2",
+    ]
+    # QEMU creates the device of a -drive if=virtio after every -device, so the drive stays ahead of the NICs.
+    assert drive < tokens.index("-netdev")
+    assert tokens.count("-drive") == 1
+    assert not any("virtio-blk-pci" in token or "bootindex" in token for token in tokens)
+    assert tokens[tokens.index("-cdrom") + 1] == str(img_dir / "install.iso")
+    assert tokens[tokens.index("-boot") + 1] == "order=cd"
+
+
+def test_multi_disk_storage_follows_the_nics_and_bootindex_replaces_the_boot_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "pair"
+    _touch_qcow2(img_dir / "virtioa.qcow2")
+    _touch_qcow2(img_dir / "satab.qcow2")
+    (img_dir / "install.iso").write_bytes(b"ISO")
+    node = {
+        "name": "R1", "image": "pair", "console": "telnet", "ethernet": 3,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "pc",
+        "extras": {"qemu_options": "-boot order=dc -no-reboot"},
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    last_nic = max(index for index, token in enumerate(tokens) if token.startswith("e1000,netdev=net"))
+    assert tokens.index("-drive") > last_nic
+    assert "virtio-blk-pci,drive=drive-virtio-0,id=virtioa,bootindex=2" in tokens
+    assert "ide-cd,bus=ide.1,unit=0,drive=drive-cd-0,id=cd-0,bootindex=1" in tokens
+    assert "-boot" not in tokens
+    assert "-no-reboot" in tokens
