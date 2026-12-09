@@ -34,7 +34,7 @@ from app.services.ws_hub import ws_hub
 
 pytestmark = pytest.mark.asyncio
 
-LAB = "team/exercise.json"
+LAB = "Shared/team/exercise.json"
 EDIT = f"/api/labs/{LAB}/edits"
 LAB_ID = "edit-lab-1"
 NODE = {
@@ -136,7 +136,7 @@ def lab_root(tmp_path, monkeypatch):
         path = tmp_path / field.lower()
         path.mkdir()
         monkeypatch.setattr(settings, field, path)
-    (settings.LABS_DIR / "team").mkdir()
+    (settings.LABS_DIR / "Shared/team").mkdir(parents=True)
     template_dir = settings.TEMPLATES_DIR / "qemu"
     template_dir.mkdir()
     (template_dir / "router.yml").write_text(
@@ -279,7 +279,7 @@ async def test_validate_drafts_against_one_snapshot_and_writes_nothing(client, l
     assert data["diff"]["added"] == {"nodes": [3], "networks": [], "links": ["lnk_003"]}
     assert data["diff"]["renamed"] == [] and data["diff"]["viewport"] is None
     assert path.read_bytes() == before and trail.audit == [] and trail.published == []
-    assert recomputed == [] and not list((lab_root / "team").glob("*.tmp"))
+    assert recomputed == [] and not list((lab_root / "Shared/team").glob("*.tmp"))
 
     # Apply then lands exactly what validate reported.
     applied = await client.post(EDIT, params={"mode": "apply"}, json=body)
@@ -723,8 +723,8 @@ async def test_a_key_is_scoped_to_its_batch_account_and_lab(client, lab_root, mo
     # ... and on a lab the first batch did not land in, even with the same revision.
     doc = _document(lab_id="edit-lab-2", revision=7)
     doc["meta"]["edit_receipts"] = json.loads(committed)["meta"]["edit_receipts"]
-    (lab_root / "team" / "copy.json").write_text(json.dumps(doc))
-    copied = await client.post("/api/labs/team/copy.json/edits", params={"mode": "apply"}, headers=headers, json=body)
+    (lab_root / "Shared/team" / "copy.json").write_text(json.dumps(doc))
+    copied = await client.post("/api/labs/Shared/team/copy.json/edits", params={"mode": "apply"}, headers=headers, json=body)
     assert copied.status_code == 409 and copied.json()["reason"] == "idempotency_conflict", copied.text
     assert (lab_root / LAB).read_bytes() == committed
 
@@ -797,13 +797,18 @@ async def test_unauthenticated_apply_writes_nothing(client, lab_root, monkeypatc
 
 
 @pytest.mark.parametrize("target", ["team/exercise.json", "team/%2E%2E/other/exercise.json", "exercise.json"])
-async def test_a_lab_outside_the_folder_is_denied(client, lab_root, trail, monkeypatch, target):
+async def test_private_and_invalid_lab_paths_are_denied(client, lab_root, trail, monkeypatch, target):
     # The dots are percent-encoded so the client does not normalise them away:
     # the server itself refuses a traversal segment.
     write_lab(lab_root)
     before = (lab_root / LAB).read_bytes()
     outsider = SimpleNamespace(username="carol", role="user", folder="/other", html5=True, cpu=-1, ram=-1)
     signed_in(monkeypatch, outsider)
+
+    async def registration(_service, path):
+        return SimpleNamespace(owner="alice") if path == "team/exercise.json" else None
+
+    monkeypatch.setattr(LabService, "get_lab_by_filename", registration)
     response = await client.post(f"/api/labs/{target}/edits", params={"mode": "apply"}, json=batch(
         rename=[{"node_id": 1, "name": "X"}],
     ))
@@ -815,8 +820,8 @@ async def test_a_lab_outside_the_folder_is_denied(client, lab_root, trail, monke
 async def test_a_noncanonical_path_is_denied_before_the_lab_is_read(client, lab_root, trail, mode):
     write_lab(lab_root)
     before = (lab_root / LAB).read_bytes()
-    (lab_root / "team" / "alias").symlink_to(lab_root / "team", target_is_directory=True)
-    response = await client.post("/api/labs/team/alias/exercise.json/edits", params={"mode": mode}, json=batch(
+    (lab_root / "Shared/team" / "alias").symlink_to(lab_root / "Shared/team", target_is_directory=True)
+    response = await client.post("/api/labs/Shared/team/alias/exercise.json/edits", params={"mode": mode}, json=batch(
         rename=[{"node_id": 1, "name": "X"}],
     ))
     assert response.status_code == 403, response.text
@@ -1160,7 +1165,7 @@ async def test_a_network_another_lab_joins_is_not_removed(client, lab_root, trai
     write_lab(lab_root, links=[])
     member = _document(lab_id="other-lab", nodes={}, links=[])
     member["networks"]["1"]["config"] = {"shared_network_id": f"{SHARED_NETWORK_PREFIX}{LAB_ID}:1"}
-    (lab_root / "team" / "member.json").write_text(json.dumps(member))
+    (lab_root / "Shared/team" / "member.json").write_text(json.dumps(member))
     await refused(client, lab_root, trail, removal(networks=[{"network_id": 1, "name": "LAN"}]), 409, "removal_unsupported")
 
 

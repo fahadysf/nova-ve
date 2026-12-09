@@ -258,7 +258,7 @@ async def make_env(cmd_env, monkeypatch):
 
 
 def lease_events(after=0):
-    events, _ = ws_hub.replay_since(EVENT_KEY, after)
+    events, _ = ws_hub.replay_since(EVENT_KEY, after, identity=LAB_ID)
     return [event.payload for event in events if event.type == cs.CONSOLE_LEASE_EVENT]
 
 
@@ -1180,7 +1180,7 @@ async def test_a_shared_run_while_recording_reads_back_redacted_through_read_rec
 
     monkeypatch.setattr(mcp_tools, "_rest", rest)
     monkeypatch.setattr(mcp_tools, "_filename", lambda principal, lab: EVENT_KEY)
-    read = await mcp_tools._read_recording(None, None, None, SimpleNamespace(
+    read = await mcp_tools._read_recording(None, SimpleNamespace(user=ADMIN), None, SimpleNamespace(
         lab=EVENT_KEY, recording_id=f"{NODE_ID}--{log.with_suffix('.cast').name}", offset=0, limit=20000,
     ))
 

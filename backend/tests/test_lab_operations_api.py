@@ -29,6 +29,7 @@ from tests.test_resource_quota import _Db, _user as _quota_user, quota_env  # no
 pytestmark = pytest.mark.asyncio
 
 LAB = "team/exercise.json"
+LAB_UUID = "71b9d980-dbe3-428d-8216-e7dc7c61b266"
 BASE = f"/api/labs/{LAB}"
 STARTED = {"code": 200, "status": "success", "message": "Node started (80049)."}
 STOPPED = {"code": 200, "status": "success", "message": "Node stopped (80050)."}
@@ -94,7 +95,7 @@ def env(tmp_path, monkeypatch):
         "app.services.template_service.get_settings", "app.routers.labs.get_settings",
     ):
         monkeypatch.setattr(target, lambda: settings)
-    _write_lab(labs_dir, LAB, "ops-lab", {1: _node(1), 2: _node(2), 3: _node(3)})
+    _write_lab(labs_dir, LAB, LAB_UUID, {1: _node(1), 2: _node(2), 3: _node(3)})
     _write_lab(labs_dir, "empty.json", "empty-lab", {})
 
     registry = _Registry()
@@ -118,7 +119,7 @@ def env(tmp_path, monkeypatch):
             raise sandbox.outcomes[node_id]
         if node_id in sandbox.failures:
             return {"code": 400, "status": "fail", "message": sandbox.failures[node_id]}
-        registry.running.discard(("ops-lab", node_id))
+        registry.running.discard((LAB_UUID, node_id))
         return STOPPED
 
     monkeypatch.setattr(labs, "start_node", start_node)
@@ -179,7 +180,7 @@ def test_either_module_can_be_imported_first(first):
 @pytest.mark.parametrize("action", ["start", "stop"])
 async def test_single_node_alias_calls_the_existing_handler(client, env, action):
     if action == "stop":  # stopping a stopped node is a no-op; give it something to stop
-        env.registry.running.add(("ops-lab", 2))
+        env.registry.running.add((LAB_UUID, 2))
 
     response = await client.post(f"{BASE}/nodes/2/{action}")
 
@@ -202,7 +203,7 @@ async def test_single_node_alias_calls_the_existing_handler(client, env, action)
 
 
 async def test_starting_a_running_node_reports_unchanged(client, env):
-    env.registry.running.add(("ops-lab", 1))
+    env.registry.running.add((LAB_UUID, 1))
 
     response = await client.post(f"{BASE}/nodes/1/start")
 

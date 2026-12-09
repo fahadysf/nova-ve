@@ -30,7 +30,7 @@ from app.openapi import COMMON_RESPONSES
 from app.config import get_settings
 from app.database import get_db
 from app.dependencies import get_current_user
-from app.routers.labs import LAB_ACCESS, _read_lab_data, _recording_lab_file, _scoped_lab_path
+from app.routers.labs import LAB_ACCESS, _read_lab_data, _recording_lab_file, _existing_lab_path
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services.console_recording import (
@@ -58,7 +58,7 @@ class RecordingControl(BaseModel):
 
 
 def _recording_lab(current_user: UserRead, lab_path: str) -> tuple[str, Path, dict]:
-    scoped = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+    scoped = _existing_lab_path(lab_path)
     lab_file = _recording_lab_file(scoped)
     return scoped, lab_file, _read_lab_data(scoped)
 
@@ -420,7 +420,7 @@ async def node_recording_control(
 ):
     """On-demand record button (#291): start/stop a recording cycle."""
     try:
-        scoped = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped = _existing_lab_path(lab_path)
         async with lab_membership_lock(scoped):
             session = _session_for(current_user, lab_path, node_id, body.console)
             if session is None:

@@ -230,7 +230,8 @@ def test_a_blocked_subscriber_cannot_hold_a_host_lock(cluster_env, monkeypatch):
     unblock = asyncio.Event()
     sent, blocking = [], []
 
-    async def blocked_publish(_path, _event, payload):
+    async def blocked_publish(_path, _event, payload, *, identity):
+        assert identity == LAB_ID
         sent.append(payload)
         if blocking:
             await unblock.wait()
@@ -292,7 +293,8 @@ def test_a_failed_flush_does_not_lose_the_host_loss_event(cluster_env, monkeypat
     """The placement is already unknown in memory, so nothing would announce it again."""
     sent = []
 
-    async def publish(_path, _event, payload):
+    async def publish(_path, _event, payload, *, identity):
+        assert identity == LAB_ID
         sent.append(payload)
 
     monkeypatch.setattr(service_module.ws_hub, "publish", publish)

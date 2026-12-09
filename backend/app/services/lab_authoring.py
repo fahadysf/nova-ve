@@ -34,11 +34,9 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import get_settings
 from app.schemas.lab import LabMetaUpdate
 from app.services.host_net import HostNetError
 from app.services.lab_build_store import persist_lab_build
-from app.services.lab_lock import lab_lock
 from app.services.lab_paths import iter_lab_json_files, lab_identity, read_canonical_lab
 from app.services.lab_service import (
     LEGACY_SCHEMA_ERROR,
@@ -333,21 +331,14 @@ def build_clone(
 
 def _assemble(
     request: CloneRequest, source_path: str, user: Any, allow_external: bool,
+    authorized_lab_id: str | None,
 ) -> tuple[dict, dict]:
-    """Snapshot the source under its lock and build the copy.
-
-    The caller already holds the folder namespace lock for the destination, so
-    only the source's file lock is added here. A writer that holds it and wants
-    the destination makes one of the two time out; neither waits forever.
-    """
-    try:
-        with lab_lock(source_path, get_settings().LABS_DIR, namespace=False, create_parent=False):
-            _validate_lab_membership_path(source_path)
-            source = read_source(source_path)
-    except FileNotFoundError as exc:
-        raise AuthoringError(404, "lab_not_found", "Lab does not exist (60038).") from exc
+    """Build a copy while the caller holds the source and destination locks."""
+    source = read_source(source_path)
 
     source_id = str(source.get("id") or "").strip()
+    if authorized_lab_id is not None and source_id != authorized_lab_id:
+        raise AuthoringError(403, "access_denied", "Access denied.")
     revision = lab_revision(source)
     if request.expected_lab_id is not None and request.expected_lab_id != source_id:
         raise AuthoringError(409, "lab_identity_changed", "A different lab now occupies the source path.")
@@ -383,8 +374,9 @@ async def clone_lab(
 ) -> tuple[dict, bool]:
     """Publish a copy of ``source_path`` at ``destination_path``; ``(result, replayed)``.
 
-    The caller has authorised ``user`` (and any credential) for both canonical
-    paths. A replay is answered without reading the source again.
+    The caller has authorized the destination and any credential's path grant.
+    The source's owner is checked before reading it. A bound replay returns
+    the saved response without reading the source again.
     """
     if source_path == destination_path:
         raise AuthoringError(422, "invalid_path", "The destination must differ from the source.")
@@ -397,11 +389,28 @@ async def clone_lab(
         "name": request.name, "expected_revision": request.expected_revision,
         "expected_lab_id": request.expected_lab_id,
     }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    authorized_lab_id: str | None = None
+
+    async def authorize_source() -> None:
+        from app.routers import labs
+
+        nonlocal authorized_lab_id
+        try:
+            _, authorized_lab_id = await labs._authorize_lab(user, source_path, db)
+        except labs.LabAccessDenied as exc:
+            raise AuthoringError(403, "access_denied", "Access denied.") from exc
+        if not authorized_lab_id and not labs.can_access_lab(user, source_path, None):
+            raise AuthoringError(403, "access_denied", "Access denied.")
+
+    def assemble() -> tuple[dict, dict]:
+        return _assemble(request, source_path, user, allow_external, authorized_lab_id)
+
     try:
         return await persist_lab_build(
             db, owner=user.username, filename=destination_path, request_digest=digest,
             idempotency_key=idempotency_key,
-            assemble=partial(_assemble, request, source_path, user, allow_external), preflight=preflight,
+            assemble=assemble, preflight=preflight,
+            authorize_source=authorize_source, source_filename=source_path,
         )
     except (FileExistsError, NotADirectoryError, IsADirectoryError) as exc:
         raise AuthoringError(

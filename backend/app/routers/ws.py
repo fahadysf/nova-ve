@@ -6,12 +6,14 @@ import asyncio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.database import get_db
-from app.routers.labs import _scoped_lab_path
+from app.routers.labs import LabAccessDenied, _authorize_lab, _existing_lab_path
+from app.schemas.user import UserRead
+from app.services.auth_service import AuthService
 from app.services.auth_throttle import AuthThrottled, auth_throttle
-from app.services.ws_hub import ws_hub
 from app.services.lab_paths import lab_identity, read_canonical_lab
-from app.services.lab_service import LabService, _labs_dir, _normalize_relative_lab_path
+from app.services.lab_service import LabService, _labs_dir
 from app.services.node_runtime_service import NodeRuntimeService
+from app.services.ws_hub import ws_hub
 
 # WebSocket routes don't carry HTTP response codes the way REST routes do
 # (the WebSocket protocol uses close codes, not response codes), so the
@@ -34,18 +36,33 @@ async def _lookup_event_principal(token_id):
 
 
 def _event_access(principal, lab):
-    if principal is None or "labs:read" not in principal.scopes or not principal.permits_lab(lab):
-        return False
-    try:
-        return _normalize_relative_lab_path(
-            _scoped_lab_path(principal.user, lab, treat_as_absolute=True)
-        ) == lab
-    except (PermissionError, ValueError):
-        return False
+    return principal is not None and "labs:read" in principal.scopes and principal.permits_lab(lab)
 
 
-class _TokenSubscriber:
-    """Expose event cursors to automation without streaming console/config data."""
+async def _session_event_user(socket):
+    session = socket.cookies.get("nova_session")
+    username = socket.cookies.get("nova_user")
+    if session and username:
+        async for db in get_db():
+            user = await AuthService(db).validate_session(session, username)
+            return UserRead.model_validate(user) if user else None
+    return None
+
+
+async def _event_lab(user, lab):
+    async for db in get_db():
+        path, expected_id = await _authorize_lab(user, lab, db)
+        root = _labs_dir()
+        data = await asyncio.to_thread(read_canonical_lab, root, root / path)
+        identity = lab_identity(data)
+        if not identity or (expected_id is not None and identity != expected_id):
+            raise LabAccessDenied("Access denied.")
+        return path, identity
+    raise LabAccessDenied("Access denied.")
+
+
+class _Subscriber:
+    """Recheck access and lab identity before emitting queued events."""
 
     def __init__(self, socket, token_id, lab, identity):
         self.socket = socket
@@ -56,16 +73,21 @@ class _TokenSubscriber:
         self.lock = asyncio.Lock()
         self.pending = asyncio.Queue(maxsize=200)
         self.overflow = asyncio.Event()
+        self.snapshot_seq = -1
 
     async def check(self):
         if self.closed.is_set():
             return False
         try:
-            allowed = _event_access(await _lookup_event_principal(self.token_id), self.lab)
-            if allowed:
-                root = _labs_dir()
-                data = await asyncio.to_thread(read_canonical_lab, root, root / self.lab)
-                allowed = lab_identity(data) == self.identity
+            if self.token_id is None:
+                user = await _session_event_user(self.socket)
+            else:
+                principal = await _lookup_event_principal(self.token_id)
+                user = principal.user if _event_access(principal, self.lab) else None
+            allowed = False
+            if user is not None:
+                _, identity = await _event_lab(user, self.lab)
+                allowed = identity == self.identity
         except Exception:
             allowed = False
         if not allowed and not self.closed.is_set():
@@ -74,23 +96,53 @@ class _TokenSubscriber:
         return allowed
 
     async def send_json(self, event):
-        # The hub publishes on mutation paths. A slow automation client may
+        # The hub publishes on mutation paths. A slow client may
         # reconnect and replay, but must never stall an authored lab save.
         try:
             self.pending.put_nowait(event)
         except asyncio.QueueFull:
             self.overflow.set()
 
+    async def send_lab_event(self, event):
+        if event.identity is None:
+            await self.send_json({"type": "snapshot_required", "seq": event.seq})
+        else:
+            await self.send_json({
+                "seq": event.seq, "type": event.type, "rev": event.rev, "payload": event.payload,
+            })
+
     async def write_event(self, event):
         async with self.lock:
+            if type(event.get("seq")) is int and event["seq"] <= self.snapshot_seq:
+                return
             if not await self.check():
                 raise WebSocketDisconnect(code=1008)
-            cursor = {key: event[key] for key in ("type", "seq") if key in event}
-            revision = (event.get("payload") or {}).get("revision")
-            if type(revision) is int and revision >= 0:
-                cursor["revision"] = revision
             async with asyncio.timeout(5):
-                await self.socket.send_json(cursor)
+                if self.token_id is None and event["type"] == "snapshot_required":
+                    head = ws_hub.head_seq(self.lab)
+                    try:
+                        data = await asyncio.to_thread(LabService.read_lab_json_static, self.lab)
+                    except (OSError, ValueError):
+                        data = None
+                    if lab_identity(data) != self.identity:
+                        await self.socket.close(code=1008)
+                        raise WebSocketDisconnect(code=1008)
+                    await self.socket.send_json({"type": "force_resnapshot"})
+                    self.snapshot_seq = head
+                    event = {
+                        "seq": head, "type": "lab_topology", "rev": self.identity,
+                        "generation": NodeRuntimeService.get_discovery_generation(self.identity),
+                        "payload": data,
+                    }
+                elif self.token_id is not None:
+                    if event["type"] == "snapshot_required":
+                        await self.socket.send_json({"type": "force_resnapshot"})
+                    cursor = {key: event[key] for key in ("type", "seq") if key in event}
+                    revision = (event.get("payload") or {}).get("revision")
+                    if type(revision) is int and revision >= 0:
+                        cursor["revision"] = revision
+                    event = cursor
+                await self.socket.send_json(event)
 
     async def wait(self):
         async def read():
@@ -137,17 +189,7 @@ async def lab_ws(websocket: WebSocket, lab: str, last_seq: int = 0):
                 if principal is not None:
                     user = principal.user
         else:
-            async for db in get_db():
-                from app.services.auth_service import AuthService
-                session_cookie = websocket.cookies.get("nova_session")
-                user_cookie = websocket.cookies.get("nova_user")
-                if session_cookie and user_cookie:
-                    auth_service = AuthService(db)
-                    db_user = await auth_service.validate_session(session_cookie, user_cookie)
-                    if db_user:
-                        from app.schemas.user import UserRead
-                        user = UserRead.model_validate(db_user)
-                break
+            user = await _session_event_user(websocket)
     except AuthThrottled:
         # "Try again later": the credential was not checked.
         await websocket.close(code=1013)
@@ -164,55 +206,25 @@ async def lab_ws(websocket: WebSocket, lab: str, last_seq: int = 0):
     # #330: subscribe, replay and resnapshot under the same normalized key
     # publishers use, not the raw route value.
     try:
-        # ``{lab:path}`` also matches an empty path. A folder-scoped user
-        # would otherwise be subscribed to their folder itself.
-        if not lab.strip().replace("\\", "/").strip("/"):
-            raise ValueError("empty lab path")
-        scoped = _scoped_lab_path(user, lab, treat_as_absolute=True)
-        lab = _normalize_relative_lab_path(scoped)
-        if token is not None and not _event_access(principal, lab):
-            raise PermissionError("Lab event access denied")
-        if not await asyncio.to_thread(LabService.file_exists, lab):
-            raise FileNotFoundError(lab)
-        labs_dir = _labs_dir()
-        identity = lab_identity(await asyncio.to_thread(read_canonical_lab, labs_dir, labs_dir / lab))
-        if token is not None and identity is None:
-            raise FileNotFoundError(lab)
-    except (OSError, ValueError):
+        if token is not None:
+            lab = await asyncio.to_thread(_existing_lab_path, lab)
+            if not _event_access(principal, lab):
+                raise LabAccessDenied("Access denied.")
+        lab, identity = await _event_lab(user, lab)
+    except (LabAccessDenied, OSError, ValueError):
         await websocket.close(code=1008)
         return
 
-    subscriber = _TokenSubscriber(websocket, principal.id, lab, identity) if principal is not None else websocket
+    subscriber = _Subscriber(websocket, principal.id if principal is not None else None, lab, identity)
     await websocket.accept()
-    send_event = subscriber.write_event if token is not None else websocket.send_json
+    send_event = subscriber.write_event
     try:
         await send_event({"type": "hello", "seq": ws_hub.head_seq(lab)})
         while True:
             head = ws_hub.head_seq(lab)
-            events, needs_resnap = ws_hub.replay_since(lab, last_seq, identity=identity)
+            events, needs_resnap = ws_hub.replay_since(lab, last_seq, identity=identity, require_identity=True)
             if needs_resnap:
-                await send_event({"type": "force_resnapshot"})
-                if token is not None:
-                    await send_event({"type": "snapshot_required", "seq": head})
-                    if await ws_hub.subscribe(lab, subscriber, after_seq=head, identity=identity):
-                        break
-                    last_seq = head
-                    continue
-                try:
-                    data = await asyncio.to_thread(LabService.read_lab_json_static, lab)
-                except (OSError, ValueError):
-                    await websocket.close(code=1008)
-                    return
-                if lab_identity(data) != identity:
-                    await websocket.close(code=1008)
-                    return
-                await websocket.send_json({
-                    "seq": head,
-                    "type": "lab_topology",
-                    "rev": str(data.get("id", "")),
-                    "generation": NodeRuntimeService.get_discovery_generation(str(data.get("id", ""))),
-                    "payload": data,
-                })
+                await send_event({"type": "snapshot_required", "seq": head})
             else:
                 for ev in events:
                     await send_event(
@@ -225,11 +237,7 @@ async def lab_ws(websocket: WebSocket, lab: str, last_seq: int = 0):
                 break
             last_seq = head
 
-        if token is not None:
-            await subscriber.wait()
-        else:
-            while True:
-                await websocket.receive_text()
+        await subscriber.wait()
     except (WebSocketDisconnect, TimeoutError):
         pass
     finally:

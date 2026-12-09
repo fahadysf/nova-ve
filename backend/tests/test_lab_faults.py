@@ -30,7 +30,9 @@ from app.services import lab_console_commands as lcc
 from app.services.lab_service import LabService
 from tests.api_token_fakes import account
 from tests.test_console_snapshot import SnapEngine
-from tests.test_lab_assistant import BASE, EXISTING_FILE, EXISTING_ID, OTHER_ID, layout_lab, write_lab
+from tests.test_lab_assistant import (
+    BASE, EXISTING_FILE, EXISTING_ID, OTHER_ID, layout_lab, replace_assistant_lab_registration, transfer_assistant_lab, write_lab,
+)
 from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     ALICE,
     ROOT,
@@ -148,18 +150,18 @@ def stored_records():
     return lab_faults._load(lab_faults.faults_path(lab_file()))
 
 
-async def listed(client):
-    response = await client.get(FAULTS)
+async def listed(client, *, route=FAULTS):
+    response = await client.get(route)
     assert response.status_code == 200, response.text
     return response.json()["data"]["faults"]
 
 
-async def reveal(client, fault_id, body=None):
-    return await client.post(f"{FAULTS}/{fault_id}/reveal", json={"confirm": True} if body is None else body)
+async def reveal(client, fault_id, body=None, *, route=FAULTS):
+    return await client.post(f"{route}/{fault_id}/reveal", json={"confirm": True} if body is None else body)
 
 
-async def restore(client, fault_id):
-    return await client.post(f"{FAULTS}/{fault_id}/restore")
+async def restore(client, fault_id, *, route=FAULTS):
+    return await client.post(f"{route}/{fault_id}/restore")
 
 
 def owned_by(monkeypatch, owner):
@@ -534,7 +536,7 @@ async def test_a_failed_restore_keeps_the_fault_open(client, faults):
 
 
 @pytest.mark.parametrize("change", ["node_removed", "node_replaced", "lab_replaced"])
-async def test_a_fault_whose_node_or_lab_changed_is_gone(client, faults, labs, change, audit_events):
+async def test_a_fault_whose_node_or_lab_changed_is_gone(client, faults, labs, change, audit_events, engine):
     service = faults
     _plan, record = await injected(client, service)
     lab = json.loads((labs / LAB).read_text())
@@ -544,6 +546,7 @@ async def test_a_fault_whose_node_or_lab_changed_is_gone(client, faults, labs, c
         lab["nodes"]["1"]["extras"]["uuid"] = "u-new"
     else:
         lab["id"] = OTHER_ID
+        replace_assistant_lab_registration(engine)
     write_lab(labs, LAB, lab)
 
     response = await restore(client, record["fault_id"])
@@ -560,11 +563,10 @@ async def test_a_fault_whose_node_or_lab_changed_is_gone(client, faults, labs, c
     assert audit.outcome == "failed" and audit.detail["reason"] == "fault_gone"
 
 
-async def test_the_owner_of_a_new_lab_at_the_path_never_sees_the_old_labs_faults(client, faults, labs, who,
-                                                                                   monkeypatch):
+async def test_the_owner_of_a_new_lab_at_the_path_never_sees_the_old_labs_faults(client, faults, labs, who, engine):
     service = faults
     _plan, record = await injected(client, service)
-    owned_by(monkeypatch, "bob")
+    transfer_assistant_lab(engine)
     who["user"] = BOB
     # bob owns the lab: he sees and may reveal its fault.
     assert [fault["fault_id"] for fault in await listed(client)] == [record["fault_id"]]
@@ -573,16 +575,17 @@ async def test_the_owner_of_a_new_lab_at_the_path_never_sees_the_old_labs_faults
     lab = json.loads((labs / LAB).read_text())
     lab["id"] = OTHER_ID
     write_lab(labs, LAB, lab)
+    replace_assistant_lab_registration(engine)
 
     assert await listed(client) == []
     assert (await reveal(client, record["fault_id"])).status_code == 404
     assert (await restore(client, record["fault_id"])).status_code == 404
     assert stored_records()[0]["revealed_at"] is None
-    # Its creator and administrators still see it, as gone.
+    # The old fault's creator cannot open the replacement private lab. Administrators still see it as gone.
     who["user"] = ALICE
-    assert [(fault["fault_id"], fault["state"]) for fault in await listed(client)] == [(record["fault_id"], "gone")]
+    assert (await client.get(FAULTS)).status_code == 403
     who["user"] = ROOT
-    assert len(await listed(client)) == 1
+    assert [(fault["fault_id"], fault["state"]) for fault in await listed(client)] == [(record["fault_id"], "gone")]
 
 
 async def test_a_restore_plan_goes_stale_once_the_fault_is_restored_elsewhere(client, faults):
@@ -624,33 +627,46 @@ async def test_reveal_needs_confirmation_and_returns_the_lines(client, faults, a
     assert audit.detail == {"fault_id": fault_id, "lab_id": EXISTING_ID, "node_id": 1, "lines": 3}
 
 
-async def test_another_user_cannot_see_reveal_restore_or_check_a_fault(client, faults, who, monkeypatch):
+async def test_another_user_cannot_see_reveal_restore_or_check_a_fault(client, faults, who, labs, monkeypatch):
     service = faults
     _plan, record = await injected(client, service)
     fault_id = record["fault_id"]
 
     who["user"] = BOB
-    assert await listed(client) == []
-    assert (await reveal(client, fault_id)).status_code == 404
-    response = await restore(client, fault_id)
+    assert (await client.get(FAULTS)).status_code == 403
+
+    # Publishing the lab lets Bob see its tasks, but practice faults retain their own visibility rules.
+    source = labs / LAB
+    shared = labs / "Shared" / source.name
+    shared.parent.mkdir()
+    source.rename(shared)
+    sidecar = source.parent / ".recordings" / source.name
+    shared_sidecar = shared.parent / ".recordings" / source.name
+    shared_sidecar.parent.mkdir()
+    sidecar.rename(shared_sidecar)
+    shared_faults = f"/api/labs/Shared/{shared.name}/faults"
+    shared_tasks = f"/api/labs/Shared/{shared.name}/tasks"
+
+    assert await listed(client, route=shared_faults) == []
+    assert (await reveal(client, fault_id, route=shared_faults)).status_code == 404
+    response = await restore(client, fault_id, route=shared_faults)
     assert response.status_code == 404 and response.json()["reason"] == "not_found"
-    tasks = (await client.get(TASKS)).json()["data"]["tasks"]
-    assert tasks == []
-    check = await client.post(f"{TASKS}/fault:{fault_id}/steps/1/check")
+    assert (await client.get(shared_tasks)).json()["data"]["tasks"] == []
+    check = await client.post(f"{shared_tasks}/fault:{fault_id}/steps/1/check")
     assert check.status_code == 404 and check.json()["reason"] == "no_such_step"
     assert service.checker.calls == []
-    assert stored_records()[0]["revealed_at"] is None
+    assert lab_faults._load(lab_faults.faults_path(shared))[0]["revealed_at"] is None
 
     # The lab's owner (from the database) may.
     owned_by(monkeypatch, "bob")
-    assert [fault["fault_id"] for fault in await listed(client)] == [fault_id]
-    assert (await reveal(client, fault_id)).status_code == 200
+    assert [fault["fault_id"] for fault in await listed(client, route=shared_faults)] == [fault_id]
+    assert (await reveal(client, fault_id, route=shared_faults)).status_code == 200
 
     # So may an administrator, of a lab they do not own.
     owned_by(monkeypatch, "carol")
     who["user"] = ROOT
-    assert [fault["fault_id"] for fault in await listed(client)] == [fault_id]
-    assert (await restore(client, fault_id)).status_code == 201
+    assert [fault["fault_id"] for fault in await listed(client, route=shared_faults)] == [fault_id]
+    assert (await restore(client, fault_id, route=shared_faults)).status_code == 201
 
 
 async def test_fault_routes_are_for_a_signed_in_person_only():

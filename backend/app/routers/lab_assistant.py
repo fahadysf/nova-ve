@@ -227,7 +227,7 @@ async def get_conversation(
 ):
     """Messages so far, the plan awaiting review and whether a turn is still running."""
     try:
-        data = lab_assistant.conversation(current_user, conversation_id)
+        data = await lab_assistant.conversation(current_user, conversation_id)
     except AssistantRefusal as exc:
         return _refusal(exc)
     return _ok(200, data, "Conversation loaded.")

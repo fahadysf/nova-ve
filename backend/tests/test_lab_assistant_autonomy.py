@@ -20,7 +20,10 @@ from app.services import lab_assistant_agent as agent
 from app.services import lab_assistant_autonomy as autonomy
 from app.services import lab_assistant_model as model
 from tests.api_token_fakes import touch
-from tests.test_lab_assistant import BASE, FakeModel, event, layout_lab, two_router_design, write_lab
+from tests.test_lab_assistant import (
+    BASE, OTHER_ID, FakeModel, event, layout_lab, register_assistant_lab, replace_assistant_lab_registration,
+    transfer_assistant_lab, two_router_design, write_lab,
+)
 from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     ALICE,
     call,
@@ -340,13 +343,13 @@ async def test_one_live_grant_per_user_and_it_is_never_extended(client, auto):
     assert (await client.get(f"{BASE}/autonomy/{grant['id']}")).json()["data"]["state"] == "stopped"
 
 
-async def test_grant_route_refusals(client, auto, labs, monkeypatch, who):
+async def test_grant_route_refusals(client, auto, engine, labs, monkeypatch, who):
     monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_AUTONOMOUS_ROLES", ["admin"])
     refused = await opt_in(client)
     assert (refused.status_code, refused.json()["reason"]) == (403, "mode_not_allowed")
     monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_AUTONOMOUS_ROLES", ["user"])
 
-    assert (await opt_in(client, lab="team/missing.json")).json()["reason"] == "lab_not_found"
+    assert (await opt_in(client, lab="Shared/missing.json")).json()["reason"] == "lab_not_found"
     outside = await opt_in(client, lab="/elsewhere/lab.json")
     assert outside.status_code == 403 and outside.json()["reason"] == "access_denied"
     unknown = await opt_in(client, conversation_id="ab" * 16)
@@ -356,10 +359,12 @@ async def test_grant_route_refusals(client, auto, labs, monkeypatch, who):
     auto.script.steps[:] = [say("hello")]
     snapshot, _ = await turn(client, auto, mode="review")
     write_lab(labs, "team/second.json", layout_lab(lab_id="9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"))
+    register_assistant_lab(engine, "team/second.json", lab_id="9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d")
     other_lab = await opt_in(client, lab="team/second.json", conversation_id=snapshot["conversation_id"])
     assert (other_lab.status_code, other_lab.json()["reason"]) == (422, "invalid_request")
     who["user"] = BOB
     monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_AUTONOMOUS_ROLES", ["user"])
+    transfer_assistant_lab(engine)
     theirs = await opt_in(client, conversation_id=snapshot["conversation_id"])
     assert (theirs.status_code, theirs.json()["reason"]) == (404, "not_found")
     who["user"] = ALICE
@@ -515,9 +520,10 @@ async def test_wipe_removal_external_networks_and_new_labs_stay_cards(client, au
 # -- fail closed ----------------------------------------------------------------------------------------------
 
 
-async def test_a_lab_replaced_at_the_same_path_ends_the_grant(client, auto, labs):
+async def test_a_lab_replaced_at_the_same_path_ends_the_grant(client, auto, labs, engine):
     grant, conversation_id = await grant_on(client)
-    rewrite(labs, lambda document: document.update({"id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"}))
+    rewrite(labs, lambda document: document.update({"id": OTHER_ID}))
+    replace_assistant_lab_registration(engine)
     _snapshot, events = await auto_turn(
         client, auto, conversation_id,
         use(call("update_node", node_id=1, changes={"ram": 2048}), call("update_node", node_id=2, changes={"ram": 512})),
@@ -556,7 +562,7 @@ async def test_a_lab_replaced_after_the_plan_was_drafted_is_not_written(client, 
 async def test_a_plan_of_another_lab_conversation_or_user_is_never_applied(client, auto, labs):
     grant, conversation_id = await grant_on(client)
     record = auto._grants[grant["id"]]
-    turn_record = SimpleNamespace(grant_id=record.id, user="alice", lab=LAB)
+    turn_record = SimpleNamespace(grant_id=record.id, user="alice", lab=LAB, principal=ALICE, credential=None)
 
     def layout_plan(**overrides):
         fields = dict(
@@ -1199,13 +1205,14 @@ async def test_an_interface_network_id_alone_counts_too():
     assert autonomy.eligibility(plan, data)[0] == "external_attach"
 
 
-async def test_ended_grants_do_not_crowd_out_other_users_conversations(client, auto, who, monkeypatch):
+async def test_ended_grants_do_not_crowd_out_other_users_conversations(client, auto, who, engine, monkeypatch):
     monkeypatch.setattr(service_module, "MAX_CONVERSATIONS", 5)
     first = None
     for _ in range(7):
         grant, _conversation = await grant_on(client)
         first = first or grant
         assert (await client.post(f"{BASE}/autonomy/{grant['id']}/stop")).status_code == 200
+    transfer_assistant_lab(engine)
     who["user"] = BOB
     auto.script.steps[:] = [use(call("update_node", node_id=1, changes={"ram": 2048})), say("Waiting.")]
     snapshot, _ = await turn(client, auto, mode="review")
@@ -1216,6 +1223,7 @@ async def test_ended_grants_do_not_crowd_out_other_users_conversations(client, a
     alices = [grant for grant in auto._grants.values() if grant.user == "alice"]
     assert len(alices) == autonomy.MAX_ENDED_GRANTS_PER_USER and first["id"] not in auto._grants
     # A live grant's conversation is still never evicted.
+    transfer_assistant_lab(engine, owner="alice")
     who["user"] = ALICE
     live, live_conversation = await grant_on(client)
     for _ in range(6):
@@ -1640,7 +1648,7 @@ async def test_a_screen_or_recording_turn_in_a_live_grants_conversation_applies_
     monkeypatch.setattr(get_settings(), "LAB_ASSISTANT_CONSOLE_ENABLED", True)
     context = (
         {"kind": "console_output", "node_id": 1} if kind == "console_output"
-        else {"kind": "recording", "recording_id": record(labs, "r1-20261122T120000Z-aaaa1111-1", "alice")}
+        else {"kind": "recording", "recording_id": record(labs, "r1-20261122T120000Z-aaaa1111-1", "alice", lab=LAB)}
     )
     before = ram(labs)
     auto.script.steps[:] = [use(call("update_node", node_id=1, changes={"ram": before + 64})), say("Done.")]

@@ -8,6 +8,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import chain
 from typing import Literal, get_args
 from urllib.parse import quote, unquote
 
@@ -16,6 +17,7 @@ import psutil
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator, model_validator
 
 from app.config import get_settings
+from app.database import async_session_maker
 from app.request_context import client_ip
 from app.routers import labs
 from app.routers.lab_authoring import CloneResult, DeleteApproval, DeleteApprovalRequest, DeleteOutcome
@@ -41,8 +43,8 @@ from app.services.lab_authoring import CloneRequest
 from app.services.lab_build_nodes import BuildPortPosition
 from app.services.lab_edits import LabEditBatch
 from app.services.mac_address import is_unicast_mac
-from app.services.lab_paths import iter_lab_json_files, read_canonical_lab
-from app.services.lab_service import _labs_dir, _normalize_relative_lab_path
+from app.services.lab_paths import iter_lab_json_files, lab_identity, read_canonical_lab
+from app.services.lab_service import LabService, _labs_dir
 from app.services.mcp_api_get import ApiGet, run_api_get
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.ws_hub import ws_hub
@@ -502,14 +504,30 @@ class WaitNode(NodeTarget):
 
 def _filename(principal, target: str) -> str:
     try:
-        canonical = _normalize_relative_lab_path(
-            labs._scoped_lab_path(principal.user, target, treat_as_absolute=True)
-        )
-    except (PermissionError, ValueError):
+        canonical = labs._existing_lab_path(target)
+    except PermissionError:
         raise ToolError(403, "Lab access denied.") from None
     if not principal.permits_lab(canonical):
         raise ToolError(403, "Lab access denied.")
     return canonical
+
+
+async def _authorized_lab(principal, target: str) -> tuple[str, str | None]:
+    """Check account access for tools that read lab files directly."""
+    filename = _filename(principal, target)
+    try:
+        async with async_session_maker() as db:
+            return await labs._authorize_lab(principal.user, filename, db)
+    except labs.LabAccessDenied:
+        raise ToolError(403, "Lab access denied.") from None
+
+
+async def _authorized_snapshot(principal, target: str) -> tuple[str, dict]:
+    filename, expected_id = await _authorized_lab(principal, target)
+    data = await asyncio.to_thread(_snapshot, filename)
+    if expected_id is not None and lab_identity(data) != expected_id:
+        raise ToolError(403, "Lab access denied.")
+    return filename, data
 
 
 def _snapshot(filename: str) -> dict:
@@ -551,41 +569,55 @@ async def _network_types(request, principal, credential, args):
 
 
 async def _list_labs(request, principal, credential, args):
-    def entries():
-        if principal.lab_prefix and principal.lab_prefix.endswith(".json"):
-            name = _filename(principal, principal.lab_prefix)
-            try:
-                data = _snapshot(name)
-            except ToolError as exc:
-                if exc.code == 404:
-                    return []
+    prefix = principal.lab_prefix
+    if prefix and prefix.endswith(".json"):
+        try:
+            name, data = await _authorized_snapshot(principal, prefix)
+        except ToolError as exc:
+            if exc.code not in (403, 404):
                 raise
-            return [{"path": "/" + name, "name": (data.get("meta") or {}).get("name", name)}]
-        root = _labs_dir()
-        home = labs._user_root(principal.user)
-        folders = (home, "Shared") if home else ("",)
-        result = {}
-        for folder in folders:
-            scan = root / folder
-            if scan.resolve() != scan:
-                continue
-            for entry in iter_lab_json_files(scan):
-                if entry.is_symlink() or not entry.is_file() or entry.name.endswith(".v1.bak.json"):
-                    continue
-                try:
-                    name = _filename(principal, entry.relative_to(root).as_posix())
-                except ToolError:
-                    continue
-                result[name] = {"path": "/" + name, "name": entry.stem}
-        return [result[name] for name in sorted(result)]
-
-    items, next_offset = _page(await asyncio.to_thread(entries), args.offset, args.limit)
+            entries = []
+        else:
+            entries = [{"path": "/" + name, "name": (data.get("meta") or {}).get("name", name)}]
+    else:
+        registrations = {}
+        if principal.user.role != "admin":
+            async with async_session_maker() as db:
+                registrations = {lab.filename: (lab.owner, str(lab.id)) for lab in await LabService(db).list_labs()}
+        entries = await asyncio.to_thread(_visible_lab_entries, principal, registrations)
+    items, next_offset = _page(entries, args.offset, args.limit)
     return {"labs": items, "next_offset": next_offset}
 
 
+def _visible_lab_entries(principal, registrations):
+    root = _labs_dir()
+    if principal.user.role == "admin":
+        candidates = iter_lab_json_files(root)
+    else:
+        owned = (root / name for name, (owner, _) in registrations.items() if owner == principal.user.username)
+        candidates = chain(owned, iter_lab_json_files(root / "Shared"))
+    entries = {}
+    for path in candidates:
+        if not path.is_relative_to(root) or path.name.endswith(".v1.bak.json"):
+            continue
+        try:
+            name = _filename(principal, path.relative_to(root).as_posix())
+        except ToolError:
+            continue
+        if not path.is_file():
+            continue
+        if not labs.can_access_lab(principal.user, name, None):
+            owner, expected_id = registrations.get(name, (None, None))
+            if not labs.can_access_lab(principal.user, name, owner):
+                continue
+            if lab_identity(read_canonical_lab(root, path)) != expected_id:
+                continue
+        entries[name] = {"path": "/" + name, "name": path.stem}
+    return [entries[name] for name in sorted(entries)]
+
+
 async def _lab(request, principal, credential, args):
-    filename = _filename(principal, args.lab)
-    data = await asyncio.to_thread(_snapshot, filename)
+    filename, data = await _authorized_snapshot(principal, args.lab)
     result = {
         "lab": filename, "lab_id": data.get("id"), "revision": (data.get("meta") or {}).get("revision", 0),
         "next_offset": None,
@@ -737,7 +769,9 @@ async def _apply_single_edit(request, principal, credential, args, changes, *, s
     expected_lab_id, expected_revision = args.expected_lab_id, args.expected_revision
     if expected_lab_id is None or expected_revision is None:
         # Not pinned by the caller: the lab as it is now. The edit still refuses a lab that moved meanwhile.
-        current = snapshot if snapshot is not None else await asyncio.to_thread(_snapshot, filename)
+        if snapshot is None:
+            _, snapshot = await _authorized_snapshot(principal, filename)
+        current = snapshot
         expected_lab_id = str(current.get("id") or "") if expected_lab_id is None else expected_lab_id
         expected_revision = labs._lab_revision(current) if expected_revision is None else expected_revision
     result = await _rest(
@@ -936,7 +970,7 @@ async def _update_interface(request, principal, credential, args):
 
 
 async def _remove_node(request, principal, credential, args):
-    snapshot = await asyncio.to_thread(_snapshot, _filename(principal, args.lab))
+    _, snapshot = await _authorized_snapshot(principal, args.lab)
     return await _apply_single_edit(
         request, principal, credential, args, node_removal_batch(snapshot, args.node_id), snapshot=snapshot,
     )
@@ -975,8 +1009,7 @@ def _node_peer(data: dict, link: dict, far: dict) -> dict | None:
 
 
 async def _get_node(request, principal, credential, args):
-    filename = _filename(principal, args.lab)
-    data = await asyncio.to_thread(_snapshot, filename)
+    filename, data = await _authorized_snapshot(principal, args.lab)
     if str(args.node_id) not in (data.get("nodes") or {}):
         raise ToolError(404, "Node not found.")
     node = (await asyncio.to_thread(NodeRuntimeService().enrich_nodes, data))[str(args.node_id)]
@@ -1019,7 +1052,7 @@ async def _list_recordings(request, principal, credential, args):
     return {"recordings": [_subset(item, fields) for item in items], "next_offset": offset}
 
 
-def _redact_console_text(filename: str, node_id: object, text: str) -> str:
+def _redact_console_text(node: dict | None, text: str) -> str:
     """``text`` read from a node's console, redacted before a tool returns it.
 
     The node's console profile, then the patterns of every shipped profile
@@ -1027,9 +1060,6 @@ def _redact_console_text(filename: str, node_id: object, text: str) -> str:
     original text; only what the tools return is redacted. Blocking: call it
     through :func:`_redact_console`.
     """
-    if not text:
-        return text
-    node = ((_snapshot(filename).get("nodes") or {}).get(str(node_id))) if node_id is not None else None
     profile = console_profiles.profile_for_node(node) if isinstance(node, dict) else None
     try:
         if profile is not None:
@@ -1039,15 +1069,21 @@ def _redact_console_text(filename: str, node_id: object, text: str) -> str:
         raise ToolError(503, "Console text cannot be redacted right now, so it is not returned.") from None
 
 
-async def _redact_console(filename: str, node_id: object, text: str) -> str:
-    """:func:`_redact_console_text` off the event loop: texts can be large."""
-    return await asyncio.to_thread(_redact_console_text, filename, node_id, text)
+async def _redact_console(principal, filename: str, node_id: object, text: str) -> str:
+    """Read the profile only from an authorized snapshot, then redact off-loop."""
+    if not text:
+        return text
+    node = None
+    if node_id is not None:
+        _, data = await _authorized_snapshot(principal, filename)
+        node = (data.get("nodes") or {}).get(str(node_id))
+    return await asyncio.to_thread(_redact_console_text, node, text)
 
 
 _RUN_FIELDS = "id node_id node_name snippet_id status reason started_at finished_at unresolved_settings headless"
 
 
-async def _run_view(filename: str, run: dict) -> dict:
+async def _run_view(principal, filename: str, run: dict) -> dict:
     """What the tools show of a run record: no plan, sent commands or
     variables (a snippet variable may hold a secret), and the message
     redacted (a failure message may quote a line of the device's output)."""
@@ -1058,7 +1094,7 @@ async def _run_view(filename: str, run: dict) -> dict:
     if "message" in run:
         message = run["message"]
         view["message"] = (
-            await _redact_console(filename, run.get("node_id"), message) if isinstance(message, str) else None
+            await _redact_console(principal, filename, run.get("node_id"), message) if isinstance(message, str) else None
         )
     return view
 
@@ -1076,7 +1112,7 @@ async def _read_recording(request, principal, credential, args):
         # Only the end of a long log is read: its first line may start inside
         # a keyword (``cret 0 X``) that no redaction recognizes. Drop it.
         text = text.partition("\n")[2]
-    text = await _redact_console(filename, int(node_dir) if node_dir.isdigit() else None, text)
+    text = await _redact_console(principal, filename, int(node_dir) if node_dir.isdigit() else None, text)
     end = args.offset + args.limit
     return {
         "recording_id": args.recording_id, "text": text[args.offset:end], "offset": args.offset,
@@ -1093,7 +1129,7 @@ async def _list_console_runs(request, principal, credential, args):
     )
     items, offset = _page(result["data"], args.offset, args.limit)
     filename = _filename(principal, args.lab)
-    runs = [await _run_view(filename, {key: value for key, value in run.items() if key != "message"}) for run in items]
+    runs = [await _run_view(principal, filename, {key: value for key, value in run.items() if key != "message"}) for run in items]
     return {"runs": runs, "next_offset": offset}
 
 
@@ -1197,7 +1233,7 @@ async def _node_logs(request, principal, credential, args):
         # A cut log can start in the middle of a line, and so of a keyword redaction looks for.
         text = text.split("\n", 1)[1]
     # Runtime logs can carry console output, so they are redacted like it.
-    return {"logs": await _redact_console(_filename(principal, args.lab), args.node_id, text),
+    return {"logs": await _redact_console(principal, _filename(principal, args.lab), args.node_id, text),
             "truncated": len(raw) > 32768}
 
 
@@ -1205,13 +1241,13 @@ async def _console_run(request, principal, credential, args):
     filename = _filename(principal, args.lab)
     lab = quote(filename)
     result = await _rest(request, credential, "GET", f"/api/labs/{lab}/snippets/runs/{args.run_id}")
-    return await _run_view(filename, result["data"])
+    return await _run_view(principal, filename, result["data"])
 
 
 async def _cancel_console_run(request, principal, credential, args):
     filename = _filename(principal, args.lab)
     result = await _rest(request, credential, "POST", f"/api/labs/{quote(filename)}/snippets/runs/{args.run_id}/cancel")
-    return await _run_view(filename, result["data"])
+    return await _run_view(principal, filename, result["data"])
 
 
 async def _console_capture(request, principal, credential, args):
@@ -1226,7 +1262,7 @@ async def _console_capture(request, principal, credential, args):
     run = await _rest(request, credential, "GET", f"/api/labs/{lab}/snippets/runs/{args.run_id}")
     data = _subset(result["data"], "name text truncated")
     if isinstance(data.get("text"), str):
-        data["text"] = await _redact_console(filename, run["data"].get("node_id"), data["text"])
+        data["text"] = await _redact_console(principal, filename, run["data"].get("node_id"), data["text"])
     resource = "/".join((quote(args.lab, safe=""), args.run_id, quote(args.capture, safe="")))
     return {**data, "uri": "nova-ve://console/" + resource}
 
@@ -1252,9 +1288,8 @@ async def _capture_interface(request, principal, credential, args):
 
 
 async def _events(request, principal, credential, args):
-    lab = _filename(principal, args.lab)
-    data = await asyncio.to_thread(_snapshot, lab)
-    events, gap = ws_hub.replay_since(lab, args.since, identity=data.get("id"))
+    lab, data = await _authorized_snapshot(principal, args.lab)
+    events, gap = ws_hub.replay_since(lab, args.since, identity=data.get("id"), require_identity=True)
     cursors = []
     for event in events:
         cursor = {"seq": event.seq, "type": event.type}
@@ -1701,7 +1736,7 @@ def list_prompts(principal):
         if ("labs:write" if name == "build_lab" else "labs:read") in principal.scopes]
 
 
-def get_prompt(principal, name, args):
+async def get_prompt(principal, name, args):
     if not any(prompt["name"] == name for prompt in list_prompts(principal)):
         raise ToolError(404, "Prompt not available.")
     argument, description = PROMPTS[name]
@@ -1709,7 +1744,7 @@ def get_prompt(principal, name, args):
     if not isinstance(value, str) or not 0 < len(value) <= 2000:
         raise ToolError(422, f"Provide a non-empty {argument} argument.")
     if argument == "lab":
-        value = _filename(principal, value)
+        value, _ = await _authorized_lab(principal, value)
     return {"description": description, "messages": [
         {"role": "user", "content": {"type": "text", "text": description + "\n\n" + value}}
     ]}

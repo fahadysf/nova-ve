@@ -153,7 +153,8 @@ def lab_event_key(lab_file: Path) -> str | None:
 
 
 def publish_console_lease(
-    lab_file: Path, node_id: int, console: str, owner: str, active: bool, *, lease_id: str | None = None,
+    lab_file: Path, node_id: int, console: str, owner: str, active: bool, *,
+    lab_id: str, lease_id: str | None = None,
 ) -> None:
     """Announce on the lab's event stream that console input was taken or
     returned (#561), so an open console tab can show who holds it.
@@ -173,7 +174,7 @@ def publish_console_lease(
     payload = {"node_id": int(node_id), "console": console, "owner": owner, "active": bool(active)}
     if lease_id is not None:
         payload["lease_id"] = lease_id
-    task = loop.create_task(ws_hub.publish(key, CONSOLE_LEASE_EVENT, payload))
+    task = loop.create_task(ws_hub.publish(key, CONSOLE_LEASE_EVENT, payload, identity=lab_id))
     _lease_tasks.add(task)
     task.add_done_callback(_lease_tasks.discard)
 
@@ -922,7 +923,7 @@ class SnippetRunService:
         run.task = asyncio.get_running_loop().create_task(self._execute(run))
         if lease_owner is not None:
             run.lease_owner = lease_owner
-            publish_console_lease(session.lab_file, node_id, console, lease_owner, True)
+            publish_console_lease(session.lab_file, node_id, console, lease_owner, True, lab_id=session.lab_id)
         _logger.info("snippet run %s started: %s on node %s by %s", run.id, definition.id, node_id, username)
         return _public(run.record)
 
@@ -1355,7 +1356,9 @@ class SnippetRunService:
         run.session.release_console(run.owner)
         self._runs.pop(run.id, None)
         if run.lease_owner is not None:
-            publish_console_lease(run.session.lab_file, run.node_id, run.console, run.lease_owner, False)
+            publish_console_lease(
+                run.session.lab_file, run.node_id, run.console, run.lease_owner, False, lab_id=run.session.lab_id,
+            )
         _logger.info(
             "snippet run %s finished: %s (%s) in %.1fs",
             run.id, status, reason or "ok", time.monotonic() - run.started,

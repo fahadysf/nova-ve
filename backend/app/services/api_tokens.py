@@ -276,8 +276,8 @@ def _comparable_lab_path(value: Any) -> str | None:
 class PatPrincipal:
     """What an authenticated token establishes about a request.
 
-    ``user`` is the account, re-read at authentication, so the folder and
-    role checks every route already makes apply to the token unchanged.
+    ``user`` is the account, re-read at authentication so that the routes
+    apply its current access and role checks.
     """
 
     user: UserRead
@@ -606,7 +606,7 @@ def issue_assistant_grant(
             f"A grant lasts {MIN_ASSISTANT_GRANT_TTL} to {MAX_ASSISTANT_GRANT_TTL} seconds.",
             reason="invalid_ttl",
         )
-    restriction = normalize_lab_prefix(user, lab_prefix)
+    restriction = normalize_lab_prefix(lab_prefix)
 
     now = int(time.time())
     _purge_grants(now)
@@ -705,35 +705,19 @@ class _SlidingWindow:
 _issuance_window = _SlidingWindow()
 
 
-def normalize_lab_prefix(user: UserRead, raw: str | None) -> str | None:
-    """The restriction in canonical form, or ``None`` for unrestricted.
-
-    Validated exactly like a lab the user opens: no traversal, none of the
-    reserved directories, and inside the user's own folders or ``Shared``.
-    """
+def normalize_lab_prefix(raw: str | None) -> str | None:
+    """Normalize the optional restriction without granting access to its paths."""
     text = str(raw or "").strip().replace("\\", "/").strip("/")
     if not text:
         return None
-    # Both live behind routers, which import the auth layer that imports
-    # this module — so they are imported here, at call time.
-    from app.routers.labs import _scoped_lab_path
     from app.services.lab_service import _normalize_relative_lab_path
 
     try:
-        canonical = _normalize_relative_lab_path(text)
+        return _normalize_relative_lab_path(text)
     except ValueError as exc:
         raise ApiTokenError(
             422, f"Invalid folder or lab restriction: {exc}", reason="invalid_lab_prefix"
         ) from exc
-    try:
-        _scoped_lab_path(user, canonical, treat_as_absolute=True)
-    except PermissionError as exc:
-        raise ApiTokenError(
-            403,
-            "A token can only be restricted to a folder or lab your account can open.",
-            reason="lab_prefix_outside_folders",
-        ) from exc
-    return canonical
 
 
 async def active_token_count(db: AsyncSession, username: str, *, now: int | None = None) -> int:
@@ -795,7 +779,7 @@ async def issue_token(
             reason="admin_scope_requires_admin_role",
         )
     days = _expiry_days(expires_in_days)
-    restriction = normalize_lab_prefix(user, lab_prefix)
+    restriction = normalize_lab_prefix(lab_prefix)
 
     now = int(time.time())
     retry_after = _issuance_window.try_add(
@@ -1291,18 +1275,14 @@ def _forbidden(message: str, reason: str, **extra: Any) -> dict[str, Any]:
 
 def _permits_requested_lab(principal: PatPrincipal, requested: Any) -> bool:
     """Authorize only canonical lab filenames, with no symlink aliases."""
-    from app.routers.labs import _scoped_lab_path
-    from app.services.lab_service import _labs_dir
+    from app.routers.labs import _existing_lab_path
 
     canonical = _comparable_lab_path(requested)
     if canonical is None or not principal.permits_lab(canonical):
         return False
     try:
-        if _scoped_lab_path(principal.user, canonical, treat_as_absolute=True) != canonical:
-            return False
-        path = _labs_dir() / canonical
-        return path.resolve() == path
-    except (OSError, RuntimeError, ValueError):
+        return _existing_lab_path(canonical) == canonical
+    except PermissionError:
         return False
 
 

@@ -60,7 +60,7 @@ from app.schemas.lab_operations import (
 from app.schemas.user import UserRead
 from app.services import api_tokens, audit_service
 from app.services.async_utils import wait_for_mutation
-from app.services.lab_service import _labs_dir, _normalize_relative_lab_path
+from app.services.lab_service import _labs_dir
 
 _logger = logging.getLogger("nova-ve.lifecycle_operations")
 
@@ -186,14 +186,17 @@ async def _account(db: AsyncSession, username: str) -> User | None:
     return result.scalar_one_or_none()
 
 
-def canonical_lab_path(user: Any, lab_path: str) -> str:
-    """The caller's scoped LABS_DIR-relative filename."""
+async def authorize_target(user: Any, lab_path: str, db: AsyncSession) -> tuple[str, str | None]:
+    """Return the canonical path and, for an ownership grant, its registered lab ID."""
     from app.routers import labs
 
     try:
-        return _normalize_relative_lab_path(labs._scoped_lab_path(user, lab_path, treat_as_absolute=True))
-    except (PermissionError, ValueError):
+        path, lab_id = await labs._authorize_lab(user, lab_path, db)
+    except labs.LabAccessDenied:
         raise OperationError(403, "Access denied.", reason="access_denied") from None
+    if not lab_id and not labs.can_access_lab(user, path, None):
+        raise OperationError(403, "Access denied.", reason="access_denied")
+    return path, lab_id
 
 
 def _read_lab(lab_path: str) -> dict:
@@ -289,7 +292,7 @@ class LifecycleOperationService:
     async def _submit(self, db: AsyncSession, user: Any, credential: RunnerCredential, lab_path: str,
                       request: OperationRequest, idempotency_key: str) -> tuple[OperationDetail, bool]:
         owner = user.username
-        path = canonical_lab_path(user, lab_path)
+        path, authorized_lab_id = await authorize_target(user, lab_path, db)
         node_ids = None if request.node_ids is None else sorted(request.node_ids)
         fields = [path, request.operation, node_ids, request.expected_revision]
         # Appended only when given, so records made without it still replay.
@@ -311,6 +314,7 @@ class LifecycleOperationService:
                                      reason="shutting_down", headers={"Retry-After": "30"})
             data, targets = await asyncio.to_thread(
                 self._plan, path, node_ids, request.expected_revision, request.expected_lab_id,
+                authorized_lab_id=authorized_lab_id,
             )
             await self._admit(db, owner)
             now = _now()
@@ -370,7 +374,8 @@ class LifecycleOperationService:
 
     @staticmethod
     def _plan(path: str, node_ids: list[int] | None, expected_revision: int | None,
-              expected_lab_id: str | None = None) -> tuple[dict, list[dict]]:
+              expected_lab_id: str | None = None, *,
+              authorized_lab_id: str | None = None) -> tuple[dict, list[dict]]:
         from app.routers import lab_operations as ops
         from app.routers import labs
 
@@ -383,8 +388,10 @@ class LifecycleOperationService:
                                  reason="legacy_schema") from None
         except FileNotFoundError:
             raise OperationError(404, ops._LAB_MISSING, reason="lab_missing") from None
-        except PermissionError:
+        except (PermissionError, labs.LabAccessDenied):
             raise OperationError(403, "Access denied.", reason="access_denied") from None
+        if not lab_identity_matches(data, authorized_lab_id):
+            raise OperationError(403, "Access denied.", reason="access_denied")
         if not str(data.get("id") or "").strip():
             raise OperationError(422, "The lab file has no id, so an operation cannot be bound to it.",
                                  reason="lab_unidentified")
@@ -451,7 +458,7 @@ class LifecycleOperationService:
 
     async def _find(self, db: AsyncSession, user: Any, credential: RunnerCredential, lab_path: str,
                     operation_id: str) -> Record:
-        path = canonical_lab_path(user, lab_path)
+        path, _ = await authorize_target(user, lab_path, db)
         row = (await db.execute(
             select(Record).where(Record.id == operation_id, *self._visible(user, credential, path))
             .execution_options(populate_existing=True)
@@ -476,7 +483,7 @@ class LifecycleOperationService:
 
     async def history(self, db: AsyncSession, user: Any, credential: RunnerCredential, lab_path: str,
                       limit: int, offset: int) -> tuple[list[OperationSummary], int | None]:
-        path = canonical_lab_path(user, lab_path)
+        path, _ = await authorize_target(user, lab_path, db)
         rows = (await db.execute(
             select(Record).where(*self._visible(user, credential, path))
             .order_by(Record.created_at.desc(), Record.id.desc()).offset(offset).limit(limit + 1)
@@ -601,16 +608,16 @@ class LifecycleOperationService:
 
     async def _authority(self, live: _Live) -> tuple[UserRead | None, str | None]:
         """``(user to act as, None)``, or ``(None, why the runner must stop)``."""
-        return await self.authority(live.credential, live.owner, live.operation, live.lab_path)
+        return await self.authority(
+            live.credential, live.owner, live.operation, live.lab_path, expected_lab_id=live.lab_id,
+        )
 
     async def authority(self, credential: RunnerCredential, owner: str, operation: str,
-                        lab_path: str) -> tuple[UserRead | None, str | None]:
+                        lab_path: str, *, expected_lab_id: str | None = None) -> tuple[UserRead | None, str | None]:
         """Re-read a credential's right to ``operation`` on the canonical ``lab_path``.
 
         Uses its own short session, closed before the caller touches a node.
         """
-        from app.routers import labs
-
         now = _now()
         async with self.session_factory() as db:
             if credential.kind == "token":
@@ -632,11 +639,14 @@ class LifecycleOperationService:
                 elif (credential.expires_at or 0) <= now:
                     return None, "credential_revoked"
                 user = UserRead.model_validate(row)
-        try:
-            if labs._scoped_lab_path(user, lab_path, treat_as_absolute=True) != lab_path:
+            try:
+                path, authorized_lab_id = await authorize_target(user, lab_path, db)
+                if path != lab_path or (
+                    authorized_lab_id and expected_lab_id and authorized_lab_id != expected_lab_id
+                ):
+                    return None, "authorization_lost"
+            except OperationError:
                 return None, "authorization_lost"
-        except PermissionError:
-            return None, "authorization_lost"
         return user, None
 
     @staticmethod

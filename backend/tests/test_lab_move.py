@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lab move endpoint (#285): the JSON file and the LabMeta DB row move
 together — collision fails with 409, DB failure rolls the file back, and
-both ends are scope-checked (own scope or /Shared for scoped users)."""
+the source is access-checked and the destination is folder-scoped."""
 
 import json
 from types import SimpleNamespace
@@ -44,8 +44,8 @@ class _FakeLabService(LabService):
         return self.row
 
 
-def _lab_row(filename: str):
-    return SimpleNamespace(filename=filename, path=f"/{filename}", owner="alpha")
+def _lab_row(filename: str, owner: str = "alpha"):
+    return SimpleNamespace(filename=filename, path=f"/{filename}", owner=owner)
 
 
 def _scoped_user():
@@ -188,11 +188,11 @@ async def test_move_relocates_open_recording_and_rolls_it_back_on_commit_failure
 
 
 @pytest.mark.asyncio
-async def test_move_denied_for_cross_scope_source(labs_env):
+async def test_move_denied_for_another_owners_private_lab(labs_env):
     (labs_env / "lanes" / "beta").mkdir()
     beta_lab = labs_env / "lanes" / "beta" / "foo.json"
     beta_lab.write_text("{}")
-    _FakeLabService.row = _lab_row("lanes/beta/foo.json")
+    _FakeLabService.row = _lab_row("lanes/beta/foo.json", owner="beta")
     db = _FakeDb()
 
     payload = await _move("lanes/beta/foo.json", "/lanes/alpha", _scoped_user(), db)
@@ -232,6 +232,22 @@ async def test_scoped_user_moves_lab_from_shared_to_own_root(labs_env):
     assert (labs_env / "lanes" / "alpha" / "foo.json").is_file()
     assert row.filename == "lanes/alpha/foo.json"
     assert row.path == "/lanes/alpha/foo.json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["beta", None], ids=["foreign-owned", "unregistered"])
+@pytest.mark.parametrize(("destination", "code"), [("/lanes/alpha", 403), ("/Shared/Archive", 200)])
+async def test_shared_lab_cannot_be_made_private_without_ownership(labs_env, owner, destination, code):
+    shared_lab = labs_env / "Shared" / "foo.json"
+    shared_lab.parent.mkdir()
+    shared_lab.write_text("{}")
+    _FakeLabService.row = _lab_row("Shared/foo.json", owner) if owner is not None else None
+
+    payload = await _move("Shared/foo.json", destination, _scoped_user(), _FakeDb())
+
+    assert payload["code"] == code
+    assert shared_lab.is_file() == (code == 403)
+    assert (labs_env / destination.lstrip("/") / shared_lab.name).is_file() == (code == 200)
 
 
 @pytest.mark.asyncio

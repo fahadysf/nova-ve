@@ -79,6 +79,16 @@ def _as(role: str, username: str = "admin", folder: str = "/") -> None:
     )
 
 
+def _owners(monkeypatch, owners):
+    async def list_labs(self):
+        return [
+            SimpleNamespace(filename=filename, owner=owner, id=filename.rsplit("/", 1)[-1].removesuffix(".json"))
+            for filename, owner in owners.items()
+        ]
+
+    monkeypatch.setattr("app.services.lab_service.LabService.list_labs", list_labs)
+
+
 @pytest.mark.asyncio
 async def test_listing_reports_state_and_allocations(client, manage_settings, monkeypatch):
     _write_lab(manage_settings, "arc-lab.json", running=2, total=3, cpu=2, ram=2048)
@@ -136,8 +146,8 @@ async def test_disk_scan_does_not_block_event_loop(client, manage_settings, monk
 
 
 @pytest.mark.asyncio
-async def test_non_admin_listing_scoped_to_folder_root(client, manage_settings, monkeypatch):
-    nested = manage_settings.LABS_DIR / "trainee"
+async def test_non_admin_listing_includes_only_owned_and_shared(client, manage_settings, monkeypatch):
+    nested = manage_settings.LABS_DIR / "outside-home"
     nested.mkdir()
     lab = {
         "schema": 2,
@@ -147,7 +157,16 @@ async def test_non_admin_listing_scoped_to_folder_root(client, manage_settings, 
     }
     (nested / "scoped.json").write_text(json.dumps(lab))
     _write_lab(manage_settings, "admin-lab.json")
-    _as("user", username="trainee", folder="/trainee")
+    (nested / "replaced.json").write_text(json.dumps({**lab, "id": "replacement-lab"}))
+    (manage_settings.LABS_DIR / "Shared").mkdir()
+    _write_lab(manage_settings, "Shared/sample.json")
+    (manage_settings.LABS_DIR / "Shared/alias.json").symlink_to(manage_settings.LABS_DIR / "admin-lab.json")
+    _owners(monkeypatch, {
+        "outside-home/scoped.json": "trainee",
+        "outside-home/replaced.json": "trainee",
+        "admin-lab.json": "admin",
+    })
+    _as("user", username="trainee", folder="/")
 
     import app.routers.manage as manage_module
 
@@ -158,7 +177,7 @@ async def test_non_admin_listing_scoped_to_folder_root(client, manage_settings, 
     response = await client.get("/api/manage/labs")
 
     files = [lab["file"] for lab in response.json()["data"]["labs"]]
-    assert files == ["scoped.json"]
+    assert files == ["sample.json", "scoped.json"]
 
 
 @pytest.mark.asyncio
@@ -191,6 +210,7 @@ async def test_disk_usage_counts_allocated_files_for_stopped_labs_and_scoped_tot
     assert scoped_bytes < disk.stat().st_size
     assert data["totals"]["disk_bytes"] == scoped_bytes + admin_bytes
 
+    _owners(monkeypatch, {"trainee/scoped.json": "trainee", "admin-lab.json": "admin"})
     _as("user", username="trainee", folder="/trainee")
     scoped_data = (await client.get("/api/manage/labs")).json()["data"]
     assert scoped_data["totals"]["disk_bytes"] == scoped_bytes

@@ -36,9 +36,9 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     who,
 )
 from tests.test_lab_assistant import parse_sse
-from tests.test_lab_assistant_review import said, turn
+from tests.test_lab_assistant_review import said
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
-from tests.test_lab_tasks import LAB, console, seed  # noqa: F401 - fixtures
+from tests.test_lab_tasks import LAB, console, seed, turn  # noqa: F401 - fixtures
 from tests.test_snippet_library_api import RUNNING, store  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.asyncio
@@ -173,9 +173,9 @@ async def test_no_open_console_and_redaction_failure_answer_with_the_reason(clie
 # -- recordings ------------------------------------------------------------------------------------------
 
 
-def record(labs, name, user):
-    lab_file = _recording_lab_file(LAB)
-    data = json.loads((labs / LAB).read_text())
+def record(labs, name, user, *, lab=LAB):
+    lab_file = _recording_lab_file(lab)
+    data = json.loads((labs / lab).read_text())
     directory = lab_recordings_dir(lab_file, recording_lab_id(lab_file, data)) / "1"
     directory.mkdir(parents=True, exist_ok=True)
     header = {"version": 2, "width": 80, "height": 24, "timestamp": 1763822400, "title": "Existing / R1",

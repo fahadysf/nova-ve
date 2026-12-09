@@ -75,7 +75,7 @@ From the **Labs** page:
 1. Hover the lab's row → click **Move…**.
 2. Pick the target folder and click **Move**.
 
-The lab keeps its file name — only its folder changes. You can move labs between your own folders and the **Shared** folder, a read-write space visible to every signed-in user (use it to publish a lab for others, or pick one up into your own folder). Moving a lab never disturbs a running node or its console: runtime state tracks the lab's internal ID, not its file path.
+The lab keeps its file name and owner when moved. The **Shared** folder is a read-write space visible to every signed-in user. Outside Shared, a lab is accessible to its owner and administrators. Moving a lab never disturbs a running node or its console: runtime state tracks the lab's internal ID, not its file path.
 
 ## Files and ownership
 

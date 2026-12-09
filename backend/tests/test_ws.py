@@ -76,7 +76,15 @@ def _scoped_user(folder="/lanes/alpha"):
 def lab_files(monkeypatch, tmp_path):
     monkeypatch.setattr("app.services.lab_service.get_settings", lambda: SimpleNamespace(LABS_DIR=tmp_path))
 
-    def write_lab(relative_path):
+    owners = {}
+
+    async def find_lab(self, filename):
+        return SimpleNamespace(owner=owners[filename], id=filename) if filename in owners else None
+
+    monkeypatch.setattr("app.services.lab_service.LabService.get_lab_by_filename", find_lab)
+
+    def write_lab(relative_path, owner="testuser"):
+        owners[relative_path] = owner
         path = tmp_path / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"schema": 2, "id": relative_path, "nodes": {}, "networks": {}, "links": []}))
@@ -85,10 +93,16 @@ def lab_files(monkeypatch, tmp_path):
     return write_lab
 
 
-def _publish(hub, lab, event_type, payload):
+def _publish(hub, lab, event_type, payload, *, socket=None, tagged=True):
+    async def publish():
+        await hub.publish(lab, event_type, payload, identity=lab if tagged else None)
+
+    if socket is not None:
+        socket.portal.call(publish)
+        return
     loop = asyncio.new_event_loop()
     try:
-        loop.run_until_complete(hub.publish(lab, event_type, payload))
+        loop.run_until_complete(publish())
     finally:
         loop.close()
 
@@ -117,9 +131,9 @@ def test_seq_replay_buffer(monkeypatch, lab_files):
     # Publish 3 events synchronously using asyncio.run on a fresh loop
     loop = asyncio.new_event_loop()
     try:
-        loop.run_until_complete(hub.publish("X", "link_created", {"a": 1}))
-        loop.run_until_complete(hub.publish("X", "link_created", {"a": 2}))
-        loop.run_until_complete(hub.publish("X", "link_created", {"a": 3}))
+        loop.run_until_complete(hub.publish("X", "link_created", {"a": 1}, identity="X"))
+        loop.run_until_complete(hub.publish("X", "link_created", {"a": 2}, identity="X"))
+        loop.run_until_complete(hub.publish("X", "link_created", {"a": 3}, identity="X"))
     finally:
         loop.close()
 
@@ -140,11 +154,7 @@ def test_seq_replay_buffer(monkeypatch, lab_files):
         assert ev3["seq"] == 3
 
         # Publish a 4th event; the subscriber (our WS) should receive it
-        loop2 = asyncio.new_event_loop()
-        try:
-            loop2.run_until_complete(hub.publish("X", "link_created", {"a": 4}))
-        finally:
-            loop2.close()
+        _publish(hub, "X", "link_created", {"a": 4}, socket=ws)
 
         ev4 = ws.receive_json()
         assert ev4["seq"] == 4
@@ -226,15 +236,15 @@ def test_nested_folder_lab_connects_and_replays(monkeypatch, lab_files):
         ev = ws.receive_json()
         assert ev["type"] == "node_created"
 
-        _publish(hub, lab, "node_created", {"x": 2})
+        _publish(hub, lab, "node_created", {"x": 2}, socket=ws)
         assert ws.receive_json()["seq"] == 2
 
 
-def test_nested_folder_lab_out_of_scope_closes_1008(monkeypatch, lab_files):
-    """#330/#327: a scoped user must not open another folder's lab."""
+@pytest.mark.parametrize("folder", ["/", "/teamB"])
+def test_foreign_lab_closes_1008(monkeypatch, lab_files, folder):
     _fresh_hub()
-    _patch_auth_ok(monkeypatch, _scoped_user("/teamA"))
-    lab_files("teamB/lab.json")
+    _patch_auth_ok(monkeypatch, _scoped_user(folder))
+    lab_files("teamB/lab.json", owner="other")
     client = TestClient(app, raise_server_exceptions=False)
     client.cookies.update(_cookies_with_session())
     with pytest.raises(WebSocketDisconnect) as exc_info:
@@ -255,10 +265,9 @@ def test_nested_lab_dotdot_closes_1008(monkeypatch):
     assert exc_info.value.code == 1008
 
 
-def test_scoped_user_connects_to_own_nested_lab(monkeypatch, lab_files):
-    """#330: every lab of a folder-scoped user lives under their folder."""
+def test_scoped_user_connects_to_own_lab_outside_home(monkeypatch, lab_files):
     hub = _fresh_hub()
-    _patch_auth_ok(monkeypatch, _scoped_user())
+    _patch_auth_ok(monkeypatch, _scoped_user("/other"))
     lab_files("lanes/alpha/lab.json")
     _publish(hub, "lanes/alpha/lab.json", "link_created", {"a": 1})
 
@@ -267,8 +276,24 @@ def test_scoped_user_connects_to_own_nested_lab(monkeypatch, lab_files):
     with client.websocket_connect("/ws/labs/lanes%2Falpha%2Flab.json?last_seq=0") as ws:
         assert ws.receive_json() == {"type": "hello", "seq": 1}
         assert ws.receive_json()["payload"] == {"a": 1}
-        _publish(hub, "lanes/alpha/lab.json", "link_deleted", {"a": 2})
+        _publish(hub, "lanes/alpha/lab.json", "link_deleted", {"a": 2}, socket=ws)
         assert ws.receive_json()["payload"] == {"a": 2}
+
+
+def test_browser_event_drops_access_after_owner_changes(monkeypatch, lab_files):
+    hub = _fresh_hub()
+    _patch_auth_ok(monkeypatch)
+    path = "private/lab.json"
+    lab_files(path)
+    client = TestClient(app)
+    client.cookies.update(_cookies_with_session())
+    with client.websocket_connect(f"/ws/labs/{path}") as ws:
+        assert ws.receive_json()["type"] == "hello"
+        lab_files(path, owner="other")
+        _publish(hub, path, "lab_topology", {"private": True}, socket=ws)
+        with pytest.raises(WebSocketDisconnect) as failure:
+            ws.receive_json()
+        assert failure.value.code == 1008
 
 
 def test_scoped_user_connects_to_shared_lab(monkeypatch, lab_files):
@@ -280,7 +305,7 @@ def test_scoped_user_connects_to_shared_lab(monkeypatch, lab_files):
     client.cookies.update(_cookies_with_session())
     with client.websocket_connect("/ws/labs/Shared%2Fx.json") as ws:
         assert ws.receive_json() == {"type": "hello", "seq": 0}
-        _publish(hub, "Shared/x.json", "link_created", {"a": 1})
+        _publish(hub, "Shared/x.json", "link_created", {"a": 1}, socket=ws)
         assert ws.receive_json()["payload"] == {"a": 1}
 
 
@@ -304,7 +329,7 @@ def test_socket_subscribes_under_the_publishers_key(monkeypatch, lab_files):
                 break
             time.sleep(0.01)
         assert subscribed == ["team/project/lab.json"]
-        _publish(hub, "team/project/lab.json", "link_created", {"a": 1})
+        _publish(hub, "team/project/lab.json", "link_created", {"a": 1}, socket=ws)
         assert ws.receive_json()["payload"] == {"a": 1}
 
 
@@ -371,7 +396,7 @@ def test_subscription_catches_event_published_during_replay(monkeypatch, lab_fil
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            await hub.publish(lab, "network_created", {"network": {"id": 1}})
+            await hub.publish(lab, "network_created", {"network": {"id": 1}}, identity=lab)
         return await subscribe(*args, **kwargs)
 
     monkeypatch.setattr(hub, "subscribe", subscribe_after_publish)
@@ -401,6 +426,62 @@ def test_replacement_lab_does_not_replay_previous_runtime_events(monkeypatch, la
         event = ws.receive_json()
         assert event["payload"] == {"node_id": 2}
         assert event["seq"] == 2
+
+
+def test_browser_cannot_subscribe_after_file_identity_changes(monkeypatch, lab_files):
+    _fresh_hub()
+    _patch_auth_ok(monkeypatch)
+    path = "private/lab.json"
+    lab_file = lab_files(path)
+    replacement = json.loads(lab_file.read_text())
+    replacement["id"] = "replacement-lab"
+    lab_file.write_text(json.dumps(replacement))
+    client = TestClient(app)
+    client.cookies.update(_cookies_with_session())
+
+    with pytest.raises(WebSocketDisconnect) as failure:
+        with client.websocket_connect(f"/ws/labs/{path}"):
+            pass
+    assert failure.value.code == 1008
+
+
+def test_untagged_events_supply_only_a_fresh_snapshot(monkeypatch, lab_files):
+    hub = _fresh_hub()
+    _patch_auth_ok(monkeypatch)
+    path = "team/replaced.json"
+    _publish(hub, path, "node_warning", {"private": "previous lab"}, tagged=False)
+    lab_files(path)
+    client = TestClient(app)
+    client.cookies.update(_cookies_with_session())
+
+    with client.websocket_connect(f"/ws/labs/{path}") as ws:
+        assert ws.receive_json() == {"type": "hello", "seq": 1}
+        for seq in (1, 2):
+            if seq == 2:
+                _publish(hub, path, "node_warning", {"private": "old lab"}, socket=ws, tagged=False)
+            assert ws.receive_json() == {"type": "force_resnapshot"}
+            snapshot = ws.receive_json()
+            assert snapshot["type"] == "lab_topology"
+            assert snapshot["seq"] == seq
+            assert snapshot["payload"]["nodes"] == {}
+
+
+@pytest.mark.asyncio
+async def test_console_lease_event_is_bound_to_its_lab(monkeypatch, lab_files):
+    from app.services import console_snippets
+
+    hub = WsHub()
+    monkeypatch.setattr(ws_hub_module, "ws_hub", hub)
+    path = "team/leased.json"
+    lab_file = lab_files(path)
+    monkeypatch.setattr(console_snippets, "get_settings", lambda: SimpleNamespace(LABS_DIR=lab_file.parents[1]))
+    console_snippets.publish_console_lease(lab_file, 1, "primary", "snippet", True, lab_id="lease-identity")
+    await asyncio.sleep(0)
+
+    events, resnap = hub.replay_since(path, 0, identity="lease-identity", require_identity=True)
+    assert not resnap
+    assert [(event.type, event.payload["active"]) for event in events] == [("console_lease", True)]
+    assert hub.replay_since(path, 0, identity="replacement", require_identity=True) == ([], False)
 
 
 def test_ring_evicts_oldest():

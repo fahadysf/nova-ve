@@ -37,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
-from app.routers.labs import LAB_ACCESS, _recording_lab_file, _scoped_lab_path
+from app.routers.labs import LAB_ACCESS, _recording_lab_file, _existing_lab_path
 from app.schemas.user import UserRead
 from app.services import lab_faults, lab_tasks
 from app.services.console_recording import recording_lab_id
@@ -81,7 +81,7 @@ def _fail(exc: TaskError) -> JSONResponse:
 def _open(request: Request, user: UserRead, lab_path: str) -> tuple[str, Any, dict]:
     """``(scoped path, lab file, lab data)`` for a lab the account (and any token) may open."""
     try:
-        scoped = _scoped_lab_path(user, lab_path, treat_as_absolute=True)
+        scoped = _existing_lab_path(lab_path)
         credential = getattr(request.state, "api_token", None)
         if credential is not None and not credential.permits_lab(scoped):
             raise PermissionError("Access denied.")

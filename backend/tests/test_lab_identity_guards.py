@@ -27,6 +27,7 @@ from app.database import get_db
 from app.dependencies import get_current_user
 from app.main import app
 from app.models.api_token import ApiToken
+from app.models.lab import LabMeta
 from app.models.user import User
 from app.routers import labs, links
 from app.schemas.lab import LabMetaUpdate, LabMoveRequest
@@ -36,7 +37,7 @@ from app.services.lab_service import LabService, lab_membership_lock
 from app.services.link_service import LabIdentityChanged, LinkService
 from app.services.runtime_mutex import runtime_mutex
 from tests.cluster_fakes import LAB_ID, cluster_env, join, node, write_lab  # noqa: F401 - fixture
-from tests.test_lab_operations_api import BASE, LAB, STARTED, env  # noqa: F401 - fixture
+from tests.test_lab_operations_api import BASE, LAB, LAB_UUID, STARTED, env  # noqa: F401 - fixture
 from tests.test_lifecycle_operations import (  # noqa: F401 - fixtures
     _cookies,
     _token,
@@ -491,7 +492,7 @@ async def test_openapi_lists_the_optional_header(method, path):
 
 
 async def test_bulk_start_with_the_expected_id_runs_every_target(user_client, env):  # noqa: F811
-    response = await user_client.post(f"{BASE}/nodes/start", headers={LAB_ID_HEADER: "ops-lab"})
+    response = await user_client.post(f"{BASE}/nodes/start", headers={LAB_ID_HEADER: LAB_UUID})
 
     assert response.status_code == 200, response.text
     assert [call[2] for call in env.calls] == [1, 2, 3]
@@ -520,12 +521,12 @@ async def test_operation_for_another_lab_is_not_recorded(session_client, env, da
 
 
 async def test_operation_digest_binds_the_expected_id(session_client, env, database):  # noqa: F811
-    accepted = await _submit(session_client, expected_lab_id="ops-lab")
-    by_header = await _submit(session_client, headers={LAB_ID_HEADER: "ops-lab"})
+    accepted = await _submit(session_client, expected_lab_id=LAB_UUID)
+    by_header = await _submit(session_client, headers={LAB_ID_HEADER: LAB_UUID})
     other = await _submit(session_client, expected_lab_id=OTHER)
     dropped = await _submit(session_client)
     disagreeing = await _submit(
-        session_client, key="key-2", expected_lab_id="ops-lab", headers={LAB_ID_HEADER: OTHER},
+        session_client, key="key-2", expected_lab_id=LAB_UUID, headers={LAB_ID_HEADER: OTHER},
     )
 
     assert accepted.status_code == 202, accepted.text
@@ -575,7 +576,7 @@ def _outage(database):  # noqa: F811
     ("account_expired", "credential_revoked", 403),
     ("scope_removed", "authorization_lost", 403),
     ("prefix_narrowed", "authorization_lost", 403),
-    ("folder_moved", "authorization_lost", 403),
+    ("owner_changed", "authorization_lost", 403),
     ("database_down", "authorization_unavailable", 503),
 ])
 async def test_token_authority_is_reread_before_each_target(
@@ -587,9 +588,11 @@ async def test_token_authority_is_reread_before_each_target(
         if change == "database_down":
             service.session_factory = _outage(database)
             return
-        if change in ("account_expired", "folder_moved"):
-            values = {"expiration": 1} if change == "account_expired" else {"folder": "/other"}
-            database.write(update(User).where(User.username == "bob").values(**values))
+        if change == "account_expired":
+            database.write(update(User).where(User.username == "bob").values(expiration=1))
+            return
+        if change == "owner_changed":
+            database.write(update(LabMeta).where(LabMeta.filename == LAB).values(owner="eve"))
             return
         values = {
             "revoked": {"revoked_at": int(time.time())},
@@ -637,7 +640,7 @@ async def test_a_valid_token_runs_every_target(session_client, env, database):  
     token = _token(database, owner="bob")
 
     response = await session_client.post(
-        f"{BASE}/nodes/start", headers={**token.headers, LAB_ID_HEADER: "ops-lab"},
+        f"{BASE}/nodes/start", headers={**token.headers, LAB_ID_HEADER: LAB_UUID},
     )
 
     assert response.status_code == 200, response.text

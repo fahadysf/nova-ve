@@ -10,6 +10,7 @@ every outcome of a check comes from "device output" the test chose.
 import json
 import os
 import stat
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +23,7 @@ from app.services import lab_console_commands as lcc
 from app.services import lab_tasks
 from app.services.template_service import TemplateService
 from tests.api_token_fakes import account
-from tests.test_lab_assistant import BASE, EXISTING_FILE, EXISTING_ID, OTHER_ID, layout_lab, write_lab
+from tests.test_lab_assistant import BASE, EXISTING_ID, OTHER_ID, layout_lab, write_lab
 from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     ALICE,
     ROOT,
@@ -37,12 +38,16 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     use,
     who,
 )
-from tests.test_lab_assistant_review import apply, plan_of, request_plan, turn
+from tests import test_lab_assistant_review as review_tests
+from tests.test_lab_assistant_review import apply
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.asyncio
 
-LAB = EXISTING_FILE
+LAB = "Shared/tasks.json"
+turn = partial(review_tests.turn, lab=LAB)
+request_plan = partial(review_tests.request_plan, target_lab=LAB)
+plan_of = partial(review_tests.plan_of, target_lab=LAB)
 URL = f"/api/labs/{LAB}/tasks"
 BOB = account("bob", "user", "/team")
 EDITOR = account("eddie", "editor", "/team")
@@ -272,7 +277,7 @@ async def test_progress_is_private_atomic_and_per_user(client, who, labs, consol
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     assert [name for name in os.listdir(path.parent) if name.endswith(".tmp")] == []
-    assert path.parent == labs / "team" / ".recordings" / "existing.json" / ".assistant" / "progress"
+    assert path.parent == labs / "Shared" / ".recordings" / "tasks.json" / ".assistant" / "progress"
     who["user"] = BOB
     assert (await client.get(f"{URL}/progress")).json()["data"]["tasks"] == {}
     who["user"] = ALICE
@@ -959,7 +964,7 @@ def hint_body(lab=LAB, conversation_id=None, mode="observe"):
 def seed_labs(labs, count):
     names = []
     for index in range(count):
-        name = f"team/lab{index}.json"
+        name = f"Shared/lab{index}.json"
         lab = layout_lab(lab_id=f"{index + 1}0000000-0000-0000-0000-000000000000")
         lab["tasks"] = [make_task()]
         write_lab(labs, name, lab)

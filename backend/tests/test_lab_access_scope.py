@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""#327: every route that takes a lab path refuses a lab the caller cannot open.
+"""#327: every route that takes a lab path requires ownership of private labs.
 
 The sweep walks the registered routes, so a new ``{lab_path}`` route is
 covered without editing this file.
@@ -29,6 +29,9 @@ SCOPED_FOLDER = "/lanes/alpha"
 OWN_LAB = "lanes/alpha/lab.json"
 FOREIGN_LAB = "lanes/beta/lab.json"
 SHARED_LAB = "Shared/lab.json"
+OWN_LAB_OUTSIDE_FOLDER = "another-folder/alice.json"
+FOREIGN_LAB_IN_FOLDER = "lanes/alpha/bob.json"
+UNREGISTERED_LAB = "lanes/alpha/unregistered.json"
 
 # Admin-only routes refuse every non-admin before they look at the lab, with
 # the manage router's own envelope (HTTP 200, ``code`` 403). Nothing else
@@ -36,6 +39,13 @@ SHARED_LAB = "Shared/lab.json"
 ADMIN_ONLY_ROUTES = {
     ("POST", "/api/manage/labs/{lab_path:path}/stop"),
     ("POST", "/api/manage/labs/{lab_path:path}/wipe"),
+}
+
+# This handler checks access inside the operation so an actor can replay
+# a successful deletion after its registration has been removed.
+DELETE_REPLAY_ROUTES = {
+    ("POST", "/api/labs/{lab_path:path}/delete"),
+    ("GET", "/api/labs/{lab_path:path}/delete-approvals/{approval_id}"),
 }
 
 # Previously unchecked (#327); the sweep must reach them.
@@ -57,7 +67,8 @@ def _lab_path_routes() -> list[tuple[str, str]]:
     for route in app.routes:
         if isinstance(route, APIRoute) and "{lab_path" in route.path:
             for method in route.methods - {"HEAD"}:
-                found.add((method, route.path))
+                if (method, route.path) not in DELETE_REPLAY_ROUTES:
+                    found.add((method, route.path))
     return sorted(found)
 
 
@@ -118,6 +129,14 @@ def _scoped_user():
     )
 
 
+def _root_user():
+    return SimpleNamespace(**{**vars(_scoped_user()), "folder": "/"})
+
+
+def _root_editor():
+    return SimpleNamespace(**{**vars(_root_user()), "role": "editor"})
+
+
 def _admin():
     return SimpleNamespace(
         id=1, username="admin", role="admin", html5=True, folder="/",
@@ -169,15 +188,26 @@ def labs_dir(monkeypatch, tmp_path):
 
     monkeypatch.setattr("app.services.ws_hub.ws_hub.publish", _no_publish)
 
-    for rel in (OWN_LAB, FOREIGN_LAB, SHARED_LAB):
+    for rel in (OWN_LAB, FOREIGN_LAB, SHARED_LAB, OWN_LAB_OUTSIDE_FOLDER, FOREIGN_LAB_IN_FOLDER, UNREGISTERED_LAB):
         _seed_lab(labs, rel)
+
+    async def lookup(_self, filename):
+        owners = {
+            OWN_LAB: "alice", OWN_LAB_OUTSIDE_FOLDER: "alice",
+            FOREIGN_LAB: "bob", FOREIGN_LAB_IN_FOLDER: "bob",
+        }
+        return SimpleNamespace(
+            owner=owners[filename], id=filename.replace("/", "-").replace(".json", ""),
+        ) if filename in owners else None
+
+    monkeypatch.setattr(LabService, "get_lab_by_filename", lookup)
     yield labs
     app.dependency_overrides.clear()
 
 
 @pytest.fixture()
 def lab_reads(monkeypatch):
-    """Record every way a route can reach a lab file or its DB record."""
+    """Record lab file access before the caller is authorized."""
     calls: list[tuple[str, tuple]] = []
 
     def _recording(name, real):
@@ -208,11 +238,6 @@ def lab_reads(monkeypatch):
         _recording("manage._resolve_lab_file", manage_router._resolve_lab_file),
     )
 
-    async def _get_lab_by_filename(self, filename):
-        calls.append(("get_lab_by_filename", (filename,)))
-        return None
-
-    monkeypatch.setattr(LabService, "get_lab_by_filename", _get_lab_by_filename)
     return calls
 
 
@@ -224,10 +249,10 @@ def test_sweep_finds_the_formerly_unchecked_routes():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("method", "route_path"), _lab_path_routes())
-async def test_scoped_user_is_refused_a_lab_outside_their_folder(
+async def test_root_user_is_refused_another_users_private_lab(
     method, route_path, labs_dir, lab_reads
 ):
-    app.dependency_overrides[get_current_user] = _scoped_user
+    app.dependency_overrides[get_current_user] = _root_user
     app.dependency_overrides[get_db] = lambda: None
     before = (labs_dir / FOREIGN_LAB).read_text()
 
@@ -293,6 +318,7 @@ async def _network_and_link_round_trip(lab_path: str, labs_dir) -> None:
     ("user", "lab_path"),
     [
         pytest.param(_scoped_user, OWN_LAB, id="owner-in-own-folder"),
+        pytest.param(_root_user, OWN_LAB_OUTSIDE_FOLDER, id="owner-with-default-root"),
         pytest.param(_scoped_user, SHARED_LAB, id="scoped-user-in-shared"),
         pytest.param(_admin, FOREIGN_LAB, id="admin-anywhere"),
     ],
@@ -302,6 +328,41 @@ async def test_callers_who_can_open_the_lab_still_succeed(user, lab_path, labs_d
     await _network_and_link_round_trip(lab_path, labs_dir)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user", "lab_path"),
+    [
+        (_scoped_user, FOREIGN_LAB_IN_FOLDER),
+        (_root_editor, FOREIGN_LAB),
+        (_scoped_user, UNREGISTERED_LAB),
+    ],
+)
+async def test_private_lab_refuses_nonowners_and_unregistered_files(user, lab_path, labs_dir, lab_reads):
+    app.dependency_overrides[get_current_user] = user
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        response = await c.get(f"/api/labs/{lab_path}")
+    assert response.status_code == 403
+    assert lab_reads == []
+
+
+@pytest.mark.asyncio
+async def test_owner_can_read_lab_outside_configured_folder(labs_dir):
+    app.dependency_overrides[get_current_user] = _scoped_user
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        response = await c.get(f"/api/labs/{OWN_LAB_OUTSIDE_FOLDER}/nodes")
+    assert response.json()["code"] == 200, response.text
+
+
+@pytest.mark.asyncio
+async def test_shared_symlink_does_not_expose_a_private_lab(labs_dir, lab_reads):
+    app.dependency_overrides[get_current_user] = _root_user
+    (labs_dir / "Shared" / "alias.json").symlink_to(labs_dir / FOREIGN_LAB)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        response = await c.get("/api/labs/Shared/alias.json")
+    assert response.status_code == 403
+    assert lab_reads == []
+
+
 def test_every_lab_path_route_declares_the_access_dependency():
     # The behavioural sweep cannot see a host action a handler runs before
     # its own refusal, so also require the dependency itself on every route.
@@ -309,7 +370,7 @@ def test_every_lab_path_route_declares_the_access_dependency():
     for route in app.routes:
         if not (isinstance(route, APIRoute) and "{lab_path" in route.path):
             continue
-        if any((m, route.path) in ADMIN_ONLY_ROUTES for m in route.methods):
+        if any((m, route.path) in ADMIN_ONLY_ROUTES | DELETE_REPLAY_ROUTES for m in route.methods):
             continue
         calls = {dep.call for dep in route.dependant.dependencies}
         if require_lab_access not in calls:
