@@ -1704,19 +1704,19 @@ class AgentLoop:
             call.body = _error(403, "This turn may not use the built-in consoles.", reason="console_disabled")
             return
         try:
-            scoped = svc._scoped_target(user, lab, principal)
-            lab_file, data = await lab_tasks.load_lab(scoped)
-            commands = lab_console_commands.get_console_command_service()
-            kwargs = dict(
-                user=user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, data), lab_data=data, node_id=node_id,
-                audit=svc._console_audit(user, scoped, data, node_id),
-            )
-            if console is not None:
-                result = await commands.open_console(
-                    **kwargs, console=console, request_open=lambda data: svc._console_open_request(self.turn, data),
+            async with svc._scoped_target(user, lab, principal) as scoped:
+                lab_file, data = await lab_tasks.load_lab(scoped)
+                commands = lab_console_commands.get_console_command_service()
+                kwargs = dict(
+                    user=user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, data), lab_data=data, node_id=node_id,
+                    audit=svc._console_audit(user, scoped, data, node_id),
                 )
-            else:
-                result = await commands.probe_prompt(**kwargs)
+                if console is not None:
+                    result = await commands.open_console(
+                        **kwargs, console=console, request_open=lambda data: svc._console_open_request(self.turn, data),
+                    )
+                else:
+                    result = await commands.probe_prompt(**kwargs)
         except (lab_tasks.TaskError, AssistantRefusal) as exc:
             call.body = _error(exc.status, exc.message, reason=exc.reason)
             return
@@ -1785,31 +1785,31 @@ class AgentLoop:
             call.body = _error(403, "Open a lab first: tasks belong to the lab the assistant is open in.", reason="no_open_lab")
             return
         try:
-            scoped = svc._scoped_target(turn.principal, self.conversation.lab, turn.credential)
-            if call.name == "check_my_work":
-                task_id = call.args.get("task_id")
-                fault_task = isinstance(task_id, str) and lab_faults.TASK_ID_RE.fullmatch(task_id) is not None
-                if set(call.args) != {"task_id", "step_id"} or not all(
-                    (isinstance(call.args[key], int) and not isinstance(call.args[key], bool))
-                    or (key == "task_id" and fault_task) for key in call.args
-                ):
-                    call.body = _error(422, "Send task_id and step_id as integers (a practice fault's task_id as its "
-                                            "\"fault:...\" id).")
+            async with svc._scoped_target(turn.principal, self.conversation.lab, turn.credential) as scoped:
+                if call.name == "check_my_work":
+                    task_id = call.args.get("task_id")
+                    fault_task = isinstance(task_id, str) and lab_faults.TASK_ID_RE.fullmatch(task_id) is not None
+                    if set(call.args) != {"task_id", "step_id"} or not all(
+                        (isinstance(call.args[key], int) and not isinstance(call.args[key], bool))
+                        or (key == "task_id" and fault_task) for key in call.args
+                    ):
+                        call.body = _error(422, "Send task_id and step_id as integers (a practice fault's task_id as its "
+                                                "\"fault:...\" id).")
+                        return
+                    credential = getattr(turn.credential, "credential_id", None)
+                    async with svc._db() as db:
+                        result = await lab_tasks.get_task_checker().check(
+                            user=turn.principal, scoped=scoped, task_id=task_id, step_id=call.args["step_id"],
+                            settings=svc._settings(), credential_id=credential, db=db,
+                        )
+                    call.ok, call.body = True, {key: result[key] for key in ("status", "reason", "evidence")}
                     return
-                credential = getattr(turn.credential, "credential_id", None)
+                lab_file, data = await lab_tasks.load_lab(scoped)
+                lab_id = lab_tasks.lab_identity(lab_file, data)
+                progress = await lab_tasks.read_progress(lab_file, lab_id, turn.user)
                 async with svc._db() as db:
-                    result = await lab_tasks.get_task_checker().check(
-                        user=turn.principal, scoped=scoped, task_id=task_id, step_id=call.args["step_id"],
-                        settings=svc._settings(), credential_id=credential, db=db,
-                    )
-                call.ok, call.body = True, {key: result[key] for key in ("status", "reason", "evidence")}
-                return
-            lab_file, data = await lab_tasks.load_lab(scoped)
-            lab_id = lab_tasks.lab_identity(lab_file, data)
-            progress = await lab_tasks.read_progress(lab_file, lab_id, turn.user)
-            async with svc._db() as db:
-                faults = await lab_faults.open_tasks(turn.principal, scoped, lab_file, data, db, lab_id)
-            call.ok, call.body = True, {"tasks": lab_tasks.model_view(lab_tasks.read_tasks(data), progress, faults)}
+                    faults = await lab_faults.open_tasks(turn.principal, scoped, lab_file, data, db, lab_id)
+                call.ok, call.body = True, {"tasks": lab_tasks.model_view(lab_tasks.read_tasks(data), progress, faults)}
         except lab_tasks.TaskError as exc:
             call.body = _error(exc.status, exc.message, reason=exc.reason)
         except AssistantRefusal as exc:

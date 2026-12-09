@@ -13,12 +13,14 @@ import json
 import time
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
+from app.database import get_db
 from app.dependencies import get_current_user
 from app.routers import labs
 from app.routers import lab_startup_config as routes
@@ -562,6 +564,9 @@ def client(monkeypatch, service, *, token=None, authenticated=True, html5=True, 
         return user
 
     application.dependency_overrides[get_current_user] = current_user
+    application.dependency_overrides[get_db] = lambda: SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: None)),
+    )
     monkeypatch.setattr(routes, "get_startup_config", lambda: service)
     monkeypatch.setattr(routes, "_authorizer", lambda principal, scoped: allowed)
     return AsyncClient(transport=ASGITransport(app=application), base_url="http://testserver")
@@ -639,7 +644,9 @@ async def test_requests_cannot_carry_commands_and_access_rules_apply(env, monkey
     ({"scopes": frozenset()}, "scope"),
     ({"permits": False}, "lab_access"),
     ({"html5": False}, "lab_access"),
-    ({"folder": "/elsewhere", "role": "user"}, "lab_access"),
+    ({"folder": "/", "role": "user", "owner": "bob"}, "lab_access"),
+    ({"folder": "/elsewhere", "role": "user", "owner": "admin"}, None),
+    ({"folder": "/elsewhere", "role": "user", "path": "Shared/test-lab.json"}, None),
 ])
 @pytest.mark.asyncio
 async def test_the_credential_is_read_again_before_a_write(monkeypatch, changes, expected):
@@ -657,6 +664,11 @@ async def test_the_credential_is_read_again_before_a_write(monkeypatch, changes,
         return current
 
     class Session:
+        async def execute(self, _statement):
+            owner = changes.get("owner")
+            row = None if owner is None else SimpleNamespace(id="test-lab-id", owner=owner)
+            return SimpleNamespace(scalar_one_or_none=lambda: row)
+
         async def __aenter__(self):
             return self
 
@@ -665,4 +677,4 @@ async def test_the_credential_is_read_again_before_a_write(monkeypatch, changes,
 
     monkeypatch.setattr(routes, "lookup_pat", lookup)
     monkeypatch.setattr(routes, "async_session_maker", Session)
-    assert await routes._authorizer(TOKEN, "test-lab.json")() == expected
+    assert await routes._authorizer(TOKEN, changes.get("path", "test-lab.json"))() == expected

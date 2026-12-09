@@ -1028,7 +1028,12 @@ async def test_bodies_cannot_carry_commands_hosts_ports_or_unknown_fields(env, m
 @pytest.mark.asyncio
 async def test_lab_scope_and_html5_entitlement_apply_to_every_lab_route(env, monkeypatch):
     lab_routes = EVERY_ROUTE[:6]
-    application = make_app(monkeypatch, env.service, username="outsider", role="user", folder="/users/outsider")
+
+    async def lookup_registration(_service, _path):
+        return SimpleNamespace(owner="admin")
+
+    monkeypatch.setattr(labs.LabService, "get_lab_by_filename", lookup_registration)
+    application = make_app(monkeypatch, env.service, username="outsider", role="user", folder="/")
     async with client(application) as http:
         responses = [await http.request(method, path, json=body) for method, path, body in lab_routes]
     assert [response.status_code for response in responses] == [403] * len(lab_routes), [r.text for r in responses]

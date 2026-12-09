@@ -38,7 +38,9 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database import get_db
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
 from app.routers import labs
@@ -300,7 +302,7 @@ def _html5_denied(current_user: UserRead) -> JSONResponse | None:
 def _lab(current_user: UserRead, lab_path: str) -> tuple[str, Path, dict] | JSONResponse:
     """``(scoped path, lab file, lab data)`` or the error response to return."""
     try:
-        scoped = labs._scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped = labs._existing_lab_path(lab_path)
         lab_file = _recording_lab_file(scoped)
         return scoped, lab_file, _read_lab_data(scoped)
     except LegacyLabSchemaError as exc:
@@ -623,6 +625,7 @@ async def list_console_approvals(request: Request, current_user: UserRead = Depe
 async def decide_console_approval(
     approval_id: str, request: Request, body: DecisionBody,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Approve or deny a waiting configuration write of the signed-in account."""
     if (refusal := _session_required(request)) is not None:
@@ -632,6 +635,11 @@ async def decide_console_approval(
         # Only after this ownership check does anything read the lab the
         # approval names; another account's approval reads as not found.
         lab_path = service.approval_lab(approval_id, username=current_user.username)
+        if body.approve:
+            try:
+                lab_path = await labs.authorize_lab_access(current_user, lab_path, db)
+            except labs.LabAccessDenied:
+                return _failure(403, "Access denied.")
         approval, stale = service.decide(
             approval_id, username=current_user.username, approve=body.approve, note=body.note.strip(),
             read_lab=_reader(lab_path.lstrip("/")),

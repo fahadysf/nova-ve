@@ -228,7 +228,9 @@ async def test_only_a_signed_in_session_can_list_or_decide(app, env):
 async def test_the_list_shows_only_the_signed_in_accounts_approvals(app, env):
     async with _client(app, CI) as token:
         mine = await _draft(token)
-    other = SimpleNamespace(user=_member("/team"), credential_id="nova_b", name="B", scopes=frozenset())
+    other_admin = _admin()
+    other_admin.username = "bob"
+    other = SimpleNamespace(user=other_admin, credential_id="nova_b", name="B", scopes=frozenset())
     PRINCIPALS["nova_b"] = other
     try:
         async with _client(app, "nova_b") as token:

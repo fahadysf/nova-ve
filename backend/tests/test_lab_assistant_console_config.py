@@ -24,7 +24,7 @@ from app.services import lab_console_commands as lcc
 from app.services.lab_assistant import Conversation, LabAssistantService, Turn
 from tests.api_token_fakes import account
 from tests.console_fakes import FakeIol
-from tests.test_lab_assistant import BASE, EXISTING_FILE, event, layout_lab, parse_sse
+from tests.test_lab_assistant import BASE, EXISTING_FILE, event, layout_lab, parse_sse, transfer_assistant_lab
 from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     ALICE,
     call,
@@ -384,9 +384,9 @@ async def test_a_run_that_configured_nothing_keeps_the_plan_approvable(client, c
     assert again.status_code == 200 and len(console.engine.calls) == 2  # the engine ran again
 
 
-async def test_lost_lab_access_is_refused_before_anything_is_typed(client, console, who):
+async def test_lost_lab_access_is_refused_before_anything_is_typed(client, console, engine):
     plan, _ = await plan_of(client, console)
-    who["user"] = account("alice", "user", "/elsewhere")
+    transfer_assistant_lab(engine)
     response = await apply(client, plan["id"])
     assert response.status_code == 403 and response.json()["reason"] == "access_denied"
     assert not console.engine.calls
@@ -820,11 +820,12 @@ async def test_scrub_targets_skip_addresses_numbers_and_keywords():
     assert "S3cr3t-Pa55" in service_module._scrub_targets(ios, [f"tacacs-server key {SECRET}"])
 
 
-async def test_the_last_run_as_a_device_source_is_only_the_users_own(client, console, who):
+async def test_the_last_run_as_a_device_source_is_only_the_users_own(client, console, who, engine):
     console.engine.screen = "Router#"
     first, _ = await plan_of(client, console, node_id=1, lines=["hostname Core"])
     assert (await apply(client, first["id"])).status_code == 200
     console.engine.screen = None
+    transfer_assistant_lab(engine)
     who["user"] = account("bob", "user", "/team")
     other, _ = await plan_of(client, console)
     assert other["preview"]["diff"]["device_confirmed"] is False and other["preview"]["diff"]["host"] is None

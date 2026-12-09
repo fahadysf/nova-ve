@@ -28,9 +28,9 @@ from app.models.api_token import ApiToken
 from app.models.lab import LabBuildReceipt, LabMeta
 from app.models.user import User
 from app.routers import lab_authoring, labs
-from app.services import audit_service, lab_service, network_service
+from app.services import audit_service, lab_build_store, lab_service, network_service
 from app.services import lab_authoring as authoring
-from app.services.lab_lock import folder_namespace_lock_async, lab_lock, lab_lock_async
+from app.services.lab_lock import folder_namespace_lock_async, lab_lock_async
 from app.services.node_runtime_service import NodeRuntimeError
 
 pytestmark = pytest.mark.asyncio
@@ -314,14 +314,19 @@ async def test_routes_are_mounted_once_ahead_of_the_catch_all():
 # -- clone ---------------------------------------------------------------------
 
 
-async def test_clone_copies_the_design_with_fresh_identity_and_no_runtime_state(env):
-    before = (env.labs / SOURCE).read_bytes()
-    response = await _clone(env, name="Routing two")
+@pytest.fixture
+def clone_env(env):
+    _register(env)
+    return env
+
+async def test_clone_copies_the_design_with_fresh_identity_and_no_runtime_state(clone_env):
+    before = (clone_env.labs / SOURCE).read_bytes()
+    response = await _clone(clone_env, name="Routing two")
     assert response.status_code == 201, response.text
     result = response.json()["data"]
-    assert (env.labs / SOURCE).read_bytes() == before
-    assert _rows(env) == {COPY: "alice"}
-    raw = (env.labs / COPY).read_text()
+    assert (clone_env.labs / SOURCE).read_bytes() == before
+    assert _rows(clone_env) == {SOURCE: "alice", COPY: "alice"}
+    raw = (clone_env.labs / COPY).read_text()
     for leaked in ("hunter2", "s3cret", "replay-me", "mystery_session", "cookie", "4242", "host-9",
                    "nvoldbridge", "nvimplicit", "10.0.0.9", "telnet://secret", "attach_generation",
                    "50:00:00:aa:bb:00", SOURCE_ID, "22222222-2222"):
@@ -351,10 +356,10 @@ async def test_clone_copies_the_design_with_fresh_identity_and_no_runtime_state(
     assert result["resources"] == {"cpu": 4, "ram_mb": 512}
     assert {"nodes.1.extras.console_password", "nodes.1.extras.environment.API_TOKEN",
             "networks.2.shared", "links.lnk_001.control"} <= set(result["stripped"])
-    assert [event for event, _ in env.events] == ["lab.create"]
+    assert [event for event, _ in clone_env.events] == ["lab.create"]
 
 
-async def test_clone_is_deterministic_apart_from_the_new_identity(env):
+async def test_clone_is_deterministic_apart_from_the_new_identity(clone_env):
     source = authoring.read_source(SOURCE)
     lab_id = str(uuid.uuid4())
     first, second = (
@@ -366,27 +371,27 @@ async def test_clone_is_deterministic_apart_from_the_new_identity(env):
     assert first == second
 
 
-async def test_replay_answers_with_the_first_clone_even_after_the_source_is_gone(env):
-    first = await _clone(env, key="k1")
-    (env.labs / SOURCE).unlink()
-    again = await _clone(env, key="k1")
+async def test_replay_answers_with_the_first_clone_even_after_the_source_is_gone(clone_env):
+    first = await _clone(clone_env, key="k1")
+    (clone_env.labs / SOURCE).unlink()
+    again = await _clone(clone_env, key="k1")
     assert (first.status_code, again.status_code) == (201, 200)
     assert again.json()["data"] == {**first.json()["data"], "replayed": True}
-    assert _receipts(env) == [COPY]
-    assert len(env.events) == 1
+    assert _receipts(clone_env) == [COPY]
+    assert len(clone_env.events) == 1
 
 
-async def test_reused_key_or_occupied_destination_is_a_conflict(env):
-    assert (await _clone(env, key="k1")).status_code == 201
-    original = (env.labs / COPY).read_bytes()
+async def test_reused_key_or_occupied_destination_is_a_conflict(clone_env):
+    assert (await _clone(clone_env, key="k1")).status_code == 201
+    original = (clone_env.labs / COPY).read_bytes()
     for kwargs in ({"key": "k1", "name": "different"}, {"key": "k2"}, {}):
-        response = await _clone(env, **kwargs)
+        response = await _clone(clone_env, **kwargs)
         assert (response.status_code, response.json()["reason"]) == (409, "destination_conflict")
-    assert (env.labs / COPY).read_bytes() == original and _receipts(env) == [COPY]
+    assert (clone_env.labs / COPY).read_bytes() == original and _receipts(clone_env) == [COPY]
 
 
-async def test_concurrent_duplicates_create_one_lab(env):
-    async with _client(env) as client:
+async def test_concurrent_duplicates_create_one_lab(clone_env):
+    async with _client(clone_env) as client:
         responses = await asyncio.gather(*(
             client.post(CLONE, json={"source": SOURCE, "destination": COPY}, headers={"Idempotency-Key": "k"})
             for _ in range(3)
@@ -399,22 +404,25 @@ async def test_concurrent_duplicates_create_one_lab(env):
     {"source": "other/source.json"},
     {"destination": "other/copy.json"},
 ])
-async def test_account_must_reach_both_paths(env, body):
-    _write(env, "other/source.json")
-    response = await _clone(env, **body)
+async def test_account_must_reach_both_paths(clone_env, body):
+    _write(clone_env, "other/source.json")
+    _register(clone_env, "other/source.json", owner="bob", lab_id=str(uuid.uuid4()))
+    response = await _clone(clone_env, **body)
     assert (response.status_code, response.json()["reason"]) == (403, "access_denied")
-    assert not (env.labs / COPY).exists() and not (env.labs / "other/copy.json").exists()
+    assert not (clone_env.labs / COPY).exists() and not (clone_env.labs / "other/copy.json").exists()
 
 
-async def test_token_restrictions_apply_to_both_paths_and_to_replays(env):
-    _write(env, "team/area/source.json")
+async def test_token_restrictions_apply_to_both_paths_and_to_replays(clone_env):
+    lab_id = str(uuid.uuid4())
+    _write(clone_env, "team/area/source.json", data=_source_lab(lab_id))
+    _register(clone_env, "team/area/source.json", lab_id=lab_id)
     for body in ({"destination": "team/area/copy.json"}, {"source": "team/area/source.json"}):
-        assert (await _clone(env, "narrow", **body)).status_code == 403
-    assert (await _clone(env, "readonly")).json()["reason"] == "insufficient_scope"
+        assert (await _clone(clone_env, "narrow", **body)).status_code == 403
+    assert (await _clone(clone_env, "readonly")).json()["reason"] == "insufficient_scope"
     inside = {"source": "team/area/source.json", "destination": "team/area/copy.json"}
-    assert (await _clone(env, "narrow", key="k", **inside)).status_code == 201
-    env.principals["narrow"] = _principal("nova_narrow", prefix="team/elsewhere")
-    assert (await _clone(env, "narrow", key="k", **inside)).status_code == 403
+    assert (await _clone(clone_env, "narrow", key="k", **inside)).status_code == 201
+    clone_env.principals["narrow"] = _principal("nova_narrow", prefix="team/elsewhere")
+    assert (await _clone(clone_env, "narrow", key="k", **inside)).status_code == 403
 
 
 @pytest.mark.parametrize("field", ["source", "destination"])
@@ -422,72 +430,91 @@ async def test_token_restrictions_apply_to_both_paths_and_to_replays(env):
     "team/../other/x.json", "team//x.json", "team/./x.json", "team\\x.json", "team/x", "//team/x.json",
     ".folder-deletions/x.json",
 ])
-async def test_noncanonical_paths_are_refused(env, field, path):
-    response = await _clone(env, **{field: path})
+async def test_noncanonical_paths_are_refused(clone_env, field, path):
+    response = await _clone(clone_env, **{field: path})
     assert (response.status_code, response.json()["reason"]) == (422, "invalid_path")
 
 
-async def test_symlinks_and_self_clone_are_refused(env):
-    (env.labs / "team/alias.json").symlink_to(env.labs / SOURCE)
-    assert (await _clone(env, source="team/alias.json")).json()["reason"] == "invalid_path"
-    assert (await _clone(env, destination=SOURCE)).json()["reason"] == "invalid_path"
-    assert (await _clone(env, source="team/missing.json")).status_code == 404
-    assert _receipts(env) == []
+async def test_symlinks_and_self_clone_are_refused(clone_env):
+    (clone_env.labs / "team/alias.json").symlink_to(clone_env.labs / SOURCE)
+    assert (await _clone(clone_env, source="team/alias.json")).json()["reason"] == "invalid_path"
+    assert (await _clone(clone_env, destination=SOURCE)).json()["reason"] == "invalid_path"
+    assert (await _clone(clone_env, source="team/missing.json")).status_code == 403
+    assert _receipts(clone_env) == []
 
 
 @pytest.mark.parametrize("body, status, reason", [
     ({"expected_revision": 6}, 412, "stale_revision"),
     ({"expected_lab_id": "someone-else"}, 409, "lab_identity_changed"),
 ])
-async def test_clone_preconditions(env, body, status, reason):
-    response = await _clone(env, **body)
+async def test_clone_preconditions(clone_env, body, status, reason):
+    response = await _clone(clone_env, **body)
     assert (response.status_code, response.json()["reason"]) == (status, reason)
-    assert not (env.labs / COPY).exists() and _receipts(env) == []
+    assert not (clone_env.labs / COPY).exists() and _receipts(clone_env) == []
 
 
-async def test_source_is_read_under_its_lock(env, monkeypatch):
-    monkeypatch.setattr(authoring, "lab_lock", functools.partial(lab_lock, timeout_s=0.1))
-    async with lab_lock_async(SOURCE, env.labs):
-        response = await _clone(env)
+async def test_source_is_read_under_its_lock(clone_env, monkeypatch):
+    monkeypatch.setattr(lab_service, "lab_lock_async", functools.partial(lab_lock_async, timeout_s=0.1))
+    async with lab_lock_async(SOURCE, clone_env.labs):
+        response = await _clone(clone_env)
     assert (response.status_code, response.json()["reason"]) == (503, "lab_busy")
-    assert not (env.labs / COPY).exists() and _receipts(env) == []
+    assert not (clone_env.labs / COPY).exists() and _receipts(clone_env) == []
 
 
-async def test_clone_into_a_folder_that_does_not_exist_yet(env):
-    response = await _clone(env, destination="team/new/deep/copy.json")
+async def test_clone_checks_source_ownership_after_waiting_for_its_lock(clone_env, monkeypatch):
+    real_lock = lab_build_store.lab_membership_lock
+    waiting = asyncio.Event()
+
+    def announce(*args, **kwargs):
+        waiting.set()
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(lab_build_store, "lab_membership_lock", announce)
+    async with lab_lock_async(SOURCE, clone_env.labs):
+        task = asyncio.create_task(_clone(clone_env))
+        await waiting.wait()
+        _change(clone_env, LabMeta, uuid.UUID(SOURCE_ID), owner="bob")
+    response = await task
+
+    assert (response.status_code, response.json()["reason"]) == (403, "access_denied")
+    assert not (clone_env.labs / COPY).exists() and _receipts(clone_env) == []
+
+
+async def test_clone_into_a_folder_that_does_not_exist_yet(clone_env):
+    response = await _clone(clone_env, destination="team/new/deep/copy.json")
     assert response.status_code == 201, response.text
 
 
-async def test_external_networks_need_a_session_or_an_unrestricted_admin_token(env, monkeypatch):
+async def test_external_networks_need_a_session_or_an_unrestricted_admin_token(clone_env, monkeypatch):
     monkeypatch.setattr("app.services.host_net.bridge_exists", lambda _: True)
     data = _source_lab()
     data["networks"]["2"].update(type="bridge_cloud", config={"host_bridge": "br-eth1"})
-    _write(env, data=data)
-    refused = await _clone(env, "ci")
+    _write(clone_env, data=data)
+    refused = await _clone(clone_env, "ci")
     assert (refused.status_code, refused.json()["reason"]) == (403, "external_network_denied")
-    assert not (env.labs / COPY).exists()
-    assert (await _clone(env, "admin")).status_code == 201
+    assert not (clone_env.labs / COPY).exists()
+    assert (await _clone(clone_env, "admin")).status_code == 201
 
 
-async def test_a_managed_subnet_that_would_collide_is_refused_whole(env):
+async def test_a_managed_subnet_that_would_collide_is_refused_whole(clone_env):
     data = _source_lab()
     data["networks"]["2"]["config"] = {
         "cidr": "10.77.0.0/24", "dhcp": True, "dhcp_server": "10.77.0.1",
         "dhcp_start": "10.77.0.10", "dhcp_end": "10.77.0.99",
     }
-    _write(env, data=data)
-    response = await _clone(env)
+    _write(clone_env, data=data)
+    response = await _clone(clone_env)
     assert response.status_code == 409, response.text
     assert response.json()["reason"] == "network_conflict"
-    assert not (env.labs / COPY).exists() and _rows(env) == {} and _receipts(env) == []
+    assert not (clone_env.labs / COPY).exists() and _rows(clone_env) == {SOURCE: "alice"} and _receipts(clone_env) == []
 
 
-async def test_dangling_links_are_not_copied_silently(env):
+async def test_dangling_links_are_not_copied_silently(clone_env):
     data = _source_lab()
     data["links"][0]["to"] = {"network_id": 99}
-    _write(env, data=data)
-    assert (await _clone(env)).json()["reason"] == "unreadable_lab"
-    assert not (env.labs / COPY).exists()
+    _write(clone_env, data=data)
+    assert (await _clone(clone_env)).json()["reason"] == "unreadable_lab"
+    assert not (clone_env.labs / COPY).exists()
 
 
 # -- delete: the whole approval flow ----------------------------------------------
@@ -599,6 +626,8 @@ async def test_changed_or_replaced_lab_makes_the_approval_stale(env, when, chang
     response = await (_decide(env, approval["id"]) if when == "decision" else _apply(env, approval["id"]))
     assert (response.status_code, response.json()["reason"]) == (409, "approval_stale")
     assert response.json()["data"]["reason"] == reason
+    if reason == "lab_identity":
+        assert "current_revision" not in response.json()["data"]
     assert (await _apply(env, approval["id"])).json()["reason"] == "approval_stale"
     assert env.teardown == [] and (env.labs / SOURCE).exists() and _rows(env) == {SOURCE: "alice"}
 
@@ -610,14 +639,14 @@ async def test_runtime_bookkeeping_does_not_stale_an_approval(env):
     assert (await _apply(env, approval["id"])).status_code == 200
 
 
-async def test_registration_change_makes_the_approval_stale(env):
+async def test_registration_change_revokes_the_delete_access(env):
     _register(env)
     approval = await _approved(env)
     with Session(env.engine) as db:
         db.scalars(select(LabMeta)).one().owner = "bob"
         db.commit()
     response = await _apply(env, approval["id"])
-    assert response.json()["data"]["reason"] == "registration_changed"
+    assert (response.status_code, response.json()["reason"]) == (403, "access_denied")
     assert (env.labs / SOURCE).exists()
 
 
@@ -651,7 +680,7 @@ async def test_symlink_replacement_is_not_followed(env):
 
 async def test_delete_follows_the_account_rules_at_request_and_apply(env):
     _register(env, owner="bob")
-    assert (await _draft(env)).json()["reason"] == "access_denied"
+    assert (await _draft(env)).status_code == 403
     admin = await _draft(env, "admin")
     assert admin.status_code == 201
 
@@ -668,7 +697,7 @@ async def test_a_role_lost_after_approval_blocks_the_delete(env):
 
 
 async def test_unregistered_lab_needs_an_admin(env):
-    assert (await _draft(env)).json()["reason"] == "access_denied"
+    assert (await _draft(env)).status_code == 403
     approval = (await _draft(env, "admin")).json()["data"]
     await _decide(env, approval["id"], user=ADMIN)
     assert (await _apply(env, approval["id"], "admin")).status_code == 200
@@ -771,7 +800,6 @@ LOST_AUTHORITY = {
     "account_deleted": ((User, "alice", {}), 403, "credential_revoked"),
     "write_scope_removed": ((ApiToken, _token_id(1), {"scopes": ["labs:read"]}), 403, "insufficient_scope"),
     "token_narrowed": ((ApiToken, _token_id(1), {"lab_prefix": "team/area"}), 403, "access_denied"),
-    "account_folder_moved": ((User, "alice", {"folder": "/elsewhere"}), 403, "access_denied"),
 }
 
 

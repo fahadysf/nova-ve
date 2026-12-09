@@ -224,7 +224,7 @@ def _binding_problem(record: _Record, data: dict) -> str | None:
 
 def _stale_body(record: _Record, problem: str, revision: int | None = None) -> dict:
     data: dict[str, Any] = {"reason": problem}
-    if revision is not None:
+    if revision is not None and problem != "lab_identity":
         data["current_revision"] = revision
     return {
         "code": 409, "status": "fail", "reason": "approval_stale", "approval_id": record.approval.id,
@@ -277,6 +277,10 @@ async def _wipe_under_lock(record: _Record, lab_path: str, principal: Any, db: A
             if time.time() >= record.expires_at:
                 _finish(record, "expired")
                 return _failure(409, "The approval expired. Request a new one.", reason="approval_expired"), "expired"
+            try:
+                await labs.authorize_lab_access(principal.user, record.path, db)
+            except labs.LabAccessDenied:
+                return _failure(403, "Access denied."), None
             if error is not None:
                 return await _stale(record, "lab_unreadable", actor), "stale"
             problem = _binding_problem(record, lab.data)
@@ -348,8 +352,8 @@ async def apply_wipe(approval_id: str, lab_path: str, principal: Any, db: AsyncS
     if record.approval.actor != principal.user.username:
         return _failure(403, "This approval belongs to another account.", reason="approval_forbidden")
     try:
-        path = labs._scoped_lab_path(principal.user, lab_path, treat_as_absolute=True)
-    except PermissionError:
+        path = await labs.authorize_lab_access(principal.user, lab_path, db)
+    except labs.LabAccessDenied:
         return _failure(403, "Access denied.")
     if path != record.path:
         return _failure(409, "The approval was requested for another lab.", reason="approval_lab_mismatch",
@@ -388,19 +392,19 @@ async def apply_wipe(approval_id: str, lab_path: str, principal: Any, db: AsyncS
 @router.post("/{lab_path:path}/nodes/wipe/approvals", dependencies=[LAB_ACCESS], status_code=201,
              response_model=WipeApprovalResponse, responses=_REFUSALS)
 async def request_wipe_approval(lab_path: str, request: Request, body: WipeApprovalRequest,
-                                current_user: UserRead = Depends(get_current_user)):
+                                current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """Request a draft wipe approval for exactly these nodes, bound to the calling token."""
     principal = _token(request)
     if principal is None:
         return _failure(403, _CREDENTIAL_REQUIRED, reason="credential_required")
     try:
-        path = labs._scoped_lab_path(principal.user, lab_path, treat_as_absolute=True)
+        path = await labs.authorize_lab_access(principal.user, lab_path, db)
         data = labs._read_lab_data(path)
     except labs.LegacyLabSchemaError as exc:
         return JSONResponse(status_code=422, content=labs._legacy_schema_response(exc))
     except FileNotFoundError:
         return _failure(404, ops._LAB_MISSING)
-    except PermissionError:
+    except (PermissionError, labs.LabAccessDenied):
         return _failure(403, "Access denied.")
 
     nodes = ops._nodes(data)
@@ -506,13 +510,18 @@ async def list_wipe_approvals(request: Request, current_user: UserRead = Depends
 @router.post("/_/wipe-approvals/{approval_id}/decision", response_model=WipeApprovalResponse,
              responses={409: {"description": "Already decided, expired or no longer current."}})
 async def decide_wipe_approval(approval_id: str, request: Request, body: WipeDecisionRequest,
-                               current_user: UserRead = Depends(get_current_user)):
+                               current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """Approve or deny a waiting wipe request of the signed-in account."""
     if (refusal := _session_required(request)) is not None:
         return refusal
     record = store.get(approval_id)
     if record is None or record.approval.actor != current_user.username:
         return _failure(404, "No such approval.", reason="approval_unknown")
+    if body.approve:
+        try:
+            await labs.authorize_lab_access(current_user, record.path, db)
+        except labs.LabAccessDenied:
+            return _failure(403, "Access denied.")
     if record.approval.state != "pending":
         return _failure(409, "This approval was already decided or is no longer waiting.", reason="approval_not_pending")
 

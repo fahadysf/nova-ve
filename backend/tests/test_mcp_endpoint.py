@@ -168,7 +168,7 @@ class Registry:
         self.calls.append(("list_prompts", principal_))
         return self.prompts
 
-    def get_prompt(self, principal_, name, args):
+    async def get_prompt(self, principal_, name, args):
         self.calls.append(("get_prompt", principal_, name, args))
         if self.prompt_error is not None:
             raise self.prompt_error
@@ -953,7 +953,10 @@ def subscriptions(client, monkeypatch):
     from app.services.ws_hub import WsHub
 
     monkeypatch.setattr(module, "ws_hub", WsHub())
-    monkeypatch.setattr(module, "_snapshot", lambda filename: {"id": "test-lab"})
+    async def authorize(principal, filename):
+        return filename, {"id": "test-lab"}
+
+    monkeypatch.setattr(module, "_authorized_snapshot", authorize)
     monkeypatch.setattr(module, "_RECHECK_SECONDS", 0.01)
     monkeypatch.setattr(module, "_current_targets", AsyncMock(side_effect=[True, False]))
     client.mcp_auth.tokens[TOKEN] = SimpleNamespace(

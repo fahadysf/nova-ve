@@ -51,13 +51,30 @@ def authored_labs(tmp_path, monkeypatch):
          "label": "A detail kept out of the default summary"}
         for node_id in (1, 2, 3)
     ]
-    for path in ("alice/class/routing.json", "alice/private.json", "bob/other.json", "Shared/sample.json"):
+    for path in ("alice/class/routing.json", "alice/private.json", "bob/other.json", "outside/owned.json",
+                 "alice/foreign.json", "Shared/sample.json"):
         destination = tmp_path / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(json.dumps(document))
     (tmp_path / "alice/class/alias.json").symlink_to(tmp_path / "bob/other.json")
     monkeypatch.setattr(mcp_tools.NodeRuntimeService, "enrich_nodes",
                         lambda _, doc: {key: dict(node, status=2) for key, node in doc["nodes"].items()})
+    owners = {
+        row: SimpleNamespace(filename=row, owner=owner, id="test-lab")
+        for row, owner in {
+            "alice/class/routing.json": "alice", "alice/private.json": "alice",
+            "bob/other.json": "bob", "outside/owned.json": "alice", "alice/foreign.json": "bob",
+        }.items()
+    }
+
+    async def find_lab(self, filename):
+        return owners.get(filename)
+
+    async def list_labs(self):
+        return list(owners.values())
+
+    monkeypatch.setattr(mcp_tools.LabService, "get_lab_by_filename", find_lab)
+    monkeypatch.setattr(mcp_tools.LabService, "list_labs", list_labs)
     return tmp_path
 
 
@@ -77,7 +94,7 @@ async def test_scope_filters_discovery_and_direct_tool_invocation(authored_labs)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path,code", [
     ("bob/other.json", 403), ("alice/private.json", 403),
-    ("alice/class/../../bob/other.json", 403), ("alice/class/alias.json", 404),
+    ("alice/class/../../bob/other.json", 403), ("alice/class/alias.json", 403),
 ])
 async def test_scope_applies_to_tools_and_resource_reads(authored_labs, path, code):
     read = principal("labs:read", prefix="alice/class")
@@ -86,6 +103,35 @@ async def test_scope_applies_to_tools_and_resource_reads(authored_labs, path, co
     with pytest.raises(mcp_tools.ToolError) as caught:
         await mcp_tools.read_resource(request(), read, "opaque", "nova-ve://labs/" + path)
     assert caught.value.code == code
+
+
+@pytest.mark.asyncio
+async def test_unrestricted_token_still_requires_ownership_or_shared(authored_labs):
+    read = principal("labs:read")
+    read.user.folder = "/"
+    listed = await mcp_tools.call_tool(request(), read, "opaque", "list_labs", {})
+    assert {entry["path"] for entry in content(listed)["labs"]} == {
+        "/alice/class/routing.json", "/alice/private.json", "/outside/owned.json", "/Shared/sample.json"
+    }
+    for lab in ("alice/foreign.json", "bob/other.json"):
+        refused = await mcp_tools.call_tool(request(), read, "opaque", "get_lab", {"lab": lab})
+        assert refused["isError"] and content(refused)["code"] == 403
+    allowed = await mcp_tools.call_tool(request(), read, "opaque", "get_lab", {"lab": "outside/owned.json"})
+    assert content(allowed)["lab"] == "outside/owned.json"
+
+
+@pytest.mark.asyncio
+async def test_replaced_lab_file_is_hidden_from_previous_owner(authored_labs):
+    path = authored_labs / "alice/class/routing.json"
+    replacement = json.loads(path.read_text())
+    replacement["id"] = "replacement-lab"
+    path.write_text(json.dumps(replacement))
+
+    read = principal("labs:read")
+    result = await mcp_tools.call_tool(request(), read, "opaque", "get_lab", {"lab": "alice/class/routing.json"})
+    assert result["isError"] and content(result)["code"] == 403
+    listed = await mcp_tools.call_tool(request(), read, "opaque", "list_labs", {})
+    assert "/alice/class/routing.json" not in {entry["path"] for entry in content(listed)["labs"]}
 
 
 @pytest.mark.asyncio

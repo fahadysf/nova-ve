@@ -15,7 +15,7 @@ from app.services import console_snippets as cs
 from app.services import mcp_tools
 from app.services.console_recording import lab_recordings_dir
 
-LAB = "alice/routing.json"
+LAB = "Shared/routing.json"
 LAB_ID = "read-tools-lab"
 
 
@@ -74,6 +74,12 @@ def labs_root(tmp_path, monkeypatch):
         destination = get_settings().LABS_DIR / path
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(json.dumps(document()))
+    async def get_lab(self, filename):
+        if filename in {LAB, "bob/other.json"}:
+            return SimpleNamespace(owner="bob", id=LAB_ID)
+        return None
+
+    monkeypatch.setattr(mcp_tools.LabService, "get_lab_by_filename", get_lab)
     monkeypatch.setattr(
         mcp_tools.NodeRuntimeService, "enrich_nodes",
         lambda _, doc: {key: {**node, "status": 2, "cpu_usage": 7, "ram_usage": 512, "disk_usage": 4096}
@@ -86,11 +92,6 @@ def labs_root(tmp_path, monkeypatch):
 @pytest.fixture
 def alice_session(monkeypatch):
     """Serve the real REST routes to ``alice`` (a plain user, not the lab owner)."""
-    async def get_lab(self, filename):
-        return SimpleNamespace(owner="someone-else")
-
-    monkeypatch.setattr("app.routers.recordings.LabService.get_lab_by_filename", get_lab)
-    monkeypatch.setattr("app.routers.snippets.LabService.get_lab_by_filename", get_lab)
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: None)
     monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: SimpleNamespace(
         username="alice", role="user", folder="alice", html5=True,

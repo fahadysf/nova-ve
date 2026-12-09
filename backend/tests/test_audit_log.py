@@ -1749,6 +1749,10 @@ def console_env(lab_env, monkeypatch):
     monkeypatch.setattr(NodeRuntimeService, "is_node_running", lambda self, lab_id, node_id: True)
     monkeypatch.setattr("app.routers.labs.get_console_recorder", lambda: _NoConsoleRelay())
     monkeypatch.setattr("app.routers.labs.Html5SessionService", _Guacamole)
+    async def lab_by_filename(self, filename):
+        return SimpleNamespace(owner="carol", id="audit-lab") if filename == LAB_FILE else None
+
+    monkeypatch.setattr("app.services.lab_service.LabService.get_lab_by_filename", lab_by_filename)
     # Each test starts with no console known to be open.
     monkeypatch.setattr(audit_service, "_open_consoles", audit_service._OpenConsoles())
     return lab_env
@@ -1914,8 +1918,8 @@ class TestConsoleOpenAndClose:
         assert event.lab_name is None
         assert event.target_id == 1
 
-    async def test_a_console_outside_a_users_folder_cannot_be_reported(self, audit_events, console_env, client):
-        alice = SimpleNamespace(username="alice", role="editor", html5=True, folder="/lanes/alice")
+    async def test_a_console_in_a_foreign_lab_cannot_be_reported(self, audit_events, console_env, client):
+        alice = SimpleNamespace(username="alice", role="editor", html5=True, folder="/")
         app.dependency_overrides[get_current_user] = lambda: alice
 
         response = await client.post(f"/api/labs/{LAB_FILE}/nodes/1/console/close")
@@ -1936,7 +1940,7 @@ class TestConsoleOpenAndClose:
         scoped = _admin("bob", role="editor")
         scoped.folder = "/lanes/bob"
         as_user(scoped)
-        denied = await _open_console(client)  # the lab is outside bob's folder
+        denied = await _open_console(client)  # Bob does not own the lab
 
         as_user(SimpleNamespace(username="carol", role="editor", html5=False, folder="/"))
         no_html5 = await _open_console(client)

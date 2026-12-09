@@ -2,6 +2,7 @@
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -305,7 +306,10 @@ async def test_layout_options_are_bounded(client, lab_root, query):
     assert (response.status_code, response.json()["reason"]) == (422, "invalid_request"), response.text
 
 
-async def test_layout_refuses_oversized_unidentified_and_malformed_labs(client, lab_root):
+async def test_layout_refuses_oversized_unidentified_and_malformed_labs(client, lab_root, monkeypatch):
+    admin = alice()
+    admin.role = "admin"
+    signed_in(monkeypatch, admin)
     many = {str(i): _node(i, f"R{i}", ethernet=0) for i in range(1, MAX_LAYOUT_OBJECTS + 2)}
     for options, reason in (
         ({"nodes": many, "networks": {}, "links": []}, "layout_too_large"),
@@ -322,9 +326,20 @@ async def test_reads_are_scoped_to_the_account_and_need_only_the_read_scope(clie
     write_lab(lab_root)
     assert (await client.get(url.replace("team/exercise", "team/missing"))).status_code == 404
     outsider = alice()
-    outsider.folder = "/elsewhere"
+    outsider.username = "bob"
+    outsider.folder = "/"
     signed_in(monkeypatch, outsider)
-    response = await client.get(url)
-    assert response.status_code != 200 or response.json()["code"] != 200
+    assert (await client.get(url)).status_code == 200
+
+    private_lab = LAB.removeprefix("Shared/")
+    private_path = lab_root / private_lab
+    private_path.parent.mkdir()
+    private_path.write_bytes((lab_root / LAB).read_bytes())
+
+    async def registration(_service, filename):
+        return SimpleNamespace(owner="alice", id=LAB_ID) if filename == private_lab else None
+
+    monkeypatch.setattr(LabService, "get_lab_by_filename", registration)
+    assert (await client.get(url.replace(LAB, private_lab))).status_code == 403
     suffix = url.rsplit("/", 1)[1]
     assert REST_PAT_ROUTES[("GET", f"/api/labs/{{lab_path:path}}/{suffix}")] == SCOPE_LABS_READ

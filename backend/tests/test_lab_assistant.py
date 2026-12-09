@@ -9,6 +9,7 @@ import asyncio
 import json
 import time
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -67,6 +68,7 @@ def db_engine(tmp_path, monkeypatch):
                 scalar=AsyncMock(wraps=session.scalar), delete=AsyncMock(wraps=session.delete),
             )
 
+    register_assistant_lab(engine, EXISTING_FILE, lab_id=EXISTING_ID)
     engine.open_db = open_db
     yield engine
     engine.dispose()
@@ -198,6 +200,25 @@ def lab_file(labs, filename="team/Routing-exercise.json"):
     return labs / filename
 
 
+def register_assistant_lab(engine, filename, *, owner="alice", lab_id=None):
+    with Session(engine) as session:
+        values = {"id": UUID(lab_id)} if lab_id else {}
+        session.add(LabMeta(filename=filename, path="/" + filename, name="Existing", owner=owner, **values))
+        session.commit()
+
+
+def replace_assistant_lab_registration(engine):
+    with Session(engine) as session:
+        session.get(LabMeta, UUID(EXISTING_ID)).id = UUID(OTHER_ID)
+        session.commit()
+
+
+def transfer_assistant_lab(engine, *, owner="bob"):
+    with Session(engine) as session:
+        session.get(LabMeta, UUID(EXISTING_ID)).owner = owner
+        session.commit()
+
+
 def write_lab(labs, filename, payload):
     path = labs / filename
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,7 +233,7 @@ def existing_lab(description="Existing"):
         "interfaces": [{"index": 0, "name": "eth0"}, {"index": 1, "name": "eth1"}], "extras": {"uuid": "u-1"},
     }
     return {
-        "schema": 2, "id": "11111111-1111-1111-1111-111111111111", "viewport": {"x": 0, "y": 0, "zoom": 1.0},
+        "schema": 2, "id": EXISTING_ID, "viewport": {"x": 0, "y": 0, "zoom": 1.0},
         "meta": {"name": "Existing", "description": description, "body": "Old instructions"},
         "nodes": {"1": node}, "networks": {}, "links": [], "defaults": {"link_style": "orthogonal"},
     }
@@ -287,7 +308,7 @@ async def test_turn_validates_the_design_and_streams_a_reviewable_plan(client, s
     assert plan["expires_in"] <= 600
     # Planning wrote nothing.
     assert not list(labs.rglob("*.json"))
-    assert registered_labs(db_engine) == []
+    assert registered_labs(db_engine) == [EXISTING_FILE]
     # Exactly one model call, with no tools, to the configured endpoint only.
     call = service.fake.calls[0]
     assert len(service.fake.calls) == 1
@@ -309,7 +330,7 @@ async def test_invalid_design_is_an_error_to_review_never_a_plan(client, service
     assert conversation["plan"] is None
     assert conversation["messages"][-1]["design_error"]
     assert not list(labs.rglob("*.json"))
-    assert registered_labs(db_engine) == []
+    assert registered_labs(db_engine) == [EXISTING_FILE]
 
 
 async def test_malformed_design_fields_are_reported_with_their_location(client, service):
@@ -407,12 +428,47 @@ async def test_lab_context_shrinks_to_its_budget(client, service, labs):
     assert len(current["nodes"]) < 79
 
 
-async def test_lab_target_is_scoped_to_the_caller(client, service, labs):
-    write_lab(labs, "other/secret.json", existing_lab())
-    refused = await client.post(f"{BASE}/turns", json={"message": "hi", "lab": "other/secret.json"})
+async def test_lab_target_requires_ownership_or_shared_access(client, service, labs, db_engine, app, monkeypatch):
+    foreign, owned, shared = "team/foreign.json", "other/owned.json", "Shared/published.json"
+    for index, filename in enumerate((foreign, owned, shared)):
+        lab_id = f"{index}aaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        write_lab(labs, filename, {**existing_lab(), "id": lab_id})
+        register_assistant_lab(db_engine, filename, owner="alice" if filename == owned else "bob", lab_id=lab_id)
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user(folder="/"))
+    refused = await client.post(f"{BASE}/turns", json={"message": "hi", "lab": foreign})
     assert refused.status_code == 403 and refused.json()["reason"] == "access_denied"
-    missing = await client.post(f"{BASE}/turns", json={"message": "hi", "lab": "team/absent.json"})
+    missing = await client.post(f"{BASE}/turns", json={"message": "hi", "lab": "Shared/absent.json"})
     assert missing.status_code == 404 and missing.json()["reason"] == "lab_not_found"
+    assert service.fake.calls == []
+
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user(folder="/team"))
+    for filename in (owned, shared):
+        listed = await client.get(f"{BASE}/status", params={"lab": filename})
+        assert listed.status_code == 200 and listed.json()["data"]["target"]["path"] == "/" + filename
+
+
+async def test_follow_up_rechecks_access_to_the_conversations_lab(client, service, labs, db_engine):
+    write_lab(labs, EXISTING_FILE, layout_lab())
+    initial = await client.post(f"{BASE}/turns", json={"message": "hi", "lab": EXISTING_FILE})
+    assert initial.status_code == 202, initial.text
+    turn = service._turns[initial.json()["data"]["id"]]
+    await turn.task
+    transfer_assistant_lab(db_engine)
+    calls = len(service.fake.calls)
+    follow_up = await client.post(f"{BASE}/turns", json={"message": "tell me more", "conversation_id": turn.conversation_id})
+    assert follow_up.status_code == 403 and follow_up.json()["reason"] == "access_denied"
+    assert len(service.fake.calls) == calls
+
+
+async def test_assistant_refuses_a_replacement_without_a_matching_registration(client, service, labs):
+    write_lab(labs, EXISTING_FILE, layout_lab(lab_id=OTHER_ID))
+    status = await client.get(f"{BASE}/status", params={"lab": EXISTING_FILE})
+    assert status.status_code == 403 and status.json()["reason"] == "access_denied"
+    accepted = await client.post(f"{BASE}/turns", json={"message": "Describe this lab", "lab": EXISTING_FILE})
+    assert accepted.status_code == 202, accepted.text
+    turn = service._turns[accepted.json()["data"]["id"]]
+    await turn.task
+    assert turn.reason == "access_denied"
     assert service.fake.calls == []
 
 
@@ -439,7 +495,7 @@ async def test_apply_replays_the_stored_plan_once_without_a_model_call(client, s
     assert saved["meta"]["body"] == "Verify connectivity from R1 to R2."
     assert all(node["status"] == 0 for node in saved["nodes"].values())
     assert len(saved["links"]) == sum(len(link["ids"]) for link in adds["links"]) == 3
-    assert registered_labs(db_engine) == ["team/Routing-exercise.json"]
+    assert registered_labs(db_engine) == [EXISTING_FILE, "team/Routing-exercise.json"]
 
     # A second call (double click, lost response) replays the same outcome.
     replay = await client.post(f"{BASE}/plans/{plan['id']}/apply")
@@ -784,8 +840,8 @@ def test_router_is_mounted_on_the_application():
 
 EXISTING = "/api/labs/team/existing.json"
 EXISTING_FILE = "team/existing.json"
-EXISTING_ID = "11111111-1111-1111-1111-111111111111"
-OTHER_ID = "22222222-2222-2222-2222-222222222222"
+EXISTING_ID = "a1111111-1111-1111-1111-111111111111"
+OTHER_ID = "b2222222-2222-2222-2222-222222222222"
 
 
 def layout_lab(*, revision=4, lab_id=EXISTING_ID):
@@ -1166,11 +1222,12 @@ async def test_expired_layout_plan_is_refused_without_writing(client, service, l
     assert calls == [] and read_positions(lab_file(labs, EXISTING_FILE))[2] == 4
 
 
-async def test_replaced_lab_at_the_same_path_is_stale_even_at_the_same_revision(client, service, labs, monkeypatch):
+async def test_replaced_lab_at_the_same_path_is_stale_even_at_the_same_revision(client, service, db_engine, labs, monkeypatch):
     plan, _events = await plan_for(client, service, labs, TIDY)
     calls = spy_put_layout(monkeypatch)
     # Deleted and recreated at the same path with the same revision: another lab.
     write_lab(labs, EXISTING_FILE, layout_lab(lab_id=OTHER_ID))
+    replace_assistant_lab_registration(db_engine)
     replaced = await client.post(f"{BASE}/plans/{plan['id']}/apply")
     assert replaced.status_code == 409, replaced.text
     assert replaced.json()["reason"] == "plan_stale" and "replaced" in replaced.json()["message"]
@@ -1190,10 +1247,10 @@ async def test_layout_plan_is_bound_to_its_author(client, service, app, labs, mo
     assert read_positions(lab_file(labs, EXISTING_FILE))[0]["R1"] == (10, 10)
 
 
-async def test_layout_apply_is_refused_when_access_to_the_lab_was_lost(client, service, app, labs, monkeypatch):
+async def test_layout_apply_is_refused_when_access_to_the_lab_was_lost(client, service, db_engine, labs, monkeypatch):
     plan, _events = await plan_for(client, service, labs, TIDY)
     calls = spy_put_layout(monkeypatch)
-    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user("alice", folder="/elsewhere"))
+    transfer_assistant_lab(db_engine)
     applied = await client.post(f"{BASE}/plans/{plan['id']}/apply")
     assert applied.status_code == 403, applied.text
     assert applied.json()["reason"] == "access_denied"
@@ -1437,9 +1494,10 @@ async def test_edit_between_the_check_and_the_lab_lock_is_refused_by_the_operati
     assert service._plans[plan["id"]].status == service_module.PLAN_PROPOSED
 
 
-async def test_replaced_lab_is_never_edited(client, service, labs):
+async def test_replaced_lab_is_never_edited(client, service, db_engine, labs):
     plan, _events = await edit_plan(client, service, labs, addition())
     write_lab(labs, EXISTING_FILE, layout_lab(lab_id=OTHER_ID))
+    replace_assistant_lab_registration(db_engine)
     before = lab_file(labs, EXISTING_FILE).read_bytes()
     refused = await apply(client, plan)
     assert refused.status_code == 409 and "replaced" in refused.json()["message"]
@@ -1526,12 +1584,13 @@ async def test_node_started_after_review_keeps_the_plan_for_another_check(client
     assert (await apply(client, plan)).status_code == 201
 
 
-async def test_edit_apply_is_bound_to_its_author_and_current_access(client, service, labs, app, monkeypatch):
+async def test_edit_apply_is_bound_to_its_author_and_current_access(client, service, labs, app, db_engine, monkeypatch):
     plan, _events = await edit_plan(client, service, labs, addition())
     before = lab_file(labs, EXISTING_FILE).read_bytes()
     monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user("bob"))
     assert (await apply(client, plan)).status_code == 404
-    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user(folder="/elsewhere"))
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: user())
+    transfer_assistant_lab(db_engine)
     assert (await apply(client, plan)).status_code == 403
     assert lab_file(labs, EXISTING_FILE).read_bytes() == before
 
@@ -1653,7 +1712,7 @@ async def test_build_lost_reply_returns_the_created_lab_under_the_same_key(
     assert recovered.json()["data"]["build"]["replayed"] is True
     assert len(calls) == 2 and calls[0] == calls[1] and calls[0][0].endswith(plan["id"])
     assert lab_file(labs).read_bytes() == created
-    assert registered_labs(db_engine) == ["team/Routing-exercise.json"]
+    assert registered_labs(db_engine) == [EXISTING_FILE, "team/Routing-exercise.json"]
     assert service._plans[plan["id"]].recovery is False
     assert [entry.event for entry in audit_events].count("lab.create") == 1
     assert (await apply(client, plan)).json()["data"] == recovered.json()["data"]
@@ -1671,7 +1730,7 @@ async def test_interrupted_build_can_be_confirmed_again(client, service, labs, d
     assert stored.status == service_module.PLAN_PROPOSED and stored.recovery and not stored.stale
     recovered = await apply(client, plan)
     assert recovered.status_code == 200 and recovered.json()["data"]["replayed"] is True
-    assert registered_labs(db_engine) == ["team/Routing-exercise.json"]
+    assert registered_labs(db_engine) == [EXISTING_FILE, "team/Routing-exercise.json"]
 
 
 async def test_build_that_failed_midway_is_created_by_confirming_again(client, service, labs, db_engine, monkeypatch):
@@ -1687,7 +1746,7 @@ async def test_build_that_failed_midway_is_created_by_confirming_again(client, s
     assert not list(labs.rglob("*.json"))
     created = await apply(client, plan)
     assert created.status_code == 201, created.text
-    assert registered_labs(db_engine) == ["team/Routing-exercise.json"]
+    assert registered_labs(db_engine) == [EXISTING_FILE, "team/Routing-exercise.json"]
 
 
 @pytest.mark.parametrize("lost_first", [False, True])
@@ -1830,22 +1889,23 @@ async def test_edit_recovery_after_the_lab_moved_on_is_not_pinned_again(client, 
     await assert_ended_unknown(client, service, labs, plan, calls)
 
 
-async def test_edit_recovery_of_a_replaced_lab_stays_unknown(client, service, labs, monkeypatch):
+async def test_edit_recovery_of_a_replaced_lab_stays_unknown(client, service, db_engine, labs, monkeypatch):
     plan, calls = await lose_edit_reply(client, service, labs, monkeypatch)
     write_lab(labs, EXISTING_FILE, layout_lab(lab_id=OTHER_ID))
+    replace_assistant_lab_registration(db_engine)
     seen = await read_plan(client, plan)
     assert seen["recovery"] and not seen["stale"]
     await assert_ended_unknown(client, service, labs, plan, calls)
 
 
 async def test_looking_at_a_recovery_plan_without_access_does_not_strand_it(
-    client, service, app, labs, monkeypatch
+    client, service, db_engine, labs, monkeypatch
 ):
     plan, _calls = await lose_edit_reply(client, service, labs, monkeypatch)
-    with monkeypatch.context() as moved:
-        moved.setitem(app.dependency_overrides, get_current_user, lambda: user(folder="/elsewhere"))
-        assert not (await read_plan(client, plan))["stale"]
-        assert (await apply(client, plan)).status_code == 403
+    transfer_assistant_lab(db_engine)
+    assert not (await read_plan(client, plan))["stale"]
+    assert (await apply(client, plan)).status_code == 403
+    transfer_assistant_lab(db_engine, owner="alice")
     recovered = await apply(client, plan)
     assert recovered.status_code == 200 and recovered.json()["data"]["replayed"] is True
 

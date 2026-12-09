@@ -1545,7 +1545,10 @@ class LabLinkRuntimeService:
         )
         # The serialized link carries the control record just written.
         payload = _links._link_with_state(target.link)
-        await ws_hub.publish(target.lab_path, "link_updated", {"link": payload, "revision": report["revision"]})
+        await ws_hub.publish(
+            target.lab_path, "link_updated", {"link": payload, "revision": report["revision"]},
+            identity=target.lab_id,
+        )
 
 
 lab_link_runtime = LabLinkRuntimeService()

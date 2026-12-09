@@ -792,7 +792,7 @@ async def test_lines_are_redacted_in_the_record_captures_and_recording(config_en
 
     monkeypatch.setattr(mcp_tools, "_rest", rest)
     monkeypatch.setattr(mcp_tools, "_filename", lambda principal, lab: EVENT_KEY)
-    read = await mcp_tools._read_recording(None, None, None, SimpleNamespace(
+    read = await mcp_tools._read_recording(None, SimpleNamespace(user=ADMIN), None, SimpleNamespace(
         lab=EVENT_KEY, recording_id=f"{NODE_ID}--{cast.name}", offset=0, limit=20000,
     ))
     assert "Router(config)#key-string [redacted]" in read["text"]

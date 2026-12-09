@@ -1007,9 +1007,15 @@ async def test_validate_config_accepts_a_label_only_cidr_of_any_size(api, host, 
 
 
 @pytest.mark.asyncio
-async def test_validate_config_needs_lab_access(api, host, labs_dir):
+async def test_validate_config_needs_lab_access(api, host, labs_dir, monkeypatch):
     lab = _lab(labs_dir, "a.json", LAB_A)
-    api["value"] = SimpleNamespace(username="alice", role="user", html5=True, folder="alice")
+
+    async def find_lab(self, filename):
+        assert filename == lab
+        return SimpleNamespace(owner="bob", id=LAB_A)
+
+    monkeypatch.setattr(LabService, "get_lab_by_filename", find_lab)
+    api["value"] = SimpleNamespace(username="alice", role="user", html5=True, folder="/")
     async with _client() as c:
         resp = await c.post(f"/api/labs/{lab}/networks/validate-config",
                             json={"type": "linux_bridge", "config": {"cidr": "10.40.1.0/24", "dhcp": True}})
@@ -1047,17 +1053,25 @@ async def test_api_create_patch_and_put_follow_the_rules(api, host, labs_dir):
 
 
 @pytest.mark.asyncio
-async def test_api_patch_conflict_hides_labs_the_user_cannot_open(api, host, labs_dir):
-    (labs_dir / "private").mkdir()
-    _lab(labs_dir, "private/b.json", LAB_B, {"1": _bridge(1, LAB_B, config=_dhcp_config())})
+async def test_api_patch_conflict_hides_labs_the_user_cannot_open(api, host, labs_dir, monkeypatch):
     (labs_dir / "alice").mkdir()
-    lab = _lab(labs_dir, "alice/a.json", LAB_A, {"1": _bridge(1, config={"cidr": "10.40.1.0/24"})})
+    foreign = _lab(labs_dir, "alice/private-lab.json", LAB_B, {"1": _bridge(1, LAB_B, config=_dhcp_config())})
+    lab = _lab(labs_dir, "a.json", LAB_A, {"1": _bridge(1, config={"cidr": "10.40.1.0/24"})})
+    registrations = {
+        lab: SimpleNamespace(owner="alice", id=LAB_A),
+        foreign: SimpleNamespace(owner="bob", id=LAB_B),
+    }
+
+    async def find_lab(self, filename):
+        return registrations.get(filename)
+
+    monkeypatch.setattr(LabService, "get_lab_by_filename", find_lab)
     api["value"] = SimpleNamespace(username="alice", role="user", html5=True, folder="alice")
     async with _client() as c:
         resp = await c.patch(f"/api/labs/{lab}/networks/1", json={"config": {"dhcp": True}})
     assert resp.status_code == 409
     assert resp.json()["source"] == "a DHCP bridge in another lab"
-    assert "private" not in resp.json()["message"]
+    assert "private-lab" not in resp.json()["message"]
 
 
 # ---------------------------------------------------------------------------

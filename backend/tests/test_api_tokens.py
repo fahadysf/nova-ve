@@ -373,18 +373,13 @@ class TestIssue:
 
         assert (caught.value.code, caught.value.reason) == (422, "invalid_lab_prefix")
 
-    async def test_a_restricted_account_cannot_restrict_outside_its_own_folders(self, db, engine):
+    async def test_restriction_is_independent_of_the_accounts_default_folder(self, db, engine):
         seed(engine, user_row("scoped", folder="lanes/alpha"))
         scoped = account("scoped", folder="lanes/alpha")
 
-        allowed, _ = await issue(db(), scoped, lab_prefix="lanes/alpha/class", name="class")
-        shared, _ = await issue(db(), scoped, lab_prefix="Shared", name="shared")
-        with pytest.raises(api_tokens.ApiTokenError) as caught:
-            await issue(db(), scoped, lab_prefix="lanes/beta")
+        row, _ = await issue(db(), scoped, lab_prefix="lanes/beta")
 
-        assert allowed.lab_prefix == "lanes/alpha/class"
-        assert shared.lab_prefix == "Shared"
-        assert (caught.value.code, caught.value.reason) == (403, "lab_prefix_outside_folders")
+        assert row.lab_prefix == "lanes/beta"
 
     async def test_an_unrestricted_administrator_may_restrict_anywhere(self, db, engine):
         seed(engine, user_row("root", "admin"))
@@ -924,14 +919,6 @@ class TestTokenRoutes:
 
         assert response.status_code == 403
         assert detail(response)["reason"] == "admin_scope_requires_admin_role"
-
-    async def test_a_restriction_outside_the_account_is_a_403(self, api, monkeypatch, client, engine):
-        seed(engine, user_row("scoped", folder="lanes/alpha"))
-        signed_in(api, monkeypatch, account("scoped", folder="lanes/alpha"))
-        response = await client.post(TOKENS, json={**NEW_TOKEN, "lab_prefix": "lanes/beta"})
-
-        assert response.status_code == 403
-        assert detail(response)["reason"] == "lab_prefix_outside_folders"
 
     async def test_the_rate_limit_is_a_429_with_retry_after(self, api, monkeypatch, client, alice):
         signed_in(api, monkeypatch, alice)

@@ -13,7 +13,7 @@ from app.database import get_db
 from app.models.cluster import ClusterNetworkRecord
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
-from app.routers.labs import LAB_ACCESS, _read_lab_data, _scoped_lab_path
+from app.routers.labs import LAB_ACCESS, _read_lab_data, _existing_lab_path
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services.cluster import hosts as host_rules
@@ -63,7 +63,7 @@ async def capture(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
     except PermissionError:
         return _fail(403, "access_denied", "Access denied.")
@@ -125,7 +125,7 @@ async def network_runtime(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        data = _read_lab_data(_scoped_lab_path(current_user, lab_path, treat_as_absolute=True))
+        data = _read_lab_data(_existing_lab_path(lab_path))
     except PermissionError:
         return _fail(403, "access_denied", "Access denied.")
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):

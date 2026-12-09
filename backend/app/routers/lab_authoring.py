@@ -87,27 +87,23 @@ def _token(request: Request) -> Any | None:
     return getattr(request.state, "api_token", None)
 
 
-def _authorize(request: Request, user: UserRead, *raw_paths: str) -> list[str]:
-    """The canonical filenames, if the account and any token may reach every one.
-
-    A token must hold ``labs:write`` here as well as at the route policy.
-    """
-    return _authorize_principal(_token(request), user, *raw_paths)
-
-
-def _authorize_principal(principal: Any | None, user: UserRead, *raw_paths: str) -> list[str]:
-    """:func:`_authorize` for a token principal that need not be the request's cached one."""
-    paths = [authoring.canonical_lab_file(path) for path in raw_paths]
-    if principal is not None and WRITE_SCOPE not in principal.scopes:
-        raise authoring.AuthoringError(403, "insufficient_scope", f"Token lacks the required scope: {WRITE_SCOPE}.")
-    for path in paths:
-        try:
-            scoped = labs._scoped_lab_path(user, path, treat_as_absolute=True)
-        except PermissionError as exc:
-            raise authoring.AuthoringError(403, "access_denied", "Access denied.") from exc
-        if scoped != path or (principal is not None and not principal.permits_lab(path)):
+def _authorized_path(principal: Any | None, raw_path: str) -> str:
+    """Apply the token's write scope and path grant to a canonical filename."""
+    path = authoring.canonical_lab_file(raw_path)
+    if principal is not None:
+        if WRITE_SCOPE not in principal.scopes:
+            raise authoring.AuthoringError(403, "insufficient_scope", f"Token lacks the required scope: {WRITE_SCOPE}.")
+        if not principal.permits_lab(path):
             raise authoring.AuthoringError(403, "access_denied", "Access denied.")
-    return paths
+    return path
+
+
+async def _authorize_lab(principal: Any | None, user: UserRead, raw_path: str, db: AsyncSession) -> str:
+    path = _authorized_path(principal, raw_path)
+    try:
+        return await labs.authorize_lab_access(user, path, db)
+    except labs.LabAccessDenied as exc:
+        raise authoring.AuthoringError(403, "access_denied", "Access denied.") from exc
 
 
 # ---- clone ----------------------------------------------------------------------
@@ -165,8 +161,13 @@ async def clone_lab(
     from app.routers import lab_build
 
     try:
-        source, destination = _authorize(request, current_user, body.source, body.destination)
         principal = _token(request)
+        source = _authorized_path(principal, body.source)
+        destination = _authorized_path(principal, body.destination)
+        try:
+            labs._scoped_lab_path(current_user, destination, treat_as_absolute=True)
+        except PermissionError as exc:
+            raise authoring.AuthoringError(403, "access_denied", "Access denied.") from exc
         allow_external = principal is None or ("admin" in principal.scopes and principal.lab_prefix is None)
         (result, replayed), cancelled = await wait_for_mutation(asyncio.create_task(authoring.clone_lab(
             db, body, user=current_user, source_path=source, destination_path=destination,
@@ -340,10 +341,12 @@ def _binding_problem(record: _Record, data: dict, row: Any) -> str | None:
 
 def _current_problem(record: _Record, row: Any) -> tuple[str | None, int | None]:
     try:
-        data = authoring.read_source(record.path)
-    except (authoring.AuthoringError, ValueError, OSError):
+        path = labs._existing_lab_path(record.path)
+        data = authoring.read_source(path)
+    except (authoring.AuthoringError, ValueError, OSError, labs.LabAccessDenied):
         return "lab_unreadable", None
-    return _binding_problem(record, data, row), authoring.lab_revision(data)
+    problem = _binding_problem(record, data, row)
+    return problem, None if problem in ("lab_identity", "registration_changed") else authoring.lab_revision(data)
 
 
 async def _audit(event: str, record: _Record, actor: str, **detail: Any) -> None:
@@ -398,7 +401,7 @@ async def request_delete_approval(
         return _failure(403, "credential_required", _CREDENTIAL_REQUIRED)
     user = principal.user
     try:
-        (path,) = _authorize(request, user, lab_path)
+        path = await _authorize_lab(principal, user, lab_path, db)
         data = authoring.read_source(path)
         lab_id = str(data.get("id") or "").strip()
         if not lab_id or "/" in lab_id or "\\" in lab_id or lab_id in (".", ".."):
@@ -469,13 +472,14 @@ async def request_delete_approval(
     ))
 
 
-@router.get("/{lab_path:path}/delete-approvals/{approval_id}", dependencies=[LAB_ACCESS],
+@router.get("/{lab_path:path}/delete-approvals/{approval_id}",
             response_model=DeleteApprovalResponse)
 async def get_delete_approval(
     lab_path: str,
     approval_id: str,
     request: Request,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Read one deletion approval and its outcome. Only its token or the account's session."""
     record = approvals().get(approval_id)
@@ -486,6 +490,11 @@ async def get_delete_approval(
     )
     if not allowed:
         return _failure(404, "approval_unknown", "No such approval.")
+    if record.approval.state != "applied":
+        try:
+            await labs.authorize_lab_access(current_user, record.path, db)
+        except labs.LabAccessDenied:
+            return _failure(403, "access_denied", "Access denied.")
     return DeleteApprovalResponse(data=record.approval, message="Approval fetched.")
 
 
@@ -518,6 +527,8 @@ async def decide_delete_approval(
     if record.approval.state != "pending":
         return _failure(409, "approval_not_pending", "This approval was already decided or is no longer waiting.")
     if body.approve:
+        if not _may_delete(current_user, row):
+            return _failure(403, "access_denied", "Access denied.")
         problem, revision = _current_problem(record, row)
         if problem is not None:
             return await _stale(record, problem, current_user.username, revision)
@@ -609,7 +620,7 @@ async def _authority_refusal(record: _Record, token_id: Any, db: AsyncSession, r
                 or current.user.username != record.approval.actor):
             return {"code": 403, "status": "fail", "reason": "credential_revoked",
                     "message": "The token can no longer be used; nothing was deleted."}
-        _authorize_principal(current, current.user, record.path)
+        await _authorize_lab(current, current.user, record.path, db)
         if not _may_delete(current.user, row):
             return {"code": 403, "status": "fail", "reason": "access_denied", "message": "Access denied."}
     except authoring.AuthoringError as exc:
@@ -639,6 +650,8 @@ async def _delete(record: _Record, principal: Any, db: AsyncSession) -> JSONResp
         if time.time() >= record.expires_at:
             expired = True
             return refused
+        if not _may_delete(principal.user, row):
+            return {"code": 403, "status": "fail", "reason": "access_denied", "message": "Access denied."}
         found, revision = _current_problem(record, row)
         if found is None and (scoped_path != record.path or reserved_id != record.approval.lab_id):
             found = "lab_identity"
@@ -650,9 +663,6 @@ async def _delete(record: _Record, principal: Any, db: AsyncSession) -> JSONResp
         if found is not None:
             problem = (found, revision)
             return refused
-        # The guarded delete still applies its own rule to the request-time account.
-        if not _may_delete(principal.user, row):
-            return {"code": 403, "status": "fail", "reason": "access_denied", "message": "Access denied."}
         # Last, so that as little as possible separates it from the deletion.
         refusal = await _authority_refusal(record, principal.id, db, row)
         if refusal is not None:
@@ -695,19 +705,22 @@ async def _delete(record: _Record, principal: Any, db: AsyncSession) -> JSONResp
             result="deleted", lab_file_present=False, registration_present=False,
             message="Lab has been deleted (60023).",
         ), 200)
-    shared = isinstance(body.get("data"), dict) and "references" in body["data"]
-    if started and not shared:
+    details = body.get("data") or {}
+    reference_count = details.get("reference_count")
+    if reference_count is None and "references" in details:
+        reference_count = len(details["references"])
+    if started and reference_count is None:
         return await _interrupted(record, actor, db, str(body.get("message") or "see the server log."))
     # Nothing was destroyed, so the approval stays usable until it expires.
     record.approval.state = "approved"
-    if shared:
+    if reference_count is not None:
         return _failure(409, "shared_network_in_use",
                         "Another lab uses a network this lab shares. Detach it before deleting.",
-                        data={"references": len(body["data"]["references"])})
+                        data={"references": reference_count})
     return JSONResponse(status_code=status, content=body)
 
 
-@router.post("/{lab_path:path}/delete", dependencies=[LAB_ACCESS],
+@router.post("/{lab_path:path}/delete",
              responses={409: {"description": "Not approved, stale, expired, in progress or incomplete."}})
 async def apply_delete_approval(
     lab_path: str,
@@ -726,13 +739,21 @@ async def apply_delete_approval(
     if record.approval.actor != principal.user.username:
         return _failure(403, "approval_forbidden", "This approval belongs to another account.")
     try:
-        (path,) = _authorize(request, principal.user, lab_path)
+        path = _authorized_path(principal, lab_path)
     except authoring.AuthoringError as exc:
         return _refusal(exc)
     if path != record.path:
         return _failure(409, "approval_lab_mismatch", "The approval was requested for another lab.",
                         data={"lab": record.approval.lab})
 
+    # The bound receipt outlives the lab. Recheck the state after authorization
+    # so concurrent requests still consume an approval only once.
+    if record.approval.state not in ("applying", "applied"):
+        try:
+            await _authorize_lab(principal, principal.user, path, db)
+        except authoring.AuthoringError as exc:
+            if record.approval.state != "applied":
+                return _refusal(exc)
     state = record.approval.state
     if state == "applying":
         return _failure(409, "approval_busy", "This deletion is being applied. Retry shortly to read its outcome.",

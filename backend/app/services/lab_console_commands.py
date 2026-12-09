@@ -2010,8 +2010,8 @@ class _Prepare:
 class _Lease:
     """One ``console_lease`` announcement pair: active once, inactive once."""
 
-    def __init__(self, lab_file: Path, node_id: int, console: str, *, stoppable: bool = True) -> None:
-        self.lab_file, self.node_id, self.console = lab_file, node_id, console
+    def __init__(self, lab_file: Path, lab_id: str, node_id: int, console: str, *, stoppable: bool = True) -> None:
+        self.lab_file, self.lab_id, self.node_id, self.console = lab_file, lab_id, node_id, console
         # Only runs advertise a Stop id. Probes and wakes are cancelled with their caller.
         self.id = uuid4().hex if stoppable else None
         self.active = False
@@ -2020,14 +2020,14 @@ class _Lease:
         if not self.active:
             self.active = True
             publish_console_lease(
-                self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, True, lease_id=self.id,
+                self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, True, lab_id=self.lab_id, lease_id=self.id,
             )
 
     def give_back(self) -> None:
         if self.active:
             self.active = False
             publish_console_lease(
-                self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, False, lease_id=self.id,
+                self.lab_file, self.node_id, self.console, LEASE_ASSISTANT, False, lab_id=self.lab_id, lease_id=self.id,
             )
 
 
@@ -2233,7 +2233,7 @@ class ConsoleCommandService:
             user=user, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data, node_id=node_id, console=console,
             profile=profile, commands=commands, definition=definition, runner=runner, automation=automation,
             prepare=_Prepare(profile, definition, self._login_values(lab_id, node, profile)), audit=audit,
-            lease=_Lease(lab_file, node_id, console),
+            lease=_Lease(lab_file, lab_id, node_id, console),
         )
         return context, target
 
@@ -2948,11 +2948,11 @@ class ConsoleCommandService:
         key: tuple[Path, str, int, str, str], session: RecordingSession | None,
         *, attach: Callable[[], Awaitable[AttachedConsole]] | None = None, settle_under_lease: bool = False,
     ) -> AsyncIterator[tuple[RecordingSession, object, _Lease]]:
-        lab_file, _lab_id, node_id, console, username = key
+        lab_file, lab_id, node_id, console, username = key
         if self.busy(username):
             raise ConsoleCommandError("run_in_progress")
         self._busy.add(username)
-        lease = _Lease(lab_file, node_id, console, stoppable=False)
+        lease = _Lease(lab_file, lab_id, node_id, console, stoppable=False)
         attached = None
         owner = None
         try:

@@ -42,7 +42,7 @@ from app.routers.labs import (
     _legacy_schema_response,
     _read_lab_data,
     _recording_lab_file,
-    _scoped_lab_path,
+    _existing_lab_path,
 )
 from app.schemas.user import UserRead
 from app.services import audit_service
@@ -77,7 +77,7 @@ def _fail(message: str, *, code: int, reason: str | None = None, data: dict | No
 def _lab(current_user: UserRead, lab_path: str):
     """``(scoped path, lab file, lab data)`` or the error response to return."""
     try:
-        scoped = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped = _existing_lab_path(lab_path)
         lab_file = _recording_lab_file(scoped)
         return scoped, lab_file, _read_lab_data(scoped)
     except LegacyLabSchemaError as exc:
