@@ -591,4 +591,40 @@ describe('lab editor controls', () => {
     expect(document.body).toHaveFocus();
     focus.mockRestore();
   });
+
+  it('console node switcher keeps the active console selected after an external launch', async () => {
+    externalConsoleStore.setMode('on');
+    const twoNodes = {
+      ...NODES,
+      '2': { id: 2, name: 'router-2', type: 'qemu', status: 2, cpu: 1, ram: 512, console: 'telnet', interfaces: [] },
+    };
+    servePath = (path) => {
+      if (path === '/labs/sample.json/nodes') {
+        return { code: 200, status: 'success', data: twoNodes };
+      }
+      if (path === '/api/labs/sample.json/nodes/1/external-console') {
+        return { code: 400, status: 'fail', message: 'Node is not running: 1.' };
+      }
+      if (path === '/api/labs/sample.json/nodes/2/external-console') {
+        return {
+          code: 200,
+          status: 'success',
+          data: { mode: 'primary', scheme: 'telnet', host: '10.0.0.5', port: 15000, console: 'telnet' },
+        };
+      }
+      return labLoadPayloads()[path] ?? { code: 200, status: 'success', data: {} };
+    };
+
+    render(LabEditorPage);
+    await waitFor(() => screen.getByTestId('canvas-console-button'));
+    plantNode(twoNodes['1']);
+    await fireEvent.click(screen.getByTestId('canvas-console-button'));
+
+    const selector = (await screen.findByLabelText('Console target')) as HTMLSelectElement;
+    expect(selector.value).toBe('1');
+
+    await fireEvent.change(selector, { target: { value: '2' } });
+    await waitFor(() => expect(clickedHrefs).toContain('telnet://10.0.0.5:15000'));
+    expect(selector.value).toBe('1');
+  });
 });
