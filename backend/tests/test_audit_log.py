@@ -1974,6 +1974,24 @@ class TestConsoleHandOff:
         console_env.settings.EXTERNAL_CONSOLE_HOST = "console.example.test"
         return console_env
 
+    @pytest.fixture()
+    def web_console(self, console_env, monkeypatch):
+        """Node 1 serves a web page as its console."""
+        document = _lab_document()
+        document["nodes"]["1"]["console"] = "https"
+        (console_env.labs_dir / LAB_FILE).write_text(json.dumps(document))
+        monkeypatch.setattr(
+            NodeRuntimeService,
+            "console_info",
+            lambda self, data, node_id, mode="primary": {
+                "host": "127.0.0.1",
+                "port": 30443,
+                "console": "https",
+                "name": "alpine-a",
+            },
+        )
+        return console_env
+
     async def test_an_external_console_launch_is_an_open(self, audit_events, external_on, client):
         response = await client.get(f"/api/labs/{LAB_FILE}/nodes/1/external-console")
 
@@ -1989,11 +2007,46 @@ class TestConsoleHandOff:
         # Nothing to time: this session will never be reported closed.
         assert audit_service._open_consoles._opened == {}
 
-    async def test_no_launch_when_no_external_host_is_configured(self, audit_events, console_env, client):
-        response = await client.get(f"/api/labs/{LAB_FILE}/nodes/1/external-console")
+    async def test_no_launch_when_no_external_host_is_configured(
+        self, audit_events, console_env, client
+    ):
+        response = await client.get(
+            f"/api/labs/{LAB_FILE}/nodes/1/external-console",
+            headers={"host": "console.local:8443"},
+        )
 
         assert response.json()["code"] == 400
         assert audit_events == []
+
+    async def test_web_console_falls_back_to_the_browsing_address_when_external_host_unset(
+        self, audit_events, web_console, client
+    ):
+        response = await client.get(
+            f"/api/labs/{LAB_FILE}/nodes/1/external-console",
+            headers={"host": "console.local:8443", "x-forwarded-host": "evil.invalid"},
+        )
+
+        assert response.json()["data"] == {
+            "mode": "primary", "scheme": "https", "host": "console.local", "port": 30443, "console": "https",
+        }
+        assert audit_events == [
+            AuditEvent(
+                event="console.open",
+                actor="admin",
+                **ALICE_OPEN,
+                detail={**ON_ALPINE, "console_mode": "primary", "protocol": "https", "via": "external"},
+            )
+        ]
+
+    async def test_configured_host_wins_over_the_browsing_address(
+        self, audit_events, external_on, web_console, client
+    ):
+        response = await client.get(
+            f"/api/labs/{LAB_FILE}/nodes/1/external-console",
+            headers={"host": "console.local:8443"},
+        )
+
+        assert response.json()["data"]["host"] == "console.example.test"
 
     async def test_a_stopped_node_hands_off_nothing(self, audit_events, external_on, client, monkeypatch):
         monkeypatch.setattr(NodeRuntimeService, "is_node_running", lambda self, lab_id, node_id: False)

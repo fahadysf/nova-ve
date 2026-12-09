@@ -5021,6 +5021,164 @@ async def test_external_console_endpoint_scopes_access_and_missing_lab(
     assert response["code"] == 404
 
 
+def _serve_web_console(sample_lab, patched_settings) -> None:
+    """Node 1 runs with an https console; the lab file and the runtime record agree."""
+    sample_lab["nodes"]["1"]["console"] = "https"
+    (patched_settings.LABS_DIR / "sample.json").write_text(json.dumps(sample_lab))
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="https", console_port=30443)
+
+
+def _external_console_request(host_header: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        url=SimpleNamespace(hostname="poisoned-by-proxy.invalid"),
+        headers={"host": host_header, "x-forwarded-host": "evil.invalid"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host_header,expected_host",
+    [
+        ("lab.example.internal:8443", "lab.example.internal"),
+        ("192.0.2.10:8000", "192.0.2.10"),
+    ],
+)
+async def test_web_console_falls_back_to_the_browsing_address_when_external_host_unset(
+    monkeypatch, patched_settings, sample_lab, host_header, expected_host
+):
+    monkeypatch.setattr(patched_settings, "EXTERNAL_CONSOLE_HOST", "", raising=False)
+    monkeypatch.setattr("app.routers.labs.get_settings", lambda: patched_settings)
+    _live_runtime(monkeypatch)
+    _serve_web_console(sample_lab, patched_settings)
+
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        request=_external_console_request(host_header),
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 200
+    assert response["data"] == {
+        "mode": "primary", "scheme": "https", "host": expected_host, "port": 30443, "console": "https",
+    }
+
+
+@pytest.mark.asyncio
+async def test_external_console_keeps_the_configured_host_over_the_browsing_address(
+    monkeypatch, patched_settings, sample_lab
+):
+    monkeypatch.setattr(patched_settings, "EXTERNAL_CONSOLE_HOST", "public.lab.example", raising=False)
+    monkeypatch.setattr("app.routers.labs.get_settings", lambda: patched_settings)
+    _live_runtime(monkeypatch)
+    _serve_web_console(sample_lab, patched_settings)
+
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        request=_external_console_request("10.0.0.5:5173"),
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 200
+    assert response["data"]["host"] == "public.lab.example"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "evil.com@attacker",
+        "bad host",
+        "a/b",
+        "127.0.0.1\r\n",
+        "[2001:db8::1",
+        "host:99999",
+        "[fe80::1%2f?x=1#y]:8443",
+        "fe80::1%eth0",
+        "lab.example:²",
+        "[2001:db8::1]:²",
+        "lab.example:٨٠",
+        "[2001:db8::1]:8443",
+        "2001:db8::1",
+    ],
+)
+async def test_web_console_rejects_a_malformed_browsing_address_and_ignores_x_forwarded_host(
+    monkeypatch, patched_settings, sample_lab, bad_host
+):
+    monkeypatch.setattr(patched_settings, "EXTERNAL_CONSOLE_HOST", "", raising=False)
+    monkeypatch.setattr("app.routers.labs.get_settings", lambda: patched_settings)
+    _live_runtime(monkeypatch)
+    _serve_web_console(sample_lab, patched_settings)
+
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        request=_external_console_request(bad_host),
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 400
+    assert "no externally reachable console host" in response["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_web_console_on_another_host_needs_the_configured_host(
+    monkeypatch, patched_settings, sample_lab
+):
+    monkeypatch.setattr(patched_settings, "EXTERNAL_CONSOLE_HOST", "", raising=False)
+    monkeypatch.setattr("app.routers.labs.get_settings", lambda: patched_settings)
+    _live_runtime(monkeypatch)
+    _serve_web_console(sample_lab, patched_settings)
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "console_info",
+        lambda self, data, node_id, mode="primary": {"host": "127.0.0.1", "port": 30443, "console": "https"},
+    )
+    monkeypatch.setattr(labs.cluster_registry, "remote", lambda lab_id, node_id: {"host_id": "other", "state": "running"})
+
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        request=_external_console_request("console.local:8443"),
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 400
+    assert "no externally reachable console host" in response["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_node_console_clears_url_for_http_and_https(
+    monkeypatch, patched_settings, sample_lab
+):
+    _live_runtime(monkeypatch)
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="https", console_port=30443)
+
+    response = await labs.node_console(
+        "sample.json",
+        1,
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 200
+    assert response["data"]["console"] == "https"
+    assert response["data"]["url"] == ""
+
+
+@pytest.mark.asyncio
+async def test_list_nodes_clears_url_for_http_and_https(
+    monkeypatch, patched_settings, sample_lab
+):
+    _live_runtime(monkeypatch)
+    sample_lab["nodes"]["1"]["console"] = "https"
+    (patched_settings.LABS_DIR / "sample.json").write_text(json.dumps(sample_lab))
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="https", console_port=30443)
+
+    response = await labs.list_nodes(
+        "sample.json",
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+    assert response["code"] == 200
+    assert response["data"]["1"]["console"] == "https"
+    assert response["data"]["1"]["url"] == ""
+
+
 @pytest.mark.asyncio
 async def test_guacamole_telnet_font_params_follow_settings(runtime_settings):
     """#283: font-name rides the operator-configurable default; an empty

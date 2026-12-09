@@ -177,9 +177,10 @@ class Settings(BaseSettings):
     # wildcard on fixed per-protocol port ranges (below) — the HTML5 path
     # (guacd via host.docker.internal) requires that, and native clients
     # share the same surface. This setting only gates whether external
-    # links are emitted; leaving it empty keeps external launching
-    # disabled (the endpoint refuses and the UI falls back to the
-    # in-browser console).
+    # links are emitted; leaving it empty keeps launching through an OS
+    # scheme handler disabled (the endpoint refuses and the UI falls back to
+    # the in-browser console). An http/https console then uses the host name
+    # the browser shows.
     #
     # SECURITY: raw protocol connections on the console port ranges bypass
     # the HTML5 session layer, so those ports are reachable by anything

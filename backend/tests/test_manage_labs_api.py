@@ -413,6 +413,74 @@ async def test_node_inventory_lists_running_nodes_with_usage(client, manage_sett
 
 
 @pytest.mark.asyncio
+async def test_node_inventory_clears_html5_url_for_http_and_https_consoles(
+    client, manage_settings, monkeypatch
+):
+    lab = {
+        "schema": 2,
+        "id": "web-lab",
+        "meta": {"name": "web-lab"},
+        "nodes": {
+            "1": {
+                "id": 1,
+                "name": "web-http",
+                "type": "qemu",
+                "template": "fortimanager",
+                "image": "fmg",
+                "status": 2,
+                "cpu": 2,
+                "ram": 2048,
+                "console": "http",
+            },
+            "2": {
+                "id": 2,
+                "name": "web-https",
+                "type": "qemu",
+                "template": "fortiweb",
+                "image": "fwb",
+                "status": 2,
+                "cpu": 2,
+                "ram": 2048,
+                "console": "HTTPS",
+            },
+            "3": {
+                "id": 3,
+                "name": "cli-ssh",
+                "type": "docker",
+                "template": "alpine",
+                "image": "alpine",
+                "status": 2,
+                "cpu": 1,
+                "ram": 512,
+                "console": "ssh",
+            },
+        },
+    }
+    (manage_settings.LABS_DIR / "web-lab.json").write_text(json.dumps(lab))
+    _as("admin")
+
+    import app.routers.manage as manage_module
+
+    class _FakeRuntime:
+        def enrich_node(self, lab_id, node_id, node):
+            enriched = dict(node)
+            enriched["status"] = 2
+            return enriched
+
+    monkeypatch.setattr(manage_module, "NodeRuntimeService", lambda: _FakeRuntime())
+
+    response = await client.get("/api/manage/nodes")
+    assert response.status_code == 200
+    by_id = {row["node_id"]: row for row in response.json()["data"]["nodes"]}
+    assert by_id[1]["console"] == "http"
+    assert by_id[1]["url"] is None
+    assert by_id[2]["console"] == "HTTPS"
+    assert by_id[2]["url"] is None
+    assert by_id[3]["console"] == "ssh"
+    assert by_id[3]["url"] == "/api/labs/web-lab.json/nodes/3/html5"
+
+
+@pytest.mark.asyncio
 async def test_node_inventory_filters(client, manage_settings, monkeypatch):
     _write_running_lab(
         manage_settings, "arc-lab.json", lab_id="arc-id", running_ids=(1,), stopped_ids=(2,)
