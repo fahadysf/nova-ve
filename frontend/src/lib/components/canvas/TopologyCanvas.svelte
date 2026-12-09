@@ -102,7 +102,7 @@
     type LinkChangeEvent,
     type NodeRuntimeEvent,
   } from '$lib/stores/labWs';
-  import { createNodeCatalogLoader, type NodeCatalogLoader } from '$lib/services/nodeCatalogLoader';
+  import { createNodeCatalogLoader, findNodeTemplate, type NodeCatalogLoader } from '$lib/services/nodeCatalogLoader';
   import { deriveEdges, attachRouteObstacles, slotPosition } from '$lib/services/canvasEdges';
   import { createdFromLinkResponse, type LinkCreateResponse } from '$lib/services/linkCreate';
   import {
@@ -528,11 +528,7 @@
   }
 
   function resolveNodeCapabilities(node: NodeData): TemplateCapabilities {
-    const templateCapabilities = node.capabilities ?? nodeCatalog?.templates.find(
-      (template) =>
-        template.key === node.template &&
-        (template.type === node.type || (node.type === 'iou' && template.type === 'iol'))
-    )?.capabilities;
+    const templateCapabilities = node.capabilities ?? findNodeTemplate(nodeCatalog?.templates ?? [], node)?.capabilities;
     return templateCapabilities ?? defaultTemplateCapabilities;
   }
 

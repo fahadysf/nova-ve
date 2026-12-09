@@ -556,6 +556,42 @@ def test_builtin_qemu_image_patterns_match_the_appliance_family(
     assert set(TemplateService().list_images("qemu", template_key)) == set(matching)
 
 
+def test_node_saved_under_a_replaced_template_key_still_resolves(monkeypatch, template_settings):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+    service = TemplateService()
+
+    csr = service.get_template("qemu", "csr8000v")
+    catalyst = service.get_template("qemu", "catalyst8000v")
+
+    assert csr.key == "c8000v"
+    assert csr.console_profile == "ios"
+    assert catalyst.key == "c8000v"
+
+
+def test_node_catalog_lists_the_keys_that_resolve_to_a_template(monkeypatch, template_settings):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    catalog = TemplateService().build_node_catalog()
+
+    assert {entry["key"]: entry["key_aliases"] for entry in catalog["templates"] if entry["key_aliases"]} == {
+        "c8000v": ["catalyst8000v", "csr8000v"]
+    }
+
+
+def test_user_template_wins_over_the_key_another_template_is_reached_by(monkeypatch, template_settings, tmp_path):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    template_settings.USER_TEMPLATES_DIR = tmp_path / "user-templates"
+    builtin = (template_settings.TEMPLATES_DIR / "qemu" / "csr.yml").read_text()
+    _write_text(template_settings.USER_TEMPLATES_DIR / "qemu" / "csr8000v.yml", builtin)
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    template = TemplateService().get_template("qemu", "csr8000v")
+
+    assert template.source == "user"
+
+
 @pytest.mark.asyncio
 async def test_create_node_uses_template_defaults_and_validates_image(prepared_template_data):
     current_user = SimpleNamespace(username="admin", role="admin")
