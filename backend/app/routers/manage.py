@@ -489,10 +489,13 @@ async def list_managed_nodes(
                         "runtime_error": enriched.get("runtime_error"),
                         "console": str(node.get("console") or ""),
                         # #514 — the launcher endpoint mints a fresh Guacamole
-                        # session per click. enrich_node's URL is a fabricated
-                        # client path whose token was never real to Guacamole,
-                        # so opening it landed on the Guacamole login.
-                        "url": _launcher_url(lab_path, node_id) if is_running else None,
+                        # session per click; http/https launch via
+                        # /external-console.
+                        "url": (
+                            _launcher_url(lab_path, node_id)
+                            if is_running and str(node.get("console") or "").strip().lower() not in {"http", "https"}
+                            else None
+                        ),
                         "cpu_allocated": node.get("cpu"),
                         "ram_allocated_mb": node.get("ram"),
                         "cpu_usage": enriched.get("cpu_usage", 0),

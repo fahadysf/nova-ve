@@ -23,7 +23,11 @@
   const holder = () => globalThis as unknown as Holder;
 
   function fireConsole() {
-    dispatch('console', { node: holder().__externalConsoleTestNode });
+    const h = holder() as Holder & { __externalConsoleTestMode?: 'primary' | 'second' };
+    dispatch('console', {
+      node: h.__externalConsoleTestNode,
+      ...(h.__externalConsoleTestMode ? { mode: h.__externalConsoleTestMode } : {}),
+    });
   }
 
   function fireRunSnippet() {

@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysuf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
 
-import { buildExternalConsoleUrl, externalConsoleStore } from '$lib/stores/externalConsole';
+import { buildExternalConsoleUrl, externalConsoleStore, openExternalBrowserUrl } from '$lib/stores/externalConsole';
 
 const STORAGE_KEY = 'nova-ve.external-console';
 
@@ -57,5 +57,42 @@ describe('external console store (#269)', () => {
     expect(buildExternalConsoleUrl({ scheme: 'rdp', host: '203.0.113.7', port: 3390 })).toBe(
       'rdp://203.0.113.7:3390'
     );
+    expect(buildExternalConsoleUrl({ scheme: 'ssh', host: 'lab.internal', port: 22001 })).toBe(
+      'ssh://lab.internal:22001'
+    );
+    expect(buildExternalConsoleUrl({ scheme: 'http', host: 'lab.internal', port: 30080 })).toBe(
+      'http://lab.internal:30080'
+    );
+    expect(buildExternalConsoleUrl({ scheme: 'https', host: '[2001:db8::1]', port: 30443 })).toBe(
+      'https://[2001:db8::1]:30443'
+    );
+  });
+
+  it('opens http/https console URLs in a new tab with noopener,noreferrer', () => {
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    openExternalBrowserUrl('https://lab.internal:30443');
+    expect(openSpy).toHaveBeenCalledWith('https://lab.internal:30443', '_blank', 'noopener,noreferrer');
+    openSpy.mockRestore();
+  });
+
+  it('navigates a synchronously pre-opened tab, clears its opener, and never falls back to async window.open when blocked', () => {
+    const replace = vi.fn();
+    const close = vi.fn();
+    const popup = {
+      opener: window,
+      closed: false,
+      location: { replace },
+      close,
+    } as unknown as Window;
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
+    try {
+      expect(openExternalBrowserUrl('https://lab.internal:30443', popup)).toBe(true);
+      expect(popup.opener).toBeNull();
+      expect(replace).toHaveBeenCalledWith('https://lab.internal:30443');
+      expect(openExternalBrowserUrl('https://lab.internal:30443', null)).toBe(false);
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });

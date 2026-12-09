@@ -27,7 +27,7 @@ Each entry names the user, the source address, the time, and the object involved
 
 Opening a console in the browser is one entry. Closing it is another, with how long it was open: the lab page reports every console that ends, whether you close its tab, close the whole console workspace, remove its node, move to another lab, reload it, or leave the page.
 
-A console handed to an external or native client (the `telnet://`, `vnc://` and `rdp://` launches) is recorded as opened at the moment it is handed over. That client connects to the node directly, so the server never sees it end: there is an open and no close.
+A console handed to an external client or direct browser tab (`telnet://`, `vnc://`, `rdp://`, `ssh://`, `http://`, and `https://` launches) is recorded as opened at the moment it is handed over. That client connects to the node directly, so the server never sees it end: there is an open and no close.
 
 ### A few rules
 
