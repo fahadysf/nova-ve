@@ -7,10 +7,9 @@ passed, every unit of work renders one human-readable numbered step line
 (#271); without one the orchestrator is silent (programmatic callers).
 
 Per-kind specifics:
-
-- ``qemu``: migrates all files in the template dir without creating
-  ``cdrom.iso`` symlinks; disk bus and boot order are determined directly from
-  standard 7-bus ``.qcow2`` filenames and regular ``.iso`` media at runtime.
+- ``qemu``: migrates all files in the template dir and creates no
+  ``cdrom.iso`` symlink; the runtime picks the disks and ISOs from the file
+  names.
 - ``dynamips``: migrates the ``*.image`` file into a per-image dir.
 - ``iol``: migrates the ``*.bin`` plus ``iourc`` license; if ``iourc`` is
   missing from the source, the migration record is flagged

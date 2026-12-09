@@ -701,7 +701,7 @@ def _qemu_extras_schema() -> list[dict[str, Any]]:
                 {"value": "virtide", "label": "VirtIO IDE alias (virtidea)"},
             ],
             "default": "virtio",
-            "description": "Install disk bus used when booting from an ISO without standard .qcow2 disks.",
+            "description": "Bus of the boot disk when the image has one disk, and of the blank install disk when the image has only ISOs. An image with several disks takes each bus from its file name.",
             "stoppedOnly": True,
             "runtime": True,
         },
@@ -2344,19 +2344,13 @@ class TemplateService:
         return normalized
 
     def _image_info(self, path: Path, *, template_type: str | None = None) -> dict[str, Any] | None:
-        if path.is_symlink():
-            return None
         if path.is_dir():
             if template_type == "qemu":
                 from app.services.node_runtime_service import has_valid_qemu_media
 
                 if not has_valid_qemu_media(path):
                     return None
-            files = sorted(
-                child.name
-                for child in path.iterdir()
-                if not child.is_symlink() and child.is_file()
-            )
+            files = sorted(child.name for child in path.iterdir() if child.is_file())
             if not files:
                 return None
             return {

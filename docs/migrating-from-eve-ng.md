@@ -46,7 +46,7 @@ QEMU looks for runtime media in a typed per-image directory under the nova-ve im
 /var/lib/nova-ve/images/qemu/<image-key>/cdrom.iso
 ```
 
-Each `<image-key>` directory holds its `.qcow2` disks and `.iso` files. QEMU prefers the canonical filenames `hda.qcow2` and `cdrom.iso`, then selects the lexicographically first matching disk or ISO. Runtime media paths include the `qemu/` type directory, as in `/var/lib/nova-ve/images/qemu/<image-key>/`.
+Each `<image-key>` directory holds its `.qcow2` disks and `.iso` files. QEMU prefers the canonical filenames `hda.qcow2` and `cdrom.iso`, then selects the lexicographically first matching disk or ISO. An image with several disks named `<bus><slot>.qcow2` attaches each of them on the bus in its file name; `disk_bus` applies to the single-disk layout above. Runtime media paths include the `qemu/` type directory, as in `/var/lib/nova-ve/images/qemu/<image-key>/`.
 
 The importer accepts QCOW2 disks and ISO files from EVE-NG, UNetLab, and PNETLab QEMU addon directories and places every supported source import in the typed layout automatically.
 

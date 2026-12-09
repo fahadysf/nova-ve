@@ -621,21 +621,14 @@ class ImageLibraryService:
 
     def _runtime_image_paths(self, image_type: str, image_name: str) -> tuple[Path, ...]:
         if image_type == "qemu":
-            image_dir = self.images_dir / "qemu" / image_name
-            if not image_dir.exists():
-                return ()
-            # Delete protection still tracks symlinked files inside the image
-            # folder so referenced backing media cannot be removed underneath.
+            from app.services.node_runtime_service import iter_qemu_media_candidates
+
+            # An existing overlay can still use a lower-priority image.
             return tuple(
-                sorted(
-                    (
-                        child
-                        for child in image_dir.iterdir()
-                        if (child.suffix.lower() in {".qcow2", ".iso"})
-                        and (child.is_symlink() or child.is_file())
-                    ),
-                    key=lambda p: p.name,
-                )
+                path
+                for iso in (False, True)
+                for path in iter_qemu_media_candidates(self.images_dir, image_name, iso=iso)
+                if path.is_file()
             )
         if image_type == "iol":
             from app.services.runtime.iol import IolError, IolLauncher
