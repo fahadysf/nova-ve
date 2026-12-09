@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from app.services import runtime_pids
 from app.services.template_service import (
     DYNAMIPS_ETHERNET_ONLY,
     DYNAMIPS_MIDPLANE_OPTIONS,
@@ -320,6 +321,9 @@ class DynamipsLauncher:
     def _start_hypervisor(self) -> None:
         if self._hypervisor_running():
             return
+        if self._hypervisor_proc is not None:
+            runtime_pids.unregister(self._hypervisor_proc.pid)
+            self._hypervisor_proc = None
         if shutil.which(_DYNAMIPS_BINARY) is None:
             raise DynamipsError(
                 f"{_DYNAMIPS_BINARY!r} not found on PATH — "
@@ -363,6 +367,13 @@ class DynamipsLauncher:
                 f"within 10s"
             )
 
+        # The console proxy helper republishes only ports of a registered
+        # hypervisor. The registry entry carries its own label instead of a lab and node.
+        try:
+            runtime_pids.register(proc.pid, "dynamips", "__dynamips_hypervisor__", 0)
+        except Exception as exc:
+            proc.terminate()
+            raise DynamipsError(f"failed to register the dynamips hypervisor pid: {exc}") from exc
         self._hypervisor_proc = proc
         self._hypervisor_port = port
         self._client = HypervisorClient(port)
@@ -549,6 +560,7 @@ class DynamipsLauncher:
                 "console_port": console_port,
                 "console_internal_port": console_internal_port,
                 "hypervisor_port": self._hypervisor_port,
+                "hypervisor_pid": self._hypervisor_proc.pid,
                 "work_dir": str(work_dir),
                 "tap_names": tap_names,
                 "nio_names": nio_names,

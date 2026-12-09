@@ -383,3 +383,16 @@ def test_link_state_tolerates_missing_flags(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(host_net, "_SYSFS_NET", base)
     # exists + master still reported; admin-up degrades to False.
     assert host_net.link_state("nve1234n1i0") == (True, "nve1lab-net1", False)
+
+
+def test_console_proxy_start_passes_the_hypervisor_pid_as_watch_pid(monkeypatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    reply = SimpleNamespace(stdout="9002\n", stderr="", returncode=0)
+    monkeypatch.setattr(host_net, "_invoke_helper", lambda *args: calls.append(args) or reply)
+
+    pid = host_net.console_proxy_start(0, 21000, 21001, log_id="a" * 32, watch_pid=4242)
+
+    assert pid == 9002
+    assert calls == [
+        ("console-proxy-start", "0", "21000", "21001", "--log-id", "a" * 32, "--watch-pid", "4242")
+    ]

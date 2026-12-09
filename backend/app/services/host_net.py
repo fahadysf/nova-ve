@@ -846,14 +846,26 @@ def console_proxy_log_id(lab_id: str, node_id: int, mode: str = "primary") -> st
     return hashlib.blake2s(identity.encode("utf-8"), digest_size=16).hexdigest()
 
 
-def console_proxy_start(node_pid: int, listen_port: int, target_port: int, *, log_id: str | None = None) -> int:
-    """Spawn the console TCP forwarder for a manual-veth Docker container.
+def console_proxy_start(
+    node_pid: int,
+    listen_port: int,
+    target_port: int,
+    *,
+    log_id: str | None = None,
+    watch_pid: int | None = None,
+) -> int:
+    """Spawn the console TCP forwarder for a manual-veth Docker container
+    or a dynamips loopback-only console.
 
     Returns the daemonized proxy pid so the caller can persist it on the
     runtime record and tear it down later via :func:`console_proxy_stop`.
     Required because ``docker run --network=none -p`` does not bring up the
     Docker userland proxy — there's no container IP to forward to — so the
     advertised host port is unreachable until we splice in via setns.
+
+    ``watch_pid`` is the process that owns the target when ``node_pid`` is 0:
+    the helper checks that it is the registered dynamips hypervisor and that
+    ``target_port`` is one of its listening ports, and the proxy exits with it.
 
     Sandbox mode (#253): unreachable in practice (nodes never start), but
     guarded anyway so a stray call gets a benign pid instead of an error.
@@ -863,6 +875,8 @@ def console_proxy_start(node_pid: int, listen_port: int, target_port: int, *, lo
     args = [str(int(node_pid)), str(int(listen_port)), str(int(target_port))]
     if log_id is not None:
         args.extend(["--log-id", log_id])
+    if watch_pid is not None:
+        args.extend(["--watch-pid", str(int(watch_pid))])
     proc = _invoke_helper("console-proxy-start", *args)
     text = (proc.stdout or "").strip()
     if not text.isdigit():

@@ -88,6 +88,12 @@ Route ownership:
 - Temp: `/var/lib/nova-ve/tmp`
 - Guacamole support state: `/var/lib/nova-ve/guacamole`
 
+## Privileged Helper Upgrade Order
+
+`provision-ubuntu-2604.sh` installs `nova-ve-net.py` and `nova-ve-console-proxy.py` in one step and restarts the backend later in the same run. The backend, the helper and the proxy of one release form a set: the backend passes arguments that only the helper of the same release accepts, and the helper passes arguments that only the proxy of the same release accepts.
+
+A Dynamips console proxy is started with `--watch-pid`, the pid of the registered Dynamips hypervisor that owns the console port. The helper requires that flag, so a Dynamips node started between the helper installation and the backend restart fails validation and is rolled back. Consoles that already run are not affected.
+
 ## Instance ID and Multi-Host Constraints
 
 nova-ve generates collision-resistant Linux bridge and TAP interface names using a per-deployment instance ID.
