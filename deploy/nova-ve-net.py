@@ -2357,7 +2357,9 @@ def _write_dnsmasq_conf(
     dhcp_start: str,
     dhcp_end: str,
     no_router: bool,
+    dhcp_hosts: Sequence[tuple[str, str]] = (),
 ) -> None:
+    host_lines = [f"dhcp-host={mac},{ip}" for mac, ip in dhcp_hosts]
     # The tree itself was checked before anything was stopped or read; this
     # re-checks the bridge's directory at the moment it is made or found.
     _write_private_file(
@@ -2370,6 +2372,7 @@ def _write_dnsmasq_conf(
                 "port=0",
                 f"user={DNSMASQ_USER}",
                 *_dnsmasq_options(gateway, dhcp_start, dhcp_end, no_router=no_router),
+                *host_lines,
                 *_overlay_mtu_option(bridge),
                 f"dhcp-leasefile={leases}",
                 f"pid-file={pidfile}",
@@ -2496,6 +2499,27 @@ def _finish_legacy_leases(bridge: str) -> None:
     note.unlink(missing_ok=True)
 
 
+def _validate_dhcp_host(entry: str, gateway: str) -> tuple[str, str]:
+    """``(mac, ip)`` of a static reservation inside the ``/24`` around ``gateway``."""
+    mac, _, raw_ip = entry.lower().partition(",")
+    if RE_MAC.fullmatch(mac) is None:
+        raise _ValidationError("dhcp_host")
+    try:
+        ip_addr = ipaddress.IPv4Address(raw_ip)
+    except ipaddress.AddressValueError as exc:
+        raise _ValidationError("dhcp_host") from exc
+    gw_addr = ipaddress.IPv4Address(gateway)
+    subnet = ipaddress.IPv4Network(f"{gw_addr}/24", strict=False)
+    if (
+        ip_addr not in subnet
+        or ip_addr == subnet.network_address
+        or ip_addr == subnet.broadcast_address
+        or ip_addr == gw_addr
+    ):
+        raise _ValidationError("dhcp_host")
+    return mac, str(ip_addr)
+
+
 @contextmanager
 def _dnsmasq_turn():
     """Concurrent starts and stops take turns, so a bridge ends with one server.
@@ -2530,6 +2554,16 @@ def cmd_dnsmasq_start(args: argparse.Namespace) -> int:
         <= int(ipaddress.IPv4Address(dhcp_end))
     ):
         raise _ValidationError("server inside dhcp range")
+    dhcp_hosts: list[tuple[str, str]] = []
+    seen_macs: set[str] = set()
+    seen_ips: set[str] = set()
+    for raw_host in args.dhcp_host:
+        mac, ip_str = _validate_dhcp_host(raw_host, gateway)
+        if mac in seen_macs or ip_str in seen_ips:
+            raise _ValidationError("duplicate_dhcp_host")
+        seen_macs.add(mac)
+        seen_ips.add(ip_str)
+        dhcp_hosts.append((mac, ip_str))
 
     # #334: fail closed on a tree that is not root's alone, before anything
     # below it is read, written, unlinked or any server is stopped.
@@ -2546,7 +2580,14 @@ def cmd_dnsmasq_start(args: argparse.Namespace) -> int:
     def replace() -> int:
         with _dnsmasq_turn():
             return _dnsmasq_replace(
-                bridge, gateway, dhcp_start, dhcp_end, no_router, executable, allowed_uids
+                bridge,
+                gateway,
+                dhcp_start,
+                dhcp_end,
+                no_router,
+                executable,
+                allowed_uids,
+                dhcp_hosts=dhcp_hosts,
             )
 
     try:
@@ -2564,6 +2605,8 @@ def _dnsmasq_replace(
     no_router: bool,
     executable: Path,
     allowed_uids: set[int],
+    *,
+    dhcp_hosts: Sequence[tuple[str, str]] = (),
 ) -> int:
     if not _dnsmasq_stop_bridge(bridge):
         return 1
@@ -2571,7 +2614,9 @@ def _dnsmasq_replace(
     conf, pidfile, leases = _dnsmasq_paths(bridge)
     try:
         _migrate_legacy_leases(bridge, leases)
-        _write_dnsmasq_conf(conf, pidfile, leases, bridge, gateway, dhcp_start, dhcp_end, no_router)
+        _write_dnsmasq_conf(
+            conf, pidfile, leases, bridge, gateway, dhcp_start, dhcp_end, no_router, dhcp_hosts
+        )
     except OSError as exc:
         print(f"failed to write {conf}: {exc}", file=sys.stderr)
         return 1
@@ -3141,7 +3186,7 @@ def cmd_tap_shape_set(args: argparse.Namespace) -> int:
 
 
 def _validate_port(value: str, *, label: str) -> int:
-    """Reject anything that isn't a 1-5 digit base-10 TCP port."""
+    """Reject anything that isn't a 1-5 digit base-10 port."""
     if not RE_PORT.fullmatch(value):
         raise _ValidationError(f"{label} must match {RE_PORT.pattern}")
     port = int(value)
@@ -3150,51 +3195,90 @@ def _validate_port(value: str, *, label: str) -> int:
     return port
 
 
-def cmd_console_proxy_start(args: argparse.Namespace) -> int:
-    """Spawn the console TCP forwarder for a manual-veth Docker container
-    or a dynamips loopback-only console.
+def _validate_bridge_proxy_target(bridge: str, target_ip: str) -> str:
+    """``target_ip`` when it names a host inside the bridge's subnet, and not the bridge itself."""
+    normalized = validate_ipv4(target_ip, label="target_ip")
+    addr = ipaddress.IPv4Address(normalized)
+    if (
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or str(addr) == "255.255.255.255"
+    ):
+        raise _ValidationError("target_ip_forbidden_range")
+    proc = _run_capture([IP_BIN, "-4", "-o", "addr", "show", "dev", bridge])
+    if proc.returncode != 0:
+        raise _ValidationError(f"bridge_unavailable:{bridge}")
+    interfaces: list[ipaddress.IPv4Interface] = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "inet":
+            interfaces.append(ipaddress.IPv4Interface(parts[3]))
+    if not interfaces:
+        raise _ValidationError(f"bridge_has_no_ipv4:{bridge}")
+    if addr in {iface.ip for iface in interfaces}:
+        raise _ValidationError("target_ip_is_bridge_ip")
+    for iface in interfaces:
+        net = iface.network
+        if addr in net:
+            if net.prefixlen < 31 and (addr == net.network_address or addr == net.broadcast_address):
+                raise _ValidationError("target_ip_is_network_or_broadcast")
+            return normalized
+    raise _ValidationError("target_ip_outside_bridge_subnet")
 
-    Two pid shapes:
 
-      * **pid > 1** — netns-confined target (Docker --network=none). The
-        pid is authorized against the runtime registry + cgroup before
-        the proxy is allowed to setns into it.
-      * **pid == 0** — default-netns target (dynamips). No setns; the
-        proxy just republishes a host loopback port on ``0.0.0.0``. The
-        registry lookup is skipped because there's no container pid to
-        bind the proxy to. This is safe: the proxy only forwards to
-        ``127.0.0.1:<target_port>``, and the listen port allocation
-        still flows through the backend's port pool.
+def _authorize_dynamips_watch_pid(value: str, *, target_port: int) -> int:
+    """The pid of the registered dynamips hypervisor that listens on ``target_port``.
 
-    Double-forks the proxy script with ``setsid`` so it survives the helper
-    exiting. Prints the daemonized PID to stdout (caller persists it for
-    later kill).
+    Owning the listening socket is the control: the proxy may only republish
+    a console port of that hypervisor, never an unrelated loopback service
+    and never the hypervisor's own ``-H`` control channel.
     """
-    if str(args.pid).strip() == "0":
-        target_pid = 0
-    else:
-        target_pid = authorize_pid(args.pid)
-    listen_port = _validate_port(args.listen_port, label="listen_port")
-    target_port = _validate_port(args.target_port, label="target_port")
-    log_id = getattr(args, "log_id", None)
-    if log_id is not None and re.fullmatch(r"[0-9a-f]{32}", log_id) is None:
-        raise _ValidationError("invalid console proxy log identifier")
-    if listen_port < 1024:
-        raise _ValidationError(
-            "listen_port must be a non-privileged port (>=1024)"
-        )
+    pid = validate_pid_shape(value)
+    entry = _registry_lookup(pid)
+    if entry is None or entry.get("kind") != "dynamips":
+        raise _ValidationError("dynamips_watch_pid_not_in_registry")
+    if not _read_proc_text(pid, "comm").strip().startswith("dynamips"):
+        raise _ValidationError("dynamips_watch_pid_comm_mismatch")
+    # dynamips takes one control channel, passed as -H 127.0.0.1:<port>.
+    control_specs = re.findall(r"(?:^| )-H ?(\S+)", " ".join(_read_proc_cmdline(pid)))
+    if len(control_specs) != 1 or not re.fullmatch(r"127\.0\.0\.1:\d{1,5}", control_specs[0]):
+        raise _ValidationError("dynamips_watch_pid_cmdline_mismatch")
+    if target_port == int(control_specs[0].partition(":")[2]):
+        raise _ValidationError("target_port cannot be the dynamips hypervisor control port")
 
-    if not os.access(CONSOLE_PROXY_BIN, os.X_OK):
-        print(
-            f"console proxy binary missing or not executable: {CONSOLE_PROXY_BIN}",
-            file=sys.stderr,
-        )
-        return 1
+    owned: set[int] = set()
+    try:
+        fds = list((PROC_ROOT / str(pid) / "fd").iterdir())
+    except OSError:
+        fds = []
+    for fd in fds:
+        try:
+            link = os.readlink(fd)
+        except OSError:
+            continue
+        if link.startswith("socket:["):
+            owned.add(int(link[8:-1]))
+    # /proc/net/tcp spells 127.0.0.1 as 0100007F and 0.0.0.0 as 00000000; 0A is LISTEN.
+    listening = {f"0100007F:{target_port:04X}", f"00000000:{target_port:04X}"}
+    try:
+        rows = [line.split() for line in (PROC_ROOT / "net" / "tcp").read_text().splitlines()[1:]]
+    except OSError:
+        rows = []
+    for row in rows:
+        if len(row) >= 10 and row[1].upper() in listening and row[3].upper() == "0A" and int(row[9]) in owned:
+            return pid
+    raise _ValidationError("dynamips_target_port_not_listening_on_loopback")
 
+
+def _spawn_detached_process(binary: str, argv: list[str], *, label: str) -> int | None:
+    """Double-fork ``argv`` under ``setsid`` and return the daemonized pid, or ``None``.
+
+    The child is reparented to PID 1 with no stdio held open, so it survives
+    the helper exiting.
+    """
     pipe_r, pipe_w = os.pipe()
-
-    # Detach via double-fork + setsid so the proxy survives the helper exit
-    # and is reparented to PID 1 (no zombie / no stdio held open).
     pid = os.fork()
     if pid == 0:
         try:
@@ -3202,17 +3286,13 @@ def cmd_console_proxy_start(args: argparse.Namespace) -> int:
             os.setsid()
             second = os.fork()
             if second == 0:
-                # Grandchild: replace with the proxy.
                 devnull = os.open(os.devnull, os.O_RDWR)
                 os.dup2(devnull, 0)
                 os.dup2(devnull, 1)
                 os.dup2(devnull, 2)
                 if devnull > 2:
                     os.close(devnull)
-                argv = [CONSOLE_PROXY_BIN, str(target_pid), str(listen_port), str(target_port)]
-                if log_id is not None:
-                    argv.append(log_id)
-                os.execv(CONSOLE_PROXY_BIN, argv)
+                os.execv(binary, argv)
             else:
                 os.write(pipe_w, f"{second}\n".encode("ascii"))
                 os._exit(0)
@@ -3229,9 +3309,110 @@ def cmd_console_proxy_start(args: argparse.Namespace) -> int:
         lines = r.read().splitlines()
     os.waitpid(pid, 0)
     if len(lines) != 1 or not lines[0].isdigit():
-        print(f"console proxy spawn failed: {' '.join(lines)}", file=sys.stderr)
+        print(f"{label} spawn failed: {' '.join(lines)}", file=sys.stderr)
+        return None
+    return int(lines[0])
+
+
+def cmd_console_proxy_start(args: argparse.Namespace) -> int:
+    """Spawn the console forwarder for a Docker container, a dynamips console
+    or a QEMU node reached through its lab bridge.
+
+    Three target shapes:
+
+      * **pid > 1** — netns-confined target (Docker ``--network=none``). The
+        pid is authorized against the runtime registry + cgroup, and its
+        network namespace must differ from the host's. The proxy follows the
+        container and exits with it.
+      * **pid == 0, target on the loopback** — dynamips. ``--watch-pid`` must
+        name the registered dynamips hypervisor, and ``target_port`` a port
+        that process listens on. The proxy exits with the hypervisor.
+      * **pid == 0, target elsewhere** — a QEMU node on its lab bridge.
+        ``--bind-bridge`` and ``--watch-pid`` are required: the watch pid
+        must be the registered QEMU process, and the target must lie inside
+        the bridge's subnet.
+
+    Prints the daemonized PID to stdout (caller persists it for later kill).
+    """
+    proto = args.proto
+    listen_port = _validate_port(args.listen_port, label="listen_port")
+    target_port = _validate_port(args.target_port, label="target_port")
+    if listen_port < 1024:
+        raise _ValidationError(
+            "listen_port must be a non-privileged port (>=1024)"
+        )
+    log_id = args.log_id
+    if log_id is not None and re.fullmatch(r"[0-9a-f]{32}", log_id) is None:
+        raise _ValidationError("invalid console proxy log identifier")
+
+    bind_bridge: str | None = None
+    watch_pid: int | None = None
+    requested_ip = "127.0.0.1" if args.target_ip is None else validate_ipv4(
+        args.target_ip, label="target_ip"
+    )
+    if str(args.pid).strip() == "0":
+        target_pid = 0
+        if requested_ip == "127.0.0.1":
+            if proto != "tcp":
+                raise _ValidationError("dynamips loopback proxy requires tcp")
+            if args.bind_bridge is not None:
+                raise _ValidationError("bind_bridge not allowed for loopback proxy")
+            if args.watch_pid is None:
+                raise _ValidationError("watch_pid required for loopback proxy")
+            watch_pid = _authorize_dynamips_watch_pid(args.watch_pid, target_port=target_port)
+        else:
+            if args.bind_bridge is None or args.watch_pid is None:
+                raise _ValidationError("bind_bridge and watch_pid required for bridge proxy")
+            bind_bridge = validate_bridge_name(args.bind_bridge)
+            watch_pid, entry = authorize_pid_entry(args.watch_pid)
+            if entry.get("kind") != "qemu":
+                raise _ValidationError("watch_pid_not_qemu")
+            if not _qemu_cmdline_matches_registry_entry(watch_pid, entry):
+                _emit_qemu_signal_diagnostic(watch_pid, entry)
+                raise _ValidationError("qemu_cmdline_mismatch")
+            _validate_bridge_proxy_target(bind_bridge, requested_ip)
+    else:
+        if args.bind_bridge is not None:
+            raise _ValidationError("bind_bridge not allowed for container netns proxy")
+        if args.watch_pid is not None:
+            raise _ValidationError("watch_pid not allowed for container netns proxy")
+        target_pid, target_entry = authorize_pid_entry(args.pid)
+        if target_entry.get("kind") != "docker":
+            raise _ValidationError("container netns proxy requires docker pid")
+        # A pid in the host's own netns would let the proxy republish any host port.
+        try:
+            shares_host_netns = os.path.samestat(
+                (PROC_ROOT / str(target_pid) / "ns" / "net").stat(),
+                (PROC_ROOT / "self" / "ns" / "net").stat(),
+            )
+        except OSError:
+            shares_host_netns = True
+        if shares_host_netns:
+            raise _ValidationError("container_netns_matches_host")
+
+    if not os.access(CONSOLE_PROXY_BIN, os.X_OK):
+        print(
+            f"console proxy binary missing or not executable: {CONSOLE_PROXY_BIN}",
+            file=sys.stderr,
+        )
         return 1
-    print(lines[0])
+
+    argv = [CONSOLE_PROXY_BIN, str(target_pid), str(listen_port), str(target_port)]
+    if proto != "tcp":
+        argv.extend(["--proto", proto])
+    if requested_ip != "127.0.0.1":
+        argv.extend(["--target-ip", requested_ip])
+    if bind_bridge is not None:
+        argv.extend(["--bind-bridge", bind_bridge])
+    if watch_pid is not None:
+        argv.extend(["--watch-pid", str(watch_pid)])
+    if log_id is not None:
+        argv.extend(["--log-id", log_id])
+
+    spawned_pid = _spawn_detached_process(CONSOLE_PROXY_BIN, argv, label="console proxy")
+    if spawned_pid is None:
+        return 1
+    print(spawned_pid)
     return 0
 
 
@@ -3467,6 +3648,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="isolated bridge: send no router and no DNS option (lab bridges only)",
     )
+    p.add_argument(
+        "--dhcp-host",
+        action="append",
+        default=[],
+        help="static DHCP reservation (<mac>,<ipv4>)",
+    )
 
     p = sub.add_parser("dnsmasq-stop", help="stop per-bridge dnsmasq DHCP/DNS")
     p.add_argument("bridge")
@@ -3511,14 +3698,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "console-proxy-start",
         help=(
-            "spawn nova-ve-console-proxy.py to forward 127.0.0.1:<listen_port> "
-            "into the netns of <pid> at 127.0.0.1:<target_port>; prints the "
-            "spawned proxy PID"
+            "spawn nova-ve-console-proxy.py into the netns of <pid> (Docker), "
+            "for a dynamips loopback console, or for a QEMU node through its "
+            "bridge; prints the spawned proxy PID"
         ),
     )
     p.add_argument("pid")
     p.add_argument("listen_port")
     p.add_argument("target_port")
+    p.add_argument("--proto", default="tcp", choices=("tcp", "udp"))
+    p.add_argument("--target-ip")
+    p.add_argument("--bind-bridge")
+    p.add_argument("--watch-pid")
     p.add_argument("--log-id")
 
     p = sub.add_parser(

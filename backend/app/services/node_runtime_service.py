@@ -7416,6 +7416,7 @@ class NodeRuntimeService:
                 listen_port=console_port,
                 target_port=int(launcher_record["console_internal_port"]),
                 log_id=host_net.console_proxy_log_id(lab_id, node_id),
+                watch_pid=int(launcher_record["hypervisor_pid"]),
             )
         except Exception:
             # If the proxy fails to start, tear the VM back down so the
