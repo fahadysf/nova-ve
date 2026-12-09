@@ -34,6 +34,11 @@ _logger = logging.getLogger("nova-ve.template_service")
 
 
 SUPPORTED_TEMPLATE_TYPES = {"qemu", "docker", "iol", "dynamips"}
+# Node records in saved labs may name a template by one of these keys.
+TEMPLATE_KEY_ALIASES = {
+    ("qemu", "catalyst8000v"): "c8000v",
+    ("qemu", "csr8000v"): "c8000v",
+}
 _IMAGE_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY
 _IMAGE_COPY_CHUNK_BYTES = 1024 * 1024
 _IMAGE_ACCESS_ACL = "system.posix_acl_access"
@@ -1375,9 +1380,15 @@ class TemplateService:
 
     def get_template(self, template_type: str, key: str) -> TemplateDefinition:
         template_type = self._normalize_type(template_type)
-        for template in self._load_templates():
-            if template.type == template_type and template.key == key:
-                return template
+        templates = self._load_templates()
+        # A template carrying the key itself wins: a user template may take it over.
+        keys = [key]
+        if alias := TEMPLATE_KEY_ALIASES.get((template_type, key)):
+            keys.append(alias)
+        for wanted in keys:
+            for template in templates:
+                if template.type == template_type and template.key == wanted:
+                    return template
         raise TemplateError(f"Template {key} does not exist for type {template_type}.")
 
     def _read_user_template_payloads(self) -> Iterator[tuple[Path, Any]]:
@@ -1682,6 +1693,11 @@ class TemplateService:
                     # filter these out of the standalone create-flow type tabs
                     # but still resolve them by key for edit + capability lookups.
                     "paired_parent": template.paired_parent,
+                    "key_aliases": [
+                        alias
+                        for (alias_type, alias), target in TEMPLATE_KEY_ALIASES.items()
+                        if alias_type == template.type and target == template.key
+                    ],
                 }
             )
         paired_catalog = self._build_paired_catalog(

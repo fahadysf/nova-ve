@@ -17,6 +17,7 @@
   import { apiGetData, apiRequest } from '$lib/api';
   import { clusterEnabledStore, loadPlacementOptions, placementHostIdPayload, placementReasonLines, isClusterUnavailable } from '$lib/services/cluster';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
+  import { findNodeTemplate } from '$lib/services/nodeCatalogLoader';
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
 
   export let open = false;
@@ -385,11 +386,7 @@
     }
 
     if (mode === 'edit' && node) {
-      const matchingTemplate = catalog.templates.find(
-        (template) => template.type === node.type && template.key === node.template
-      ) ?? (node.type === 'iou' ? catalog.templates.find(
-        (template) => template.type === 'iol' && template.key === node.template
-      ) : undefined);
+      const matchingTemplate = findNodeTemplate(catalog.templates, node);
       selectedType = node.type;
       selectedTemplateId = matchingTemplate ? templateId(matchingTemplate) : firstTemplateIdOfType(node.type);
       name = node.name;
