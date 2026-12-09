@@ -4,8 +4,8 @@ import type { LabListItem } from '$lib/types';
 import { canMoveLabTo, canWriteFolder } from './labsExplorer';
 
 const user = { role: 'editor', username: 'alice', folder: '/personal' } as const;
-const ownLab: LabListItem = { file: 'routing.json', path: '/other/routing.json', owner: 'alice' };
-const sharedLab: LabListItem = { file: 'team.json', path: '/Shared/team.json', owner: 'bob' };
+const ownLab: LabListItem = { file: 'routing.json', path: '/other/routing.json', owner: 'alice', mtime: '' };
+const sharedLab: LabListItem = { file: 'team.json', path: '/Shared/team.json', owner: 'bob', mtime: '' };
 
 describe('Labs browser destinations', () => {
   it('keeps visible folders outside the configured root out of create and move actions', () => {
