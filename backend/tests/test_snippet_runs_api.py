@@ -660,6 +660,7 @@ def html5_lab(tmp_path, monkeypatch):
         console_info=lambda data, node_id, host="127.0.0.1", mode="primary": {
             "name": "router-1", "console": "telnet", "host": "127.0.0.1", "port": 23000, "mode": mode,
         },
+        console_login=lambda *_args: ({}, {}),
     ))
 
     async def console_url(*_args, **_kwargs):

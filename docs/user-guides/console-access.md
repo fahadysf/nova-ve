@@ -8,6 +8,16 @@ nova-ve uses Apache Guacamole for HTML5 consoles. Telnet, VNC, and supported RDP
 2. Once the status dot turns **running** (emerald), right-click the node and pick **Console** — or **2nd Console** if the node has a secondary console configured.
 3. The Guacamole pane opens in the lab's console workspace.
 
+## Console credentials
+
+An HTML5 console can sign in for you. Save the credentials while the node is stopped, in the node editor:
+
+- **Telnet console**: the **Console sign-in** section. Its username and password are typed at the console's login prompt, and the lab assistant uses the same sign-in.
+- **VNC console**: the VNC password.
+- **RDP console**: the username, password and domain, with the security mode and whether the server certificate is ignored. A nova-ve desktop image signs in with its own account when no password is saved.
+
+Values are stored encrypted in the account-bound vault and never shown again; the node reports whether a password is saved. Type a new password to replace it, or select **Clear saved password**. A personal access token cannot save or clear console credentials. Deleting a node or a lab removes its saved credentials, and a lab file copied elsewhere carries no passwords.
+
 ## Native clients (optional)
 
 With an externally reachable console host configured (System → Settings → *External console host*), console launches emit `telnet://`, `vnc://`, or `rdp://` links for your OS protocol handler instead of opening the embedded workspace — provided your desktop has a handler registered for the scheme. With no host configured, everything stays in-browser.

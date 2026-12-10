@@ -40,6 +40,7 @@ from app.services.async_utils import notify_after_mutation, run_mutation
 from app.services.cluster.protocol import ClusterError
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import cluster_service
+from app.services.guacamole_db_service import forget_passwords_later
 from app.services.lab_lock import LabLockTimeout, lab_lock
 from app.services.lab_service import LabService
 from app.services.node_runtime_service import NodeRuntimeService
@@ -280,6 +281,7 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
                 lab_file.relative_to(labs_dir).as_posix()
             )
             nodes = data.get("nodes") or {}
+            lab_id = str(data.get("id", ""))
             for node_id_raw in sorted(nodes.keys()):
                 node = nodes.get(node_id_raw)
                 if not isinstance(node, dict):
@@ -294,7 +296,6 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
                     status = 0
                 if not wipe and status != 2:
                     continue
-                lab_id = str(data.get("id", ""))
                 if cluster_service.is_starting(lab_id, node_id) and (
                     wipe or cluster_registry.remote(lab_id, node_id) is None
                 ):
@@ -319,6 +320,7 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
         {
             "lab": f"/{lab_file.relative_to(labs_dir).as_posix()}",
             "name": (data.get("meta") or {}).get("name"),
+            "lab_id": lab_id,
             "stopped": stopped,
             "wiped": wiped,
             "failed": failed,
@@ -364,6 +366,9 @@ async def _lab_action(
     result, cancelled = await run_mutation(_stop_or_wipe, lab_path, wipe=wipe)
     if cluster_registry.dirty:
         await cluster_service.flush(db)
+    outcome = result.get("data") or {}
+    if outcome.get("stopped") or outcome.get("wiped"):
+        forget_passwords_later(outcome["lab_id"], outcome["stopped"] + outcome["wiped"])
     return await notify_after_mutation(_audit_lab_action(event, result, current_user), cancelled)
 
 
