@@ -4210,6 +4210,18 @@ class NodeRuntimeService:
         hotplug_capable = bool(capabilities.get("hotplug", False)) and machine == "q35"
         return machine, max_nics, hotplug_capable
 
+    def _discard_docker_container(
+        self, docker_binary: str, container_name: str, pid: int, host_ends: list[str]
+    ) -> None:
+        """Remove a container whose start failed after ``docker run``.
+
+        Its host veth ends, the container and its pid registration all go.
+        """
+        for host_end in host_ends:
+            host_net.try_link_del(host_end)
+        self._docker_force_remove(docker_binary, container_name)
+        self._unregister_pid(pid)
+
     def _start_docker_node(self, lab_data: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
         """US-203: containers always start with ``--network=none``.
 
@@ -4248,13 +4260,23 @@ class NodeRuntimeService:
 
         lab_id = self._lab_id(lab_data)
         console_mode = node.get("console", "rdp")
-        console_port = self._allocate_console_port(console_mode)
+        planned_forwards = self._plan_docker_port_forwards(node, self._resolve_effective_port_forwards(node))
+        forward_by_role = {entry["console_role"]: entry for entry in planned_forwards if entry["console_role"]}
+        console_port = (
+            forward_by_role["primary"]["host_port"]
+            if "primary" in forward_by_role
+            else self._allocate_console_port(console_mode)
+        )
         container_name = self._container_name(lab_id, node["id"])
         network_specs = self._docker_network_specs(lab_data, node)
         extras = _node_extras(node)
         persist_paths = _docker_persist_paths(extras)
         mgmt_enabled = _mgmt_access_enabled(node)
-        container_console_port = self._docker_container_console_port(console_mode, extras)
+        container_console_port = (
+            forward_by_role["primary"]["target_port"]
+            if "primary" in forward_by_role
+            else self._docker_container_console_port(console_mode, extras)
+        )
         # Optional second console (#268): publish and proxy a second host port
         # into the container's secondary console service, mirroring the
         # primary mapping.
@@ -4262,7 +4284,11 @@ class NodeRuntimeService:
         second_console_port: int | None = None
         second_container_console_port: int | None = None
         if second_console_mode:
-            second_console_port = self._allocate_console_port(second_console_mode)
+            second_console_port = (
+                forward_by_role["second"]["host_port"]
+                if "second" in forward_by_role
+                else self._allocate_console_port(second_console_mode)
+            )
             second_container_console_port = self._docker_container_console_port(
                 second_console_mode, extras
             )
@@ -4434,39 +4460,53 @@ class NodeRuntimeService:
                 )
         except Exception:
             # ----- Step 6: rollback on partial veth setup -----------------
-            for host_end in provisioned_host_ends:
-                host_net.try_link_del(host_end)
-            self._docker_force_remove(docker_binary, container_name)
-            try:
-                runtime_pids.unregister(pid)
-            except Exception:
-                pass
+            self._discard_docker_container(docker_binary, container_name, pid, provisioned_host_ends)
             raise
 
-        # ----- Step 7: console TCP forwarder -------------------------------
+        # ----- Step 7: console and port forward proxies --------------------
         # docker run --network=none never spawns docker-proxy, so the
         # advertised host port for the console (-p HOST:CONTAINER above) is
         # unreachable.  Splice the host port into the container's netns via
-        # the privileged helper.  Best-effort: a missing/failed proxy still
-        # leaves the container usable for non-console operations.
-        console_proxy_pid: int | None = None
-        try:
-            console_proxy_pid = host_net.console_proxy_start(
-                node_pid=pid,
-                listen_port=int(console_port),
-                target_port=int(container_console_port),
-                log_id=host_net.console_proxy_log_id(lab_id, node_id),
-            )
-        except Exception as exc:
-            _logger.warning(
-                "console proxy failed to start for lab=%s node=%s: %s",
-                lab_id,
-                node_id,
-                exc,
-            )
+        # the privileged helper.  A console whose rule is a port forward is
+        # served by that forward's proxy.
+        started_pids: list[int] = []
+        for entry in planned_forwards:
+            try:
+                entry["proxy_pid"] = host_net.console_proxy_start(
+                    node_pid=pid,
+                    listen_port=int(entry["host_port"]),
+                    target_port=int(entry["target_port"]),
+                    proto=entry["protocol"],
+                    target_ip=entry["target_ip"],
+                    log_id=host_net.console_proxy_log_id(lab_id, node_id, f"pf-{entry['id']}"),
+                )
+            except Exception as exc:
+                for started_pid in started_pids:
+                    host_net.console_proxy_stop(started_pid)
+                self._discard_docker_container(docker_binary, container_name, pid, provisioned_host_ends)
+                raise NodeRuntimeError(f"Failed to start a port forward proxy: {exc}") from exc
+            if entry["proxy_pid"]:
+                started_pids.append(int(entry["proxy_pid"]))
 
-        second_console_proxy_pid: int | None = None
-        if second_console_mode and second_console_port:
+        console_proxy_pid: int | None = forward_by_role["primary"]["proxy_pid"] if "primary" in forward_by_role else None
+        if "primary" not in forward_by_role:
+            try:
+                console_proxy_pid = host_net.console_proxy_start(
+                    node_pid=pid,
+                    listen_port=int(console_port),
+                    target_port=int(container_console_port),
+                    log_id=host_net.console_proxy_log_id(lab_id, node_id),
+                )
+            except Exception as exc:
+                _logger.warning(
+                    "console proxy failed to start for lab=%s node=%s: %s",
+                    lab_id,
+                    node_id,
+                    exc,
+                )
+
+        second_console_proxy_pid: int | None = forward_by_role["second"]["proxy_pid"] if "second" in forward_by_role else None
+        if second_console_mode and "second" not in forward_by_role:
             try:
                 second_console_proxy_pid = host_net.console_proxy_start(
                     node_pid=pid,
@@ -4499,6 +4539,7 @@ class NodeRuntimeService:
             "pid": pid,
             "pid_create_time": pid_create_time,
             "console_proxy_pid": console_proxy_pid,
+            "port_forwards": planned_forwards,
             "work_dir": str(work_dir),
             "stdout_log": str(work_dir / "stdout.log"),
             "stderr_log": str(work_dir / "stderr.log"),
@@ -7696,6 +7737,15 @@ class NodeRuntimeService:
                 host_net.console_proxy_stop(int(proxy_pid))
             except Exception:
                 pass
+
+        console_proxies = {second_proxy_pid, proxy_pid}
+        for entry in runtime.get("port_forwards") or []:
+            forward_pid = entry.get("proxy_pid") if isinstance(entry, dict) else None
+            if forward_pid and forward_pid not in console_proxies:
+                try:
+                    host_net.console_proxy_stop(int(forward_pid))
+                except Exception:
+                    pass
 
         try:
             subprocess.run(
