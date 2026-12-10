@@ -449,3 +449,8 @@ def test_an_uplink_forward_refuses_a_target_address():
 
     with pytest.raises(NodeRuntimeError, match="leave its target address empty"):
         _plan(NodeRuntimeService(), node)
+
+
+def test_a_process_runtime_takes_no_port_forwards():
+    with pytest.raises(ValueError, match="Only qemu and docker nodes take port forwards"):
+        _create(type="iol", template="iol", image="binfile", extras={"port_forwards": [_rule()]})

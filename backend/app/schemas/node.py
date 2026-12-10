@@ -279,6 +279,8 @@ def validate_port_forwards(extras: Dict[str, Any], *, node_type: Optional[str], 
         return
     if not isinstance(raw_rules, list):
         raise ValueError("extras.port_forwards must be a list.")
+    if raw_rules and node_type is not None and node_type not in ("qemu", "docker"):
+        raise ValueError("Only qemu and docker nodes take port forwards.")
     if len(raw_rules) > MAX_PORT_FORWARDS_PER_NODE:
         raise ValueError(f"extras.port_forwards supports at most {MAX_PORT_FORWARDS_PER_NODE} rules per node.")
     seen_roles: set[str] = set()
