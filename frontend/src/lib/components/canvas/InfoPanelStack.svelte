@@ -6,6 +6,7 @@
   import InfoFields from './InfoFields.svelte';
   import InfoPanel from './InfoPanel.svelte';
   import NetworkInfoContent from './NetworkInfoContent.svelte';
+  import NodeForwardList from './NodeForwardList.svelte';
   import { infoPanels, type InfoPanelEntry } from '$lib/stores/infoPanels';
   import { describePlacement, hostNamesStore, primeHostNames } from '$lib/services/cluster';
   import { describeMgmtNic } from '$lib/services/mgmtNic';
@@ -121,6 +122,9 @@
           {@const node = nodesById[String(entry.refId)]}
           {#if node}
             <InfoFields fields={nodeFields(node, hostNames)} />
+            {#if node.status === 2}
+              <NodeForwardList {labId} {node} />
+            {/if}
           {:else}
             <div class="text-gray-500">Node no longer exists.</div>
           {/if}

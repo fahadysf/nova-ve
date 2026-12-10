@@ -143,7 +143,12 @@
               class={inputClass}
               value={rule.console_role ?? ''}
               on:change={(event) =>
-                set(updatePortForward(rules, index, { console_role: event.currentTarget.value || null }))}
+                set(updatePortForward(rules, index, {
+                  console_role:
+                    event.currentTarget.value === 'primary' || event.currentTarget.value === 'second'
+                      ? event.currentTarget.value
+                      : null,
+                }))}
             >
               <option value="">None</option>
               <option value="primary">Primary console</option>
