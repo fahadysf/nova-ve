@@ -10,9 +10,9 @@ nova-ve uses Apache Guacamole for HTML5 consoles. Telnet, VNC, and supported RDP
 
 ## Native clients (optional)
 
-With an externally reachable console host configured (System → Settings → *External console host*), console launches emit `telnet://`, `vnc://`, or `rdp://` links for your OS protocol handler instead of opening the embedded workspace — provided your desktop has a handler registered for the scheme. With no host configured, everything stays in-browser.
+With the external-console toggle enabled, console launches emit `telnet://`, `vnc://`, `rdp://`, or `ssh://` links for your OS protocol handler instead of opening the embedded workspace, provided your desktop has a handler registered for the scheme. `http` and `https` consoles open in a new browser tab. Links advertise *External console host* (System → Settings). With that setting empty, `telnet`, `vnc`, `rdp` and `ssh` launches stay in the browser, and an `http`/`https` console on the controller host uses the host name from your browser's address bar. A node placed on another compute host needs the setting.
 
-Every running node's console also listens directly on the nova-ve host in a fixed per-protocol port range — telnet/serial 15000–20000, VNC 25000–30000, RDP 35000–40000 — so you can dial a console by hand from any client. The advertised links use whatever reachable host name/IP you configured.
+Every running node's console also listens directly on the nova-ve host in a fixed per-protocol port range — telnet/serial 15000–20000, VNC 25000–30000, RDP 35000–40000 — so you can dial a console by hand from any client. The advertised links use that console host.
 
 ## Terminal fonts
 

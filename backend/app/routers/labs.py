@@ -4,6 +4,7 @@
 import asyncio
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -1203,8 +1204,10 @@ async def list_nodes(
 
     nodes = NodeRuntimeService().enrich_nodes(data)
     for key, node in nodes.items():
-        node["url"] = _html5_launcher_url(scoped_path, int(key))
-
+        if str(node.get("console", "")).strip().lower() in {"http", "https"}:
+            node["url"] = ""
+        else:
+            node["url"] = _html5_launcher_url(scoped_path, int(key))
     return {
         "code": 200,
         "status": "success",
@@ -2856,9 +2859,10 @@ async def node_console(
             "status": "fail",
             "message": str(e),
         }
-
-    console["url"] = _html5_launcher_url(scoped_path, node_id)
-
+    if str(console.get("console", "")).strip().lower() in {"http", "https"}:
+        console["url"] = ""
+    else:
+        console["url"] = _html5_launcher_url(scoped_path, node_id)
     return {
         "code": 200,
         "status": "success",
@@ -3007,16 +3011,83 @@ async def node_rdp(
 
 
 # External console launch (#269): the OS protocol handlers behind
-# telnet://, vnc:// and rdp:// URLs. The endpoint advertises the
-# admin-configured externally reachable host plus the node's console port so
-# the operator's desktop client can dial the console directly. Credentials
-# are never embedded — the URL surface is host:port only, and access is
-# guarded exactly like the sibling console routes.
+# telnet://, vnc://, rdp://, ssh://, http:// and https:// URLs. The endpoint
+# advertises the externally reachable host plus the node's console port so the
+# client can dial the console directly: EXTERNAL_CONSOLE_HOST, or the browsing
+# address for a web console on this host. Credentials are never embedded —
+# the URL surface is host:port only, and access is guarded exactly like the
+# sibling console routes.
 _EXTERNAL_CONSOLE_SCHEMES = {
     "telnet": "telnet",
     "vnc": "vnc",
     "rdp": "rdp",
+    "ssh": "ssh",
+    "http": "http",
+    "https": "https",
 }
+
+# Consoles a browser opens by address instead of an OS scheme handler.
+_WEB_CONSOLE_MODES = {"http", "https"}
+
+_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_FORBIDDEN_HOST_CHARS_RE = re.compile(r"[\x00-\x1f\x7f/\\@\s%]")
+
+
+def _is_valid_port_text(port_text: str) -> bool:
+    return bool(port_text) and port_text.isascii() and port_text.isdigit() and (1 <= int(port_text) <= 65535)
+
+
+def _normalize_external_host_candidate(raw: str | None) -> str:
+    """An IPv4 address or hostname, optionally with a port; anything else is ``""``."""
+    if raw is None:
+        return ""
+    raw_text = str(raw)
+    if _FORBIDDEN_HOST_CHARS_RE.search(raw_text):
+        return ""
+    candidate = raw_text.strip()
+    if not candidate:
+        return ""
+    host_only = candidate
+    if candidate.count(":") == 1:
+        host_part, port_part = candidate.rsplit(":", 1)
+        if not _is_valid_port_text(port_part):
+            return ""
+        host_only = host_part
+    elif ":" in candidate:
+        # IPv6 literals, bracketed or not: console listeners bind IPv4 only.
+        return ""
+    try:
+        ip = ipaddress.ip_address(host_only)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        return ip.compressed if ip.version == 4 else ""
+    if not host_only or len(host_only) > 253 or host_only.endswith("."):
+        return ""
+    if all(_HOSTNAME_LABEL_RE.fullmatch(label) for label in host_only.split(".")):
+        return host_only
+    return ""
+
+
+def _request_host(request: Request | None) -> str:
+    """The validated raw ``Host`` header."""
+    if request is None:
+        return ""
+    headers = getattr(request, "headers", None) or {}
+    # Only inspect raw Host header; never trust X-Forwarded-Host or proxy-rewritten request.url.hostname.
+    raw_host = headers.get("host") or headers.get("Host")
+    return _normalize_external_host_candidate(raw_host)
+
+
+def _external_console_disabled() -> dict[str, Any]:
+    return {
+        "code": 400,
+        "status": "fail",
+        "message": (
+            "External console launching is disabled: no externally reachable "
+            "console host is configured."
+        ),
+    }
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/external-console", dependencies=[LAB_ACCESS])
@@ -3024,37 +3095,30 @@ async def node_external_console(
     lab_path: str,
     node_id: int,
     mode: str = "primary",
+    request: Request = None,
     current_user: UserRead = Depends(get_current_user),
 ):
     """Advertise an externally reachable console endpoint for a running node.
 
     Returns ``{mode, scheme, host, port, console}`` where ``scheme`` is one of
-    ``telnet|vnc|rdp`` and ``host`` is the EXTERNAL_CONSOLE_HOST setting used
-    verbatim. The client builds the OS scheme URL (``telnet://host:port`` and
-    friends) itself. Docker-backed consoles are advertised through the console
-    proxy listener that already republishes the container console port on the
-    wildcard bind.
+    ``telnet|vnc|rdp|ssh|http|https`` and ``host`` is ``EXTERNAL_CONSOLE_HOST``,
+    or the browsing address for an http/https console on this host.
     """
     mode_normalized = (mode or "primary").strip().lower()
     if mode_normalized not in {"primary", "second"}:
         return {"code": 422, "status": "fail", "message": "mode must be 'primary' or 'second'."}
 
     external_host = str(getattr(get_settings(), "EXTERNAL_CONSOLE_HOST", "") or "").strip()
-    if not external_host:
-        return {
-            "code": 400,
-            "status": "fail",
-            "message": (
-                "External console launching is disabled: no externally reachable "
-                "console host is configured."
-            ),
-        }
-
     try:
         scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         runtime_service = NodeRuntimeService()
         lab_id = str(data.get("id", "")).strip()
+        node = data.get("nodes", {}).get(str(node_id), {})
+        requested_mode = node.get("second_console") if mode_normalized == "second" else node.get("console", "telnet")
+        if not external_host and str(requested_mode).strip().lower() not in _WEB_CONSOLE_MODES:
+            return _external_console_disabled()
+
         # Registry-authoritative liveness (#262): a persisted status=2 on a
         # stopped node must not yield a dialable-looking endpoint.
         if not runtime_service.is_node_running(lab_id, node_id):
@@ -3064,7 +3128,6 @@ async def node_external_console(
                 "message": f"Node is not running: {node_id}.",
             }
 
-        node = data.get("nodes", {}).get(str(node_id), {})
         if mode_normalized == "second" and not node.get("second_console"):
             return {
                 "code": 400,
@@ -3117,6 +3180,13 @@ async def node_external_console(
             "status": "fail",
             "message": "Node console port is not available.",
         }
+    if not external_host:
+        # Another host's port is a relay on the controller loopback unless a
+        # host is configured, so only a web console on this host can fall back.
+        if console_mode in _WEB_CONSOLE_MODES and cluster_registry.remote(lab_id, node_id) is None:
+            external_host = _request_host(request)
+        if not external_host:
+            return _external_console_disabled()
 
     # #300: the console is being handed to a client that dials the node
     # directly — this hand-off is the only moment the server sees it.

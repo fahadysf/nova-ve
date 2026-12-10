@@ -171,7 +171,7 @@
             </label>
             <div>
               <label class="block text-[11px] uppercase tracking-[0.05em] text-gray-500">
-                External console host (hostname or IPv4, empty disables)
+                External console host (hostname or IPv4; empty disables app launches)
                 <input
                   class="mt-1 w-full rounded-lg border border-gray-700 bg-gray-950 px-3 py-2 font-mono text-sm text-gray-100 focus:border-blue-500 focus:outline-none"
                   bind:value={externalConsoleHost}
