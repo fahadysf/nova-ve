@@ -95,6 +95,7 @@ nav:
       - Dynamips nodes: user-guides/dynamips-nodes.md
       - Appearance themes: user-guides/appearance.md
       - Management NIC: user-guides/management-nic.md
+      - Port forwards: user-guides/port-forwards.md
   - MCP & AI Lab Assistant:
       - Overview: lab-assistant/index.md
       - Setting up: lab-assistant/setup.md

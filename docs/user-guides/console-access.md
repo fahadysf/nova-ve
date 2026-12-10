@@ -1,6 +1,6 @@
 # Console access
 
-nova-ve uses Apache Guacamole for HTML5 consoles. Telnet, VNC, and supported RDP backends all funnel through Guacamole so you only need a browser — no native client required.
+nova-ve uses Apache Guacamole for HTML5 consoles. Telnet, VNC, SSH, and supported RDP backends all open through Guacamole so you only need a browser. An HTTP or HTTPS console opens the node's own web page.
 
 ## Opening a console
 
@@ -13,6 +13,7 @@ nova-ve uses Apache Guacamole for HTML5 consoles. Telnet, VNC, and supported RDP
 An HTML5 console can sign in for you. Save the credentials while the node is stopped, in the node editor:
 
 - **Telnet console**: the **Console sign-in** section. Its username and password are typed at the console's login prompt, and the lab assistant uses the same sign-in.
+- **SSH console**: the same **Console sign-in** section; its username and password sign in the SSH session.
 - **VNC console**: the VNC password.
 - **RDP console**: the username, password and domain, with the security mode and whether the server certificate is ignored. A nova-ve desktop image signs in with its own account when no password is saved.
 
@@ -20,9 +21,9 @@ Values are stored encrypted in the account-bound vault and never shown again; th
 
 ## Native clients (optional)
 
-With an externally reachable console host configured (System → Settings → *External console host*), console launches emit `telnet://`, `vnc://`, or `rdp://` links for your OS protocol handler instead of opening the embedded workspace — provided your desktop has a handler registered for the scheme. With no host configured, everything stays in-browser.
+With an externally reachable console host configured (System → Settings → *External console host*), console launches emit `telnet://`, `vnc://`, `rdp://` or `ssh://` links for your OS protocol handler instead of opening the embedded workspace — provided your desktop has a handler registered for the scheme. An HTTP or HTTPS console opens its web address. With no host configured, everything stays in-browser.
 
-Every running node's console also listens directly on the nova-ve host in a fixed per-protocol port range — telnet/serial 15000–20000, VNC 25000–30000, RDP 35000–40000 — so you can dial a console by hand from any client. The advertised links use whatever reachable host name/IP you configured.
+Every running node's console also listens directly on the nova-ve host in a fixed per-protocol port range — telnet/serial 15000–20000, VNC 25000–30000, RDP 35000–40000, SSH 20001–24999, HTTP and HTTPS 30001–34999 — so you can dial a console by hand from any client. The advertised links use whatever reachable host name/IP you configured.
 
 ## Terminal fonts
 
@@ -60,11 +61,17 @@ Built-in telnet consoles have a **Run snippet** action next to the record button
 
 | Runtime | Default console | Notes |
 |---|---|---|
-| Docker | Telnet, VNC, or RDP | Container must run a matching service on the configured container-side port. VNC images can override the port with `vnc_port`; RDP defaults to container port `3389`. |
-| QEMU/KVM | VNC or telnet | VNC is the expected graphical console for desktop/server guests such as Windows. QEMU RDP is not advertised because RDP runs inside the guest OS and needs guest IP and credential handling. |
+| Docker | Telnet, VNC, RDP, SSH, HTTP or HTTPS | Container must run a matching service on the configured container-side port. VNC images can override the port with `vnc_port`; RDP defaults to container port `3389`. An SSH, HTTP or HTTPS console reaches the service through a port forward to the container. |
+| QEMU/KVM | VNC, telnet, SSH, HTTP or HTTPS | VNC is the expected graphical console for desktop/server guests such as Windows. QEMU RDP is not advertised because RDP runs inside the guest OS and needs guest IP and credential handling. An SSH, HTTP or HTTPS console reaches the guest through a port forward. |
 | IOL / Dynamips | Telnet | Vendor IOL and Dynamips images speak telnet on a per-node port. |
 
-The exact console type is template-defined and constrained by node type. A node can also declare a **secondary console** (a second telnet or VNC session, set in the node editor); it takes effect at the node's next start and gets its own **2nd Console** entry in the context menu.
+The exact console type is template-defined and constrained by node type. A node can also declare a **secondary console** (any other console the node type supports, set in the node editor); it takes effect at the node's next start and gets its own **2nd Console** entry in the context menu.
+
+## SSH and web consoles
+
+An SSH, HTTP or HTTPS console is a port forward to the node. The node needs a path to the host for it: a management NIC, an uplink interface, or an interface on a lab network that has a bridge subnet. A node without a path refuses to start, and the error names the interface. See [Port forwards](port-forwards.md).
+
+The host port of the console comes from the range of its mode: 20001–24999 for SSH, 30001–34999 for HTTP and HTTPS. The node's info panel lists it. To reach the service on another port than 22, 80 or 443, add a port forward for that port in the node editor and bind it to the primary or the secondary console.
 
 ## Closing / minimizing
 
