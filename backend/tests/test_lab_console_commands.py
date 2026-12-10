@@ -1205,6 +1205,46 @@ def test_console_logins_store_fields_and_report_only_which_are_set(cmd_env):
     console_logins.clear_login(LAB_ID, NODE_UUID)  # idempotent
 
 
+def test_console_passwords_share_the_signin_record_and_stay_out_of_its_flags(cmd_env):
+    console_logins.set_login(LAB_ID, NODE_UUID, username="ops", password="pw-1")
+
+    console_logins.set_console_passwords(LAB_ID, NODE_UUID, vnc_password="vnc-1", rdp_password="rdp-1")
+
+    assert console_logins.get_login(LAB_ID, NODE_UUID) == {
+        "username": "ops", "password": "pw-1", "vnc_password": "vnc-1", "rdp_password": "rdp-1",
+    }
+    assert console_logins.has_login(LAB_ID, NODE_UUID) == {"username": True, "password": True, "enable_secret": False}
+
+
+def test_clearing_the_signin_keeps_the_console_passwords(cmd_env):
+    console_logins.set_login(LAB_ID, NODE_UUID, username="ops", password="pw-1")
+    console_logins.set_console_passwords(LAB_ID, NODE_UUID, rdp_password="rdp-1")
+
+    console_logins.clear_login(LAB_ID, NODE_UUID)
+
+    assert console_logins.get_login(LAB_ID, NODE_UUID) == {"rdp_password": "rdp-1"}
+
+
+def test_forgetting_a_node_drops_the_signin_and_the_console_passwords(cmd_env):
+    console_logins.set_login(LAB_ID, NODE_UUID, username="ops", password="pw-1")
+    console_logins.set_console_passwords(LAB_ID, NODE_UUID, vnc_password="vnc-1")
+
+    console_logins.forget_node(LAB_ID, NODE_UUID)
+
+    assert console_logins.get_login(LAB_ID, NODE_UUID) is None
+
+
+def test_console_passwords_follow_the_signin_value_rules(cmd_env):
+    with pytest.raises(ValueError):
+        console_logins.set_console_passwords(LAB_ID, NODE_UUID, vnc_password="two\nlines")
+    assert console_logins.get_login(LAB_ID, NODE_UUID) is None
+
+    console_logins.set_console_passwords(LAB_ID, NODE_UUID, vnc_password="vnc-1", rdp_password="rdp-1")
+    console_logins.set_console_passwords(LAB_ID, NODE_UUID, vnc_password="")
+
+    assert console_logins.get_login(LAB_ID, NODE_UUID) == {"rdp_password": "rdp-1"}
+
+
 # ---------------------------------------------------------------------------
 # Shared console
 # ---------------------------------------------------------------------------

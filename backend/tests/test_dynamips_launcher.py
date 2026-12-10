@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from app.services import runtime_pids
 from app.services.runtime import dynamips
 from app.services.runtime.dynamips import (
     DynamipsError,
@@ -24,10 +25,13 @@ from app.services.runtime.dynamips import (
 )
 
 
-def test_hypervisor_launch_binds_to_loopback(monkeypatch) -> None:
+def _stub_hypervisor_spawn(monkeypatch, tmp_path, process) -> tuple[DynamipsLauncher, Mock, Mock]:
+    """A launcher whose hypervisor process is ``process`` and whose client is a mock.
+
+    The pid registry lives under ``tmp_path``.
+    """
+    monkeypatch.setenv("NOVA_VE_PIDS_JSON", str(tmp_path / "pids.json"))
     launcher = DynamipsLauncher()
-    process = Mock()
-    process.poll.return_value = None
     spawn = Mock(return_value=process)
     client = Mock()
     monkeypatch.setattr(dynamips.shutil, "which", lambda binary: binary)
@@ -35,11 +39,75 @@ def test_hypervisor_launch_binds_to_loopback(monkeypatch) -> None:
     monkeypatch.setattr(dynamips.socket, "create_connection", MagicMock())
     monkeypatch.setattr(dynamips, "HypervisorClient", Mock(return_value=client))
     monkeypatch.setattr(launcher, "_pick_free_tcp_port", lambda: 17200)
+    return launcher, spawn, client
+
+
+def _live_process(pid: int) -> Mock:
+    process = Mock(pid=pid)
+    process.poll.return_value = None
+    return process
+
+
+def test_hypervisor_launch_binds_to_loopback(monkeypatch, tmp_path) -> None:
+    launcher, spawn, client = _stub_hypervisor_spawn(monkeypatch, tmp_path, _live_process(4242))
 
     launcher._start_hypervisor()
 
     assert spawn.call_args.args[0] == [dynamips._DYNAMIPS_BINARY, "-H", "127.0.0.1:17200"]
     client.connect.assert_called_once_with()
+
+
+def test_hypervisor_pid_is_registered_for_the_console_proxy_helper(monkeypatch, tmp_path) -> None:
+    launcher, _spawn, _client = _stub_hypervisor_spawn(monkeypatch, tmp_path, _live_process(4242))
+
+    launcher._start_hypervisor()
+
+    entry = runtime_pids.lookup(4242)
+    assert (entry["kind"], entry["lab_id"], entry["node_id"]) == ("dynamips", "__dynamips_hypervisor__", 0)
+
+
+def test_restarted_hypervisor_replaces_the_registration_of_the_dead_one(monkeypatch, tmp_path) -> None:
+    launcher, _spawn, _client = _stub_hypervisor_spawn(monkeypatch, tmp_path, _live_process(4242))
+    dead = Mock(pid=777)
+    dead.poll.return_value = 1
+    launcher._hypervisor_proc = dead
+    runtime_pids.register(777, "dynamips", "__dynamips_hypervisor__", 0)
+
+    launcher._start_hypervisor()
+
+    assert runtime_pids.lookup(777) is None
+    assert runtime_pids.lookup(4242)["kind"] == "dynamips"
+
+
+def test_hypervisor_that_cannot_be_registered_is_terminated(monkeypatch, tmp_path) -> None:
+    process = _live_process(4242)
+    launcher, _spawn, _client = _stub_hypervisor_spawn(monkeypatch, tmp_path, process)
+
+    def fail_write(entries):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(runtime_pids, "_atomic_write", fail_write)
+
+    with pytest.raises(DynamipsError, match="failed to register the dynamips hypervisor pid"):
+        launcher._start_hypervisor()
+    process.terminate.assert_called_once_with()
+    assert launcher._hypervisor_proc is None
+
+
+def test_node_record_names_the_hypervisor_process(monkeypatch, tmp_path) -> None:
+    launcher = DynamipsLauncher()
+    launcher._hypervisor_proc = SimpleNamespace(pid=4242)
+    monkeypatch.setattr("app.services.runtime.dynamips._DYNAMIPS_VM_ROOT", tmp_path)
+    monkeypatch.setattr(launcher, "_client_locked", lambda: _RecordingClient())
+    monkeypatch.setattr(launcher, "_resolve_image_path", lambda _: tmp_path / "router.image")
+    monkeypatch.setattr(launcher, "_pick_free_tcp_port", lambda: 20001)
+
+    record = launcher.start_node(
+        lab_id="fixture", node_id=1, node={}, console_port=15001,
+        template={"platform": "c7200", "idlepc": "0x123"}, attachments=[], tap_factory=lambda *_: "fixture-tap",
+    )
+
+    assert record["hypervisor_pid"] == 4242
 
 
 @pytest.mark.parametrize(
@@ -322,6 +390,7 @@ class _RecordingClient:
 @pytest.mark.parametrize("ethernet_only, ethernet_index", [(False, 4), (True, 0)])
 def test_start_uses_c7200_hardware_options_and_correct_port_order(monkeypatch, tmp_path, ethernet_only, ethernet_index):
     launcher = DynamipsLauncher()
+    launcher._hypervisor_proc = SimpleNamespace(pid=4242)
     client = _RecordingClient()
     monkeypatch.setattr("app.services.runtime.dynamips._DYNAMIPS_VM_ROOT", tmp_path)
     monkeypatch.setattr(launcher, "_client_locked", lambda: client)

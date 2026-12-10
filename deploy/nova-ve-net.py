@@ -101,6 +101,29 @@ IP_FORWARD_PATH = Path(os.environ.get("NOVA_VE_IP_FORWARD_PATH", "/proc/sys/net/
 IPV4_CONF_ROOT = Path(os.environ.get("NOVA_VE_IPV4_CONF_ROOT", "/proc/sys/net/ipv4/conf"))
 # Root-owned, unlike the service account's state directory.
 GUARD_LOCK_PATH = Path(os.environ.get("NOVA_VE_GUARD_LOCK", "/run/nova-ve-bridge-guard.lock"))
+OOB_DHCP_BIN = os.environ.get("NOVA_VE_OOB_DHCP_BIN", "/opt/nova-ve/bin/nova-ve-oob-dhcp.py")
+OOB_LEASE_ROOT = Path(os.environ.get("NOVA_VE_OOB_LEASE_ROOT", "/run/nova-ve/oob-leases"))
+INSTANCE_ID_FILE = Path(
+    os.environ.get("NOVA_VE_INSTANCE_ID_FILE")
+    or Path(os.environ.get("NOVA_VE_INSTANCE_DIR", "/etc/nova-ve")) / "instance_id"
+)
+
+# Lease file of a DHCP client daemon that has not learned an address yet.
+_OOB_LEASE_PENDING = {
+    "status": "discovering",
+    "client_ip": None,
+    "prefixlen": None,
+    "subnet_mask": None,
+    "router_ip": None,
+    "server_ip": None,
+    "target_ip": None,
+    "target_source": "none",
+    "lease_seconds": None,
+    "renew_at": None,
+    "rebind_at": None,
+    "expires_at": None,
+    "error": "",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -110,13 +133,16 @@ GUARD_LOCK_PATH = Path(os.environ.get("NOVA_VE_GUARD_LOCK", "/run/nova-ve-bridge
 # kernel IFNAMSIZ = 16 (incl NUL) → 15 usable.  Each format below caps to the
 # advertised length so overflow is impossible even if the regex is reused.
 
-# Bridge: nove<lab_hash:04x>n<network_id 1-5 digits>     max 14
-# Lab bridges: nove<lab_hash:04x>n<net 1-5 digits>, plus the per-lab
-# management bridge (#287): nove<lab_hash:04x>mg
-RE_BRIDGE_NAME = re.compile(r"^nove[a-f0-9]{4}(n[0-9]{1,5}|mg)\Z")
+# Bridge names are capped at 14 characters (IFNAMSIZ is 15). The ``mg`` form is
+# the per-lab management bridge (#287); ``m<node id>`` is the bridge of one
+# node's isolated management NIC.
+RE_BRIDGE_NAME = re.compile(r"^nove[a-f0-9]{4}(n[0-9]{1,5}|mg|m[1-9][0-9]{0,2})\Z")
 
-# Lab network bridges only (no management bridge): the isolated-bridge DHCP
-# verbs (#325) never apply to anything else.
+# Only these bridges can carry a host service such as a gateway or a DHCP
+# server: a per-node bridge has no host address.
+RE_SERVICE_BRIDGE_NAME = re.compile(r"^nove[a-f0-9]{4}(n[0-9]{1,5}|mg)\Z")
+
+# Lab network bridges only: the guard verbs never touch a management bridge.
 RE_NETWORK_BRIDGE_NAME = re.compile(r"^nove[a-f0-9]{4}n[0-9]{1,5}\Z")
 
 # Host-owned bridges created by the provision script for Bridge-Cloud
@@ -126,11 +152,14 @@ RE_NETWORK_BRIDGE_NAME = re.compile(r"^nove[a-f0-9]{4}n[0-9]{1,5}\Z")
 RE_HOST_BRIDGE_NAME = re.compile(r"^br-eth[0-9]{1,9}\Z")
 
 # TAP (QEMU): nve<lab_hash:04x>d<node 1-3>i<iface 1-2>     max 13
-RE_TAP_NAME = re.compile(r"^nve[a-f0-9]{4}d[0-9]{1,3}i[0-9]{1,2}$")
+# The management NIC of a node uses ``mt`` in place of ``i<iface>``.
+RE_TAP_NAME = re.compile(r"^nve[a-f0-9]{4}d[0-9]{1,3}(i[0-9]{1,2}|mt)$")
 
 # Veth host/peer: same as TAP plus h/p suffix                max 14
-# (#287) mgmt veths use the `mt` marker instead of `i<iface>`: mth / mtp.
-RE_VETH_NAME = re.compile(r"^nve[a-f0-9]{4}d[0-9]{1,3}(i[0-9]{1,2}|mt)[hp]$")
+# An isolated management NIC uses ``m`` for its pair.
+RE_VETH_NAME = re.compile(r"^nve[a-f0-9]{4}d[1-9][0-9]{0,2}(i[0-9]{1,2}|mt|m)[hp]\Z")
+RE_OOB_NETNS = re.compile(r"^nve-([a-f0-9]{4})-d([1-9][0-9]{0,2})-oob\Z")
+
 
 # Container netns interface name: ethN where N is 0-99
 # ``ethN`` slots plus the #287 management interface (``mgmt0``).
@@ -173,6 +202,10 @@ def validate_bridge_name(value: str) -> str:
 
 def validate_network_bridge_name(value: str) -> str:
     return _check_regex(value, RE_NETWORK_BRIDGE_NAME, "bridge_name")
+
+
+def validate_service_bridge_name(value: str) -> str:
+    return _check_regex(value, RE_SERVICE_BRIDGE_NAME, "bridge_name")
 
 
 def validate_host_bridge_name(value: str) -> str:
@@ -689,7 +722,7 @@ def cmd_reconcile_taps(_args: argparse.Namespace) -> int:
 
 
 def cmd_bridge_addr_add(args: argparse.Namespace) -> int:
-    bridge = validate_bridge_name(args.bridge)
+    bridge = validate_service_bridge_name(args.bridge)
     cidr = validate_cidr(args.cidr)
     return _gated(
         bridge, args.revision, ("nat", "dhcp"),
@@ -818,7 +851,7 @@ def _nft_delete_rules_by_comment(
 
 
 def cmd_nat_apply(args: argparse.Namespace) -> int:
-    bridge = validate_bridge_name(args.bridge)
+    bridge = validate_service_bridge_name(args.bridge)
     cidr = validate_network_cidr(args.cidr)
     egress = validate_host_iface(args.egress_iface)
     return _gated(bridge, args.revision, ("nat",), lambda: _nat_apply(bridge, cidr, egress))
@@ -865,7 +898,7 @@ def cmd_nat_remove(args: argparse.Namespace) -> int:
 
 
 def cmd_forward_apply(args: argparse.Namespace) -> int:
-    bridge = validate_bridge_name(args.bridge)
+    bridge = validate_service_bridge_name(args.bridge)
     cidr = validate_network_cidr(args.cidr)
     egress = validate_host_iface(args.egress_iface)
     return _gated(
@@ -2357,7 +2390,9 @@ def _write_dnsmasq_conf(
     dhcp_start: str,
     dhcp_end: str,
     no_router: bool,
+    dhcp_hosts: Sequence[tuple[str, str]] = (),
 ) -> None:
+    host_lines = [f"dhcp-host={mac},{ip}" for mac, ip in dhcp_hosts]
     # The tree itself was checked before anything was stopped or read; this
     # re-checks the bridge's directory at the moment it is made or found.
     _write_private_file(
@@ -2370,6 +2405,7 @@ def _write_dnsmasq_conf(
                 "port=0",
                 f"user={DNSMASQ_USER}",
                 *_dnsmasq_options(gateway, dhcp_start, dhcp_end, no_router=no_router),
+                *host_lines,
                 *_overlay_mtu_option(bridge),
                 f"dhcp-leasefile={leases}",
                 f"pid-file={pidfile}",
@@ -2496,6 +2532,27 @@ def _finish_legacy_leases(bridge: str) -> None:
     note.unlink(missing_ok=True)
 
 
+def _validate_dhcp_host(entry: str, gateway: str) -> tuple[str, str]:
+    """``(mac, ip)`` of a static reservation inside the ``/24`` around ``gateway``."""
+    mac, _, raw_ip = entry.lower().partition(",")
+    if RE_MAC.fullmatch(mac) is None:
+        raise _ValidationError("dhcp_host")
+    try:
+        ip_addr = ipaddress.IPv4Address(raw_ip)
+    except ipaddress.AddressValueError as exc:
+        raise _ValidationError("dhcp_host") from exc
+    gw_addr = ipaddress.IPv4Address(gateway)
+    subnet = ipaddress.IPv4Network(f"{gw_addr}/24", strict=False)
+    if (
+        ip_addr not in subnet
+        or ip_addr == subnet.network_address
+        or ip_addr == subnet.broadcast_address
+        or ip_addr == gw_addr
+    ):
+        raise _ValidationError("dhcp_host")
+    return mac, str(ip_addr)
+
+
 @contextmanager
 def _dnsmasq_turn():
     """Concurrent starts and stops take turns, so a bridge ends with one server.
@@ -2518,7 +2575,7 @@ def _dnsmasq_turn():
 
 def cmd_dnsmasq_start(args: argparse.Namespace) -> int:
     no_router = bool(getattr(args, "no_router", False))
-    bridge = (validate_network_bridge_name if no_router else validate_bridge_name)(args.bridge)
+    bridge = validate_service_bridge_name(args.bridge)
     gateway = validate_ipv4(args.gateway, label="gateway")
     dhcp_start = validate_ipv4(args.dhcp_start, label="dhcp_start")
     dhcp_end = validate_ipv4(args.dhcp_end, label="dhcp_end")
@@ -2530,6 +2587,16 @@ def cmd_dnsmasq_start(args: argparse.Namespace) -> int:
         <= int(ipaddress.IPv4Address(dhcp_end))
     ):
         raise _ValidationError("server inside dhcp range")
+    dhcp_hosts: list[tuple[str, str]] = []
+    seen_macs: set[str] = set()
+    seen_ips: set[str] = set()
+    for raw_host in args.dhcp_host:
+        mac, ip_str = _validate_dhcp_host(raw_host, gateway)
+        if mac in seen_macs or ip_str in seen_ips:
+            raise _ValidationError("duplicate_dhcp_host")
+        seen_macs.add(mac)
+        seen_ips.add(ip_str)
+        dhcp_hosts.append((mac, ip_str))
 
     # #334: fail closed on a tree that is not root's alone, before anything
     # below it is read, written, unlinked or any server is stopped.
@@ -2546,7 +2613,14 @@ def cmd_dnsmasq_start(args: argparse.Namespace) -> int:
     def replace() -> int:
         with _dnsmasq_turn():
             return _dnsmasq_replace(
-                bridge, gateway, dhcp_start, dhcp_end, no_router, executable, allowed_uids
+                bridge,
+                gateway,
+                dhcp_start,
+                dhcp_end,
+                no_router,
+                executable,
+                allowed_uids,
+                dhcp_hosts=dhcp_hosts,
             )
 
     try:
@@ -2564,6 +2638,8 @@ def _dnsmasq_replace(
     no_router: bool,
     executable: Path,
     allowed_uids: set[int],
+    *,
+    dhcp_hosts: Sequence[tuple[str, str]] = (),
 ) -> int:
     if not _dnsmasq_stop_bridge(bridge):
         return 1
@@ -2571,7 +2647,9 @@ def _dnsmasq_replace(
     conf, pidfile, leases = _dnsmasq_paths(bridge)
     try:
         _migrate_legacy_leases(bridge, leases)
-        _write_dnsmasq_conf(conf, pidfile, leases, bridge, gateway, dhcp_start, dhcp_end, no_router)
+        _write_dnsmasq_conf(
+            conf, pidfile, leases, bridge, gateway, dhcp_start, dhcp_end, no_router, dhcp_hosts
+        )
     except OSError as exc:
         print(f"failed to write {conf}: {exc}", file=sys.stderr)
         return 1
@@ -3141,7 +3219,7 @@ def cmd_tap_shape_set(args: argparse.Namespace) -> int:
 
 
 def _validate_port(value: str, *, label: str) -> int:
-    """Reject anything that isn't a 1-5 digit base-10 TCP port."""
+    """Reject anything that isn't a 1-5 digit base-10 port."""
     if not RE_PORT.fullmatch(value):
         raise _ValidationError(f"{label} must match {RE_PORT.pattern}")
     port = int(value)
@@ -3150,51 +3228,90 @@ def _validate_port(value: str, *, label: str) -> int:
     return port
 
 
-def cmd_console_proxy_start(args: argparse.Namespace) -> int:
-    """Spawn the console TCP forwarder for a manual-veth Docker container
-    or a dynamips loopback-only console.
+def _validate_bridge_proxy_target(bridge: str, target_ip: str) -> str:
+    """``target_ip`` when it names a host inside the bridge's subnet, and not the bridge itself."""
+    normalized = validate_ipv4(target_ip, label="target_ip")
+    addr = ipaddress.IPv4Address(normalized)
+    if (
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or str(addr) == "255.255.255.255"
+    ):
+        raise _ValidationError("target_ip_forbidden_range")
+    proc = _run_capture([IP_BIN, "-4", "-o", "addr", "show", "dev", bridge])
+    if proc.returncode != 0:
+        raise _ValidationError(f"bridge_unavailable:{bridge}")
+    interfaces: list[ipaddress.IPv4Interface] = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "inet":
+            interfaces.append(ipaddress.IPv4Interface(parts[3]))
+    if not interfaces:
+        raise _ValidationError(f"bridge_has_no_ipv4:{bridge}")
+    if addr in {iface.ip for iface in interfaces}:
+        raise _ValidationError("target_ip_is_bridge_ip")
+    for iface in interfaces:
+        net = iface.network
+        if addr in net:
+            if net.prefixlen < 31 and (addr == net.network_address or addr == net.broadcast_address):
+                raise _ValidationError("target_ip_is_network_or_broadcast")
+            return normalized
+    raise _ValidationError("target_ip_outside_bridge_subnet")
 
-    Two pid shapes:
 
-      * **pid > 1** — netns-confined target (Docker --network=none). The
-        pid is authorized against the runtime registry + cgroup before
-        the proxy is allowed to setns into it.
-      * **pid == 0** — default-netns target (dynamips). No setns; the
-        proxy just republishes a host loopback port on ``0.0.0.0``. The
-        registry lookup is skipped because there's no container pid to
-        bind the proxy to. This is safe: the proxy only forwards to
-        ``127.0.0.1:<target_port>``, and the listen port allocation
-        still flows through the backend's port pool.
+def _authorize_dynamips_watch_pid(value: str, *, target_port: int) -> int:
+    """The pid of the registered dynamips hypervisor that listens on ``target_port``.
 
-    Double-forks the proxy script with ``setsid`` so it survives the helper
-    exiting. Prints the daemonized PID to stdout (caller persists it for
-    later kill).
+    Owning the listening socket is the control: the proxy may only republish
+    a console port of that hypervisor, never an unrelated loopback service
+    and never the hypervisor's own ``-H`` control channel.
     """
-    if str(args.pid).strip() == "0":
-        target_pid = 0
-    else:
-        target_pid = authorize_pid(args.pid)
-    listen_port = _validate_port(args.listen_port, label="listen_port")
-    target_port = _validate_port(args.target_port, label="target_port")
-    log_id = getattr(args, "log_id", None)
-    if log_id is not None and re.fullmatch(r"[0-9a-f]{32}", log_id) is None:
-        raise _ValidationError("invalid console proxy log identifier")
-    if listen_port < 1024:
-        raise _ValidationError(
-            "listen_port must be a non-privileged port (>=1024)"
-        )
+    pid = validate_pid_shape(value)
+    entry = _registry_lookup(pid)
+    if entry is None or entry.get("kind") != "dynamips":
+        raise _ValidationError("dynamips_watch_pid_not_in_registry")
+    if not _read_proc_text(pid, "comm").strip().startswith("dynamips"):
+        raise _ValidationError("dynamips_watch_pid_comm_mismatch")
+    # dynamips takes one control channel, passed as -H 127.0.0.1:<port>.
+    control_specs = re.findall(r"(?:^| )-H ?(\S+)", " ".join(_read_proc_cmdline(pid)))
+    if len(control_specs) != 1 or not re.fullmatch(r"127\.0\.0\.1:\d{1,5}", control_specs[0]):
+        raise _ValidationError("dynamips_watch_pid_cmdline_mismatch")
+    if target_port == int(control_specs[0].partition(":")[2]):
+        raise _ValidationError("target_port cannot be the dynamips hypervisor control port")
 
-    if not os.access(CONSOLE_PROXY_BIN, os.X_OK):
-        print(
-            f"console proxy binary missing or not executable: {CONSOLE_PROXY_BIN}",
-            file=sys.stderr,
-        )
-        return 1
+    owned: set[int] = set()
+    try:
+        fds = list((PROC_ROOT / str(pid) / "fd").iterdir())
+    except OSError:
+        fds = []
+    for fd in fds:
+        try:
+            link = os.readlink(fd)
+        except OSError:
+            continue
+        if link.startswith("socket:["):
+            owned.add(int(link[8:-1]))
+    # /proc/net/tcp spells 127.0.0.1 as 0100007F and 0.0.0.0 as 00000000; 0A is LISTEN.
+    listening = {f"0100007F:{target_port:04X}", f"00000000:{target_port:04X}"}
+    try:
+        rows = [line.split() for line in (PROC_ROOT / "net" / "tcp").read_text().splitlines()[1:]]
+    except OSError:
+        rows = []
+    for row in rows:
+        if len(row) >= 10 and row[1].upper() in listening and row[3].upper() == "0A" and int(row[9]) in owned:
+            return pid
+    raise _ValidationError("dynamips_target_port_not_listening_on_loopback")
 
+
+def _spawn_detached_process(binary: str, argv: list[str], *, label: str) -> int | None:
+    """Double-fork ``argv`` under ``setsid`` and return the daemonized pid, or ``None``.
+
+    The child is reparented to PID 1 with no stdio held open, so it survives
+    the helper exiting.
+    """
     pipe_r, pipe_w = os.pipe()
-
-    # Detach via double-fork + setsid so the proxy survives the helper exit
-    # and is reparented to PID 1 (no zombie / no stdio held open).
     pid = os.fork()
     if pid == 0:
         try:
@@ -3202,17 +3319,13 @@ def cmd_console_proxy_start(args: argparse.Namespace) -> int:
             os.setsid()
             second = os.fork()
             if second == 0:
-                # Grandchild: replace with the proxy.
                 devnull = os.open(os.devnull, os.O_RDWR)
                 os.dup2(devnull, 0)
                 os.dup2(devnull, 1)
                 os.dup2(devnull, 2)
                 if devnull > 2:
                     os.close(devnull)
-                argv = [CONSOLE_PROXY_BIN, str(target_pid), str(listen_port), str(target_port)]
-                if log_id is not None:
-                    argv.append(log_id)
-                os.execv(CONSOLE_PROXY_BIN, argv)
+                os.execv(binary, argv)
             else:
                 os.write(pipe_w, f"{second}\n".encode("ascii"))
                 os._exit(0)
@@ -3229,9 +3342,475 @@ def cmd_console_proxy_start(args: argparse.Namespace) -> int:
         lines = r.read().splitlines()
     os.waitpid(pid, 0)
     if len(lines) != 1 or not lines[0].isdigit():
-        print(f"console proxy spawn failed: {' '.join(lines)}", file=sys.stderr)
+        print(f"{label} spawn failed: {' '.join(lines)}", file=sys.stderr)
+        return None
+    return int(lines[0])
+
+
+# --- isolated management NIC of one node ------------------------------------
+#
+# A management NIC with a static address, or one where the node runs the DHCP
+# server, gets a segment of its own: a per-node bridge in the host namespace
+# and a veth whose peer lives in a network namespace. With the node as the
+# DHCP server, a client daemon in that namespace writes the address it learned
+# to a lease file.
+
+
+def _get_instance_id() -> str | None:
+    """The instance id, or ``None`` when its file is missing or unusable."""
+    try:
+        fd = os.open(INSTANCE_ID_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "r", encoding="ascii") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024:
+                return None
+            return handle.read().strip() or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _authorize_qemu_watch_pid(value: str) -> tuple[int, dict]:
+    """The registered QEMU process named by ``value``, bound to its registry entry by command line."""
+    watch_pid, entry = authorize_pid_entry(value)
+    if entry.get("kind") != "qemu":
+        raise _ValidationError("watch_pid_not_qemu")
+    if not _qemu_cmdline_matches_registry_entry(watch_pid, entry):
+        _emit_qemu_signal_diagnostic(watch_pid, entry)
+        raise _ValidationError("qemu_cmdline_mismatch")
+    return watch_pid, entry
+
+
+def _validate_oob_identity(
+    ns: str, bridge: str, host_veth: str, peer_veth: str | None = None,
+) -> tuple[str, int]:
+    """``(lab hash, node id)`` named by the namespace, once every name belongs to the same node."""
+    match = RE_OOB_NETNS.fullmatch(ns)
+    if match is None:
+        raise _ValidationError("oob_netns")
+    h_hex, node_id = match.group(1), int(match.group(2))
+    validate_bridge_name(bridge)
+    if bridge != f"nove{h_hex}m{node_id}":
+        raise _ValidationError("oob_bridge_mismatch")
+    validate_veth_name(host_veth, label="host_veth")
+    if host_veth != f"nve{h_hex}d{node_id}mh":
+        raise _ValidationError("oob_host_veth_mismatch")
+    if peer_veth is not None:
+        validate_veth_name(peer_veth, label="peer_veth")
+        if peer_veth != f"nve{h_hex}d{node_id}mp":
+            raise _ValidationError("oob_peer_veth_mismatch")
+    return h_hex, node_id
+
+
+def _authorize_oob_watch_pid(value: str, h_hex: str, node_id: int) -> int:
+    """The registered QEMU process of the node the namespace names.
+
+    The lab hash in the namespace is recomputed from the instance id and the
+    registry entry's lab id, so a namespace can never be set up for another
+    lab's node.
+    """
+    watch_pid, entry = _authorize_qemu_watch_pid(value)
+    instance_id = _get_instance_id()
+    lab_id = str(entry.get("lab_id") or "").strip()
+    lab_hash = (
+        hashlib.blake2b(f"{instance_id}:{lab_id}".encode("utf-8"), digest_size=2).hexdigest()
+        if instance_id and lab_id
+        else ""
+    )
+    if lab_hash != h_hex or entry.get("node_id") != node_id:
+        raise _ValidationError("oob_identity_mismatch")
+    return watch_pid
+
+
+def _validate_oob_unicast_ipv4(value: str, *, label: str) -> ipaddress.IPv4Address:
+    addr = ipaddress.IPv4Address(validate_ipv4(value, label=label))
+    if (
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or (int(addr) >> 24) == 0
+        or addr.is_reserved
+        or int(addr) == 0xFFFFFFFF
+    ):
+        raise _ValidationError(f"{label}_forbidden_range")
+    return addr
+
+
+def _check_oob_lease_root(*, require_exists: bool = False) -> None:
+    for candidate in (OOB_LEASE_ROOT.parent, OOB_LEASE_ROOT):
+        if require_exists or os.path.lexists(candidate):
+            _check_trusted_dir(candidate)
+
+
+def _ensure_oob_lease_root() -> None:
+    for candidate in (OOB_LEASE_ROOT.parent, OOB_LEASE_ROOT):
+        if not os.path.lexists(candidate):
+            try:
+                os.mkdir(candidate, 0o755)
+            except OSError as exc:
+                raise OSError(f"refusing to use {candidate}: cannot create it ({exc.strerror})") from exc
+        _check_trusted_dir(candidate)
+
+
+def _unlink_oob_lease(ns: str) -> None:
+    _check_oob_lease_root()
+    lease_file = OOB_LEASE_ROOT / f"{ns}.json"
+    try:
+        info = os.stat(lease_file, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise OSError(f"refusing to unlink {lease_file}: not a regular file")
+    lease_file.unlink()
+
+
+def _oob_dhcp_executable() -> Path:
+    found = shutil.which(OOB_DHCP_BIN)
+    if found is None:
+        raise OSError("oob dhcp executable could not be found")
+    executable = Path(found).resolve(strict=True)
+    info = executable.stat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != _TRUSTED_UID
+        or not info.st_mode & 0o111
+        or info.st_mode & 0o022
+    ):
+        raise OSError("oob dhcp executable is not trusted")
+    return executable
+
+
+def _oob_dhcp_cmdline_matches(entry: Path, ns: str, script: str) -> bool:
+    """Whether the process was started as the DHCP client daemon of namespace ``ns``."""
+    limit = 16 * 1024
+    with (entry / "cmdline").open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        return False
+    argv = [arg.decode("utf-8", errors="ignore") for arg in data.split(b"\x00") if arg]
+    if not argv or argv[0] != script:
+        return False
+    return any(arg == "--netns" and argv[index + 1] == ns for index, arg in enumerate(argv[:-1]))
+
+
+def _oob_dhcp_identity_matches(entry: Path) -> bool:
+    """Whether the daemon still runs as the trusted user from an executable only that user may change."""
+    limit = 16 * 1024
+    with (entry / "status").open("rb") as status:
+        data = status.read(limit + 1)
+    uid_lines = [line for line in data.splitlines() if line.startswith(b"Uid:")]
+    if len(data) > limit or len(uid_lines) != 1:
+        return False
+    values = uid_lines[0][4:].split()
+    if len(values) != 4 or any(not value.isdigit() or int(value) != _TRUSTED_UID for value in values):
+        return False
+
+    proc_exe = entry / "exe"
+    os.readlink(proc_exe)
+    info = proc_exe.stat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != _TRUSTED_UID
+        or not info.st_mode & 0o111
+        or info.st_mode & 0o022
+    ):
+        raise OSError("oob dhcp process executable ownership or mode could not be verified")
+    return True
+
+
+def _oob_dhcp_stop_netns(ns: str) -> bool:
+    """Signal only verified daemons and keep the same handles through escalation."""
+    _require_dnsmasq_pidfds()
+    script = str(Path(OOB_DHCP_BIN).resolve())
+    try:
+        with ExitStack() as handles:
+            processes: list[tuple[int, int]] = []
+            for entry in PROC_ROOT.iterdir():
+                if not entry.name.isascii() or not entry.name.isdigit():
+                    continue
+                try:
+                    pidfd = os.pidfd_open(int(entry.name))
+                except ProcessLookupError:
+                    continue
+                keep = False
+                try:
+                    keep = (
+                        not _dnsmasq_pidfd_exited(pidfd)
+                        and _oob_dhcp_cmdline_matches(entry, ns, script)
+                        and _oob_dhcp_identity_matches(entry)
+                    )
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    keep = False
+                finally:
+                    if not keep:
+                        os.close(pidfd)
+                if keep:
+                    handles.callback(os.close, pidfd)
+                    processes.append((int(entry.name), pidfd))
+            if not processes:
+                return True
+            for sig, attempts in ((signal.SIGTERM, 40), (signal.SIGKILL, 20)):
+                for pid, pidfd in processes:
+                    if _dnsmasq_pidfd_exited(pidfd):
+                        continue
+                    entry = PROC_ROOT / str(pid)
+                    try:
+                        if not (_oob_dhcp_cmdline_matches(entry, ns, script) and _oob_dhcp_identity_matches(entry)):
+                            raise OSError("oob dhcp process identity changed before shutdown")
+                    except (FileNotFoundError, ProcessLookupError):
+                        if not _dnsmasq_pidfd_exited(pidfd):
+                            raise
+                        continue
+                    try:
+                        signal.pidfd_send_signal(pidfd, sig)
+                    except ProcessLookupError:
+                        pass
+                for _ in range(attempts):
+                    if all(_dnsmasq_pidfd_exited(pidfd) for _, pidfd in processes):
+                        return True
+                    time.sleep(0.05)
+    except OSError as exc:
+        print(f"Could not stop the oob dhcp client for {ns}: {exc}", file=sys.stderr)
+        return False
+    print(f"The oob dhcp client for {ns} did not stop", file=sys.stderr)
+    return False
+
+
+def _cleanup_oob_objects(ns: str, bridge: str, host_veth: str, *, remove_bridge: bool = True) -> int:
+    ok = _oob_dhcp_stop_netns(ns)
+
+    try:
+        _unlink_oob_lease(ns)
+    except OSError as exc:
+        print(f"failed removing oob lease for {ns}: {exc}", file=sys.stderr)
+        ok = False
+
+    gone = ("cannot find device", "does not exist")
+    targets = [(IP_BIN, "link", "del", host_veth)]
+    if remove_bridge:
+        if _guard_locked(_guard_remove, bridge) != 0:
+            ok = False
+        targets.append((IP_BIN, "link", "del", bridge))
+    targets.append((IP_BIN, "netns", "del", ns))
+    absent = ("cannot remove namespace file", "no such file")
+    for argv in targets:
+        proc = _run_capture(argv)
+        if proc.returncode != 0 and not any(text in (proc.stderr or "").lower() for text in (*gone, *absent)):
+            print(proc.stderr or f"{' '.join(argv)} failed", file=sys.stderr)
+            ok = False
+    return 0 if ok else 1
+
+
+def cmd_oob_netns_setup(args: argparse.Namespace) -> int:
+    """Create the isolated management segment of one node.
+
+    ``--host-cidr`` gives the namespace end a static address next to the
+    node's static one. ``--dhcp-client`` instead starts the DHCP client daemon
+    that takes its address from the node, and prints the daemon's pid.
+    """
+    h_hex, node_id = _validate_oob_identity(args.ns, args.bridge, args.host_veth, args.peer_veth)
+    if bool(args.host_cidr) == args.dhcp_client:
+        raise _ValidationError("oob_mode_conflict")
+    if args.dhcp_target is not None and not args.dhcp_client:
+        raise _ValidationError("dhcp_target_requires_dhcp_client")
+
+    host_cidr: str | None = None
+    if args.host_cidr is not None:
+        host_iface = ipaddress.IPv4Interface(validate_cidr(args.host_cidr))
+        if not 1 <= host_iface.network.prefixlen <= 30:
+            raise _ValidationError("host_cidr_prefix")
+        _validate_oob_unicast_ipv4(str(host_iface.ip), label="host_cidr")
+        network = host_iface.network
+        if host_iface.ip in (network.network_address, network.broadcast_address):
+            raise _ValidationError("host_cidr_network_or_broadcast")
+        host_cidr = str(host_iface)
+
+    dhcp_target: str | None = None
+    if args.dhcp_target is not None:
+        if args.dhcp_target.lower() == "gateway":
+            dhcp_target = "gateway"
+        else:
+            dhcp_target = str(_validate_oob_unicast_ipv4(args.dhcp_target, label="dhcp_target"))
+
+    watch_pid = _authorize_oob_watch_pid(args.watch_pid, h_hex, node_id)
+
+    dhcp_executable: Path | None = None
+    if args.dhcp_client:
+        try:
+            dhcp_executable = _oob_dhcp_executable()
+            _ensure_oob_lease_root()
+            _check_oob_lease_root(require_exists=True)
+        except OSError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+    if not _oob_dhcp_stop_netns(args.ns):
         return 1
-    print(lines[0])
+    if not args.dhcp_client:
+        try:
+            _unlink_oob_lease(args.ns)
+        except OSError as exc:
+            print(f"failed removing stale oob lease for {args.ns}: {exc}", file=sys.stderr)
+            return 1
+    _run_capture([IP_BIN, "link", "del", args.host_veth])
+    _run_capture([IP_BIN, "netns", "del", args.ns])
+
+    created_bridge = _run_capture([IP_BIN, "link", "show", "dev", args.bridge]).returncode != 0
+    if created_bridge and _ip("link", "add", args.bridge, "type", "bridge") != 0:
+        return 1
+    if _guard_locked(_guard_apply, args.bridge) != 0:
+        if created_bridge:
+            _cleanup_oob_objects(args.ns, args.bridge, args.host_veth)
+        return 1
+    if _ip("link", "set", args.bridge, "up") != 0:
+        if created_bridge:
+            _cleanup_oob_objects(args.ns, args.bridge, args.host_veth)
+        return 1
+
+    ns = args.ns
+    steps: list[tuple[str, ...]] = [
+        ("netns", "add", ns),
+        ("link", "add", args.host_veth, "type", "veth", "peer", "name", args.peer_veth),
+        ("link", "set", args.host_veth, "master", args.bridge),
+        ("link", "set", args.host_veth, "up"),
+        ("link", "set", args.peer_veth, "netns", ns),
+        ("netns", "exec", ns, IP_BIN, "link", "set", "lo", "up"),
+    ]
+    steps.append(("netns", "exec", ns, IP_BIN, "link", "set", args.peer_veth, "up"))
+    if host_cidr is not None:
+        steps.append(("netns", "exec", ns, IP_BIN, "addr", "replace", host_cidr, "dev", args.peer_veth))
+    for step in steps:
+        if _ip(*step) != 0:
+            _cleanup_oob_objects(ns, args.bridge, args.host_veth, remove_bridge=created_bridge)
+            return 1
+
+    if not args.dhcp_client:
+        return 0
+    assert dhcp_executable is not None
+    lease_file = OOB_LEASE_ROOT / f"{ns}.json"
+    try:
+        if os.path.islink(lease_file):
+            raise OSError(f"refusing to overwrite symlink {lease_file}")
+        lease = {**_OOB_LEASE_PENDING, "netns": ns, "iface": args.peer_veth}
+        _write_private_file(lease_file, json.dumps(lease, indent=2) + "\n", root=OOB_LEASE_ROOT, check_dir=_check_trusted_dir)
+    except OSError as exc:
+        print(f"failed to write initial oob lease {lease_file}: {exc}", file=sys.stderr)
+        _cleanup_oob_objects(ns, args.bridge, args.host_veth, remove_bridge=created_bridge)
+        return 1
+    argv = [
+        os.fspath(dhcp_executable), "--netns", ns, "--iface", args.peer_veth,
+        "--lease-file", str(lease_file), "--watch-pid", str(watch_pid),
+    ]
+    if dhcp_target is not None:
+        argv.extend(["--dhcp-target", dhcp_target])
+    child_pid = _spawn_detached_process(os.fspath(dhcp_executable), argv, label="oob dhcp client")
+    if child_pid is None:
+        _cleanup_oob_objects(ns, args.bridge, args.host_veth, remove_bridge=created_bridge)
+        return 1
+    print(child_pid)
+    return 0
+
+
+def cmd_oob_netns_cleanup(args: argparse.Namespace) -> int:
+    """Remove the isolated management segment of one node and stop its DHCP client daemon."""
+    _validate_oob_identity(args.ns, args.bridge, args.host_veth)
+    return _cleanup_oob_objects(args.ns, args.bridge, args.host_veth)
+
+
+def cmd_console_proxy_start(args: argparse.Namespace) -> int:
+    """Spawn the console forwarder for a Docker container, a dynamips console
+    or a QEMU node reached through its lab bridge.
+
+    Three target shapes:
+
+      * **pid > 1** — netns-confined target (Docker ``--network=none``). The
+        pid is authorized against the runtime registry + cgroup, and its
+        network namespace must differ from the host's. The proxy follows the
+        container and exits with it.
+      * **pid == 0, target on the loopback** — dynamips. ``--watch-pid`` must
+        name the registered dynamips hypervisor, and ``target_port`` a port
+        that process listens on. The proxy exits with the hypervisor.
+      * **pid == 0, target elsewhere** — a QEMU node on its lab bridge.
+        ``--bind-bridge`` and ``--watch-pid`` are required: the watch pid
+        must be the registered QEMU process, and the target must lie inside
+        the bridge's subnet.
+
+    Prints the daemonized PID to stdout (caller persists it for later kill).
+    """
+    proto = args.proto
+    listen_port = _validate_port(args.listen_port, label="listen_port")
+    target_port = _validate_port(args.target_port, label="target_port")
+    if listen_port < 1024:
+        raise _ValidationError(
+            "listen_port must be a non-privileged port (>=1024)"
+        )
+    log_id = args.log_id
+    if log_id is not None and re.fullmatch(r"[0-9a-f]{32}", log_id) is None:
+        raise _ValidationError("invalid console proxy log identifier")
+
+    bind_bridge: str | None = None
+    watch_pid: int | None = None
+    requested_ip = "127.0.0.1" if args.target_ip is None else validate_ipv4(
+        args.target_ip, label="target_ip"
+    )
+    if str(args.pid).strip() == "0":
+        target_pid = 0
+        if requested_ip == "127.0.0.1":
+            if proto != "tcp":
+                raise _ValidationError("dynamips loopback proxy requires tcp")
+            if args.bind_bridge is not None:
+                raise _ValidationError("bind_bridge not allowed for loopback proxy")
+            if args.watch_pid is None:
+                raise _ValidationError("watch_pid required for loopback proxy")
+            watch_pid = _authorize_dynamips_watch_pid(args.watch_pid, target_port=target_port)
+        else:
+            if args.bind_bridge is None or args.watch_pid is None:
+                raise _ValidationError("bind_bridge and watch_pid required for bridge proxy")
+            bind_bridge = validate_service_bridge_name(args.bind_bridge)
+            watch_pid, _entry = _authorize_qemu_watch_pid(args.watch_pid)
+            _validate_bridge_proxy_target(bind_bridge, requested_ip)
+    else:
+        if args.bind_bridge is not None:
+            raise _ValidationError("bind_bridge not allowed for container netns proxy")
+        if args.watch_pid is not None:
+            raise _ValidationError("watch_pid not allowed for container netns proxy")
+        target_pid, target_entry = authorize_pid_entry(args.pid)
+        if target_entry.get("kind") != "docker":
+            raise _ValidationError("container netns proxy requires docker pid")
+        # A pid in the host's own netns would let the proxy republish any host port.
+        try:
+            shares_host_netns = os.path.samestat(
+                (PROC_ROOT / str(target_pid) / "ns" / "net").stat(),
+                (PROC_ROOT / "self" / "ns" / "net").stat(),
+            )
+        except OSError:
+            shares_host_netns = True
+        if shares_host_netns:
+            raise _ValidationError("container_netns_matches_host")
+
+    if not os.access(CONSOLE_PROXY_BIN, os.X_OK):
+        print(
+            f"console proxy binary missing or not executable: {CONSOLE_PROXY_BIN}",
+            file=sys.stderr,
+        )
+        return 1
+
+    argv = [CONSOLE_PROXY_BIN, str(target_pid), str(listen_port), str(target_port)]
+    if proto != "tcp":
+        argv.extend(["--proto", proto])
+    if requested_ip != "127.0.0.1":
+        argv.extend(["--target-ip", requested_ip])
+    if bind_bridge is not None:
+        argv.extend(["--bind-bridge", bind_bridge])
+    if watch_pid is not None:
+        argv.extend(["--watch-pid", str(watch_pid)])
+    if log_id is not None:
+        argv.extend(["--log-id", log_id])
+
+    spawned_pid = _spawn_detached_process(CONSOLE_PROXY_BIN, argv, label="console proxy")
+    if spawned_pid is None:
+        return 1
+    print(spawned_pid)
     return 0
 
 
@@ -3355,6 +3934,8 @@ VERB_TABLE: Mapping[str, Callable[[argparse.Namespace], int]] = {
     "overlay-ensure": cmd_overlay_ensure,
     "overlay-status": cmd_overlay_status,
     "overlay-remove": cmd_overlay_remove,
+    "oob-netns-setup": cmd_oob_netns_setup,
+    "oob-netns-cleanup": cmd_oob_netns_cleanup,
     "console-proxy-start": cmd_console_proxy_start,
     "console-proxy-stop": cmd_console_proxy_stop,
     "qemu-process-signal": cmd_qemu_process_signal,
@@ -3467,6 +4048,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="isolated bridge: send no router and no DNS option (lab bridges only)",
     )
+    p.add_argument(
+        "--dhcp-host",
+        action="append",
+        default=[],
+        help="static DHCP reservation (<mac>,<ipv4>)",
+    )
 
     p = sub.add_parser("dnsmasq-stop", help="stop per-bridge dnsmasq DHCP/DNS")
     p.add_argument("bridge")
@@ -3507,18 +4094,43 @@ def build_parser() -> argparse.ArgumentParser:
         "list-ipv4-addrs",
         help="print every host IPv4 address as '<iface> <cidr>' lines",
     )
+    p = sub.add_parser(
+        "oob-netns-setup",
+        help="create the bridge, veth and namespace of one node's isolated management NIC",
+    )
+    p.add_argument("ns")
+    p.add_argument("bridge")
+    p.add_argument("host_veth")
+    p.add_argument("peer_veth")
+    p.add_argument("watch_pid")
+    p.add_argument("--host-cidr", default=None)
+    p.add_argument("--dhcp-client", action="store_true")
+    p.add_argument("--dhcp-target", default=None)
+
+    p = sub.add_parser(
+        "oob-netns-cleanup",
+        help="remove one node's isolated management NIC and stop its DHCP client daemon",
+    )
+    p.add_argument("ns")
+    p.add_argument("bridge")
+    p.add_argument("host_veth")
+
 
     p = sub.add_parser(
         "console-proxy-start",
         help=(
-            "spawn nova-ve-console-proxy.py to forward 127.0.0.1:<listen_port> "
-            "into the netns of <pid> at 127.0.0.1:<target_port>; prints the "
-            "spawned proxy PID"
+            "spawn nova-ve-console-proxy.py into the netns of <pid> (Docker), "
+            "for a dynamips loopback console, or for a QEMU node through its "
+            "bridge; prints the spawned proxy PID"
         ),
     )
     p.add_argument("pid")
     p.add_argument("listen_port")
     p.add_argument("target_port")
+    p.add_argument("--proto", default="tcp", choices=("tcp", "udp"))
+    p.add_argument("--target-ip")
+    p.add_argument("--bind-bridge")
+    p.add_argument("--watch-pid")
     p.add_argument("--log-id")
 
     p = sub.add_parser(

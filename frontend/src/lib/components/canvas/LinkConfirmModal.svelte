@@ -5,6 +5,7 @@
   import { createEventDispatcher, onDestroy, onMount } from 'svelte';
   import { dragLinkStore } from '$lib/stores/dragLink';
   import { formatInterfaceName } from '$lib/services/interfaceNaming';
+  import { reservedMgmtInterfaceIndex } from '$lib/services/mgmtNic';
   import type { DragEndpoint } from '$lib/stores/dragLink';
   import type { Link, LinkStyle, NodeData } from '$lib/types';
 
@@ -86,6 +87,7 @@
       return [];
     }
     const connected = connectedInterfaceIndexes(endpoint.nodeId);
+    const reserved = reservedMgmtInterfaceIndex(node);
     return node.interfaces
       .map((iface, index) => {
         const interfaceIndex = iface.index ?? index;
@@ -98,7 +100,7 @@
           plannedMac: iface.planned_mac ?? null,
         };
       })
-      .filter((option) => !connected.has(option.index));
+      .filter((option) => !connected.has(option.index) && option.index !== reserved);
   }
 
   $: sourceInterfaceOptions = interfaceOptionsFor(snapshot.source);

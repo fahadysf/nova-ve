@@ -1,7 +1,8 @@
+import ipaddress
 from typing import Annotated, Any, Dict, Optional, Literal, List
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, Field, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, model_validator
 
 from app.schemas.port import PortPosition
 
@@ -12,6 +13,216 @@ ConsoleMode = Literal["telnet", "vnc", "rdp"]
 InterfaceNamingScheme = Annotated[
     Optional[str], BeforeValidator(lambda value: (value.strip() or None) if isinstance(value, str) else value)
 ]
+
+
+RDP_SECURITY_MODES = frozenset({"any", "nla", "nla-ext", "tls", "rdp"})
+
+
+def _normalize_rdp_options(extras: Dict[str, Any]) -> Dict[str, Any]:
+    """Check the RDP options in node extras and spell them the way guacd does."""
+    security = extras.get("rdp_security")
+    if security is not None:
+        mode = security.strip().lower() if isinstance(security, str) else ""
+        if mode not in RDP_SECURITY_MODES:
+            raise ValueError(f"extras.rdp_security must be one of: {', '.join(sorted(RDP_SECURITY_MODES))}.")
+        extras["rdp_security"] = mode
+    ignore_cert = extras.get("rdp_ignore_cert")
+    if ignore_cert is not None:
+        if isinstance(ignore_cert, bool):
+            ignore_cert = "true" if ignore_cert else "false"
+        choice = ignore_cert.strip().lower() if isinstance(ignore_cert, str) else ""
+        if choice not in {"true", "false"}:
+            raise ValueError("extras.rdp_ignore_cert must be a boolean or 'true'/'false'.")
+        extras["rdp_ignore_cert"] = choice
+    return extras
+
+
+def _refuse_console_passwords(extras: Dict[str, Any]) -> Dict[str, Any]:
+    """A node receives its uuid when it is created, so its console passwords are saved by a later edit."""
+    if CONSOLE_PASSWORD_KEYS & extras.keys():
+        raise ValueError("Console passwords are saved by editing the node once it exists.")
+    return extras
+
+
+# Console passwords travel in node extras for one request: the vault holds
+# the values and the lab file only the ``has_*`` flags.
+CONSOLE_PASSWORDS = ("vnc_password", "rdp_password")
+CONSOLE_PASSWORD_KEYS = frozenset(
+    name for password in CONSOLE_PASSWORDS for name in (password, f"clear_{password}", f"has_{password}")
+)
+
+# An RDP console reads ``rdp_security`` and ``rdp_ignore_cert`` from node extras.
+ConsoleExtras = Annotated[Dict[str, Any], AfterValidator(_normalize_rdp_options)]
+CreateExtras = Annotated[
+    Dict[str, Any], AfterValidator(_refuse_console_passwords), AfterValidator(_normalize_rdp_options)
+]
+
+# A QEMU or Docker node opts into a management NIC with ``mgmt_access``. Its
+# position comes from ``mgmt_nic_position`` and, for ``manual``, from
+# ``mgmt_nic_index``. QEMU nodes choose the wiring with ``mgmt_mode``: the
+# per-lab management bridge with a DHCP reservation (``dhcp_client``) or a
+# static address, or an isolated segment on which the node serves DHCP.
+MGMT_NIC_POSITIONS = frozenset({"last", "first", "manual"})
+MGMT_MODES = frozenset({"dhcp_client", "dhcp_server", "static"})
+_MGMT_ACCESS_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def is_mgmt_access_enabled(extras: Dict[str, Any]) -> bool:
+    """Whether node extras opt the node into a management NIC."""
+    value = extras.get("mgmt_access")
+    return value is not None and str(value).strip().lower() in _MGMT_ACCESS_TRUTHY
+
+
+def _parse_non_negative_int(raw: Any, field_name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise ValueError(f"{field_name} must be a non-negative integer.")
+    text = str(raw).strip()
+    if not text.isascii() or not text.isdigit():
+        raise ValueError(f"{field_name} must be a non-negative integer.")
+    return int(text)
+
+
+def _is_oob_unicast_ipv4(address: ipaddress.IPv4Address) -> bool:
+    return not (
+        address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_unspecified
+        or address.is_reserved
+        or (int(address) >> 24) == 0
+        or int(address) == 0xFFFFFFFF
+    )
+
+
+def _validate_oob_unicast_ipv4(value: Any, *, field_name: str) -> ipaddress.IPv4Address:
+    """Return ``value`` as a routable IPv4 address; refuse every special-purpose range."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be an IPv4 address string.")
+    try:
+        address = ipaddress.IPv4Address(value.strip())
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be a valid IPv4 address: {exc}") from exc
+    if not _is_oob_unicast_ipv4(address):
+        raise ValueError(f"{field_name} cannot be loopback, link-local, multicast, unspecified, reserved, or broadcast.")
+    return address
+
+
+def resolve_mgmt_host_cidr(static_cidr: str, explicit_host_ip: str = "") -> tuple[str, str, str]:
+    """Split a static management address into ``(device CIDR, device IP, host-side CIDR)``.
+
+    The host side of the isolated segment takes ``explicit_host_ip``, or the
+    first usable address of the subnet that differs from the device's.
+    """
+    if not isinstance(static_cidr, str) or "/" not in static_cidr.strip():
+        raise ValueError("extras.mgmt_static_cidr must be an IPv4 CIDR address.")
+    try:
+        device = ipaddress.IPv4Interface(static_cidr.strip())
+    except ValueError as exc:
+        raise ValueError(f"extras.mgmt_static_cidr must be a valid IPv4 CIDR: {exc}") from exc
+    network = device.network
+    if not 1 <= network.prefixlen <= 30:
+        raise ValueError("extras.mgmt_static_cidr prefix length must be between /1 and /30.")
+    _validate_oob_unicast_ipv4(device.ip.compressed, field_name="extras.mgmt_static_cidr")
+    if device.ip in (network.network_address, network.broadcast_address):
+        raise ValueError("extras.mgmt_static_cidr cannot be the subnet network or broadcast address.")
+    device_cidr = f"{device.ip.compressed}/{network.prefixlen}"
+
+    if explicit_host_ip:
+        host = _validate_oob_unicast_ipv4(explicit_host_ip, field_name="extras.mgmt_host_ip")
+        if host not in network:
+            raise ValueError(f"extras.mgmt_host_ip {host.compressed} must be inside subnet {network}.")
+        if host in (network.network_address, network.broadcast_address):
+            raise ValueError("extras.mgmt_host_ip cannot be the subnet network or broadcast address.")
+        if host == device.ip:
+            raise ValueError("extras.mgmt_host_ip cannot equal the device address in extras.mgmt_static_cidr.")
+        return device_cidr, device.ip.compressed, f"{host.compressed}/{network.prefixlen}"
+
+    candidate = int(network.network_address) + 1
+    last_usable = int(network.broadcast_address) - 1
+    while candidate <= last_usable:
+        first_octet = candidate >> 24
+        if first_octet == 0:
+            candidate = 1 << 24
+            continue
+        if first_octet == 127:
+            candidate = 128 << 24
+            continue
+        if candidate >> 16 == 0xA9FE:
+            candidate = 0xA9FF0000
+            continue
+        if first_octet >= 224:
+            break
+        address = ipaddress.IPv4Address(candidate)
+        if address != device.ip and _is_oob_unicast_ipv4(address):
+            return device_cidr, device.ip.compressed, f"{address.compressed}/{network.prefixlen}"
+        candidate += 1
+    raise ValueError(f"No host-side address available in {network}.")
+
+
+def validate_mgmt_dhcp_target(value: Any) -> str:
+    """Return the management target a node running a DHCP server hands out: ``gateway`` or an IPv4 address."""
+    if value is None:
+        return "gateway"
+    if not isinstance(value, str):
+        raise ValueError("extras.mgmt_dhcp_target must be 'gateway' or an IPv4 address string.")
+    if not value.strip() or value.strip().lower() == "gateway":
+        return "gateway"
+    return _validate_oob_unicast_ipv4(value, field_name="extras.mgmt_dhcp_target").compressed
+
+
+def validate_mgmt_options(
+    extras: Dict[str, Any], *, node_type: Optional[str], ethernet: Optional[int]
+) -> None:
+    """Check the management NIC options in node extras and spell them the way the runtime reads them.
+
+    ``ethernet`` is unknown when a request leaves the interface count to the
+    template; the runtime then checks the index bound when the node starts.
+    """
+    position = extras.get("mgmt_nic_position")
+    if position is not None:
+        position = position.strip().lower() if isinstance(position, str) else ""
+        if position not in MGMT_NIC_POSITIONS:
+            raise ValueError(f"extras.mgmt_nic_position must be one of: {', '.join(sorted(MGMT_NIC_POSITIONS))}.")
+        if position != "last" and node_type is not None and node_type != "qemu":
+            raise ValueError("Only QEMU nodes support mgmt_nic_position 'first' or 'manual'.")
+        if position == "first" and is_mgmt_access_enabled(extras) and ethernet == 0:
+            raise ValueError("extras.mgmt_nic_position 'first' cannot be used when ethernet is 0.")
+        if position == "manual" and extras.get("mgmt_nic_index") in (None, ""):
+            raise ValueError("extras.mgmt_nic_index is required when extras.mgmt_nic_position is 'manual'.")
+        extras["mgmt_nic_position"] = position
+    if extras.get("mgmt_nic_index") not in (None, ""):
+        index = _parse_non_negative_int(extras["mgmt_nic_index"], "extras.mgmt_nic_index")
+        if ethernet is not None and index > ethernet:
+            raise ValueError(f"extras.mgmt_nic_index must be between 0 and {ethernet}.")
+        extras["mgmt_nic_index"] = index
+
+    mode = extras.get("mgmt_mode")
+    if mode is None:
+        mode = "dhcp_client"
+    else:
+        mode = mode.strip().lower() if isinstance(mode, str) else ""
+        if mode not in MGMT_MODES:
+            raise ValueError(f"extras.mgmt_mode must be one of: {', '.join(sorted(MGMT_MODES))}.")
+        if node_type is not None and node_type != "qemu" and mode != "dhcp_client":
+            raise ValueError("Only QEMU nodes support mgmt_mode 'dhcp_server' or 'static'.")
+        extras["mgmt_mode"] = mode
+    if not is_mgmt_access_enabled(extras):
+        return
+
+    if mode == "static":
+        static_cidr = extras.get("mgmt_static_cidr")
+        if not isinstance(static_cidr, str) or not static_cidr.strip():
+            raise ValueError("extras.mgmt_static_cidr is required when mgmt_mode is 'static'.")
+        host_ip = extras.get("mgmt_host_ip")
+        if host_ip is not None and not isinstance(host_ip, str):
+            raise ValueError("extras.mgmt_host_ip must be an IPv4 address string.")
+        device_cidr, _device_ip, _host_cidr = resolve_mgmt_host_cidr(static_cidr, host_ip.strip() if host_ip else "")
+        extras["mgmt_static_cidr"] = device_cidr
+        if host_ip is not None and host_ip.strip():
+            extras["mgmt_host_ip"] = ipaddress.IPv4Address(host_ip.strip()).compressed
+    elif mode == "dhcp_server" and extras.get("mgmt_dhcp_target") is not None:
+        extras["mgmt_dhcp_target"] = validate_mgmt_dhcp_target(extras["mgmt_dhcp_target"])
+
 
 SUPPORTED_CONSOLE_MODES_BY_TYPE: dict[str, set[str]] = {
     "qemu": {"telnet", "vnc"},
@@ -122,7 +333,7 @@ class NodeBase(BaseModel):
     sat: int = 0
     computed_sat: int = 0
     interfaces: List[NodeInterface] = Field(default_factory=list)
-    extras: Dict[str, Any] = Field(default_factory=dict)
+    extras: CreateExtras = Field(default_factory=dict)
     interface_naming_scheme: InterfaceNamingScheme = None
     # US-301: pinned QEMU machine type. ``None`` means "inherit from
     # ``template.capabilities.machine``"; pre-Wave-7 nodes are stamped
@@ -163,7 +374,7 @@ class NodeCreate(BaseModel):
     left: int = 0
     top: int = 0
     icon: Optional[str] = None
-    extras: Dict[str, Any] = Field(default_factory=dict)
+    extras: CreateExtras = Field(default_factory=dict)
     # #436: omitted keeps the node on the controller's host, explicit null
     # places it automatically, a host id pins it.
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
@@ -175,6 +386,9 @@ class NodeCreate(BaseModel):
             raise ValueError("Docker nodes use eth{n} naming; field is system-fixed")
         validate_console_mode_for_type(self.type, self.console)
         validate_second_console_mode_for_type(self.type, self.console, self.second_console)
+        validate_mgmt_options(
+            self.extras, node_type=self.type, ethernet=self.ethernet if "ethernet" in self.model_fields_set else None
+        )
         return self
 
 
@@ -199,7 +413,7 @@ class NodeFromTemplate(BaseModel):
     ethernet: Optional[int] = None
     left: int = 0
     top: int = 0
-    extras: Dict[str, Any] = Field(default_factory=dict)
+    extras: CreateExtras = Field(default_factory=dict)
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
 
     @model_validator(mode='after')
@@ -211,6 +425,7 @@ class NodeFromTemplate(BaseModel):
         # against the template definition after the lookup.
         primary = self.console or "telnet"
         validate_second_console_mode_for_type(self.template_type, primary, self.second_console)
+        validate_mgmt_options(self.extras, node_type=self.template_type, ethernet=self.ethernet)
         return self
 
 
@@ -253,7 +468,7 @@ class NodeBatchCreate(BaseModel):
     left: int = 0
     top: int = 0
     icon: Optional[str] = None
-    extras: Dict[str, Any] = Field(default_factory=dict)
+    extras: CreateExtras = Field(default_factory=dict)
     # #436: omitted keeps the node on the controller's host, explicit null
     # places it automatically, a host id pins it.
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
@@ -265,6 +480,9 @@ class NodeBatchCreate(BaseModel):
             raise ValueError("Docker nodes use eth{n} naming; field is system-fixed")
         validate_console_mode_for_type(self.type, self.console)
         validate_second_console_mode_for_type(self.type, self.console, self.second_console)
+        validate_mgmt_options(
+            self.extras, node_type=self.type, ethernet=self.ethernet if "ethernet" in self.model_fields_set else None
+        )
         return self
 
 
@@ -288,6 +506,12 @@ class NodeUpdate(BaseModel):
     top: Optional[int] = None
     icon: Optional[str] = None
     config: Optional[str] = None
-    extras: Optional[Dict[str, Any]] = None
+    extras: Optional[ConsoleExtras] = None
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
     interface_naming_scheme: InterfaceNamingScheme = None
+
+    @model_validator(mode='after')
+    def _check_mgmt_options(self):
+        if self.extras is not None:
+            validate_mgmt_options(self.extras, node_type=None, ethernet=self.ethernet)
+        return self

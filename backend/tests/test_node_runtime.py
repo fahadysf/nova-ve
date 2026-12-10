@@ -23,7 +23,7 @@ from httpx import ASGITransport, AsyncClient
 from app.routers import labs
 from app.services import node_runtime_service as node_runtime_module
 from app.services.guacamole_db_service import GuacamoleDatabaseService, _AUTH_TOKEN_CACHE
-from app.services.html5_service import Html5SessionService
+from app.services.html5_service import Html5SessionService, guacamole_connection_parameters
 from app.services.lab_service import LabService
 from app.services.node_runtime_service import (
     NodeRuntimeError,
@@ -705,7 +705,8 @@ async def test_html5_route_prefers_db_backed_service_when_configured(monkeypatch
                 "host": "127.0.0.1",
                 "port": 2323,
                 "url": "/html5/#/client/demo",
-            }
+            },
+            console_login=lambda *_args: ({}, {}),
         ),
     )
 
@@ -742,6 +743,7 @@ def test_html5_route_validates_and_passes_terminal_colors(monkeypatch, database_
         console_info=lambda *_args, **_kwargs: {
             "name": "router", "console": "telnet", "host": "127.0.0.1", "port": 2323,
         },
+        console_login=lambda *_args: ({}, {}),
     ))
     create_url = AsyncMock(return_value="/html5/#/client/test")
     service = "GuacamoleDatabaseService" if database_url else "Html5SessionService"
@@ -803,71 +805,48 @@ def test_guacamole_connection_name_remains_unique_for_long_keys():
     assert key_one != key_two
 
 
-def test_guacamole_db_connection_parameters_include_terminal_font_defaults():
-    service = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
-    service.settings = SimpleNamespace(
-        GUACAMOLE_TERMINAL_FONT_NAME="Roboto Mono",
-        GUACAMOLE_TERMINAL_FONT_SIZE=10,
-    )
-
-    params = service._connection_parameters(host="host.docker.internal", port=2323, protocol="telnet")
-
-    assert params["hostname"] == "host.docker.internal"
-    assert params["port"] == "2323"
-    assert params["disable-auth"] == "true"
-    assert params["font-name"] == "Roboto Mono"
-    assert params["font-size"] == "10"
-    assert params["color-scheme"] == "foreground: rgb:f5/f5/f5; background: rgb:00/00/00"
-
-
-def test_html5_connection_parameters_include_terminal_font_defaults(monkeypatch):
+@pytest.mark.parametrize("disable_auth", [True, False])
+def test_telnet_connection_parameters_include_terminal_font_defaults(monkeypatch, disable_auth):
     monkeypatch.setattr(
         "app.services.html5_service.get_settings",
-        lambda: SimpleNamespace(
-            GUACAMOLE_TERMINAL_FONT_NAME="Roboto Mono",
-            GUACAMOLE_TERMINAL_FONT_SIZE=10,
-        ),
+        lambda: SimpleNamespace(GUACAMOLE_TERMINAL_FONT_NAME="Roboto Mono", GUACAMOLE_TERMINAL_FONT_SIZE=10),
     )
 
-    params = Html5SessionService._connection_parameters("host.docker.internal", 2323, "telnet")
+    params = guacamole_connection_parameters(
+        "host.docker.internal", 2323, "telnet", {}, disable_auth=disable_auth, rdp_options={}
+    )
 
-    assert params["hostname"] == "host.docker.internal"
-    assert params["port"] == "2323"
-    assert params["font-name"] == "Roboto Mono"
-    assert params["font-size"] == "10"
-    assert params["color-scheme"] == "foreground: rgb:f5/f5/f5; background: rgb:00/00/00"
+    assert params == {
+        "hostname": "host.docker.internal",
+        "port": "2323",
+        "font-name": "Roboto Mono",
+        "font-size": "10",
+        "color-scheme": "foreground: rgb:f5/f5/f5; background: rgb:00/00/00",
+        **({"disable-auth": "true"} if disable_auth else {}),
+    }
 
 
 @pytest.mark.parametrize("protocol", ["telnet", "vnc", "rdp"])
-def test_guacamole_terminal_scheme_applies_only_to_telnet(patched_settings, protocol):
+def test_guacamole_terminal_scheme_applies_only_to_telnet(monkeypatch, protocol):
     scheme = "foreground: rgb:aa/ff/99; background: rgb:00/11/00"
-    service = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
-    service.settings = patched_settings
-    db_params = service._connection_parameters(
-        host="target",
-        port=2323,
-        protocol=protocol,
-        color_scheme=scheme,
-        font_name="FiraCode Nerd Font Mono",
-        font_size=13,
+    monkeypatch.setattr(
+        "app.services.html5_service.get_settings",
+        lambda: SimpleNamespace(GUACAMOLE_TERMINAL_FONT_NAME="", GUACAMOLE_TERMINAL_FONT_SIZE=12),
     )
-    json_params = Html5SessionService._connection_parameters(
-        "target",
-        2323,
-        protocol,
-        color_scheme=scheme,
-        font_name="FiraCode Nerd Font Mono",
-        font_size=13,
+
+    params = guacamole_connection_parameters(
+        "target", 2323, protocol, {}, disable_auth=True, rdp_options={},
+        color_scheme=scheme, font_name="FiraCode Nerd Font Mono", font_size=13,
     )
-    for params in (db_params, json_params):
-        if protocol == "telnet":
-            assert params["color-scheme"] == scheme
-            assert params["font-name"] == "FiraCode Nerd Font Mono"
-            assert params["font-size"] == "13"
-        else:
-            assert "color-scheme" not in params
-            assert "font-name" not in params
-            assert "font-size" not in params
+
+    if protocol == "telnet":
+        assert params["color-scheme"] == scheme
+        assert params["font-name"] == "FiraCode Nerd Font Mono"
+        assert params["font-size"] == "13"
+    else:
+        assert "color-scheme" not in params
+        assert "font-name" not in params
+        assert "font-size" not in params
 
 
 @pytest.mark.asyncio
@@ -5027,26 +5006,24 @@ async def test_external_console_endpoint_scopes_access_and_missing_lab(
         assert response.json()["code"] == 404
 
 
-@pytest.mark.asyncio
-async def test_guacamole_telnet_font_params_follow_settings(runtime_settings):
+def test_guacamole_telnet_font_params_follow_settings(monkeypatch):
     """#283: font-name rides the operator-configurable default; an empty
     setting omits the parameter entirely instead of sending an invalid
     empty font name to guacd."""
-    service = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
+    settings = SimpleNamespace(GUACAMOLE_TERMINAL_FONT_NAME="", GUACAMOLE_TERMINAL_FONT_SIZE=12)
+    monkeypatch.setattr("app.services.html5_service.get_settings", lambda: settings)
 
-    configured = SimpleNamespace(**{**vars(runtime_settings), "GUACAMOLE_TERMINAL_FONT_NAME": "JetBrainsMono Nerd Font Mono", "GUACAMOLE_TERMINAL_FONT_SIZE": 12})
-    service.settings = configured
-    params = service._connection_parameters(host="h", port=1, protocol="telnet")
+    settings.GUACAMOLE_TERMINAL_FONT_NAME = "JetBrainsMono Nerd Font Mono"
+    params = guacamole_connection_parameters("h", 1, "telnet", {}, disable_auth=True, rdp_options={})
     assert params["font-name"] == "JetBrainsMono Nerd Font Mono"
     assert params["font-size"] == "12"
 
-    unset = SimpleNamespace(**{**vars(runtime_settings), "GUACAMOLE_TERMINAL_FONT_NAME": "", "GUACAMOLE_TERMINAL_FONT_SIZE": 12})
-    service.settings = unset
-    params = service._connection_parameters(host="h", port=1, protocol="telnet")
+    settings.GUACAMOLE_TERMINAL_FONT_NAME = ""
+    params = guacamole_connection_parameters("h", 1, "telnet", {}, disable_auth=True, rdp_options={})
     assert "font-name" not in params
 
     # Non-terminal protocols never carry font parameters.
-    params = service._connection_parameters(host="h", port=1, protocol="vnc")
+    params = guacamole_connection_parameters("h", 1, "vnc", {}, disable_auth=True, rdp_options={})
     assert "font-name" not in params
 
 
@@ -5123,3 +5100,49 @@ def test_attach_tap_interface_plugs_boot_time_tap(
     assert result is expected
     assert mastered == ([(tap, "novebridge", "linux_bridge")] if expect_master else [])
     assert raised == ([tap] if expected else [])
+
+
+def test_dynamips_console_proxy_watches_the_hypervisor_of_the_node(monkeypatch) -> None:
+    """The loopback console proxy is tied to the hypervisor that owns the console port."""
+    from app.services import host_net
+    from app.services.runtime import dynamips
+
+    launcher_record = {
+        "console_internal_port": 21001,
+        "hypervisor_pid": 4242,
+        "vm_name": "R1",
+        "vm_id": 1,
+        "platform": "c7200",
+        "hypervisor_port": 17200,
+        "work_dir": "/tmp/fixture",
+        "image": "/images/c7200.image",
+        "idle_pc": "0x1",
+        "tap_names": [],
+    }
+    launcher = SimpleNamespace(
+        start_node=lambda **kwargs: launcher_record, stop_node=lambda record: None
+    )
+    monkeypatch.setattr(dynamips.DynamipsLauncher, "instance", classmethod(lambda cls: launcher))
+    service = NodeRuntimeService()
+    monkeypatch.setattr(service, "_qemu_attachments", lambda lab_data, node: [])
+    monkeypatch.setattr(service, "_ensure_attachment_bridges", lambda lab_data, attachments: None)
+    monkeypatch.setattr(service, "_dynamips_template_for_node", lambda node: {"platform": "c7200"})
+    monkeypatch.setattr(service, "_allocate_console_port", lambda mode: 21000)
+    started: list[dict] = []
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.host_net.console_proxy_start",
+        lambda **kwargs: started.append(kwargs) or 9002,
+    )
+
+    runtime = service._start_dynamips_node({"id": "lab-dynamips"}, {"id": 1})
+
+    assert started == [
+        {
+            "node_pid": 0,
+            "listen_port": 21000,
+            "target_port": 21001,
+            "log_id": host_net.console_proxy_log_id("lab-dynamips", 1),
+            "watch_pid": 4242,
+        }
+    ]
+    assert runtime["console_proxy_pid"] == 9002
