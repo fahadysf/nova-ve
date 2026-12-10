@@ -3080,6 +3080,9 @@ _EXTERNAL_CONSOLE_SCHEMES = {
     "telnet": "telnet",
     "vnc": "vnc",
     "rdp": "rdp",
+    "ssh": "ssh",
+    "http": "http",
+    "https": "https",
 }
 
 
@@ -3093,7 +3096,7 @@ async def node_external_console(
     """Advertise an externally reachable console endpoint for a running node.
 
     Returns ``{mode, scheme, host, port, console}`` where ``scheme`` is one of
-    ``telnet|vnc|rdp`` and ``host`` is the EXTERNAL_CONSOLE_HOST setting used
+    ``telnet|vnc|rdp|ssh|http|https`` and ``host`` is the EXTERNAL_CONSOLE_HOST setting used
     verbatim. The client builds the OS scheme URL (``telnet://host:port`` and
     friends) itself. Docker-backed consoles are advertised through the console
     proxy listener that already republishes the container console port on the
@@ -3282,6 +3285,18 @@ async def node_html5(
             "status": "fail",
             "message": str(e),
         }
+
+    if console_info["console"] in ("http", "https"):
+        await audit_service.record_console_open(
+            actor=current_user.username,
+            lab_data=data,
+            node_id=node_id,
+            lab_path=scoped_path,
+            console=console,
+            via="html5",
+            protocol=console_info["console"],
+        )
+        return RedirectResponse(url=console_info["url"], status_code=307)
 
     try:
         settings = get_settings()

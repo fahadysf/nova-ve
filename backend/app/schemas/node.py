@@ -7,7 +7,8 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, field_va
 from app.schemas.port import PortPosition
 
 
-ConsoleMode = Literal["telnet", "vnc", "rdp"]
+ConsoleMode = Literal["telnet", "vnc", "rdp", "ssh", "http", "https"]
+PrimaryConsoleMode = Literal["telnet", "vnc", "rdp", "ssh", "http", "https", "serial"]
 
 # A blank scheme means no scheme: the template's naming applies.
 InterfaceNamingScheme = Annotated[
@@ -323,8 +324,8 @@ def validate_node_extras(
 
 
 SUPPORTED_CONSOLE_MODES_BY_TYPE: dict[str, set[str]] = {
-    "qemu": {"telnet", "vnc"},
-    "docker": {"telnet", "vnc", "rdp"},
+    "qemu": {"telnet", "vnc", "ssh", "http", "https"},
+    "docker": {"telnet", "vnc", "rdp", "ssh", "http", "https"},
     "iol": {"telnet"},
     "dynamips": {"telnet"},
 }
@@ -409,7 +410,7 @@ class NodeBase(BaseModel):
     # ``serial`` is a paired-template-only console type (Juniper VCP/VFP).
     # Single-node create flows still default to ``telnet``; the value only
     # appears on lab.json entries that came from /from-paired-template.
-    console: Literal["telnet", "vnc", "rdp", "serial"] = "telnet"
+    console: PrimaryConsoleMode = "telnet"
     # Optional second way in (#268) — e.g. a graphical display alongside the
     # serial/telnet CLI. ``None`` keeps the single-console behavior; old
     # lab.json files load unchanged.
@@ -606,7 +607,7 @@ class NodeUpdate(BaseModel):
     # ``console`` and the existing value is whatever the paired template
     # declared. Without ``serial`` here, saving an unchanged paired child
     # would 422 on schema validation (#206 codex-iter3).
-    console: Optional[Literal["telnet", "vnc", "rdp", "serial"]] = None
+    console: Optional[PrimaryConsoleMode] = None
     # ``None`` is meaningful here — it clears the secondary console. The
     # update route writes explicit Nones for this field only.
     second_console: Optional[ConsoleMode] = None
