@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.schemas.node import NodeCreate, NodeUpdate
-from app.services import host_net
+from app.services import host_net, node_runtime_service
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 
 
@@ -387,3 +387,43 @@ def test_console_info_lists_the_running_forwards_without_their_processes(monkeyp
         "id": "web", "protocol": "tcp", "host_port": 40001, "target_port": 80,
         "target_ip": "127.0.0.1", "interface_index": None, "console_role": None, "mode": "proxy",
     }]
+
+
+@pytest.mark.parametrize("node_type", ["qemu", "docker"])
+def test_ssh_http_and_https_are_console_modes_of_vms_and_containers(node_type):
+    for mode in ("ssh", "http", "https"):
+        assert _create(type=node_type, console=mode).console == mode
+        assert _create(type=node_type, second_console=mode).second_console == mode
+
+
+def test_a_process_runtime_keeps_telnet_as_its_only_console():
+    with pytest.raises(ValueError, match="not supported for iol nodes"):
+        _create(type="iol", console="ssh", template="iol", image="binfile")
+
+
+def test_an_ssh_console_is_a_guacamole_session_with_the_saved_sign_in():
+    from app.services.html5_service import Html5SessionService, guacamole_connection_parameters
+
+    assert Html5SessionService._guacamole_protocol("ssh") == "ssh"
+    parameters = guacamole_connection_parameters(
+        "192.168.7.9", 20001, "ssh", {"username": "admin", "password": "lab"},
+        disable_auth=True, rdp_options={}, color_scheme="#111111/#eeeeee", font_name="Roboto Mono", font_size=12,
+    )
+
+    assert parameters == {
+        "hostname": "192.168.7.9", "port": "20001", "font-name": "Roboto Mono", "font-size": "12",
+        "color-scheme": "#111111/#eeeeee", "username": "admin", "password": "lab",
+    }
+
+
+def test_an_ssh_console_signs_in_with_the_saved_console_sign_in(monkeypatch):
+    monkeypatch.setattr(
+        node_runtime_service.console_logins, "saved_fields",
+        lambda lab_id, uuid: {"username": "admin", "password": "lab"},
+    )
+
+    credentials, options = NodeRuntimeService().console_login(
+        {"id": "lab", "nodes": {"7": {"id": 7, "type": "qemu"}}}, 7, "ssh"
+    )
+
+    assert (credentials, options) == ({"username": "admin", "password": "lab"}, {})

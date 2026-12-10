@@ -37,7 +37,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
-from app.schemas.node import ConsoleMode
+from app.schemas.node import ConsoleMode, PrimaryConsoleMode
 from app.services.async_utils import wait_for_mutation
 from app.services.lab_annotations import EditAnnotations, edit_annotations
 from app.services.lab_build_nodes import BuildInterface, BuildNodeSpec, Name, build_nodes
@@ -164,7 +164,7 @@ class EditNodeSettings(_Authored):
     cpu: int | None = Field(default=None, ge=1)
     ram: int | None = Field(default=None, ge=1)
     ethernet: int | None = Field(default=None, ge=0, le=256)
-    console: Literal["telnet", "vnc", "rdp", "serial"] | None = None
+    console: PrimaryConsoleMode | None = None
     second_console: ConsoleMode | None = None
     icon: str | None = Field(default=None, max_length=255, pattern=r"^[^/\\\x00]*$")
     delay: int | None = Field(default=None, ge=0)

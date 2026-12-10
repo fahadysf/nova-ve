@@ -1908,7 +1908,7 @@ class NodeRuntimeService:
     ) -> tuple[dict[str, str], dict[str, str]]:
         """The sign-in Guacamole uses on the node's console: ``(credentials, rdp_options)``.
 
-        A telnet console is signed in with the saved console sign-in and a VNC
+        A telnet or ssh console is signed in with the saved console sign-in and a VNC
         console with its saved password. An RDP console uses its saved password
         with ``extras.rdp_username``; without a saved password, a Nova VE desktop
         image signs in with its per-container login.
@@ -1920,7 +1920,7 @@ class NodeRuntimeService:
         )
         credentials: dict[str, str] = {}
         options: dict[str, str] = {}
-        if console_mode == "telnet":
+        if console_mode in ("telnet", "ssh"):
             credentials = {field: saved[field] for field in ("username", "password") if saved.get(field)}
         elif console_mode == "vnc":
             if saved.get("vnc_password"):

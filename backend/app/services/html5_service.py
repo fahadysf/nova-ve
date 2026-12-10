@@ -222,7 +222,7 @@ class Html5SessionService:
 
     @staticmethod
     def _guacamole_protocol(protocol: str) -> str:
-        if protocol in {"telnet", "vnc", "rdp"}:
+        if protocol in {"telnet", "vnc", "rdp", "ssh"}:
             return protocol
         raise Html5SessionError(f"Unsupported HTML5 console protocol: {protocol}")
 
@@ -249,9 +249,9 @@ def guacamole_connection_parameters(
     """
     settings = get_settings()
     parameters: dict[str, str] = {"hostname": host, "port": str(port)}
-    if protocol != "rdp" and disable_auth:
+    if protocol not in ("rdp", "ssh") and disable_auth:
         parameters["disable-auth"] = "true"
-    if protocol == "telnet":
+    if protocol in ("telnet", "ssh"):
         # #283: the default terminal font is operator-configurable; omit the
         # parameter when unset so guacd uses its own default instead of an
         # empty (invalid) font name.

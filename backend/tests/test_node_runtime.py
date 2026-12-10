@@ -4939,6 +4939,27 @@ async def test_external_console_endpoint_emits_telnet_link(
     assert "@" not in json.dumps(data)
 
 
+@pytest.mark.parametrize(("mode", "scheme"), [("ssh", "ssh"), ("http", "http"), ("https", "https")])
+@pytest.mark.asyncio
+async def test_external_console_endpoint_advertises_network_consoles(
+    monkeypatch, patched_settings, sample_lab, mode, scheme
+):
+    _enable_external_console(monkeypatch, patched_settings)
+    _live_runtime(monkeypatch)
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console=mode, console_port=30001)
+
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        mode="primary",
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+
+    assert response["data"] == {
+        "mode": "primary", "scheme": scheme, "host": "192.168.7.9", "port": 30001, "console": mode,
+    }
+
+
 @pytest.mark.asyncio
 async def test_external_console_endpoint_emits_vnc_link(
     monkeypatch, patched_settings, sample_lab
