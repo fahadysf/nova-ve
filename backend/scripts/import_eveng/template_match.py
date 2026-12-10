@@ -77,7 +77,7 @@ def load_template_candidates(
     return sorted((builtins | users).values(), key=lambda template: template.key)
 
 
-def _rank(candidate: TemplateCandidate, image: str) -> tuple[bool, int, bool, bool]:
+def _rank(candidate: TemplateCandidate, image: str) -> tuple[bool, bool, int, bool, bool]:
     key = candidate.key.lower()
     name = candidate.name.strip().lower()
     matching_aliases = [
@@ -85,17 +85,18 @@ def _rank(candidate: TemplateCandidate, image: str) -> tuple[bool, int, bool, bo
         for alias in candidate.image_aliases
         if _matches_template_image_name(SimpleNamespace(name="", image_aliases=[alias]), image)
     ]
-    specificity = max(
+    alias_specificity = max(
         (len(alias.replace("*", "")) for alias in matching_aliases if "*" in alias or alias in image),
         default=0,
     )
-    if name in image:
-        specificity = max(specificity, len(name))
-    # Prefer an exact named template, then the most specific matcher.
-    # For equal families, an operator template wins before the key tiebreaker.
+    exact = bool(candidate.declared_image) or image in (key, name, *matching_aliases)
+    name_specificity = len(name) if name in image else 0
+    # Compare exact matches by specificity and user precedence regardless of
+    # how they matched. Prefer explicit aliases when comparing partial matches.
     return (
-        bool(candidate.declared_image) or image in (key, name, *matching_aliases),
-        specificity,
+        exact,
+        not exact and alias_specificity > 0,
+        max(alias_specificity, name_specificity) if exact else alias_specificity or name_specificity,
         candidate.user,
         image.startswith(f"{key}-"),
     )
@@ -106,7 +107,7 @@ def select_existing_template(
 ) -> TemplateCandidate | None:
     normalized_image = image.strip().lower()
     best = None
-    best_rank = (False, 0, False, False)
+    best_rank = (False, False, 0, False, False)
     for template in candidates:
         if template.type != kind:
             continue
@@ -120,6 +121,6 @@ def select_existing_template(
         rank = _rank(template, normalized_image)
         # The picker also accepts a substring of a display name. A fragment
         # such as "server" alone is insufficient to select a VM to reuse.
-        if (rank[0] or rank[1] > 0) and rank > best_rank:
+        if (rank[0] or rank[2] > 0) and rank > best_rank:
             best, best_rank = template, rank
     return best
