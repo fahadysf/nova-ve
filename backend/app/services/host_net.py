@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import uuid
@@ -329,6 +330,42 @@ def oob_netns_name(lab_id: str, node_id: int) -> str:
     instance_id = get_instance_id()
     h = _lab_hash(lab_id, instance_id)
     return f"nve-{h:04x}-d{node_id}-oob"
+
+
+def _oob_lease_root() -> Path:
+    override = os.environ.get("NOVA_VE_OOB_LEASE_ROOT", "").strip()
+    return Path(override) if override else Path("/run/nova-ve/oob-leases")
+
+
+def oob_lease_path(lab_id: str, node_id: int) -> Path:
+    """Return the lease file of ``(lab_id, node_id)``."""
+    return _oob_lease_root() / f"{oob_netns_name(lab_id, node_id)}.json"
+
+
+def read_oob_lease(lab_id: str, node_id: int) -> dict[str, Any] | None:
+    """Return the management lease of ``(lab_id, node_id)``, or ``None`` without a readable one.
+
+    The file is root's and the backend is not: it is opened without
+    following links and read with a size limit.
+    """
+    try:
+        fd = os.open(oob_lease_path(lab_id, node_id), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            raw = handle.read(16385)
+    except OSError:
+        return None
+    if len(raw) > 16384:
+        return None
+    try:
+        lease = json.loads(raw)
+    except ValueError:
+        return None
+    return lease if isinstance(lease, dict) else None
 
 
 def mgmt_subnet_candidates(lab_id: str, count: int = 8) -> list[int]:
@@ -896,9 +933,14 @@ def console_proxy_start(
     *,
     log_id: str | None = None,
     watch_pid: int | None = None,
+    target_ip: str | None = None,
+    proto: str = "tcp",
+    bind_bridge: str | None = None,
+    netns: str | None = None,
+    lease_mode: bool = False,
 ) -> int:
-    """Spawn the console TCP forwarder for a manual-veth Docker container
-    or a dynamips loopback-only console.
+    """Spawn the console forwarder for a manual-veth Docker container, a dynamips loopback-only console,
+    a QEMU node reached through its lab bridge, or the host end of a node's management segment.
 
     Returns the daemonized proxy pid so the caller can persist it on the
     runtime record and tear it down later via :func:`console_proxy_stop`.
@@ -906,9 +948,14 @@ def console_proxy_start(
     Docker userland proxy — there's no container IP to forward to — so the
     advertised host port is unreachable until we splice in via setns.
 
-    ``watch_pid`` is the process that owns the target when ``node_pid`` is 0:
-    the helper checks that it is the registered dynamips hypervisor and that
-    ``target_port`` is one of its listening ports, and the proxy exits with it.
+    ``watch_pid`` is the process that owns the target when ``node_pid`` is 0.
+    The helper ties it to the target shape: the registered dynamips
+    hypervisor for a loopback console, the registered QEMU process for a
+    bridge or namespace target. The proxy exits with it.
+
+    ``netns`` names the management namespace the proxy dials from;
+    ``lease_mode`` takes the target from that namespace's lease instead of
+    ``target_ip``.
 
     Sandbox mode (#253): unreachable in practice (nodes never start), but
     guarded anyway so a stray call gets a benign pid instead of an error.
@@ -916,6 +963,16 @@ def console_proxy_start(
     if sandbox_mode():
         return 0
     args = [str(int(node_pid)), str(int(listen_port)), str(int(target_port))]
+    if proto != "tcp":
+        args.extend(["--proto", proto])
+    if target_ip is not None:
+        args.extend(["--target-ip", target_ip])
+    if bind_bridge is not None:
+        args.extend(["--bind-bridge", bind_bridge])
+    if netns is not None:
+        args.extend(["--netns", netns])
+    if lease_mode:
+        args.append("--lease-mode")
     if log_id is not None:
         args.extend(["--log-id", log_id])
     if watch_pid is not None:

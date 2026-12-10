@@ -3717,11 +3717,40 @@ def cmd_oob_netns_cleanup(args: argparse.Namespace) -> int:
     return _cleanup_oob_objects(args.ns, args.bridge, args.host_veth)
 
 
+def _validate_netns_proxy_target(ns: str, target_ip: str) -> str:
+    """Return ``target_ip`` when the host end of namespace ``ns`` can route to it."""
+    target = _validate_oob_unicast_ipv4(target_ip, label="target_ip")
+    proc = _run_capture([IP_BIN, "netns", "exec", ns, IP_BIN, "-4", "-o", "addr", "show"])
+    if proc.returncode != 0:
+        raise _ValidationError("netns_unavailable")
+    addresses: list[ipaddress.IPv4Interface] = []
+    for line in (proc.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[2] == "inet":
+            try:
+                address = ipaddress.IPv4Interface(fields[3])
+            except ValueError:
+                continue
+            if not address.ip.is_loopback:
+                addresses.append(address)
+    if not addresses:
+        raise _ValidationError("netns_has_no_ipv4")
+    if any(target == address.ip for address in addresses):
+        raise _ValidationError("target_ip_is_netns_ip")
+    for address in addresses:
+        network = address.network
+        if target in network:
+            if network.prefixlen < 31 and target in (network.network_address, network.broadcast_address):
+                raise _ValidationError("target_ip_is_network_or_broadcast")
+            return str(target)
+    raise _ValidationError("target_ip_outside_netns_subnet")
+
+
 def cmd_console_proxy_start(args: argparse.Namespace) -> int:
     """Spawn the console forwarder for a Docker container, a dynamips console
     or a QEMU node reached through its lab bridge.
 
-    Three target shapes:
+    Four target shapes:
 
       * **pid > 1** — netns-confined target (Docker ``--network=none``). The
         pid is authorized against the runtime registry + cgroup, and its
@@ -3734,6 +3763,12 @@ def cmd_console_proxy_start(args: argparse.Namespace) -> int:
         ``--bind-bridge`` and ``--watch-pid`` are required: the watch pid
         must be the registered QEMU process, and the target must lie inside
         the bridge's subnet.
+      * **pid == 0, ``--netns``** — the host end of a QEMU node's own
+        management segment. The proxy dials from inside that namespace;
+        ``--watch-pid`` must be the registered QEMU process of the node.
+        With ``--lease-mode`` the target is the management target of the
+        node's lease; otherwise ``--target-ip`` must lie inside a subnet of
+        the namespace.
 
     Prints the daemonized PID to stdout (caller persists it for later kill).
     """
@@ -3747,15 +3782,40 @@ def cmd_console_proxy_start(args: argparse.Namespace) -> int:
     log_id = args.log_id
     if log_id is not None and re.fullmatch(r"[0-9a-f]{32}", log_id) is None:
         raise _ValidationError("invalid console proxy log identifier")
+    if args.netns is not None and args.bind_bridge is not None:
+        raise _ValidationError("netns and bind_bridge name two different targets")
+    if args.netns is not None and proto != "tcp":
+        raise _ValidationError("netns proxy requires tcp")
+    if args.lease_mode and args.netns is None:
+        raise _ValidationError("lease_mode requires netns")
 
     bind_bridge: str | None = None
+    lease_file: str | None = None
     watch_pid: int | None = None
     requested_ip = "127.0.0.1" if args.target_ip is None else validate_ipv4(
         args.target_ip, label="target_ip"
     )
     if str(args.pid).strip() == "0":
         target_pid = 0
-        if requested_ip == "127.0.0.1":
+        if args.netns is not None:
+            match = RE_OOB_NETNS.fullmatch(args.netns)
+            if match is None:
+                raise _ValidationError("oob_netns")
+            if args.watch_pid is None:
+                raise _ValidationError("netns proxy requires watch_pid")
+            watch_pid = _authorize_oob_watch_pid(args.watch_pid, match.group(1), int(match.group(2)))
+            if args.lease_mode:
+                try:
+                    _check_oob_lease_root(require_exists=True)
+                except OSError as exc:
+                    print(exc, file=sys.stderr)
+                    return 1
+                lease_file = str(OOB_LEASE_ROOT / f"{args.netns}.json")
+            else:
+                if args.target_ip is None:
+                    raise _ValidationError("netns proxy requires target_ip or lease_mode")
+                requested_ip = _validate_netns_proxy_target(args.netns, args.target_ip)
+        elif requested_ip == "127.0.0.1":
             if proto != "tcp":
                 raise _ValidationError("dynamips loopback proxy requires tcp")
             if args.bind_bridge is not None:
@@ -3772,6 +3832,8 @@ def cmd_console_proxy_start(args: argparse.Namespace) -> int:
     else:
         if args.bind_bridge is not None:
             raise _ValidationError("bind_bridge not allowed for container netns proxy")
+        if args.netns is not None:
+            raise _ValidationError("netns not allowed for container netns proxy")
         if args.watch_pid is not None:
             raise _ValidationError("watch_pid not allowed for container netns proxy")
         target_pid, target_entry = authorize_pid_entry(args.pid)
@@ -3802,6 +3864,10 @@ def cmd_console_proxy_start(args: argparse.Namespace) -> int:
         argv.extend(["--target-ip", requested_ip])
     if bind_bridge is not None:
         argv.extend(["--bind-bridge", bind_bridge])
+    if args.netns is not None:
+        argv.extend(["--netns", args.netns])
+    if lease_file is not None:
+        argv.extend(["--lease-file", lease_file])
     if watch_pid is not None:
         argv.extend(["--watch-pid", str(watch_pid)])
     if log_id is not None:
@@ -4120,8 +4186,9 @@ def build_parser() -> argparse.ArgumentParser:
         "console-proxy-start",
         help=(
             "spawn nova-ve-console-proxy.py into the netns of <pid> (Docker), "
-            "for a dynamips loopback console, or for a QEMU node through its "
-            "bridge; prints the spawned proxy PID"
+            "for a dynamips loopback console, for a QEMU node through its "
+            "bridge, or from the host end of a node's management segment "
+            "(--netns); prints the spawned proxy PID"
         ),
     )
     p.add_argument("pid")
@@ -4132,6 +4199,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bind-bridge")
     p.add_argument("--watch-pid")
     p.add_argument("--log-id")
+    p.add_argument("--netns")
+    p.add_argument("--lease-mode", action="store_true")
 
     p = sub.add_parser(
         "console-proxy-stop",
