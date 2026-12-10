@@ -518,6 +518,7 @@ def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
         ("csr1000vng", ["csr1000vng-universalk9.16.12"], ["csr1000v-universalk9-15.4"]),
         ("fmc7", ["fmc7-7.7.0"], ["ftd7-FTD-7.7.0", "firepower6-FMC-7.0.0"]),
         ("aruba", ["aruba-VMC_8.4.0"], ["arubacx-10.14", "arubamm-8.12.0"]),
+        ("pfsense", ["pfsense-CE-2.6", "pfSense_plus-24.11", "pfSense CE 2.7.2"], ["opnsense-25.1"]),
         (
             "fortiadc",
             ["fortinet-FAD-v700-build0347", "fortiadc-7.0"],
