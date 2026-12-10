@@ -292,25 +292,45 @@ _CONSOLE_PORT_RANGE_SETTINGS: dict[str, tuple[str, int, int]] = {
     "telnet": ("CONSOLE_PORT_RANGE_TELNET", 15000, 20000),
     "vnc": ("CONSOLE_PORT_RANGE_VNC", 25000, 30000),
     "rdp": ("CONSOLE_PORT_RANGE_RDP", 35000, 40000),
+    "ssh": ("CONSOLE_PORT_RANGE_SSH", 20001, 24999),
+    "http": ("CONSOLE_PORT_RANGE_HTTP", 30001, 34999),
+    "https": ("CONSOLE_PORT_RANGE_HTTP", 30001, 34999),
+}
+
+_DEFAULT_CONSOLE_FORWARD_PORTS: dict[str, int] = {
+    "rdp": 3389,
+    "ssh": 22,
+    "http": 80,
+    "https": 443,
 }
 
 
-def _console_port_range(console_mode: str) -> tuple[int, int]:
-    """Public host-port range for a console mode (#276), as (lo, hi).
+def _range_from_setting(key: str, default_lo: int, default_hi: int) -> tuple[int, int]:
+    """Read ``key`` as a ``lo-hi`` range.
 
     Read defensively off the settings object (tests stub it with
     SimpleNamespace namespaces that may omit the range keys) and fall back
     to the defaults documented in config.py.
     """
-    key, default_lo, default_hi = _CONSOLE_PORT_RANGE_SETTINGS.get(
-        console_mode, _CONSOLE_PORT_RANGE_SETTINGS["telnet"]
-    )
     raw = str(getattr(get_settings(), key, "") or "").strip()
     try:
         lo_text, hi_text = raw.split("-", 1)
         return int(lo_text), int(hi_text)
     except ValueError:
         return default_lo, default_hi
+
+
+def _console_port_range(console_mode: str) -> tuple[int, int]:
+    """Public host-port range for a console mode (#276), as (lo, hi)."""
+    key, default_lo, default_hi = _CONSOLE_PORT_RANGE_SETTINGS.get(
+        console_mode, _CONSOLE_PORT_RANGE_SETTINGS["telnet"]
+    )
+    return _range_from_setting(key, default_lo, default_hi)
+
+
+def _port_forward_range() -> tuple[int, int]:
+    """Public host-port range of port forwards without a console role."""
+    return _range_from_setting("PORT_FORWARD_RANGE", 40001, 45000)
 
 
 def _parse_qemu_tokens(tokens: list[str]) -> list[tuple[str, list[str]]]:
@@ -602,7 +622,7 @@ def _bridge_only_network(network: Any) -> bool:
 class NodeRuntimeService:
     _registry: dict[str, dict[str, Any]] = {}
     _observed_inactive: set[str] = set()
-    _reserved_console_ports: set[int] = set()
+    _reserved_console_ports: set[tuple[str, int]] = set()
     _console_port_scope = threading.local()
     _loaded = False
     _lock = threading.Lock()
@@ -749,7 +769,7 @@ class NodeRuntimeService:
         if getattr(self._console_port_scope, "ports", None) is not None:
             yield
             return
-        ports: set[int] = set()
+        ports: set[tuple[str, int]] = set()
         self._console_port_scope.ports = ports
         try:
             yield
@@ -8365,8 +8385,36 @@ class NodeRuntimeService:
         ).hexdigest().upper()
         return f"/html5/#/client/{connection}?token={token}"
 
-    def _allocate_console_port(self, console_mode: str) -> int:
-        """First free public console port from the mode's fixed range (#276).
+    def _claimed_protocol_ports_locked(self) -> set[tuple[str, int]]:
+        """``(protocol, port)`` pairs held by running nodes and by launches in progress; the caller holds ``self._lock``.
+
+        A launch keeps its choices reserved until its listeners are open,
+        which can be after the runtime record is published.
+        """
+        claimed: set[tuple[str, int]] = set(self._reserved_console_ports)
+        for key, runtime in self._registry.items():
+            if key in self._observed_inactive:
+                continue
+            for port in (runtime.get("console_port"), runtime.get("second_console_port")):
+                if type(port) is int and port > 0:
+                    claimed.add(("tcp", port))
+            for entry in runtime.get("port_forwards") or []:
+                if not isinstance(entry, dict):
+                    continue
+                port = entry.get("host_port")
+                proto = str(entry.get("protocol") or "tcp").strip().lower()
+                if type(port) is int and port > 0:
+                    claimed.add((proto, port))
+        return claimed
+
+    def _allocate_forward_port(
+        self,
+        protocol: str = "tcp",
+        *,
+        console_mode: str | None = None,
+        requested_port: int | None = None,
+    ) -> int:
+        """First free public host port of a console mode, or of a port forward.
 
         Console listeners are wildcard-bound in every mode — the HTML5 path
         (guacd via host.docker.internal) and native clients share the same
@@ -8374,31 +8422,45 @@ class NodeRuntimeService:
         chosen port is persisted on the runtime record by the caller and
         freed when the node stops.
         """
-        lo, hi = _console_port_range(console_mode)
+        proto = str(protocol or "tcp").strip().lower()
+        if proto not in ("tcp", "udp"):
+            raise NodeRuntimeError(f"Unsupported port forward protocol: {protocol!r}")
         scope = getattr(self._console_port_scope, "ports", None)
         with self._lock:
-            # A listener may still be opening after runtime publication.
-            claimed = self._reserved_console_ports | {
-                port
-                for key, runtime in self._registry.items()
-                if key not in self._observed_inactive
-                for port in (runtime.get("console_port"), runtime.get("second_console_port"))
-                if type(port) is int
-            }
-            for port in range(lo, hi + 1):
-                if port in claimed or not self._port_available(port, "0.0.0.0"):
-                    continue
-                if scope is not None:
-                    self._reserved_console_ports.add(port)
-                    scope.add(port)
-                return port
-        raise NodeRuntimeError(
-            f"No {console_mode} console ports available in {lo}-{hi}."
-        )
+            claimed = self._claimed_protocol_ports_locked()
+            if requested_port is not None and requested_port > 0:
+                chosen = int(requested_port)
+                if not 1024 <= chosen <= 65535:
+                    raise NodeRuntimeError(
+                        f"port_forwards host_port must be between 1024 and 65535 (got {chosen})."
+                    )
+                if (proto, chosen) in claimed or not self._port_available(chosen, "0.0.0.0", proto):
+                    raise NodeRuntimeError(f"Requested {proto.upper()} host_port {chosen} is already in use.")
+            else:
+                lo, hi = _console_port_range(console_mode) if console_mode else _port_forward_range()
+                chosen = next(
+                    (
+                        port
+                        for port in range(lo, hi + 1)
+                        if (proto, port) not in claimed and self._port_available(port, "0.0.0.0", proto)
+                    ),
+                    None,
+                )
+                if chosen is None:
+                    label = f"{console_mode} console" if console_mode else f"{proto.upper()} forward"
+                    raise NodeRuntimeError(f"No {label} ports available in {lo}-{hi}.")
+            if scope is not None:
+                self._reserved_console_ports.add((proto, chosen))
+                scope.add((proto, chosen))
+            return chosen
+
+    def _allocate_console_port(self, console_mode: str) -> int:
+        return self._allocate_forward_port("tcp", console_mode=console_mode)
 
     @staticmethod
-    def _port_available(port: int, bind_host: str = "127.0.0.1") -> bool:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    def _port_available(port: int, bind_host: str = "127.0.0.1", protocol: str = "tcp") -> bool:
+        sock_type = socket.SOCK_DGRAM if protocol == "udp" else socket.SOCK_STREAM
+        with socket.socket(socket.AF_INET, sock_type) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind((bind_host, port))

@@ -2,7 +2,7 @@ import ipaddress
 from typing import Annotated, Any, Dict, Optional, Literal, List
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, field_validator, model_validator
 
 from app.schemas.port import PortPosition
 
@@ -224,6 +224,104 @@ def validate_mgmt_options(
         extras["mgmt_dhcp_target"] = validate_mgmt_dhcp_target(extras["mgmt_dhcp_target"])
 
 
+MAX_PORT_FORWARDS_PER_NODE = 32
+
+
+class PortForwardRule(BaseModel):
+    id: str = ""
+    protocol: Literal["tcp", "udp"] = "tcp"
+    host_port: int = 0
+    target_port: int
+    interface_index: Optional[int] = None
+    target_ip: str = ""
+    console_role: Optional[Literal["primary", "second"]] = None
+
+    @field_validator("host_port", "target_port", "interface_index", mode="before")
+    @classmethod
+    def _reject_bool_and_float_ints(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, (bool, float)):
+            raise ValueError("Port and interface_index values must be integers, not bool or float.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_rule(self) -> "PortForwardRule":
+        if self.console_role in ("primary", "second") and self.protocol != "tcp":
+            raise ValueError("port_forwards rules bound to console_role must use protocol 'tcp'.")
+        if not 1 <= self.target_port <= 65535:
+            raise ValueError(f"port_forwards target_port must be between 1 and 65535 (got {self.target_port}).")
+        if self.host_port != 0 and not 1024 <= self.host_port <= 65535:
+            raise ValueError(f"port_forwards host_port must be 0 or between 1024 and 65535 (got {self.host_port}).")
+        if self.interface_index is not None and self.interface_index < 0:
+            raise ValueError("port_forwards interface_index must be a non-negative integer.")
+        if self.target_ip:
+            try:
+                address = ipaddress.ip_address(self.target_ip.strip())
+            except ValueError as exc:
+                raise ValueError(f"port_forwards target_ip must be a valid IPv4 address: {exc}") from exc
+            if address.version != 4:
+                raise ValueError("port_forwards target_ip must be an IPv4 address.")
+            self.target_ip = address.compressed
+        return self
+
+
+def validate_port_forwards(extras: Dict[str, Any], *, node_type: Optional[str], second_console: Any = ...) -> None:
+    """Check the port forward rules in node extras and spell them the way the runtime reads them.
+
+    ``second_console`` is unknown (``...``) when a request leaves it to what
+    the node ends up with; a rule bound to the second console is then
+    checked when the node starts.
+    """
+    raw_rules = extras.get("port_forwards")
+    if raw_rules is None:
+        return
+    if not isinstance(raw_rules, list):
+        raise ValueError("extras.port_forwards must be a list.")
+    if len(raw_rules) > MAX_PORT_FORWARDS_PER_NODE:
+        raise ValueError(f"extras.port_forwards supports at most {MAX_PORT_FORWARDS_PER_NODE} rules per node.")
+    seen_roles: set[str] = set()
+    seen_host_ports: set[tuple[str, int]] = set()
+    normalized_rules: list[dict[str, Any]] = []
+    for entry in raw_rules:
+        rule = PortForwardRule.model_validate(entry)
+        if rule.console_role is not None:
+            if (
+                rule.console_role == "second"
+                and second_console is not ...
+                and not str(second_console or "").strip()
+            ):
+                raise ValueError("Port forward rule with console_role='second' requires a configured second_console.")
+            if rule.console_role in seen_roles:
+                raise ValueError(f"Duplicate port_forwards console_role: {rule.console_role!r}.")
+            seen_roles.add(rule.console_role)
+        if rule.host_port > 0:
+            binding = (rule.protocol, rule.host_port)
+            if binding in seen_host_ports:
+                raise ValueError(f"Duplicate port_forwards host binding: {rule.protocol}/{rule.host_port}.")
+            seen_host_ports.add(binding)
+        if rule.target_ip and node_type is not None and node_type != "docker":
+            if ipaddress.ip_address(rule.target_ip).is_loopback:
+                raise ValueError(
+                    "port_forwards target_ip cannot be a loopback address (127.0.0.0/8) for non-Docker nodes."
+                )
+        normalized_rules.append(rule.model_dump())
+    extras["port_forwards"] = normalized_rules
+
+
+def validate_node_extras(
+    extras: Optional[Dict[str, Any]],
+    *,
+    node_type: Optional[str],
+    ethernet: Optional[int] = None,
+    second_console: Any = ...,
+) -> None:
+    if not extras:
+        return
+    validate_mgmt_options(extras, node_type=node_type, ethernet=ethernet)
+    validate_port_forwards(extras, node_type=node_type, second_console=second_console)
+
+
 SUPPORTED_CONSOLE_MODES_BY_TYPE: dict[str, set[str]] = {
     "qemu": {"telnet", "vnc"},
     "docker": {"telnet", "vnc", "rdp"},
@@ -386,8 +484,11 @@ class NodeCreate(BaseModel):
             raise ValueError("Docker nodes use eth{n} naming; field is system-fixed")
         validate_console_mode_for_type(self.type, self.console)
         validate_second_console_mode_for_type(self.type, self.console, self.second_console)
-        validate_mgmt_options(
-            self.extras, node_type=self.type, ethernet=self.ethernet if "ethernet" in self.model_fields_set else None
+        validate_node_extras(
+            self.extras,
+            node_type=self.type,
+            ethernet=self.ethernet if "ethernet" in self.model_fields_set else None,
+            second_console=self.second_console,
         )
         return self
 
@@ -425,7 +526,12 @@ class NodeFromTemplate(BaseModel):
         # against the template definition after the lookup.
         primary = self.console or "telnet"
         validate_second_console_mode_for_type(self.template_type, primary, self.second_console)
-        validate_mgmt_options(self.extras, node_type=self.template_type, ethernet=self.ethernet)
+        validate_node_extras(
+            self.extras,
+            node_type=self.template_type,
+            ethernet=self.ethernet,
+            second_console=self.second_console if "second_console" in self.model_fields_set else ...,
+        )
         return self
 
 
@@ -480,8 +586,11 @@ class NodeBatchCreate(BaseModel):
             raise ValueError("Docker nodes use eth{n} naming; field is system-fixed")
         validate_console_mode_for_type(self.type, self.console)
         validate_second_console_mode_for_type(self.type, self.console, self.second_console)
-        validate_mgmt_options(
-            self.extras, node_type=self.type, ethernet=self.ethernet if "ethernet" in self.model_fields_set else None
+        validate_node_extras(
+            self.extras,
+            node_type=self.type,
+            ethernet=self.ethernet if "ethernet" in self.model_fields_set else None,
+            second_console=self.second_console,
         )
         return self
 
@@ -511,7 +620,11 @@ class NodeUpdate(BaseModel):
     interface_naming_scheme: InterfaceNamingScheme = None
 
     @model_validator(mode='after')
-    def _check_mgmt_options(self):
-        if self.extras is not None:
-            validate_mgmt_options(self.extras, node_type=None, ethernet=self.ethernet)
+    def _check_extras(self):
+        validate_node_extras(
+            self.extras,
+            node_type=None,
+            ethernet=self.ethernet,
+            second_console=self.second_console if "second_console" in self.model_fields_set else ...,
+        )
         return self
