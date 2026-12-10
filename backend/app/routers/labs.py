@@ -3287,6 +3287,12 @@ async def node_html5(
         }
 
     if console_info["console"] in ("http", "https"):
+        # The browser follows this redirect itself, so the host is the one it
+        # reached nova-ve on, unless an external console host is configured.
+        external = str(getattr(get_settings(), "EXTERNAL_CONSOLE_HOST", "") or "").strip()
+        host = external or (request.url.hostname if request is not None else "127.0.0.1")
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         await audit_service.record_console_open(
             actor=current_user.username,
             lab_data=data,
@@ -3296,7 +3302,9 @@ async def node_html5(
             via="html5",
             protocol=console_info["console"],
         )
-        return RedirectResponse(url=console_info["url"], status_code=307)
+        return RedirectResponse(
+            url=f"{console_info['console']}://{host}:{int(console_info['port'])}/", status_code=307
+        )
 
     try:
         settings = get_settings()

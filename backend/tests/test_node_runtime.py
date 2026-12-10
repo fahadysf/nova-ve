@@ -4961,24 +4961,52 @@ async def test_external_console_endpoint_advertises_network_consoles(
 
 
 @pytest.mark.asyncio
-async def test_html5_route_redirects_a_web_console_to_its_forwarded_url(monkeypatch, patched_settings, sample_lab):
+async def test_html5_route_redirects_a_web_console_to_the_host_the_browser_reached(
+    monkeypatch, patched_settings, sample_lab
+):
     monkeypatch.setattr(
         "app.routers.labs.NodeRuntimeService",
         lambda: SimpleNamespace(
             console_info=lambda _lab_data, _node_id, mode="primary": {
-                "name": "web", "console": "https", "host": "192.168.7.9", "port": 30001,
-                "url": "https://192.168.7.9:30001/",
+                "name": "web", "console": "https", "host": "127.0.0.1", "port": 30001,
+                "url": "https://127.0.0.1:30001/",
             },
         ),
     )
     monkeypatch.setattr("app.routers.labs.get_settings", lambda: patched_settings)
 
     response = await labs.node_html5(
-        "sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0)
+        "sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0),
+        request=SimpleNamespace(url=SimpleNamespace(hostname="lab.example")),
     )
 
     assert response.status_code == 307
-    assert response.headers["location"] == "https://192.168.7.9:30001/"
+    assert response.headers["location"] == "https://lab.example:30001/"
+
+
+@pytest.mark.asyncio
+async def test_html5_route_sends_a_web_console_to_the_configured_external_host(
+    monkeypatch, patched_settings, sample_lab
+):
+    monkeypatch.setattr(
+        "app.routers.labs.NodeRuntimeService",
+        lambda: SimpleNamespace(
+            console_info=lambda _lab_data, _node_id, mode="primary": {
+                "name": "web", "console": "http", "host": "127.0.0.1", "port": 30001,
+                "url": "http://127.0.0.1:30001/",
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        "app.routers.labs.get_settings", lambda: SimpleNamespace(EXTERNAL_CONSOLE_HOST="2001:db8::1")
+    )
+
+    response = await labs.node_html5(
+        "sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0),
+        request=SimpleNamespace(url=SimpleNamespace(hostname="lab.example")),
+    )
+
+    assert response.headers["location"] == "http://[2001:db8::1]:30001/"
 
 
 @pytest.mark.asyncio
