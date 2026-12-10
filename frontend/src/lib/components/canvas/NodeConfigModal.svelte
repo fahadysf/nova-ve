@@ -105,11 +105,17 @@
     qemu: [
       { value: 'vnc', label: 'vnc' },
       { value: 'telnet', label: 'telnet' },
+      { value: 'ssh', label: 'ssh' },
+      { value: 'http', label: 'http' },
+      { value: 'https', label: 'https' },
     ],
     docker: [
       { value: 'telnet', label: 'telnet' },
       { value: 'vnc', label: 'vnc' },
       { value: 'rdp', label: 'RDP' },
+      { value: 'ssh', label: 'ssh' },
+      { value: 'http', label: 'http' },
+      { value: 'https', label: 'https' },
     ],
     iol: [{ value: 'telnet', label: 'telnet' }],
     iou: [{ value: 'telnet', label: 'telnet' }],
@@ -233,6 +239,9 @@
     { value: 'telnet', label: 'telnet' },
     { value: 'vnc', label: 'vnc' },
     { value: 'rdp', label: 'RDP' },
+    { value: 'ssh', label: 'ssh' },
+    { value: 'http', label: 'http' },
+    { value: 'https', label: 'https' },
   ] as ReadonlyArray<ConsoleOption>;
 
   function secondConsoleOptionsFor(type: NodeTypeKey, primary: ConsoleModeValue): Array<{ value: string; label: string }> {
