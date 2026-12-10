@@ -1940,3 +1940,392 @@ def test_pid_verbs_still_reject_host_bridge(helper):
         rc = helper.main(argv)
         assert rc == 2, f"{argv} unexpectedly accepted br-eth0"
         assert not helper._test_calls
+
+
+# ---------------------------------------------------------------------------
+# dnsmasq-start --dhcp-host and console-proxy-start target authorization
+# ---------------------------------------------------------------------------
+
+_LAB_BRIDGE = "novec0den2"
+_LOG_ID = "0123456789abcdef0123456789abcdef"
+_GUEST = ["--target-ip", "10.40.1.15"]
+_BRIDGE_PROXY = ["console-proxy-start", "0", "40001", "80"]
+
+
+def _stub_spawn(helper, monkeypatch) -> list[list[str]]:
+    """Record the argv of each detached process and report pid 9002 for it."""
+    spawned: list[list[str]] = []
+
+    def spawn(binary, argv, *, label):
+        spawned.append(list(argv))
+        return 9002
+
+    monkeypatch.setattr(helper, "_spawn_detached_process", spawn)
+    monkeypatch.setattr(helper.os, "access", lambda path, mode: True)
+    return spawned
+
+
+def _seed_hypervisor(helper, pid: int = 12345) -> None:
+    """A registered dynamips hypervisor with its control channel on port 7201."""
+    _seed_pid(helper, pid, kind="dynamips")
+    (helper._test_proc_root / str(pid) / "comm").write_text("dynamips\n")
+    (helper._test_proc_root / str(pid) / "cmdline").write_bytes(
+        b"/usr/local/bin/dynamips\x00-H\x00127.0.0.1:7201\x00"
+    )
+
+
+def _hypervisor_owns_port(helper, *, local="0100007F:07D1", state="0A", inode=998877) -> None:
+    """Show one socket of the hypervisor the way /proc does: an fd link and a TCP-table row.
+
+    ``inode`` is the row's inode, so a foreign socket is a row the fd link does not own.
+    """
+    fd_dir = helper._test_proc_root / "12345" / "fd"
+    fd_dir.mkdir(exist_ok=True)
+    os.symlink("socket:[998877]", fd_dir / "7")
+    net_dir = helper._test_proc_root / "net"
+    net_dir.mkdir(exist_ok=True)
+    header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+    (net_dir / "tcp").write_text(
+        f"{header}0: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000 0 0 {inode}\n"
+    )
+
+
+def _seed_container_netns(helper, pid: int = 4242) -> Path:
+    """Register a Docker container whose network namespace differs from the host's."""
+    _seed_pid(helper, pid)
+    namespace = helper._test_proc_root / str(pid) / "ns" / "net"
+    namespace.parent.mkdir(parents=True, exist_ok=True)
+    namespace.write_text("distinct container netns")
+    return namespace
+
+
+def _bridge_addresses(helper, monkeypatch, *addresses: str) -> None:
+    """Answer ``ip -o addr show dev <bridge>`` with these interface addresses."""
+    listing = "".join(
+        f"17: {_LAB_BRIDGE}    inet {address} brd 10.40.1.255 scope global {_LAB_BRIDGE}\n"
+        for address in addresses
+    )
+    monkeypatch.setattr(
+        helper,
+        "_run_capture",
+        lambda argv: helper.subprocess.CompletedProcess(argv, 0, stdout=listing, stderr=""),
+    )
+
+
+def test_dnsmasq_start_writes_the_static_reservations(helper, monkeypatch):
+    rc = _start_dnsmasq(
+        helper,
+        monkeypatch,
+        [
+            "dnsmasq-start",
+            _LAB_BRIDGE,
+            "10.40.1.254",
+            "10.40.1.128",
+            "10.40.1.253",
+            "--no-router",
+            "--dhcp-host",
+            "52:54:00:11:22:33,10.40.1.10",
+            "--dhcp-host",
+            "52:54:00:AA:BB:CC,10.40.1.11",
+        ],
+    )
+    assert rc == 0
+    lines = helper._dnsmasq_paths(_LAB_BRIDGE)[0].read_text().splitlines()
+    assert "dhcp-host=52:54:00:11:22:33,10.40.1.10" in lines
+    assert "dhcp-host=52:54:00:aa:bb:cc,10.40.1.11" in lines
+
+
+@pytest.mark.parametrize(
+    "reservation",
+    [
+        "52:54:00:11:22:33,10.40.1.10\naddn-hosts=/etc/passwd",
+        "bad-mac,10.40.1.10",
+        "52:54:00:11:22:33,10.40.1.256",
+        "52:54:00:11:22:33,10.40.1.254",
+        "52:54:00:11:22:33,10.40.1.0",
+        "52:54:00:11:22:33,10.40.1.255",
+        "52:54:00:11:22:33,10.40.99.2",
+    ],
+)
+def test_dnsmasq_start_refuses_a_reservation_that_is_not_a_host_of_the_bridge(helper, reservation):
+    argv = [
+        "dnsmasq-start",
+        _LAB_BRIDGE,
+        "10.40.1.254",
+        "10.40.1.128",
+        "10.40.1.253",
+        "--no-router",
+        "--dhcp-host",
+        reservation,
+    ]
+
+    assert helper.main(argv) == 2
+    assert helper._test_calls == []
+
+
+@pytest.mark.parametrize(
+    "second",
+    ["52:54:00:AA:BB:01,10.40.1.11", "52:54:00:aa:bb:02,10.40.1.10"],
+)
+def test_dnsmasq_start_refuses_a_reservation_repeating_a_mac_or_an_address(helper, second):
+    argv = [
+        "dnsmasq-start",
+        _LAB_BRIDGE,
+        "10.40.1.254",
+        "10.40.1.128",
+        "10.40.1.253",
+        "--no-router",
+        "--dhcp-host",
+        "52:54:00:aa:bb:01,10.40.1.10",
+        "--dhcp-host",
+        second,
+    ]
+
+    assert helper.main(argv) == 2
+    assert helper._test_calls == []
+
+
+def test_dynamips_loopback_proxy_without_the_hypervisor_pid_is_refused(helper, monkeypatch):
+    _seed_hypervisor(helper)
+    spawned = _stub_spawn(helper, monkeypatch)
+
+    assert helper.main(["console-proxy-start", "0", "15001", "2001"]) == 2
+    assert spawned == []
+
+
+def test_dynamips_loopback_proxy_watches_the_hypervisor_that_owns_the_console_port(helper, monkeypatch):
+    _seed_hypervisor(helper)
+    _hypervisor_owns_port(helper)
+    spawned = _stub_spawn(helper, monkeypatch)
+    argv = ["console-proxy-start", "0", "15001", "2001", "--watch-pid", "12345", "--log-id", _LOG_ID]
+
+    assert helper.main(argv) == 0
+    assert spawned == [
+        [helper.CONSOLE_PROXY_BIN, "0", "15001", "2001", "--watch-pid", "12345", "--log-id", _LOG_ID]
+    ]
+
+
+def test_dynamips_loopback_proxy_stays_a_plain_tcp_forwarder(helper, monkeypatch):
+    _seed_hypervisor(helper)
+    _hypervisor_owns_port(helper)
+    spawned = _stub_spawn(helper, monkeypatch)
+    for flags in (["--proto", "udp"], ["--bind-bridge", _LAB_BRIDGE]):
+        argv = ["console-proxy-start", "0", "15001", "2001", "--watch-pid", "12345", *flags]
+        assert helper.main(argv) == 2
+    assert spawned == []
+
+
+def test_dynamips_hypervisor_bound_to_the_wildcard_owns_its_console_ports(helper):
+    _seed_hypervisor(helper)
+    _hypervisor_owns_port(helper, local="00000000:07D1")
+
+    assert helper._authorize_dynamips_watch_pid("12345", target_port=2001) == 12345
+
+
+@pytest.mark.parametrize(
+    ("local_address", "state", "inode"),
+    [
+        ("0100007F:07D1", "0A", 111111),
+        ("0100007F:07D1", "01", 998877),
+        ("0100007F:07D0", "0A", 998877),
+    ],
+)
+def test_dynamips_watch_pid_must_hold_a_listening_socket_on_the_console_port(
+    helper, monkeypatch, local_address, state, inode
+):
+    _seed_hypervisor(helper)
+    _hypervisor_owns_port(helper, local=local_address, state=state, inode=inode)
+
+    with pytest.raises(helper._ValidationError, match="not_listening_on_loopback"):
+        helper._authorize_dynamips_watch_pid("12345", target_port=2001)
+
+
+def test_dynamips_hypervisor_control_port_is_never_a_proxy_target(helper):
+    _seed_hypervisor(helper)
+
+    with pytest.raises(helper._ValidationError, match="hypervisor control port"):
+        helper._authorize_dynamips_watch_pid("12345", target_port=7201)
+
+
+def test_dynamips_watch_pid_absent_from_the_registry_is_refused(helper):
+    with pytest.raises(helper._ValidationError, match="dynamips_watch_pid_not_in_registry"):
+        helper._authorize_dynamips_watch_pid("999", target_port=2001)
+
+
+def test_dynamips_watch_pid_of_another_process_name_is_refused(helper):
+    _seed_hypervisor(helper)
+    (helper._test_proc_root / "12345" / "comm").write_text("python3\n")
+
+    with pytest.raises(helper._ValidationError, match="dynamips_watch_pid_comm_mismatch"):
+        helper._authorize_dynamips_watch_pid("12345", target_port=2001)
+
+
+def test_dynamips_watch_pid_with_several_control_ports_is_refused(helper):
+    _seed_hypervisor(helper)
+    (helper._test_proc_root / "12345" / "cmdline").write_bytes(
+        b"/usr/local/bin/dynamips\x00-H\x00127.0.0.1:7201\x00-H\x00127.0.0.1:9201\x00"
+    )
+
+    with pytest.raises(helper._ValidationError, match="dynamips_watch_pid_cmdline_mismatch"):
+        helper._authorize_dynamips_watch_pid("12345", target_port=2001)
+
+
+def test_dynamips_process_cannot_be_entered_as_a_container_netns(helper):
+    _seed_hypervisor(helper)
+    assert helper._cgroup_or_comm_matches(12345) is False
+    for argv in (
+        ["link-netns", "nvec0ded1i2p", "12345"],
+        ["addr-add-in-netns", "12345", "eth0", "10.0.0.2/24"],
+        ["console-proxy-start", "12345", "15001", "2001"],
+    ):
+        assert helper.main(argv) == 2
+
+
+def test_container_console_proxy_rejects_another_kind_and_a_watch_pid(helper, monkeypatch):
+    _seed_container_netns(helper)
+    _seed_pid(helper, 5555, kind="qemu")
+    spawned = _stub_spawn(helper, monkeypatch)
+
+    assert helper.main(["console-proxy-start", "5555", "20001", "5432"]) == 2
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432", "--watch-pid", "4242"]) == 2
+    assert spawned == []
+
+
+def test_container_console_proxy_requires_a_netns_distinct_from_the_host(helper, monkeypatch):
+    namespace = _seed_container_netns(helper)
+    spawned = _stub_spawn(helper, monkeypatch)
+    namespace.unlink()
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432"]) == 2
+
+    os.link(helper._test_proc_root / "self" / "ns" / "net", namespace)
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432"]) == 2
+    assert spawned == []
+
+
+def test_container_console_proxy_follows_the_container_on_its_own(helper, monkeypatch):
+    _seed_container_netns(helper)
+    spawned = _stub_spawn(helper, monkeypatch)
+
+    assert helper.main(["console-proxy-start", "4242", "20001", "5432"]) == 0
+    assert spawned == [[helper.CONSOLE_PROXY_BIN, "4242", "20001", "5432"]]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "127.0.0.1",
+        "169.254.169.254",
+        "10.40.1.0",
+        "10.40.1.255",
+        "10.99.0.5",
+        "224.0.0.1",
+        "0.0.0.0",
+        "255.255.255.255",
+    ],
+)
+def test_bridge_proxy_target_outside_the_bridge_subnet_is_refused(helper, monkeypatch, target):
+    _bridge_addresses(helper, monkeypatch, "10.40.1.254/24")
+
+    with pytest.raises(helper._ValidationError):
+        helper._validate_bridge_proxy_target(_LAB_BRIDGE, target)
+
+
+def test_bridge_proxy_target_is_a_guest_inside_the_bridge_subnet(helper, monkeypatch):
+    _bridge_addresses(helper, monkeypatch, "10.40.1.254/24")
+
+    assert helper._validate_bridge_proxy_target(_LAB_BRIDGE, "10.40.1.15") == "10.40.1.15"
+
+
+def test_bridge_proxy_never_targets_the_bridge_itself(helper, monkeypatch):
+    _bridge_addresses(helper, monkeypatch, "10.40.1.254/24", "10.40.1.253/24")
+    for address in ("10.40.1.254", "10.40.1.253"):
+        with pytest.raises(helper._ValidationError, match="target_ip_is_bridge_ip"):
+            helper._validate_bridge_proxy_target(_LAB_BRIDGE, address)
+
+
+def test_bridge_proxy_requires_the_bridge_and_a_qemu_watch_pid(helper, monkeypatch):
+    _bridge_addresses(helper, monkeypatch, "10.40.1.254/24")
+    _seed_pid(helper, 5555, kind="qemu")
+    _seed_pid(helper, 4242)
+    for argv in (
+        [*_BRIDGE_PROXY, *_GUEST],
+        [*_BRIDGE_PROXY, *_GUEST, "--bind-bridge", _LAB_BRIDGE],
+        [*_BRIDGE_PROXY, *_GUEST, "--watch-pid", "5555"],
+        [*_BRIDGE_PROXY, *_GUEST, "--bind-bridge", _LAB_BRIDGE, "--watch-pid", "4242"],
+        [*_BRIDGE_PROXY, *_GUEST, "--bind-bridge", "eth0", "--watch-pid", "5555"],
+    ):
+        assert helper.main(argv) == 2
+
+
+def test_bridge_proxy_binds_to_the_bridge_and_watches_the_guest_qemu(helper, monkeypatch):
+    _bridge_addresses(helper, monkeypatch, "10.40.1.254/24")
+    _seed_pid(helper, 5555, kind="qemu")
+    spawned = _stub_spawn(helper, monkeypatch)
+    argv = [
+        *_BRIDGE_PROXY,
+        "--proto",
+        "udp",
+        *_GUEST,
+        "--bind-bridge",
+        _LAB_BRIDGE,
+        "--watch-pid",
+        "5555",
+    ]
+
+    assert helper.main(argv) == 0
+    assert spawned == [
+        [
+            helper.CONSOLE_PROXY_BIN,
+            "0",
+            "40001",
+            "80",
+            "--proto",
+            "udp",
+            "--target-ip",
+            "10.40.1.15",
+            "--bind-bridge",
+            _LAB_BRIDGE,
+            "--watch-pid",
+            "5555",
+        ]
+    ]
+
+
+def test_bridge_proxy_refuses_a_qemu_whose_command_line_left_the_registered_node(helper, monkeypatch):
+    _bridge_addresses(helper, monkeypatch, "10.40.1.254/24")
+    _seed_pid(helper, 5555, kind="qemu")
+    (helper._test_proc_root / "5555" / "cmdline").write_bytes(
+        b"/usr/bin/qemu-system-x86_64\x00-qmp\x00unix:/tmp/other.sock,server,nowait\x00"
+    )
+    spawned = _stub_spawn(helper, monkeypatch)
+    argv = [*_BRIDGE_PROXY, *_GUEST, "--bind-bridge", _LAB_BRIDGE, "--watch-pid", "5555"]
+
+    assert helper.main(argv) == 2
+    assert spawned == []
+
+
+def test_detached_spawn_reports_the_pid_of_the_double_forked_child(helper, monkeypatch):
+    monkeypatch.setattr(helper.os, "fork", lambda: 9001)
+    monkeypatch.setattr(helper.os, "waitpid", lambda pid, options: (pid, 0))
+
+    def fake_fdopen(fd, mode):
+        os.close(fd)
+        return io.StringIO("9002\n")
+
+    monkeypatch.setattr(helper.os, "fdopen", fake_fdopen)
+
+    assert helper._spawn_detached_process("/bin/true", ["/bin/true"], label="fixture") == 9002
+
+
+def test_detached_spawn_reports_nothing_when_the_child_fails_to_exec(helper, monkeypatch, capsys):
+    monkeypatch.setattr(helper.os, "fork", lambda: 9001)
+    monkeypatch.setattr(helper.os, "waitpid", lambda pid, options: (pid, 0))
+
+    def fake_fdopen(fd, mode):
+        os.close(fd)
+        return io.StringIO("err:Permission denied\n")
+
+    monkeypatch.setattr(helper.os, "fdopen", fake_fdopen)
+
+    assert helper._spawn_detached_process("/bin/true", ["/bin/true"], label="fixture") is None
+    assert "fixture spawn failed: err:Permission denied" in capsys.readouterr().err

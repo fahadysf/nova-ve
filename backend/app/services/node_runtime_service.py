@@ -58,7 +58,7 @@ from app.services.lab_paths import (
     runtime_lab_paths,
 )
 from app.config import get_settings
-from app.services import host_net, qemu_versions, runtime_pids
+from app.services import console_logins, host_net, qemu_versions, runtime_pids
 from app.services.console_recording import RECORDINGS_FOLDER
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.mac_address import is_unicast_mac
@@ -1870,6 +1870,45 @@ class NodeRuntimeService:
         if result.returncode or not password or "\n" in password or "\r" in password:
             raise NodeRuntimeError("Desktop RDP login is unavailable. Start the node with an RDP-capable image.")
         return password
+
+    def console_login(
+        self, lab_data: dict[str, Any], node_id: int, console_mode: str
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """The sign-in Guacamole uses on the node's console: ``(credentials, rdp_options)``.
+
+        A telnet console is signed in with the saved console sign-in and a VNC
+        console with its saved password. An RDP console uses its saved password
+        with ``extras.rdp_username``; without a saved password, a Nova VE desktop
+        image signs in with its per-container login.
+        """
+        node = self._node_data(lab_data, node_id)
+        extras = _node_extras(node)
+        saved = console_logins.saved_fields(
+            self._lab_id(lab_data), str(node.get("uuid") or extras.get("uuid") or "")
+        )
+        credentials: dict[str, str] = {}
+        options: dict[str, str] = {}
+        if console_mode == "telnet":
+            credentials = {field: saved[field] for field in ("username", "password") if saved.get(field)}
+        elif console_mode == "vnc":
+            if saved.get("vnc_password"):
+                credentials["password"] = saved["vnc_password"]
+        elif console_mode == "rdp":
+            if saved.get("rdp_password"):
+                credentials["password"] = saved["rdp_password"]
+            else:
+                desktop_password = self.platform_rdp_password(lab_data, node_id)
+                if desktop_password is not None:
+                    credentials = {"username": "lab", "password": desktop_password}
+            for parameter, key in (("username", "rdp_username"), ("domain", "rdp_domain")):
+                value = _extra_str(extras, key)
+                if value:
+                    credentials[parameter] = value
+            options = {
+                "security": extras.get("rdp_security") or "any",
+                "ignore-cert": extras.get("rdp_ignore_cert") or "true",
+            }
+        return credentials, options
 
     def _ensure_console_proxy(
         self,
@@ -7416,6 +7455,7 @@ class NodeRuntimeService:
                 listen_port=console_port,
                 target_port=int(launcher_record["console_internal_port"]),
                 log_id=host_net.console_proxy_log_id(lab_id, node_id),
+                watch_pid=int(launcher_record["hypervisor_pid"]),
             )
         except Exception:
             # If the proxy fails to start, tear the VM back down so the

@@ -1207,7 +1207,7 @@ async def test_html5_route_second_mode_uses_secondary_session(html5_lab, monkeyp
 
     monkeypatch.setattr(
         "app.routers.labs.NodeRuntimeService",
-        lambda: SimpleNamespace(console_info=fake_console_info),
+        lambda: SimpleNamespace(console_info=fake_console_info, console_login=lambda *_args: ({}, {})),
     )
 
     async def fake_console_url(*_args, **_kwargs):
@@ -1253,7 +1253,7 @@ async def test_html5_route_second_mode_without_secondary_returns_error(html5_lab
 
     monkeypatch.setattr(
         "app.routers.labs.NodeRuntimeService",
-        lambda: SimpleNamespace(console_info=fake_console_info),
+        lambda: SimpleNamespace(console_info=fake_console_info, console_login=lambda *_args: ({}, {})),
     )
 
     response = await labs.node_html5(
