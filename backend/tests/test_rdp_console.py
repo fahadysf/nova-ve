@@ -8,23 +8,51 @@ import pytest
 
 from app.routers import labs
 from app.services.guacamole_db_service import GuacamoleDatabaseService
-from app.services.html5_service import Html5SessionService
+from app.services.html5_service import Html5SessionService, guacamole_connection_parameters
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 
 
 @pytest.mark.parametrize("password", [None, "container-session-password"])
-def test_rdp_display_update_is_configured_for_both_guacamole_auth_modes(password):
-    database = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
-    html5_params = Html5SessionService._connection_parameters("target", 3389, "rdp", password)
-    database_params = database._connection_parameters(
-        host="target", port=3389, protocol="rdp", rdp_password=password,
-    )
-    assert html5_params == database_params == {
+def test_platform_rdp_login_is_configured_for_guacamole(password):
+    credentials = {"username": "lab", "password": password} if password else {}
+
+    parameters = guacamole_connection_parameters("target", 3389, "rdp", credentials, disable_auth=True, rdp_options={})
+
+    assert parameters == {
         "hostname": "target", "port": "3389", "ignore-cert": "true",
         "security": "any", "resize-method": "display-update",
-        **({"username": "lab", "password": password} if password else {}),
+        **credentials,
     }
-    assert "resize-method" not in Html5SessionService._connection_parameters("target", 5900, "vnc")
+
+
+@pytest.mark.parametrize(
+    ("protocol", "credentials", "sent"),
+    [
+        ("telnet", {"username": "ops", "password": "pw-1"}, {"username": "ops", "password": "pw-1"}),
+        ("vnc", {"password": "vnc-1"}, {"password": "vnc-1"}),
+        (
+            "rdp",
+            {"username": "admin", "password": "rdp-1", "domain": "LAB"},
+            {"username": "admin", "password": "rdp-1", "domain": "LAB", "security": "nla", "ignore-cert": "false"},
+        ),
+    ],
+)
+def test_saved_console_sign_in_is_sent_to_guacd(protocol, credentials, sent):
+    parameters = guacamole_connection_parameters(
+        "target", 4000, protocol, credentials, disable_auth=True, rdp_options={"security": "nla", "ignore-cert": "false"},
+    )
+
+    assert {key: parameters[key] for key in sent} == sent
+
+
+@pytest.mark.parametrize(
+    ("protocol", "disable_auth", "present"),
+    [("telnet", True, True), ("vnc", True, True), ("telnet", False, False), ("rdp", True, False)],
+)
+def test_disable_auth_reaches_telnet_and_vnc_connections_only(protocol, disable_auth, present):
+    parameters = guacamole_connection_parameters("target", 1, protocol, {}, disable_auth=disable_auth, rdp_options={})
+
+    assert ("disable-auth" in parameters) is present
 
 
 @pytest.mark.parametrize("image", [
@@ -66,12 +94,14 @@ def test_custom_rdp_images_keep_their_own_authentication(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("database_url", ["", "postgresql://configured"])
-async def test_secondary_rdp_launcher_passes_password_only_to_guacamole(monkeypatch, database_url):
+async def test_console_opens_with_the_saved_sign_in_that_never_reaches_the_audit_log(monkeypatch, database_url):
     data = {"id": "lab-id"}
     endpoint = {"name": "desktop-second", "console": "rdp", "host": "target", "port": 3389}
+    credentials = {"username": "admin", "password": "saved-rdp"}
+    rdp_options = {"security": "nla", "ignore-cert": "false"}
     runtime = SimpleNamespace(
         console_info=Mock(return_value=endpoint),
-        platform_rdp_password=Mock(return_value="session-password"),
+        console_login=Mock(return_value=(credentials, rdp_options)),
     )
     monkeypatch.setattr(labs, "_scoped_lab_path", lambda *_args, **_kwargs: "sample.json")
     monkeypatch.setattr(labs, "_read_lab_data", lambda _: data)
@@ -80,12 +110,13 @@ async def test_secondary_rdp_launcher_passes_password_only_to_guacamole(monkeypa
     url = "/html5/#/client/test?token=test-token"
 
     async def create_console_url(_user, **kwargs):
-        assert kwargs["rdp_password"] == "session-password"
+        assert kwargs["credentials"] == credentials
+        assert kwargs["rdp_options"] == rdp_options
         assert kwargs["protocol"] == "rdp"
         return url
 
     async def record_console_open(**kwargs):
-        assert "session-password" not in str(kwargs)
+        assert "saved-rdp" not in str(kwargs)
 
     service = "GuacamoleDatabaseService" if database_url else "Html5SessionService"
     monkeypatch.setattr(labs, service, lambda: SimpleNamespace(create_console_url=create_console_url))
@@ -95,6 +126,6 @@ async def test_secondary_rdp_launcher_passes_password_only_to_guacamole(monkeypa
     )
 
     runtime.console_info.assert_called_once_with(data, 1, mode="second")
-    runtime.platform_rdp_password.assert_called_once_with(data, 1)
+    assert runtime.console_login.call_args.args == (data, 1, "rdp")
     assert response.status_code == 307
     assert response.headers["location"] == url

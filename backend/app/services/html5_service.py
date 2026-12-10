@@ -5,6 +5,7 @@ import json
 import secrets
 import shutil
 import subprocess
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote, urljoin
 
@@ -43,7 +44,8 @@ class Html5SessionService:
         port: int,
         protocol: str,
         connection_name: str,
-        rdp_password: str | None = None,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
@@ -54,7 +56,8 @@ class Html5SessionService:
             port=port,
             protocol=protocol,
             connection_name=connection_name,
-            rdp_password=rdp_password,
+            credentials=credentials,
+            rdp_options=rdp_options,
             color_scheme=color_scheme,
             font_name=font_name,
             font_size=font_size,
@@ -72,7 +75,8 @@ class Html5SessionService:
         port: int,
         protocol: str,
         connection_name: str,
-        rdp_password: str | None = None,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
@@ -91,11 +95,13 @@ class Html5SessionService:
                     connection_name: {
                         "id": self._connection_id(connection_name, host, port, protocol),
                         "protocol": self._guacamole_protocol(protocol),
-                        "parameters": self._connection_parameters(
+                        "parameters": guacamole_connection_parameters(
                             host,
                             port,
                             protocol,
-                            rdp_password,
+                            credentials or {},
+                            disable_auth=False,
+                            rdp_options=rdp_options or {},
                             color_scheme=color_scheme,
                             font_name=font_name,
                             font_size=font_size,
@@ -220,44 +226,51 @@ class Html5SessionService:
             return protocol
         raise Html5SessionError(f"Unsupported HTML5 console protocol: {protocol}")
 
-    @staticmethod
-    def _connection_parameters(
-        host: str,
-        port: int,
-        protocol: str,
-        rdp_password: str | None = None,
-        *,
-        color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
-        font_name: str | None = None,
-        font_size: int | None = None,
-    ) -> dict[str, str]:
-        parameters = {
-            "hostname": host,
-            "port": str(port),
-        }
-        if protocol == "rdp":
-            parameters.update(rdp_connection_parameters(rdp_password))
-        if protocol == "telnet":
-            settings = get_settings()
-            resolved_font_name = (
-                font_name.strip()
-                if font_name is not None
-                else str(settings.GUACAMOLE_TERMINAL_FONT_NAME).strip()
-            )
-            if resolved_font_name:
-                parameters["font-name"] = resolved_font_name
-            resolved_font_size = font_size if font_size is not None else settings.GUACAMOLE_TERMINAL_FONT_SIZE
-            parameters["font-size"] = str(resolved_font_size)
-            parameters["color-scheme"] = color_scheme
-        return parameters
 
+def guacamole_connection_parameters(
+    host: str,
+    port: int,
+    protocol: str,
+    credentials: Mapping[str, str],
+    *,
+    disable_auth: bool,
+    rdp_options: Mapping[str, str],
+    color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
+    font_name: str | None = None,
+    font_size: int | None = None,
+) -> dict[str, str]:
+    """The parameters guacd receives for one console.
 
-def rdp_connection_parameters(password: str | None = None) -> dict[str, str]:
-    parameters = {
-        "ignore-cert": "true",
-        "security": "any",
-        "resize-method": "display-update",
-    }
-    if password is not None:
-        parameters.update({"username": "lab", "password": password})
+    ``credentials`` is the sign-in saved for the console (``username`` and
+    ``password``, plus ``domain`` for RDP) and is empty when none is saved.
+    ``rdp_options`` carries the ``security`` and ``ignore-cert`` choices of an
+    RDP console. ``disable_auth`` keeps Guacamole from asking the user for
+    credentials a telnet or VNC connection may carry.
+    """
+    settings = get_settings()
+    parameters: dict[str, str] = {"hostname": host, "port": str(port)}
+    if protocol != "rdp" and disable_auth:
+        parameters["disable-auth"] = "true"
+    if protocol == "telnet":
+        # #283: the default terminal font is operator-configurable; omit the
+        # parameter when unset so guacd uses its own default instead of an
+        # empty (invalid) font name.
+        resolved_font_name = (
+            font_name.strip() if font_name is not None else str(settings.GUACAMOLE_TERMINAL_FONT_NAME).strip()
+        )
+        if resolved_font_name:
+            parameters["font-name"] = resolved_font_name
+        parameters["font-size"] = str(font_size if font_size is not None else settings.GUACAMOLE_TERMINAL_FONT_SIZE)
+        parameters["color-scheme"] = color_scheme
+    if protocol == "rdp":
+        parameters.update(
+            {
+                "ignore-cert": rdp_options.get("ignore-cert", "true"),
+                "security": rdp_options.get("security", "any"),
+                "resize-method": "display-update",
+            }
+        )
+    for field in ("username", "password", "domain"):
+        if credentials.get(field):
+            parameters[field] = credentials[field]
     return parameters
