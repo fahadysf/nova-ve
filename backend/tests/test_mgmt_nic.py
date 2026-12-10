@@ -386,6 +386,16 @@ def test_command_preview_shows_the_management_nic(settings, host):
     ]
 
 
+def test_command_preview_shows_the_forwards_of_an_uplink_interface(settings, host):
+    _template_and_image(settings)
+    lab = _lab({"port_forwards": [{"protocol": "tcp", "host_port": 0, "target_port": 8080, "interface_index": 0}]})
+    lab["nodes"]["1"]["interfaces"] = [{"index": 0, "extras": {"uplink": True}}]
+
+    preview = NodeRuntimeService().qemu_command_preview(lab, 1)
+
+    assert "user,id=net0,hostfwd=tcp:0.0.0.0:8080-:8080" in [entry["token"] for entry in preview["tokens"]]
+
+
 def test_a_stop_leaves_the_dhcp_server_to_a_start_of_the_same_lab(settings, host):
     service, lab, _runtimes = _start(settings, host, {"mgmt_access": True}, {"mgmt_access": True})
     configured = host.dnsmasq.call_count
