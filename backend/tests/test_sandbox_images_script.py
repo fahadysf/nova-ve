@@ -32,8 +32,7 @@ def test_creates_dummy_per_template(run_script, tmp_path: Path) -> None:
     assert (qemu / "arista veos sandbox.qcow2").exists()
     assert (images / "iol" / "iol sandbox.bin").exists()
     assert (images / "dynamips" / "c7200 sandbox.image").exists()
-    # every builtin qemu template display name has a matching dummy (two
-    # templates share "Cisco Catalyst 8000V" — one file serves both)
+    # every builtin qemu template display name has a matching dummy
     builtins_dir = Path(__file__).resolve().parents[1] / "templates" / "qemu"
     import yaml
 

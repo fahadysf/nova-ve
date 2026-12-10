@@ -987,6 +987,8 @@ export interface TemplateCapabilities {
 
 export interface NodeCatalogTemplate {
   key: string;
+  /** Keys saved on nodes that resolve to this template. */
+  key_aliases?: string[];
   type: 'qemu' | 'docker' | 'iol' | 'dynamips';
   name: string;
   description: string;

@@ -538,6 +538,11 @@ def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
             ["fortinet-FWB-v700-build0638", "fortiweb-7.0"],
             ["fortinet-FGT-v7.6.2", "fortinet-FAZ-v7.6.2", "fortinet-FMG-v7.6.2", "fortinet-FAD-v700"],
         ),
+        (
+            "c8000v",
+            ["c8000v-17.16.01a", "cat8000v-17.12.01", "csr8000v-17.9.01"],
+            ["csr1000v-universalk9-15.4", "csr1000vng-universalk9.16.12"],
+        ),
     ],
 )
 def test_builtin_qemu_image_patterns_match_the_appliance_family(
@@ -549,6 +554,42 @@ def test_builtin_qemu_image_patterns_match_the_appliance_family(
         _write_text(template_settings.IMAGES_DIR / "qemu" / image_name / "virtioa.qcow2", "image")
 
     assert set(TemplateService().list_images("qemu", template_key)) == set(matching)
+
+
+def test_node_saved_under_a_replaced_template_key_still_resolves(monkeypatch, template_settings):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+    service = TemplateService()
+
+    csr = service.get_template("qemu", "csr8000v")
+    catalyst = service.get_template("qemu", "catalyst8000v")
+
+    assert csr.key == "c8000v"
+    assert csr.console_profile == "ios"
+    assert catalyst.key == "c8000v"
+
+
+def test_node_catalog_lists_the_keys_that_resolve_to_a_template(monkeypatch, template_settings):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    catalog = TemplateService().build_node_catalog()
+
+    assert {entry["key"]: entry["key_aliases"] for entry in catalog["templates"] if entry["key_aliases"]} == {
+        "c8000v": ["catalyst8000v", "csr8000v"]
+    }
+
+
+def test_user_template_wins_over_the_key_another_template_is_reached_by(monkeypatch, template_settings, tmp_path):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    template_settings.USER_TEMPLATES_DIR = tmp_path / "user-templates"
+    builtin = (template_settings.TEMPLATES_DIR / "qemu" / "csr.yml").read_text()
+    _write_text(template_settings.USER_TEMPLATES_DIR / "qemu" / "csr8000v.yml", builtin)
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    template = TemplateService().get_template("qemu", "csr8000v")
+
+    assert template.source == "user"
 
 
 @pytest.mark.asyncio
