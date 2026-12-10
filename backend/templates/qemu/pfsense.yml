@@ -1,8 +1,10 @@
 type: qemu
-name: pfSense CE
+name: pfSense CE and Plus
 image_aliases:
   - "pfsense-*"
-description: Netgate pfSense Community Edition
+  - "pfsense_plus-*"
+  - "pfsense ce"
+description: Netgate pfSense CE and Plus
 icon_type: firewall
 cpu: 2
 ram: 4096
