@@ -264,6 +264,11 @@
 
   function firstAvailableType(): NodeTypeKey {
     for (const entry of NODE_TYPES) {
+      if (templatesForType(entry.key).some((template) => template.images.length > 0)) {
+        return entry.key;
+      }
+    }
+    for (const entry of NODE_TYPES) {
       if (templatesForType(entry.key).length > 0) {
         return entry.key;
       }
@@ -274,8 +279,7 @@
   function firstTemplateIdOfType(type: NodeTypeKey): string {
     const candidates = templatesForType(type);
     const withImage = candidates.find((template) => template.images.length > 0);
-    const chosen = withImage ?? candidates[0];
-    return chosen ? templateId(chosen) : '';
+    return withImage ? templateId(withImage) : '';
   }
 
   function extrasSchemaFor(
@@ -687,7 +691,7 @@
     }
 
     const template = templateForId(selectedTemplateId);
-    if (!template) {
+    if (!template || template.images.length === 0 || !image) {
       return;
     }
 
@@ -1126,10 +1130,14 @@
                     on:change={onTemplateChange}
                   >
                     {#if !selectedTemplate}
-                      <option value={selectedTemplateId} disabled>Select an available template</option>
+                      <option value={selectedTemplateId} disabled>
+                        {templatesForType(selectedType).length > 0 ? 'No template of this type has an image installed' : 'Select an available template'}
+                      </option>
                     {/if}
                     {#each visibleTemplates as template}
-                      <option value={templateId(template)}>{template.name}</option>
+                      <option value={templateId(template)} disabled={template.images.length === 0}>
+                        {template.images.length === 0 ? `${template.name} (no image)` : template.name}
+                      </option>
                     {/each}
                   </select>
                 </label>
@@ -1174,16 +1182,20 @@
             <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
               <label class="block">
                 <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Image</div>
-                <select
-                  bind:value={image}
-                  on:change={() => markDirty('image')}
-                  disabled={isStoppedOnly('image')}
-                  class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                >
-                  {#each selectedTemplate?.images ?? [] as imageOption}
-                    <option value={imageOption.image}>{imageOption.image}</option>
-                  {/each}
-                </select>
+                <!-- Firefox desyncs an existing select whose options and bound value change in one
+                     update; the select built for the new list takes its value at mount. -->
+                {#key selectedTemplateId}
+                  <select
+                    bind:value={image}
+                    on:change={() => markDirty('image')}
+                    disabled={isStoppedOnly('image')}
+                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                  >
+                    {#each selectedTemplate?.images ?? [] as imageOption}
+                      <option value={imageOption.image}>{imageOption.image}</option>
+                    {/each}
+                  </select>
+                {/key}
               </label>
 
               <label class="block">
@@ -1660,7 +1672,7 @@
               type="submit"
               disabled={submitting || placementCreateBlocked || (pairedActive
                 ? !selectedPairedTemplate || selectedPairedTemplate.valid === false
-                : !selectedTemplate || !image || !!interfaceNamingError)}
+                : !selectedTemplate || (mode === 'create' && selectedTemplate.images.length === 0) || !image || !!interfaceNamingError)}
               class="rounded-full border border-blue-500/40 bg-blue-500/15 px-4 py-2 text-sm text-blue-100 transition hover:bg-blue-500/25 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {#if submitting}
