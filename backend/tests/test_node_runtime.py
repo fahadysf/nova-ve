@@ -4715,6 +4715,58 @@ async def test_qemu_start_binds_telnet_wildcard_when_external_host_set(
 
 
 @pytest.mark.asyncio
+async def test_qemu_start_forwards_an_uplink_port_through_user_mode_networking(
+    monkeypatch, patched_settings, sample_lab
+):
+    lab_path = patched_settings.LABS_DIR / "sample.json"
+    lab = json.loads(lab_path.read_text())
+    node = lab["nodes"]["1"]
+    node["interfaces"] = [{"index": 0, "extras": {"uplink": True}}]
+    node["extras"] = {
+        "port_forwards": [{"protocol": "tcp", "host_port": 0, "target_port": 8080, "interface_index": 0}]
+    }
+    lab_path.write_text(json.dumps(lab))
+    recorded_popen = []
+    _mock_runtime_binaries(monkeypatch)
+    _stub_host_net_for_qemu_start(monkeypatch)
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.subprocess.run",
+        _fake_subprocess_run_factory([]),
+    )
+
+    def fake_popen(cmd, cwd=None, stdin=None, stdout=None, stderr=None, start_new_session=None):
+        recorded_popen.append({"cmd": cmd})
+        if stdout is not None:
+            stdout.write(b"boot ok\n")
+        return _FakeProcess(4321)
+
+    monkeypatch.setattr("app.services.node_runtime_service.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("app.services.node_runtime_service.time.sleep", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("app.services.node_runtime_service.psutil.Process", lambda pid: SimpleNamespace(
+        create_time=lambda: 111.0,
+        cpu_percent=lambda interval=0.0: 7.2,
+        memory_info=lambda: SimpleNamespace(rss=2048),
+        wait=lambda timeout=5: None,
+        is_running=lambda: True,
+        status=lambda: "sleeping",
+    ))
+
+    response = await labs.start_node(
+        "sample.json", 1, current_user=SimpleNamespace(username="admin"), db=_unregistered_lab_db()
+    )
+    assert response["code"] == 200
+
+    runtime = NodeRuntimeService()._runtime_record(lab["id"], 1)
+    assert runtime["port_forwards"] == [{
+        "id": "rule-0", "protocol": "tcp", "host_port": 40001, "target_port": 8080,
+        "interface_index": 0, "target_ip": "", "bind_bridge": None, "console_role": None,
+        "proxy_pid": None, "mode": "slirp",
+    }]
+    assert "user,id=net0,hostfwd=tcp:0.0.0.0:40001-:8080" in runtime["command"]
+    assert f"telnet:0.0.0.0:{runtime['console_port']},server,nowait" in runtime["command"]
+
+
+@pytest.mark.asyncio
 async def test_qemu_start_binds_range_port_wildcard_without_external_host(
     monkeypatch, patched_settings, sample_lab
 ):
