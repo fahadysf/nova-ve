@@ -566,9 +566,23 @@ def cmd_bridge_del(args: argparse.Namespace) -> int:
     return _gated(name, None, (), lambda: _ip("link", "del", name))
 
 
+def _tap_owner() -> str:
+    """The uid that owns the TAPs the helper creates.
+
+    QEMU, IOL and Dynamips run as the service account and attach to their
+    TAPs themselves. The kernel lets a process attach to a persistent TAP
+    only as the owner of the TAP or with CAP_NET_ADMIN, so the TAP belongs
+    to the account that invoked the helper through sudo.
+    """
+    uid = os.environ.get("SUDO_UID", "")
+    if not uid.isdecimal() or int(uid) == 0:
+        raise _ValidationError("tap_owner_unavailable")
+    return uid
+
+
 def cmd_tap_add(args: argparse.Namespace) -> int:
     name = validate_tap_name(args.name)
-    return _ip("tuntap", "add", "dev", name, "mode", "tap")
+    return _ip("tuntap", "add", "dev", name, "mode", "tap", "user", _tap_owner())
 
 
 def cmd_tap_del(args: argparse.Namespace) -> int:
@@ -664,7 +678,7 @@ def cmd_reconcile_taps(_args: argparse.Namespace) -> int:
             raise _ValidationError("conflicting or empty TAP change")
         operations = commands[tap] = []
         if create:
-            operations.append([IP_BIN, "tuntap", "add", "dev", tap, "mode", "tap"])
+            operations.append([IP_BIN, "tuntap", "add", "dev", tap, "mode", "tap", "user", _tap_owner()])
         if master is not None:
             validate = validate_host_bridge_name if host_bridge else validate_bridge_name
             operations.append([IP_BIN, "link", "set", tap, "master", validate(master)])
@@ -3377,7 +3391,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("bridge-del", help="ip link del <name>")
     p.add_argument("name")
 
-    p = sub.add_parser("tap-add", help="ip tuntap add dev <name> mode tap")
+    p = sub.add_parser("tap-add", help="ip tuntap add dev <name> mode tap user <invoker uid>")
     p.add_argument("name")
 
     p = sub.add_parser("tap-del", help="ip link del <name>")

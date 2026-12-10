@@ -41,6 +41,12 @@ Long-running processes:
 
 No `nova-ve-frontend.service` exists in this lane because the frontend is served as static assets by Caddy.
 
+### TAP ownership
+
+The backend runs as the service account and starts QEMU, IOL and Dynamips as that account. Those hypervisors attach to their TAPs themselves, and the kernel lets a process attach to a persistent TAP only as the owner of the TAP or with `CAP_NET_ADMIN`. `tap-add` and the create step of `reconcile-taps` therefore create every TAP with `user <SUDO_UID>`, the account that invoked the helper through `sudo`, and fail with `tap_owner_unavailable` when `SUDO_UID` is missing or `0`.
+
+A TAP created by a release before this one stays owned by root. Stop every node before upgrading: a stopped node's TAPs are gone, and a start reuses a TAP that is still present.
+
 ## Ports And Route Ownership
 
 - Public HTTP port: `80`
