@@ -3613,6 +3613,14 @@ class NodeRuntimeService:
             and not (mgmt is not None and index == mgmt["index"])
         }
 
+        try:
+            preview_forwards = self._plan_qemu_port_forwards(
+                node=node, attachments=attachments, mgmt=mgmt, lab_data=lab_data, allocate_ports=False
+            )
+        except NodeRuntimeError:
+            # A management address is only known once the node starts.
+            preview_forwards = []
+
         cmd = self._build_qemu_base_cmd(
             node=node,
             extras=extras,
@@ -3626,6 +3634,7 @@ class NodeRuntimeService:
             mgmt=mgmt,
             second_console_mode=node.get("second_console") or None,
             second_console_port=5901 if node.get("second_console") else None,
+            port_forwards=preview_forwards,
         )
 
         extra_args = _extra_str(extras, "qemu_options")
@@ -3821,6 +3830,8 @@ class NodeRuntimeService:
         behind a host bridge, or ``oob_netns`` from the host end of the
         node's own management segment. Rules without an interface default
         to the management NIC, or to the first interface without one.
+        Without port allocation a forward keeps its requested host port, or
+        its target port as a placeholder.
         """
         rules = effective_rules if effective_rules is not None else self._resolve_effective_port_forwards(node)
         attachment_by_index = {int(attachment["interface_index"]): attachment for attachment in attachments}
@@ -3934,6 +3945,9 @@ class NodeRuntimeService:
             planned.append(entry)
         if allocate_ports:
             self._allocate_forward_ports(planned)
+        else:
+            for entry in planned:
+                entry["host_port"] = entry["requested_host_port"] or entry["target_port"]
         for entry in planned:
             del entry["requested_host_port"]
             del entry["console_mode"]
