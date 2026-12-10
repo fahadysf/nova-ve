@@ -930,8 +930,13 @@ async def test_sharing_api(client, labs_dir):
 
 
 @pytest.mark.asyncio
-async def test_new_endpoints_respect_user_scope(client, labs_dir):
+async def test_new_endpoints_respect_user_scope(client, labs_dir, monkeypatch):
     _lab(labs_dir, "bob/lab.json", "lab-bob")
+
+    async def registration(_service, filename):
+        return SimpleNamespace(owner="bob", id="lab-bob") if filename == "bob/lab.json" else None
+
+    monkeypatch.setattr("app.services.lab_service.LabService.get_lab_by_filename", registration)
     await NetworkService().create_network("bob/lab.json", {"name": "core"})
     client.user.role = "user"
     client.user.folder = "/alice"

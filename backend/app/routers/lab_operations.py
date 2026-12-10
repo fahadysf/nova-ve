@@ -296,10 +296,6 @@ def _nodes(data: dict) -> dict[int, dict]:
     return nodes
 
 
-def _display_path(user: UserRead, lab_path: str) -> str:
-    return "/" + labs._scoped_lab_path(user, lab_path, treat_as_absolute=True).strip("/")
-
-
 async def _await_states(runtime: NodeRuntimeService, lab_id: str, targets: list[_Target],
                         desired: ObservedState, timeout: float) -> None:
     """Wait, under one deadline, for targets to observe ``desired``.
@@ -456,12 +452,17 @@ async def run_lifecycle(
     if operation not in _OPERABLE:
         raise ValueError(f"{operation!r} is not available without an approval")
     try:
-        data = _read_lab_data(labs._scoped_lab_path(user, lab_path, treat_as_absolute=True))
+        lab_path, authorized_lab_id = await lifecycle_operations.authorize_target(user, lab_path, db)
+        data = _read_lab_data(lab_path)
+    except lifecycle_operations.OperationError as exc:
+        return _refused(exc)
     except LegacyLabSchemaError as exc:
         return JSONResponse(status_code=422, content=_legacy_schema_response(exc))
     except FileNotFoundError:
         return _failure(404, _LAB_MISSING)
-    except PermissionError:
+    except (PermissionError, labs.LabAccessDenied):
+        return _failure(403, "Access denied.")
+    if not lab_identity_matches(data, authorized_lab_id):
         return _failure(403, "Access denied.")
     if not lab_identity_matches(data, expected_lab_id):
         return _failure(412, LAB_IDENTITY_MESSAGE, reason=LAB_IDENTITY_REASON)
@@ -489,13 +490,13 @@ async def run_lifecycle(
         authorize = partial(
             lifecycle_operations.service.authority,
             lifecycle_operations.RunnerCredential("token", token_id=token_id), user.username, operation,
-            lifecycle_operations.canonical_lab_path(user, lab_path),
+            lab_path, expected_lab_id=lab_id,
         )
     await _run_targets(f"{operation}_node", lab_path, selected, targets, runtime, lab_id,
                        _DESIRED_STATE[operation], user, db, authorize=authorize)
     if timeout > 0:
         await _await_states(runtime, lab_id, list(targets.values()), _DESIRED_STATE[operation], timeout)
-    response, _ = _aggregate(operation, scope, _display_path(user, lab_path), _lab_revision(data), selected, targets)
+    response, _ = _aggregate(operation, scope, "/" + lab_path, _lab_revision(data), selected, targets)
     return response
 
 

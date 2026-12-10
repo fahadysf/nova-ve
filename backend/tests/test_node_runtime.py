@@ -18,6 +18,7 @@ import psutil
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from app.routers import labs
 from app.services import node_runtime_service as node_runtime_module
@@ -4986,18 +4987,23 @@ async def test_external_console_endpoint_scopes_access_and_missing_lab(
     _live_runtime(monkeypatch)
     _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="telnet", console_port=47501)
 
-    outsider = SimpleNamespace(username="trainee", role="user", html5=True, folder="/trainee")
-    response = await labs.node_external_console(
-        "sample.json", 1, current_user=outsider
-    )
-    assert response["code"] == 403
+    async def find_lab(_service, path):
+        return SimpleNamespace(owner="owner", id="lab-123") if path == "sample.json" else None
 
-    response = await labs.node_external_console(
-        "missing.json",
-        1,
-        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
-    )
-    assert response["code"] == 404
+    monkeypatch.setattr(LabService, "get_lab_by_filename", find_lab)
+    application = FastAPI()
+    application.include_router(labs.router)
+    application.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
+    application.dependency_overrides[labs.get_db] = lambda: None
+    account = SimpleNamespace(username="trainee", role="user", html5=True, folder="/")
+    application.dependency_overrides[labs.get_current_user] = lambda: account
+    transport = ASGITransport(app=application)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/labs/sample.json/nodes/1/external-console")
+        assert response.status_code == 403
+        account.role = "admin"
+        response = await client.get("/api/labs/missing.json/nodes/1/external-console")
+        assert response.json()["code"] == 404
 
 
 def test_guacamole_telnet_font_params_follow_settings(monkeypatch):

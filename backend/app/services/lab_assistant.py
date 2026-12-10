@@ -55,7 +55,7 @@ import secrets
 import itertools
 import time
 from collections import deque
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -78,7 +78,7 @@ from app.services.cluster.protocol import ClusterError
 from app.services.cluster.service import cluster_service
 from app.services import host_net
 from app.services.host_net import HostNetError, HostNetInstanceIdMissing
-from app.services.lab_service import LabService, _normalize_relative_lab_path
+from app.services.lab_service import LabService, _normalize_relative_lab_path, bind_authorized_lab
 
 logger = logging.getLogger(__name__)
 
@@ -1563,23 +1563,38 @@ class LabAssistantService:
 
     # -- access to labs ------------------------------------------------------
 
-    def _scoped_target(self, user: UserRead, lab: str | None, credential: Any) -> str | None:
-        """Canonical path of the lab the user selected, or None for no lab."""
-        from app.routers.labs import _scoped_lab_path
+    @asynccontextmanager
+    async def _scoped_target(self, user: UserRead, lab: str | None, credential: Any):
+        """Authorize the canonical target and bind the snapshot used by its caller."""
+        from app.routers.labs import LabAccessDenied, _authorize_lab, _shared_lab_identity
 
-        if lab is None or not str(lab).strip():
-            return None
+        if lab is None or not lab.strip():
+            yield None
+            return
         try:
-            scoped = _normalize_relative_lab_path(_scoped_lab_path(user, lab, treat_as_absolute=True))
-        except PermissionError:
-            raise AssistantRefusal(403, "access_denied", "Access denied.") from None
+            scoped = _normalize_relative_lab_path(lab)
         except ValueError:
             raise AssistantRefusal(422, "invalid_request", "Invalid lab path.") from None
         if credential is not None and not credential.permits_lab(scoped):
             raise AssistantRefusal(403, "access_denied", "Access denied.")
-        if not LabService.file_exists(scoped):
-            raise AssistantRefusal(404, "lab_not_found", "Lab does not exist.")
-        return scoped
+        try:
+            async with self._db() as db:
+                scoped, lab_id = await _authorize_lab(user, scoped, db)
+            if not LabService.file_exists(scoped):
+                raise AssistantRefusal(404, "lab_not_found", "Lab does not exist.")
+            binding = nullcontext()
+            if user.role != "admin":
+                if scoped.startswith("Shared/"):
+                    lab_id = await asyncio.to_thread(_shared_lab_identity, scoped)
+                binding = bind_authorized_lab(scoped, lab_id)
+            with binding:
+                yield scoped
+        except LabAccessDenied:
+            raise AssistantRefusal(403, "access_denied", "Access denied.") from None
+
+    async def _read_scoped_lab(self, user: UserRead, lab: str, credential: Any) -> tuple[str, dict]:
+        async with self._scoped_target(user, lab, credential) as scoped:
+            return scoped, await asyncio.to_thread(self._read_lab, scoped)
 
     @staticmethod
     def _read_lab(scoped: str) -> dict:
@@ -1667,14 +1682,14 @@ class LabAssistantService:
         conversation.updated_at = _now()
         return conversation
 
-    def conversation(self, user: UserRead, conversation_id: str) -> dict:
+    async def conversation(self, user: UserRead, conversation_id: str) -> dict:
         self._require_enabled()
         self._purge()
         conversation = self._conversation(conversation_id, user.username, None)
         data = None
         if conversation.lab is not None:
             try:
-                data = self._read_lab(conversation.lab)
+                _, data = await self._read_scoped_lab(user, conversation.lab, None)
             except AssistantRefusal:
                 data = None
         plan = self._plans.get(conversation.plan_id) if conversation.plan_id else None
@@ -1738,8 +1753,8 @@ class LabAssistantService:
             blocked = "busy"
         target = None
         if lab is not None and str(lab).strip():
-            scoped = self._scoped_target(user, lab, credential)
-            target = self._target_view(scoped, await asyncio.to_thread(self._read_lab, scoped))
+            scoped, data = await self._read_scoped_lab(user, lab, credential)
+            target = self._target_view(scoped, data)
         rejected = provider is not None and self._tools_active() and self._tools_known_unsupported(provider)
         return {
             "enabled": True,
@@ -1786,15 +1801,15 @@ class LabAssistantService:
             raise AssistantRefusal(422, "invalid_request", "Type a request first.")
         if len(text) > model.MAX_REQUEST_CHARS:
             raise AssistantRefusal(422, "invalid_request", f"Keep the request under {model.MAX_REQUEST_CHARS} characters.")
-        target = self._scoped_target(user, lab, credential)
-        context_note, hint_args = await self._context_note(user, target, context) if context else (None, None)
         self._purge()
+        existing = self._conversations.get(conversation_id) if conversation_id else None
+        # A follow-up without a lab still needs access to the conversation's lab.
+        if (lab is None or not lab.strip()) and existing is not None and existing.user == user.username:
+            lab = existing.lab
+        async with self._scoped_target(user, lab, credential) as target:
+            context_note, hint_args = await self._context_note(user, target, context) if context else (None, None)
         # Autonomous mode (#563) runs only under the user's own live grant for this conversation and its lab.
         grant = self._turn_grant(user, conversation_id, target) if mode == agent.MODE_AUTONOMOUS else None
-        existing = self._conversations.get(conversation_id) if conversation_id else None
-        # A conversation stays about the lab it started with.
-        if existing is not None and existing.user == user.username and target is None:
-            target = existing.lab
         conversation = (
             self._conversation(conversation_id, user.username, target) if conversation_id
             else self._new_conversation(user.username, target, mode)
@@ -2206,7 +2221,7 @@ class LabAssistantService:
         lab_context = None
         lab_data: dict = {}
         if conversation.lab is not None:
-            lab_data = await asyncio.to_thread(self._read_lab, conversation.lab)
+            _, lab_data = await self._read_scoped_lab(turn.principal, conversation.lab, turn.credential)
             lab_context = model.bounded_lab_context(lab_data)
         try:
             snapshot = await self._catalog()
@@ -2476,8 +2491,7 @@ class LabAssistantService:
         except ValidationError as exc:
             raise DesignRejected(_validation_message(exc, "moves", "moves"), _validation_errors(exc, "moves")) from None
         # Access is rechecked here, with the principal and credential of the turn.
-        scoped = self._scoped_target(turn.principal, conversation.lab, turn.credential)
-        data = await asyncio.to_thread(self._read_lab, scoped)
+        scoped, data = await self._read_scoped_lab(turn.principal, conversation.lab, turn.credential)
         lab_id, revision, positions, preview = _layout_preview(parsed, data, scoped)
         self._supersede(conversation)
         now = _now()
@@ -2510,8 +2524,7 @@ class LabAssistantService:
             raise DesignRejected(_validation_message(exc, "edits", "edits"), _validation_errors(exc, "edits")) from None
         changes = parsed.model_dump(by_alias=True, exclude_unset=True)
         # Access is rechecked here, with the principal and credential of the turn.
-        scoped = self._scoped_target(turn.principal, conversation.lab, turn.credential)
-        data = await asyncio.to_thread(self._read_lab, scoped)
+        scoped, data = await self._read_scoped_lab(turn.principal, conversation.lab, turn.credential)
         stored, preview = await self._draft_edit(turn.principal, scoped, changes, data)
         self._supersede(conversation)
         now = _now()
@@ -2742,9 +2755,9 @@ class LabAssistantService:
                 409, "too_many_plans",
                 f"{MAX_OPEN_PLANS} plans already wait for the user. Ask them to apply or discard some first.",
             )
-        scoped = self._scoped_target(turn.principal, conversation.lab, turn.credential)
-        data = await asyncio.to_thread(self._read_lab, scoped)
-        draft = await self._review_draft(turn.principal, scoped, data, tool, args)
+        async with self._scoped_target(turn.principal, conversation.lab, turn.credential) as scoped:
+            data = await asyncio.to_thread(self._read_lab, scoped)
+            draft = await self._review_draft(turn.principal, scoped, data, tool, args)
         now = _now()
         plan = Plan(
             id=secrets.token_hex(16),
@@ -3221,8 +3234,7 @@ class LabAssistantService:
         if plan.recovery:
             return
         try:
-            scoped = self._scoped_target(user, plan.target, credential)
-            data = await asyncio.to_thread(self._read_lab, scoped)
+            scoped, data = await self._read_scoped_lab(user, plan.target, credential)
         except AssistantRefusal as exc:
             if plan.status == PLAN_PROPOSED:
                 plan.stale, plan.errors = True, [{"message": f"{exc.message} Ask again for a fresh plan."}]
@@ -3238,24 +3250,20 @@ class LabAssistantService:
         lab replaced at the same path never re-binds.
         """
         try:
-            scoped = self._scoped_target(user, plan.target, credential)
-            data = await asyncio.to_thread(self._read_lab, scoped)
-        except AssistantRefusal as exc:
-            plan.stale, plan.errors = True, [{"message": f"{exc.message} Ask again for a fresh plan."}]
-            return
-        if str(data.get("id") or "") != plan.lab_id:
-            plan.stale, plan.errors = True, [{
-                "message": "The lab at this path was replaced since this plan was reviewed. Ask again for a fresh plan."
-            }]
-            return
-        try:
-            if plan.kind == KIND_CONSOLE_RESTORE and (plan.binding or {}).get("fault_id"):
-                draft = await self._refresh_fault_restore(user, scoped, data, str(plan.binding["fault_id"]))
-            elif plan.kind == KIND_CONSOLE_RESTORE:
-                draft = await self._restore_draft(user, scoped, data, (plan.binding or {}).get("grant_id"),
-                                                  int(plan.design["node_id"]))
-            else:
-                draft = await self._review_draft(user, scoped, data, str(plan.tool), plan.args or {})
+            async with self._scoped_target(user, plan.target, credential) as scoped:
+                data = await asyncio.to_thread(self._read_lab, scoped)
+                if str(data.get("id") or "") != plan.lab_id:
+                    plan.stale, plan.errors = True, [{
+                        "message": "The lab at this path was replaced since this plan was reviewed. Ask again for a fresh plan."
+                    }]
+                    return
+                if plan.kind == KIND_CONSOLE_RESTORE and (plan.binding or {}).get("fault_id"):
+                    draft = await self._refresh_fault_restore(user, scoped, data, str(plan.binding["fault_id"]))
+                elif plan.kind == KIND_CONSOLE_RESTORE:
+                    draft = await self._restore_draft(user, scoped, data, (plan.binding or {}).get("grant_id"),
+                                                      int(plan.design["node_id"]))
+                else:
+                    draft = await self._review_draft(user, scoped, data, str(plan.tool), plan.args or {})
         except (DesignRejected, AssistantRefusal) as exc:
             errors = exc.errors if isinstance(exc, DesignRejected) else [{"message": exc.message}]
             plan.stale, plan.errors = True, errors
@@ -3293,28 +3301,27 @@ class LabAssistantService:
 
     async def _run_review(self, user: UserRead, plan: Plan, request: Any) -> tuple[int, dict]:
         try:
-            try:
-                scoped = self._scoped_target(user, plan.target, _credential_of(request))
+            async with self._scoped_target(user, plan.target, _credential_of(request)) as scoped:
                 data = await asyncio.to_thread(self._read_lab, scoped)
-            except AssistantRefusal as exc:
-                await self._store_failure(
-                    user, plan, exc.status, f"{exc.message} The plan was not applied.", reason=exc.reason,
-                )
-                return self._stored(plan, exc.status, replayed=False)
-            problem = _binding_problem(plan, data)
-            if problem is not None:
-                plan.status = PLAN_PROPOSED
-                return await self._stale_failure(user, plan, f"{problem} Check it again before applying.")
-            if plan.kind == KIND_CONSOLE_CONFIG:
-                return await self._apply_console_config(user, plan, scoped, data)
-            if plan.kind == KIND_CONSOLE_RESTORE:
-                return await self._apply_console_restore(user, plan, scoped, data)
-            async with self._db() as db:
-                if plan.kind == KIND_LIFECYCLE:
-                    return await self._apply_lifecycle(user, plan, scoped, db)
-                if plan.kind == KIND_LINK:
-                    return await self._apply_link(user, plan, scoped)
-                return await self._apply_node_remove(user, plan, scoped, db)
+                problem = _binding_problem(plan, data)
+                if problem is not None:
+                    plan.status = PLAN_PROPOSED
+                    return await self._stale_failure(user, plan, f"{problem} Check it again before applying.")
+                if plan.kind == KIND_CONSOLE_CONFIG:
+                    return await self._apply_console_config(user, plan, scoped, data)
+                if plan.kind == KIND_CONSOLE_RESTORE:
+                    return await self._apply_console_restore(user, plan, scoped, data)
+                async with self._db() as db:
+                    if plan.kind == KIND_LIFECYCLE:
+                        return await self._apply_lifecycle(user, plan, scoped, db)
+                    if plan.kind == KIND_LINK:
+                        return await self._apply_link(user, plan, scoped)
+                    return await self._apply_node_remove(user, plan, scoped, db)
+        except AssistantRefusal as exc:
+            await self._store_failure(
+                user, plan, exc.status, f"{exc.message} The plan was not applied.", reason=exc.reason,
+            )
+            return self._stored(plan, exc.status, replayed=False)
         except asyncio.CancelledError:
             await self._store_failure(
                 user, plan, 503, "The apply was interrupted; its outcome is unknown. Check the lab before asking again.",
@@ -3987,13 +3994,12 @@ class LabAssistantService:
         if agent.MODE_REVIEW not in agent.allowed_modes(self._settings(), user):
             raise AssistantRefusal(403, "mode_not_allowed", "Restoring a node needs the review mode.")
         grant = self._user_grant(user, grant_id)
-        scoped = self._scoped_target(user, grant.lab_path, None)
+        scoped, data = await self._read_scoped_lab(user, grant.lab_path, None)
         if self._open_plans(grant.conversation_id) >= MAX_OPEN_PLANS:
             raise AssistantRefusal(
                 409, "too_many_plans", f"{MAX_OPEN_PLANS} plans already wait in that conversation. Apply or discard "
                                        "some first.",
             )
-        data = await asyncio.to_thread(self._read_lab, scoped)
         draft = await self._restore_draft(user, scoped, data, grant.id, node_id)
         now = _now()
         plan = Plan(
@@ -4595,8 +4601,7 @@ class LabAssistantService:
         stale with the reason.
         """
         try:
-            scoped = self._scoped_target(user, plan.target, credential)
-            data = await asyncio.to_thread(self._read_lab, scoped)
+            scoped, data = await self._read_scoped_lab(user, plan.target, credential)
         except AssistantRefusal as exc:
             plan.stale, plan.errors = True, [{"message": f"{exc.message} Ask again for a fresh plan."}]
             return
@@ -4635,8 +4640,7 @@ class LabAssistantService:
             return
         refusal = data = scoped = None
         try:
-            scoped = self._scoped_target(user, plan.target, credential)
-            data = await asyncio.to_thread(self._read_lab, scoped)
+            scoped, data = await self._read_scoped_lab(user, plan.target, credential)
         except AssistantRefusal as exc:
             refusal = exc
         # An apply may have run during the read; what it left is not overwritten.
@@ -4766,7 +4770,7 @@ class LabAssistantService:
         if plan.review and not plan.recovery:
             # Settings edits are bound to the reviewed nodes, too: a node replaced under its id is another node.
             try:
-                data = await asyncio.to_thread(self._read_lab, self._scoped_target(user, plan.target, _credential_of(request)))
+                scoped, data = await self._read_scoped_lab(user, plan.target, _credential_of(request))
             except AssistantRefusal:
                 data = None
             problem = _binding_problem(plan, data) if data is not None else None
@@ -4789,8 +4793,7 @@ class LabAssistantService:
         from app.services import lab_tasks
 
         try:
-            scoped = self._scoped_target(user, plan.target, _credential_of(request))
-            data = await asyncio.to_thread(self._read_lab, scoped)
+            scoped, data = await self._read_scoped_lab(user, plan.target, _credential_of(request))
         except AssistantRefusal as exc:
             await self._store_failure(user, plan, exc.status, f"{exc.message} The plan was not applied.", reason=exc.reason)
             return self._stored(plan, exc.status, replayed=False)
@@ -4906,8 +4909,7 @@ class LabAssistantService:
         from app.routers import labs
 
         try:
-            scoped = self._scoped_target(user, plan.target, _credential_of(request))
-            data = await asyncio.to_thread(self._read_lab, scoped)
+            scoped, data = await self._read_scoped_lab(user, plan.target, _credential_of(request))
         except AssistantRefusal as exc:
             await self._store_failure(user, plan, exc.status, f"{exc.message} The plan was not applied.", reason=exc.reason)
             return self._stored(plan, exc.status, replayed=False)
@@ -4985,8 +4987,7 @@ class LabAssistantService:
 
         recovering = plan.recovery
         try:
-            scoped = self._scoped_target(user, plan.target, _credential_of(request))
-            data = await asyncio.to_thread(self._read_lab, scoped)
+            scoped, data = await self._read_scoped_lab(user, plan.target, _credential_of(request))
         except AssistantRefusal as exc:
             if recovering:
                 raise
@@ -5551,14 +5552,13 @@ class LabAssistantService:
             ):
                 if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                     raise AssistantRefusal(422, "invalid_request", f"{what} must be between {low} and {high}.")
-            scoped = self._scoped_target(user, lab, None)
-            if scoped is None:
+            if lab is None or not lab.strip():
                 raise AssistantRefusal(422, "invalid_request", "Open a lab first.")
+            scoped, data = await self._read_scoped_lab(user, lab, None)
             self._purge()
             conversation = self._conversation(conversation_id, user.username, scoped) if conversation_id else None
             if self._live_grant(user.username) is not None:
                 raise AssistantRefusal(409, "grant_active", "Stop the current Autonomous session first.")
-            data = await asyncio.to_thread(self._read_lab, scoped)
             lab_id = str(data.get("id") or "")
             if not lab_id:
                 raise AssistantRefusal(422, "invalid_request", "This lab has no identity, so it cannot be bound.")
@@ -5681,7 +5681,7 @@ class LabAssistantService:
         data = None
         if plan.kind != KIND_BUILD:
             try:
-                data = await asyncio.to_thread(self._read_lab, plan.target)
+                scoped, data = await self._read_scoped_lab(turn.principal, plan.target, turn.credential)
             except AssistantRefusal:
                 data = None
         # 1. Eligible: the plan's kind, and nothing that leaves the lab.
@@ -5716,7 +5716,9 @@ class LabAssistantService:
         ):
             return "lab_changed", None
         try:
-            self._scoped_target(fresh, grant.lab_path, None)
+            _scoped, current = await self._read_scoped_lab(fresh, grant.lab_path, None)
+            if str(current.get("id") or "") != grant.lab_id:
+                return "lab_changed", None
         except AssistantRefusal:
             return "lab_changed", None
         # 8. Console configuration needs console access now.
@@ -5949,7 +5951,7 @@ class LabAssistantService:
         if others >= autonomy.MAX_SNAPSHOT_NODES:
             return failed("snapshot_limit")
         try:
-            data = await asyncio.to_thread(self._read_lab, grant.lab_path)
+            scoped, data = await self._read_scoped_lab(fresh, grant.lab_path, None)
         except AssistantRefusal:
             return failed("lab_unreadable")
         node = (data.get("nodes") or {}).get(str(node_id))
@@ -6039,8 +6041,7 @@ class LabAssistantService:
 
         snapshots = [grant.snapshots[node_id] for node_id in node_ids if node_id in grant.snapshots]
         try:
-            scoped = self._scoped_target(user, grant.lab_path, None)
-            data = await asyncio.to_thread(self._read_lab, scoped)
+            scoped, data = await self._read_scoped_lab(user, grant.lab_path, None)
             lab_file = _recording_lab_file(scoped)
         except (AssistantRefusal, PermissionError):
             for snapshot in snapshots:

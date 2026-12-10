@@ -17,11 +17,13 @@ from sqlalchemy.orm import Session
 from app.core.security import create_access_token
 from app.database import get_db
 from app.models.api_token import ApiToken
+from app.models.lab import LabMeta
 from app.models.lifecycle_operation import LifecycleOperationRecord as Record
 from app.models.user import User
 from app.routers import lab_operations, labs
+from app.schemas.lab_operations import OperationRequest
 from app.services import api_tokens, lifecycle_operations
-from tests.test_lab_operations_api import BASE, LAB, STARTED, _node, _write_lab, env  # noqa: F401 - fixture
+from tests.test_lab_operations_api import BASE, LAB, LAB_UUID, STARTED, _node, _write_lab, env  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.asyncio
 
@@ -57,7 +59,7 @@ class _Database:
     def __init__(self, path) -> None:
         self.engine = create_engine(f"sqlite:///{path}")
         self.fail_commits = False
-        for model in (User, ApiToken, Record):
+        for model in (User, ApiToken, LabMeta, Record):
             model.__table__.create(self.engine)
 
     @asynccontextmanager
@@ -88,6 +90,7 @@ def database(tmp_path):
                 username=name, email=f"{name}@example.test", name=name, role=role, folder=folder,
                 session_token=f"{SESSION}-{name}", session_expires=int(time.time()) + 3600,
             ))
+        seed.add(LabMeta(id=uuid.UUID(LAB_UUID), owner="bob", filename=LAB, path=f"/{LAB}", name="Exercise"))
         seed.commit()
     yield database
     database.engine.dispose()
@@ -181,7 +184,7 @@ def _statuses(operation) -> list[str]:
 
 
 async def test_operation_runs_in_background_and_is_read_back(client, env, database, audit_events):
-    env.registry.running.add(("ops-lab", 1))
+    env.registry.running.add((LAB_UUID, 1))
     env.failures[3] = "CPU quota exceeded for the lab owner."
 
     response = await _submit(client)
@@ -192,7 +195,7 @@ async def test_operation_runs_in_background_and_is_read_back(client, env, databa
     done = await _finished(client, accepted["data"]["id"])
     assert done["state"] == "partial"
     assert (done["lab"], done["lab_id"], done["revision"], done["scope"], done["actor"]) == (
-        f"/{LAB}", "ops-lab", 7, "all", "alice")
+        f"/{LAB}", LAB_UUID, 7, "all", "alice")
     assert _statuses(done) == ["unchanged", "applied", "failed"]
     assert done["targets"][2]["code"] == "quota_exceeded"
     assert done["targets"][1]["state"] == "running"
@@ -309,6 +312,44 @@ async def test_read_only_token_cannot_submit(client, database, env):
     assert response.status_code == 403 and env.calls == []
 
 
+async def test_direct_submission_rejects_lab_replaced_during_admission(
+    service, database, env, monkeypatch,
+):
+    real_authorize = lifecycle_operations.authorize_target
+    authorized = asyncio.Event()
+
+    async def observe_authorization(*args):
+        target = await real_authorize(*args)
+        authorized.set()
+        return target
+
+    monkeypatch.setattr(lifecycle_operations, "authorize_target", observe_authorization)
+    user = SimpleNamespace(username="bob", role="user")
+    credential = lifecycle_operations.RunnerCredential("login", expires_at=int(time.time()) + 3600)
+    async with database.session() as db:
+        async with service._admission:
+            submission = asyncio.create_task(service.submit(
+                db, user, credential, LAB, OperationRequest(operation="start", node_ids=[1]), "replaced",
+            ))
+            await asyncio.wait_for(authorized.wait(), timeout=2)
+            _write_lab(env.settings.LABS_DIR, LAB, str(uuid.uuid4()), {1: _node(1)})
+        with pytest.raises(lifecycle_operations.OperationError) as refused:
+            await submission
+
+    assert refused.value.code == 403 and refused.value.reason == "access_denied"
+    assert database.rows() == [] and env.calls == []
+
+
+async def test_account_can_start_owned_lab_outside_its_configured_folder(client, database):
+    database.write(update(User).where(User.username == "bob").values(folder="/elsewhere"))
+
+    response = await _submit(client, headers=_cookies("bob"), node_ids=[1])
+
+    assert response.status_code == 202, response.text
+    done = await _finished(client, response.json()["data"]["id"], _cookies("bob"))
+    assert done["state"] == "succeeded"
+
+
 async def test_login_bearer_runs_under_the_account(client):
     bearer = {"Authorization": f"Bearer {create_access_token({'sub': 'bob'})}", "Cookie": ""}
 
@@ -360,7 +401,7 @@ async def test_cancel_during_the_last_node_reports_what_happened(client, gate):
      "authorization_lost"),
     (lambda token: update(ApiToken).where(ApiToken.id == token.id).values(lab_prefix="team/other.json"),
      "authorization_lost"),
-    (lambda token: update(User).where(User.username == "bob").values(folder="/elsewhere"),
+    (lambda token: update(LabMeta).where(LabMeta.filename == LAB).values(owner="eve"),
      "authorization_lost"),
     (lambda token: update(User).where(User.username == "bob").values(expiration=1), "credential_revoked"),
 ])
@@ -408,7 +449,7 @@ async def test_changed_and_removed_nodes_are_not_started(client, env, gate):
     gate.hold(1)
     made = (await _submit(client)).json()["data"]
     await gate.entered[1].wait()
-    _write_lab(env.settings.LABS_DIR, LAB, "ops-lab", {1: _node(1), 3: _node(3, "Replacement")})
+    _write_lab(env.settings.LABS_DIR, LAB, LAB_UUID, {1: _node(1), 3: _node(3, "Replacement")})
     gate.release[1].set()
 
     done = await _finished(client, made["id"])

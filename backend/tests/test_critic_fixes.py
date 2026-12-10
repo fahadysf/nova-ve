@@ -459,16 +459,15 @@ async def test_folder_listing_and_lab_creation_are_scoped_to_user_root(patched_s
     _write_lab(patched_settings.LABS_DIR / "Users" / "bob" / "lab-b.json", "{}")
 
     current_user = SimpleNamespace(username="alice", role="user", folder="/Users/alice")
-    db = FakeDB(execute_results=[FakeResult(scalars=[])])
+    own_lab = SimpleNamespace(filename="Users/alice/root/lab-a.json", owner="alice")
+    db = FakeDB(execute_results=[FakeResult(scalars=[own_lab]), FakeResult(scalars=[])])
 
     root_listing = await folders.list_root(current_user=current_user, db=db)
     assert root_listing["code"] == 200
-    # #285: a scoped user's root listing is confined to their own subtree,
-    # plus the shared space visible to every authenticated user.
-    assert all(
-        item["path"].startswith("/Users/alice") or item["path"] == "/Shared"
-        for item in root_listing["data"]["folders"]
-    )
+    # The listing retains the parent folders needed to reach an owned lab.
+    assert {item["path"] for item in root_listing["data"]["folders"]} == {
+        "/Users", "/Users/alice", "/Users/alice/root", "/Shared",
+    }
     assert all(item["path"].startswith("/Users/alice") for item in root_listing["data"]["labs"])
     assert "/Users/alice/root/lab-a.json" in {item["path"] for item in root_listing["data"]["labs"]}
 

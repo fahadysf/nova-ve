@@ -993,7 +993,7 @@ async def test_queued_lab_move_does_not_recreate_a_renamed_destination(settings,
         return []
 
     async def get_lab(_service, filename):
-        return SimpleNamespace(filename=filename, path=f"/{filename}", name="Moving")
+        return SimpleNamespace(filename=filename, path=f"/{filename}", name="Moving", owner=ADMIN.username)
 
     monkeypatch.setattr(LabService, "list_labs", list_labs)
     monkeypatch.setattr(LabService, "get_lab_by_filename", get_lab)

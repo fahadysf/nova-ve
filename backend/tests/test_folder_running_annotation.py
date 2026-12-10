@@ -228,8 +228,8 @@ class _FakeLabService(LabService):
         return list(self.rows)
 
 
-def _row(filename: str, lab_id: str):
-    return SimpleNamespace(id=lab_id, filename=filename, path=f"/{filename}", owner="admin")
+def _row(filename: str, lab_id: str, owner: str = "admin"):
+    return SimpleNamespace(id=lab_id, filename=filename, path=f"/{filename}", owner=owner)
 
 
 @pytest.mark.asyncio
@@ -279,6 +279,7 @@ def listing(labs, monkeypatch):
         _row("tracked.json", "id-tracked"),
         _row("idle.json", "id-idle"),
         _row("Shared/team.json", "id-team"),
+        _row("alice/own.json", "id-own", owner="alice"),
     ]
     monkeypatch.setattr("app.routers.folders.LabService", _FakeLabService)
     _registry_reports(
@@ -336,12 +337,11 @@ async def test_root_listing_carries_resources_totals(listing, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_scoped_user_sees_running_counts_for_shared_labs_too(listing, monkeypatch):
-    """/api/manage/labs scopes to the user's own root only; the folder
-    listing annotates exactly what it lists, Shared included (#285)."""
+    """The explorer annotates the caller's own labs and the Shared space."""
     app.dependency_overrides[get_current_user] = _scoped_user
 
     own = await _get("/api/folders/")
     shared = await _get("/api/folders/Shared")
 
-    assert _running_by_path(own) == {"/alice/own.json": 2}
+    assert _running_by_path(own) == {"/alice/own.json": 2, "/Shared/team.json": 9}
     assert _running_by_path(shared) == {"/Shared/team.json": 9}

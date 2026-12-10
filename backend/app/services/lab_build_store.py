@@ -97,12 +97,15 @@ async def persist_lab_build(
     db: AsyncSession, *, owner: str, filename: str, request_digest: str,
     idempotency_key: str | None, assemble: Callable[[], tuple[dict, dict]],
     preflight: Callable[[dict], Awaitable[None]] | None = None,
+    authorize_source: Callable[[], Awaitable[None]] | None = None,
+    source_filename: str | None = None,
 ) -> tuple[dict, bool]:
     """Return (original result, replayed). The caller supplies a scoped canonical path.
 
     ``preflight`` checks the assembled lab with other hosts. It runs after the
     replay and existence checks, so a retry never repeats it, and before
-    anything is committed.
+    anything is committed. A clone authorizes its source under the namespace
+    lock before reading it, after checking for a bound replay.
     """
     key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
 
@@ -128,6 +131,8 @@ async def persist_lab_build(
         if existing is not None or _lab_file_path(filename).exists():
             raise FileExistsError("A lab already exists at this path.")
 
+        if authorize_source is not None:
+            await authorize_source()
         data, fields = await asyncio.to_thread(assemble)
         if preflight is not None:
             await preflight(data)
@@ -169,7 +174,8 @@ async def persist_lab_build(
         _recompute_mac_registry(filename, data)
         return response, False
 
-    async with lab_membership_lock(filename, ipam=True):
+    source_paths = (source_filename,) if source_filename is not None else ()
+    async with lab_membership_lock(filename, *source_paths, ipam=True):
         value, cancelled = await wait_for_mutation(asyncio.create_task(store()))
         if cancelled:
             raise asyncio.CancelledError

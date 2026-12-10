@@ -47,6 +47,7 @@ from app.dependencies import (
 )
 from app.main import app
 from app.models.api_token import ApiToken
+from app.models.lab import LabMeta
 from app.models.user import User
 from app.schemas.user import UserRead
 from app.services import api_tokens
@@ -135,6 +136,9 @@ def labs(tmp_path, monkeypatch):
         path = tmp_path / folder
         path.mkdir(exist_ok=True)
         monkeypatch.setattr(settings, field, path)
+    def id_for_path(filename):
+        return uuid.uuid5(uuid.NAMESPACE_URL, filename)
+
     for relative, name in (
         ("top.json", "Top"),
         ("lanes/alpha/lab.json", "Alpha"),
@@ -142,14 +146,30 @@ def labs(tmp_path, monkeypatch):
         ("lanes/beta/lab.json", "Beta"),
         ("Shared/lab.json", "Shared"),
     ):
-        write_lab(settings.LABS_DIR, relative, name)
+        path = write_lab(settings.LABS_DIR, relative, name)
+        document = json.loads(path.read_text())
+        document["id"] = str(id_for_path(relative))
+        path.write_text(json.dumps(document))
     # A link inside one folder that leads to another folder's lab.
     (settings.LABS_DIR / "lanes/alpha/alias.json").symlink_to(settings.LABS_DIR / "lanes/beta/lab.json")
 
-    async def unregistered(self, filename):
+    owners = {
+        "top.json": ("Top", "alice"),
+        "lanes/alpha/lab.json": ("Alpha", "alice"),
+        "lanes/alpha/deep/lab.json": ("Deep", "alice"),
+        "lanes/beta/lab.json": ("Beta", "bob"),
+        "lanes/alpha/routers.json": ("Routers", "alice"),
+    }
+
+    async def registered(self, filename):
+        if filename in owners:
+            name, owner = owners[filename]
+            lab_id = uuid.UUID("33333333-3333-3333-3333-333333333333") if filename.endswith("/routers.json") else id_for_path(filename)
+            return LabMeta(id=lab_id, filename=filename,
+                           path="/" + filename, name=name, owner=owner)
         return None
 
-    monkeypatch.setattr(LabService, "get_lab_by_filename", unregistered)
+    monkeypatch.setattr(LabService, "get_lab_by_filename", registered)
     monkeypatch.setattr(NodeRuntimeService, "enrich_node", lambda self, lab_id, node_id, node: dict(node))
     return settings.LABS_DIR
 
@@ -246,7 +266,7 @@ class TestAuthority:
         response = await http.get(ALPHA, cookies=session_cookies("root"))
 
         assert response.status_code == 200, response.text
-        assert response.json()["data"]["owner"] == "root"
+        assert response.json()["data"]["owner"] == "alice"
 
     async def test_the_login_jwt_still_works_on_its_own(self, http, engine):
         seed(engine, user_row("alice"))
@@ -688,18 +708,13 @@ class TestLabPrefix:
         assert inside.status_code == 200
         assert auth_reason(outside) == "lab_prefix_restricted"
 
-    async def test_the_restriction_and_the_accounts_folders_both_apply(self, http, engine):
-        """A folder-scoped account's unrestricted token is still confined by
-        the folder, and a restricted one by both."""
-        seed(engine, with_session("scoped", "user", folder="lanes/alpha"))
-        unrestricted = await mint(engine, "scoped", name="unrestricted")
+    async def test_the_restriction_and_lab_ownership_both_apply(self, http, engine):
+        """Token prefix and ownership are independently required."""
+        seed(engine, with_session("alice", "user", folder="lanes/beta"))
+        unrestricted = await mint(engine, name="unrestricted")
         _, restricted = await api_tokens.issue_token(
-            AsyncFacade(engine),
-            account("scoped", folder="lanes/alpha"),
-            name="restricted",
-            scopes=["labs:read"],
-            expires_in_days=30,
-            lab_prefix="lanes/alpha/deep",
+            AsyncFacade(engine), account("alice", folder="lanes/beta"), name="restricted",
+            scopes=["labs:read"], expires_in_days=30, lab_prefix="lanes/alpha/deep",
         )
 
         own = await http.get(ALPHA, headers=bearer(unrestricted))
@@ -708,12 +723,11 @@ class TestLabPrefix:
         shallow = await http.get(ALPHA, headers=bearer(restricted))
 
         assert own.status_code == 200
-        # The folder policy reaches the token too, with the token refusal.
-        assert (foreign.status_code, auth_reason(foreign)) == (403, "lab_access_denied")
+        assert foreign.status_code == 403
         assert deep.status_code == 200
         assert auth_reason(shallow) == "lab_prefix_restricted"
 
-    async def test_the_folder_policy_keeps_its_response_shape_for_sessions(self, http, engine):
+    async def test_the_ownership_policy_keeps_its_response_shape_for_sessions(self, http, engine):
         """Tokens are refused by the auth layer; the session path through the
         lab routes' own guard is exactly what it was."""
         seed(engine, with_session("scoped", "user", folder="lanes/alpha"))
@@ -723,9 +737,8 @@ class TestLabPrefix:
         assert (response.status_code, response.json()) == (403, {"code": 403, "status": "fail", "message": "Access denied."})
 
     @pytest.mark.parametrize("restricted", [False, True])
-    async def test_a_symlinked_lab_is_not_reachable_with_a_token(self, http, engine, labs, restricted):
-        """The path asked for sits inside the account's reach; the file it
-        leads to is another matter. A session follows the link as before."""
+    async def test_a_symlinked_lab_is_not_reachable(self, http, engine, labs, restricted):
+        """Token and session routes both refuse noncanonical lab files."""
         seed(engine, with_session("root", "admin"))
         seed(engine, user_row("alice"))
         raw = await mint(engine, name="link")
@@ -737,7 +750,7 @@ class TestLabPrefix:
         with_session_cookies = await http.get("/api/labs/lanes/alpha/alias.json", cookies=session_cookies("root"))
 
         assert auth_reason(with_token) == ("lab_prefix_restricted" if restricted else "lab_access_denied")
-        assert with_session_cookies.status_code == 200 and with_session_cookies.json()["data"]["name"] == "Beta"
+        assert with_session_cookies.status_code == 403
 
     @pytest.mark.parametrize(
         "method, template",

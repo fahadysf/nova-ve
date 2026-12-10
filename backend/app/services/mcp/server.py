@@ -399,7 +399,7 @@ async def _prompts_list(call: Call, params: dict[str, Any]) -> dict[str, Any]:
 async def _prompts_get(call: Call, params: dict[str, Any]) -> dict[str, Any]:
     name = params["name"]
     try:
-        result = call.registry.get_prompt(call.principal, name, params["arguments"])
+        result = await call.registry.get_prompt(call.principal, name, params["arguments"])
     except Exception as exc:
         if not _is_tool_error(call, exc):
             raise

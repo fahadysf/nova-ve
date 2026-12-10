@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.dependencies import get_current_user
+from app.models.lab import LabMeta
 from app.openapi import COMMON_RESPONSES
 from app.schemas.folder import FolderCreateRequest, FolderRenameRequest
 from app.schemas.user import UserRead
@@ -18,7 +19,6 @@ from app.services import audit_service
 from app.services.lab_service import LabService
 
 logger = logging.getLogger("nova-ve.folders")
-from app.services.lab_service import LabService
 
 router = APIRouter(
     prefix="/api/folders",
@@ -94,29 +94,20 @@ async def _merge_db_labs(
     folder_path: str,
     recursive: bool = False,
     lab_ids: dict[str, str] | None = None,
+    registered_owners: dict[str, str] | None = None,
 ) -> dict:
     """Union DB lab rows into a file-scan listing.
 
-    ``lab_ids`` (optional) collects the row id of every in-scope lab that
-    has a backing file, keyed by path — the id→path map the running
-    annotation needs (#365), taken from rows this pass already loads.
+    ``lab_ids`` collects IDs for runtime annotation. ``registered_owners``
+    collects trusted owners separately from the fallback display labels.
     """
     existing_paths = {lab["path"] for lab in result["labs"]}
-    lab_owners: dict[str, str] = {}
+    lab_owners = registered_owners if registered_owners is not None else {}
     folder_prefix = folder_path.strip("/")
     lab_service = LabService(db)
 
     for lab in await lab_service.list_labs():
         relative_filename = lab.filename.strip("/")
-        # #284: a DB row whose backing file was removed out-of-band is a
-        # ghost — never list it (the file scan below is authoritative for
-        # what actually exists). The startup reconciliation drops the row.
-        if not LabService.file_exists(lab.filename):
-            logger.warning(
-                "labs listing: skipping ghost lab row without backing file (filename=%s)",
-                lab.filename,
-            )
-            continue
         if folder_prefix:
             if recursive:
                 if not (relative_filename == folder_prefix or relative_filename.startswith(f"{folder_prefix}/")):
@@ -129,18 +120,29 @@ async def _merge_db_labs(
         elif not recursive and "/" in relative_filename:
             continue
 
-        lab_owners[lab.path] = lab.owner
+        # #284: a DB row whose backing file was removed out-of-band is a
+        # ghost — never list it (the file scan below is authoritative for
+        # what actually exists). The startup reconciliation drops the row.
+        if not LabService.file_exists(lab.filename):
+            logger.warning(
+                "labs listing: skipping ghost lab row without backing file (filename=%s)",
+                lab.filename,
+            )
+            continue
+
+        path = f"/{relative_filename}"
+        lab_owners[path] = lab.owner
         row_id = getattr(lab, "id", None)
         if lab_ids is not None and row_id:
-            lab_ids[lab.path] = str(row_id)
-        if lab.path in existing_paths:
+            lab_ids[path] = str(row_id)
+        if path in existing_paths:
             continue
 
         result["labs"].append(
             {
                 "owner": lab.owner,
                 "file": relative_filename.split("/")[-1],
-                "path": lab.path,
+                "path": path,
                 "umtime": int(time.time()),
                 "mtime": _fmt_time(time.time()),
                 "spy": -1,
@@ -149,6 +151,93 @@ async def _merge_db_labs(
             }
         )
     return annotate_owners(result, lab_owners)
+
+
+def _within_folder(path: str, folder: str) -> bool:
+    return not folder or path == folder or path.startswith(f"{folder}/")
+
+
+def _limit_folder_listing(
+    result: dict,
+    current_user: UserRead,
+    folder: str,
+    registered_owners: dict[str, str],
+) -> None:
+    from app.routers.labs import _existing_lab_path, can_access_lab
+
+    visible_labs = []
+    visible_ancestors = set()
+    for lab in result["labs"]:
+        path = lab["path"]
+        if not can_access_lab(current_user, path.strip("/"), registered_owners.get(path)):
+            continue
+        try:
+            canonical = _existing_lab_path(path)
+        except PermissionError:
+            continue
+        if path != f"/{canonical}":
+            continue
+        visible_labs.append(lab)
+        parent = canonical.rpartition("/")[0]
+        while parent and parent not in visible_ancestors:
+            visible_ancestors.add(parent)
+            parent = parent.rpartition("/")[0]
+
+    root = _user_root(current_user)
+    if folder and not (
+        _within_folder(folder, root)
+        or _within_folder(root, folder)
+        or _within_folder(folder, "Shared")
+        or folder in visible_ancestors
+    ):
+        raise PermissionError("Access denied.")
+
+    visible_folders = []
+    for entry in result["folders"]:
+        path = entry["path"].strip("/")
+        if not (_within_folder(path, root) or _within_folder(path, "Shared") or path in visible_ancestors):
+            continue
+        try:
+            canonical = _existing_lab_path(path)
+        except PermissionError:
+            continue
+        if path == canonical:
+            visible_folders.append(entry)
+    result["folders"] = visible_folders
+    result["labs"] = visible_labs
+
+
+async def _list_visible_folder(current_user: UserRead, db: AsyncSession, folder: str, *, recursive: bool) -> dict:
+    from app.routers.labs import _existing_lab_path
+
+    is_admin = current_user.role == "admin"
+    if not is_admin and folder:
+        folder = await asyncio.to_thread(_existing_lab_path, folder)
+
+    # A non-admin may own a lab outside their configured folder. Inspect
+    # descendants to decide whether an otherwise private folder is visible.
+    scan_recursive = recursive or (
+        not is_admin
+        and not _within_folder(folder, _user_root(current_user))
+        and not _within_folder(folder, "Shared")
+    )
+    result = await asyncio.to_thread(FolderService.list_folder, folder, recursive=scan_recursive)
+    lab_ids: dict[str, str] = {}
+    registered_owners: dict[str, str] = {}
+    await _merge_db_labs(
+        result, db, folder, recursive=scan_recursive, lab_ids=lab_ids, registered_owners=registered_owners,
+    )
+    if not is_admin:
+        await asyncio.to_thread(_limit_folder_listing, result, current_user, folder, registered_owners)
+        if scan_recursive and not recursive:
+            for key in ("folders", "labs"):
+                result[key] = [
+                    item for item in result[key]
+                    if item["path"].strip("/").rpartition("/")[0] == folder
+                ]
+
+    await _annotate_running(result, lab_ids)
+    return result
 
 
 async def _annotate_running(result: dict, lab_ids: dict[str, str]) -> None:
@@ -167,11 +256,7 @@ async def list_root(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        scoped_root = _scoped_folder_path(current_user, "", treat_as_absolute=False)
-        result = await asyncio.to_thread(FolderService.list_folder, scoped_root, recursive=True, at_user_root=True)
-        lab_ids: dict[str, str] = {}
-        result = await _merge_db_labs(result, db, scoped_root, recursive=True, lab_ids=lab_ids)
-        await _annotate_running(result, lab_ids)
+        result = await _list_visible_folder(current_user, db, "", recursive=True)
     except ValueError as e:
         return {
             "code": 400,
@@ -200,11 +285,8 @@ async def list_folder(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        scoped_path = _scoped_folder_path(current_user, folder_path, treat_as_absolute=True)
-        result = await asyncio.to_thread(FolderService.list_folder, scoped_path)
-        lab_ids: dict[str, str] = {}
-        result = await _merge_db_labs(result, db, scoped_path, lab_ids=lab_ids)
-        await _annotate_running(result, lab_ids)
+        folder = _normalize_folder_path(folder_path)
+        result = await _list_visible_folder(current_user, db, folder, recursive=False)
     except ValueError as e:
         return {
             "code": 400,
@@ -275,6 +357,22 @@ async def create_folder(
     }
 
 
+async def _require_folder_mutation_ownership(
+    current_user: UserRead, folder: str, descendants: list[LabMeta],
+) -> None:
+    """A folder mutation must not change a lab the caller could not remove."""
+    if current_user.role == "admin":
+        return
+    if folder in {"", "Shared"} or any(lab.owner != current_user.username for lab in descendants):
+        raise PermissionError("Access denied.")
+
+    # Unregistered files have no provable owner, including in Shared.
+    owned_paths = {f"/{lab.filename}" for lab in descendants}
+    contents = await asyncio.to_thread(FolderService.list_folder, folder, recursive=True)
+    if any(lab["path"] not in owned_paths for lab in contents["labs"]):
+        raise PermissionError("Access denied.")
+
+
 @router.put("/{folder_path:path}")
 async def rename_folder(
     folder_path: str,
@@ -287,6 +385,9 @@ async def rename_folder(
             lab for lab in await LabService(db).list_labs()
             if lab.filename == old_prefix or lab.filename.startswith(f"{old_prefix}/")
         ]
+        await _require_folder_mutation_ownership(current_user, old_prefix, descendants)
+        if current_user.role != "admin" and new_prefix == "Shared":
+            raise PermissionError("Access denied.")
         FolderService.rename_folder(old_prefix, new_prefix)
         try:
             for lab in descendants:
@@ -356,11 +457,12 @@ async def delete_folder(
     db: AsyncSession = Depends(get_db),
 ):
     async def delete_and_commit(folder_prefix: str) -> None:
-        await asyncio.to_thread(assert_no_external_members_for_scope, folder_prefix)
         descendants = [
             lab for lab in await LabService(db).list_labs()
             if lab.filename == folder_prefix or lab.filename.startswith(f"{folder_prefix}/")
         ]
+        await _require_folder_mutation_ownership(current_user, folder_prefix, descendants)
+        await asyncio.to_thread(assert_no_external_members_for_scope, folder_prefix)
         async with FolderService.delete_folder(folder_prefix):
             try:
                 for lab in descendants:
@@ -375,6 +477,12 @@ async def delete_folder(
         async with folder_mutation_lock():
             _, cancelled = await wait_for_mutation(asyncio.create_task(delete_and_commit(folder_prefix)))
     except SharedCloudReferenceError as e:
+        if current_user.role != "admin":
+            return {
+                "code": 409,
+                "status": "fail",
+                "message": "Cannot delete: a shared network is used by another lab.",
+            }
         return {
             "code": 409,
             "status": "fail",
@@ -387,21 +495,15 @@ async def delete_folder(
             "status": "fail",
             "message": str(e),
         }
-    except OSError as e:
-        return {
-            "code": 400,
-            "status": "fail",
-            "message": str(e),
-        }
-    except ValueError as e:
-        return {
-            "code": 400,
-            "status": "fail",
-            "message": str(e),
-        }
     except PermissionError as e:
         return {
             "code": 403,
+            "status": "fail",
+            "message": str(e),
+        }
+    except (OSError, ValueError) as e:
+        return {
+            "code": 400,
             "status": "fail",
             "message": str(e),
         }

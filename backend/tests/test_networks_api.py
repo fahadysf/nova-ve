@@ -649,7 +649,7 @@ async def test_validate_nat_cloud_requires_access_to_the_lab(
 ):
     """It reveals host subnets and stored settings, so it is scoped like /info."""
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
-        username="bob", role="user", html5=True, folder="/bob",
+        username="bob", role="user", html5=True, folder="/",
     )
     monkeypatch.setattr(
         "app.services.host_net.list_ipv4_addrs",
@@ -657,6 +657,10 @@ async def test_validate_nat_cloud_requires_access_to_the_lab(
     )
     lab_name = _seed_lab(patched_route_settings.LABS_DIR)
 
+    async def registration(_service, filename):
+        return SimpleNamespace(owner="alice") if filename == lab_name else None
+
+    monkeypatch.setattr("app.services.lab_service.LabService.get_lab_by_filename", registration)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         resp = await c.post(
             f"/api/labs/{lab_name}/networks/validate-nat-cloud",

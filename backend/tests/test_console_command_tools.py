@@ -249,14 +249,16 @@ async def test_a_user_without_html5_access_is_refused_everywhere(api, service, s
 
 
 @pytest.mark.asyncio
-async def test_a_missing_node_or_lab_is_a_not_found_envelope(api, service, session):
+async def test_a_missing_node_or_shared_lab_is_a_not_found_envelope(api, service, session):
     session(ALICE)
 
     node = await api.post(f"/api/labs/{EXISTING_FILE}/nodes/99/console/commands", json={"commands": ["show vrrp"]})
-    lab = await api.get(f"/api/labs/team/nope.json/nodes/1/console/screen")
+    shared = await api.get("/api/labs/Shared/nope.json/nodes/1/console/screen")
+    private = await api.get("/api/labs/team/nope.json/nodes/1/console/screen")
 
     assert node.status_code == 404 and node.json()["message"] == "Node does not exist."
-    assert lab.status_code == 404
+    assert shared.status_code == 404
+    assert private.status_code == 403
     assert service.runs == [] and service.reads == []
 
 
@@ -947,21 +949,30 @@ async def test_stop_on_the_console_ends_a_turns_tool_run_and_the_turn(make_env, 
     assert [(run["status"], run["unresolved_settings"]) for run in runs] == [("cancelled", [])]
 
 
+@pytest_asyncio.fixture
+async def shared_console_env(make_env, monkeypatch):
+    # Any authenticated account can open this lab; only the run owner or an administrator can stop a lease.
+    lab_path = f"Shared/{EVENT_KEY}"
+    monkeypatch.setattr("tests.test_lab_console_commands.EVENT_KEY", lab_path)
+    env = await make_env(FakeVyos(banner=True), template="vyos", node_type="qemu")
+    return lab_path, env
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stopper", [OTHER, ADMIN], ids=["owner", "admin"])
-async def test_stop_route_authorizes_the_live_run_owner_and_admin(make_env, monkeypatch, session, stopper):
-    env = await make_env(FakeVyos(banner=True), template="vyos", node_type="qemu")
+async def test_stop_route_authorizes_the_live_run_owner_and_admin(shared_console_env, monkeypatch, session, stopper):
+    lab_path, env = shared_console_env
     env.fake.pause["show vrrp"] = 30
     monkeypatch.setattr(router, "get_console_command_service", lambda: env.service)
     monkeypatch.setattr(router.audit_service, "record", _drop)
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: None)
     run = asyncio.create_task(env.run(["show vrrp"], user=OTHER))
     assert await until(lambda: "show vrrp" in env.fake.submitted)
-    url = f"/api/labs/test-lab.json/nodes/{NODE_ID}/console/stop"
+    url = f"/api/labs/{lab_path}/nodes/{NODE_ID}/console/stop"
     params = {"lease_id": env.service._live[OTHER.username].lease.id}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
-        session(ALICE.model_copy(update={"folder": "/"}))
+        session(ALICE)
         assert fail(await http.post(url, params=params), 403)["reason"] == "not_your_run"
         assert env.fake.aborts == 0 and not run.done()
         session(stopper)
@@ -977,13 +988,13 @@ async def test_stop_route_authorizes_the_live_run_owner_and_admin(make_env, monk
 
 
 @pytest.mark.asyncio
-async def test_delayed_stop_cannot_cancel_a_new_lease(make_env, monkeypatch, session):
-    env = await make_env(FakeVyos(banner=True), template="vyos", node_type="qemu")
+async def test_delayed_stop_cannot_cancel_a_new_lease(shared_console_env, monkeypatch, session):
+    lab_path, env = shared_console_env
     monkeypatch.setattr(router, "get_console_command_service", lambda: env.service)
     monkeypatch.setattr(router.audit_service, "record", _drop)
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: None)
     session(OTHER)
-    head = ws_hub.head_seq(EVENT_KEY)
+    head = ws_hub.head_seq(lab_path)
     assert (await env.run(["show vrrp"], user=OTHER)).status == "succeeded"
     await env.settled()
     assert await until(lambda: len(lease_events(head)) == 2)
@@ -994,7 +1005,7 @@ async def test_delayed_stop_cannot_cancel_a_new_lease(make_env, monkeypatch, ses
     try:
         assert await until(lambda: env.fake.submitted.count("show vrrp") == 2 and len(lease_events(head)) == 3)
         current = lease_events(head)[2]
-        url = f"/api/labs/test-lab.json/nodes/{NODE_ID}/console/stop"
+        url = f"/api/labs/{lab_path}/nodes/{NODE_ID}/console/stop"
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
             for params in ({"lease_id": first["lease_id"]}, {}):
                 refusal = fail(await http.post(url, params=params), 404)

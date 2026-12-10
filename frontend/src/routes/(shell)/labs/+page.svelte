@@ -17,6 +17,8 @@
   import DeleteConfirmDialog from '$lib/components/DeleteConfirmDialog.svelte';
   import {
     buildTree,
+    canMoveLabTo,
+    canWriteFolder,
     countLabs,
     crumbs,
     findNode,
@@ -31,8 +33,6 @@
   } from '$lib/services/labsExplorer';
   import type { FolderListing, LabListItem } from '$lib/types';
 
-  const STATIC_ROOT_FOLDERS = new Set(['Running', 'Users']);
-
   let root: ExplorerNode = buildTree({ folders: [], labs: [] });
   let currentFolder = '';
   let expanded = new Set<string>(['']);
@@ -42,8 +42,7 @@
   let error = '';
 
   $: current = findNode(root, currentFolder) ?? root;
-  $: folderSegments = currentFolder.split('/').filter(Boolean);
-  $: inVirtualRootFolder = folderSegments.length === 1 && STATIC_ROOT_FOLDERS.has(folderSegments[0]);
+  $: writableFolder = canWriteFolder(currentFolder, $authStore.user);
   $: pathCrumbs = crumbs(currentFolder);
 
   onMount(async () => {
@@ -113,8 +112,8 @@
     goto(`/labs${lab.path}`);
   }
 
-  const isStatic = (folder: { name: string; path: string }) =>
-    STATIC_ROOT_FOLDERS.has(folder.name) && folder.path === `/${folder.name}`;
+  const canChangeFolder = (path: string, user: typeof $authStore.user) =>
+    (path !== '/Shared' || user?.role === 'admin') && canWriteFolder(path, user);
 
   async function mutate(action: () => Promise<void>) {
     busy = true;
@@ -128,10 +127,7 @@
   }
 
   async function createFolder() {
-    if (inVirtualRootFolder) {
-      toastStore.push('Cannot create folders inside virtual root folders.', 'error');
-      return;
-    }
+    if (!writableFolder) return;
     const name = window.prompt('New folder name');
     if (!name) return;
     await mutate(async () => {
@@ -142,10 +138,7 @@
   }
 
   async function createLab() {
-    if (inVirtualRootFolder) {
-      toastStore.push('Cannot create labs inside virtual root folders.', 'error');
-      return;
-    }
+    if (!writableFolder) return;
     const name = window.prompt('New lab name');
     if (!name) return;
     await mutate(async () => {
@@ -159,10 +152,7 @@
   }
 
   async function renameFolder(folder: ExplorerNode) {
-    if (isStatic(folder)) {
-      toastStore.push('Static folders cannot be renamed.', 'error');
-      return;
-    }
+    if (!canChangeFolder(folder.path, $authStore.user)) return;
     const nextName = window.prompt('Rename folder', folder.name);
     if (!nextName || nextName === folder.name) return;
     const nextPath = normalizePath(`${parentPath(folder.path)}/${nextName}`);
@@ -174,10 +164,7 @@
   }
 
   async function deleteFolder(folder: ExplorerNode) {
-    if (isStatic(folder)) {
-      toastStore.push('Static folders cannot be deleted.', 'error');
-      return;
-    }
+    if (!canChangeFolder(folder.path, $authStore.user)) return;
     if (!window.confirm(`Delete folder "${folder.name}" and all nested contents?`)) return;
     await mutate(async () => {
       await apiRequest(`/folders${folder.path}`, { method: 'DELETE' });
@@ -217,9 +204,15 @@
   function openMovePicker(lab: LabListItem) {
     const paths = new Set<string>(['/Shared']);
     collectFolderPaths(root, paths);
+    const accountFolder = normalizePath($authStore.user?.folder ?? '');
+    if (accountFolder && $authStore.user?.role !== 'admin') paths.add(accountFolder);
     const currentDir = parentPath(lab.path);
-    const options = [...paths].filter((path) => path !== currentDir).sort();
-    moveDestination = options[0] || '/Shared';
+    const options = [...paths].filter((path) => path !== currentDir && canMoveLabTo(path, lab, $authStore.user)).sort();
+    if (!options.length) {
+      toastStore.push('No other folders are available for this lab.', 'error');
+      return;
+    }
+    moveDestination = options[0];
     movePicker = { lab, options };
   }
 
@@ -270,12 +263,12 @@
       >
       <button
         class="flex items-center gap-1.5 rounded-md border border-gray-700 px-3 py-2 text-xs text-gray-300 transition hover:border-blue-500 hover:text-white disabled:opacity-40"
-        disabled={busy}
+        disabled={busy || !writableFolder}
         on:click={createFolder}><FolderPlus size={14} /> New folder</button
       >
       <button
         class="flex items-center gap-1.5 rounded-md border border-blue-500 px-3 py-2 text-xs text-blue-200 transition hover:bg-blue-500/10 disabled:opacity-40"
-        disabled={busy}
+        disabled={busy || !writableFolder}
         on:click={createLab}><FilePlus size={14} /> New lab</button
       >
     </div>
@@ -337,8 +330,8 @@
               <div class="text-gray-600" aria-hidden="true">—</div>
               <div class="flex justify-end gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700" on:click|stopPropagation={() => navigate(folder.path)}>Open</button>
-                <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700 disabled:opacity-30" disabled={isStatic(folder)} on:click|stopPropagation={() => renameFolder(folder)}>Rename</button>
-                <button class="rounded px-2 py-1 text-xs text-red-300 hover:bg-red-500/10 disabled:opacity-30" disabled={isStatic(folder)} on:click|stopPropagation={() => deleteFolder(folder)}>Delete</button>
+                <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700 disabled:opacity-30" disabled={!canChangeFolder(folder.path, $authStore.user)} on:click|stopPropagation={() => renameFolder(folder)}>Rename</button>
+                <button class="rounded px-2 py-1 text-xs text-red-300 hover:bg-red-500/10 disabled:opacity-30" disabled={!canChangeFolder(folder.path, $authStore.user)} on:click|stopPropagation={() => deleteFolder(folder)}>Delete</button>
               </div>
             </li>
           {/each}

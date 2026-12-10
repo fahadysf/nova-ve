@@ -6,8 +6,7 @@ Operator view over lab instances: every lab with state + allocated
 resources, plus lab-wide stop/wipe lifecycle actions.
 
 * ``GET  /api/manage/labs``                       — listing (admins see
-  everything; non-admins are scoped to their folder root, mirroring the
-  folders router).
+  everything; other users see their own labs and Shared).
 * ``POST /api/manage/labs/{lab_path}/stop``       — stop every running node.
 * ``POST /api/manage/labs/{lab_path}/wipe``       — stop + wipe every node.
 
@@ -18,6 +17,7 @@ route there.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -30,10 +30,11 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.lab_paths import iter_lab_json_files
+from app.services.lab_paths import iter_lab_json_files, lab_identity, read_canonical_lab
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
+from app.routers.labs import _existing_lab_path, can_access_lab
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services.async_utils import notify_after_mutation, run_mutation
@@ -80,12 +81,6 @@ def _resolve_lab_file(labs_dir: Path, lab_path: str) -> Path | None:
     if labs_root not in candidate.parents and candidate.parent != labs_root:
         return None
     return candidate if candidate.exists() else None
-
-
-def _user_folder_root(current_user: UserRead) -> str:
-    if getattr(current_user, "role", "admin") == "admin":
-        return ""
-    return str(getattr(current_user, "folder", "/") or "/").replace("\\", "/").strip("/")
 
 
 def _lab_disk_bytes(lab_id: str) -> int | None:
@@ -166,15 +161,13 @@ def _lab_total_disk_bytes(
     return total
 
 
-def _summarize_lab(lab_file: Path, labs_dir: Path, runtime: NodeRuntimeService | None = None) -> dict[str, Any] | None:
-    try:
-        data = json.loads(lab_file.read_text())
-    except (OSError, json.JSONDecodeError):
+def _summarize_lab(
+    lab_file: Path, labs_dir: Path, runtime: NodeRuntimeService, expected_id: str | None,
+) -> dict[str, Any] | None:
+    data = read_canonical_lab(labs_dir, lab_file)
+    if data is None or (expected_id is not None and lab_identity(data) != expected_id):
         return None
-    try:
-        relative = lab_file.relative_to(labs_dir).as_posix()
-    except ValueError:
-        return None
+    relative = lab_file.relative_to(labs_dir).as_posix()
 
     nodes = data.get("nodes")
     if not isinstance(nodes, dict):
@@ -220,30 +213,37 @@ def _summarize_lab(lab_file: Path, labs_dir: Path, runtime: NodeRuntimeService |
     }
 
 
-@router.get("", summary="List lab instances with state and resources")
-def list_managed_labs(
-    current_user: UserRead = Depends(get_current_user),
-):
-    """Every lab instance with state and allocated resources.
-
-    Admins see the whole tree; non-admins only labs under their folder
-    root (same tenancy scoping as the folder browser).
-    """
-    labs_dir = _labs_dir_from_config()
-    root = _user_folder_root(current_user)
+def _managed_labs(current_user: UserRead, registrations: dict[str, tuple[str, str]]) -> list[dict[str, Any]]:
+    labs_dir = _labs_dir_from_config().resolve()
     runtime = NodeRuntimeService()
-
-    labs: list[dict[str, Any]] = []
-    if labs_dir.exists():
-        for lab_file in sorted(iter_lab_json_files(labs_dir)):
-            relative = lab_file.relative_to(labs_dir).as_posix()
-            if root and not relative.startswith(f"{root}/"):
+    labs = []
+    for lab_file in sorted(iter_lab_json_files(labs_dir)):
+        relative = lab_file.relative_to(labs_dir).as_posix()
+        owner, registered_id = registrations.get(relative, (None, None))
+        public = can_access_lab(current_user, relative, None)
+        if not public and not can_access_lab(current_user, relative, owner):
+            continue
+        try:
+            if _existing_lab_path(relative) != relative:
                 continue
-            summary = _summarize_lab(lab_file, labs_dir, runtime)
-            if summary is None:
-                continue
+        except PermissionError:
+            continue
+        summary = _summarize_lab(lab_file, labs_dir, runtime, None if public else registered_id)
+        if summary is not None:
             labs.append(summary)
+    return labs
 
+
+@router.get("", summary="List lab instances with state and resources")
+async def list_managed_labs(
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List visible lab instances with state and allocated resources."""
+    registrations = {}
+    if current_user.role != "admin":
+        registrations = {lab.filename: (lab.owner, str(lab.id)) for lab in await LabService(db).list_labs()}
+    labs = await asyncio.to_thread(_managed_labs, current_user, registrations)
     totals = {
         "labs": len(labs),
         "running": sum(1 for lab in labs if lab["state"] == "running"),
