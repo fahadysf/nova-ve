@@ -73,6 +73,8 @@ An SSH, HTTP or HTTPS console is a port forward to the node. The node needs a pa
 
 The host port of the console comes from the range of its mode: 20001–24999 for SSH, 30001–34999 for HTTP and HTTPS. The node's info panel lists it. To reach the service on another port than 22, 80 or 443, add a port forward for that port in the node editor and bind it to the primary or the secondary console.
 
+An SSH console opens as a terminal in the console workspace. An HTTP or HTTPS console opens in a new browser tab.
+
 ## Closing / minimizing
 
 - **Tabbed mode** — click the × on a tab to close it, or the minimize button to send the workspace to a docked bar. When closing a tab removes keyboard focus, the visible console receives it. Other tabs keep their sessions.
