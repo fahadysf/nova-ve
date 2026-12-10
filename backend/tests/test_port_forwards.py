@@ -441,3 +441,11 @@ def test_a_web_console_is_addressed_by_its_forwarded_url(monkeypatch, mode):
     info = service.console_info(lab, 7, host="192.168.7.9")
 
     assert (info["console"], info["port"], info["url"]) == (mode, 30001, f"{mode}://192.168.7.9:30001/")
+
+
+def test_an_uplink_forward_refuses_a_target_address():
+    rule = _rule(target_port=8080, interface_index=0, target_ip="10.0.0.9")
+    node = _node(interfaces=[{"index": 0, "extras": {"uplink": True}}], extras={"port_forwards": [rule]})
+
+    with pytest.raises(NodeRuntimeError, match="leave its target address empty"):
+        _plan(NodeRuntimeService(), node)

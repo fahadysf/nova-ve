@@ -3899,6 +3899,11 @@ class NodeRuntimeService:
                         if not target_ip:
                             raise NodeRuntimeError("The node's management address is unavailable for port forwarding.")
             elif self._interface_uplink(node_interfaces, index):
+                if explicit_ip:
+                    raise NodeRuntimeError(
+                        f"An uplink forward on interface {index} reaches the node itself; "
+                        "leave its target address empty."
+                    )
                 mode = "slirp"
                 target_ip = ""
             elif index in attachment_by_index:
