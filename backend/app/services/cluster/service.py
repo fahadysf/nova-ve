@@ -608,7 +608,7 @@ class ClusterService:
         await ws_hub.publish(entry["lab_path"], "node_runtime", {
             "node_id": entry["node_id"], "host_id": entry["host_id"],
             "operation_id": entry["operation_id"], "state": entry["state"], **extra,
-        })
+        }, identity=entry["lab_id"])
 
     async def _set(
         self, db: AsyncSession, key: tuple, *, defer: bool = False, **changes: Any,
@@ -1507,7 +1507,7 @@ class ClusterService:
                         await ws_hub.publish(path, "network_runtime", {
                             "network_id": network_id, "network_uid": uid, "host_id": host_id,
                             "observation": observation,
-                        })
+                        }, identity=str(lab["id"]))
             except Exception as exc:  # noqa: BLE001 - one bad network must not stop the rest
                 _logger.warning(
                     "network %s did not converge: %s", uid, getattr(exc, "message", exc),

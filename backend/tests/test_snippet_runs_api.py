@@ -58,9 +58,11 @@ def install(monkeypatch, harness, *, owner="owner"):
     monkeypatch.setattr(snippets_router, "get_console_recorder", lambda: harness.recorder)
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: None)
 
+    lab_path = harness.lab_file.relative_to(get_settings().LABS_DIR).as_posix()
+
     async def get_lab(self, filename):
-        assert filename == "test-lab.json"
-        return SimpleNamespace(owner=owner)
+        assert filename == lab_path
+        return SimpleNamespace(owner=owner, id=LAB_ID)
 
     monkeypatch.setattr("app.routers.snippets.LabService.get_lab_by_filename", get_lab)
 
@@ -81,10 +83,11 @@ def start_body(harness, **overrides):
 
 
 @pytest_asyncio.fixture()
-async def harness(tmp_path, monkeypatch):
+async def harness(tmp_path, monkeypatch, request):
     lab_dir = tmp_path / "labs"
-    lab_dir.mkdir()
-    (lab_dir / "test-lab.json").write_text(json.dumps({
+    lab_file = lab_dir / getattr(request, "param", "test-lab.json")
+    lab_file.parent.mkdir(parents=True)
+    lab_file.write_text(json.dumps({
         "schema": 2, "id": LAB_ID, "meta": {"name": "Test Lab"},
         "nodes": {str(NODE_ID): {
             "id": NODE_ID, "name": "r1", "type": "qemu", "template": "csr",
@@ -96,7 +99,7 @@ async def harness(tmp_path, monkeypatch):
     monkeypatch.setenv("CONSOLE_SNIPPETS_ENABLED", "true")
     get_settings.cache_clear()
     harness = await make_harness(
-        get_settings().LABS_DIR / "test-lab.json", monkeypatch, FakeLibrary(definition(RUNNING)), FakeIos(),
+        lab_file, monkeypatch, FakeLibrary(definition(RUNNING)), FakeIos(),
     )
     await harness.press_return()
     yield harness
@@ -377,27 +380,29 @@ async def test_busy_console_is_reported_while_a_run_is_active(harness, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["Shared/test-lab.json"], indirect=True, ids=["shared"])
 async def test_history_visibility_follows_the_recordings_policy(harness, monkeypatch, audit_events):
     record = await finished_run(harness)
     install(monkeypatch, harness)
+    runs = "/api/labs/Shared/test-lab.json/snippets/runs"
     async with client() as http:
         # The actor sees their own run.
         override_user(monkeypatch, username="admin", role="user", folder="/")
-        mine = (await http.get(RUNS)).json()["data"]
+        mine = (await http.get(runs)).json()["data"]
         assert [run["id"] for run in mine] == [record["id"]]
         # Another non-owner sees nothing of it — not even that it exists.
         override_user(monkeypatch, username="bob", role="user", folder="/")
-        assert (await http.get(RUNS)).json()["data"] == []
-        assert (await http.get(f"{RUNS}/{record['id']}")).json()["code"] == 404
-        assert (await http.get(f"{RUNS}/{record['id']}/files/running-config")).json()["code"] == 404
-        assert (await http.post(f"{RUNS}/{record['id']}/cancel")).json()["code"] == 404
-        assert (await http.delete(f"{RUNS}/{record['id']}")).json()["code"] == 404
+        assert (await http.get(runs)).json()["data"] == []
+        assert (await http.get(f"{runs}/{record['id']}")).json()["code"] == 404
+        assert (await http.get(f"{runs}/{record['id']}/files/running-config")).json()["code"] == 404
+        assert (await http.post(f"{runs}/{record['id']}/cancel")).json()["code"] == 404
+        assert (await http.delete(f"{runs}/{record['id']}")).json()["code"] == 404
         # The lab owner and administrators see every run.
         override_user(monkeypatch, username="owner", role="user", folder="/")
-        assert [run["id"] for run in (await http.get(RUNS)).json()["data"]] == [record["id"]]
+        assert [run["id"] for run in (await http.get(runs)).json()["data"]] == [record["id"]]
         override_user(monkeypatch, username="root", role="admin", folder="/")
-        assert [run["id"] for run in (await http.get(RUNS)).json()["data"]] == [record["id"]]
-        assert (await http.get(f"{RUNS}/{record['id']}")).json()["data"]["id"] == record["id"]
+        assert [run["id"] for run in (await http.get(runs)).json()["data"]] == [record["id"]]
+        assert (await http.get(f"{runs}/{record['id']}")).json()["data"]["id"] == record["id"]
     assert harness.service.artifact_path(lab_file=harness.lab_file, lab_id=LAB_ID, run_id=record["id"], name="running-config").is_file()
 
 
@@ -521,7 +526,9 @@ async def test_an_active_run_is_reachable_only_through_its_own_lab(harness, monk
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: None)
 
     async def get_lab(self, filename):
-        return SimpleNamespace(owner="caller" if filename == "lab-a.json" else "someone-else")
+        if filename == "lab-a.json":
+            return SimpleNamespace(owner="caller", id="lab-a")
+        return SimpleNamespace(owner="someone-else", id=LAB_ID)
 
     monkeypatch.setattr("app.routers.snippets.LabService.get_lab_by_filename", get_lab)
     wrong_lab = "/api/labs/lab-a.json/snippets/runs"
@@ -534,11 +541,10 @@ async def test_an_active_run_is_reachable_only_through_its_own_lab(harness, monk
             "download": await http.get(f"{wrong_lab}/{live['id']}/files/running-config"),
             "cancel": await http.post(f"{wrong_lab}/{live['id']}/cancel"),
             "delete": await http.delete(f"{wrong_lab}/{live['id']}"),
-            # The same id through the lab it belongs to: the caller owns
-            # neither that lab nor the run.
-            "own_get": await http.get(own_lab),
-            "own_cancel": await http.post(f"{own_lab}/cancel"),
         }
+        # Lab B is private and belongs to another account.
+        assert (await http.get(own_lab)).status_code == 403
+        assert (await http.post(f"{own_lab}/cancel")).status_code == 403
         # Lab A simply has no runs; the live run of lab B is not among them.
         assert (await http.get(wrong_lab)).json()["data"] == []
     for name, response in asked.items():
@@ -568,11 +574,8 @@ async def test_an_active_run_is_reachable_only_through_its_own_lab(harness, monk
 @pytest.mark.asyncio
 async def test_html5_entitlement_gates_discovery_preview_and_start(harness, monkeypatch):
     """Snippets drive the built-in console, so they need HTML5 console access."""
-    install(monkeypatch, harness)
-    override_user(monkeypatch, username="nohtml", role="user", folder="/")
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
-        username="nohtml", role="user", folder="/", html5=False
-    )
+    install(monkeypatch, harness, owner="nohtml")
+    override_user(monkeypatch, username="nohtml", role="user", html5=False)
     before = len(harness.node.received)
     async with client() as http:
         denied = await http.get(f"{NODE}?console=primary&attachment={NONCE}")
@@ -588,9 +591,7 @@ async def test_html5_entitlement_gates_discovery_preview_and_start(harness, monk
     assert history.status_code == 200 and history.json()["data"] == []
     assert len(harness.node.received) == before and harness.service._runs == {}
     # With the entitlement restored the same caller gets the usual answers.
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
-        username="nohtml", role="user", folder="/", html5=True
-    )
+    override_user(monkeypatch, username="nohtml", role="user")
     async with client() as http:
         allowed = await http.get(f"{NODE}?console=primary&attachment={NONCE}")
     assert allowed.json()["code"] == 200 and [item["id"] for item in allowed.json()["data"]["snippets"]]

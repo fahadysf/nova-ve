@@ -84,9 +84,12 @@ class WsHub:
         dead: list[WebSocket] = []
         for ws in subscribers:
             try:
-                await ws.send_json(
-                    {"seq": event.seq, "type": event.type, "rev": event.rev, "payload": event.payload}
-                )
+                if handler := getattr(ws, "send_lab_event", None):
+                    await handler(event)
+                else:
+                    await ws.send_json(
+                        {"seq": event.seq, "type": event.type, "rev": event.rev, "payload": event.payload}
+                    )
             except Exception:
                 dead.append(ws)
 
@@ -116,7 +119,7 @@ class WsHub:
                 state.subscribers.pop(ws, None)
 
     def replay_since(
-        self, lab_id: str, last_seq: int, *, identity: str | None = None,
+        self, lab_id: str, last_seq: int, *, identity: str | None = None, require_identity: bool = False,
     ) -> tuple[list[WsEvent], bool]:
         """Return (events_to_replay, needs_force_resnapshot).
 
@@ -138,6 +141,11 @@ class WsHub:
         next_needed = last_seq + 1
         if last_seq and next_needed < ring_head_seq:
             # Gap: ring has overflowed past what client had
+            return [], True
+
+        # An event at a reused filename may describe a previous lab. A
+        # subscriber requiring provenance must refresh instead of replaying it.
+        if require_identity and any(ev.seq > last_seq and ev.identity is None for ev in events):
             return [], True
 
         # Find and return all events with seq > last_seq

@@ -37,7 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_serializer
 
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
-from app.routers.labs import LAB_ACCESS, _scoped_lab_path
+from app.routers.labs import LAB_ACCESS, _existing_lab_path
 from app.schemas.link_impairment import AdvancedImpairment, ObservedAdvancedImpairment
 from app.schemas.user import UserRead
 from app.services import lab_link_runtime
@@ -483,7 +483,7 @@ def _denied(lab_path: str) -> JSONResponse:
 async def _run(user: UserRead, lab_path: str, operation, respond=_response):
     """Resolve the caller's lab path, run the operation and map its refusals."""
     try:
-        scoped = _scoped_lab_path(user, lab_path, treat_as_absolute=True)
+        scoped = _existing_lab_path(lab_path)
     except PermissionError:
         return _denied(lab_path)
     try:

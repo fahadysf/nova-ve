@@ -416,7 +416,8 @@ def lab_file(snippet_env):
 def read_lab(lab_file):
     from app.services.lab_service import LabService
 
-    return LabService.read_lab_json_static(lab_file.name)
+    relative_path = lab_file.relative_to(get_settings().LABS_DIR).as_posix()
+    return LabService.read_lab_json_static(relative_path)
 
 
 def seed_runtime(monkeypatch, console_port, **changes):

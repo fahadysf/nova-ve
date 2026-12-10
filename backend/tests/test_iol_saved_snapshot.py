@@ -10,6 +10,7 @@ import pytest
 from anyio import Event
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from app.routers import labs
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
@@ -884,19 +885,25 @@ async def test_iol_snapshot_route_post_contract_auth_and_audit(
     )
     assert route.methods == {"POST"}
 
-    denied = await labs.capture_iol_snapshot(
-        "sample.json",
-        7,
-        current_user=SimpleNamespace(username="trainee", role="user", folder="/trainee"),
-    )
-    assert denied["code"] == 403
-    assert calls == []
+    async def find_lab(_service, path):
+        return SimpleNamespace(owner="owner", id=fixture.lab_data["id"]) if path == "sample.json" else None
 
-    response = await labs.capture_iol_snapshot(
-        "sample.json",
-        7,
-        current_user=SimpleNamespace(username="admin", role="admin", folder=""),
-    )
+    monkeypatch.setattr(labs.LabService, "get_lab_by_filename", find_lab)
+    application = FastAPI()
+    application.include_router(labs.router)
+    application.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
+    application.dependency_overrides[labs.get_db] = lambda: None
+    account = SimpleNamespace(username="trainee", role="user", folder="/")
+    application.dependency_overrides[labs.get_current_user] = lambda: account
+    transport = ASGITransport(app=application)
+    endpoint = "/api/labs/sample.json/nodes/7/iol-snapshot"
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        denied = await client.post(endpoint)
+        assert denied.status_code == 403
+        assert calls == []
+
+        account = SimpleNamespace(username="admin", role="admin", folder="")
+        response = (await client.post(endpoint)).json()
 
     assert response == {
         "code": 200,
@@ -920,10 +927,12 @@ def snapshot_client(saved_runtime, monkeypatch):
     app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
         username="trainee", role="user", folder="/trainee"
     )
-    async def missing_lab(_service, _path):
+    async def registered_lab(_service, path):
+        if path == "trainee/nested/sample.json":
+            return SimpleNamespace(owner="trainee", id=saved_runtime.lab_data["id"])
         return None
 
-    monkeypatch.setattr(labs.LabService, "get_lab_by_filename", missing_lab)
+    monkeypatch.setattr(labs.LabService, "get_lab_by_filename", registered_lab)
     app.dependency_overrides[labs.get_db] = lambda: None
     with TestClient(app) as client:
         yield client, lab_path

@@ -11,7 +11,7 @@ from app.services.api_tokens import lookup_pat
 from app.services.mcp import server
 from app.services.mcp.jsonrpc import INVALID_PARAMS, McpError, dump
 from app.services.mcp.negotiation import SERVER_INFO_META
-from app.services.mcp_tools import ToolError, _filename, _snapshot
+from app.services.mcp_tools import ToolError, _authorized_snapshot
 from app.services.ws_hub import ws_hub
 
 RESOURCE_BASE = "nova-ve://labs/"
@@ -57,10 +57,8 @@ async def _current_targets(token_id, targets):
         return False
     try:
         for filename, identity, notice in targets.values():
-            if _filename(principal, filename) != filename:
-                return False
-            data = await asyncio.to_thread(_snapshot, filename)
-            if data.get("id") != identity:
+            canonical, data = await _authorized_snapshot(principal, filename)
+            if canonical != filename or data.get("id") != identity:
                 return False
     except ToolError:
         return False
@@ -80,8 +78,7 @@ async def listen(message, principal):
     targets = {}
     try:
         for uri in dict.fromkeys(uris):
-            filename = _filename(principal, unquote(uri.removeprefix(RESOURCE_BASE)))
-            data = await asyncio.to_thread(_snapshot, filename)
+            filename, data = await _authorized_snapshot(principal, unquote(uri.removeprefix(RESOURCE_BASE)))
             if not data.get("id"):
                 raise ToolError(404, "Lab not found.")
             targets[uri] = (filename, data["id"], _Notice(wake))

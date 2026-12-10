@@ -66,11 +66,11 @@ async def test_get_lab_rejects_invalid_or_absent_path(request_path, patched_rout
     finally:
         app.dependency_overrides.clear()
 
-    assert response.status_code == 400
+    assert response.status_code == 403
     assert response.json() == {
-        "code": 400,
+        "code": 403,
         "status": "fail",
-        "message": "Invalid or absent lab path.",
+        "message": "Access denied.",
     }
 
 
@@ -755,7 +755,7 @@ async def test_delete_lab_orphan_non_admin_denied(monkeypatch, patched_route_set
 
     app.dependency_overrides.clear()
 
-    assert response.status_code == 200
+    assert response.status_code == 403
     payload = response.json()
     assert payload["code"] == 403
     assert payload["status"] == "fail"

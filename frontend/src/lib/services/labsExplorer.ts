@@ -3,12 +3,13 @@
 
 // Pure helpers behind the file-explorer style Labs view (#322).
 
-import type { FolderEntry, FolderListing, LabListItem } from '$lib/types';
+import type { FolderEntry, FolderListing, LabListItem, UserRead } from '$lib/types';
 
 export const SHARED_OWNER = '*';
 export const SYSTEM_OWNER = 'system';
 /** Virtual root folder that lists every lab with live nodes (#365). */
 export const RUNNING_FOLDER = '/Running';
+const VIRTUAL_FOLDERS = new Set([RUNNING_FOLDER, '/Users']);
 
 export interface ExplorerNode {
   name: string;
@@ -27,6 +28,27 @@ export interface ExplorerNode {
 export function normalizePath(path: string): string {
   const cleaned = path.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   return cleaned ? `/${cleaned}` : '';
+}
+
+type LabBrowserUser = Pick<UserRead, 'role' | 'folder' | 'username'>;
+
+function isSharedFolder(path: string): boolean {
+  return path === '/Shared' || path.startsWith('/Shared/');
+}
+
+export function canWriteFolder(path: string, user: LabBrowserUser | null): boolean {
+  const destination = normalizePath(path);
+  if (!user || VIRTUAL_FOLDERS.has(destination)) return false;
+  const root = normalizePath(user.folder ?? '');
+  // Creating from the browser root uses the account's default folder.
+  return user.role === 'admin' || !destination || !root || isSharedFolder(destination) ||
+    destination === root || destination.startsWith(`${root}/`);
+}
+
+export function canMoveLabTo(path: string, lab: LabListItem, user: LabBrowserUser | null): boolean {
+  return canWriteFolder(path, user) && (
+    user?.role === 'admin' || lab.owner === user?.username || isSharedFolder(normalizePath(path))
+  );
 }
 
 export function parentPath(path: string): string {

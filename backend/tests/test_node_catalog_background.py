@@ -605,6 +605,11 @@ def test_completion_between_hello_and_subscription_is_not_replayed(tmp_path, mon
     )
     monkeypatch.setattr("app.schemas.user.UserRead.model_validate", lambda obj: obj)
 
+    async def registered_lab(_service, path):
+        return SimpleNamespace(owner=user.username, id="demo") if path == "demo.json" else None
+
+    monkeypatch.setattr(labs.LabService, "get_lab_by_filename", registered_lab)
+
     subscribe_started = threading.Event()
     finish_subscribe = threading.Event()
     original_subscribe = hub.subscribe
@@ -625,9 +630,13 @@ def test_completion_between_hello_and_subscription_is_not_replayed(tmp_path, mon
     with client.websocket_connect("/ws/labs/demo.json?last_seq=0") as socket:
         assert socket.receive_json() == {"type": "hello", "seq": 0}
         assert subscribe_started.wait(1)
-        asyncio.run(hub.notify_catalog_updated(7))
+        socket.portal.call(hub.notify_catalog_updated, 7)
         finish_subscribe.set()
-        asyncio.run(hub.publish("demo.json", "node_updated", {"id": 1}))
+
+        async def publish_node():
+            await hub.publish("demo.json", "node_updated", {"id": 1}, identity="demo")
+
+        socket.portal.call(publish_node)
         assert socket.receive_json() == {
             "seq": 1,
             "type": "node_updated",

@@ -27,7 +27,7 @@ from app.services import host_net, lab_link_runtime as service_module
 from app.services import runtime_mutex, ws_hub as ws_hub_module
 from app.services.lab_link_runtime import Control, LabLinkRuntimeService
 from app.services.lab_lock import LabLockTimeout
-from app.services.lab_service import LEGACY_SCHEMA_ERROR
+from app.services.lab_service import LEGACY_SCHEMA_ERROR, LabService
 from app.services.node_runtime_service import NodeRuntimeService
 from tests.conftest import _stub_host_net_for_qemu_start
 
@@ -271,6 +271,10 @@ def env(tmp_path, monkeypatch):
         events.append((lab_id, event_type, payload))
 
     monkeypatch.setattr(ws_hub_module.ws_hub, "publish", publish)
+    async def get_lab_by_filename(_service, filename):
+        return SimpleNamespace(owner="bob", id=LAB_ID) if filename == LAB else None
+
+    monkeypatch.setattr(LabService, "get_lab_by_filename", get_lab_by_filename)
     lab_file = labs_dir / LAB
     lab_file.parent.mkdir(parents=True, exist_ok=True)
     lab_file.write_text(json.dumps(lab_document()))
@@ -1285,8 +1289,8 @@ async def test_unauthenticated_calls_change_nothing(client, env):
     assert env.host.calls == []
 
 
-async def test_a_member_may_control_a_link_in_their_own_folder(client, env):
-    client.app.dependency_overrides[get_current_user] = lambda: _member("/team")
+async def test_a_member_may_control_a_link_in_a_lab_they_own(client, env):
+    client.app.dependency_overrides[get_current_user] = lambda: _member("/other")
 
     response = await _post(client, _body(expected_revision=7, delay_ms=5))
 

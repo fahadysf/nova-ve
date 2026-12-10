@@ -3,7 +3,9 @@
 
 """``api_get``: which REST reads the assistant may make, and what it sees (#560)."""
 
+import json
 import time
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -16,8 +18,8 @@ from starlette.requests import Request
 from app.config import get_settings
 from app.database import get_db
 from app.main import app
+from app.models.lab import LabMeta
 from app.services import api_tokens, mcp_tools
-from app.services.lab_service import LabService
 from app.services.mcp_api_get import ApiGet, credential_like, is_denied, redact, route_template, run_api_get
 from app.services.node_runtime_service import NodeRuntimeService
 from tests.api_token_fakes import BASE_TIME, AsyncFacade, account, seed, token_engine, user_row, write_lab
@@ -414,16 +416,20 @@ async def live(tmp_path, monkeypatch):
     for field, folder in (("LABS_DIR", "labs"), ("TMP_DIR", "tmp"), ("BASE_DATA_DIR", "data")):
         (tmp_path / folder).mkdir()
         monkeypatch.setattr(settings, field, tmp_path / folder)
-    for relative in ("lanes/alpha/lab.json", "lanes/beta/lab.json"):
-        write_lab(settings.LABS_DIR, relative)
+    registered = []
+    for folder, owner in (("alpha", "alice"), ("beta", "bob")):
+        filename = f"lanes/{folder}/lab.json"
+        path = write_lab(settings.LABS_DIR, filename)
+        lab_id = uuid.uuid5(uuid.NAMESPACE_URL, filename)
+        data = json.loads(path.read_text())
+        data["id"] = str(lab_id)
+        path.write_text(json.dumps(data))
+        registered.append(LabMeta(id=lab_id, owner=owner, filename=filename, path="/" + filename, name=folder))
 
-    async def unregistered(self, filename):
-        return None
-
-    monkeypatch.setattr(LabService, "get_lab_by_filename", unregistered)
     monkeypatch.setattr(NodeRuntimeService, "enrich_node", lambda self, lab_id, node_id, node: dict(node))
     engine = token_engine(tmp_path / "api_get.db")
-    seed(engine, user_row("alice"))
+    seed(engine, user_row("alice"), user_row("bob"))
+    seed(engine, *registered)
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: AsyncFacade(engine))
     yield
     engine.dispose()

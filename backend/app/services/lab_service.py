@@ -7,6 +7,7 @@ import shutil
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 
 from sqlalchemy import select
@@ -23,7 +24,7 @@ from app.services.cloud_inventory_service import (
 )
 from app.services.console_recording import ASSISTANT_FOLDER, RECORDINGS_FOLDER, lab_recordings_sidecar
 from app.services.lab_lock import LabLockTimeout, folder_namespace_lock_async, lab_lock, lab_lock_async
-from app.services.lab_paths import FOLDER_DELETIONS, LabMembershipPathError
+from app.services.lab_paths import FOLDER_DELETIONS, LabMembershipPathError, lab_identity
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.shared_network_service import (
     assert_no_external_members_for_scope,
@@ -37,6 +38,31 @@ BRIDGE_CLOUD_TYPE = "bridge_cloud"
 logger = logging.getLogger(__name__)
 
 LEGACY_SCHEMA_ERROR = "Lab uses legacy schema; run scripts/migrate_lab_v1_to_v2.py"
+
+
+class LabAccessDenied(Exception):
+    """The caller may not access the lab at the requested path."""
+
+
+_authorized_lab: ContextVar[tuple[str, str | None] | None] = ContextVar("authorized_lab", default=None)
+
+
+@contextmanager
+def bind_authorized_lab(path: str, lab_id: str | None) -> Iterator[None]:
+    """Bind the request to the lab identity seen during authorization."""
+    token = _authorized_lab.set((path, lab_id))
+    try:
+        yield
+    finally:
+        _authorized_lab.reset(token)
+
+
+def check_authorized_lab_identity(filename: str, lab_id: str | None) -> None:
+    expected = _authorized_lab.get()
+    if expected is None or expected[0] != _normalize_relative_lab_path(filename):
+        return
+    if not expected[1] or lab_id != expected[1]:
+        raise LabAccessDenied("Access denied.")
 
 # ``meta`` keys recording the highest id handed out of each kind (#332).
 # Internal: never returned to clients.
@@ -67,10 +93,19 @@ def _normalize_relative_lab_path(raw_path: str) -> str:
 def _lab_file_path(relative_path: str) -> Path:
     labs_dir = _labs_dir()
     normalized_relative_path = _normalize_relative_lab_path(relative_path)
-    filepath = (labs_dir / normalized_relative_path).resolve()
+    candidate = labs_dir / normalized_relative_path
+    filepath = candidate.resolve()
+    authorized = _authorized_lab.get()
+    if authorized is not None and authorized[0] == normalized_relative_path and filepath != candidate:
+        raise LabAccessDenied("Access denied.")
     if not filepath.is_relative_to(labs_dir):
         raise ValueError("Invalid lab path: directory traversal detected")
     return filepath
+
+
+def _read_lab_snapshot(filepath: Path):
+    with filepath.open(encoding="utf-8") as f:
+        return json.load(f)
 
 
 def _replace_json(filepath: Path, data: dict) -> None:
@@ -902,7 +937,10 @@ class LabService:
         result = await self.db.execute(
             select(LabMeta).where(LabMeta.filename == normalized_filename)
         )
-        return result.scalar_one_or_none()
+        lab = result.scalar_one_or_none()
+        if lab is not None:
+            check_authorized_lab_identity(normalized_filename, str(lab.id))
+        return lab
 
     async def list_labs(self) -> list[LabMeta]:
         result = await self.db.execute(select(LabMeta))
@@ -1092,10 +1130,10 @@ class LabService:
     @staticmethod
     def read_lab_json_static(filename: str) -> dict:
         filepath = _lab_file_path(filename)
-        with open(filepath, "r") as f:
-            data = json.load(f)
+        data = _read_lab_snapshot(filepath)
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION:
             raise ValueError(f"{LEGACY_SCHEMA_ERROR} (lab_path={filepath})")
+        check_authorized_lab_identity(filename, lab_identity(data))
 
         data["topology"] = _derive_legacy_topology(data)
         _derive_legacy_interface_network_ids(data)
@@ -1125,6 +1163,13 @@ class LabService:
         the read to here: use :func:`locked_lab` / :func:`locked_lab_async`.
         """
         filepath = _lab_file_path(filename)
+        expected = _authorized_lab.get()
+        if expected is not None and expected[0] == _normalize_relative_lab_path(filename):
+            check_authorized_lab_identity(filename, lab_identity(data))
+            # Check the current snapshot while the caller holds the write lock.
+            # This also covers mutations that constructed their own input data.
+            current = _read_lab_snapshot(filepath)
+            check_authorized_lab_identity(filename, lab_identity(current) if isinstance(current, dict) else None)
         filepath.parent.mkdir(parents=True, exist_ok=True)
 
         # Issue #174 follow-up: only synthesize links[] from topology[]

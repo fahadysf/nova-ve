@@ -22,7 +22,7 @@ from app.services import lab_assistant_model as model
 from app.services import lab_assistant as service_module
 from app.services import lab_assistant_agent as agent
 from tests.api_token_fakes import account
-from tests.test_lab_assistant import BASE, EXISTING_FILE, event, layout_lab, parse_sse, write_lab
+from tests.test_lab_assistant import BASE, EXISTING_FILE, event, layout_lab, parse_sse, write_lab, transfer_assistant_lab
 from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
     ALICE,
     call,
@@ -48,8 +48,8 @@ BOB = account("bob", "user", "/team")
 # -- helpers ------------------------------------------------------------------------
 
 
-async def turn(client, service, message="Do it", *, mode="review", conversation_id=None):
-    body = {"message": message, "lab": LAB, "mode": mode}
+async def turn(client, service, message="Do it", *, mode="review", conversation_id=None, lab=LAB):
+    body = {"message": message, "lab": lab, "mode": mode}
     if conversation_id:
         body["conversation_id"] = conversation_id
     response = await client.post(f"{BASE}/turns", json=body)
@@ -62,10 +62,10 @@ async def turn(client, service, message="Do it", *, mode="review", conversation_
     return snapshot, events
 
 
-async def request_plan(client, service, name, conversation_id=None, **args):
+async def request_plan(client, service, name, conversation_id=None, *, target_lab=LAB, **args):
     """One review turn in which the model asks for ``name(**args)``; returns the turn, its events and the tool result."""
     service.script.steps[:0] = [use(call(name, **args)), say("Waiting for your approval.")]
-    snapshot, events = await turn(client, service, conversation_id=conversation_id)
+    snapshot, events = await turn(client, service, conversation_id=conversation_id, lab=target_lab)
     result = payload(tool_messages(service.script.calls[-1])[-1])
     return snapshot, events, result
 
@@ -906,12 +906,11 @@ async def test_a_slow_audit_writer_never_delays_or_fails_a_stored_plan(client, r
     await service.settle()
 
 
-async def test_access_lost_between_the_plan_and_the_apply_applies_nothing(client, review_service, who, lifecycle, labs):
+async def test_access_lost_between_the_plan_and_the_apply_applies_nothing(client, review_service, engine, lifecycle, labs):
     edit, _ = await plan_of(client, review_service, "update_node", node_id=1, changes={"ram": 256})
     start, _ = await plan_of(client, review_service, "start_nodes", node_ids=[1])
     before = lab_path(labs).read_bytes()
-    # The same account, moved to a folder that no longer covers the lab.
-    who["user"] = account("alice", "user", "/elsewhere")
+    transfer_assistant_lab(engine)
     for plan in (edit, start):
         response = await apply(client, plan["id"])
         assert response.status_code == 403 and response.json()["reason"] == "access_denied", response.text

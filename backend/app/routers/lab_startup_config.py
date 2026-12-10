@@ -25,8 +25,9 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictBool
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import async_session_maker
+from app.database import async_session_maker, get_db
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
 from app.routers import labs
@@ -263,17 +264,17 @@ def _authorizer(principal: Any, scoped: str):
     async def authorize() -> str | None:
         async with async_session_maker() as db:
             current = await lookup_pat(db, principal.id)
-        if current is None:
-            return "revoked"
-        if SCOPE_CONSOLE_CONFIG not in current.scopes:
-            return "scope"
-        if not current.permits_lab(scoped) or not getattr(current.user, "html5", True):
-            return "lab_access"
-        try:
-            allowed = labs._scoped_lab_path(current.user, scoped, treat_as_absolute=True) == scoped
-        except PermissionError:
-            allowed = False
-        return None if allowed else "lab_access"
+            if current is None:
+                return "revoked"
+            if SCOPE_CONSOLE_CONFIG not in current.scopes:
+                return "scope"
+            if not current.permits_lab(scoped) or not getattr(current.user, "html5", True):
+                return "lab_access"
+            try:
+                allowed = await labs.authorize_lab_access(current.user, scoped, db) == scoped
+            except labs.LabAccessDenied:
+                allowed = False
+            return None if allowed else "lab_access"
 
     return authorize
 
@@ -486,7 +487,7 @@ async def list_startup_config_approvals(request: Request, current_user: UserRead
              summary="Decide a startup configuration approval")
 async def decide_startup_config_approval(
     approval_id: str, request: Request, body: StartupDecisionBody,
-    current_user: UserRead = Depends(get_current_user),
+    current_user: UserRead = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ):
     """Approve or deny a waiting save of the signed-in account."""
     if (refusal := _session_required(request)) is not None:
@@ -499,6 +500,10 @@ async def decide_startup_config_approval(
             # The account's access may have changed since the request.
             if (denied := _html5_denied(current_user)) is not None:
                 return denied
+            try:
+                lab_path = await labs.authorize_lab_access(current_user, lab_path, db)
+            except labs.LabAccessDenied:
+                return _failure(403, "Access denied.")
             lab = _lab(current_user, lab_path)
             if isinstance(lab, JSONResponse):
                 return lab

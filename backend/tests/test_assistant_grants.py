@@ -9,6 +9,7 @@ restriction, account lifecycle and role — must hold for a grant unchanged,
 while the account's own token list, limits and revocation never see it.
 """
 
+import json
 import logging
 import re
 import time
@@ -23,9 +24,9 @@ from app.config import get_settings
 from app.database import get_db
 from app.main import app
 from app.models.api_token import ApiToken
+from app.models.lab import LabMeta
 from app.models.user import User
 from app.services import api_tokens
-from app.services.lab_service import LabService
 from app.services.lifecycle_operations import LifecycleOperationService, RunnerCredential
 from app.services.node_runtime_service import NodeRuntimeService
 from tests.api_token_fakes import (
@@ -33,6 +34,7 @@ from tests.api_token_fakes import (
     AsyncFacade,
     account,
     bearer,
+    lab_document,
     rows,
     seed,
     session_cookies,
@@ -40,11 +42,11 @@ from tests.api_token_fakes import (
     touch,
     user_row,
     with_session,
-    write_lab,
 )
 
 ALPHA = "/api/labs/lanes/alpha/lab.json"
 BETA = "/api/labs/lanes/beta/lab.json"
+SHARED = "/api/labs/Shared/public.json"
 TOKENS = "/api/account/api-tokens"
 
 
@@ -52,6 +54,17 @@ def grant(username="alice", role="user", *, scopes=("labs:read",), lab_prefix=No
     return api_tokens.issue_assistant_grant(
         account(username, role), scopes=scopes, lab_prefix=lab_prefix, ttl_seconds=ttl_seconds, **kw
     )
+
+
+def seed_lab_account(engine, alice):
+    seed(engine, alice, user_row("bob"))
+    seed(engine, *(
+        LabMeta(
+            id=uuid.uuid5(uuid.NAMESPACE_URL, route), filename=route.removeprefix("/api/labs/"),
+            path=route.removeprefix("/api/labs"), name=name, owner=owner,
+        )
+        for route, name, owner in ((ALPHA, "Alpha", "alice"), (BETA, "Beta", "bob"), (SHARED, "Public", "bob"))
+    ))
 
 
 def reason(response) -> str | None:
@@ -104,13 +117,10 @@ def labs(tmp_path, monkeypatch):
         path = tmp_path / folder
         path.mkdir(exist_ok=True)
         monkeypatch.setattr(settings, field, path)
-    for relative, name in (("lanes/alpha/lab.json", "Alpha"), ("lanes/beta/lab.json", "Beta")):
-        write_lab(settings.LABS_DIR, relative, name)
-
-    async def unregistered(self, filename):
-        return None
-
-    monkeypatch.setattr(LabService, "get_lab_by_filename", unregistered)
+    for route, name in ((ALPHA, "Alpha"), (BETA, "Beta"), (SHARED, "Public")):
+        path = settings.LABS_DIR / route.removeprefix("/api/labs/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**lab_document(name), "id": str(uuid.uuid5(uuid.NAMESPACE_URL, route))}))
     monkeypatch.setattr(NodeRuntimeService, "enrich_node", lambda self, lab_id, node_id, node: dict(node))
     return settings.LABS_DIR
 
@@ -197,7 +207,7 @@ class TestIssuance:
 @pytest.mark.asyncio
 class TestAuthentication:
     async def test_a_grant_reads_a_lab_through_the_real_route_and_writes_no_row(self, http, engine):
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant()
 
         response = await http.get(ALPHA, headers=bearer(issued.raw))
@@ -206,8 +216,16 @@ class TestAuthentication:
         assert response.json()["data"]["owner"] == "alice"
         assert rows(engine, ApiToken) == []
 
+    async def test_an_unrestricted_grant_still_enforces_current_lab_ownership(self, http, engine):
+        seed_lab_account(engine, user_row("alice", folder="/elsewhere"))
+        headers = bearer(grant().raw)
+
+        assert (await http.get(ALPHA, headers=headers)).status_code == 200
+        assert (await http.get(BETA, headers=headers)).status_code == 403
+        assert (await http.get(SHARED, headers=headers)).status_code == 200
+
     async def test_the_connection_check_names_the_grant_by_its_prefix(self, http, engine):
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant()
 
         response = await http.get(f"{TOKENS}/connection", headers=bearer(issued.raw))
@@ -217,7 +235,7 @@ class TestAuthentication:
         assert (token["id"], token["prefix"]) == (str(issued.principal.id), issued.principal.prefix)
 
     async def test_a_read_grant_cannot_operate_nodes(self, http, engine):
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant()
 
         response = await http.get(f"{ALPHA}/nodes/1/start", headers=bearer(issued.raw))
@@ -225,7 +243,7 @@ class TestAuthentication:
         assert (response.status_code, reason(response)) == (403, "insufficient_scope")
 
     async def test_a_restricted_grant_stays_inside_its_folder(self, http, engine):
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant(lab_prefix="lanes/alpha")
 
         inside = await http.get(ALPHA, headers=bearer(issued.raw))
@@ -237,7 +255,7 @@ class TestAuthentication:
         assert (collection.status_code, reason(collection)) == (403, "lab_prefix_restricted")
 
     async def test_a_revoked_grant_is_refused_and_revocation_is_idempotent(self, http, engine):
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant()
         assert (await http.get(ALPHA, headers=bearer(issued.raw))).status_code == 200
 
@@ -250,7 +268,7 @@ class TestAuthentication:
         assert response.headers["www-authenticate"] == 'Bearer error="invalid_token"'
 
     async def test_an_expired_grant_is_refused(self, http, engine, clock):
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant(ttl_seconds=60)
         clock.now += 59
         assert (await http.get(ALPHA, headers=bearer(issued.raw))).status_code == 200
@@ -259,7 +277,7 @@ class TestAuthentication:
         assert (await http.get(ALPHA, headers=bearer(issued.raw))).status_code == 401
 
     async def test_an_account_outside_its_lifecycle_has_no_usable_grant(self, http, engine):
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant()
         touch(engine, User, "alice", expiration=BASE_TIME)
 
@@ -281,7 +299,7 @@ class TestAuthentication:
         assert current.granted_scopes == {"labs:read", "admin"}
 
     async def test_lookup_by_id_follows_the_grant_like_a_token(self, engine, db):
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant(lab_prefix=None)
 
         current = await api_tokens.lookup_pat(db(), issued.principal.id)
@@ -295,7 +313,7 @@ class TestAuthentication:
     async def test_a_background_operation_rechecks_a_grant_like_a_token(self, engine, db, labs):
         """Lifecycle operations keep only the credential's id and re-read it
         before each target; a grant must answer that re-read, then stop it."""
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant(scopes=["nodes:run"])
         service = LifecycleOperationService(session_factory=db)
         credential = RunnerCredential("token", token_id=issued.principal.id, label=issued.principal.prefix)
@@ -317,7 +335,7 @@ class TestAuthentication:
 @pytest.mark.asyncio
 class TestAccountTokens:
     async def test_grants_are_not_listed_counted_or_revocable_from_the_account(self, http, engine, db):
-        seed(engine, with_session("alice", "user"))
+        seed_lab_account(engine, with_session("alice", "user"))
         issued = [grant() for _ in range(api_tokens.MAX_ACTIVE_TOKENS_PER_USER + 1)]
 
         listed = await http.get(TOKENS, cookies=session_cookies("alice"))
@@ -337,7 +355,7 @@ class TestAccountTokens:
         assert len(rows(engine, ApiToken)) == api_tokens.MAX_ISSUES_PER_WINDOW
 
     async def test_a_grant_cannot_reach_token_management(self, http, engine):
-        seed(engine, user_row("alice"))
+        seed_lab_account(engine, user_row("alice"))
         issued = grant(scopes=["labs:read", "labs:write", "nodes:run", "console:config"])
 
         response = await http.get(TOKENS, headers=bearer(issued.raw))
@@ -352,7 +370,7 @@ class TestAccountTokens:
 
 @pytest.mark.asyncio
 async def test_the_secret_reaches_neither_logs_nor_the_audit_trail(http, engine, caplog, audit_events):
-    seed(engine, user_row("alice"))
+    seed_lab_account(engine, user_row("alice"))
     issued = grant()
     caplog.set_level(logging.DEBUG)
 

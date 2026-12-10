@@ -30,18 +30,19 @@ from app.services import lab_assistant_agent as agent
 from app.services import lab_assistant_model as model
 from app.services import mcp_tools
 from app.services.lab_assistant import LabAssistantService
-from app.services.lab_service import LabService
 from app.services.node_runtime_service import NodeRuntimeService
-from tests.api_token_fakes import AsyncFacade, account, seed, user_row
+from tests.api_token_fakes import AsyncFacade, account, seed, touch, user_row
 from tests.test_lab_assistant import (
     BASE,
     EXISTING_FILE,
+    EXISTING_ID,
     FakeModel,
     event,
     existing_lab,
     fake_catalog,
     layout_lab,
     parse_sse,
+    register_assistant_lab,
     two_router_design,
     write_lab,
 )
@@ -138,6 +139,7 @@ def engine(tmp_path):
     async def open_db():
         yield AsyncFacade(engine)
 
+    register_assistant_lab(engine, LAB, lab_id=EXISTING_ID)
     engine.open_db = open_db
     yield engine
     engine.dispose()
@@ -176,11 +178,6 @@ def make_service(engine, monkeypatch):
     monkeypatch.setattr(NodeRuntimeService, "enrich_nodes", lambda self, doc: dict(doc["nodes"]))
     monkeypatch.setattr(NodeRuntimeService, "enrich_node", lambda self, lab_id, node_id, node: dict(node))
 
-    async def unregistered(self, filename):
-        return None
-
-    monkeypatch.setattr(LabService, "get_lab_by_filename", unregistered)
-
     def build(*steps, legacy=None, probe=False):
         script = Script(*steps)
         instance = LabAssistantService(
@@ -198,6 +195,7 @@ def make_service(engine, monkeypatch):
 @pytest_asyncio.fixture
 async def client(engine, who, labs, monkeypatch):  # noqa: F811
     monkeypatch.setitem(real_app.dependency_overrides, get_db, lambda: AsyncFacade(engine))
+    monkeypatch.setattr(mcp_tools, "async_session_maker", lambda: AsyncFacade(engine))
     monkeypatch.setitem(real_app.dependency_overrides, get_current_user, lambda: who["user"])
     write_lab(labs, LAB, layout_lab())
     async with AsyncClient(transport=ASGITransport(app=real_app), base_url="http://testserver") as api:
@@ -887,11 +885,14 @@ async def test_an_audit_failure_does_not_fail_the_turn(client, make_service, aud
 # -- confinement --------------------------------------------------------------------------------------------------
 
 
-async def test_a_users_tools_cannot_reach_another_users_labs(client, make_service, labs):
+async def test_a_users_tools_cannot_reach_another_users_labs(client, make_service, labs, engine, who):
     other = existing_lab()
     other["meta"]["name"] = "BobSecretLab"
-    other["id"] = "33333333-3333-3333-3333-333333333333"
+    other["id"] = "c3333333-3333-3333-3333-333333333333"
     write_lab(labs, "bob/other.json", other)
+    register_assistant_lab(engine, "bob/other.json", owner="bob", lab_id=other["id"])
+    touch(engine, User, "alice", folder="/")
+    who["user"] = account("alice", "user", "/")
     service = make_service(
         use(
             call("get_lab", lab="bob/other.json"),
@@ -908,6 +909,17 @@ async def test_a_users_tools_cannot_reach_another_users_labs(client, make_servic
     assert not any("BobSecretLab" in text or "3333333" in text for text in results)
     assert not any("BobSecretLab" in json.dumps(step) for step in turn["steps"])
     assert "Existing" in results[2]
+
+
+async def test_tools_read_an_owned_lab_outside_the_configured_folder(client, make_service, engine, who):
+    touch(engine, User, "alice", folder="/elsewhere")
+    who["user"] = account("alice", "user", "/elsewhere")
+    service = make_service(use(call("get_lab", lab=LAB)), say("I can read my lab."))
+
+    turn, _events = await run_turn(client, service)
+
+    assert turn["status"] == "succeeded"
+    assert [(step["tool"], step["status"]) for step in turn["steps"]] == [("get_lab", "ok")]
 
 
 async def test_api_get_stays_inside_its_allowlist_and_redacts(client, make_service):

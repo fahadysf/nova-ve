@@ -607,7 +607,11 @@ async def test_unknown_or_traversal_recording_ids_return_404(api_client):
 
 
 @pytest.mark.asyncio
-async def test_permission_denied(api_client):
+async def test_permission_denied(api_client, monkeypatch):
+    async def get_lab(_service, _path):
+        return SimpleNamespace(owner="admin")
+
+    monkeypatch.setattr("app.routers.recordings.LabService.get_lab_by_filename", get_lab)
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
         role="user", folder="/other", username="outsider"
     )

@@ -11,7 +11,7 @@ import re
 import shutil
 import subprocess
 import uuid
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from functools import partial
@@ -64,7 +64,7 @@ from app.services.docker_image_service import DockerImageError
 from app.services import audit_service, console_logins
 from app.services.html5_service import Html5SessionError, Html5SessionService, terminal_color_scheme
 from app.services.lab_annotations import read_annotations
-from app.services.lab_paths import find_runtime_lab_path, publish_runtime_event
+from app.services.lab_paths import find_runtime_lab_path, lab_identity, publish_runtime_event, read_canonical_lab
 from app.services.mac_address import is_unicast_mac
 from app.services.node_settings import (
     NODE_FIELDS_EDITABLE_WHILE_RUNNING,
@@ -77,6 +77,7 @@ from app.services.lab_service import (
     keep_ids_retired,
     HIGH_WATER_FIELDS,
     LEGACY_SCHEMA_ERROR,
+    LabAccessDenied,
     LabIdExhaustedError,
     LabMembershipPathError,
     LabService,
@@ -85,7 +86,9 @@ from app.services.lab_service import (
     _normalize_relative_lab_path,
     allocate_network_id,
     allocate_node_id,
+    bind_authorized_lab,
     build_relative_lab_path,
+    check_authorized_lab_identity,
     lab_membership_lock,
     locked_lab_async,
 )
@@ -336,10 +339,6 @@ def _scoped_lab_path(current_user: UserRead, raw_path: str, treat_as_absolute: b
     return f"{root}/{normalized}"
 
 
-class LabAccessDenied(Exception):
-    """The caller may not open the lab named by the route's ``lab_path``."""
-
-
 def lab_access_denied_handler(_request: Request, _exc: LabAccessDenied) -> JSONResponse:
     return JSONResponse(
         status_code=403,
@@ -347,30 +346,83 @@ def lab_access_denied_handler(_request: Request, _exc: LabAccessDenied) -> JSONR
     )
 
 
+def _existing_lab_path(raw_path: str) -> str:
+    """Return the canonical path used for both access and lab storage."""
+    try:
+        normalized = _normalize_relative_lab_path(raw_path)
+        if normalized != _normalize_relative_lab_path(normalized):
+            raise PermissionError("Access denied.")
+        root = _labs_dir()
+        candidate = root / normalized
+        resolved = candidate.resolve()
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise PermissionError("Access denied.") from exc
+    if resolved != candidate:
+        raise PermissionError("Access denied.")
+    return normalized
+
+
+def can_access_lab(user: UserRead, path: str, owner: str | None) -> bool:
+    """Decide access to a canonical lab path using its registered owner."""
+    return (
+        getattr(user, "role", None) == "admin"
+        or path.startswith("Shared/")
+        or (owner is not None and owner == user.username)
+    )
+
+
+async def _authorize_lab(user: UserRead, raw_path: str, db: AsyncSession) -> tuple[str, str | None]:
+    try:
+        path = await asyncio.to_thread(_existing_lab_path, raw_path)
+    except PermissionError as exc:
+        raise LabAccessDenied(str(exc)) from exc
+    if not can_access_lab(user, path, None):
+        lab = await LabService(db).get_lab_by_filename(path)
+        if lab is None or not can_access_lab(user, path, lab.owner):
+            raise LabAccessDenied("Access denied.")
+        return path, str(getattr(lab, "id", None) or "") or None
+    return path, None
+
+
+async def authorize_lab_access(user: UserRead, raw_path: str, db: AsyncSession) -> str:
+    """Authorize against the registered owner or the top-level Shared folder."""
+    path, _ = await _authorize_lab(user, raw_path, db)
+    return path
+
+
+def _shared_lab_identity(path: str) -> str | None:
+    root = _labs_dir()
+    return lab_identity(read_canonical_lab(root, root / path))
+
+
 async def require_lab_access(
     lab_path: str,
     current_user: UserRead = Depends(get_current_user),
-) -> str:
-    """Refuse a ``{lab_path}`` outside the caller's folder or ``/Shared`` (#327).
-
-    Every lab-path route declares this as a dependency, so the refusal comes
-    before the handler validates its body, reads the lab or touches the host.
-    """
-    try:
-        return _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
-    except PermissionError as exc:
-        raise LabAccessDenied(str(exc)) from exc
+    db: AsyncSession = Depends(get_db),
+) -> AsyncIterator[str]:
+    """Refuse lab access before a route can read its contents or touch the host."""
+    path, lab_id = await _authorize_lab(current_user, lab_path, db)
+    if current_user.role == "admin":
+        yield path
+        return
+    if path.startswith("Shared/"):
+        lab_id = await asyncio.to_thread(_shared_lab_identity, path)
+    elif not lab_id:
+        raise LabAccessDenied("Access denied.")
+    with bind_authorized_lab(path, lab_id):
+        yield path
 
 
 LAB_ACCESS = Depends(require_lab_access)
 
 
 def _can_open_lab(current_user: UserRead, lab_path: str) -> bool:
+    """Permit conflict details only when access can be verified without the DB."""
     try:
-        _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        path = _existing_lab_path(lab_path)
     except PermissionError:
         return False
-    return True
+    return can_access_lab(current_user, path, None)
 
 
 def _console_relay_needed() -> bool:
@@ -871,7 +923,7 @@ async def update_lab(
 ):
     lab_service = LabService(db)
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {
             "code": 403,
@@ -950,7 +1002,7 @@ async def get_topology(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        data = _read_lab_data(_scoped_lab_path(current_user, lab_path, treat_as_absolute=True))
+        data = _read_lab_data(_existing_lab_path(lab_path))
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -990,7 +1042,7 @@ async def update_topology(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {
             "code": 403,
@@ -1166,7 +1218,7 @@ async def list_nodes(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
@@ -1201,7 +1253,7 @@ async def node_catalog(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        _read_lab_data(_scoped_lab_path(current_user, lab_path, treat_as_absolute=True))
+        _read_lab_data(_existing_lab_path(lab_path))
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -1243,7 +1295,7 @@ async def create_node(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
@@ -1588,7 +1640,7 @@ async def create_nodes_from_paired_template(
         )
 
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return _json_error(
             403,
@@ -1891,7 +1943,7 @@ async def create_nodes_batch(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
@@ -2004,7 +2056,7 @@ async def list_interfaces(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        data = _read_lab_data(_scoped_lab_path(current_user, lab_path, treat_as_absolute=True))
+        data = _read_lab_data(_existing_lab_path(lab_path))
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -2051,7 +2103,7 @@ async def get_node(
     # ``/var/lib/nova-ve/labs/<file>.json/nodes/<id>`` as a lab JSON,
     # which raises NotADirectoryError → 500. See issue #216.
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
@@ -2094,7 +2146,7 @@ async def update_node(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {
             "code": 403,
@@ -2286,7 +2338,7 @@ async def delete_node(
     if_match: Annotated[str | None, Header()] = None,
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
@@ -2438,7 +2490,7 @@ async def start_node(
     expected_lab_id: ExpectedLabId = None,
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         await cluster_service.require_state(db)
         try:
             data = _read_lab_data(scoped_path)
@@ -2593,7 +2645,7 @@ async def stop_node(
     expected_lab_id: ExpectedLabId = None,
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         # The snapshot verified here is the one dispatched to the runtime, which
         # addresses nodes by that snapshot's lab id.
@@ -2642,7 +2694,7 @@ async def capture_iol_snapshot(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         _, cancelled = await run_mutation(
             lambda: NodeRuntimeService().capture_iol_snapshot(data, node_id)
@@ -2730,7 +2782,7 @@ async def download_iol_snapshot(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = await run_in_threadpool(_read_lab_data, scoped_path)
     except LegacyLabSchemaError as exc:
         return _json_error(422, _legacy_schema_response(exc))
@@ -2752,7 +2804,7 @@ async def wipe_node(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         await cluster_service.require_state(db)
         async with cluster_service.exclusive(str(data.get("id", "")), [node_id]):
@@ -2801,7 +2853,7 @@ async def node_logs(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        data = _read_lab_data(_scoped_lab_path(current_user, lab_path, treat_as_absolute=True))
+        data = _read_lab_data(_existing_lab_path(lab_path))
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -2842,7 +2894,7 @@ async def node_console(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         console = await _on_owner(
             str(data.get("id")), node_id,
@@ -2886,7 +2938,7 @@ async def node_qemu_preview(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         preview = await _on_owner(
             str(data.get("id")), node_id,
@@ -2909,7 +2961,7 @@ async def node_telnet(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         console = await _on_owner(
             str(data.get("id")), node_id,
@@ -2964,7 +3016,7 @@ async def node_rdp(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         console = await _on_owner(
             str(data.get("id")), node_id,
@@ -3063,7 +3115,7 @@ async def node_external_console(
         }
 
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         runtime_service = NodeRuntimeService()
         lab_id = str(data.get("id", "")).strip()
@@ -3203,7 +3255,7 @@ async def node_html5(
         }
 
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         runtime_service = NodeRuntimeService()
         console_info = await _on_owner(
@@ -3343,7 +3395,7 @@ async def node_console_close(
             "message": f"Unknown console mode {console!r}; expected 'primary' or 'second'.",
         }
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {
             "code": 403,
@@ -3379,7 +3431,7 @@ async def list_networks(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        data = _read_lab_data(_scoped_lab_path(current_user, lab_path, treat_as_absolute=True))
+        data = _read_lab_data(_existing_lab_path(lab_path))
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -3410,7 +3462,7 @@ async def create_network(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {
             "code": 403,
@@ -3468,7 +3520,7 @@ async def update_network(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {
             "code": 403,
@@ -3603,7 +3655,7 @@ async def delete_network(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {
             "code": 403,
@@ -3696,7 +3748,7 @@ async def patch_node_interface(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {"code": 403, "status": "fail", "message": str(e)}
 
@@ -3808,7 +3860,7 @@ async def list_node_interfaces_v2(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        data = _read_lab_data(_scoped_lab_path(current_user, lab_path, treat_as_absolute=True))
+        data = _read_lab_data(_existing_lab_path(lab_path))
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
     except FileNotFoundError:
@@ -3850,7 +3902,7 @@ async def get_interface_live_mac(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
@@ -3973,7 +4025,7 @@ async def put_layout(
     current_user: UserRead = Depends(get_current_user),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {"code": 403, "status": "fail", "message": str(e)}
 
@@ -4090,7 +4142,7 @@ async def get_lab(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {
             "code": 403,
@@ -4105,6 +4157,9 @@ async def get_lab(
             400,
             {"code": 400, "status": "fail", "message": "Invalid or absent lab path."},
         )
+
+    if not can_access_lab(current_user, scoped_path, lab.owner if lab is not None else None):
+        raise LabAccessDenied("Access denied.")
 
     if lab:
         data = {
@@ -4219,7 +4274,7 @@ async def delete_lab_guarded(
     """
     lab_service = LabService(db)
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
     except PermissionError as e:
         return {"code": 403, "status": "fail", "message": str(e)}
 
@@ -4231,6 +4286,7 @@ async def delete_lab_guarded(
         existing = {}
     if not isinstance(existing, dict) or not isinstance(existing.get("nodes") or {}, dict):
         existing = {}
+    check_authorized_lab_identity(scoped_path, lab_identity(existing))
     deleted_id = str(existing.get("id") or "")
 
     try:
@@ -4272,10 +4328,19 @@ async def delete_lab_guarded(
     except ClusterError as exc:
         return exc.envelope()
     except SharedCloudReferenceError as e:
+        if current_user.role != "admin":
+            return {
+                "code": 409,
+                "status": "fail",
+                "message": "Cannot delete: a shared network is used by another lab.",
+                "reason": "shared_network_in_use",
+                "data": {"reference_count": len(e.references)},
+            }
         return {
             "code": 409,
             "status": "fail",
             "message": e.message,
+            "reason": "shared_network_in_use",
             "data": {"references": e.references},
         }
     except NodeRuntimeError as e:
@@ -4320,7 +4385,7 @@ async def move_lab(
 ):
     lab_service = LabService(db)
     try:
-        scoped_path = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        scoped_path = _existing_lab_path(lab_path)
         scoped_target = _scoped_folder_path(current_user, request.target_folder, treat_as_absolute=True)
     except PermissionError as e:
         return {
@@ -4371,6 +4436,9 @@ async def move_lab(
         lab = await lab_service.get_lab_by_filename(scoped_path)
         if not source.is_file():
             return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+        owner = lab.owner if lab is not None else None
+        if not can_access_lab(current_user, scoped_path, owner) or not can_access_lab(current_user, new_relative, owner):
+            return {"code": 403, "status": "fail", "message": "Access denied."}
         try:
             same_directory = os.path.samestat(original_directory, target_ancestor.stat())
         except (FileNotFoundError, NotADirectoryError):
@@ -4382,6 +4450,7 @@ async def move_lab(
                 data = json.load(lab_json)
         except (OSError, ValueError):
             data = None
+        check_authorized_lab_identity(scoped_path, lab_identity(data) if isinstance(data, dict) else None)
         if (refusal := _lab_identity_refusal(data, expected_lab_id)) is not None:
             return refusal
         try:

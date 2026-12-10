@@ -36,7 +36,7 @@ from app.routers.lab_build import (
     BuildTarget,
     ResourceEstimate,
 )
-from app.routers.labs import LAB_ACCESS, _lab_revision, _scoped_lab_path
+from app.routers.labs import LAB_ACCESS, _lab_revision, _existing_lab_path
 from app.schemas.user import UserRead
 from app.services import audit_service
 from app.services.async_utils import notify_after_mutation
@@ -287,7 +287,7 @@ async def edit_lab(
     `Idempotency-Key` to recover a lost reply.
     """
     try:
-        filename = _scoped_lab_path(current_user, lab_path, treat_as_absolute=True)
+        filename = _existing_lab_path(lab_path)
         require_safe_build_nodes(request, batch.add.nodes)
         credential = getattr(request.state, "api_token", None)
         if credential is not None and not credential.permits_lab(filename):
@@ -369,7 +369,7 @@ class LabAnnotationsResponse(BaseModel):
 
 def _readable_lab(request: Request, user: UserRead, lab_path: str) -> str:
     """The lab's filename, if both the account and any token may open it."""
-    filename = _scoped_lab_path(user, lab_path, treat_as_absolute=True)
+    filename = _existing_lab_path(lab_path)
     credential = getattr(request.state, "api_token", None)
     if credential is not None and not credential.permits_lab(filename):
         raise PermissionError("Access denied.")

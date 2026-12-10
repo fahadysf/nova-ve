@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.openapi import COMMON_RESPONSES
-from app.routers.labs import LAB_ACCESS, _scoped_lab_path
+from app.routers.labs import LAB_ACCESS, _can_open_lab
 from app.schemas.network import (
     NATCloudValidate,
     NetworkConfigValidate,
@@ -136,11 +136,7 @@ def _read_lab_or_error(lab_path: str):
 
 
 def _can_open(user: UserRead, lab_path: str) -> bool:
-    try:
-        _scoped_lab_path(user, lab_path, treat_as_absolute=True)
-    except PermissionError:
-        return False
-    return True
+    return _can_open_lab(user, lab_path)
 
 
 @router.get("/{lab_path:path}/networks", dependencies=[LAB_ACCESS],
@@ -314,6 +310,11 @@ async def delete_network(
     try:
         await network_service.delete_network(lab_path, network_id)
     except NetworkServiceError as exc:
+        if current_user.role != "admin" and "references" in exc.extra:
+            return JSONResponse(status_code=exc.code, content={
+                "code": exc.code, "status": "fail",
+                "message": "Cannot delete a network used by another lab.",
+            })
         body: Dict[str, Any] = {
             "code": exc.code,
             "status": "fail",
@@ -460,6 +461,11 @@ async def set_network_sharing(
     try:
         payload, changed = await network_service.set_sharing(lab_path, network_id, request.shared)
     except NetworkServiceError as exc:
+        if current_user.role != "admin" and "references" in exc.extra:
+            return JSONResponse(status_code=exc.code, content={
+                "code": exc.code, "status": "fail",
+                "message": "Cannot stop sharing a network used by another lab.",
+            })
         return _service_error_response(exc)
     if changed:
         await audit_service.record(
