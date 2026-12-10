@@ -62,3 +62,11 @@ export function portForwardInterfaces(extras: Record<string, unknown>, ethernet:
   }));
   return [{ value: '', label: hasMgmtNic(extras) ? 'Management NIC' : 'First interface' }, ...dataInterfaces];
 }
+
+/** Where a forward ends inside the node: its own port, or an address with a port. */
+export function forwardTarget(forward: Pick<PortForwardRule, 'target_ip' | 'target_port'>): string {
+  const address = String(forward.target_ip ?? '').trim();
+  return !address || address.startsWith('127.')
+    ? `port ${forward.target_port}`
+    : `${address}:${forward.target_port}`;
+}

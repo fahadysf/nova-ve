@@ -27,6 +27,7 @@ describe('NodeForwardList', () => {
       port_forwards: [
         { id: 'web', protocol: 'tcp', host_port: 40001, target_port: 8080, target_ip: '10.0.0.9', console_role: null },
         { id: 'console-primary', protocol: 'tcp', host_port: 20001, target_port: 22, target_ip: '', console_role: 'primary' },
+        { id: 'site', protocol: 'tcp', host_port: 40002, target_port: 80, target_ip: '127.0.0.1', console_role: null },
       ],
     });
     render(NodeForwardList, { props: { labId: 'lab/edge', node } });
@@ -34,7 +35,8 @@ describe('NodeForwardList', () => {
     expect(await screen.findByText('TCP 40001')).toBeTruthy();
     expect(valueOf('Forward host')).toBe(window.location.hostname);
     expect(valueOf('TCP 40001')).toBe('10.0.0.9:8080');
-    expect(valueOf('TCP 20001')).toBe('node address:22');
+    expect(valueOf('TCP 20001')).toBe('port 22, primary console');
+    expect(valueOf('TCP 40002')).toBe('port 80');
     expect(apiGetData).toHaveBeenCalledWith('/labs/lab/edge/nodes/7/console', { suppressToast: true, retry: 0 });
   });
 
@@ -50,8 +52,8 @@ describe('NodeForwardList', () => {
 
     expect(await screen.findByText('TCP 40001')).toBeTruthy();
     expect(valueOf('Forward host')).toBe('127.0.0.1');
-    expect(valueOf('TCP 40001')).toBe('node address:8080');
-    expect(valueOf('UDP 40002')).toBe('node address:53 on agent-2');
+    expect(valueOf('TCP 40001')).toBe('port 8080');
+    expect(valueOf('UDP 40002')).toBe('port 53 on agent-2');
   });
 
   it('says the forwards are unavailable when they cannot be read', async () => {

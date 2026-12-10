@@ -47,7 +47,20 @@
   {#if rules.length > 0}
     <div class="flex flex-col gap-3">
       {#each rules as rule, index (index)}
-        <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+        <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-[auto_repeat(5,minmax(0,1fr))]">
+          <div class="flex items-end">
+            <button
+              type="button"
+              aria-label="Remove forward {index + 1}"
+              data-testid="pf-{index}-remove"
+              title="Remove forward"
+              class="rounded-xl border border-slate-800 p-2 text-slate-400 hover:text-slate-100 disabled:text-slate-600"
+              {disabled}
+              on:click={() => set(removePortForward(rules, index))}
+            >
+              <X size={14} />
+            </button>
+          </div>
           <div class="block">
             <label for="pf-{index}-protocol" class={labelClass}>Protocol</label>
             <select
@@ -126,7 +139,7 @@
               type="text"
               autocomplete="off"
               spellcheck="false"
-              placeholder="the node's own address"
+              placeholder="this node"
               data-testid="pf-{index}-target-ip"
               {disabled}
               class={inputClass}
@@ -154,19 +167,6 @@
               <option value="primary">Primary console</option>
               <option value="second">Secondary console</option>
             </select>
-          </div>
-          <div class="flex items-end">
-            <button
-              type="button"
-              aria-label="Remove forward {index + 1}"
-              data-testid="pf-{index}-remove"
-              title="Remove forward"
-              class="rounded-xl border border-slate-800 p-2 text-slate-400 hover:text-slate-100 disabled:text-slate-600"
-              {disabled}
-              on:click={() => set(removePortForward(rules, index))}
-            >
-              <X size={14} />
-            </button>
           </div>
         </div>
       {/each}
