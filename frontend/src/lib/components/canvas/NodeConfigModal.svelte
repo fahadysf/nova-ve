@@ -20,6 +20,7 @@
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
   import NodeConsolePassword from './NodeConsolePassword.svelte';
   import NodeMgmtNic from './NodeMgmtNic.svelte';
+  import NodePortForwards from './NodePortForwards.svelte';
 
   export let open = false;
   export let mode: 'create' | 'edit' = 'create';
@@ -1278,6 +1279,16 @@
               disabled={isStoppedOnly('extras')}
               on:change={(event) => patchExtras(event.detail)}
             />
+
+            {#if ['qemu', 'docker'].includes(node?.type ?? selectedTemplate?.type ?? '')}
+              <NodePortForwards
+                nodeType={node?.type ?? selectedTemplate?.type}
+                {ethernet}
+                {extras}
+                disabled={isStoppedOnly('extras')}
+                on:change={(event) => patchExtras(event.detail)}
+              />
+            {/if}
 
             {#if iourcRelevant}
               <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-4" data-testid="iourc-status-panel">
