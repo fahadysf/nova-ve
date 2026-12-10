@@ -325,3 +325,42 @@ def test_a_dead_forward_proxy_is_respawned_when_the_console_is_opened(monkeypatc
         "node_pid": 900, "target_ip": "127.0.0.1",
     }]
     assert (updated["console_proxy_pid"], updated["port_forwards"][0]["proxy_pid"]) == (4311, 4311)
+
+
+def _recording_proxy_start(monkeypatch) -> list[dict]:
+    calls: list[dict] = []
+    monkeypatch.setattr(host_net, "console_proxy_start", lambda **kwargs: calls.append(kwargs) or 4322)
+    return calls
+
+
+def test_a_qemu_forward_proxy_is_tied_to_the_qemu_process(monkeypatch):
+    calls = _recording_proxy_start(monkeypatch)
+    entry = {
+        "id": "web", "protocol": "tcp", "host_port": 41000, "target_port": 80,
+        "target_ip": "10.10.0.9", "bind_bridge": "novec0den2", "mode": "proxy",
+    }
+
+    pid = NodeRuntimeService()._start_forward_proxy("lab", 7, "qemu", 4321, entry)
+
+    assert pid == 4322
+    assert calls == [{
+        "node_pid": 0, "listen_port": 41000, "target_port": 80, "proto": "tcp",
+        "log_id": host_net.console_proxy_log_id("lab", 7, "pf-web"),
+        "watch_pid": 4321, "target_ip": "10.10.0.9", "bind_bridge": "novec0den2",
+        "netns": None, "lease_mode": False,
+    }]
+
+
+def test_a_forward_from_a_management_namespace_reads_its_target_from_the_lease(monkeypatch):
+    calls = _recording_proxy_start(monkeypatch)
+    entry = {
+        "id": "console-primary", "protocol": "tcp", "host_port": 20001, "target_port": 22,
+        "target_ip": "", "bind_bridge": None, "mode": "oob_netns",
+        "oob_netns": "nve-c0de-d7-oob", "oob_dhcp_lease": True,
+    }
+
+    NodeRuntimeService()._start_forward_proxy("lab", 7, "qemu", 4321, entry)
+
+    assert (calls[0]["netns"], calls[0]["lease_mode"], calls[0]["watch_pid"], calls[0]["target_ip"]) == (
+        "nve-c0de-d7-oob", True, 4321, None,
+    )

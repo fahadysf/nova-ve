@@ -299,7 +299,6 @@ _CONSOLE_PORT_RANGE_SETTINGS: dict[str, tuple[str, int, int]] = {
 }
 
 _DEFAULT_CONSOLE_FORWARD_PORTS: dict[str, int] = {
-    "rdp": 3389,
     "ssh": 22,
     "http": 80,
     "https": 443,
@@ -3066,6 +3065,7 @@ class NodeRuntimeService:
         mgmt: dict[str, Any] | None = None,
         second_console_mode: str | None = None,
         second_console_port: int | None = None,
+        port_forwards: list[dict[str, Any]] | None = None,
     ) -> list[str]:
         """Assemble the base QEMU argv (before user extra-args merge).
 
@@ -3125,19 +3125,22 @@ class NodeRuntimeService:
         # switch between anymore. VNC lands on the allocated port through
         # display arithmetic: display = port - 5900, so the TCP listener
         # sits exactly on console_port (any port >= 5900 works).
-        if console_mode == "vnc":
-            cmd += ["-vnc", f"0.0.0.0:{console_port - 5900}"]
-        else:
-            cmd += ["-serial", f"telnet:0.0.0.0:{console_port},server,nowait"]
+        forwarded_roles = {entry.get("console_role") for entry in port_forwards or [] if entry.get("console_role")}
+        if "primary" not in forwarded_roles:
+            if console_mode == "vnc":
+                cmd += ["-vnc", f"0.0.0.0:{console_port - 5900}"]
+            else:
+                cmd += ["-serial", f"telnet:0.0.0.0:{console_port},server,nowait"]
         # Secondary console backend: QEMU keeps the primary backend and adds
         # a second one — the VNC display coexists with the serial server, and
         # a telnet secondary becomes serial1 (second ``-serial`` argument).
         # The same #276 wildcard-on-range-port rule applies to the second
-        # listener.
-        if second_console_mode == "vnc" and second_console_port:
-            cmd += ["-vnc", f"0.0.0.0:{second_console_port - 5900}"]
-        elif second_console_mode == "telnet" and second_console_port:
-            cmd += ["-serial", f"telnet:0.0.0.0:{second_console_port},server,nowait"]
+        # listener. A console served by a port forward gets no listener.
+        if "second" not in forwarded_roles:
+            if second_console_mode == "vnc" and second_console_port:
+                cmd += ["-vnc", f"0.0.0.0:{second_console_port - 5900}"]
+            elif second_console_mode == "telnet" and second_console_port:
+                cmd += ["-serial", f"telnet:0.0.0.0:{second_console_port},server,nowait"]
         cmd += ["-qmp", f"unix:{qmp_path},server,nowait"]
 
         if machine == "q35" and max_nics > 0:
@@ -3161,7 +3164,15 @@ class NodeRuntimeService:
                 device_args += f",host_mtu={mtu}"
 
             if self._interface_uplink(node_interfaces, index):
-                cmd += ["-netdev", f"user,id=net{index}", "-device", device_args]
+                netdev = f"user,id=net{index}"
+                hostfwds = [
+                    f"hostfwd={entry['protocol']}:0.0.0.0:{entry['host_port']}-:{entry['target_port']}"
+                    for entry in port_forwards or []
+                    if entry["mode"] == "slirp" and entry["interface_index"] == index
+                ]
+                if hostfwds:
+                    netdev += "," + ",".join(hostfwds)
+                cmd += ["-netdev", netdev, "-device", device_args]
             else:
                 # Issue #174: every boot ethernet binds to a real TAP at start.
                 # Connected ifaces have the TAP on the target bridge; unconnected
@@ -3303,6 +3314,9 @@ class NodeRuntimeService:
                 mgmt["bridge"] = lab_bridge["bridge_name"]
                 mgmt["gateway_cidr"] = lab_bridge["gateway_cidr"]
                 mgmt["ip"] = lab_bridge["container_ip_cidr"].split("/", 1)[0]
+        planned_forwards = self._plan_qemu_port_forwards(
+            node=node, attachments=attachments, mgmt=mgmt, lab_data=lab_data
+        )
         ethernet_count = int(node.get("ethernet", 0))
         node_interfaces = node.get("interfaces") or []
 
@@ -3384,6 +3398,7 @@ class NodeRuntimeService:
             mgmt=mgmt,
             second_console_mode=second_console_mode,
             second_console_port=second_console_port,
+            port_forwards=planned_forwards,
         )
         # Compute the NIC indices whose guest carrier starts OFF for the
         # post-spawn QMP set_link calls. Issue #174: every non-uplink iface
@@ -3476,6 +3491,11 @@ class NodeRuntimeService:
             except Exception:
                 self._undo_qemu_start(process, lab_id, node_id)
                 raise
+        try:
+            self._start_forward_proxies(lab_id, node_id, "qemu", process.pid, planned_forwards)
+        except Exception:
+            self._undo_qemu_start(process, lab_id, node_id)
+            raise
 
         return {
             "lab_id": lab_id,
@@ -3512,6 +3532,7 @@ class NodeRuntimeService:
             "tap_names": list(tap_names.values()) + ([mgmt["tap"]] if mgmt is not None else []),
             "mgmt_nic_index": mgmt["index"] if mgmt is not None else None,
             "mgmt": mgmt,
+            "port_forwards": planned_forwards,
             "interface_attachments": [
                 {
                     "interface_index": a["interface_index"],
@@ -3665,8 +3686,7 @@ class NodeRuntimeService:
     def _resolve_effective_port_forwards(self, node: dict[str, Any]) -> list[dict[str, Any]]:
         """Return a node's port forward rules plus a forward for each console that has no rule.
 
-        A console spoken over a network protocol (ssh, http, https, and rdp
-        outside platform desktops) is a port forward to the guest.
+        An ssh, http or https console is a port forward to the guest.
         """
         node_type = str(node.get("type") or "").strip().lower()
         extras = _node_extras(node)
@@ -3684,23 +3704,21 @@ class NodeRuntimeService:
                 rule["id"] = f"console-{role}" if role else f"rule-{index}"
 
         bound_roles = {rule["console_role"] for rule in rules}
-        is_platform_desktop = node_type == "docker" and _platform_desktop_kind(node) is not None
         for role in ("primary", "second"):
             mode = self._console_mode_for_role(node, role)
-            if not mode or role in bound_roles:
+            if mode not in ("ssh", "http", "https") or role in bound_roles:
                 continue
-            if mode in ("ssh", "http", "https") or (mode == "rdp" and not is_platform_desktop):
-                rules.append(
-                    {
-                        "id": f"console-{role}",
-                        "protocol": "tcp",
-                        "host_port": 0,
-                        "target_port": _DEFAULT_CONSOLE_FORWARD_PORTS[mode],
-                        "interface_index": None,
-                        "target_ip": "",
-                        "console_role": role,
-                    }
-                )
+            rules.append(
+                {
+                    "id": f"console-{role}",
+                    "protocol": "tcp",
+                    "host_port": 0,
+                    "target_port": _DEFAULT_CONSOLE_FORWARD_PORTS[mode],
+                    "interface_index": None,
+                    "target_ip": "",
+                    "console_role": role,
+                }
+            )
         return rules
 
     @staticmethod
@@ -4215,6 +4233,37 @@ class NodeRuntimeService:
         hotplug_capable = bool(capabilities.get("hotplug", False)) and machine == "q35"
         return machine, max_nics, hotplug_capable
 
+    def _start_forward_proxies(
+        self, lab_id: str, node_id: int, kind: str, owner_pid: int, planned: list[dict[str, Any]]
+    ) -> None:
+        """Start the proxy of every planned forward.
+
+        An uplink forward (mode ``slirp``) is served by QEMU's user-mode
+        networking and needs none.
+
+        A proxy that fails to start stops the ones already up; the error propagates.
+        """
+        try:
+            for entry in planned:
+                if entry["mode"] == "slirp":
+                    continue
+                entry["proxy_pid"] = self._start_forward_proxy(lab_id, node_id, kind, owner_pid, entry)
+        except Exception:
+            for entry in planned:
+                if entry.get("proxy_pid"):
+                    host_net.console_proxy_stop(int(entry["proxy_pid"]))
+            raise
+
+    def _stop_port_forward_proxies(self, runtime: dict[str, Any], *, console_pids: set[Any]) -> None:
+        """Stop the proxies of a node's port forwards; those in ``console_pids`` are stopped by the caller."""
+        for entry in runtime.get("port_forwards") or []:
+            proxy_pid = entry.get("proxy_pid") if isinstance(entry, dict) else None
+            if proxy_pid and proxy_pid not in console_pids:
+                try:
+                    host_net.console_proxy_stop(int(proxy_pid))
+                except Exception:
+                    pass
+
     def _start_forward_proxy(
         self, lab_id: str, node_id: int, kind: str, owner_pid: int, entry: dict[str, Any]
     ) -> int:
@@ -4224,7 +4273,7 @@ class NodeRuntimeService:
         the QEMU process the helper ties a bridge or namespace target to.
         """
         shape: dict[str, Any] = (
-            {"node_pid": owner_pid, "target_ip": entry["target_ip"]}
+            {"target_ip": entry["target_ip"]}
             if kind == "docker"
             else {
                 "watch_pid": owner_pid,
@@ -4235,6 +4284,7 @@ class NodeRuntimeService:
             }
         )
         return host_net.console_proxy_start(
+            node_pid=owner_pid if kind == "docker" else 0,
             listen_port=int(entry["host_port"]),
             target_port=int(entry["target_port"]),
             proto=entry["protocol"],
@@ -4256,6 +4306,8 @@ class NodeRuntimeService:
             owner_pid = int(runtime.get("pid") or 0)
             changed = False
             for entry in runtime.get("port_forwards") or []:
+                if entry["mode"] == "slirp":
+                    continue
                 proxy_pid = entry.get("proxy_pid")
                 if proxy_pid and host_net.console_proxy_alive(int(proxy_pid)):
                     continue
@@ -4546,12 +4598,8 @@ class NodeRuntimeService:
         # the privileged helper.  A console whose rule is a port forward is
         # served by that forward's proxy.
         try:
-            for entry in planned_forwards:
-                entry["proxy_pid"] = self._start_forward_proxy(lab_id, node_id, "docker", pid, entry)
+            self._start_forward_proxies(lab_id, node_id, "docker", pid, planned_forwards)
         except Exception as exc:
-            for entry in planned_forwards:
-                if entry["proxy_pid"]:
-                    host_net.console_proxy_stop(int(entry["proxy_pid"]))
             self._discard_docker_container(docker_binary, container_name, pid, provisioned_host_ends)
             raise NodeRuntimeError(f"Failed to start a port forward proxy: {exc}") from exc
 
@@ -7326,8 +7374,7 @@ class NodeRuntimeService:
             pid_create_time = None
 
         try:
-            for entry in planned_forwards:
-                entry["proxy_pid"] = self._start_forward_proxy(lab_id, node_id, "docker", pid, entry)
+            self._start_forward_proxies(lab_id, node_id, "docker", pid, planned_forwards)
         except Exception as exc:
             _logger.warning(
                 "port forward proxies failed to start while reconciling lab=%s node=%s: %s",
@@ -7696,6 +7743,7 @@ class NodeRuntimeService:
 
     def _terminate_qemu_runtime(self, runtime: dict[str, Any], *, confirm_stopped: bool = False) -> None:
         pid = runtime.get("pid")
+        self._stop_port_forward_proxies(runtime, console_pids=set())
         if not pid:
             if confirm_stopped:
                 raise NodeRuntimeError("QEMU runtime has no process identity to verify.")
@@ -7828,14 +7876,7 @@ class NodeRuntimeService:
             except Exception:
                 pass
 
-        console_proxies = {second_proxy_pid, proxy_pid}
-        for entry in runtime.get("port_forwards") or []:
-            forward_pid = entry.get("proxy_pid") if isinstance(entry, dict) else None
-            if forward_pid and forward_pid not in console_proxies:
-                try:
-                    host_net.console_proxy_stop(int(forward_pid))
-                except Exception:
-                    pass
+        self._stop_port_forward_proxies(runtime, console_pids={second_proxy_pid, proxy_pid})
 
         try:
             subprocess.run(
