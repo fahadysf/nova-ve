@@ -263,6 +263,94 @@ def test_agent_requires_mutual_tls_bound_to_its_host_id_and_tunnels_consoles(
     echo.close()
 
 
+def test_agent_tunnel_reaches_only_the_ports_a_nodes_runtime_owns(cluster_env, monkeypatch, tmp_path):
+    authority = cluster_registry.pki()
+    directory = tmp_path / "agent"
+    _issue(directory, authority, HOST_ID)
+
+    def listener(banner: bytes) -> socket.socket:
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = server.accept()
+                except OSError:
+                    return
+                with connection:
+                    connection.sendall(banner)
+
+        threading.Thread(target=serve, daemon=True).start()
+        return server
+
+    console, forward, stranger = listener(b"console"), listener(b"forward"), listener(b"stranger")
+    monkeypatch.setattr(AgentCore, "status", lambda self: {"ok": True})
+    monkeypatch.setattr(AgentCore, "query", lambda self, name, lab_id, node_id, args: {
+        "port": console.getsockname()[1],
+        "port_forwards": [{"id": "web", "protocol": "tcp", "host_port": forward.getsockname()[1]}],
+    })
+    config = {"host_id": HOST_ID, "listen": "127.0.0.1", "port": _free_port(), "tunnel_port": _free_port()}
+
+    with _Server(lambda ready, stop: cluster_agent.serve(config, directory, ready, stop)):
+        context = authority.client_context()
+
+        async def banner(**request):
+            reader, _writer = await tunnel_connect(
+                "127.0.0.1", config["tunnel_port"], context, pki.agent_server_name(HOST_ID),
+                {"lab_id": LAB_ID, "node_id": 1, **request},
+            )
+            return await asyncio.wait_for(reader.readline(), 5)
+
+        assert asyncio.run(banner()) == b"console"
+        assert asyncio.run(banner(forward="web")) == b"forward"
+        with pytest.raises(OSError, match="unknown port forward"):
+            asyncio.run(banner(forward="stranger"))
+    for server in (console, forward, stranger):
+        server.close()
+
+
+def test_a_remote_nodes_tcp_forwards_become_ports_on_the_controller(monkeypatch):
+    monkeypatch.setattr(cluster_registry, "hosts", {HOST_ID: {"id": HOST_ID, "address": "10.0.0.5", "tunnel_port": 8443}})
+    monkeypatch.setattr(cluster_registry, "target", lambda entry: HOST_ID)
+    monkeypatch.setattr(cluster_registry, "pki", lambda: SimpleNamespace(client_context=lambda: None))
+    monkeypatch.setattr(cluster_registry, "query", lambda name, entry, **args: {
+        "console": "ssh", "host": "127.0.0.1", "port": 20001,
+        "port_forwards": [
+            {"id": "console-primary", "protocol": "tcp", "host_port": 20001, "console_role": "primary", "mode": "proxy"},
+            {"id": "web", "protocol": "tcp", "host_port": 40001, "console_role": None, "mode": "proxy"},
+            {"id": "dns", "protocol": "udp", "host_port": 40002, "console_role": None, "mode": "proxy"},
+        ],
+    })
+    relays = {}
+
+    def ensure(key, bind, connector):
+        return relays.setdefault((key, bind), 30001 + len(relays))
+
+    monkeypatch.setattr("app.services.cluster.registry.console_relay.ensure", ensure)
+    node = {"lab_id": LAB_ID, "node_id": 7}
+
+    console = cluster_registry.console({}, node, "primary")
+
+    assert list(relays) == [
+        ((LAB_ID, 7, "primary", HOST_ID, "127.0.0.1"), "127.0.0.1"),
+        ((LAB_ID, 7, "forward", "web", HOST_ID, "127.0.0.1"), "127.0.0.1"),
+    ]
+    assert console["port"] == 30001
+    assert console["port_forwards"] == [
+        {
+            "id": "console-primary", "protocol": "tcp", "host_port": 20001, "console_role": "primary",
+            "mode": "proxy", "host": "127.0.0.1", "port": 30001,
+        },
+        {
+            "id": "web", "protocol": "tcp", "host_port": 40001, "console_role": None,
+            "mode": "proxy", "host": "127.0.0.1", "port": 30002,
+        },
+        {"id": "dns", "protocol": "udp", "host_port": 40002, "console_role": None, "mode": "proxy"},
+    ]
+
+
 def test_fencing_one_node_keeps_the_mirrored_lab_of_its_running_siblings(
     cluster_env, runtime, monkeypatch,
 ):
