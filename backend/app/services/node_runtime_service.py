@@ -43,6 +43,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Coroutine, Iterator, Optional
 
@@ -131,23 +132,189 @@ _logger = logging.getLogger("nova-ve.heartbeat")
 _discovery_logger = logging.getLogger("nova-ve.discovery")
 
 
+_QEMU_DISK_PATTERN = re.compile(
+    r"^(lsi|hd|virtide|virtio|scsi|sata|megasas)([a-z])\.qcow2$",
+    re.IGNORECASE,
+)
+_QEMU_BUS_ORDER: tuple[str, ...] = (
+    "hd",
+    "virtide",
+    "virtio",
+    "sata",
+    "scsi",
+    "lsi",
+    "megasas",
+)
+_QEMU_BUS_RANK = {bus: idx for idx, bus in enumerate(_QEMU_BUS_ORDER)}
+_QEMU_DISK_BUS_TO_SPEC: dict[str, tuple[str, str]] = {
+    "virtio": ("virtio", "virtioa.qcow2"),
+    "sata": ("sata", "sataa.qcow2"),
+    "ide": ("hd", "hda.qcow2"),
+    "scsi": ("scsi", "scsia.qcow2"),
+    "lsi": ("lsi", "lsia.qcow2"),
+    "megasas": ("megasas", "megasasa.qcow2"),
+    "virtide": ("virtide", "virtidea.qcow2"),
+}
+
+
+@dataclass(frozen=True)
+class QemuDiskSpec:
+    bus: str
+    slot_letter: str
+    slot_index: int
+    base_path: Path
+    filename: str
+
+
+# The overlay of a node with one disk.
+_QEMU_SINGLE_OVERLAY_NAME = "virtioa.qcow2"
+
+
+def _qemu_media_files(directory: Path, suffix: str, *, first: str | None = None) -> list[Path]:
+    """Regular ``*<suffix>`` files directly under ``directory``, symlinked ones included.
+
+    ``first`` is the file that leads the list when present.
+    """
+    if not directory.is_dir():
+        return []
+    return sorted(
+        (child for child in directory.iterdir() if child.suffix.lower() == suffix and child.is_file()),
+        key=lambda path: (path.name != first, path.name),
+    )
+
+
+def discover_qemu_media(images_dir: Path, image_name: str) -> tuple[list[QemuDiskSpec], list[Path]]:
+    """Disks and ISOs under ``images_dir/qemu/<image_name>``.
+
+    A disk named ``<bus><slot>.qcow2`` takes its bus and slot from its file name. An image
+    without such a name has one disk, the first ``*.qcow2``, whose bus ``plan_qemu_disks``
+    takes from the node. ``cdrom.iso`` leads the ISOs.
+    """
+    if not image_name:
+        return [], []
+    directory = images_dir / "qemu" / image_name
+    qcow2_files = _qemu_media_files(directory, ".qcow2")
+    disks: list[QemuDiskSpec] = []
+    claimed: dict[tuple[str, int], str] = {}
+    for path in qcow2_files:
+        match = _QEMU_DISK_PATTERN.match(path.name)
+        if match is None:
+            continue
+        bus = match.group(1).lower()
+        slot_letter = match.group(2).lower()
+        slot = (bus, ord(slot_letter) - ord("a"))
+        if slot in claimed:
+            raise NodeRuntimeError(
+                f"Two disks claim slot {bus}{slot_letter} in {directory}: "
+                f"{claimed[slot]!r} and {path.name!r}"
+            )
+        claimed[slot] = path.name
+        disks.append(
+            QemuDiskSpec(bus=bus, slot_letter=slot_letter, slot_index=slot[1], base_path=path, filename=path.name)
+        )
+    if not disks and qcow2_files:
+        disks.append(
+            QemuDiskSpec(bus="virtio", slot_letter="a", slot_index=0, base_path=qcow2_files[0], filename=qcow2_files[0].name)
+        )
+    disks.sort(key=lambda spec: (_QEMU_BUS_RANK[spec.bus], spec.slot_index, spec.filename))
+    isos = _qemu_media_files(directory, ".iso", first="cdrom.iso")
+    return disks, isos
+
+
+def has_valid_qemu_media(directory: Path) -> bool:
+    """Whether ``directory`` holds a ``.qcow2`` disk or an ``.iso`` file."""
+    return bool(_qemu_media_files(directory, ".qcow2") or _qemu_media_files(directory, ".iso"))
+
+
+def plan_qemu_disks(node: dict[str, Any], disks: list[QemuDiskSpec]) -> list[tuple[QemuDiskSpec, str]]:
+    """``(spec, overlay file name)`` for each disk of a node.
+
+    One disk, or none behind an ISO, shares the ``virtioa.qcow2`` overlay and takes its bus
+    from ``disk_bus``. With several disks every overlay carries its disk's file name and bus.
+    """
+    if len(disks) < 2:
+        bus = _extra_str(_node_extras(node), "disk_bus").lower() or "virtio"
+        return [
+            (
+                QemuDiskSpec(
+                    bus=bus if bus in _QEMU_DISK_BUS_TO_SPEC else "virtio",
+                    slot_letter="a",
+                    slot_index=0,
+                    base_path=disks[0].base_path if disks else Path(_QEMU_SINGLE_OVERLAY_NAME),
+                    filename=_QEMU_SINGLE_OVERLAY_NAME,
+                ),
+                _QEMU_SINGLE_OVERLAY_NAME,
+            )
+        ]
+    return [(spec, spec.filename) for spec in disks]
+
+
+def _qemu_drive_path(path: Path) -> str:
+    """A file path inside a ``-drive file=`` option, where QEMU reads a comma as an option separator."""
+    return str(path).replace(",", ",,")
+
 def iter_qemu_media_candidates(
     images_dir: Path, image_name: str, *, iso: bool = False,
 ) -> Iterator[Path]:
+    """Every ``*.qcow2`` disk, or ``*.iso`` file, under ``images_dir/qemu/<image_name>``.
+
+    An existing overlay can be backed by a file that ``discover_qemu_media`` no longer picks,
+    so listing and reference tracking cover all of them.
+    """
     if not image_name:
         return
-    filename, pattern = ("cdrom.iso", "*.iso") if iso else ("hda.qcow2", "*.qcow2")
     directory = images_dir / "qemu" / image_name
-    path = directory / filename
-    if path.exists():
-        yield path
-    if directory.exists():
-        yield from sorted(directory.glob(pattern))
+    yield from _qemu_media_files(directory, ".iso" if iso else ".qcow2", first="cdrom.iso" if iso else "hda.qcow2")
 
 
 def _resolve_qemu_media(images_dir: Path, image_name: str, *, iso: bool = False) -> Path | None:
     return next(iter_qemu_media_candidates(images_dir, image_name, iso=iso), None)
 
+
+def _extract_boot_order_from_qemu_options(qemu_options: str) -> str:
+    if not qemu_options:
+        return ""
+    try:
+        tokens = shlex.split(qemu_options)
+    except ValueError:
+        return ""
+    last_order = ""
+    for index, token in enumerate(tokens):
+        if token == "-boot" and index + 1 < len(tokens):
+            arg = tokens[index + 1]
+        elif token.startswith("-boot="):
+            arg = token.split("=", 1)[1]
+        else:
+            continue
+        extracted = ""
+        for part in arg.split(","):
+            if part.startswith("order="):
+                extracted = part.split("=", 1)[1].strip()
+                break
+        else:
+            if "=" not in arg:
+                extracted = arg.strip()
+        if extracted:
+            last_order = extracted
+    return last_order
+
+
+def _without_boot_option(qemu_options: str) -> str:
+    """``qemu_options`` without its ``-boot`` flag, for a command that orders boot with bootindex."""
+    try:
+        tokens = shlex.split(qemu_options)
+    except ValueError:
+        return qemu_options
+    kept: list[str] = []
+    skip_value = False
+    for token in tokens:
+        if skip_value:
+            skip_value = False
+        elif token == "-boot":
+            skip_value = True
+        elif not token.startswith("-boot="):
+            kept.append(token)
+    return " ".join(shlex.quote(token) for token in kept)
 
 def _node_extras(node: dict[str, Any]) -> dict[str, Any]:
     extras = node.get("extras")
@@ -303,6 +470,16 @@ def _console_port_range(console_mode: str) -> tuple[int, int]:
         return int(lo_text), int(hi_text)
     except ValueError:
         return default_lo, default_hi
+
+
+def _parse_qemu_major_version(qemu_binary: str, qemu_version: str = "") -> int | None:
+    version_text = str(qemu_version or "").strip()
+    if not version_text:
+        version_text = qemu_versions._cached_binary_version(qemu_binary)
+    if not version_text or version_text == "unknown":
+        return None
+    head = version_text.split(".", 1)[0]
+    return int(head) if head.isascii() and head.isdigit() else None
 
 
 def _parse_qemu_tokens(tokens: list[str]) -> list[tuple[str, list[str]]]:
@@ -2392,12 +2569,29 @@ class NodeRuntimeService:
         if qmp_arg and qmp_arg.startswith("unix:"):
             qmp_socket = qmp_arg.split("unix:", 1)[1].split(",", 1)[0]
 
-        overlay_path = ""
-        for arg in cmdline:
-            if arg.startswith("file=") and ".qcow2" in arg:
-                overlay_path = arg.split("=", 1)[1].split(",", 1)[0]
-                break
-
+        overlay_paths: list[str] = []
+        cdrom_path: str | None = None
+        for index, arg in enumerate(cmdline):
+            if arg == "-cdrom" and index + 1 < len(cmdline):
+                if cdrom_path is None:
+                    cdrom_path = cmdline[index + 1]
+                continue
+            if index > 0 and cmdline[index - 1] == "-drive":
+                drive_spec = arg
+            elif arg.startswith("-drive="):
+                drive_spec = arg[len("-drive="):]
+            else:
+                continue
+            parts = drive_spec.split(",")
+            file_val = next((p.split("=", 1)[1] for p in parts if p.startswith("file=")), None)
+            if file_val is None:
+                continue
+            if "media=cdrom" in parts:
+                if cdrom_path is None:
+                    cdrom_path = file_val
+            elif file_val.lower().endswith(".qcow2") or ".qcow2" in file_val:
+                overlay_paths.append(file_val)
+        overlay_path = overlay_paths[0] if overlay_paths else ""
         machine_arg = _arg_after("-machine") or ""
         machine = ""
         if machine_arg:
@@ -2431,6 +2625,8 @@ class NodeRuntimeService:
             "pid": pid,
             "pid_create_time": create_time,
             "overlay_path": overlay_path,
+            "overlay_paths": overlay_paths,
+            "cdrom_path": cdrom_path,
             "qmp_socket": qmp_socket,
             "command": list(cmdline),
             "machine": machine,
@@ -2973,6 +3169,294 @@ class NodeRuntimeService:
         return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
 
     @staticmethod
+    def _effective_boot_order(extras: dict[str, Any], has_iso: bool) -> str:
+        user_order = _extract_boot_order_from_qemu_options(_extra_str(extras, "qemu_options"))
+        if user_order:
+            return user_order
+        extras_order = _extra_str(extras, "boot_order")
+        if extras_order:
+            return extras_order
+        return "cd" if has_iso else "c"
+
+    @staticmethod
+    def _bootindex_targets(effective_boot_order: str, has_disk: bool, has_iso: bool) -> tuple[int | None, int | None]:
+        """Return ``(first_disk_bootindex, first_iso_bootindex)``."""
+        if not has_disk and not has_iso:
+            return None, None
+        if not has_iso:
+            return 1, None
+        if not has_disk:
+            return None, 1
+        order = effective_boot_order.lower()
+        c_pos = order.find("c")
+        d_pos = order.find("d")
+        if d_pos != -1 and (c_pos == -1 or d_pos < c_pos):
+            return 2, 1
+        return 1, 2
+
+    def _virtide_scsi_off(self, qemu_binary: str, qemu_version: str) -> str:
+        resolved_binary = qemu_binary or (
+            self.settings.QEMU_BINARY if hasattr(self, "settings") else "qemu-system-x86_64"
+        )
+        parsed_major = _parse_qemu_major_version(resolved_binary, qemu_version=qemu_version)
+        return ",scsi=off" if (parsed_major is not None and parsed_major < 5) else ""
+
+    def _single_disk_storage_args(self, spec: QemuDiskSpec, overlay_path: Path, virtide_scsi_off: str) -> list[str]:
+        """Storage argv of a node with one disk.
+
+        VirtIO and IDE disks use ``-drive if=``, SATA an AHCI controller at a fixed PCI address,
+        which leaves a guest its disks at the PCI addresses it was installed with.
+        """
+        overlay = str(overlay_path)
+        if spec.bus == "sata":
+            return [
+                "-device", "ahci,id=ahci0,bus=pci.0,addr=0x10",
+                "-drive", f"file={overlay},if=none,id=drive-sata-disk0,format=qcow2,cache=writeback",
+                "-device", "ide-hd,bus=ahci0.0,drive=drive-sata-disk0,id=drive-sata-disk0,bootindex=1",
+            ]
+        if spec.bus == "ide":
+            return ["-drive", f"file={overlay},if=ide,cache=writeback,format=qcow2"]
+        if spec.bus == "virtio":
+            return ["-drive", f"file={overlay},if=virtio,cache=writeback,format=qcow2"]
+        return self._build_non_ide_sata_disk_args(
+            spec, overlay_path, bootindex=None, virtide_scsi_off=virtide_scsi_off, emitted_controllers=set()
+        )
+
+    def _build_qemu_storage_args(
+        self,
+        *,
+        machine: str,
+        qemu_version: str,
+        disk_overlays: list[tuple[QemuDiskSpec, Path]],
+        isos: list[Path],
+        effective_boot_order: str,
+        qemu_binary: str = "",
+    ) -> list[str]:
+        args: list[str] = []
+        first_disk_bi, first_iso_bi = self._bootindex_targets(
+            effective_boot_order, bool(disk_overlays), bool(isos)
+        )
+        virtide_scsi_off = self._virtide_scsi_off(qemu_binary, qemu_version)
+        first_disk = (
+            min(
+                (spec for spec, _ in disk_overlays),
+                key=lambda spec: (spec.slot_index, _QEMU_BUS_RANK[spec.bus], spec.filename),
+            )
+            if disk_overlays
+            else None
+        )
+        emitted_controllers: set[str] = set()
+
+        if machine == "q35":
+            ich9_free: list[int] = list(range(6))
+            hd_specs = [(spec, path) for spec, path in disk_overlays if spec.bus == "hd"]
+            sata_specs = [(spec, path) for spec, path in disk_overlays if spec.bus == "sata"]
+            extra_ahci_next: dict[int, int] = {}
+
+            def _alloc_extra_ahci() -> str:
+                ctrl = 0
+                while extra_ahci_next.get(ctrl, 0) >= 6:
+                    ctrl += 1
+                port = extra_ahci_next.get(ctrl, 0)
+                extra_ahci_next[ctrl] = port + 1
+                ctrl_id = f"ahci{ctrl}"
+                if ctrl_id not in emitted_controllers:
+                    emitted_controllers.add(ctrl_id)
+                    args.extend(["-device", f"ahci,id={ctrl_id}"])
+                return f"{ctrl_id}.{port}"
+
+            for spec, path in hd_specs:
+                if spec.slot_index >= 4:
+                    raise NodeRuntimeError(
+                        f"QEMU IDE disk {spec.filename} slot {spec.slot_index} exceeds 4-slot limit (0..3)."
+                    )
+                if spec.slot_index not in ich9_free:
+                    raise NodeRuntimeError(
+                        f"QEMU q35 IDE slot {spec.slot_index} for {spec.filename} is already occupied."
+                    )
+                ich9_free.remove(spec.slot_index)
+                drive_id = f"drive-hd-{spec.slot_index}"
+                dev_args = f"ide-hd,bus=ide.{spec.slot_index},unit=0,drive={drive_id},id=hd-{spec.slot_index}"
+                if spec == first_disk and first_disk_bi is not None:
+                    dev_args += f",bootindex={first_disk_bi}"
+                args += [
+                    "-drive", f"file={path},if=none,id={drive_id},format=qcow2,cache=writeback",
+                    "-device", dev_args,
+                ]
+
+            for spec, path in sata_specs:
+                drive_id = f"drive-sata-{spec.slot_index}"
+                if ich9_free:
+                    port = ich9_free.pop(0)
+                    bus_ref = f"ide.{port}"
+                else:
+                    bus_ref = _alloc_extra_ahci()
+                dev_args = f"ide-hd,bus={bus_ref},unit=0,drive={drive_id},id=sata-{spec.slot_index}"
+                if spec == first_disk and first_disk_bi is not None:
+                    dev_args += f",bootindex={first_disk_bi}"
+                args += [
+                    "-drive", f"file={path},if=none,id={drive_id},format=qcow2,cache=writeback",
+                    "-device", dev_args,
+                ]
+
+            for spec, path in disk_overlays:
+                if spec.bus in ("hd", "sata"):
+                    continue
+                bi = first_disk_bi if spec == first_disk else None
+                args += self._build_non_ide_sata_disk_args(
+                    spec, path, bootindex=bi, virtide_scsi_off=virtide_scsi_off, emitted_controllers=emitted_controllers
+                )
+
+            iso_priority = [2, 3, 4, 5, 1, 0]
+            for iso_idx, iso_path in enumerate(isos):
+                drive_id = f"drive-cd-{iso_idx}"
+                chosen_port = next((p for p in iso_priority if p in ich9_free), None)
+                if chosen_port is not None:
+                    ich9_free.remove(chosen_port)
+                    bus_ref = f"ide.{chosen_port}"
+                else:
+                    bus_ref = _alloc_extra_ahci()
+                dev_args = f"ide-cd,bus={bus_ref},unit=0,drive={drive_id},id=cd-{iso_idx}"
+                if iso_idx == 0 and first_iso_bi is not None:
+                    dev_args += f",bootindex={first_iso_bi}"
+                args += [
+                    "-drive", f"file={_qemu_drive_path(iso_path)},if=none,id={drive_id},media=cdrom,readonly=on",
+                    "-device", dev_args,
+                ]
+        else:
+            piix3_free: set[int] = {0, 1, 2, 3}
+            for spec, path in disk_overlays:
+                bi = first_disk_bi if spec == first_disk else None
+                if spec.bus == "hd":
+                    if spec.slot_index >= 4:
+                        raise NodeRuntimeError(
+                            f"QEMU IDE disk {spec.filename} slot {spec.slot_index} exceeds 4-slot limit (0..3)."
+                        )
+                    if spec.slot_index not in piix3_free:
+                        raise NodeRuntimeError(
+                            f"QEMU pc IDE slot {spec.slot_index} for {spec.filename} is already occupied."
+                        )
+                    piix3_free.remove(spec.slot_index)
+                    if bi is not None:
+                        drive_id = f"drive-hd-{spec.slot_index}"
+                        args += [
+                            "-drive", f"file={path},if=none,id={drive_id},format=qcow2,cache=writeback",
+                            "-device",
+                            f"ide-hd,bus=ide.{spec.slot_index // 2},unit={spec.slot_index % 2},"
+                            f"drive={drive_id},id=hd-{spec.slot_index},bootindex={bi}",
+                        ]
+                    else:
+                        args += [
+                            "-drive",
+                            f"file={path},if=ide,index={spec.slot_index},media=disk,format=qcow2,cache=writeback",
+                        ]
+                elif spec.bus == "sata":
+                    ctrl = spec.slot_index // 6
+                    port = spec.slot_index % 6
+                    ctrl_id = f"ahci{ctrl}"
+                    if ctrl_id not in emitted_controllers:
+                        emitted_controllers.add(ctrl_id)
+                        if ctrl == 0:
+                            args += ["-device", "ahci,id=ahci0,bus=pci.0,addr=0x10"]
+                        else:
+                            args += ["-device", f"ahci,id={ctrl_id}"]
+                    drive_id = f"drive-sata-{spec.slot_index}"
+                    dev_args = f"ide-hd,bus={ctrl_id}.{port},drive={drive_id},id=sata-{spec.slot_index}"
+                    if bi is not None:
+                        dev_args += f",bootindex={bi}"
+                    args += [
+                        "-drive", f"file={path},if=none,id={drive_id},format=qcow2,cache=writeback",
+                        "-device", dev_args,
+                    ]
+                else:
+                    args += self._build_non_ide_sata_disk_args(
+                        spec, path, bootindex=bi, virtide_scsi_off=virtide_scsi_off, emitted_controllers=emitted_controllers
+                    )
+
+            iso_priority = [2, 3, 1, 0]
+            for iso_idx, iso_path in enumerate(isos):
+                chosen_slot = next((s for s in iso_priority if s in piix3_free), None)
+                if chosen_slot is None:
+                    raise NodeRuntimeError(
+                        f"QEMU pc IDE bus has no free slot for ISO {iso_path.name} (4 IDE slots occupied)."
+                    )
+                piix3_free.remove(chosen_slot)
+                drive_id = f"drive-cd-{iso_idx}"
+                dev_args = (
+                    f"ide-cd,bus=ide.{chosen_slot // 2},unit={chosen_slot % 2},"
+                    f"drive={drive_id},id=cd-{iso_idx}"
+                )
+                if iso_idx == 0 and first_iso_bi is not None:
+                    dev_args += f",bootindex={first_iso_bi}"
+                args += [
+                    "-drive", f"file={_qemu_drive_path(iso_path)},if=none,id={drive_id},media=cdrom,readonly=on",
+                    "-device", dev_args,
+                ]
+
+        return args
+
+    @staticmethod
+    def _build_non_ide_sata_disk_args(
+        spec: QemuDiskSpec,
+        path: Path,
+        *,
+        bootindex: int | None,
+        virtide_scsi_off: str,
+        emitted_controllers: set[str],
+    ) -> list[str]:
+        args: list[str] = []
+        bi_suffix = f",bootindex={bootindex}" if bootindex is not None else ""
+        if spec.bus == "virtide":
+            drive_id = f"drive-virtide-{spec.slot_index}"
+            args += [
+                "-drive", f"file={path},if=none,id={drive_id},format=qcow2,cache=writeback",
+                "-device",
+                f"virtio-blk-pci{virtide_scsi_off},drive={drive_id},id=virtide{spec.slot_letter}{bi_suffix}",
+            ]
+        elif spec.bus == "virtio":
+            if bootindex is not None:
+                drive_id = f"drive-virtio-{spec.slot_index}"
+                args += [
+                    "-drive", f"file={path},if=none,id={drive_id},format=qcow2,cache=writeback",
+                    "-device", f"virtio-blk-pci,drive={drive_id},id=virtio{spec.slot_letter}{bi_suffix}",
+                ]
+            else:
+                args += [
+                    "-drive",
+                    f"file={path},if=virtio,index={spec.slot_index},format=qcow2,cache=writeback",
+                ]
+        elif spec.bus == "scsi":
+            if "vscsi0" not in emitted_controllers:
+                emitted_controllers.add("vscsi0")
+                args += ["-device", "virtio-scsi-pci,id=vscsi0"]
+            drive_id = f"drive-scsi-{spec.slot_index}"
+            args += [
+                "-drive", f"file={path},if=none,id={drive_id},format=qcow2,cache=writeback",
+                "-device", f"scsi-hd,bus=vscsi0.0,scsi-id={spec.slot_index},drive={drive_id},id=scsi-{spec.slot_index}{bi_suffix}",
+            ]
+        elif spec.bus == "lsi":
+            ctrl = spec.slot_index // 7
+            scsi_id = spec.slot_index % 7
+            ctrl_id = f"lsi{ctrl}"
+            if ctrl_id not in emitted_controllers:
+                emitted_controllers.add(ctrl_id)
+                args += ["-device", f"lsi,id={ctrl_id}"]
+            drive_id = f"drive-lsi-{spec.slot_index}"
+            args += [
+                "-drive", f"file={path},if=none,id={drive_id},format=qcow2,cache=writeback",
+                "-device", f"scsi-hd,bus={ctrl_id}.0,scsi-id={scsi_id},drive={drive_id},id=lsi-{spec.slot_index}{bi_suffix}",
+            ]
+        elif spec.bus == "megasas":
+            if "megasas0" not in emitted_controllers:
+                emitted_controllers.add("megasas0")
+                args += ["-device", "megasas,id=megasas0"]
+            drive_id = f"drive-megasas-{spec.slot_index}"
+            args += [
+                "-drive", f"file={path},if=none,id={drive_id},format=qcow2,cache=writeback",
+                "-device", f"scsi-hd,bus=megasas0.0,scsi-id={spec.slot_index},drive={drive_id},id=megasas-{spec.slot_index}{bi_suffix}",
+            ]
+        return args
+    @staticmethod
     def _qemu_host_mtu(nic_model: str, bridge: str | None) -> int | None:
         """#436: MTU to advertise to a guest NIC on a cross-host network.
 
@@ -2997,6 +3481,9 @@ class NodeRuntimeService:
         attachment_by_index: dict[int, dict[str, Any]],
         second_console_mode: str | None = None,
         second_console_port: int | None = None,
+        qemu_version: str = "",
+        disk_overlays: list[tuple[QemuDiskSpec, Path]] | None = None,
+        isos: list[Path] | None = None,
     ) -> list[str]:
         """Assemble the base QEMU argv (before user extra-args merge).
 
@@ -3012,9 +3499,20 @@ class NodeRuntimeService:
         first_mac = node.get("firstmac") or extras.get("firstmac")
         ethernet_count = int(node.get("ethernet", 0))
         node_interfaces = node.get("interfaces") or []
-        iso_path = self._resolve_qemu_iso(node)
+        if isos is None:
+            iso_path = self._resolve_qemu_iso(node)
+            resolved_isos = [iso_path] if iso_path else []
+        else:
+            resolved_isos = list(isos)
 
-        disk_bus = (_extra_str(extras, "disk_bus") or "virtio").lower()
+        if not disk_overlays:
+            ((fallback_spec, _),) = plan_qemu_disks(node, [])
+            resolved_disks = [(fallback_spec, Path(overlay_path))]
+        else:
+            resolved_disks = list(disk_overlays)
+
+        single_disk = len(resolved_disks) < 2
+        effective_boot_order = "" if single_disk else self._effective_boot_order(extras, bool(resolved_isos))
 
         cmd: list[str] = [
             qemu_binary,
@@ -3025,20 +3523,10 @@ class NodeRuntimeService:
             "-name", str(node.get("name", f"node-{node_id}")),
             "-uuid", str(node.get("uuid") or extras.get("uuid") or f"{lab_id}-{node_id}"),
         ]
-        if disk_bus == "sata":
-            cmd += [
-                "-device", "ahci,id=ahci0,bus=pci.0,addr=0x10",
-                "-drive", f"file={overlay_path},if=none,id=drive-sata-disk0,format=qcow2,cache=writeback",
-                "-device", "ide-hd,bus=ahci0.0,drive=drive-sata-disk0,id=drive-sata-disk0,bootindex=1",
-            ]
-        elif disk_bus == "ide":
-            cmd += ["-drive", f"file={overlay_path},if=ide,cache=writeback,format=qcow2"]
-        else:
-            cmd += ["-drive", f"file={overlay_path},if=virtio,cache=writeback,format=qcow2"]
-        # Issue #249: vEOS-class guests run their own hypervisor (KVM-in-KVM).
-        # With extras.nested_virt set, expose the host virt flags instead of
-        # masking vmx/svm off — otherwise the guest data plane never starts
-        # and front-panel interfaces never appear.
+        if single_disk:
+            cmd += self._single_disk_storage_args(
+                resolved_disks[0][0], resolved_disks[0][1], self._virtide_scsi_off(qemu_binary, qemu_version)
+            )
         if accel == "kvm":
             cpu_model = (
                 "host" if _extra_bool(extras, "nested_virt") else "host,vmx=off,svm=off"
@@ -3113,14 +3601,25 @@ class NodeRuntimeService:
                     "-device", device_args,
                 ]
 
-        boot_order = _extra_str(extras, "boot_order")
-        if iso_path:
-            cmd += ["-cdrom", str(iso_path)]
-        if boot_order or iso_path:
-            cmd += ["-boot", f"order={boot_order or 'cd'}"]
+        if single_disk:
+            if resolved_isos:
+                cmd += ["-cdrom", str(resolved_isos[0])]
+            boot_order_extra = _extra_str(extras, "boot_order")
+            if boot_order_extra or resolved_isos:
+                cmd += ["-boot", f"order={boot_order_extra or 'cd'}"]
+        else:
+            # Emitted after the NICs, as QEMU itself creates a ``-drive if=`` device after the
+            # ``-device`` arguments, so disks added to an image leave the NICs' PCI addresses unchanged.
+            cmd += self._build_qemu_storage_args(
+                machine=machine,
+                qemu_version=qemu_version,
+                disk_overlays=resolved_disks,
+                isos=resolved_isos,
+                effective_boot_order=effective_boot_order,
+                qemu_binary=qemu_binary,
+            )
 
         return cmd
-
     def _start_qemu_node(
         self, lab_data: dict[str, Any], node: dict[str, Any]
     ) -> dict[str, Any]:
@@ -3172,8 +3671,11 @@ class NodeRuntimeService:
 
         work_dir = self._work_dir(lab_id, node_id)
         work_dir.mkdir(parents=True, exist_ok=True)
-        overlay_path = self._ensure_qemu_overlay(work_dir, node)
-        iso_path = self._resolve_qemu_iso(node)
+        image_name = str(node.get("image", "")).strip()
+        disks, isos = discover_qemu_media(self.settings.IMAGES_DIR, image_name)
+        disk_overlays = self._ensure_qemu_overlays(work_dir, node, disks, isos)
+        overlay_path = disk_overlays[0][1]
+        iso_path = isos[0] if isos else None
         stdout_log = work_dir / "stdout.log"
         stderr_log = work_dir / "stderr.log"
         console_mode = node.get("console", "telnet")
@@ -3273,6 +3775,9 @@ class NodeRuntimeService:
             attachment_by_index=attachment_by_index,
             second_console_mode=second_console_mode,
             second_console_port=second_console_port,
+            qemu_version=qemu_version,
+            disk_overlays=disk_overlays,
+            isos=isos,
         )
         # Compute the NIC indices whose guest carrier starts OFF for the
         # post-spawn QMP set_link calls. Issue #174: every non-uplink iface
@@ -3292,6 +3797,8 @@ class NodeRuntimeService:
         allocated_slots: list[int] = []
 
         extra_args = _extra_str(extras, "qemu_options")
+        if len(disk_overlays) >= 2:
+            extra_args = _without_boot_option(extra_args)
         try:
             cmd = _merge_qemu_args(cmd, extra_args)
         except ValueError as exc:
@@ -3371,6 +3878,7 @@ class NodeRuntimeService:
             "pid": process.pid,
             "pid_create_time": process_info.create_time(),
             "overlay_path": str(overlay_path),
+            "overlay_paths": [str(path) for _, path in disk_overlays],
             "cdrom_path": str(iso_path) if iso_path else None,
             "work_dir": str(work_dir),
             "stdout_log": str(stdout_log),
@@ -3458,6 +3966,16 @@ class NodeRuntimeService:
             if not self._interface_uplink(node_interfaces, index)
         }
 
+        image_name = str(node.get("image", "")).strip()
+        disks, preview_isos = discover_qemu_media(self.settings.IMAGES_DIR, image_name)
+        preview_disk_overlays: list[tuple[QemuDiskSpec, Path]] = (
+            [
+                (spec, Path(f"<work-dir>/{overlay_name}"))
+                for spec, overlay_name in plan_qemu_disks(node, disks)
+            ]
+            if disks or preview_isos
+            else []
+        )
         cmd = self._build_qemu_base_cmd(
             node=node,
             extras=extras,
@@ -3470,9 +3988,14 @@ class NodeRuntimeService:
             attachment_by_index=attachment_by_index,
             second_console_mode=node.get("second_console") or None,
             second_console_port=5901 if node.get("second_console") else None,
+            qemu_version=qemu_version,
+            disk_overlays=preview_disk_overlays,
+            isos=preview_isos,
         )
 
         extra_args = _extra_str(extras, "qemu_options")
+        if len(preview_disk_overlays) >= 2:
+            extra_args = _without_boot_option(extra_args)
         try:
             merged_cmd = _merge_qemu_args(cmd, extra_args)
         except ValueError as exc:
@@ -7523,52 +8046,130 @@ class NodeRuntimeService:
             raise NodeRuntimeError(str(exc)) from exc
         return template.as_response()
 
-    def _ensure_qemu_overlay(self, work_dir: Path, node: dict[str, Any]) -> Path:
-        overlay_path = work_dir / "virtioa.qcow2"
-        if overlay_path.exists():
-            return overlay_path
-
-        base_image = self._resolve_qemu_image(node)
+    def _qcow2_backing_file(self, qcow2_path: Path) -> str | None:
         qemu_img_binary = self._resolve_binary(self.settings.QEMU_IMG_BINARY)
-
-        if base_image:
-            if qemu_img_binary:
-                result = subprocess.run(
-                    [
-                        qemu_img_binary,
-                        "create",
-                        "-f",
-                        "qcow2",
-                        "-b",
-                        str(base_image),
-                        "-F",
-                        "qcow2",
-                        str(overlay_path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode != 0:
-                    raise NodeRuntimeError(result.stderr.strip() or "Failed to create QCOW2 overlay")
-            else:
-                shutil.copy2(base_image, overlay_path)
-            return overlay_path
-
-        if self._resolve_qemu_iso(node):
-            if not qemu_img_binary:
-                raise NodeRuntimeError(
-                    f"qemu-img binary required to create blank install disk: {self.settings.QEMU_IMG_BINARY}"
-                )
+        if not qemu_img_binary:
+            return None
+        try:
             result = subprocess.run(
-                [qemu_img_binary, "create", "-f", "qcow2", str(overlay_path), "10G"],
+                # -U reads an overlay that a running node holds locked.
+                [qemu_img_binary, "info", "-U", "--output=json", str(qcow2_path)],
                 capture_output=True,
                 text=True,
+                timeout=10,
             )
-            if result.returncode != 0:
-                raise NodeRuntimeError(result.stderr.strip() or "Failed to create blank QCOW2 install disk")
-            return overlay_path
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            info = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return None
+        backing = info.get("backing-filename")
+        return str(backing) if isinstance(backing, str) and backing else None
 
-        raise NodeRuntimeError(f"QEMU base image not found for node image: {node.get('image')}")
+    def _ensure_qemu_overlays(
+        self,
+        work_dir: Path,
+        node: dict[str, Any],
+        disks: list[QemuDiskSpec],
+        isos: list[Path],
+    ) -> list[tuple[QemuDiskSpec, Path]]:
+        if not disks and not isos:
+            raise NodeRuntimeError(f"QEMU base image not found for node image: {node.get('image')}")
+        plan = plan_qemu_disks(node, disks)
+        if len(plan) == 1:
+            spec, overlay_name = plan[0]
+            overlay_path = work_dir / overlay_name
+            if not overlay_path.exists():
+                self._create_qemu_overlay(overlay_path, spec.base_path if disks else None)
+            return [(spec, overlay_path)]
+
+        self._adopt_single_disk_overlay(work_dir, node, plan)
+        overlays: list[tuple[QemuDiskSpec, Path]] = []
+        for spec, overlay_name in plan:
+            overlay_path = work_dir / overlay_name
+            if not overlay_path.exists():
+                self._create_qemu_overlay(overlay_path, spec.base_path)
+            overlays.append((spec, overlay_path))
+        return overlays
+
+    def _create_qemu_overlay(self, overlay_path: Path, backing: Path | None) -> None:
+        """Create ``overlay_path``: a copy-on-write overlay of ``backing``, or a blank 10G disk."""
+        qemu_img_binary = self._resolve_binary(self.settings.QEMU_IMG_BINARY)
+        if backing is not None and not qemu_img_binary:
+            shutil.copy2(backing, overlay_path)
+            return
+        if not qemu_img_binary:
+            raise NodeRuntimeError(
+                f"qemu-img binary required to create blank install disk: {self.settings.QEMU_IMG_BINARY}"
+            )
+        command = [qemu_img_binary, "create", "-f", "qcow2"]
+        if backing is None:
+            command += [str(overlay_path), "10G"]
+            failure = "Failed to create blank QCOW2 install disk"
+        else:
+            command += ["-b", str(backing), "-F", "qcow2", str(overlay_path)]
+            failure = "Failed to create QCOW2 overlay"
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise NodeRuntimeError(result.stderr.strip() or failure)
+
+    def _adopt_single_disk_overlay(
+        self, work_dir: Path, node: dict[str, Any], plan: list[tuple[QemuDiskSpec, str]]
+    ) -> None:
+        """Hand the overlay of a node that had one disk to the disk it was created from.
+
+        The image gained disks since the node last started. The overlay carries its disk as
+        the backing file, so it moves to that disk's file name. A node whose overlay matches
+        no disk refuses to start instead of booting from a blank disk.
+        """
+        legacy = work_dir / _QEMU_SINGLE_OVERLAY_NAME
+        if not legacy.exists() or legacy.is_symlink():
+            return
+        if any(
+            (work_dir / overlay_name).exists()
+            for _, overlay_name in plan
+            if overlay_name != _QEMU_SINGLE_OVERLAY_NAME
+        ):
+            return
+
+        backing = self._qcow2_backing_file(legacy)
+        target = None
+        if backing:
+            backing_path = Path(backing)
+            if not backing_path.is_absolute():
+                backing_path = legacy.parent / backing_path
+            try:
+                resolved_backing = backing_path.resolve()
+                target = next(
+                    (
+                        overlay_name
+                        for spec, overlay_name in plan
+                        if spec.base_path.resolve() == resolved_backing
+                    ),
+                    None,
+                )
+            except (OSError, RuntimeError):
+                target = None
+        if target is None:
+            reason = (
+                "has a backing file qemu-img could not read"
+                if not backing
+                else f"is backed by {backing}, which is not a disk of the image"
+            )
+            raise NodeRuntimeError(
+                f"Refusing to start the node on image {node.get('image')}: its existing disk "
+                f"overlay {legacy.name} {reason}. Wipe the node or move the overlay away first."
+            )
+        if target != legacy.name:
+            os.replace(legacy, work_dir / target)
+
+    def _ensure_qemu_overlay(self, work_dir: Path, node: dict[str, Any]) -> Path:
+        image_name = str(node.get("image", "")).strip()
+        disks, isos = discover_qemu_media(self.settings.IMAGES_DIR, image_name)
+        return self._ensure_qemu_overlays(work_dir, node, disks, isos)[0][1]
 
     def _resolve_qemu_image(self, node: dict[str, Any]) -> Path | None:
         return _resolve_qemu_media(self.settings.IMAGES_DIR, str(node.get("image", "")).strip())
@@ -7928,7 +8529,6 @@ class NodeRuntimeService:
             "ram_usage": 0,
             "disk_usage": disk_usage,
         }
-
         pid = runtime.get("pid")
         if not pid:
             return metrics
