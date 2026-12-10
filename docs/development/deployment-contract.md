@@ -96,6 +96,14 @@ A Dynamips console proxy is started with `--watch-pid`, the pid of the registere
 
 A QEMU node whose management NIC serves DHCP needs the DHCP client binary. A host without it fails the start of such a node with `Management NIC setup failed` and rolls the node back.
 
+A QEMU port forward proxy is started with `--watch-pid`, the pid of the registered QEMU process, plus one target shape: `--bind-bridge` for a guest behind a host bridge, `--netns` with `--target-ip` for a management NIC with a static address, or `--netns --lease-mode` for a management NIC that serves DHCP. The helper requires `--watch-pid` for each of them, so a node with port forwards started between the helper installation and the backend restart fails validation and is rolled back. Consoles that already run are not affected.
+
+## Port Forward Reachability
+
+Every port forward listens on the wildcard address of the host that runs the node. QEMU's user-mode networking serves a forward on an uplink interface; a proxy started through the helper serves every other forward.
+
+For a node on another host the controller relays each TCP forward to a port of its own, chosen by the operating system. The agent's console tunnel reaches a forward by its id and connects to it on loopback of that host only.
+
 ## Management NIC Reachability
 
 A management NIC connects a node to the host and to the management interfaces of the other nodes of its lab.
