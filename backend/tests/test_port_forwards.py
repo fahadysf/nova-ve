@@ -364,3 +364,26 @@ def test_a_forward_from_a_management_namespace_reads_its_target_from_the_lease(m
     assert (calls[0]["netns"], calls[0]["lease_mode"], calls[0]["watch_pid"], calls[0]["target_ip"]) == (
         "nve-c0de-d7-oob", True, 4321, None,
     )
+
+
+def test_console_info_lists_the_running_forwards_without_their_processes(monkeypatch, patched_settings):
+    service = NodeRuntimeService()
+    runtime = {
+        "lab_id": "lab-docker", "node_id": 7, "kind": "docker", "pid": 900,
+        "console": "telnet", "console_port": 15000,
+        "port_forwards": [{
+            "id": "web", "protocol": "tcp", "host_port": 40001, "target_port": 80,
+            "target_ip": "127.0.0.1", "interface_index": None, "console_role": None,
+            "mode": "proxy", "proxy_pid": 4310,
+        }],
+    }
+    monkeypatch.setattr(service, "_runtime_record", lambda lab_id, node_id, **options: runtime)
+    lab = {"id": "lab-docker", "nodes": {"7": {"id": 7, "type": "docker", "name": "tool"}}}
+    monkeypatch.setattr(host_net, "console_proxy_alive", lambda pid: True)
+
+    info = service.console_info(lab, 7)
+
+    assert info["port_forwards"] == [{
+        "id": "web", "protocol": "tcp", "host_port": 40001, "target_port": 80,
+        "target_ip": "127.0.0.1", "interface_index": None, "console_role": None, "mode": "proxy",
+    }]

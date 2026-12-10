@@ -1807,6 +1807,12 @@ class NodeRuntimeService:
 
         return self._read_qemu_logs(runtime, tail=tail)
 
+    @staticmethod
+    def _public_port_forwards(runtime: dict[str, Any]) -> list[dict[str, Any]]:
+        """A node's running forwards as clients see them, without process ids."""
+        keys = ("id", "protocol", "host_port", "target_port", "target_ip", "interface_index", "console_role", "mode")
+        return [{key: entry.get(key) for key in keys} for entry in runtime.get("port_forwards") or []]
+
     def console_info(
         self,
         lab_data: dict[str, Any],
@@ -1864,6 +1870,7 @@ class NodeRuntimeService:
             "host": host,
             "port": console_port,
             "url": self._console_url(runtime),
+            "port_forwards": self._public_port_forwards(runtime),
         }
 
     def platform_rdp_password(self, lab_data: dict[str, Any], node_id: int) -> str | None:
@@ -3317,6 +3324,11 @@ class NodeRuntimeService:
         planned_forwards = self._plan_qemu_port_forwards(
             node=node, attachments=attachments, mgmt=mgmt, lab_data=lab_data
         )
+        forward_by_role = {entry["console_role"]: entry for entry in planned_forwards if entry["console_role"]}
+        if "primary" in forward_by_role:
+            console_port = forward_by_role["primary"]["host_port"]
+        if "second" in forward_by_role:
+            second_console_port = forward_by_role["second"]["host_port"]
         ethernet_count = int(node.get("ethernet", 0))
         node_interfaces = node.get("interfaces") or []
 
