@@ -10,6 +10,7 @@
   import { apiGetData } from '$lib/api';
   import InfoFields from './InfoFields.svelte';
   import type { NodeData, PortForwardRule } from '$lib/types';
+  import { forwardTarget } from '$lib/services/portForwards';
 
   export let labId: string;
   export let node: NodeData;
@@ -42,7 +43,7 @@
           : []),
         ...forwards.map((forward) => ({
           label: `${forward.protocol.toUpperCase()} ${forward.host_port}`,
-          value: `${forward.target_ip || 'node address'}:${forward.target_port}${
+          value: `${forwardTarget(forward)}${forward.console_role ? `, ${forward.console_role} console` : ''}${
             relayed && !forward.port ? ` on ${forwardedOn}` : ''
           }`,
         })),
