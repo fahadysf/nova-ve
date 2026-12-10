@@ -51,6 +51,7 @@ import ctypes
 import ctypes.util
 import fcntl
 import ipaddress
+import json
 import os
 import re
 import select
@@ -71,6 +72,9 @@ _LOG_DIR = Path("/var/log/nova-ve-console-proxy")
 _MAX_LOG_BYTES = 64 * 1024
 _MAX_LOG_FILES = 1024
 _LOG_ID = re.compile(r"[0-9a-f]{32}")
+NETNS_RUN_DIR = Path("/run/netns")
+_OOB_NETNS = re.compile(r"nve-[0-9a-f]{4}-d[1-9][0-9]{0,2}-oob\Z")
+_LEASE_LIMIT = 16 * 1024
 _MAX_UDP_SESSIONS = 256
 _UDP_IDLE_TIMEOUT = 60.0
 _WATCH_POLL_INTERVAL = 1.0
@@ -244,6 +248,46 @@ def _splice(a: socket.socket, b: socket.socket) -> None:
                 pass
 
 
+def _is_routable(ip: ipaddress.IPv4Address) -> bool:
+    return not (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+        or (int(ip) >> 24) == 0
+        or int(ip) == 0xFFFFFFFF
+    )
+
+
+def _lease_target(lease_file: str) -> str:
+    """The management target recorded in the lease of a node's management segment.
+
+    The lease comes from the DHCP client the helper started for that segment
+    and is read again for every connection, because the node may hand out
+    another address on renewal.
+    """
+    fd = os.open(lease_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("lease file is not a regular file")
+    with os.fdopen(fd, "rb") as handle:
+        raw = handle.read(_LEASE_LIMIT + 1)
+    if len(raw) > _LEASE_LIMIT:
+        raise ValueError("lease file is too large")
+    lease = json.loads(raw)
+    if not isinstance(lease, dict) or lease.get("status") != "bound":
+        raise ValueError("lease is not bound")
+    target = lease.get("target_ip")
+    if not isinstance(target, str):
+        raise ValueError("lease has no target")
+    ip = ipaddress.IPv4Address(target)
+    client = lease.get("client_ip")
+    if not _is_routable(ip) or (isinstance(client, str) and ip == ipaddress.IPv4Address(client)):
+        raise ValueError("lease target is not a routable peer address")
+    return str(ip)
+
+
 def _serve_one(
     client: socket.socket,
     target_pid: int,
@@ -251,25 +295,34 @@ def _serve_one(
     target_port: int,
     bind_bridge: str | None,
     log_id: str | None,
+    netns: str | None = None,
+    lease_file: str | None = None,
 ) -> NoReturn:
     """Worker: dial ``target_ip:target_port`` and splice bytes to the client.
 
-    When ``target_pid > 0`` the worker first enters that pid's network
-    namespace so the dial happens inside the container. When
-    ``target_pid == 0`` the dial is performed in the default netns, bound
-    to ``bind_bridge`` when the target is a guest on a lab bridge.
+    The dial happens in the network namespace of ``target_pid``'s container,
+    in the named namespace ``netns``, or in the host's own. ``lease_file``
+    names the lease whose management target is dialled instead of
+    ``target_ip``.
     """
     try:
-        if target_pid > 0:
-            ns_fd = os.open(f"/proc/{target_pid}/ns/net", os.O_RDONLY)
+        if lease_file is not None:
+            target_ip = _lease_target(lease_file)
+        ns_path = (
+            str(NETNS_RUN_DIR / netns) if netns is not None
+            else f"/proc/{target_pid}/ns/net" if target_pid > 0
+            else None
+        )
+        if ns_path is not None:
+            ns_fd = os.open(ns_path, os.O_RDONLY)
             try:
-                _setns_fd(ns_fd, label=f"/proc/{target_pid}/ns/net")
+                _setns_fd(ns_fd, label=ns_path)
             finally:
                 os.close(ns_fd)
         upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         _bind_to_device(upstream, bind_bridge)
         upstream.connect((target_ip, target_port))
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         _log_event(log_id, "upstream-connect-failed", exc)
         try:
             client.close()
@@ -343,6 +396,8 @@ def main() -> int:
     parser.add_argument("--bind-bridge", default=None)
     parser.add_argument("--watch-pid", type=int, default=None)
     parser.add_argument("--log-id", default=None)
+    parser.add_argument("--netns", default=None)
+    parser.add_argument("--lease-file", default=None)
     try:
         args = parser.parse_args()
     except SystemExit as exc:
@@ -376,9 +431,21 @@ def main() -> int:
         print("watch_pid out of range", file=sys.stderr)
         return 2
 
+    netns = args.netns
+    if netns is not None and (
+        target_pid != 0 or args.proto != "tcp" or _OOB_NETNS.fullmatch(netns) is None
+    ):
+        print("--netns needs pid 0, tcp and a nova-ve management namespace", file=sys.stderr)
+        return 2
+    lease_file = args.lease_file
+    if lease_file is not None and netns is None:
+        print("--lease-file needs --netns", file=sys.stderr)
+        return 2
+
     serve = _serve_udp if args.proto == "udp" else _serve_tcp
+    options = (netns, lease_file) if args.proto == "tcp" else ()
     try:
-        return serve(target_pid, listen_port, target_ip, target_port, args.bind_bridge, watch_pid, log_id)
+        return serve(target_pid, listen_port, target_ip, target_port, args.bind_bridge, watch_pid, log_id, *options)
     except Exception as exc:
         _log_event(log_id, "proxy-failed", exc)
         raise
@@ -424,6 +491,8 @@ def _serve_tcp(
     bind_bridge: str | None,
     watch_pid: int | None,
     log_id: str | None,
+    netns: str | None = None,
+    lease_file: str | None = None,
 ) -> int:
     listener: socket.socket | None = None
     sel: selectors.BaseSelector | None = None
@@ -474,7 +543,7 @@ def _serve_tcp(
                         _close_watch(watch_pidfd)
                     except OSError:
                         pass
-                    _serve_one(client, target_pid, target_ip, target_port, bind_bridge, log_id)
+                    _serve_one(client, target_pid, target_ip, target_port, bind_bridge, log_id, netns, lease_file)
                 else:
                     try:
                         client.close()

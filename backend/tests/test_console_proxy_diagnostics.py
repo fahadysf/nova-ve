@@ -1,3 +1,4 @@
+import json
 import os
 import runpy
 import socket
@@ -5,6 +6,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -225,7 +228,7 @@ def test_console_proxy_hands_the_target_shape_to_the_tcp_server(proxy, monkeypat
     monkeypatch.setitem(proxy, "_serve_tcp", lambda *args: served.append(args) or 0)
 
     assert proxy["main"]() == 0
-    assert served == [(0, 25000, "10.40.1.15", 80, "novec0den2", 4242, "f" * 32)]
+    assert served == [(0, 25000, "10.40.1.15", 80, "novec0den2", 4242, "f" * 32, None, None)]
 
 
 def test_console_proxy_selects_the_udp_server_by_protocol(proxy, monkeypatch):
@@ -459,3 +462,93 @@ def test_console_proxy_udp_aborts_when_the_host_namespace_cannot_be_restored(pro
         proxy["_serve_udp"](4242, 40001, "127.0.0.1", 5353, None, None, None)
     assert closed_sockets == ["upstream", "selector", "listener"]
     assert sorted(closed_fds) == [101, 102]
+
+
+def _write_lease(path: Path, payload: dict) -> Path:
+    path.write_text(json.dumps(payload))
+    return path
+
+
+def test_console_proxy_reads_the_management_target_of_a_bound_lease(proxy, tmp_path):
+    lease = _write_lease(tmp_path / "nve-0000-d1-oob.json", {"status": "bound", "client_ip": "10.20.30.18", "target_ip": "10.20.30.1"})
+
+    assert proxy["_lease_target"](str(lease)) == "10.20.30.1"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"status": "discovering", "target_ip": None},
+        {"status": "bound", "target_ip": None},
+        {"status": "bound", "client_ip": "10.0.0.5", "target_ip": "10.0.0.5"},
+        {"status": "bound", "target_ip": "127.0.0.1"},
+    ],
+)
+def test_console_proxy_refuses_a_lease_without_a_routable_peer(proxy, tmp_path, payload):
+    lease = _write_lease(tmp_path / "lease.json", payload)
+
+    with pytest.raises(ValueError):
+        proxy["_lease_target"](str(lease))
+
+
+def test_console_proxy_hands_the_named_namespace_and_its_lease_to_the_tcp_server(proxy, monkeypatch):
+    served = []
+    lease = "/run/nova-ve/oob-leases/nve-0000-d1-oob.json"
+    monkeypatch.setattr(
+        sys, "argv", ["proxy", "0", "21000", "22", "--netns", "nve-0000-d1-oob", "--lease-file", lease]
+    )
+    monkeypatch.setitem(proxy, "_serve_tcp", lambda *args: served.append(args) or 0)
+
+    assert proxy["main"]() == 0
+    assert served == [(0, 21000, "127.0.0.1", 22, None, None, None, "nve-0000-d1-oob", lease)]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["4242", "21000", "22", "--netns", "nve-0000-d1-oob"],
+        ["0", "21000", "22", "--proto", "udp", "--netns", "nve-0000-d1-oob"],
+        ["0", "21000", "22", "--netns", "../../etc"],
+        ["0", "21000", "22", "--lease-file", "/run/nova-ve/oob-leases/x.json"],
+    ],
+)
+def test_console_proxy_refuses_a_namespace_or_lease_it_cannot_enter(proxy, monkeypatch, argv):
+    served = []
+    monkeypatch.setattr(sys, "argv", ["proxy", *argv])
+    monkeypatch.setitem(proxy, "_serve_tcp", lambda *args: served.append(args) or 0)
+
+    assert proxy["main"]() == 2
+    assert served == []
+
+
+def test_console_proxy_worker_enters_the_named_namespace_and_dials_the_lease_target(proxy, tmp_path, monkeypatch):
+    lease = _write_lease(tmp_path / "nve-0000-d1-oob.json", {"status": "bound", "target_ip": "10.20.30.1"})
+    events = []
+
+    def record_open(path, *flags):
+        events.append(("open", str(path)))
+        return os.open(path, *flags) if str(path) == str(lease) else 99
+
+    fake_os = SimpleNamespace(
+        **{name: getattr(os, name) for name in ("O_RDONLY", "O_NOFOLLOW", "O_CLOEXEC", "fstat", "fdopen")},
+        open=record_open,
+        close=lambda fd: None,
+        _exit=lambda code: events.append(("exit", code)),
+    )
+    upstream = Mock()
+    upstream.connect.side_effect = lambda address: events.append(("connect", address))
+    monkeypatch.setitem(proxy, "os", fake_os)
+    monkeypatch.setitem(proxy, "socket", SimpleNamespace(AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM, socket=lambda *_args: upstream))
+    monkeypatch.setitem(proxy, "_setns_fd", lambda fd, *, label: events.append(("setns", label)))
+    monkeypatch.setitem(proxy, "_bind_to_device", lambda sock, bridge: None)
+    monkeypatch.setitem(proxy, "_splice", lambda first, second: None)
+
+    proxy["_serve_one"](Mock(), 0, "127.0.0.1", 22, None, None, "nve-0000-d1-oob", str(lease))
+
+    assert events == [
+        ("open", str(lease)),
+        ("open", "/run/netns/nve-0000-d1-oob"),
+        ("setns", "/run/netns/nve-0000-d1-oob"),
+        ("connect", ("10.20.30.1", 22)),
+        ("exit", 0),
+    ]

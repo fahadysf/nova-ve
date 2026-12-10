@@ -556,6 +556,58 @@ def test_node_sweep_leaves_the_helper_alone_when_the_node_has_no_management_segm
     host.link_del.assert_not_called()
 
 
+def _recording_helper(monkeypatch) -> tuple[list[tuple[str, ...]], SimpleNamespace]:
+    calls: list[tuple[str, ...]] = []
+    reply = SimpleNamespace(stdout="9002\n", stderr="", returncode=0)
+    monkeypatch.setattr(host_net, "_invoke_helper", lambda *args: calls.append(args) or reply)
+    return calls, reply
+
+
+def test_console_proxy_start_passes_the_target_shape_to_the_helper(monkeypatch) -> None:
+    calls, _reply = _recording_helper(monkeypatch)
+
+    pid = host_net.console_proxy_start(
+        0, 21000, 443, target_ip="192.168.1.99", netns="nve-c0de-d7-oob", watch_pid=4242, log_id="a" * 32
+    )
+
+    assert pid == 9002
+    assert calls == [
+        (
+            "console-proxy-start", "0", "21000", "443", "--target-ip", "192.168.1.99",
+            "--netns", "nve-c0de-d7-oob", "--log-id", "a" * 32, "--watch-pid", "4242",
+        )
+    ]
+
+
+def test_console_proxy_start_passes_the_protocol_the_bridge_and_the_lease_mode(monkeypatch) -> None:
+    calls, _reply = _recording_helper(monkeypatch)
+
+    host_net.console_proxy_start(0, 21000, 53, proto="udp", bind_bridge="novec0den2", watch_pid=4242)
+    host_net.console_proxy_start(0, 21001, 22, netns="nve-c0de-d7-oob", lease_mode=True, watch_pid=4242)
+
+    assert calls == [
+        ("console-proxy-start", "0", "21000", "53", "--proto", "udp", "--bind-bridge", "novec0den2", "--watch-pid", "4242"),
+        ("console-proxy-start", "0", "21001", "22", "--netns", "nve-c0de-d7-oob", "--lease-mode", "--watch-pid", "4242"),
+    ]
+
+
+def test_read_oob_lease_returns_the_lease_of_a_node_and_nothing_else(monkeypatch, tmp_path) -> None:
+    lease_root = tmp_path / "oob-leases"
+    lease_root.mkdir()
+    monkeypatch.setenv("NOVA_VE_OOB_LEASE_ROOT", str(lease_root))
+    monkeypatch.setattr(host_net, "get_instance_id", lambda: "instance-for-hf7")
+    lease = {"status": "bound", "target_ip": "10.0.0.1"}
+    host_net.oob_lease_path("lab-us-201", 7).write_text(json.dumps(lease))
+    host_net.oob_lease_path("lab-us-201", 8).write_text("{not json")
+    host_net.oob_lease_path("lab-us-201", 9).symlink_to(host_net.oob_lease_path("lab-us-201", 7))
+
+    assert host_net.oob_lease_path("lab-us-201", 7).name == f"{host_net.oob_netns_name('lab-us-201', 7)}.json"
+    assert host_net.read_oob_lease("lab-us-201", 7) == lease
+    assert host_net.read_oob_lease("lab-us-201", 8) is None
+    assert host_net.read_oob_lease("lab-us-201", 9) is None
+    assert host_net.read_oob_lease("lab-us-201", 10) is None
+
+
 def test_node_sweep_leaves_the_interfaces_of_nodes_whose_number_starts_with_it(monkeypatch) -> None:
     host = _SweepHost(monkeypatch)
     kept = ("lab-keep", 1)

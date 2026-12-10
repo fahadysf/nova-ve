@@ -24,6 +24,7 @@ import socket
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -2295,6 +2296,84 @@ def test_bridge_proxy_refuses_a_qemu_whose_command_line_left_the_registered_node
 
     assert helper.main(argv) == 2
     assert spawned == []
+
+
+_NS_PROXY = ["console-proxy-start", "0", "21000", "443"]
+_NS_ADDRESSES = "27: peer    inet 192.168.1.1/24 scope global peer\\n"
+
+
+def _netns_has_addresses(helper, monkeypatch, output: str = _NS_ADDRESSES) -> None:
+    """Answer the address listing inside a management namespace with ``output``."""
+    record = helper._run_capture
+
+    def run_capture(argv):
+        if "addr" in argv:
+            return SimpleNamespace(returncode=0, stdout=output, stderr="")
+        return record(argv)
+
+    monkeypatch.setattr(helper, "_run_capture", run_capture)
+
+
+def test_netns_proxy_refuses_another_nodes_process_and_a_missing_target(helper, monkeypatch):
+    ns, _bridge, _host_veth, _peer_veth = _seed_oob_qemu(helper, 5555)
+    _seed_pid(helper, 4242)
+    _oob_lease_root(helper, monkeypatch)
+    for argv in (
+        [*_NS_PROXY, "--netns", ns, "--target-ip", "192.168.1.99"],
+        [*_NS_PROXY, "--netns", ns, "--target-ip", "192.168.1.99", "--watch-pid", "4242"],
+        [*_NS_PROXY, "--netns", ns, "--watch-pid", "5555"],
+        [*_NS_PROXY, "--netns", ns, "--lease-mode", "--watch-pid", "5556"],
+        [*_NS_PROXY, "--netns", "nve-c0de-1d1-oob", "--target-ip", "192.168.1.99", "--watch-pid", "5555"],
+    ):
+        assert helper.main(argv) == 2, argv
+    assert helper._test_calls == []
+
+
+def test_netns_proxy_refuses_the_options_of_the_other_target_shapes(helper, monkeypatch):
+    ns, _bridge, _host_veth, _peer_veth = _seed_oob_qemu(helper, 5555)
+    _seed_pid(helper, 4242)
+    _netns_has_addresses(helper, monkeypatch)
+    for argv in (
+        ["console-proxy-start", "4242", "21000", "443", "--netns", ns, "--target-ip", "192.168.1.99"],
+        [*_NS_PROXY, "--netns", ns, "--target-ip", "192.168.1.99", "--watch-pid", "5555", "--bind-bridge", _LAB_BRIDGE],
+        [*_NS_PROXY, "--netns", ns, "--target-ip", "192.168.1.99", "--watch-pid", "5555", "--proto", "udp"],
+    ):
+        assert helper.main(argv) == 2, argv
+    assert helper._test_calls == []
+
+
+@pytest.mark.parametrize("target", ["10.0.0.1", "192.168.1.1", "192.168.1.0", "192.168.1.255", "127.0.0.1"])
+def test_netns_proxy_refuses_a_target_the_namespace_cannot_route(helper, monkeypatch, target):
+    ns, _bridge, _host_veth, _peer_veth = _seed_oob_qemu(helper, 5555)
+    _netns_has_addresses(helper, monkeypatch)
+
+    assert helper.main([*_NS_PROXY, "--netns", ns, "--target-ip", target, "--watch-pid", "5555"]) == 2
+    assert helper._test_calls == []
+
+
+def test_netns_proxy_dials_the_target_from_the_nodes_management_namespace(helper, monkeypatch):
+    ns, _bridge, _host_veth, _peer_veth = _seed_oob_qemu(helper, 5555)
+    _netns_has_addresses(helper, monkeypatch)
+    spawned = _stub_spawn(helper, monkeypatch)
+
+    assert helper.main([*_NS_PROXY, "--netns", ns, "--target-ip", "192.168.1.99", "--watch-pid", "5555"]) == 0
+    assert spawned == [
+        [helper.CONSOLE_PROXY_BIN, "0", "21000", "443", "--target-ip", "192.168.1.99", "--netns", ns, "--watch-pid", "5555"]
+    ]
+
+
+def test_netns_proxy_in_lease_mode_takes_the_target_from_the_nodes_lease(helper, monkeypatch):
+    ns, _bridge, _host_veth, _peer_veth = _seed_oob_qemu(helper, 5555)
+    lease_root = _oob_lease_root(helper, monkeypatch)
+    spawned = _stub_spawn(helper, monkeypatch)
+
+    assert helper.main([*_NS_PROXY, "--netns", ns, "--lease-mode", "--watch-pid", "5555"]) == 0
+    assert spawned == [
+        [
+            helper.CONSOLE_PROXY_BIN, "0", "21000", "443", "--netns", ns,
+            "--lease-file", str(lease_root / f"{ns}.json"), "--watch-pid", "5555",
+        ]
+    ]
 
 
 def test_detached_spawn_reports_the_pid_of_the_double_forked_child(helper, monkeypatch):
