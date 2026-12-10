@@ -35,6 +35,33 @@ def _seed(path: Path, contents: bytes = b"data") -> None:
     path.write_bytes(contents)
 
 
+@pytest.mark.parametrize(
+    ("image", "template"),
+    [
+        ("pfSense_plus-24.11", "pfsense"),
+        ("linux-kali-2018.1-amd64", "kali"),
+        ("fortinet-FMG-v7.6.2.F-build3415", "fortimanager"),
+        ("viosl2-15.2.4.55e", "viosl2"),
+        ("WinServer-2019", "winserver"),
+    ],
+)
+def test_inventory_image_reuses_builtin_template(tmp_path: Path, image: str, template: str) -> None:
+    source = tmp_path / "source"
+    templates = tmp_path / "templates"
+    _seed(source / "addons" / "qemu" / image / "virtioa.qcow2")
+    manifest = ImportManifest()
+
+    run_migration(
+        walk_all(source, tmp_path / "images"),
+        options=MigrateOptions(),
+        manifest=manifest,
+        templates_dir=templates,
+    )
+
+    assert [(entry.status, entry.template_key) for entry in manifest.templates] == [("reused", template)]
+    assert not list(templates.rglob("*.yml"))
+
+
 def test_reuses_builtin_wildcard_and_generates_for_nonmatching_images(tmp_path: Path) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "images"
@@ -114,6 +141,44 @@ def test_unmatched_image_does_not_shadow_builtin_or_reuse_a_name_fragment(tmp_pa
     run_migration(items, options=MigrateOptions(), manifest=retry, templates_dir=templates)
     assert {entry.name: entry.template_key for entry in retry.templates} == expected
     assert {entry.status for entry in retry.templates} == {"reused"}
+
+
+@pytest.mark.parametrize("alias", ["acme-*", "acme-appliance-32"])
+def test_configured_alias_beats_partial_display_name(tmp_path: Path, alias: str) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "images"
+    builtins = tmp_path / "builtins"
+    templates = tmp_path / "templates"
+    image = "acme-appliance-32"
+    _seed(source / "addons" / "qemu" / image / "virtioa.qcow2")
+    _seed(builtins / "qemu" / "acme.yml", f'type: qemu\nimage_aliases: ["{alias}"]\n'.encode())
+    _seed(templates / "qemu" / "other.yml", b"type: qemu\nname: appliance-32\n")
+
+    items = walk_all(source, destination)
+    manifest = ImportManifest()
+    run_migration(
+        items,
+        options=MigrateOptions(),
+        manifest=manifest,
+        templates_dir=templates,
+        builtin_templates_dir=builtins,
+    )
+    assert [(entry.status, entry.template_key) for entry in manifest.templates] == [
+        ("reused", "acme"),
+    ]
+
+    _seed(templates / "qemu" / "custom.yml", b"type: qemu\nname: acme-appliance-32\n")
+    manifest = ImportManifest()
+    run_migration(
+        items,
+        options=MigrateOptions(),
+        manifest=manifest,
+        templates_dir=templates,
+        builtin_templates_dir=builtins,
+    )
+    assert [(entry.status, entry.template_key) for entry in manifest.templates] == [
+        ("reused", "custom"),
+    ]
 
 
 def test_user_shadow_can_inherit_or_clear_builtin_aliases(tmp_path: Path) -> None:
