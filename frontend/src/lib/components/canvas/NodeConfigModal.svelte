@@ -1255,7 +1255,7 @@
               </label>
             </div>
 
-            {#if mode === 'edit' && node && labPath && consoleMode === 'telnet'}
+            {#if mode === 'edit' && node && labPath && ['telnet', 'ssh'].includes(consoleMode)}
               {#key node.id}
                 <NodeConsoleLogin labId={labPath} nodeId={node.id} />
               {/key}

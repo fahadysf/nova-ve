@@ -467,6 +467,22 @@ describe('NodeConfigModal port forwards', () => {
 });
 
 // ---------------------------------------------------------------------------
+// NodeConfigModal — console sign-in of a network console
+// ---------------------------------------------------------------------------
+
+describe('NodeConfigModal console sign-in', () => {
+  it('offers the console sign-in to an ssh console', async () => {
+    const catalog = makeCatalog(makeTemplate());
+    render(NodeConfigModalHarness, {
+      props: { open: true, mode: 'edit', catalog, labPath: 'lab.json', node: makeModalNode({ console: 'ssh' }) },
+    });
+    await tick();
+
+    expect(screen.getByTestId('node-console-login')).toBeTruthy();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // TemplateDialog — template secondary console field
 // ---------------------------------------------------------------------------
 

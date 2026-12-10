@@ -427,3 +427,11 @@ def test_an_ssh_console_signs_in_with_the_saved_console_sign_in(monkeypatch):
     )
 
     assert (credentials, options) == ({"username": "admin", "password": "lab"}, {})
+
+
+def test_an_uplink_forward_refuses_a_target_address():
+    rule = _rule(target_port=8080, interface_index=0, target_ip="10.0.0.9")
+    node = _node(interfaces=[{"index": 0, "extras": {"uplink": True}}], extras={"port_forwards": [rule]})
+
+    with pytest.raises(NodeRuntimeError, match="leave its target address empty"):
+        _plan(NodeRuntimeService(), node)
