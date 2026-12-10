@@ -294,3 +294,34 @@ def test_docker_forwards_target_the_container_loopback_address(monkeypatch, patc
     assert [(forward["mode"], forward["target_ip"], forward["host_port"], forward["target_port"]) for forward in forwards] == [
         ("proxy", "127.0.0.1", 20001, 22)
     ]
+
+
+def test_a_dead_forward_proxy_is_respawned_when_the_console_is_opened(monkeypatch, patched_settings):
+    service = NodeRuntimeService()
+    entry = {
+        "id": "console-primary", "protocol": "tcp", "host_port": 20001, "target_port": 22,
+        "target_ip": "127.0.0.1", "bind_bridge": None, "console_role": "primary",
+        "proxy_pid": 4310, "mode": "proxy",
+    }
+    runtime = {
+        "lab_id": "lab-docker", "node_id": 7, "kind": "docker", "pid": 900,
+        "console_proxy_pid": 4310, "port_forwards": [entry],
+    }
+    with service._lock:
+        service._registry[service._key("lab-docker", 7)] = runtime
+    monkeypatch.setattr(host_net, "console_proxy_alive", lambda pid: False)
+    stopped: list[int] = []
+    monkeypatch.setattr(host_net, "console_proxy_stop", stopped.append)
+    calls: list[dict] = []
+    monkeypatch.setattr(host_net, "console_proxy_start", lambda **kwargs: calls.append(kwargs) or 4311)
+    monkeypatch.setattr(service, "_persist_runtime", lambda record: None)
+
+    updated = service._ensure_port_forward_proxies("lab-docker", 7, runtime)
+
+    assert stopped == [4310]
+    assert calls == [{
+        "listen_port": 20001, "target_port": 22, "proto": "tcp",
+        "log_id": host_net.console_proxy_log_id("lab-docker", 7, "pf-console-primary"),
+        "node_pid": 900, "target_ip": "127.0.0.1",
+    }]
+    assert (updated["console_proxy_pid"], updated["port_forwards"][0]["proxy_pid"]) == (4311, 4311)
