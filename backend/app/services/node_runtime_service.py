@@ -69,6 +69,7 @@ from app.schemas.node import (
     is_mgmt_access_enabled,
     resolve_mgmt_host_cidr,
     validate_mgmt_dhcp_target,
+    validate_port_forwards,
 )
 
 
@@ -3646,6 +3647,291 @@ class NodeRuntimeService:
                     return True
                 return False
         return False
+
+    @staticmethod
+    def _console_mode_for_role(node: dict[str, Any], role: str | None) -> str | None:
+        if role == "primary":
+            node_type = str(node.get("type") or "").strip().lower()
+            return str(node.get("console") or ("rdp" if node_type == "docker" else "telnet")).strip().lower()
+        if role == "second":
+            return str(node.get("second_console") or "").strip().lower() or None
+        return None
+
+    def _resolve_effective_port_forwards(self, node: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return a node's port forward rules plus a forward for each console that has no rule.
+
+        A console spoken over a network protocol (ssh, http, https, and rdp
+        outside platform desktops) is a port forward to the guest.
+        """
+        node_type = str(node.get("type") or "").strip().lower()
+        extras = _node_extras(node)
+        rules: list[dict[str, Any]] = []
+        if extras.get("port_forwards") is not None:
+            checked = dict(extras)
+            try:
+                validate_port_forwards(checked, node_type=node_type or None, second_console=node.get("second_console"))
+            except ValueError as exc:
+                raise NodeRuntimeError(str(exc)) from exc
+            rules = [dict(rule) for rule in checked["port_forwards"]]
+        for index, rule in enumerate(rules):
+            if not rule["id"]:
+                role = rule["console_role"]
+                rule["id"] = f"console-{role}" if role else f"rule-{index}"
+
+        bound_roles = {rule["console_role"] for rule in rules}
+        is_platform_desktop = node_type == "docker" and _platform_desktop_kind(node) is not None
+        for role in ("primary", "second"):
+            mode = self._console_mode_for_role(node, role)
+            if not mode or role in bound_roles:
+                continue
+            if mode in ("ssh", "http", "https") or (mode == "rdp" and not is_platform_desktop):
+                rules.append(
+                    {
+                        "id": f"console-{role}",
+                        "protocol": "tcp",
+                        "host_port": 0,
+                        "target_port": _DEFAULT_CONSOLE_FORWARD_PORTS[mode],
+                        "interface_index": None,
+                        "target_ip": "",
+                        "console_role": role,
+                    }
+                )
+        return rules
+
+    @staticmethod
+    def _bridge_ipv4_networks_for_forward(
+        bridge_name: str,
+        *,
+        lab_data: dict[str, Any] | None = None,
+        network_id: int | None = None,
+    ) -> list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address | None]]:
+        """IPv4 subnets the host holds on ``bridge_name``, each with the host's address.
+
+        A bridge that is not up yet falls back to the subnet recorded on its network.
+        """
+        networks: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address | None]] = []
+        for iface, cidr in host_net.list_ipv4_addrs():
+            if iface == bridge_name:
+                interface = ipaddress.IPv4Interface(cidr)
+                networks.append((interface.network, interface.ip))
+        if networks:
+            return networks
+        network = ((lab_data or {}).get("networks") or {}).get(str(network_id))
+        config = network.get("config") if isinstance(network, dict) else None
+        if not isinstance(config, dict) or not config.get("cidr"):
+            return []
+        subnet = ipaddress.ip_network(str(config["cidr"]), strict=False)
+        if not isinstance(subnet, ipaddress.IPv4Network):
+            return []
+        gateway = config.get("gateway") or config.get("dhcp_server")
+        host_ip = ipaddress.IPv4Address(str(gateway)) if gateway else None
+        if network.get("type") == "nat_cloud" or host_ip is not None:
+            return [(subnet, host_ip)]
+        return []
+
+    @staticmethod
+    def _validate_target_ip_in_bridge_subnets(
+        target_ip: str,
+        subnets: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Address | None]],
+        *,
+        bridge_name: str,
+    ) -> str:
+        """Return ``target_ip`` spelled canonically once it is a usable host address behind ``bridge_name``."""
+        try:
+            address = ipaddress.IPv4Address(target_ip.strip())
+        except ValueError as exc:
+            raise NodeRuntimeError(f"Invalid port_forwards target_ip {target_ip!r}: {exc}") from exc
+        if (
+            address.is_loopback
+            or address.is_link_local
+            or address.is_multicast
+            or address.is_unspecified
+            or address == ipaddress.IPv4Address("255.255.255.255")
+        ):
+            raise NodeRuntimeError(f"Forbidden port_forwards target_ip: {target_ip}")
+        host_addresses = {host_ip for _subnet, host_ip in subnets if host_ip is not None}
+        if address in host_addresses:
+            raise NodeRuntimeError(f"port_forwards target_ip {target_ip} cannot be bridge gateway IP {address}.")
+        for subnet, _host_ip in subnets:
+            if address in subnet:
+                if subnet.prefixlen < 31 and address in (subnet.network_address, subnet.broadcast_address):
+                    raise NodeRuntimeError(
+                        f"port_forwards target_ip {target_ip} cannot be network or broadcast address."
+                    )
+                return address.compressed
+        raise NodeRuntimeError(f"port_forwards target_ip {target_ip} is outside bridge {bridge_name} host subnet.")
+
+    def _allocate_forward_ports(self, planned: list[dict[str, Any]]) -> None:
+        """Give every planned forward a host port; requested ports are served before automatic ones."""
+        for entry in sorted(planned, key=lambda item: item["requested_host_port"] <= 0):
+            entry["host_port"] = self._allocate_forward_port(
+                entry["protocol"],
+                console_mode=entry["console_mode"],
+                requested_port=entry["requested_host_port"],
+            )
+
+    def _plan_qemu_port_forwards(
+        self,
+        *,
+        node: dict[str, Any],
+        attachments: list[dict[str, Any]],
+        mgmt: dict[str, Any] | None,
+        effective_rules: list[dict[str, Any]] | None = None,
+        lab_data: dict[str, Any] | None = None,
+        allocate_ports: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Describe how each rule of a QEMU node reaches the host.
+
+        ``mode`` is ``slirp`` on an uplink NIC, ``proxy`` towards an address
+        behind a host bridge, or ``oob_netns`` from the host end of the
+        node's own management segment. Rules without an interface default
+        to the management NIC, or to the first interface without one.
+        """
+        rules = effective_rules if effective_rules is not None else self._resolve_effective_port_forwards(node)
+        attachment_by_index = {int(attachment["interface_index"]): attachment for attachment in attachments}
+        mgmt_index = self._mgmt_nic_index(node)
+        node_interfaces = node.get("interfaces") or []
+
+        planned: list[dict[str, Any]] = []
+        for rule in rules:
+            raw_index = rule.get("interface_index")
+            index = int(raw_index) if raw_index is not None else (mgmt_index if mgmt_index is not None else 0)
+            explicit_ip = rule["target_ip"]
+            bind_bridge: str | None = None
+            netns = ""
+            lease_target = False
+            if mgmt_index is not None and index == mgmt_index:
+                if not mgmt:
+                    raise NodeRuntimeError("Port forwarding via the management NIC requires the management runtime state.")
+                mgmt_mode = str(mgmt.get("mode") or "dhcp_client")
+                if mgmt_mode in ("static", "dhcp_server"):
+                    mode = "oob_netns"
+                    netns = str(mgmt.get("netns") or "")
+                    if not netns:
+                        raise NodeRuntimeError("The management namespace is missing; the management segment was not set up.")
+                    if mgmt_mode == "static":
+                        segment = ipaddress.IPv4Interface(_extra_str(_node_extras(node), "mgmt_static_cidr"))
+                        if explicit_ip:
+                            target_ip = self._validate_target_ip_in_bridge_subnets(
+                                explicit_ip, [(segment.network, None)], bridge_name=netns
+                            )
+                        else:
+                            target_ip = segment.ip.compressed
+                        host_ip = str(mgmt.get("host_ip") or "")
+                        if host_ip and target_ip == host_ip:
+                            raise NodeRuntimeError(
+                                f"port_forwards target_ip {target_ip} cannot equal the host address {host_ip} "
+                                "of the management segment."
+                            )
+                    else:
+                        if explicit_ip:
+                            raise NodeRuntimeError(
+                                "Port forwarding through a dhcp_server management NIC takes its target from "
+                                "extras.mgmt_dhcp_target."
+                            )
+                        target_ip = ""
+                        lease_target = True
+                else:
+                    mode = "proxy"
+                    bind_bridge = str(mgmt.get("bridge") or "")
+                    if not bind_bridge:
+                        raise NodeRuntimeError("The management bridge is missing; the management attachment was not set up.")
+                    gateway_cidr = str(mgmt.get("gateway_cidr") or "")
+                    if gateway_cidr:
+                        gateway = ipaddress.IPv4Interface(gateway_cidr)
+                        subnets = [(gateway.network, gateway.ip)]
+                    else:
+                        subnets = self._bridge_ipv4_networks_for_forward(bind_bridge)
+                    if explicit_ip:
+                        target_ip = self._validate_target_ip_in_bridge_subnets(explicit_ip, subnets, bridge_name=bind_bridge)
+                    else:
+                        target_ip = str(mgmt.get("ip") or "")
+                        if not target_ip:
+                            raise NodeRuntimeError("The node's management address is unavailable for port forwarding.")
+            elif self._interface_uplink(node_interfaces, index):
+                mode = "slirp"
+                target_ip = ""
+            elif index in attachment_by_index:
+                attachment = attachment_by_index[index]
+                bind_bridge = str(attachment.get("bridge_name") or "")
+                if not re.fullmatch(r"nove[0-9a-f]{4}n\d+", bind_bridge):
+                    raise NodeRuntimeError(
+                        f"Port forwarding on interface {index} requires a lab bridge with a host IPv4 subnet "
+                        f"(got {bind_bridge!r})."
+                    )
+                subnets = self._bridge_ipv4_networks_for_forward(
+                    bind_bridge, lab_data=lab_data, network_id=attachment.get("network_id")
+                )
+                if not subnets:
+                    raise NodeRuntimeError(
+                        f"Interface {index} bridge {bind_bridge} has no host IPv4 subnet; port forwarding needs one."
+                    )
+                if not explicit_ip:
+                    raise NodeRuntimeError(
+                        f"Port forwarding on bridged interface {index} ({bind_bridge}) requires an explicit target_ip "
+                        "in the bridge subnet."
+                    )
+                target_ip = self._validate_target_ip_in_bridge_subnets(explicit_ip, subnets, bridge_name=bind_bridge)
+                mode = "proxy"
+            else:
+                raise NodeRuntimeError(
+                    f"Port forwarding on interface {index} requires a management NIC, an uplink interface, "
+                    "or a connected lab bridge with a target_ip in its subnet."
+                )
+
+            entry: dict[str, Any] = {
+                "id": rule["id"],
+                "protocol": rule["protocol"],
+                "requested_host_port": rule["host_port"],
+                "host_port": 0,
+                "target_port": rule["target_port"],
+                "interface_index": index,
+                "target_ip": target_ip,
+                "bind_bridge": bind_bridge,
+                "console_role": rule["console_role"],
+                "console_mode": self._console_mode_for_role(node, rule["console_role"]),
+                "proxy_pid": None,
+                "mode": mode,
+            }
+            if mode == "oob_netns":
+                entry["oob_netns"] = netns
+                entry["oob_dhcp_lease"] = lease_target
+            planned.append(entry)
+        if allocate_ports:
+            self._allocate_forward_ports(planned)
+        for entry in planned:
+            del entry["requested_host_port"]
+            del entry["console_mode"]
+        return planned
+
+    def _plan_docker_port_forwards(
+        self, node: dict[str, Any], effective_rules: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Describe each rule of a Docker node as a forward to the container's own network namespace."""
+        planned: list[dict[str, Any]] = []
+        for rule in effective_rules:
+            role = rule["console_role"]
+            planned.append(
+                {
+                    "id": rule["id"],
+                    "protocol": rule["protocol"],
+                    "requested_host_port": rule["host_port"],
+                    "host_port": 0,
+                    "target_port": rule["target_port"],
+                    "interface_index": rule["interface_index"],
+                    "target_ip": rule["target_ip"] or "127.0.0.1",
+                    "bind_bridge": None,
+                    "console_role": role,
+                    "console_mode": self._console_mode_for_role(node, role),
+                    "proxy_pid": None,
+                    "mode": "proxy",
+                }
+            )
+        self._allocate_forward_ports(planned)
+        for entry in planned:
+            del entry["requested_host_port"]
+            del entry["console_mode"]
+        return planned
 
     def attach_tap_interface(
         self,

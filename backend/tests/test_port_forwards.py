@@ -1,10 +1,58 @@
-"""Port forward rules in node extras."""
+"""Port forward rules in node extras and their host-side plan."""
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import pytest
 
 from app.schemas.node import NodeCreate, NodeUpdate
+from app.services import host_net
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
+
+
+@pytest.fixture(autouse=True)
+def _reset_registry():
+    NodeRuntimeService.reset_registry()
+    yield
+    NodeRuntimeService.reset_registry()
+
+
+@pytest.fixture()
+def runtime_settings(tmp_path):
+    labs_dir = tmp_path / "labs"
+    labs_dir.mkdir()
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    return SimpleNamespace(
+        LABS_DIR=labs_dir,
+        IMAGES_DIR=images_dir,
+        TMP_DIR=tmp_dir,
+        QEMU_BINARY="qemu-system-x86_64",
+        QEMU_IMG_BINARY="qemu-img",
+        DOCKER_HOST="unix:///var/run/docker.sock",
+        GUACAMOLE_DATABASE_URL="",
+        GUACAMOLE_DATA_SOURCE="postgresql",
+        SECRET_KEY="unit-test-secret-key",
+        GUACAMOLE_INTERNAL_URL="http://127.0.0.1:8081/html5/",
+        GUACAMOLE_JSON_SECRET_KEY="4c0b569e4c96df157eee1b65dd0e4d41",
+        GUACAMOLE_PUBLIC_PATH="/html5/",
+        GUACAMOLE_TARGET_HOST="host.docker.internal",
+        GUACAMOLE_JSON_EXPIRE_SECONDS=300,
+        GUACAMOLE_TERMINAL_FONT_NAME="Roboto Mono",
+        GUACAMOLE_TERMINAL_FONT_SIZE=10,
+        CONSOLE_PORT_RANGE_SSH="20001-24999",
+        CONSOLE_PORT_RANGE_HTTP="30001-34999",
+        PORT_FORWARD_RANGE="40001-45000",
+    )
+
+
+@pytest.fixture()
+def patched_settings(monkeypatch, runtime_settings):
+    monkeypatch.setattr("app.services.node_runtime_service.get_settings", lambda: runtime_settings)
+    return runtime_settings
 
 
 def _create(**fields):
@@ -13,6 +61,16 @@ def _create(**fields):
 
 def _rule(**fields):
     return {"protocol": "tcp", "host_port": 0, "target_port": 22, **fields}
+
+
+def _node(**fields):
+    return {"id": 7, "type": "qemu", "console": "telnet", "ethernet": 2, "interfaces": [], **fields}
+
+
+def _plan(service, node, attachments=(), mgmt=None, allocate_ports=False):
+    return service._plan_qemu_port_forwards(
+        node=node, attachments=list(attachments), mgmt=mgmt, allocate_ports=allocate_ports
+    )
 
 
 def test_create_normalizes_rules_and_spells_the_target_address_compressed():
@@ -104,3 +162,135 @@ def test_port_forwards_must_be_a_list():
 def test_update_checks_the_rules_of_the_new_extras():
     with pytest.raises(ValueError, match="target_port must be between 1 and 65535"):
         NodeUpdate(extras={"port_forwards": [_rule(target_port=0)]})
+
+
+def test_ssh_and_https_consoles_become_forward_rules():
+    node = _node(console="ssh", second_console="https")
+
+    assert NodeRuntimeService()._resolve_effective_port_forwards(node) == [
+        {
+            "id": "console-primary", "protocol": "tcp", "host_port": 0, "target_port": 22,
+            "interface_index": None, "target_ip": "", "console_role": "primary",
+        },
+        {
+            "id": "console-second", "protocol": "tcp", "host_port": 0, "target_port": 443,
+            "interface_index": None, "target_ip": "", "console_role": "second",
+        },
+    ]
+
+
+def test_a_stored_rule_bound_to_a_console_replaces_the_synthesized_one():
+    node = _node(console="ssh", extras={"port_forwards": [_rule(target_port=2222, console_role="primary")]})
+
+    rules = NodeRuntimeService()._resolve_effective_port_forwards(node)
+
+    assert [(rule["target_port"], rule["console_role"]) for rule in rules] == [(2222, "primary")]
+
+
+def test_an_uplink_interface_forwards_through_user_mode_networking():
+    node = _node(
+        interfaces=[{"index": 0, "extras": {"uplink": True}}],
+        extras={"port_forwards": [_rule(target_port=8080, interface_index=0)]},
+    )
+    service = NodeRuntimeService()
+
+    forward = _plan(service, node)[0]
+
+    assert (forward["mode"], forward["target_ip"], forward["bind_bridge"]) == ("slirp", "", None)
+
+
+def test_a_bridged_interface_needs_a_target_inside_the_bridge_subnet(monkeypatch):
+    monkeypatch.setattr(host_net, "list_ipv4_addrs", lambda: [("novec0den2", "10.10.0.1/24")])
+    attachment = {"interface_index": 1, "bridge_name": "novec0den2", "network_id": 3}
+    service = NodeRuntimeService()
+
+    def plan(target_ip):
+        rule = _rule(target_port=443, interface_index=1, target_ip=target_ip)
+        return _plan(service, _node(extras={"port_forwards": [rule]}), [attachment])[0]
+
+    accepted = plan("10.10.0.9")
+    assert (accepted["mode"], accepted["target_ip"], accepted["bind_bridge"]) == ("proxy", "10.10.0.9", "novec0den2")
+    with pytest.raises(NodeRuntimeError, match="requires an explicit target_ip"):
+        plan("")
+    with pytest.raises(NodeRuntimeError, match="is outside bridge novec0den2"):
+        plan("10.10.9.9")
+    with pytest.raises(NodeRuntimeError, match="cannot be bridge gateway IP"):
+        plan("10.10.0.1")
+
+
+def test_a_rule_on_an_interface_without_a_path_is_refused():
+    node = _node(extras={"port_forwards": [_rule(interface_index=0)]})
+
+    with pytest.raises(NodeRuntimeError, match="Port forwarding on interface 0 requires"):
+        _plan(NodeRuntimeService(), node)
+
+
+_STATIC_MGMT = {"mgmt_access": True, "mgmt_mode": "static", "mgmt_static_cidr": "192.168.150.2/24"}
+
+
+def test_static_management_forwards_from_the_node_namespace():
+    node = _node(ethernet=1, extras={**_STATIC_MGMT, "port_forwards": [_rule(interface_index=1)]})
+    mgmt = {"mode": "static", "netns": "nve-c0de-d7-oob", "host_ip": "192.168.150.1"}
+
+    forward = _plan(NodeRuntimeService(), node, mgmt=mgmt)[0]
+
+    assert (forward["mode"], forward["oob_netns"], forward["target_ip"], forward["bind_bridge"]) == (
+        "oob_netns", "nve-c0de-d7-oob", "192.168.150.2", None,
+    )
+
+
+def test_a_static_management_target_cannot_be_the_host_end():
+    node = _node(ethernet=1, extras={**_STATIC_MGMT, "port_forwards": [_rule(interface_index=1, target_ip="192.168.150.1")]})
+    mgmt = {"mode": "static", "netns": "nve-c0de-d7-oob", "host_ip": "192.168.150.1"}
+
+    with pytest.raises(NodeRuntimeError, match="cannot equal the host address"):
+        _plan(NodeRuntimeService(), node, mgmt=mgmt)
+
+
+def test_dhcp_server_management_takes_its_target_from_the_lease():
+    node = _node(ethernet=1, extras={"mgmt_access": True, "mgmt_mode": "dhcp_server", "port_forwards": [_rule(interface_index=1)]})
+
+    forward = _plan(NodeRuntimeService(), node, mgmt={"mode": "dhcp_server", "netns": "nve-c0de-d7-oob"})[0]
+
+    assert (forward["mode"], forward["oob_dhcp_lease"], forward["target_ip"]) == ("oob_netns", True, "")
+
+
+def test_management_bridge_forwards_target_the_node_address():
+    node = _node(ethernet=1, extras={"mgmt_access": True, "port_forwards": [_rule(interface_index=1)]})
+    mgmt = {"mode": "dhcp_client", "bridge": "novemgmtc0de", "gateway_cidr": "172.16.4.1/24", "ip": "172.16.4.9"}
+
+    forward = _plan(NodeRuntimeService(), node, mgmt=mgmt)[0]
+
+    assert (forward["mode"], forward["target_ip"], forward["bind_bridge"]) == ("proxy", "172.16.4.9", "novemgmtc0de")
+
+
+def test_requested_host_ports_are_served_before_automatic_ones(monkeypatch, patched_settings):
+    monkeypatch.setattr(NodeRuntimeService, "_port_available", staticmethod(lambda port, bind_host, protocol="tcp": True))
+    node = _node(
+        interfaces=[{"index": 0, "extras": {"uplink": True}}],
+        extras={
+            "port_forwards": [
+                {**_rule(), "id": "a"},
+                {**_rule(host_port=41200, target_port=443), "id": "b"},
+            ]
+        },
+    )
+    service = NodeRuntimeService()
+
+    with service._reserve_console_ports():
+        forwards = _plan(service, node, allocate_ports=True)
+
+    assert [(forward["id"], forward["host_port"]) for forward in forwards] == [("a", 40001), ("b", 41200)]
+
+
+def test_docker_forwards_target_the_container_loopback_address(monkeypatch, patched_settings):
+    monkeypatch.setattr(NodeRuntimeService, "_port_available", staticmethod(lambda port, bind_host, protocol="tcp": True))
+    node = {"id": 7, "type": "docker", "console": "ssh"}
+    service = NodeRuntimeService()
+
+    with service._reserve_console_ports():
+        forwards = service._plan_docker_port_forwards(node, service._resolve_effective_port_forwards(node))
+
+    assert [(forward["mode"], forward["target_ip"], forward["host_port"], forward["target_port"]) for forward in forwards] == [
+        ("proxy", "127.0.0.1", 20001, 22)
+    ]
