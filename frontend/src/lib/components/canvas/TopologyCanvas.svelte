@@ -105,6 +105,7 @@
   import { createNodeCatalogLoader, type NodeCatalogLoader } from '$lib/services/nodeCatalogLoader';
   import { deriveEdges, attachRouteObstacles, slotPosition } from '$lib/services/canvasEdges';
   import { createdFromLinkResponse, type LinkCreateResponse } from '$lib/services/linkCreate';
+  import { reservedMgmtInterfaceIndex } from '$lib/services/mgmtNic';
   import {
     dragLinkStore,
     getDragLinkSnapshot,
@@ -1131,8 +1132,10 @@
     const interfaces = node.interfaces ?? [];
     if (interfaces.length === 0) return null;
     const connected = new Set(connectedInterfaceIndexesForNode(node));
+    const reserved = reservedMgmtInterfaceIndex(node);
     const index = interfaces.findIndex(
-      (iface, i) => !connected.has(iface.index ?? i) && (iface.network_id ?? 0) <= 0
+      (iface, i) =>
+        !connected.has(iface.index ?? i) && (iface.network_id ?? 0) <= 0 && (iface.index ?? i) !== reserved
     );
     if (index < 0) return null;
     return placeInterfaces(interfaces.length)[index] ?? null;
@@ -1238,6 +1241,7 @@
           nodeId: node.id,
           interfaces: node.interfaces ?? [],
           connectedInterfaceIndexes: connectedInterfaceIndexesForNode(node),
+          reservedMgmtInterfaceIndex: reservedMgmtInterfaceIndex(node),
           portPositionsByInterfaceIndex: connectionPointPositions.node.get(node.id) ?? {},
           portRefsByInterfaceIndex: connectionPointPositions.nodeRefs.get(node.id) ?? {},
           newConnectionPortPosition: connectionPointPositions.nodeOpenSlot.get(node.id) ?? null,

@@ -185,7 +185,7 @@ python3 -m venv "${AGENT_ROOT}/backend/.venv"
 "${AGENT_ROOT}/backend/.venv/bin/python" -m pip install -r "${AGENT_ROOT}/backend/requirements.txt"
 chmod -R a+rX,go-w "${AGENT_ROOT}/backend/.venv"
 
-for helper in nova-ve-net.py nova-ve-console-proxy.py nova-ve-capture.py; do
+for helper in nova-ve-net.py nova-ve-console-proxy.py nova-ve-oob-dhcp.py nova-ve-capture.py; do
   # Capture ships separately; the agent reports it unavailable when absent.
   if [[ -f "${AGENT_ROOT}/deploy/${helper}" ]]; then
     install -m 0755 -o root -g root "${AGENT_ROOT}/deploy/${helper}" "${BIN_DIR}/${helper}"

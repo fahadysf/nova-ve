@@ -19,6 +19,7 @@
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
   import NodeConsolePassword from './NodeConsolePassword.svelte';
+  import NodeMgmtNic from './NodeMgmtNic.svelte';
 
   export let open = false;
   export let mode: 'create' | 'edit' = 'create';
@@ -1260,6 +1261,14 @@
                 />
               {/each}
             {/if}
+
+            <NodeMgmtNic
+              nodeType={node?.type ?? selectedTemplate?.type}
+              {ethernet}
+              {extras}
+              disabled={isStoppedOnly('extras')}
+              on:change={(event) => patchExtras(event.detail)}
+            />
 
             {#if iourcRelevant}
               <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-4" data-testid="iourc-status-panel">

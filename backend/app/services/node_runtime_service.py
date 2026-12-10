@@ -42,7 +42,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Coroutine, Iterator, Optional
 
@@ -64,16 +64,25 @@ from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.mac_address import is_unicast_mac
 from app.services.cloud_inventory_service import bridge_dhcp_enabled
 from app.services.shared_network_service import bridge_identity, is_member
+from app.schemas.node import (
+    MGMT_MODES,
+    is_mgmt_access_enabled,
+    resolve_mgmt_host_cidr,
+    validate_mgmt_dhcp_target,
+)
 
 
 _DOCKER_RESTART_POLICIES = {"no", "on-failure", "unless-stopped", "always"}
 
-# US-287: truthy spellings accepted for the docker node ``mgmt_access``
-# extras flag (opt-in per-lab management attachment, ``mgmt0``).
-_MGMT_ACCESS_TRUTHY = {"1", "true", "yes", "on"}
 # ``mgmt0`` host octets handed to nodes start at 2 (``.1`` is the gateway).
 _MGMT_FIRST_OCTET = 2
 _MGMT_OCTET_COUNT = 250
+
+# Serialises every change of a lab's management-bridge DHCP server, and names
+# the QEMU nodes whose management NIC is wired but not yet in the registry:
+# a stop of another node must not undo what such a start just configured.
+_mgmt_sync_lock = threading.Lock()
+_mgmt_starting: set[tuple[str, int]] = set()
 _HEARTBEAT_INTERVAL_S: float = 5.0
 _TRANSITION_SUPPRESS_S: float = 30.0
 
@@ -242,9 +251,8 @@ def _docker_volume_name(lab_id: str, node_id: int, path: str) -> str:
 
 
 def _mgmt_access_enabled(node: dict[str, Any]) -> bool:
-    """Whether a docker node opted into the per-lab ``mgmt0`` attachment (#287)."""
-    extras = _node_extras(node)
-    return _extra_str(extras, "mgmt_access").strip().lower() in _MGMT_ACCESS_TRUTHY
+    """Whether a node opted into the per-lab management attachment (#287)."""
+    return is_mgmt_access_enabled(_node_extras(node))
 
 
 def _mgmt_host_octet(node_id: int) -> int:
@@ -797,15 +805,8 @@ class NodeRuntimeService:
             runtime = self._start_qemu_node(lab_data, node)
         elif node.get("type") == "docker":
             if _mgmt_access_enabled(node):
-                from app.services.lab_lock import lab_lock, LabLockTimeout
-
-                lock_name = "mgmt-" + hashlib.sha256(lab_id.encode()).hexdigest()
-                try:
-                    with lab_lock(lock_name, self.runtime_dir, timeout_s=60, namespace=False):
-                        self._check_mgmt_address_available(lab_id, node_id)
-                        runtime = self._start_docker_node(lab_data, node)
-                except LabLockTimeout as exc:
-                    raise NodeRuntimeError("Timed out waiting for management address allocation") from exc
+                with self._mgmt_address_lock(lab_id, node_id):
+                    runtime = self._start_docker_node(lab_data, node)
             else:
                 runtime = self._start_docker_node(lab_data, node)
         elif node.get("type") in ("iol", "iou"):
@@ -821,6 +822,8 @@ class NodeRuntimeService:
         with self._lock:
             self._registry[key] = runtime
             self._observed_inactive.discard(key)
+        with _mgmt_sync_lock:
+            _mgmt_starting.discard((lab_id, node_id))
         try:
             self._persist_runtime(runtime)
         except Exception:
@@ -3034,6 +3037,7 @@ class NodeRuntimeService:
         qmp_path: str,
         tap_names: dict[int, str],
         attachment_by_index: dict[int, dict[str, Any]],
+        mgmt: dict[str, Any] | None = None,
         second_console_mode: str | None = None,
         second_console_port: int | None = None,
     ) -> list[str]:
@@ -3116,6 +3120,9 @@ class NodeRuntimeService:
                 cmd += ["-device", f"pcie-root-port,id=rp{i},chassis={slot},slot={slot}"]
 
         for index in range(ethernet_count):
+            if mgmt is not None and index == mgmt["index"]:
+                cmd += self._qemu_mgmt_nic_args(mgmt, nic_model, machine, max_nics)
+                continue
             device_args = (
                 f"{nic_model},netdev=net{index},mac={self._mac_for_index(first_mac, index)}"
             )
@@ -3152,6 +3159,9 @@ class NodeRuntimeService:
                     "-device", device_args,
                 ]
 
+        if mgmt is not None and mgmt["index"] >= ethernet_count:
+            cmd += self._qemu_mgmt_nic_args(mgmt, nic_model, machine, max_nics)
+
         boot_order = _extra_str(extras, "boot_order")
         if iso_path:
             cmd += ["-cdrom", str(iso_path)]
@@ -3159,6 +3169,20 @@ class NodeRuntimeService:
             cmd += ["-boot", f"order={boot_order or 'cd'}"]
 
         return cmd
+
+    @staticmethod
+    def _qemu_mgmt_nic_args(
+        mgmt: dict[str, Any], nic_model: str, machine: str, max_nics: int
+    ) -> list[str]:
+        """Return the ``-netdev``/``-device`` pair that connects a node's management NIC to its TAP."""
+        index = mgmt["index"]
+        device_args = f"{nic_model},netdev=net{index},mac={mgmt['mac']}"
+        if machine == "q35" and index < max_nics:
+            device_args += f",bus=rp{index}"
+        return [
+            "-netdev", f"tap,id=net{index},ifname={mgmt['tap']},script=no,downscript=no",
+            "-device", device_args,
+        ]
 
     def _start_qemu_node(
         self, lab_data: dict[str, Any], node: dict[str, Any]
@@ -3169,7 +3193,11 @@ class NodeRuntimeService:
         node_id = int(node["id"])
         from app.services.runtime_mutex import runtime_mutex
 
-        with runtime_mutex.acquire_node_sync(lab_id, node_id):
+        on_lab_bridge = _mgmt_access_enabled(node) and (
+            _extra_str(_node_extras(node), "mgmt_mode").strip().lower() or "dhcp_client"
+        ) == "dhcp_client"
+        mgmt_lock = self._mgmt_address_lock(lab_id, node_id) if on_lab_bridge else nullcontext()
+        with mgmt_lock, runtime_mutex.acquire_node_sync(lab_id, node_id):
             return self._start_qemu_node_locked(lab_data, node, lab_id, node_id)
 
     def _start_qemu_node_locked(
@@ -3241,6 +3269,14 @@ class NodeRuntimeService:
         attachment_by_index: dict[int, dict[str, Any]] = {
             int(a["interface_index"]): a for a in attachments
         }
+        mgmt = self._qemu_mgmt_plan(lab_id, node)
+        if mgmt is not None:
+            self._refuse_links_on_mgmt_nic(lab_data, node, mgmt["index"])
+            if mgmt["mode"] == "dhcp_client":
+                lab_bridge = self._ensure_docker_mgmt_bridge(lab_id, node_id, lab_data)
+                mgmt["bridge"] = lab_bridge["bridge_name"]
+                mgmt["gateway_cidr"] = lab_bridge["gateway_cidr"]
+                mgmt["ip"] = lab_bridge["container_ip_cidr"].split("/", 1)[0]
         ethernet_count = int(node.get("ethernet", 0))
         node_interfaces = node.get("interfaces") or []
 
@@ -3257,6 +3293,8 @@ class NodeRuntimeService:
         try:
             tap_names: dict[int, str] = {}
             for index in range(ethernet_count):
+                if mgmt is not None and index == mgmt["index"]:
+                    continue
                 if self._interface_uplink(node_interfaces, index):
                     continue  # SLIRP user netdev, no TAP
                 tap = host_net.tap_name(lab_id, node_id, index)
@@ -3285,6 +3323,13 @@ class NodeRuntimeService:
                             "boot loop: link_set_nomaster(%s) returned non-zero — likely already had no master (idempotent)",
                             tap,
                         )
+            if mgmt is not None:
+                if not host_net.tap_exists(mgmt["tap"]):
+                    host_net.tap_add(mgmt["tap"])
+                    provisioned_taps.append(mgmt["tap"])
+                if mgmt["mode"] == "dhcp_client":
+                    host_net.link_master_any(mgmt["tap"], mgmt["bridge"])
+                    host_net.link_up(mgmt["tap"])
         except Exception:
             for tap in provisioned_taps:
                 host_net.try_link_del(tap)
@@ -3310,6 +3355,7 @@ class NodeRuntimeService:
             qmp_path=str(qmp_socket_path),
             tap_names=tap_names,
             attachment_by_index=attachment_by_index,
+            mgmt=mgmt,
             second_console_mode=second_console_mode,
             second_console_port=second_console_port,
         )
@@ -3323,6 +3369,7 @@ class NodeRuntimeService:
             i for i in range(ethernet_count)
             if not self._interface_uplink(node_interfaces, i)
             and (i not in attachment_by_index or i in held_down)
+            and i != (mgmt["index"] if mgmt is not None else None)
         ]
         # US-301: in-flight slot reservations for hot-plug race-window only
         # (between slot-pick and device_add visibility in query-pci).
@@ -3397,6 +3444,12 @@ class NodeRuntimeService:
             raise NodeRuntimeError(
                 f"Failed to register QEMU PID in runtime registry: {exc}"
             ) from exc
+        if mgmt is not None:
+            try:
+                self._wire_qemu_mgmt(lab_id, node_id, mgmt, process.pid)
+            except Exception:
+                self._undo_qemu_start(process, lab_id, node_id)
+                raise
 
         return {
             "lab_id": lab_id,
@@ -3430,7 +3483,9 @@ class NodeRuntimeService:
             # we did not create this start (e.g. orphans recovered from a
             # prior run). ``tap_names.values()`` contains all of them;
             # ``provisioned_taps`` only newly-created.
-            "tap_names": list(tap_names.values()),
+            "tap_names": list(tap_names.values()) + ([mgmt["tap"]] if mgmt is not None else []),
+            "mgmt_nic_index": mgmt["index"] if mgmt is not None else None,
+            "mgmt": mgmt,
             "interface_attachments": [
                 {
                     "interface_index": a["interface_index"],
@@ -3491,10 +3546,12 @@ class NodeRuntimeService:
         }
         node_interfaces = node.get("interfaces") or []
         # Issue #174: every non-uplink boot iface uses a TAP (connected or not).
+        mgmt = self._qemu_mgmt_plan(lab_id, node)
         tap_names = {
             index: host_net.tap_name(lab_id, node_id, index)
             for index in range(ethernet_count)
             if not self._interface_uplink(node_interfaces, index)
+            and not (mgmt is not None and index == mgmt["index"])
         }
 
         cmd = self._build_qemu_base_cmd(
@@ -3507,6 +3564,7 @@ class NodeRuntimeService:
             qmp_path="<work-dir>/qmp.sock",
             tap_names=tap_names,
             attachment_by_index=attachment_by_index,
+            mgmt=mgmt,
             second_console_mode=node.get("second_console") or None,
             second_console_port=5901 if node.get("second_console") else None,
         )
@@ -3731,11 +3789,12 @@ class NodeRuntimeService:
         seen_indices: set[int] = set()
         interfaces = node.get("interfaces") or []
         ethernet_count = int(node.get("ethernet", 0))
+        mgmt_index = self._mgmt_nic_index(node)
         for index, interface in enumerate(interfaces):
             if not isinstance(interface, dict):
                 continue
             interface_index = int(interface.get("index", index))
-            if interface_index in seen_indices:
+            if interface_index in seen_indices or interface_index == mgmt_index:
                 continue
             network_id = int(interface.get("network_id") or 0)
             if not network_id:
@@ -3766,7 +3825,7 @@ class NodeRuntimeService:
         # (no explicit ``interfaces[]`` record) — the QEMU NIC count is
         # driven by ``ethernet`` and these still need a TAP.
         for interface_index, network_id in link_map.items():
-            if interface_index in seen_indices:
+            if interface_index in seen_indices or interface_index == mgmt_index:
                 continue
             if interface_index >= ethernet_count:
                 continue
@@ -4265,10 +4324,22 @@ class NodeRuntimeService:
         }
 
     def _check_mgmt_address_available(self, lab_id: str, node_id: int) -> None:
-        """Fail closed if a running lab container could use the same address."""
+        """Fail closed if a running node of the lab could use the same management address."""
+        with self._lock:
+            records = list(self._registry.values())
+        for record in records:
+            other_id = int(record.get("node_id") or 0)
+            if (
+                record.get("lab_id") == lab_id
+                and other_id != node_id
+                and isinstance(record.get("mgmt"), dict)
+                and _mgmt_host_octet(other_id) == _mgmt_host_octet(node_id)
+                and self._is_runtime_alive(record)
+            ):
+                raise NodeRuntimeError("A running node may already use this management address")
         binary = self._resolve_binary("docker")
         if not binary:
-            raise NodeRuntimeError("Docker binary not found")
+            return
         try:
             result = subprocess.run(
                 [binary, "--host", self.settings.DOCKER_HOST, "ps", "--format", "{{.Names}}"],
@@ -4347,6 +4418,189 @@ class NodeRuntimeService:
         host_net.link_set_name_in_netns(pid, peer_end, "mgmt0")
         host_net.addr_add_in_netns(pid, "mgmt0", container_ip_cidr)
         host_net.addr_up_in_netns(pid, "mgmt0")
+
+    @contextmanager
+    def _mgmt_address_lock(self, lab_id: str, node_id: int) -> Iterator[None]:
+        """Let one node at a time take an address on a lab's management bridge.
+
+        A node whose deterministic address may belong to a running node that
+        this backend does not track is refused.
+        """
+        from app.services.lab_lock import lab_lock, LabLockTimeout
+
+        lock_name = "mgmt-" + hashlib.sha256(lab_id.encode()).hexdigest()
+        try:
+            with lab_lock(lock_name, self.runtime_dir, timeout_s=60, namespace=False):
+                self._check_mgmt_address_available(lab_id, node_id)
+                yield
+        except LabLockTimeout as exc:
+            raise NodeRuntimeError("Timed out waiting for management address allocation") from exc
+
+    @staticmethod
+    def _mgmt_nic_index(node: dict[str, Any]) -> int | None:
+        """Return the guest NIC index a QEMU node's management NIC occupies; ``None`` without one."""
+        if not _mgmt_access_enabled(node):
+            return None
+        extras = _node_extras(node)
+        ethernet = int(node.get("ethernet", 0) or 0)
+        position = (_extra_str(extras, "mgmt_nic_position") or "last").strip().lower()
+        index: int | None = None
+        if position == "last":
+            index = ethernet
+        elif position == "first" and ethernet > 0:
+            index = 0
+        elif position == "manual" and str(extras.get("mgmt_nic_index", "")).strip().isdecimal():
+            index = int(str(extras["mgmt_nic_index"]).strip())
+        if index is None or not 0 <= index <= ethernet:
+            raise NodeRuntimeError(
+                "A management NIC needs extras.mgmt_nic_position 'last', 'first' on a node with "
+                "interfaces, or 'manual' with a mgmt_nic_index from 0 to the interface count."
+            )
+        return index
+
+    def _qemu_mgmt_plan(self, lab_id: str, node: dict[str, Any]) -> dict[str, Any] | None:
+        """Describe a QEMU node's management NIC; ``None`` when the node has none.
+
+        ``index`` is the guest NIC the node sees and ``tap`` its host end.
+        ``dhcp_client`` puts the NIC on the lab's management bridge ``bridge``
+        with a reservation for ``mac``. ``static`` and ``dhcp_server`` give the
+        node a segment of its own (``bridge``, ``netns``, ``host_veth``,
+        ``peer_veth``) whose host end the helper configures.
+        """
+        index = self._mgmt_nic_index(node)
+        if index is None:
+            return None
+        extras = _node_extras(node)
+        node_id = int(node["id"])
+        mode = (_extra_str(extras, "mgmt_mode") or "dhcp_client").strip().lower()
+        if mode not in MGMT_MODES:
+            raise NodeRuntimeError(f"Invalid extras.mgmt_mode: {mode!r}")
+        plan: dict[str, Any] = {
+            "index": index,
+            "mode": mode,
+            "tap": host_net.mgmt_tap_name(lab_id, node_id),
+            "mac": self._mac_for_index(node.get("firstmac") or extras.get("firstmac"), index),
+        }
+        if mode == "dhcp_client":
+            return plan
+        plan.update(
+            bridge=host_net.oob_bridge_name(lab_id, node_id),
+            netns=host_net.oob_netns_name(lab_id, node_id),
+            host_veth=host_net.oob_veth_host_name(lab_id, node_id),
+            peer_veth=host_net.oob_veth_peer_name(lab_id, node_id),
+        )
+        try:
+            if mode == "static":
+                if not _extra_str(extras, "mgmt_static_cidr"):
+                    raise ValueError("extras.mgmt_static_cidr is required when extras.mgmt_mode is 'static'.")
+                plan["host_cidr"] = resolve_mgmt_host_cidr(
+                    _extra_str(extras, "mgmt_static_cidr"), _extra_str(extras, "mgmt_host_ip")
+                )[2]
+            else:
+                plan["dhcp_target"] = validate_mgmt_dhcp_target(extras.get("mgmt_dhcp_target"))
+        except ValueError as exc:
+            raise NodeRuntimeError(str(exc)) from exc
+        return plan
+
+    @staticmethod
+    def _refuse_links_on_mgmt_nic(lab_data: dict[str, Any], node: dict[str, Any], index: int) -> None:
+        """Refuse to start a node whose management NIC sits on an interface a link or network uses."""
+        if index >= int(node.get("ethernet", 0) or 0):
+            return
+        node_id = str(node.get("id", 0))
+        linked = any(
+            isinstance(endpoint, dict)
+            and str(endpoint.get("node_id")) == node_id
+            and int(endpoint.get("interface_index", 0) or 0) == index
+            for link in lab_data.get("links") or []
+            for endpoint in (link.get("from"), link.get("to"))
+        )
+        attached = any(
+            isinstance(interface, dict)
+            and int(interface.get("index", -1)) == index
+            and int(interface.get("network_id") or 0) > 0
+            for interface in node.get("interfaces") or []
+        )
+        if linked or attached:
+            raise NodeRuntimeError(
+                f"Interface {index} of node {node_id} is reserved for the management NIC; move the link off it."
+            )
+
+    def _sync_mgmt_dnsmasq(
+        self, lab_id: str, bridge: str, gateway_cidr: str, starting: dict[str, Any] | None = None
+    ) -> None:
+        """Bring the DHCP server on a lab's management bridge in line with the QEMU nodes that use it.
+
+        Every running QEMU node whose management NIC takes its address on
+        ``bridge`` gets a reservation for its MAC. The server stops once the
+        last of them is gone. ``starting`` is a node being started, which the
+        registry does not list yet; without it the server is left alone while
+        a node of the lab is being started, because that start sets it.
+        """
+        with _mgmt_sync_lock:
+            if starting is None and any(pending_lab == lab_id for pending_lab, _node in _mgmt_starting):
+                return
+            reservations: list[tuple[str, str]] = []
+            if starting is not None:
+                reservations.append((starting["mac"], starting["ip"]))
+            with self._lock:
+                records = list(self._registry.values())
+            for record in records:
+                mgmt = record.get("mgmt")
+                if (
+                    record.get("lab_id") == lab_id
+                    and record.get("kind") == "qemu"
+                    and isinstance(mgmt, dict)
+                    and mgmt.get("mode") == "dhcp_client"
+                    and mgmt.get("bridge") == bridge
+                    and self._is_runtime_alive(record)
+                ):
+                    reservations.append((mgmt["mac"], mgmt["ip"]))
+            if not reservations:
+                host_net.dnsmasq_stop(bridge)
+                return
+            gateway = ipaddress.IPv4Interface(gateway_cidr)
+            network = int(gateway.network.network_address)
+            host_net.dnsmasq_start_isolated(
+                bridge,
+                gateway.ip.compressed,
+                str(ipaddress.IPv4Address(network + _MGMT_FIRST_OCTET)),
+                str(ipaddress.IPv4Address(network + _MGMT_FIRST_OCTET + _MGMT_OCTET_COUNT - 1)),
+                dhcp_hosts=reservations,
+            )
+
+    def _wire_qemu_mgmt(self, lab_id: str, node_id: int, mgmt: dict[str, Any], pid: int) -> None:
+        """Connect the management NIC of a QEMU node that has just started."""
+        if mgmt["mode"] == "dhcp_client":
+            with _mgmt_sync_lock:
+                _mgmt_starting.add((lab_id, node_id))
+            try:
+                self._sync_mgmt_dnsmasq(lab_id, mgmt["bridge"], mgmt["gateway_cidr"], starting=mgmt)
+            except BaseException:
+                with _mgmt_sync_lock:
+                    _mgmt_starting.discard((lab_id, node_id))
+                raise
+            return
+        try:
+            host_net.oob_netns_setup(
+                mgmt["netns"], mgmt["bridge"], mgmt["host_veth"], mgmt["peer_veth"], pid,
+                host_cidr=mgmt.get("host_cidr"),
+                dhcp_client=mgmt["mode"] == "dhcp_server",
+                dhcp_target=mgmt.get("dhcp_target"),
+            )
+            host_net.link_master_any(mgmt["tap"], mgmt["bridge"])
+            host_net.link_up(mgmt["tap"])
+        except host_net.HostNetError as exc:
+            raise NodeRuntimeError(f"Management NIC setup failed: {exc}") from exc
+
+    def _undo_qemu_start(self, process: subprocess.Popen[bytes], lab_id: str, node_id: int) -> None:
+        """Terminate a QEMU process whose node cannot be wired, and sweep what its start created."""
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        self._unregister_pid(process.pid)
+        host_net.sweep_node_host_ifaces(lab_id, node_id)
 
     def attach_docker_interface(
         self,
@@ -4896,6 +5150,10 @@ class NodeRuntimeService:
                     f"network {existing.get('network_id')} on node {node_id}; "
                     "detach that link before re-attaching."
                 )
+        if runtime.get("mgmt_nic_index") == int(interface_index):
+            raise NodeRuntimeError(
+                f"Interface {interface_index} on node {node_id} is reserved for the management NIC."
+            )
 
         bridge = bridge_name or host_net.bridge_name(lab_id, int(network_id))
         if not host_net.bridge_exists(bridge):
@@ -5972,6 +6230,7 @@ class NodeRuntimeService:
             return {"node_id": node_id, "applied": [], "pinned_down": [], "removed": [], "warnings": [], "skipped_hotplug": []}
 
         boot_ethernet = int(runtime.get("boot_ethernet") or 0)
+        mgmt_index = runtime.get("mgmt_nic_index")
 
         # Build expected boot-iface attachments from the lab's links[].
         expected: dict[int, dict] = {}
@@ -5999,8 +6258,9 @@ class NodeRuntimeService:
                     idx = int(endpoint["interface_index"])
                 except (TypeError, ValueError):
                     continue
-                # We only reconcile boot ifaces here.
-                if idx >= boot_ethernet:
+                # We only reconcile boot ifaces here, and never the one the
+                # management NIC occupies.
+                if idx >= boot_ethernet or idx == mgmt_index:
                     continue
                 # The peer must point at a network for this to be a TAP-on-bridge link.
                 if "network_id" not in peer:
@@ -6155,7 +6415,7 @@ class NodeRuntimeService:
                     recorded_boot_indices.add(idx)
 
         for idx in range(boot_ethernet):
-            if idx in expected or idx in recorded_boot_indices or idx in host_failures:
+            if idx in expected or idx in recorded_boot_indices or idx in host_failures or idx == mgmt_index:
                 continue
 
             tap = host_net.tap_name(lab_id, node_id, idx)
@@ -6986,6 +7246,18 @@ class NodeRuntimeService:
             raise NodeRuntimeError("Could not confirm that the node process stopped.") from exc
 
     def _stop_qemu_runtime(self, runtime: dict[str, Any], *, confirm_stopped: bool = False) -> None:
+        try:
+            self._terminate_qemu_runtime(runtime, confirm_stopped=confirm_stopped)
+        finally:
+            mgmt = runtime.get("mgmt")
+            if isinstance(mgmt, dict) and runtime.get("lab_id") and runtime.get("node_id") is not None:
+                lab_id, node_id = runtime["lab_id"], int(runtime["node_id"])
+                if mgmt.get("mode") == "dhcp_client":
+                    self._sync_mgmt_dnsmasq(lab_id, mgmt["bridge"], mgmt["gateway_cidr"])
+                else:
+                    host_net.sweep_node_host_ifaces(lab_id, node_id)
+
+    def _terminate_qemu_runtime(self, runtime: dict[str, Any], *, confirm_stopped: bool = False) -> None:
         pid = runtime.get("pid")
         if not pid:
             if confirm_stopped:
