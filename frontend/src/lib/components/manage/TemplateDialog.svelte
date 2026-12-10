@@ -28,8 +28,8 @@
   // category defaults the server falls back to.
   const categoryGlyphs = { router: Router, switch: Network, firewall: Shield, server: Server, host: Server } as const;
   const consolesByType: Record<string, string[]> = {
-    qemu: ['telnet', 'vnc'],
-    docker: ['telnet', 'vnc', 'rdp'],
+    qemu: ['telnet', 'vnc', 'ssh', 'http', 'https'],
+    docker: ['telnet', 'vnc', 'rdp', 'ssh', 'http', 'https'],
     iol: ['telnet'],
     dynamips: ['telnet'],
   };

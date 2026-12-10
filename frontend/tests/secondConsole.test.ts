@@ -336,7 +336,30 @@ describe('NodeConfigModal secondary console', () => {
     render(NodeConfigModalHarness, { props: { open: true, mode: 'edit', catalog, node } });
     await tick();
 
-    expect([...secondConsoleSelect().options].map((option) => option.value)).toEqual(['', 'vnc']);
+    expect([...secondConsoleSelect().options].map((option) => option.value)).toEqual([
+      '',
+      'vnc',
+      'ssh',
+      'http',
+      'https',
+    ]);
+  });
+
+  it('offers ssh, http and https as consoles of vms and containers', async () => {
+    const catalog = makeCatalog(makeTemplate());
+    const consolesOf = async (node: NodeData) => {
+      render(NodeConfigModalHarness, { props: { open: true, mode: 'edit', catalog, node } });
+      await tick();
+      const values = [...primaryConsoleSelect().options].map((option) => option.value);
+      cleanup();
+      return values;
+    };
+
+    expect(await consolesOf(makeModalNode())).toEqual(['vnc', 'telnet', 'ssh', 'http', 'https']);
+    expect(
+      await consolesOf(makeModalNode({ type: 'docker', template: 'alpine', image: 'alpine' }))
+    ).toEqual(['telnet', 'vnc', 'rdp', 'ssh', 'http', 'https']);
+    expect(await consolesOf(makeModalNode({ type: 'iol' }))).toEqual(['telnet']);
   });
 
   it('clears the secondary via the none option', async () => {
@@ -362,6 +385,9 @@ describe('NodeConfigModal secondary console', () => {
       'telnet',
       'vnc',
       'rdp',
+      'ssh',
+      'http',
+      'https',
     ]);
     const payload = await submitModalForm();
     expect(payload.payload.second_console).toBe('vnc');
@@ -459,6 +485,6 @@ describe('TemplateDialog second console field', () => {
 
     const select = screen.getByTestId('template-dialog-second-console') as HTMLSelectElement;
     expect(select.value).toBe('');
-    expect([...select.options].map((option) => option.value)).toEqual(['', 'vnc']);
+    expect([...select.options].map((option) => option.value)).toEqual(['', 'vnc', 'ssh', 'http', 'https']);
   });
 });

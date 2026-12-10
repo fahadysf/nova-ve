@@ -873,15 +873,29 @@ export interface LabData {
 
 // --- end v2 schema --------------------------------------------------------
 
+export type ConsoleMode = 'telnet' | 'vnc' | 'rdp' | 'ssh' | 'http' | 'https';
+export type NodeConsoleMode = ConsoleMode | 'serial';
+
+/** One entry of a node's ``extras.port_forwards``; ``host_port`` 0 picks a free port at start. */
+export type PortForwardRule = {
+  id: string;
+  protocol: 'tcp' | 'udp';
+  host_port: number;
+  target_port: number;
+  interface_index?: number | null;
+  target_ip?: string;
+  console_role?: 'primary' | 'second' | null;
+};
+
 export interface NodeData {
   id: number;
   name: string;
   type: 'qemu' | 'docker' | 'iol' | 'iou' | 'dynamips';
   template: string;
   image: string;
-  console: 'telnet' | 'vnc' | 'rdp' | 'serial';
+  console: NodeConsoleMode;
   /** Optional second console mode declared on the template (#268). */
-  secondConsole?: 'telnet' | 'vnc' | 'rdp' | null;
+  secondConsole?: ConsoleMode | null;
   status: 0 | 2;
   transientStatus?: 'starting' | 'stopping';
   delay: number;
@@ -953,7 +967,7 @@ export interface NodeCatalogDefaults {
   cpu: number;
   ram: number;
   ethernet: number;
-  console_type: 'telnet' | 'vnc' | 'rdp' | 'serial';
+  console_type: NodeConsoleMode;
   second_console?: string | null;
   delay: number;
   cpulimit: number;
