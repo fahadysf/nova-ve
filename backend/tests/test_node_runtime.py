@@ -5123,3 +5123,49 @@ def test_attach_tap_interface_plugs_boot_time_tap(
     assert result is expected
     assert mastered == ([(tap, "novebridge", "linux_bridge")] if expect_master else [])
     assert raised == ([tap] if expected else [])
+
+
+def test_dynamips_console_proxy_watches_the_hypervisor_of_the_node(monkeypatch) -> None:
+    """The loopback console proxy is tied to the hypervisor that owns the console port."""
+    from app.services import host_net
+    from app.services.runtime import dynamips
+
+    launcher_record = {
+        "console_internal_port": 21001,
+        "hypervisor_pid": 4242,
+        "vm_name": "R1",
+        "vm_id": 1,
+        "platform": "c7200",
+        "hypervisor_port": 17200,
+        "work_dir": "/tmp/fixture",
+        "image": "/images/c7200.image",
+        "idle_pc": "0x1",
+        "tap_names": [],
+    }
+    launcher = SimpleNamespace(
+        start_node=lambda **kwargs: launcher_record, stop_node=lambda record: None
+    )
+    monkeypatch.setattr(dynamips.DynamipsLauncher, "instance", classmethod(lambda cls: launcher))
+    service = NodeRuntimeService()
+    monkeypatch.setattr(service, "_qemu_attachments", lambda lab_data, node: [])
+    monkeypatch.setattr(service, "_ensure_attachment_bridges", lambda lab_data, attachments: None)
+    monkeypatch.setattr(service, "_dynamips_template_for_node", lambda node: {"platform": "c7200"})
+    monkeypatch.setattr(service, "_allocate_console_port", lambda mode: 21000)
+    started: list[dict] = []
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.host_net.console_proxy_start",
+        lambda **kwargs: started.append(kwargs) or 9002,
+    )
+
+    runtime = service._start_dynamips_node({"id": "lab-dynamips"}, {"id": 1})
+
+    assert started == [
+        {
+            "node_pid": 0,
+            "listen_port": 21000,
+            "target_port": 21001,
+            "log_id": host_net.console_proxy_log_id("lab-dynamips", 1),
+            "watch_pid": 4242,
+        }
+    ]
+    assert runtime["console_proxy_pid"] == 9002
