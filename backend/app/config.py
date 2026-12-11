@@ -190,9 +190,10 @@ class Settings(BaseSettings):
     # Console port ranges (#276). Public host-side listener ports for node
     # consoles, allocated first-free per running node and persisted on the
     # runtime record. One range per protocol so operators can allow-list
-    # exactly the console types they expose. The telnet/vnc defaults sit
-    # below the Linux ephemeral port range; RDP overlaps it by design
-    # (see #276's deploy note on ip_local_port_range).
+    # exactly the console types they expose; http and https share one range.
+    # The telnet/vnc defaults sit below the Linux ephemeral port range; RDP
+    # overlaps it by design (see #276's deploy note on ip_local_port_range).
+    # PORT_FORWARD_RANGE covers node port forwards without a console role.
     CONSOLE_PORT_RANGE_TELNET: str = Field(
         default="15000-20000",
         validation_alias=AliasChoices("CONSOLE_PORT_RANGE_TELNET", "NOVA_VE_CONSOLE_PORT_RANGE_TELNET"),
@@ -204,6 +205,18 @@ class Settings(BaseSettings):
     CONSOLE_PORT_RANGE_RDP: str = Field(
         default="35000-40000",
         validation_alias=AliasChoices("CONSOLE_PORT_RANGE_RDP", "NOVA_VE_CONSOLE_PORT_RANGE_RDP"),
+    )
+    CONSOLE_PORT_RANGE_SSH: str = Field(
+        default="20001-24999",
+        validation_alias=AliasChoices("CONSOLE_PORT_RANGE_SSH", "NOVA_VE_CONSOLE_PORT_RANGE_SSH"),
+    )
+    CONSOLE_PORT_RANGE_HTTP: str = Field(
+        default="30001-34999",
+        validation_alias=AliasChoices("CONSOLE_PORT_RANGE_HTTP", "NOVA_VE_CONSOLE_PORT_RANGE_HTTP"),
+    )
+    PORT_FORWARD_RANGE: str = Field(
+        default="40001-45000",
+        validation_alias=AliasChoices("PORT_FORWARD_RANGE", "NOVA_VE_PORT_FORWARD_RANGE"),
     )
 
     # Console session recording (#291). Every in-built (HTML5/Guacamole)
@@ -325,6 +338,9 @@ class Settings(BaseSettings):
         "CONSOLE_PORT_RANGE_TELNET",
         "CONSOLE_PORT_RANGE_VNC",
         "CONSOLE_PORT_RANGE_RDP",
+        "CONSOLE_PORT_RANGE_SSH",
+        "CONSOLE_PORT_RANGE_HTTP",
+        "PORT_FORWARD_RANGE",
     )
     @classmethod
     def _validate_console_port_range(cls, value: str) -> str:

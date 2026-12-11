@@ -23,7 +23,7 @@ from httpx import ASGITransport, AsyncClient
 from app.routers import labs
 from app.services import node_runtime_service as node_runtime_module
 from app.services.guacamole_db_service import GuacamoleDatabaseService, _AUTH_TOKEN_CACHE
-from app.services.html5_service import Html5SessionService
+from app.services.html5_service import Html5SessionService, guacamole_connection_parameters
 from app.services.lab_service import LabService
 from app.services.node_runtime_service import (
     NodeRuntimeError,
@@ -705,7 +705,8 @@ async def test_html5_route_prefers_db_backed_service_when_configured(monkeypatch
                 "host": "127.0.0.1",
                 "port": 2323,
                 "url": "/html5/#/client/demo",
-            }
+            },
+            console_login=lambda *_args: ({}, {}),
         ),
     )
 
@@ -742,6 +743,7 @@ def test_html5_route_validates_and_passes_terminal_colors(monkeypatch, database_
         console_info=lambda *_args, **_kwargs: {
             "name": "router", "console": "telnet", "host": "127.0.0.1", "port": 2323,
         },
+        console_login=lambda *_args: ({}, {}),
     ))
     create_url = AsyncMock(return_value="/html5/#/client/test")
     service = "GuacamoleDatabaseService" if database_url else "Html5SessionService"
@@ -803,71 +805,48 @@ def test_guacamole_connection_name_remains_unique_for_long_keys():
     assert key_one != key_two
 
 
-def test_guacamole_db_connection_parameters_include_terminal_font_defaults():
-    service = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
-    service.settings = SimpleNamespace(
-        GUACAMOLE_TERMINAL_FONT_NAME="Roboto Mono",
-        GUACAMOLE_TERMINAL_FONT_SIZE=10,
-    )
-
-    params = service._connection_parameters(host="host.docker.internal", port=2323, protocol="telnet")
-
-    assert params["hostname"] == "host.docker.internal"
-    assert params["port"] == "2323"
-    assert params["disable-auth"] == "true"
-    assert params["font-name"] == "Roboto Mono"
-    assert params["font-size"] == "10"
-    assert params["color-scheme"] == "foreground: rgb:f5/f5/f5; background: rgb:00/00/00"
-
-
-def test_html5_connection_parameters_include_terminal_font_defaults(monkeypatch):
+@pytest.mark.parametrize("disable_auth", [True, False])
+def test_telnet_connection_parameters_include_terminal_font_defaults(monkeypatch, disable_auth):
     monkeypatch.setattr(
         "app.services.html5_service.get_settings",
-        lambda: SimpleNamespace(
-            GUACAMOLE_TERMINAL_FONT_NAME="Roboto Mono",
-            GUACAMOLE_TERMINAL_FONT_SIZE=10,
-        ),
+        lambda: SimpleNamespace(GUACAMOLE_TERMINAL_FONT_NAME="Roboto Mono", GUACAMOLE_TERMINAL_FONT_SIZE=10),
     )
 
-    params = Html5SessionService._connection_parameters("host.docker.internal", 2323, "telnet")
+    params = guacamole_connection_parameters(
+        "host.docker.internal", 2323, "telnet", {}, disable_auth=disable_auth, rdp_options={}
+    )
 
-    assert params["hostname"] == "host.docker.internal"
-    assert params["port"] == "2323"
-    assert params["font-name"] == "Roboto Mono"
-    assert params["font-size"] == "10"
-    assert params["color-scheme"] == "foreground: rgb:f5/f5/f5; background: rgb:00/00/00"
+    assert params == {
+        "hostname": "host.docker.internal",
+        "port": "2323",
+        "font-name": "Roboto Mono",
+        "font-size": "10",
+        "color-scheme": "foreground: rgb:f5/f5/f5; background: rgb:00/00/00",
+        **({"disable-auth": "true"} if disable_auth else {}),
+    }
 
 
 @pytest.mark.parametrize("protocol", ["telnet", "vnc", "rdp"])
-def test_guacamole_terminal_scheme_applies_only_to_telnet(patched_settings, protocol):
+def test_guacamole_terminal_scheme_applies_only_to_telnet(monkeypatch, protocol):
     scheme = "foreground: rgb:aa/ff/99; background: rgb:00/11/00"
-    service = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
-    service.settings = patched_settings
-    db_params = service._connection_parameters(
-        host="target",
-        port=2323,
-        protocol=protocol,
-        color_scheme=scheme,
-        font_name="FiraCode Nerd Font Mono",
-        font_size=13,
+    monkeypatch.setattr(
+        "app.services.html5_service.get_settings",
+        lambda: SimpleNamespace(GUACAMOLE_TERMINAL_FONT_NAME="", GUACAMOLE_TERMINAL_FONT_SIZE=12),
     )
-    json_params = Html5SessionService._connection_parameters(
-        "target",
-        2323,
-        protocol,
-        color_scheme=scheme,
-        font_name="FiraCode Nerd Font Mono",
-        font_size=13,
+
+    params = guacamole_connection_parameters(
+        "target", 2323, protocol, {}, disable_auth=True, rdp_options={},
+        color_scheme=scheme, font_name="FiraCode Nerd Font Mono", font_size=13,
     )
-    for params in (db_params, json_params):
-        if protocol == "telnet":
-            assert params["color-scheme"] == scheme
-            assert params["font-name"] == "FiraCode Nerd Font Mono"
-            assert params["font-size"] == "13"
-        else:
-            assert "color-scheme" not in params
-            assert "font-name" not in params
-            assert "font-size" not in params
+
+    if protocol == "telnet":
+        assert params["color-scheme"] == scheme
+        assert params["font-name"] == "FiraCode Nerd Font Mono"
+        assert params["font-size"] == "13"
+    else:
+        assert "color-scheme" not in params
+        assert "font-name" not in params
+        assert "font-size" not in params
 
 
 @pytest.mark.asyncio
@@ -4501,7 +4480,7 @@ async def test_concurrent_starts_reserve_primary_and_secondary_console_ports(mon
     barrier = Barrier(2, timeout=3)
     monkeypatch.setattr("app.services.host_net.sandbox_mode", lambda: False)
     monkeypatch.setattr("app.services.node_runtime_service._console_port_range", lambda mode: (19500, 19503))
-    monkeypatch.setattr(service, "_port_available", lambda port, bind_host: True)
+    monkeypatch.setattr(service, "_port_available", lambda port, bind_host, protocol="tcp": True)
     monkeypatch.setattr(service, "_reconcile_docker_node_runtime", lambda *_: None)
 
     def start_fixture(data, node):
@@ -4533,7 +4512,7 @@ def test_failed_start_releases_its_console_port_reservation(monkeypatch, patched
     chosen = []
     monkeypatch.setattr("app.services.host_net.sandbox_mode", lambda: False)
     monkeypatch.setattr("app.services.node_runtime_service._console_port_range", lambda mode: (19500, 19501))
-    monkeypatch.setattr(service, "_port_available", lambda port, bind_host: True)
+    monkeypatch.setattr(service, "_port_available", lambda port, bind_host, protocol="tcp": True)
 
     def start_fixture(data, node):
         port = service._allocate_console_port("telnet")
@@ -4553,7 +4532,7 @@ def test_failed_start_releases_its_console_port_reservation(monkeypatch, patched
 def test_docker_adoption_reserves_both_ports_before_opening_either_proxy(monkeypatch, patched_settings):
     service = NodeRuntimeService()
     monkeypatch.setattr("app.services.node_runtime_service._console_port_range", lambda mode: (19500, 19500))
-    monkeypatch.setattr(service, "_port_available", lambda port, bind_host: True)
+    monkeypatch.setattr(service, "_port_available", lambda port, bind_host, protocol="tcp": True)
     monkeypatch.setattr(service, "_resolve_binary", lambda *_: "/fixture/docker")
     monkeypatch.setattr(service, "_docker_container_running_by_name", lambda *_: True)
     monkeypatch.setattr(service, "docker_network_state", lambda *_: {"network_mode": "none", "pid": 123})
@@ -4572,7 +4551,7 @@ def test_docker_adoption_reserves_both_ports_before_opening_either_proxy(monkeyp
 def test_allocate_console_port_returns_range_start_per_mode(monkeypatch, patched_settings):
     probed = []
 
-    def fake_port_available(port, bind_host="127.0.0.1"):
+    def fake_port_available(port, bind_host="127.0.0.1", protocol="tcp"):
         probed.append((port, bind_host))
         return True
 
@@ -4591,7 +4570,7 @@ def test_allocate_console_port_ignores_external_host_setting(monkeypatch, patche
     # range port is allocated whether or not external links are advertised.
     probed = []
 
-    def fake_port_available(port, bind_host="127.0.0.1"):
+    def fake_port_available(port, bind_host="127.0.0.1", protocol="tcp"):
         probed.append((port, bind_host))
         return True
 
@@ -4603,6 +4582,55 @@ def test_allocate_console_port_ignores_external_host_setting(monkeypatch, patche
         assert probed[0] == (15000, "0.0.0.0")
 
 
+def test_ssh_and_http_consoles_take_ports_from_their_own_ranges(monkeypatch, patched_settings):
+    monkeypatch.setattr(
+        patched_settings, "CONSOLE_PORT_RANGE_SSH", "20005-20010", raising=False
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "_port_available",
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": True),
+    )
+    service = NodeRuntimeService()
+
+    with service._reserve_console_ports():
+        assert service._allocate_console_port("ssh") == 20005
+        assert service._allocate_console_port("http") == 30001
+        assert service._allocate_console_port("https") == 30002
+
+
+def test_forward_ports_are_allocated_per_protocol(monkeypatch, patched_settings):
+    monkeypatch.setattr(patched_settings, "PORT_FORWARD_RANGE", "41000-41003", raising=False)
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "_port_available",
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": port != 41001),
+    )
+    service = NodeRuntimeService()
+
+    with service._reserve_console_ports():
+        assert service._allocate_forward_port("tcp") == 41000
+        assert service._allocate_forward_port("tcp") == 41002
+        assert service._allocate_forward_port("udp") == 41000
+
+
+def test_requested_forward_port_is_kept_once_per_protocol(monkeypatch, patched_settings):
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "_port_available",
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": port != 21501),
+    )
+    service = NodeRuntimeService()
+
+    with service._reserve_console_ports():
+        assert service._allocate_forward_port("tcp", requested_port=21500) == 21500
+        assert service._allocate_forward_port("udp", requested_port=21500) == 21500
+        with pytest.raises(NodeRuntimeError, match="already in use"):
+            service._allocate_forward_port("tcp", requested_port=21500)
+    with pytest.raises(NodeRuntimeError, match="already in use"):
+        service._allocate_forward_port("tcp", requested_port=21501)
+
+
 def test_allocate_console_port_skips_occupied_ports(monkeypatch, patched_settings):
     monkeypatch.setattr(
         patched_settings, "CONSOLE_PORT_RANGE_TELNET", "15123-15125", raising=False
@@ -4610,7 +4638,7 @@ def test_allocate_console_port_skips_occupied_ports(monkeypatch, patched_setting
     monkeypatch.setattr(
         NodeRuntimeService,
         "_port_available",
-        staticmethod(lambda port, bind_host="127.0.0.1": port != 15123),
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": port != 15123),
     )
     assert NodeRuntimeService()._allocate_console_port("telnet") == 15124
 
@@ -4624,7 +4652,7 @@ def test_allocate_console_port_raises_when_range_exhausted(monkeypatch, patched_
     monkeypatch.setattr(
         NodeRuntimeService,
         "_port_available",
-        staticmethod(lambda port, bind_host="127.0.0.1": False),
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": False),
     )
     with pytest.raises(NodeRuntimeError) as exc_info:
         NodeRuntimeService()._allocate_console_port("telnet")
@@ -4684,6 +4712,58 @@ async def test_qemu_start_binds_telnet_wildcard_when_external_host_set(
     console = NodeRuntimeService().console_info(sample_lab, 1)
     port = console["port"]
     assert f"telnet:0.0.0.0:{port},server,nowait" in serial_args
+
+
+@pytest.mark.asyncio
+async def test_qemu_start_forwards_an_uplink_port_through_user_mode_networking(
+    monkeypatch, patched_settings, sample_lab
+):
+    lab_path = patched_settings.LABS_DIR / "sample.json"
+    lab = json.loads(lab_path.read_text())
+    node = lab["nodes"]["1"]
+    node["interfaces"] = [{"index": 0, "extras": {"uplink": True}}]
+    node["extras"] = {
+        "port_forwards": [{"protocol": "tcp", "host_port": 0, "target_port": 8080, "interface_index": 0}]
+    }
+    lab_path.write_text(json.dumps(lab))
+    recorded_popen = []
+    _mock_runtime_binaries(monkeypatch)
+    _stub_host_net_for_qemu_start(monkeypatch)
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.subprocess.run",
+        _fake_subprocess_run_factory([]),
+    )
+
+    def fake_popen(cmd, cwd=None, stdin=None, stdout=None, stderr=None, start_new_session=None):
+        recorded_popen.append({"cmd": cmd})
+        if stdout is not None:
+            stdout.write(b"boot ok\n")
+        return _FakeProcess(4321)
+
+    monkeypatch.setattr("app.services.node_runtime_service.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("app.services.node_runtime_service.time.sleep", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("app.services.node_runtime_service.psutil.Process", lambda pid: SimpleNamespace(
+        create_time=lambda: 111.0,
+        cpu_percent=lambda interval=0.0: 7.2,
+        memory_info=lambda: SimpleNamespace(rss=2048),
+        wait=lambda timeout=5: None,
+        is_running=lambda: True,
+        status=lambda: "sleeping",
+    ))
+
+    response = await labs.start_node(
+        "sample.json", 1, current_user=SimpleNamespace(username="admin"), db=_unregistered_lab_db()
+    )
+    assert response["code"] == 200
+
+    runtime = NodeRuntimeService()._runtime_record(lab["id"], 1)
+    assert runtime["port_forwards"] == [{
+        "id": "rule-0", "protocol": "tcp", "host_port": 40001, "target_port": 8080,
+        "interface_index": 0, "target_ip": "", "bind_bridge": None, "console_role": None,
+        "proxy_pid": None, "mode": "slirp",
+    }]
+    assert "user,id=net0,hostfwd=tcp:0.0.0.0:40001-:8080" in runtime["command"]
+    assert f"telnet:0.0.0.0:{runtime['console_port']},server,nowait" in runtime["command"]
 
 
 @pytest.mark.asyncio
@@ -4859,6 +4939,76 @@ async def test_external_console_endpoint_emits_telnet_link(
     assert "@" not in json.dumps(data)
 
 
+@pytest.mark.parametrize(("mode", "scheme"), [("ssh", "ssh"), ("http", "http"), ("https", "https")])
+@pytest.mark.asyncio
+async def test_external_console_endpoint_advertises_network_consoles(
+    monkeypatch, patched_settings, sample_lab, mode, scheme
+):
+    _enable_external_console(monkeypatch, patched_settings)
+    _live_runtime(monkeypatch)
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console=mode, console_port=30001)
+
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        mode="primary",
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+
+    assert response["data"] == {
+        "mode": "primary", "scheme": scheme, "host": "192.168.7.9", "port": 30001, "console": mode,
+    }
+
+
+@pytest.mark.asyncio
+async def test_html5_route_redirects_a_web_console_to_the_host_the_browser_reached(
+    monkeypatch, patched_settings, sample_lab
+):
+    monkeypatch.setattr(
+        "app.routers.labs.NodeRuntimeService",
+        lambda: SimpleNamespace(
+            console_info=lambda _lab_data, _node_id, mode="primary": {
+                "name": "web", "console": "https", "host": "127.0.0.1", "port": 30001,
+                "url": "https://127.0.0.1:30001/",
+            },
+        ),
+    )
+    monkeypatch.setattr("app.routers.labs.get_settings", lambda: patched_settings)
+
+    response = await labs.node_html5(
+        "sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0),
+        request=SimpleNamespace(url=SimpleNamespace(hostname="lab.example")),
+    )
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "https://lab.example:30001/"
+
+
+@pytest.mark.asyncio
+async def test_html5_route_sends_a_web_console_to_the_configured_external_host(
+    monkeypatch, patched_settings, sample_lab
+):
+    monkeypatch.setattr(
+        "app.routers.labs.NodeRuntimeService",
+        lambda: SimpleNamespace(
+            console_info=lambda _lab_data, _node_id, mode="primary": {
+                "name": "web", "console": "http", "host": "127.0.0.1", "port": 30001,
+                "url": "http://127.0.0.1:30001/",
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        "app.routers.labs.get_settings", lambda: SimpleNamespace(EXTERNAL_CONSOLE_HOST="2001:db8::1")
+    )
+
+    response = await labs.node_html5(
+        "sample.json", 1, current_user=SimpleNamespace(username="admin", html5=True, pod=0),
+        request=SimpleNamespace(url=SimpleNamespace(hostname="lab.example")),
+    )
+
+    assert response.headers["location"] == "http://[2001:db8::1]:30001/"
+
+
 @pytest.mark.asyncio
 async def test_external_console_endpoint_emits_vnc_link(
     monkeypatch, patched_settings, sample_lab
@@ -5027,26 +5177,24 @@ async def test_external_console_endpoint_scopes_access_and_missing_lab(
         assert response.json()["code"] == 404
 
 
-@pytest.mark.asyncio
-async def test_guacamole_telnet_font_params_follow_settings(runtime_settings):
+def test_guacamole_telnet_font_params_follow_settings(monkeypatch):
     """#283: font-name rides the operator-configurable default; an empty
     setting omits the parameter entirely instead of sending an invalid
     empty font name to guacd."""
-    service = GuacamoleDatabaseService.__new__(GuacamoleDatabaseService)
+    settings = SimpleNamespace(GUACAMOLE_TERMINAL_FONT_NAME="", GUACAMOLE_TERMINAL_FONT_SIZE=12)
+    monkeypatch.setattr("app.services.html5_service.get_settings", lambda: settings)
 
-    configured = SimpleNamespace(**{**vars(runtime_settings), "GUACAMOLE_TERMINAL_FONT_NAME": "JetBrainsMono Nerd Font Mono", "GUACAMOLE_TERMINAL_FONT_SIZE": 12})
-    service.settings = configured
-    params = service._connection_parameters(host="h", port=1, protocol="telnet")
+    settings.GUACAMOLE_TERMINAL_FONT_NAME = "JetBrainsMono Nerd Font Mono"
+    params = guacamole_connection_parameters("h", 1, "telnet", {}, disable_auth=True, rdp_options={})
     assert params["font-name"] == "JetBrainsMono Nerd Font Mono"
     assert params["font-size"] == "12"
 
-    unset = SimpleNamespace(**{**vars(runtime_settings), "GUACAMOLE_TERMINAL_FONT_NAME": "", "GUACAMOLE_TERMINAL_FONT_SIZE": 12})
-    service.settings = unset
-    params = service._connection_parameters(host="h", port=1, protocol="telnet")
+    settings.GUACAMOLE_TERMINAL_FONT_NAME = ""
+    params = guacamole_connection_parameters("h", 1, "telnet", {}, disable_auth=True, rdp_options={})
     assert "font-name" not in params
 
     # Non-terminal protocols never carry font parameters.
-    params = service._connection_parameters(host="h", port=1, protocol="vnc")
+    params = guacamole_connection_parameters("h", 1, "vnc", {}, disable_auth=True, rdp_options={})
     assert "font-name" not in params
 
 
@@ -5123,3 +5271,49 @@ def test_attach_tap_interface_plugs_boot_time_tap(
     assert result is expected
     assert mastered == ([(tap, "novebridge", "linux_bridge")] if expect_master else [])
     assert raised == ([tap] if expected else [])
+
+
+def test_dynamips_console_proxy_watches_the_hypervisor_of_the_node(monkeypatch) -> None:
+    """The loopback console proxy is tied to the hypervisor that owns the console port."""
+    from app.services import host_net
+    from app.services.runtime import dynamips
+
+    launcher_record = {
+        "console_internal_port": 21001,
+        "hypervisor_pid": 4242,
+        "vm_name": "R1",
+        "vm_id": 1,
+        "platform": "c7200",
+        "hypervisor_port": 17200,
+        "work_dir": "/tmp/fixture",
+        "image": "/images/c7200.image",
+        "idle_pc": "0x1",
+        "tap_names": [],
+    }
+    launcher = SimpleNamespace(
+        start_node=lambda **kwargs: launcher_record, stop_node=lambda record: None
+    )
+    monkeypatch.setattr(dynamips.DynamipsLauncher, "instance", classmethod(lambda cls: launcher))
+    service = NodeRuntimeService()
+    monkeypatch.setattr(service, "_qemu_attachments", lambda lab_data, node: [])
+    monkeypatch.setattr(service, "_ensure_attachment_bridges", lambda lab_data, attachments: None)
+    monkeypatch.setattr(service, "_dynamips_template_for_node", lambda node: {"platform": "c7200"})
+    monkeypatch.setattr(service, "_allocate_console_port", lambda mode: 21000)
+    started: list[dict] = []
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.host_net.console_proxy_start",
+        lambda **kwargs: started.append(kwargs) or 9002,
+    )
+
+    runtime = service._start_dynamips_node({"id": "lab-dynamips"}, {"id": 1})
+
+    assert started == [
+        {
+            "node_pid": 0,
+            "listen_port": 21000,
+            "target_port": 21001,
+            "log_id": host_net.console_proxy_log_id("lab-dynamips", 1),
+            "watch_pid": 4242,
+        }
+    ]
+    assert runtime["console_proxy_pid"] == 9002

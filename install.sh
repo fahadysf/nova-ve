@@ -781,6 +781,7 @@ Skip on next install: \`NOVA_VE_SKIP_PLATFORM_IMAGES=1 curl -fsSL ... | sudo bas
 | \`/etc/systemd/system/nova-ve-backend.service\` | uvicorn unit (User=${APP_OWNER}, EnvironmentFile=${ENV_FILE}) |
 | \`/opt/nova-ve/bin/nova-ve-net.py\` | Privileged net helper (sudo NOPASSWD entry point) |
 | \`/opt/nova-ve/bin/nova-ve-console-proxy.py\` | Console-proxy execed by the net helper |
+| \`/opt/nova-ve/bin/nova-ve-oob-dhcp.py\` | DHCP client the net helper starts for a node's management NIC |
 | \`${REPO_DIR}/backend/.venv\` | Python venv (FastAPI / uvicorn / SQLAlchemy / alembic) |
 | \`${REPO_DIR}/backend/requirements.txt\` | Backend pip deps |
 | \`${REPO_DIR}/backend/alembic.ini\` | DB migrations entry point |

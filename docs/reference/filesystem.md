@@ -29,6 +29,7 @@ Standard locations for application state, configuration, and installed component
 | `/var/lib/nova-ve/import-manifest.json` | root | 0644 | Last EVE-NG importer run summary. |
 | `/var/lib/nova-ve/cluster/` | `nova-ve` service user | 0700 | Controller certificate authority and cluster state for enrolled compute hosts. Not recreated once hosts are enrolled; include it in backups. |
 | `/run/nova-ve/dnsmasq/<bridge>/` | root | 0755 | DHCP server state for a NAT-Cloud or bridge network. The helper writes `dnsmasq.conf` and a one-time legacy lease copy; dnsmasq writes `dnsmasq.pid` and `leases`, which the backend reads. The tree is recreated on start and its leases do not survive a reboot because `/run` is tmpfs. |
+| `/run/nova-ve/oob-leases/` | root | 0755 | One lease file per QEMU node whose management NIC serves DHCP, named after the node's namespace (`<namespace>.json`, 0644). The helper writes the file before it starts the DHCP client, and the client records there the address the node offered. Created on demand; its contents do not survive a reboot because `/run` is tmpfs. |
 
 ## Console terminal fonts
 
@@ -65,7 +66,8 @@ Standard locations for application state, configuration, and installed component
 |---|---|---|---|
 | `/opt/nova-ve/bin/` | root | 0755 | Privileged helper binaries. |
 | `/opt/nova-ve/bin/nova-ve-net.py` | root | 0755 | Bridge / veth / TAP / NAT / dnsmasq operations. Invoked via sudo from the backend. |
-| `/opt/nova-ve/bin/nova-ve-console-proxy.py` | root | 0755 | Console TCP forwarder for Docker / Dynamips consoles. |
+| `/opt/nova-ve/bin/nova-ve-console-proxy.py` | root | 0755 | Console and port forward proxy: Docker / Dynamips consoles and QEMU port forwards. |
+| `/opt/nova-ve/bin/nova-ve-oob-dhcp.py` | root | 0755 | DHCP client that `nova-ve-net.py` starts for the host end of a QEMU node's management segment. It has no sudoers entry; only the helper runs it. |
 | `/opt/nova-ve/bin/nova-ve-ksm.sh` | root | 0755 | Turns on and tunes Kernel Samepage Merging at boot (`nova-ve-ksm.service`). |
 | `/opt/nova-ve/bin/nova-ve-netplan-gen.py` | root | 0755 | Generates the netplan for Bridge-Cloud provisioning. |
 | `/opt/nova-ve/bin/nova-ve-backup.py` | root | 0755 | Netplan snapshot / restore used by Bridge-Cloud provisioning. |

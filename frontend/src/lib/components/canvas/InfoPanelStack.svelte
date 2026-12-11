@@ -6,8 +6,10 @@
   import InfoFields from './InfoFields.svelte';
   import InfoPanel from './InfoPanel.svelte';
   import NetworkInfoContent from './NetworkInfoContent.svelte';
+  import NodeForwardList from './NodeForwardList.svelte';
   import { infoPanels, type InfoPanelEntry } from '$lib/stores/infoPanels';
   import { describePlacement, hostNamesStore, primeHostNames } from '$lib/services/cluster';
+  import { describeMgmtNic } from '$lib/services/mgmtNic';
   import type { NodeData, NetworkData } from '$lib/types';
 
   export let nodesById: Record<string, NodeData> = {};
@@ -47,6 +49,7 @@
     const ips = Array.isArray(ipsRaw)
       ? (ipsRaw as unknown[]).map((entry) => String(entry)).join(', ')
       : '';
+    const management = describeMgmtNic(node);
     const placement = describePlacement(node, names);
     // F13 — the controller-resolved name wins; the cache and raw id follow.
     const assignedHost = node.assigned_host_id
@@ -73,6 +76,7 @@
         ? [{ label: 'Data host', value: dataHost }]
         : []),
       { label: 'Status', value: statusValue(node) },
+      ...(management ? [{ label: 'Management NIC', value: management }] : []),
       ...(pid != null ? [{ label: 'PID', value: String(pid) }] : []),
       ...(ips ? [{ label: 'IPs', value: ips }] : []),
     ];
@@ -118,6 +122,9 @@
           {@const node = nodesById[String(entry.refId)]}
           {#if node}
             <InfoFields fields={nodeFields(node, hostNames)} />
+            {#if node.status === 2}
+              <NodeForwardList {labId} {node} />
+            {/if}
           {:else}
             <div class="text-gray-500">Node no longer exists.</div>
           {/if}

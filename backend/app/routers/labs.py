@@ -11,7 +11,7 @@ import re
 import shutil
 import subprocess
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from functools import partial
@@ -47,7 +47,11 @@ from app.schemas.node import (
 )
 from app.schemas.user import UserRead
 from app.services.async_utils import notify_after_mutation, run_mutation, wait_for_mutation
-from app.services.guacamole_db_service import GuacamoleDatabaseError, GuacamoleDatabaseService
+from app.services.guacamole_db_service import (
+    GuacamoleDatabaseError,
+    GuacamoleDatabaseService,
+    forget_passwords_later,
+)
 from app.services.console_recording import (
     ASSISTANT_FOLDER,
     lab_recordings_sidecar,
@@ -57,7 +61,7 @@ from app.services.console_recording import (
     recording_lab_id,
 )
 from app.services.docker_image_service import DockerImageError
-from app.services import audit_service
+from app.services import audit_service, console_logins
 from app.services.html5_service import Html5SessionError, Html5SessionService, terminal_color_scheme
 from app.services.lab_annotations import read_annotations
 from app.services.lab_paths import find_runtime_lab_path, lab_identity, publish_runtime_event, read_canonical_lab
@@ -171,6 +175,36 @@ NODE_EDIT_FIELDS = [
     "delay",
     "extras",
 ]
+
+
+def _console_password_changes(extras: dict | None) -> dict[str, Any]:
+    """The password changes a node edit asks for; an absent or empty key leaves a password as it is."""
+    extras = extras or {}
+    changes = {}
+    for key in console_logins.CONSOLE_PASSWORDS:
+        if extras.get(f"clear_{key}"):
+            changes[key] = ""
+        elif extras.get(key):
+            changes[key] = extras[key]
+    return changes
+
+
+def _sync_console_password_flags(extras: dict, saved: dict[str, str]) -> None:
+    """Drop the write-only password keys and let the ``has_*`` flags equal the vault."""
+    for key in console_logins.CONSOLE_PASSWORDS:
+        extras.pop(key, None)
+        extras.pop(f"clear_{key}", None)
+        if saved.get(key):
+            extras[f"has_{key}"] = True
+        else:
+            extras.pop(f"has_{key}", None)
+
+
+def _forget_console_credentials(lab_id: str, nodes: Iterable[dict]) -> None:
+    """Forget the console credentials saved for these nodes, as the nodes themselves go away."""
+    for node in nodes:
+        if (uuid := _node_identity(node)[2]):
+            console_logins.forget_node(lab_id, str(uuid))
 
 
 def _build_node_catalog(*, discover_docker_images: bool = True) -> dict:
@@ -2162,6 +2196,31 @@ async def update_node(
                 "message": "First MAC address must look like 50:00:00:01:00:00.",
             }
 
+        lab_id = str(data.get("id", "")).strip()
+        node_uuid = str(_node_identity(node)[2] or "")
+        password_changes = _console_password_changes(request.extras)
+        if password_changes:
+            from app.request_context import current_credential
+
+            if current_credential():
+                return {
+                    "code": 403,
+                    "status": "fail",
+                    "reason": "session_required",
+                    "message": "Console passwords are managed by a signed-in user; a personal access token cannot change them.",
+                }
+            if not node_uuid:
+                return {
+                    "code": 422,
+                    "status": "fail",
+                    "reason": "node_unidentified",
+                    "message": "This node has no uuid, so no console password can be saved for it.",
+                }
+            try:
+                await asyncio.to_thread(console_logins.set_console_passwords, lab_id, node_uuid, **password_changes)
+            except ValueError as exc:
+                return {"code": 422, "status": "fail", "message": str(exc)}
+
         # #297: shallow snapshot — the trail reports only what actually changed.
         before = dict(node)
         updates = request.model_dump(exclude_unset=True)
@@ -2185,6 +2244,9 @@ async def update_node(
             # ``interface_naming_scheme: null`` reverts to template default (#639).
             if value is not None or field in ("second_console", "placement_host_id", "interface_naming_scheme"):
                 node[field] = value
+        if updates.get("extras") is not None:
+            saved = await asyncio.to_thread(console_logins.saved_fields, lab_id, node_uuid)
+            _sync_console_password_flags(node["extras"], saved)
 
         naming_changed = (
             "interface_naming_scheme" in updates
@@ -2207,7 +2269,6 @@ async def update_node(
             **audit_service.node_context(data, node_id, scoped_path, detail={"changes": changes}),
         )
 
-    lab_id = str(data.get("id", "")).strip()
     enriched = NodeRuntimeService().enrich_node(lab_id, node_id, node) if lab_id else node
 
     return {
@@ -2365,6 +2426,7 @@ async def delete_node(
     except ClusterError as exc:
         return exc.envelope()
 
+    await asyncio.to_thread(_forget_console_credentials, lab_id, [nodes[str(node_id)]])
     await ws_hub.publish(lab.path, "node_deleted", {"node_id": node_id, "revision": lab.revision})
     await audit_service.record("node.delete", actor=current_user.username, **audit_context)
     return {
@@ -2569,6 +2631,8 @@ async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession) -> N
         # Revisions and observed states survive even a refused operation.
         if cluster_registry.dirty:
             await cluster_service.flush(db)
+
+    forget_passwords_later(lab_id, [node_id])
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/stop", dependencies=[LAB_ACCESS],
@@ -3016,6 +3080,9 @@ _EXTERNAL_CONSOLE_SCHEMES = {
     "telnet": "telnet",
     "vnc": "vnc",
     "rdp": "rdp",
+    "ssh": "ssh",
+    "http": "http",
+    "https": "https",
 }
 
 
@@ -3029,7 +3096,7 @@ async def node_external_console(
     """Advertise an externally reachable console endpoint for a running node.
 
     Returns ``{mode, scheme, host, port, console}`` where ``scheme`` is one of
-    ``telnet|vnc|rdp`` and ``host`` is the EXTERNAL_CONSOLE_HOST setting used
+    ``telnet|vnc|rdp|ssh|http|https`` and ``host`` is the EXTERNAL_CONSOLE_HOST setting used
     verbatim. The client builds the OS scheme URL (``telnet://host:port`` and
     friends) itself. Docker-backed consoles are advertised through the console
     proxy listener that already republishes the container console port on the
@@ -3219,6 +3286,26 @@ async def node_html5(
             "message": str(e),
         }
 
+    if console_info["console"] in ("http", "https"):
+        # The browser follows this redirect itself, so the host is the one it
+        # reached nova-ve on, unless an external console host is configured.
+        external = str(getattr(get_settings(), "EXTERNAL_CONSOLE_HOST", "") or "").strip()
+        host = external or (request.url.hostname if request is not None else "127.0.0.1")
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        await audit_service.record_console_open(
+            actor=current_user.username,
+            lab_data=data,
+            node_id=node_id,
+            lab_path=scoped_path,
+            console=console,
+            via="html5",
+            protocol=console_info["console"],
+        )
+        return RedirectResponse(
+            url=f"{console_info['console']}://{host}:{int(console_info['port'])}/", status_code=307
+        )
+
     try:
         settings = get_settings()
         console_host = console_info["host"]
@@ -3244,9 +3331,9 @@ async def node_html5(
                 )
             if recording is not None:
                 console_port = recording.listen_port
-        rdp_password = None
-        if console_info["console"] == "rdp":
-            rdp_password = await asyncio.to_thread(runtime_service.platform_rdp_password, data, node_id)
+        credentials, rdp_options = await asyncio.to_thread(
+            runtime_service.console_login, data, node_id, console_info["console"]
+        )
         color_scheme = terminal_color_scheme(foreground, background)
         resolved_font_name = font_name.strip() if font_name else None
         if settings.GUACAMOLE_DATABASE_URL.strip():
@@ -3262,7 +3349,8 @@ async def node_html5(
                 protocol=console_info["console"],
                 connection_name=console_info["name"],
                 connection_key=connection_key,
-                rdp_password=rdp_password,
+                credentials=credentials,
+                rdp_options=rdp_options,
                 color_scheme=color_scheme,
                 font_name=resolved_font_name,
                 font_size=font_size,
@@ -3274,7 +3362,8 @@ async def node_html5(
                 port=console_port,
                 protocol=console_info["console"],
                 connection_name=console_info["name"],
-                rdp_password=rdp_password,
+                credentials=credentials,
+                rdp_options=rdp_options,
                 color_scheme=color_scheme,
                 font_name=resolved_font_name,
                 font_size=font_size,
@@ -4279,6 +4368,10 @@ async def delete_lab_guarded(
         }
     except NodeRuntimeError as e:
         return {"code": 409, "status": "fail", "message": str(e)}
+
+    if deleted_id:
+        await asyncio.to_thread(_forget_console_credentials, deleted_id, (existing.get("nodes") or {}).values())
+        forget_passwords_later(deleted_id, node_ids)
 
     if deleted_id and cluster_registry.enabled:
         await cluster_service.tombstone_lab(db, deleted_id)

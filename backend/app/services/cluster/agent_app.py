@@ -143,8 +143,18 @@ def server_context(cert: str, key: str, ca: str) -> ssl.SSLContext:
     return context
 
 
+def owned_loopback_port(info: dict, forward_id: str | None) -> int:
+    """The loopback port of a node's console, or of the port forward ``forward_id`` of that node."""
+    if forward_id is None:
+        return int(info["port"])
+    for forward in info.get("port_forwards") or []:
+        if forward.get("id") == forward_id:
+            return int(forward["host_port"])
+    raise KeyError(f"unknown port forward {forward_id!r}")
+
+
 async def start_tunnel_server(core: AgentCore, host: str, port: int, context: ssl.SSLContext):
-    """Console tunnel: one authorised node console per mutually-authenticated stream."""
+    """Console tunnel: one authorised node console or port forward per mutually-authenticated stream."""
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         upstream: asyncio.StreamWriter | None = None
@@ -157,7 +167,9 @@ async def start_tunnel_server(core: AgentCore, host: str, port: int, context: ss
                     {"mode": request.get("mode") or "primary"},
                 )
                 # Only a port the runtime owns on loopback can be reached.
-                upstream_reader, upstream = await asyncio.open_connection("127.0.0.1", int(info["port"]))
+                upstream_reader, upstream = await asyncio.open_connection(
+                    "127.0.0.1", owned_loopback_port(info, request.get("forward"))
+                )
             except (ClusterError, OSError, ValueError, KeyError, TypeError) as exc:
                 writer.write(f"ERR {exc}\n".encode())
                 await writer.drain()

@@ -18,6 +18,9 @@
   import { clusterEnabledStore, loadPlacementOptions, placementHostIdPayload, placementReasonLines, isClusterUnavailable } from '$lib/services/cluster';
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
+  import NodeConsolePassword from './NodeConsolePassword.svelte';
+  import NodeMgmtNic from './NodeMgmtNic.svelte';
+  import NodePortForwards from './NodePortForwards.svelte';
 
   export let open = false;
   export let mode: 'create' | 'edit' = 'create';
@@ -103,11 +106,17 @@
     qemu: [
       { value: 'vnc', label: 'vnc' },
       { value: 'telnet', label: 'telnet' },
+      { value: 'ssh', label: 'ssh' },
+      { value: 'http', label: 'http' },
+      { value: 'https', label: 'https' },
     ],
     docker: [
       { value: 'telnet', label: 'telnet' },
       { value: 'vnc', label: 'vnc' },
       { value: 'rdp', label: 'RDP' },
+      { value: 'ssh', label: 'ssh' },
+      { value: 'http', label: 'http' },
+      { value: 'https', label: 'https' },
     ],
     iol: [{ value: 'telnet', label: 'telnet' }],
     iou: [{ value: 'telnet', label: 'telnet' }],
@@ -231,6 +240,9 @@
     { value: 'telnet', label: 'telnet' },
     { value: 'vnc', label: 'vnc' },
     { value: 'rdp', label: 'RDP' },
+    { value: 'ssh', label: 'ssh' },
+    { value: 'http', label: 'http' },
+    { value: 'https', label: 'https' },
   ] as ReadonlyArray<ConsoleOption>;
 
   function secondConsoleOptionsFor(type: NodeTypeKey, primary: ConsoleModeValue): Array<{ value: string; label: string }> {
@@ -503,9 +515,13 @@
     return mode === 'edit' && node?.status === 2 && Boolean(field.stoppedOnly);
   }
 
+  function patchExtras(patch: Record<string, unknown>) {
+    extras = { ...extras, ...patch };
+    for (const key of Object.keys(patch)) markDirty(`extras.${key}`);
+  }
+
   function setExtra(key: string, value: unknown) {
-    extras = { ...extras, [key]: value };
-    markDirty(`extras.${key}`);
+    patchExtras({ [key]: value });
   }
 
   function applyImageConsoleDefaults(
@@ -747,6 +763,10 @@
   $: currentConsoleType = mode === 'edit' && node ? node.type : selectedTemplate?.type ?? selectedType;
   $: consoleOptions = consoleOptionsForType(currentConsoleType, consoleMode);
   $: secondConsoleOptions = secondConsoleOptionsFor(currentConsoleType, consoleMode);
+  $: credentialProtocols = ([consoleMode, secondConsoleChoice] as string[]).filter(
+    (value, index, all): value is 'vnc' | 'rdp' =>
+      (value === 'vnc' || value === 'rdp') && all.indexOf(value) === index
+  );
   // A secondary equal to the (possibly changed) primary is meaningless —
   // reset the choice instead of submitting an invalid pair.
   $: if (secondConsoleChoice !== SECONDARY_NONE_VALUE && secondConsoleChoice === consoleMode) {
@@ -1235,10 +1255,39 @@
               </label>
             </div>
 
-            {#if mode === 'edit' && node && labPath && consoleMode === 'telnet'}
+            {#if mode === 'edit' && node && labPath && ['telnet', 'ssh'].includes(consoleMode)}
               {#key node.id}
                 <NodeConsoleLogin labId={labPath} nodeId={node.id} />
               {/key}
+            {/if}
+
+            {#if mode === 'edit' && node}
+              {#each credentialProtocols as protocol (protocol)}
+                <NodeConsolePassword
+                  {protocol}
+                  {extras}
+                  disabled={isStoppedOnly('extras')}
+                  on:change={(event) => patchExtras(event.detail)}
+                />
+              {/each}
+            {/if}
+
+            <NodeMgmtNic
+              nodeType={node?.type ?? selectedTemplate?.type}
+              {ethernet}
+              {extras}
+              disabled={isStoppedOnly('extras')}
+              on:change={(event) => patchExtras(event.detail)}
+            />
+
+            {#if ['qemu', 'docker'].includes(node?.type ?? selectedTemplate?.type ?? '')}
+              <NodePortForwards
+                nodeType={node?.type ?? selectedTemplate?.type}
+                {ethernet}
+                {extras}
+                disabled={isStoppedOnly('extras')}
+                on:change={(event) => patchExtras(event.detail)}
+              />
             {/if}
 
             {#if iourcRelevant}

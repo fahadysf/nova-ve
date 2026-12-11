@@ -33,6 +33,7 @@
   import { createLabRefreshQueue } from '$lib/services/labRefreshQueue';
   import { toastStore } from '$lib/stores/toasts';
   import { buildExternalConsoleUrl, externalConsoleStore } from '$lib/stores/externalConsole';
+  import { isWebConsole } from '$lib/services/consoleLaunch';
   import { newAttachmentNonce } from '$lib/services/consoleSnippets';
   import { isSnippetConsole } from '$lib/services/consoleSnippetUi';
   import { SvelteFlowProvider } from '@xyflow/svelte';
@@ -1221,6 +1222,13 @@
   ): Promise<ConsoleTab | null> {
     if (node.status !== 2 || node.transientStatus) {
       toastStore.push('Start the node before opening the HTML5 console.');
+      return null;
+    }
+
+    // A web console is a page of the node itself and opens in a tab of its
+    // own: the console workspace frames a page, and many pages refuse that.
+    if (isWebConsole(node, mode)) {
+      window.open(buildHtml5ConsoleUrl(node.id, mode, newAttachmentNonce()), '_blank', 'noopener');
       return null;
     }
 

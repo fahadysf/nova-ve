@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -88,6 +89,30 @@ def test_classify_helper_error_matches_contract(
                 "--no-router",
             ),
         ),
+        (
+            "dnsmasq_start_isolated",
+            ("noveabcdmg", "172.16.42.1", "172.16.42.2", "172.16.42.251", (("52:54:00:11:22:33", "172.16.42.2"),)),
+            (
+                "dnsmasq-start",
+                "noveabcdmg",
+                "172.16.42.1",
+                "172.16.42.2",
+                "172.16.42.251",
+                "--no-router",
+                "--dhcp-host",
+                "52:54:00:11:22:33,172.16.42.2",
+            ),
+        ),
+        (
+            "oob_netns_setup",
+            ("nve-c0de-d7-oob", "novec0dem7", "nvec0ded7mh", "nvec0ded7mp", 4242),
+            ("oob-netns-setup", "nve-c0de-d7-oob", "novec0dem7", "nvec0ded7mh", "nvec0ded7mp", "4242"),
+        ),
+        (
+            "oob_netns_cleanup",
+            ("nve-c0de-d7-oob", "novec0dem7", "nvec0ded7mh"),
+            ("oob-netns-cleanup", "nve-c0de-d7-oob", "novec0dem7", "nvec0ded7mh"),
+        ),
     ],
 )
 def test_public_wrapper_verbs_shape_expected_helper_argv(
@@ -121,6 +146,10 @@ def test_name_helpers_stay_within_linux_interface_ceiling(monkeypatch) -> None:
     assert len(host_net.tap_name("lab-us-201", 999, 99)) <= 14
     assert len(host_net.veth_host_name("lab-us-201", 99, 9)) <= 14
     assert len(host_net.veth_peer_name("lab-us-201", 99, 9)) <= 14
+    assert len(host_net.mgmt_tap_name("lab-us-201", 999)) <= 14
+    assert len(host_net.oob_bridge_name("lab-us-201", 999)) <= 14
+    assert len(host_net.oob_veth_host_name("lab-us-201", 999)) <= 14
+    assert len(host_net.oob_veth_peer_name("lab-us-201", 999)) <= 14
 
 
 # ---------------------------------------------------------------------------
@@ -383,3 +412,207 @@ def test_link_state_tolerates_missing_flags(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(host_net, "_SYSFS_NET", base)
     # exists + master still reported; admin-up degrades to False.
     assert host_net.link_state("nve1234n1i0") == (True, "nve1lab-net1", False)
+
+
+def test_console_proxy_start_passes_the_hypervisor_pid_as_watch_pid(monkeypatch) -> None:
+    calls: list[tuple[str, ...]] = []
+    reply = SimpleNamespace(stdout="9002\n", stderr="", returncode=0)
+    monkeypatch.setattr(host_net, "_invoke_helper", lambda *args: calls.append(args) or reply)
+
+    pid = host_net.console_proxy_start(0, 21000, 21001, log_id="a" * 32, watch_pid=4242)
+
+    assert pid == 9002
+    assert calls == [
+        ("console-proxy-start", "0", "21000", "21001", "--log-id", "a" * 32, "--watch-pid", "4242")
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Isolated management segment of one QEMU node
+# ---------------------------------------------------------------------------
+
+
+def test_management_nic_names_share_the_lab_hash_of_the_lab_bridges(monkeypatch) -> None:
+    monkeypatch.setattr(host_net, "get_instance_id", lambda: "instance-for-hf7")
+    lab_hash = host_net.bridge_name("lab-us-201", 1)[4:8]
+
+    assert host_net.mgmt_tap_name("lab-us-201", 7) == f"nve{lab_hash}d7mt"
+    assert host_net.oob_bridge_name("lab-us-201", 7) == f"nove{lab_hash}m7"
+    assert host_net.oob_veth_host_name("lab-us-201", 7) == f"nve{lab_hash}d7mh"
+    assert host_net.oob_veth_peer_name("lab-us-201", 7) == f"nve{lab_hash}d7mp"
+    assert host_net.oob_netns_name("lab-us-201", 7) == f"nve-{lab_hash}-d7-oob"
+
+
+def _segment(lab_id: str, node_id: int) -> tuple[str, str, str]:
+    """``(namespace, bridge, host veth)`` of the isolated management segment of one node."""
+    return (
+        host_net.oob_netns_name(lab_id, node_id),
+        host_net.oob_bridge_name(lab_id, node_id),
+        host_net.oob_veth_host_name(lab_id, node_id),
+    )
+
+
+class _SweepHost:
+    """The host the sweeps run on; ``cleanup`` and ``link_del`` record what they remove."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.cleanup = Mock()
+        self.link_del = Mock()
+        self.netns: list[str] = []
+        self.links: list[str] = []
+        monkeypatch.setattr(host_net, "get_instance_id", lambda: "inst-sweep")
+        monkeypatch.setattr(host_net, "oob_netns_cleanup", self.cleanup)
+        monkeypatch.setattr(host_net, "try_link_del", self.link_del)
+        monkeypatch.setattr(
+            host_net,
+            "try_bridge_del",
+            Mock(side_effect=AssertionError("an isolated management bridge is removed with its namespace")),
+        )
+        monkeypatch.setattr(host_net, "_run", self._run)
+
+    def _run(self, argv: list[str]) -> SimpleNamespace:
+        if argv[1] == "netns":
+            stdout = "".join(f"{name} (id: {index})\n" for index, name in enumerate(self.netns))
+        else:
+            stdout = "".join(f"{index}: {name}: <>\n" for index, name in enumerate(self.links))
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+
+_KEPT = ("lab-keep", 1)
+_ORPHANED = ("lab-gone", 4)
+
+
+@pytest.mark.parametrize(
+    "sweep",
+    [
+        pytest.param(host_net.sweep_orphan_bridges, id="bridges"),
+        pytest.param(host_net.sweep_orphan_ifaces, id="interfaces"),
+        pytest.param(host_net.sweep_orphan_oob_netns, id="namespaces"),
+    ],
+)
+def test_orphan_sweeps_remove_the_management_segments_of_unknown_labs_only(monkeypatch, sweep) -> None:
+    host = _SweepHost(monkeypatch)
+    host.netns = [_segment(*_KEPT)[0], _segment(*_ORPHANED)[0]]
+    host.links = [*_segment(*_KEPT)[1:], *_segment(*_ORPHANED)[1:]]
+
+    assert sweep({"lab-keep"}) == list(_segment(*_ORPHANED))
+    host.cleanup.assert_called_once_with(*_segment(*_ORPHANED))
+
+
+def test_orphan_sweep_stops_the_dhcp_server_of_an_orphaned_management_bridge(monkeypatch) -> None:
+    host = _SweepHost(monkeypatch)
+    bridge_del = Mock()
+    dnsmasq_stop = Mock()
+    monkeypatch.setattr(host_net, "try_bridge_del", bridge_del)
+    monkeypatch.setattr(host_net, "dnsmasq_stop", dnsmasq_stop)
+    bridge = host_net.mgmt_bridge_name("lab-gone")
+    host.links = [bridge, host_net.mgmt_bridge_name("lab-keep")]
+
+    assert host_net.sweep_orphan_bridges({"lab-keep"}) == [bridge]
+    assert bridge_del.call_args_list == [call(bridge)]
+    dnsmasq_stop.assert_called_once_with(bridge)
+
+
+def test_node_sweep_removes_the_nodes_management_segment_and_management_tap(monkeypatch) -> None:
+    host = _SweepHost(monkeypatch)
+    tap = host_net.mgmt_tap_name(*_KEPT)
+    host.netns = [_segment(*_KEPT)[0]]
+    host.links = [*_segment(*_KEPT)[1:], tap]
+
+    removed = host_net.sweep_node_host_ifaces(*_KEPT)
+
+    assert removed == [*_segment(*_KEPT), tap]
+    host.cleanup.assert_called_once_with(*_segment(*_KEPT))
+    host.link_del.assert_called_once_with(tap)
+
+
+def test_lab_sweep_removes_the_management_segment_of_every_node_of_the_lab(monkeypatch) -> None:
+    host = _SweepHost(monkeypatch)
+    first, second = _segment(_KEPT[0], 1), _segment(_KEPT[0], 3)
+    host.netns = [second[0]]
+    host.links = [first[1], first[2], second[1], second[2], host_net.mgmt_bridge_name(_KEPT[0])]
+
+    removed = host_net.sweep_lab_host_ifaces(_KEPT[0])
+
+    assert host.cleanup.call_args_list == [call(*first), call(*second)]
+    assert removed == [*first, *second]
+
+
+def test_node_sweep_removes_a_management_segment_left_without_its_veth(monkeypatch) -> None:
+    host = _SweepHost(monkeypatch)
+    node = ("lab-remnant", 6)
+    host.netns = [_segment(*node)[0]]
+    host.links = [_segment(*node)[1]]
+
+    assert host_net.sweep_node_host_ifaces(*node) == list(_segment(*node))
+    host.cleanup.assert_called_once_with(*_segment(*node))
+
+
+def test_node_sweep_leaves_the_helper_alone_when_the_node_has_no_management_segment(monkeypatch) -> None:
+    host = _SweepHost(monkeypatch)
+
+    assert host_net.sweep_node_host_ifaces(*_KEPT) == []
+    host.cleanup.assert_not_called()
+    host.link_del.assert_not_called()
+
+
+def _recording_helper(monkeypatch) -> tuple[list[tuple[str, ...]], SimpleNamespace]:
+    calls: list[tuple[str, ...]] = []
+    reply = SimpleNamespace(stdout="9002\n", stderr="", returncode=0)
+    monkeypatch.setattr(host_net, "_invoke_helper", lambda *args: calls.append(args) or reply)
+    return calls, reply
+
+
+def test_console_proxy_start_passes_the_target_shape_to_the_helper(monkeypatch) -> None:
+    calls, _reply = _recording_helper(monkeypatch)
+
+    pid = host_net.console_proxy_start(
+        0, 21000, 443, target_ip="192.168.1.99", netns="nve-c0de-d7-oob", watch_pid=4242, log_id="a" * 32
+    )
+
+    assert pid == 9002
+    assert calls == [
+        (
+            "console-proxy-start", "0", "21000", "443", "--target-ip", "192.168.1.99",
+            "--netns", "nve-c0de-d7-oob", "--log-id", "a" * 32, "--watch-pid", "4242",
+        )
+    ]
+
+
+def test_console_proxy_start_passes_the_protocol_the_bridge_and_the_lease_mode(monkeypatch) -> None:
+    calls, _reply = _recording_helper(monkeypatch)
+
+    host_net.console_proxy_start(0, 21000, 53, proto="udp", bind_bridge="novec0den2", watch_pid=4242)
+    host_net.console_proxy_start(0, 21001, 22, netns="nve-c0de-d7-oob", lease_mode=True, watch_pid=4242)
+
+    assert calls == [
+        ("console-proxy-start", "0", "21000", "53", "--proto", "udp", "--bind-bridge", "novec0den2", "--watch-pid", "4242"),
+        ("console-proxy-start", "0", "21001", "22", "--netns", "nve-c0de-d7-oob", "--lease-mode", "--watch-pid", "4242"),
+    ]
+
+
+def test_read_oob_lease_returns_the_lease_of_a_node_and_nothing_else(monkeypatch, tmp_path) -> None:
+    lease_root = tmp_path / "oob-leases"
+    lease_root.mkdir()
+    monkeypatch.setenv("NOVA_VE_OOB_LEASE_ROOT", str(lease_root))
+    monkeypatch.setattr(host_net, "get_instance_id", lambda: "instance-for-hf7")
+    lease = {"status": "bound", "target_ip": "10.0.0.1"}
+    host_net.oob_lease_path("lab-us-201", 7).write_text(json.dumps(lease))
+    host_net.oob_lease_path("lab-us-201", 8).write_text("{not json")
+    host_net.oob_lease_path("lab-us-201", 9).symlink_to(host_net.oob_lease_path("lab-us-201", 7))
+
+    assert host_net.oob_lease_path("lab-us-201", 7).name == f"{host_net.oob_netns_name('lab-us-201', 7)}.json"
+    assert host_net.read_oob_lease("lab-us-201", 7) == lease
+    assert host_net.read_oob_lease("lab-us-201", 8) is None
+    assert host_net.read_oob_lease("lab-us-201", 9) is None
+    assert host_net.read_oob_lease("lab-us-201", 10) is None
+
+
+def test_node_sweep_leaves_the_interfaces_of_nodes_whose_number_starts_with_it(monkeypatch) -> None:
+    host = _SweepHost(monkeypatch)
+    kept = ("lab-keep", 1)
+    other = ("lab-keep", 10)
+    host.links = [host_net.tap_name(*kept, 0), host_net.tap_name(*other, 0), host_net.veth_host_name(*other, 1)]
+
+    assert host_net.sweep_node_host_ifaces(*kept) == [host_net.tap_name(*kept, 0)]
+    host.link_del.assert_called_once_with(host_net.tap_name(*kept, 0))
