@@ -1287,7 +1287,8 @@
   }
 
   async function handleConsoleNodeChange(event: Event) {
-    const selectedId = Number((event.currentTarget as HTMLSelectElement).value);
+    const selectEl = event.currentTarget as HTMLSelectElement;
+    const selectedId = Number(selectEl.value);
     const node = nodeList.find((candidate) => candidate.id === selectedId);
     if (node) {
       if ($externalConsoleStore !== 'on') {
@@ -1301,7 +1302,10 @@
         }
       }
 
-      await openConsole(node);
+      const opened = await openConsole(node);
+      if (!opened) {
+        selectEl.value = activeConsoleTabState ? String(activeConsoleTabState.nodeId) : '';
+      }
     }
   }
 
