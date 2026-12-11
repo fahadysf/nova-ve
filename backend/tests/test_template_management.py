@@ -412,6 +412,9 @@ def test_builtin_paloalto_template_matches_eve_pnetlab_image_layout(
     assert paloalto["ram"] == 8192
     assert paloalto["ethernet"] == 4
     assert paloalto["console_type"] == "telnet"
+    assert paloalto["second_console"] == "https"
+    assert paloalto["extras"]["mgmt_access"] == "true"
+    assert paloalto["extras"]["mgmt_nic_position"] == "first"
     # virtio-net-pci default (was e1000): modern PAN-OS ships virtio
     # drivers and virtio NICs avoid the e1000 device-limit issues.
     assert paloalto["extras"]["qemu_nic"] == "virtio-net-pci"
@@ -474,7 +477,26 @@ def test_builtin_fortinet_template_matches_fgt_image_aliases(
 
     assert fortinet["name"] == "Fortinet FortiGate"
     assert "fortinet-fgt-*" in fortinet["image_aliases"]
+    assert fortinet["second_console"] == "https"
+    assert fortinet["extras"]["mgmt_access"] == "true"
+    assert fortinet["extras"]["mgmt_nic_position"] == "first"
     assert set(images) == set(image_names[:4])
+
+
+def test_builtin_arubacx_template_puts_the_management_nic_first_and_adds_an_https_console(
+    monkeypatch, template_settings
+):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr(
+        "app.services.template_service.get_settings", lambda: template_settings
+    )
+
+    template = TemplateService().list_templates("qemu")["arubacx"]
+
+    assert template["console_type"] == "telnet"
+    assert template["second_console"] == "https"
+    assert template["extras"]["mgmt_access"] == "true"
+    assert template["extras"]["mgmt_nic_position"] == "first"
 
 
 def test_builtin_iol_template_matches_imported_i86bi_linux_folders(

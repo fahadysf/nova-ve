@@ -12,9 +12,13 @@ cpu: 4
 ram: 8192
 ethernet: 4
 console_type: telnet
+second_console: https
 architecture: x86_64
 qemu_nic: virtio-net-pci
 qemu_options: "-rtc base=utc -cpu host"
+extras:
+  mgmt_access: "true"
+  mgmt_nic_position: first
 capabilities:
   hotplug: true
   max_nics: 25

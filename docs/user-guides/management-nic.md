@@ -65,6 +65,12 @@ A link cannot use the interface index the NIC occupies. The canvas marks that
 port `mgmt`. A node whose lab file has a link there fails to start with a
 message that names the interface.
 
+## Templates that attach one
+
+The FortiGate, Palo Alto and Aruba CX templates attach a management NIC on
+interface 0 and add an HTTPS console. A node created from one of them reaches
+its web interface through the NIC; see [Console access](console-access.md).
+
 ## Limits
 
 - Only QEMU nodes choose a position or a wiring other than the lab management
