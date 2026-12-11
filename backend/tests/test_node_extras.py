@@ -519,6 +519,77 @@ async def test_docker_vnc_runtime_uses_configured_container_port(monkeypatch, po
     assert proxy_calls[0]["log_id"] == console_proxy_log_id(lab_data["id"], 1)
 
 
+@pytest.mark.asyncio
+async def test_docker_runtime_forwards_each_rule_into_the_container_until_it_stops(monkeypatch, populated_templates):
+    lab_data = _docker_lab_with_command("tail -f /dev/null")
+    lab_data["nodes"]["1"]["extras"]["port_forwards"] = [
+        {"protocol": "tcp", "host_port": 0, "target_port": 8080},
+        {"protocol": "udp", "host_port": 0, "target_port": 53},
+    ]
+    (populated_templates.LABS_DIR / "docker.json").write_text(json.dumps(lab_data))
+    _stub_docker_subprocess(monkeypatch, [], {})
+    started: list[tuple[dict, int]] = []
+
+    def fake_console_proxy_start(**kwargs):
+        pid = 4300 + len(started) + 1
+        started.append((kwargs, pid))
+        return pid
+
+    monkeypatch.setattr("app.services.node_runtime_service.host_net.console_proxy_start", fake_console_proxy_start)
+    stopped: list[int] = []
+    monkeypatch.setattr("app.services.node_runtime_service.host_net.console_proxy_stop", stopped.append)
+
+    response = await labs.start_node("docker.json", 1, current_user=_admin(), db=_unregistered_lab_db())
+    assert response["code"] == 200
+
+    forwards = {call["target_port"]: (call, pid) for call, pid in started if "target_ip" in call}
+    assert [(call["proto"], call["listen_port"], call["target_ip"]) for call, _pid in forwards.values()] == [
+        ("tcp", 40001, "127.0.0.1"),
+        ("udp", 40001, "127.0.0.1"),
+    ]
+    runtime = NodeRuntimeService()._runtime_record("lab-docker", 1)
+    assert sorted((forward["target_port"], forward["proxy_pid"]) for forward in runtime["port_forwards"]) == [
+        (53, forwards[53][1]),
+        (8080, forwards[8080][1]),
+    ]
+
+    NodeRuntimeService().stop_node(lab_data, 1)
+
+    assert sorted(stopped) == sorted(pid for _call, pid in started)
+
+
+@pytest.mark.asyncio
+async def test_docker_start_rolls_back_when_a_port_forward_proxy_fails(monkeypatch, populated_templates):
+    lab_data = _docker_lab_with_command("tail -f /dev/null")
+    lab_data["nodes"]["1"]["extras"]["port_forwards"] = [
+        {"protocol": "tcp", "host_port": 0, "target_port": 8080},
+        {"protocol": "tcp", "host_port": 0, "target_port": 8443},
+    ]
+    (populated_templates.LABS_DIR / "docker.json").write_text(json.dumps(lab_data))
+    recorded: list[list[str]] = []
+    _stub_docker_subprocess(monkeypatch, recorded, {})
+    attempts = 0
+
+    def fake_console_proxy_start(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise RuntimeError("helper refused the second proxy")
+        return 4301
+
+    monkeypatch.setattr("app.services.node_runtime_service.host_net.console_proxy_start", fake_console_proxy_start)
+    stopped: list[int] = []
+    monkeypatch.setattr("app.services.node_runtime_service.host_net.console_proxy_stop", stopped.append)
+
+    response = await labs.start_node("docker.json", 1, current_user=_admin(), db=_unregistered_lab_db())
+
+    assert response["code"] == 400
+    assert "port forward proxy" in response["message"]
+    assert stopped == [4301]
+    assert any("rm" in cmd for cmd in recorded)
+    assert NodeRuntimeService()._runtime_record("lab-docker", 1) is None
+
+
 def _docker_lab_with_command(command_value):
     return {
         "schema": 2,

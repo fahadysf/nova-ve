@@ -1887,7 +1887,7 @@ def test_206iter3_node_update_rejects_unknown_console():
     from app.schemas.node import NodeUpdate
 
     with pytest.raises(pydantic.ValidationError):
-        NodeUpdate(console="ssh")
+        NodeUpdate(console="spice")
 
 
 @pytest.mark.asyncio

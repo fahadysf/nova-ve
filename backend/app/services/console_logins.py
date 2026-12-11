@@ -1,17 +1,21 @@
 # Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-node console sign-in for the lab assistant (#561).
+"""Per-node console credentials: the sign-in and the console passwords.
 
-The assistant may sign in on a node's console (a login prompt, an enable
-password) before it runs read-only commands. What it types comes from here:
-one entry per lab identity and node uuid in the encrypted, account-bound
-secret vault (:mod:`app.services.secret_vault`), stored under the name
-``console-login:<lab id>:<node uuid>`` as a small JSON object.
+The lab assistant (#561) may sign in on a node's console (a login prompt,
+an enable password) before it runs read-only commands. What it types comes
+from here: one entry per lab identity and node uuid in the encrypted,
+account-bound secret vault (:mod:`app.services.secret_vault`), stored under
+the name ``console-login:<lab id>:<node uuid>`` as a small JSON object.
+
+The same entry holds the passwords of the node's VNC and RDP consoles, and
+a telnet console opened through Guacamole is signed in with the saved
+username and password.
 
 Values are write-only to every caller except the console command service:
-:func:`has_login` reports *which* fields are set, never their values, and
-nothing here logs a value.
+:func:`has_login` reports *which* sign-in fields are set, never their
+values, and nothing here logs a value.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from pathlib import Path
 
 from app.config import get_settings
 from app.services import secret_vault
+from app.schemas.node import CONSOLE_PASSWORDS
 
 FIELDS = ("username", "password", "enable_secret")
 SECRET_PREFIX = "console-login"
@@ -55,12 +60,26 @@ def _read(name: str) -> dict[str, str]:
         return {}
     if not isinstance(stored, dict):
         return {}
-    return {key: value for key, value in stored.items() if key in FIELDS and isinstance(value, str) and value}
+    return {key: value for key, value in stored.items() if key in FIELDS + CONSOLE_PASSWORDS and isinstance(value, str) and value}
 
 
 def get_login(lab_id: str, node_uuid: str) -> dict | None:
-    """The saved sign-in fields for one node (a subset of :data:`FIELDS`), or ``None``."""
+    """The saved fields for one node (a subset of :data:`FIELDS` and :data:`CONSOLE_PASSWORDS`), or ``None``."""
     return _read(secret_name(lab_id, node_uuid)) or None
+
+
+def _entry(lab_id: str, node_uuid: str) -> str | None:
+    """The vault name of a node's entry, or ``None`` when its lab id or uuid cannot name one."""
+    try:
+        return secret_name(lab_id, node_uuid)
+    except ValueError:
+        return None
+
+
+def saved_fields(lab_id: str, node_uuid: str) -> dict[str, str]:
+    """The fields saved for one node: empty when none is or when its lab id or uuid cannot name an entry."""
+    name = _entry(lab_id, node_uuid)
+    return _read(name) if name else {}
 
 
 def _check_value(field: str, value: str) -> None:
@@ -72,23 +91,8 @@ def _check_value(field: str, value: str) -> None:
         )
 
 
-def set_login(
-    lab_id: str,
-    node_uuid: str,
-    *,
-    username: str | None = None,
-    password: str | None = None,
-    enable_secret: str | None = None,
-) -> None:
-    """Save the given fields; ``None`` keeps a field, ``""`` clears it.
-
-    A sign-in left with no field is removed from the vault.
-    """
-    name = secret_name(lab_id, node_uuid)
-    changes = {"username": username, "password": password, "enable_secret": enable_secret}
-    for field, value in changes.items():
-        if value:
-            _check_value(field, value)
+def _store(name: str, changes: dict[str, str | None]) -> None:
+    """Apply ``None``-keeps and ``""``-clears; an entry left with no field is removed."""
     current = _read(name)
     for field, value in changes.items():
         if value is None:
@@ -103,12 +107,46 @@ def set_login(
         secret_vault.delete_secret(name, _base_dir())
 
 
+def set_login(
+    lab_id: str,
+    node_uuid: str,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    enable_secret: str | None = None,
+) -> None:
+    """Save the given sign-in fields; ``None`` keeps a field, ``""`` clears it."""
+    changes = {"username": username, "password": password, "enable_secret": enable_secret}
+    for field, value in changes.items():
+        if value:
+            _check_value(field, value)
+    _store(secret_name(lab_id, node_uuid), changes)
+
+
+def set_console_passwords(
+    lab_id: str, node_uuid: str, *, vnc_password: str | None = None, rdp_password: str | None = None
+) -> None:
+    """Save the node's VNC and RDP console passwords; ``None`` keeps a field, ``""`` clears it."""
+    changes = {"vnc_password": vnc_password, "rdp_password": rdp_password}
+    for field, value in changes.items():
+        if value:
+            _check_value(field, value)
+    _store(secret_name(lab_id, node_uuid), changes)
+
+
 def clear_login(lab_id: str, node_uuid: str) -> None:
-    """Forget one node's console sign-in. Idempotent."""
-    secret_vault.delete_secret(secret_name(lab_id, node_uuid), _base_dir())
+    """Forget the node's console sign-in and keep its console passwords. Idempotent."""
+    _store(secret_name(lab_id, node_uuid), dict.fromkeys(FIELDS, ""))
+
+
+def forget_node(lab_id: str, node_uuid: str) -> None:
+    """Forget every credential of the node. Idempotent; a lab id or uuid that cannot name an entry has none."""
+    name = _entry(lab_id, node_uuid)
+    if name:
+        secret_vault.delete_secret(name, _base_dir())
 
 
 def has_login(lab_id: str, node_uuid: str) -> dict[str, bool]:
-    """Which fields are saved for one node — never their values."""
+    """Which sign-in fields are saved for one node — never their values."""
     stored = _read(secret_name(lab_id, node_uuid))
     return {field: field in stored for field in FIELDS}

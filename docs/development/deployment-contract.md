@@ -88,6 +88,29 @@ Route ownership:
 - Temp: `/var/lib/nova-ve/tmp`
 - Guacamole support state: `/var/lib/nova-ve/guacamole`
 
+## Privileged Helper Upgrade Order
+
+`provision-ubuntu-2604.sh` installs `nova-ve-net.py`, `nova-ve-console-proxy.py` and `nova-ve-oob-dhcp.py` in one step and restarts the backend later in the same run. The backend, the helper, the proxy and the DHCP client of one release form a set: the backend passes arguments that only the helper of the same release accepts, and the helper passes arguments that only the proxy and the DHCP client of the same release accept.
+
+A Dynamips console proxy is started with `--watch-pid`, the pid of the registered Dynamips hypervisor that owns the console port. The helper requires that flag, so a Dynamips node started between the helper installation and the backend restart fails validation and is rolled back. Consoles that already run are not affected.
+
+A QEMU node whose management NIC serves DHCP needs the DHCP client binary. A host without it fails the start of such a node with `Management NIC setup failed` and rolls the node back.
+
+A QEMU port forward proxy is started with `--watch-pid`, the pid of the registered QEMU process, plus one target shape: `--bind-bridge` for a guest behind a host bridge, `--netns` with `--target-ip` for a management NIC with a static address, or `--netns --lease-mode` for a management NIC that serves DHCP. The helper requires `--watch-pid` for each of them, so a node with port forwards started between the helper installation and the backend restart fails validation and is rolled back. Consoles that already run are not affected.
+
+## Port Forward Reachability
+
+Every port forward listens on the wildcard address of the host that runs the node. QEMU's user-mode networking serves a forward on an uplink interface; a proxy started through the helper serves every other forward.
+
+For a node on another host the controller relays each TCP forward to a port of its own, chosen by the operating system. The agent's console tunnel reaches a forward by its id and connects to it on loopback of that host only.
+
+## Management NIC Reachability
+
+A management NIC connects a node to the host and to the management interfaces of the other nodes of its lab.
+
+- The lab management bridge `nove{lab_hash:04x}mg` carries the `mgmt0` interface of Docker nodes and the management NICs of QEMU nodes wired as DHCP clients. The bridge has an address on the host and carries no nova-ve filter: the host answers on that address, and the host's own forwarding and firewall decide what leaves it. The DHCP server on the bridge offers addresses only, with no router and no DNS server.
+- A QEMU node wired with a static address or as a DHCP server gets a bridge, a veth pair and a network namespace of its own. The namespace holds the host end of the segment with an address in the node's subnet. `bridge-guard-apply` installs the bridge filter on that bridge: the node's traffic reaches the other end of the segment, and the filter drops what the bridge carries towards any other host destination.
+
 ## Instance ID and Multi-Host Constraints
 
 nova-ve generates collision-resistant Linux bridge and TAP interface names using a per-deployment instance ID.
@@ -98,6 +121,9 @@ nova-ve generates collision-resistant Linux bridge and TAP interface names using
 The backend derives a 16-bit `lab_hash = blake2b(instance_id + ":" + lab_id, digest_size=2)` used in:
 - Bridge names: `nove{lab_hash:04x}n{network_id}` (≤14 chars)
 - TAP names: `nve{lab_hash:04x}d{node_id}i{iface}` (≤14 chars)
+- Lab management bridge: `nove{lab_hash:04x}mg`
+- Management TAP of a QEMU node: `nve{lab_hash:04x}d{node_id}mt`
+- Segment of one node: bridge `nove{lab_hash:04x}m{node_id}`, veths `nve{lab_hash:04x}d{node_id}mh` and `nve{lab_hash:04x}d{node_id}mp`, namespace `nve-{lab_hash:04x}-d{node_id}-oob`
 
 ### Rules
 

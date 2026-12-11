@@ -213,16 +213,14 @@ class ClusterRegistry:
         return self.agent(self.target(entry)).open_iol_snapshot(lab, entry["node_id"])
 
     def console(self, lab: dict[str, Any], entry: dict[str, Any], mode: str) -> dict[str, Any]:
-        """Console details of a remote node, as a port on the controller."""
+        """Console details of a remote node, as ports on the controller.
+
+        Its TCP port forwards become controller ports too, one relay each;
+        the relay carries TCP only, so a UDP forward stays as the host reports it.
+        """
         info = self.query("console", entry, lab=lab, mode=mode)
         host = dict(self.hosts[self.target(entry)])
-        request = {"lab_id": entry["lab_id"], "node_id": entry["node_id"], "mode": mode}
         context = self.pki().client_context()
-
-        async def connect():
-            return await tunnel_connect(
-                host["address"], host["tunnel_port"], context, agent_server_name(host["id"]), request
-            )
 
         # Native console launching dials the controller from outside, exactly
         # as it does for a local node.
@@ -235,10 +233,31 @@ class ClusterRegistry:
                     bind = "::"
             except ValueError:
                 pass
-        port = console_relay.ensure(
-            (entry["lab_id"], entry["node_id"], mode, host["id"], bind), bind, connect
-        )
-        return {**info, "host": "127.0.0.1" if bind != "::" else "::1", "port": port}
+        controller_host = "127.0.0.1" if bind != "::" else "::1"
+
+        def relay(key: tuple, request: dict) -> int:
+            async def connect():
+                return await tunnel_connect(
+                    host["address"], host["tunnel_port"], context, agent_server_name(host["id"]), request
+                )
+
+            return console_relay.ensure((*key, host["id"], bind), bind, connect)
+
+        node = (entry["lab_id"], entry["node_id"])
+        identity = {"lab_id": entry["lab_id"], "node_id": entry["node_id"]}
+        port = relay((*node, mode), {**identity, "mode": mode})
+        forwards = []
+        for forward in info.get("port_forwards") or []:
+            if forward.get("protocol", "tcp") != "tcp":
+                forwards.append(forward)
+                continue
+            role = forward.get("console_role")
+            if role:
+                forwarded_port = relay((*node, role), {**identity, "mode": role})
+            else:
+                forwarded_port = relay((*node, "forward", forward["id"]), {**identity, "forward": forward["id"]})
+            forwards.append({**forward, "host": controller_host, "port": forwarded_port})
+        return {**info, "host": controller_host, "port": port, "port_forwards": forwards}
 
 
 cluster_registry = ClusterRegistry()

@@ -8,7 +8,11 @@ cpu: 2
 ram: 4096
 ethernet: 7
 console_type: telnet
+second_console: https
 qemu_options: -machine type=pc,accel=kvm -no-user-config -nodefaults -rtc base=utc
+extras:
+  mgmt_access: "true"
+  mgmt_nic_position: first
 capabilities:
   machine: pc
   hotplug: false

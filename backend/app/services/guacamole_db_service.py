@@ -6,6 +6,7 @@ import hashlib
 import logging
 import secrets
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -14,7 +15,7 @@ import httpx
 
 from app.config import get_settings
 from app.schemas.user import UserRead
-from app.services.html5_service import DEFAULT_TERMINAL_COLOR_SCHEME, rdp_connection_parameters
+from app.services.html5_service import DEFAULT_TERMINAL_COLOR_SCHEME, guacamole_connection_parameters
 
 
 class GuacamoleDatabaseError(Exception):
@@ -105,7 +106,8 @@ class GuacamoleDatabaseService:
         protocol: str,
         connection_name: str,
         connection_key: str | None = None,
-        rdp_password: str | None = None,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
@@ -132,7 +134,8 @@ class GuacamoleDatabaseService:
                         protocol=protocol,
                         host=target_host,
                         port=port,
-                        rdp_password=rdp_password,
+                        credentials=credentials,
+                        rdp_options=rdp_options,
                         color_scheme=color_scheme,
                         font_name=font_name,
                         font_size=font_size,
@@ -194,12 +197,51 @@ class GuacamoleDatabaseService:
         return hashlib.sha256(material).hexdigest()
 
     @staticmethod
-    def _connection_name(current_user: UserRead, connection_key: str, protocol: str) -> str:
+    def _node_key_prefix(lab_id: str, node_id: int) -> str:
+        """The start of every connection name of one node, kept short enough to survive truncation."""
+        prefix = f"{lab_id}-{node_id}-"
+        if len(prefix) <= 72:
+            return prefix
+        return f"{hashlib.sha256(lab_id.encode('utf-8')).hexdigest()[:16]}-{node_id}-"
+
+    @classmethod
+    def _connection_name(cls, current_user: UserRead, connection_key: str, protocol: str) -> str:
+        """The name of one Guacamole connection.
+
+        A node console passes ``<lab id>:<node id>:<mode>`` or
+        ``<lab id>:<node id>:second:<mode>`` so the node's connections share a
+        name prefix; any other key is used as it is.
+        """
         username = str(current_user.username).strip() or "user"
-        base = f"{connection_key}-{protocol}-{username}"
-        digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
-        safe_prefix = connection_key.replace(":", "-")[:72]
+        digest = hashlib.sha256(f"{connection_key}-{protocol}-{username}".encode("utf-8")).hexdigest()[:12]
+        lab_id, _, rest = connection_key.partition(":")
+        node_id, separator, mode = rest.partition(":")
+        if separator and node_id.isascii() and node_id.isdigit():
+            safe_prefix = f"{cls._node_key_prefix(lab_id, int(node_id))}{mode.replace(':', '-')}"[:72]
+        else:
+            safe_prefix = connection_key.replace(":", "-")[:72]
         return f"{safe_prefix}-{protocol}-{digest}"[:120]
+
+    async def forget_node_passwords(self, lab_id: str, node_ids: Iterable[int]) -> None:
+        """Delete the passwords Guacamole stored for the consoles of these nodes."""
+        prefixes = [self._node_key_prefix(lab_id, node_id) for node_id in node_ids]
+        conn = await asyncpg.connect(self._asyncpg_dsn(), ssl=False, timeout=5)
+        try:
+            await asyncio.wait_for(
+                conn.execute(
+                    """
+                    DELETE FROM guacamole_connection_parameter AS p
+                    USING guacamole_connection AS c, unnest($1::text[]) AS prefix
+                    WHERE p.connection_id = c.connection_id
+                      AND p.parameter_name = 'password'
+                      AND starts_with(c.connection_name, prefix)
+                    """,
+                    prefixes,
+                ),
+                timeout=5,
+            )
+        finally:
+            await conn.close()
 
     def _client_identifier(self, connection_id: int) -> str:
         raw = f"{connection_id}\0c\0{self.settings.GUACAMOLE_DATA_SOURCE}".encode("utf-8")
@@ -309,7 +351,8 @@ class GuacamoleDatabaseService:
         protocol: str,
         host: str,
         port: int,
-        rdp_password: str | None = None,
+        credentials: dict[str, str] | None = None,
+        rdp_options: dict[str, str] | None = None,
         color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
         font_name: str | None = None,
         font_size: int | None = None,
@@ -352,11 +395,13 @@ class GuacamoleDatabaseService:
             connection_id,
         )
 
-        params = self._connection_parameters(
-            host=host,
-            port=port,
-            protocol=protocol,
-            rdp_password=rdp_password,
+        params = guacamole_connection_parameters(
+            host,
+            port,
+            protocol,
+            credentials or {},
+            disable_auth=True,
+            rdp_options=rdp_options or {},
             color_scheme=color_scheme,
             font_name=font_name,
             font_size=font_size,
@@ -379,43 +424,6 @@ class GuacamoleDatabaseService:
 
         return connection_id
 
-    def _connection_parameters(
-        self,
-        *,
-        host: str,
-        port: int,
-        protocol: str,
-        rdp_password: str | None = None,
-        color_scheme: str = DEFAULT_TERMINAL_COLOR_SCHEME,
-        font_name: str | None = None,
-        font_size: int | None = None,
-    ) -> dict[str, str]:
-        params = {
-            "hostname": host,
-            "port": str(port),
-        }
-        if protocol == "rdp":
-            params.update(rdp_connection_parameters(rdp_password))
-            return params
-
-        params["disable-auth"] = "true"
-
-        if protocol == "telnet":
-            # #283: the default terminal font is operator-configurable;
-            # omit the parameter when unset so guacd uses its own default
-            # instead of an empty (invalid) font name.
-            resolved_font_name = (
-                font_name.strip()
-                if font_name is not None
-                else str(self.settings.GUACAMOLE_TERMINAL_FONT_NAME).strip()
-            )
-            if resolved_font_name:
-                params["font-name"] = resolved_font_name
-            resolved_font_size = font_size if font_size is not None else self.settings.GUACAMOLE_TERMINAL_FONT_SIZE
-            params["font-size"] = str(resolved_font_size)
-            params["color-scheme"] = color_scheme
-
-        return params
 
     async def _ensure_connection_permission(self, conn, entity_id: int, connection_id: int) -> None:
         await conn.execute(
@@ -596,3 +604,21 @@ class GuacamoleDatabaseService:
         except httpx.HTTPError:
             return False
         return response.status_code < 400
+
+
+def forget_passwords_later(lab_id: str, node_ids: Iterable[int]) -> None:
+    """Clear the Guacamole passwords of these nodes' consoles once their stop is reported.
+
+    The clear runs as a background task, so a Guacamole database that is down
+    costs a warning in the log instead of a stalled stop. Nothing is scheduled
+    without Guacamole database auth, the only mode that stores passwords.
+    """
+    if not get_settings().GUACAMOLE_DATABASE_URL.strip():
+        return
+    task = asyncio.get_running_loop().create_task(GuacamoleDatabaseService().forget_node_passwords(lab_id, node_ids))
+
+    def log_failure(finished: asyncio.Task[None]) -> None:
+        if not finished.cancelled() and finished.exception() is not None:
+            logger.warning("Guacamole passwords of stopped nodes were not cleared: %s", finished.exception())
+
+    task.add_done_callback(log_failure)

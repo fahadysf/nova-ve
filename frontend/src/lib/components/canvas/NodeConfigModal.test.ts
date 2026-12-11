@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import NodeConfigModal from './NodeConfigModal.svelte';
 import type { NodeCatalog, NodeData } from '$lib/types';
@@ -73,8 +73,32 @@ const CATALOG: NodeCatalog = {
         },
       ],
     },
+    {
+      key: 'desktop',
+      name: 'Desktop',
+      description: 'Docker desktop',
+      type: 'docker',
+      images: [{ image: 'example/desktop:latest' }],
+      icon_options: ['Server.png'],
+      defaults: {
+        type: 'docker',
+        template: 'desktop',
+        image: 'example/desktop:latest',
+        icon_type: 'server',
+        icon: 'Server.png',
+        cpu: 1,
+        ram: 512,
+        ethernet: 1,
+        console_type: 'rdp',
+        second_console: null,
+        delay: 0,
+        cpulimit: 1,
+        extras: {},
+      },
+      extras_schema: [],
+    },
   ],
-  icon_options: ['Switch.png'],
+  icon_options: ['Switch.png', 'Server.png'],
   create_fields: [],
   edit_fields: [],
   runtime_editability: {
@@ -212,5 +236,52 @@ describe('NodeConfigModal live interface naming (#639)', () => {
       qemu_nic: 'e1000',
       disk_bus: 'virtio',
     });
+  });
+});
+
+
+describe('NodeConfigModal console credentials', () => {
+  it('sends a typed RDP password with the node extras', async () => {
+    const onSubmit = vi.fn();
+    render(NodeConfigModal, {
+      props: {
+        open: true,
+        mode: 'edit',
+        catalog: CATALOG,
+        node: makeNode({
+          type: 'docker',
+          template: 'desktop',
+          image: 'example/desktop:latest',
+          console: 'rdp',
+          status: 0,
+          cpu: 1,
+          ram: 512,
+          ethernet: 1,
+          icon: 'Server.png',
+          extras: { has_rdp_password: true },
+        }),
+      },
+      events: {
+        submit: (event: CustomEvent) => onSubmit(event.detail),
+      },
+    });
+
+    const fields = within(screen.getByTestId('console-credentials-rdp'));
+    await fireEvent.input(fields.getByLabelText('Password'), { target: { value: 'secret-1' } });
+    await fireEvent.click(screen.getByRole('button', { name: /save/i }));
+
+    expect(onSubmit.mock.calls[0][0].payload.extras).toMatchObject({
+      rdp_password: 'secret-1',
+      has_rdp_password: true,
+    });
+  });
+
+  it('offers no console credentials to a telnet-only node', () => {
+    render(NodeConfigModal, {
+      props: { open: true, mode: 'edit', catalog: CATALOG, node: makeNode({ status: 0 }) },
+    });
+
+    expect(screen.queryByTestId('console-credentials-vnc')).toBeNull();
+    expect(screen.queryByTestId('console-credentials-rdp')).toBeNull();
   });
 });
