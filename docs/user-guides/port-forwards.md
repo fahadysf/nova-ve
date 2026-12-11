@@ -33,6 +33,8 @@ The interface of a rule decides how the forward reaches the node.
 
 A VM with a management NIC sends a rule without an interface through that NIC. Other VMs send it through the first interface. A rule on an interface that offers none of these paths refuses the start, and the error names the interface.
 
+An interface is an uplink when its entry in the lab file carries `extras.uplink: true`; the node editor and the API have no switch for it.
+
 The management NIC and its three wirings are described in [Management NIC](management-nic.md).
 
 ## Finding the port
