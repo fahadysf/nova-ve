@@ -1,0 +1,4 @@
+# Lab Desktop (#691): the lab user runs root commands inside this container
+# without a password, so `sudo su -` and `sudo <command>` both work.
+# This grants root inside the container only. It does not reach the host.
+lab ALL=(ALL) NOPASSWD: ALL
