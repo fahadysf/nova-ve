@@ -15,7 +15,9 @@ images and add them to Nova VE's lab image catalog.
   Network tools cover DNS, SNMP, DHCP, SSH, FTP, TFTP, packet capture, and
   throughput testing. Python, Ansible, NAPALM, Netmiko, Git, and a Java 8
   runtime are included. Start Apache/PHP, dnsmasq, SSH, FTP, and TFTP services
-  as needed. The default console is RDP.
+  as needed. The default console is RDP. The `lab` user has passwordless `sudo`
+  inside the container, so `sudo <command>` and `sudo su -` both work. The
+  grant covers this container only, not the host.
 
 ## Networking
 

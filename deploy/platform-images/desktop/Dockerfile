@@ -11,11 +11,12 @@ COPY common/rdp-server /usr/local/bin/nova-ve-rdp-server
 COPY common/configure-rdp /tmp/configure-rdp
 COPY desktop/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY desktop/session /usr/local/bin/nova-ve-desktop-session
+COPY desktop/sudoers-lab /tmp/sudoers-lab
 COPY mgmt-server/requirements.txt /tmp/requirements.txt
 
 # Install the MATE session components and lab tools used by the desktop.
 RUN apk add --no-cache \
-      bash busybox-extras dbus dconf font-dejavu openssl tini util-linux \
+      bash busybox-extras dbus dconf font-dejavu openssl sudo tini util-linux \
       xorg-server xorgxrdp xrdp xdpyinfo xrandr xset \
       adwaita-icon-theme caja marco mate-panel mate-session-manager \
       mate-settings-daemon mate-terminal mate-themes mate-control-center \
@@ -30,11 +31,18 @@ RUN apk add --no-cache \
  && chmod +x /usr/local/bin/console-shell /tmp/configure-rdp \
  && /tmp/configure-rdp \
  && addgroup lab wireshark \
+ && install -m 0440 -o root -g root /tmp/sudoers-lab /etc/sudoers.d/lab \
+ && visudo -cf /etc/sudoers.d/lab \
+ && rm /tmp/sudoers-lab \
  && rm /tmp/configure-rdp \
  && ln -sf /usr/local/bin/nova-ve-desktop-session /etc/xrdp/startwm.sh \
  && python3 -m venv --system-site-packages /opt/nova-ve/venv \
  && /opt/nova-ve/venv/bin/pip install --no-cache-dir --no-compile -r /tmp/requirements.txt \
  && rm /tmp/requirements.txt
+
+# Fail the build unless sudo loads the drop-in and grants lab the rule (#691).
+RUN visudo -c \
+ && sudo -l -U lab | grep -q 'NOPASSWD: ALL'
 
 RUN apk add --no-cache asciidoctor dconf-editor libxml2-utils libxslt \
       pulseaudio pulseaudio-utils tshark

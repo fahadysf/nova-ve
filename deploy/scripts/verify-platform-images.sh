@@ -29,6 +29,7 @@ if [[ -z "$container" || ! "$kind" =~ ^(mgmt-server|browser|desktop|dhcp)$ ]]; t
 fi
 
 run() { docker exec "$container" /bin/sh -c "$1"; }
+run_as_lab() { docker exec -u lab "$container" /bin/sh -c "$1"; }
 
 say() { echo "verify($kind/$container): $*"; }
 
@@ -58,6 +59,16 @@ verify_rdp() {
   run 'test -s /etc/xrdp/cert.pem && test -x /usr/libexec/Xorg && test -x /etc/xrdp/startwm.sh' \
     || fail "xRDP TLS or Xorg startup files are missing"
   say "RDP listener, TLS, credentials and Xorg startup files ready"
+}
+
+verify_lab_sudo() {
+  # The lab user administers the desktop with sudo and no password (#691).
+  # A plain command also proves that sudo resolves ip on its PATH.
+  run_as_lab 'sudo -n true' || fail "lab user cannot run sudo without a password"
+  [[ "$(run_as_lab 'sudo -n id -u')" == 0 ]] || fail "sudo does not run commands as root"
+  run_as_lab 'sudo -n ip -br link show lo >/dev/null' || fail "sudo cannot find ip on its PATH"
+  [[ "$(run_as_lab 'echo "id -u" | sudo -n su -')" == 0 ]] || fail "sudo su - does not open a root shell"
+  say "lab user has passwordless sudo (sudo <command> and sudo su -)"
 }
 
 verify_wallpaper() {
@@ -250,6 +261,7 @@ case "$kind" in
     verify_rdp
     verify_telnet_shell
     verify_wallpaper
+    verify_lab_sudo
 
     for tool in mate-session marco caja mate-terminal engrampa eom pluma zathura firefox chromium \
                 wireshark tshark dumpcap filezilla xfreerdp3 remmina vlc java dig snmpget iperf iperf3 mtr \
