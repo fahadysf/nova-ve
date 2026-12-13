@@ -1173,9 +1173,15 @@ def _visible_node(node: dict) -> dict:
     # environment, arbitrary extras and host endpoints are session data.
     from app.request_context import current_credential
 
-    if not current_credential():
-        return node
-    return {key: value for key, value in node.items() if key in _TOKEN_NODE_FIELDS}
+    from app.services.node_launch_options import visible_launch_options
+
+    result = dict(node) if not current_credential() else {
+        key: value for key, value in node.items() if key in _TOKEN_NODE_FIELDS
+    }
+    launch_options = visible_launch_options(node)
+    if launch_options is not None:
+        result["launch_options"] = launch_options
+    return result
 
 
 @router.get("/{lab_path:path}/nodes", dependencies=[LAB_ACCESS])
