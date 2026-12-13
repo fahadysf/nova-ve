@@ -46,6 +46,7 @@ from app.services.mac_address import is_unicast_mac
 from app.services.lab_paths import iter_lab_json_files, lab_identity, read_canonical_lab
 from app.services.lab_service import LabService, _labs_dir
 from app.services.mcp_api_get import ApiGet, run_api_get
+from app.services.node_launch_options import QemuLaunchChanges, QemuLaunchOptions, visible_launch_options
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.ws_hub import ws_hub
 
@@ -253,6 +254,10 @@ class NodeChanges(Args):
         return self
 
 
+class McpNodeChanges(NodeChanges):
+    launch_options: QemuLaunchChanges | None = None
+
+
 class InterfaceChanges(Args):
     """What ``update_interface`` changes; ``null`` clears the planned MAC or the port anchor."""
 
@@ -285,7 +290,7 @@ class GuardedEdit(LabTarget):
 
 class UpdateNode(GuardedEdit):
     node_id: int = Field(ge=1)
-    changes: NodeChanges
+    changes: McpNodeChanges
 
 
 class UpdateInterface(GuardedEdit):
@@ -333,6 +338,7 @@ class NodeDetail(BaseModel):
     second_console: str | None = None
     delay: int | None = None
     icon: str | None = None
+    launch_options: QemuLaunchOptions | None = None
     startup_config: bool
     status: int
     runtime_state: str
@@ -1033,6 +1039,9 @@ async def _get_node(request, principal, credential, args):
             "peer": _node_peer(data, link, far) if link else None,
         })
     result.update(_subset(node, "id name type template image cpu ram ethernet console second_console delay icon status"))
+    launch_options = visible_launch_options(node)
+    if launch_options is not None:
+        result["launch_options"] = launch_options
     result["startup_config"] = bool(node.get("config"))
     result["runtime_state"] = node.get("runtime_state") or ("running" if node.get("status") == 2 else "stopped")
     resources = _subset(node, "cpu_usage ram_usage disk_usage")
@@ -1500,7 +1509,7 @@ TOOLS = {
                                   AnnotationView, _annotations, output=AnnotationPage),
     "list_templates": Tool("List template/image combinations for authoring.", "labs:read", Catalog, _catalog),
     "list_network_types": Tool("List supported topology network type identifiers.", "labs:read", Args, _network_types),
-    "get_node": Tool("Read one node's settings, observed state and what each interface connects to.",
+    "get_node": Tool("Read one node's settings, supported QEMU launch options, observed state and interface peers.",
                      "labs:read", NodeTarget, _get_node, output=NodeDetail),
     "get_node_interfaces": Tool("Read interface indexes and names for one node.", "labs:read", NodeTarget, _interfaces),
     "api_get": Tool("Read any allowlisted nova-ve GET endpoint as the caller; JSON only, secrets redacted.",
@@ -1588,9 +1597,11 @@ TOOLS = {
     "rename_node": Tool("Change one node's display name.", "labs:write", Rename, _rename,
                         False, destructive=True, output=EditResult),
     "update_node": Tool(
-        "Change one node's name or settings (image, cpu, ram in MB, ethernet, console, second_console, icon, delay) "
+        "Change one node's name or settings (image, cpu, ram in MB, ethernet, console, second_console, icon, delay, "
+        "and supported QEMU launch_options) "
         "as one revision. A running node takes cpu, ram and delay for its next start (the result lists them under "
-        "restart_required); image, ethernet and the console modes need the node stopped. Reducing ethernet below a "
+        "restart_required); image, ethernet, console modes and launch_options need the node stopped. "
+        "Set an individual launch option to null to restore its template default. Reducing ethernet below a "
         "connected interface is refused. The result's diff lists each change.",
         "labs:write", UpdateNode, _update_node, False, destructive=True, output=EditResult),
     "update_interface": Tool(
