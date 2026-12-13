@@ -43,7 +43,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Coroutine, Iterator, Optional
 
@@ -218,6 +218,10 @@ def discover_qemu_media(images_dir: Path, image_name: str) -> tuple[list[QemuDis
         )
     disks.sort(key=lambda spec: (_QEMU_BUS_RANK[spec.bus], spec.slot_index, spec.filename))
     isos = _qemu_media_files(directory, ".iso", first="cdrom.iso")
+    if len(disks) > 1:
+        # Older imports link ``cdrom.iso`` to a disk; that disk is attached as a disk already.
+        disk_targets = {spec.base_path.resolve() for spec in disks}
+        isos = [iso for iso in isos if iso.resolve() not in disk_targets]
     return disks, isos
 
 
@@ -230,14 +234,15 @@ def plan_qemu_disks(node: dict[str, Any], disks: list[QemuDiskSpec]) -> list[tup
     """``(spec, overlay file name)`` for each disk of a node.
 
     One disk, or none behind an ISO, shares the ``virtioa.qcow2`` overlay and takes its bus
-    from ``disk_bus``. With several disks every overlay carries its disk's file name and bus.
+    from ``disk_bus``. With several disks every overlay carries its disk's file name, the
+    boot disk still takes ``disk_bus``, and the others take their bus from their file name.
     """
+    bus = _qemu_boot_bus(node)
     if len(disks) < 2:
-        bus = _extra_str(_node_extras(node), "disk_bus").lower() or "virtio"
         return [
             (
                 QemuDiskSpec(
-                    bus=bus if bus in _QEMU_DISK_BUS_TO_SPEC else "virtio",
+                    bus=bus,
                     slot_letter="a",
                     slot_index=0,
                     base_path=disks[0].base_path if disks else Path(_QEMU_SINGLE_OVERLAY_NAME),
@@ -246,7 +251,24 @@ def plan_qemu_disks(node: dict[str, Any], disks: list[QemuDiskSpec]) -> list[tup
                 _QEMU_SINGLE_OVERLAY_NAME,
             )
         ]
-    return [(spec, spec.filename) for spec in disks]
+    boot = _qemu_boot_disk(disks)
+    spec_bus = _QEMU_DISK_BUS_TO_SPEC[bus][0]
+    taken = any(d != boot and (d.bus, d.slot_index) == (spec_bus, boot.slot_index) for d in disks)
+    return [
+        (replace(spec, bus=spec_bus) if spec == boot and not taken else spec, spec.filename)
+        for spec in disks
+    ]
+
+
+def _qemu_boot_bus(node: dict[str, Any]) -> str:
+    """The ``disk_bus`` of a node, ``virtio`` when unset or unknown."""
+    bus = _extra_str(_node_extras(node), "disk_bus").lower()
+    return bus if bus in _QEMU_DISK_BUS_TO_SPEC else "virtio"
+
+
+def _qemu_boot_disk(disks: list[QemuDiskSpec]) -> QemuDiskSpec:
+    """``hda.qcow2``, else the first slot-``a`` disk by file name, else the first disk by file name."""
+    return min(disks, key=lambda spec: (spec.filename != "hda.qcow2", spec.slot_index != 0, spec.filename))
 
 
 def _qemu_drive_path(path: Path) -> str:
@@ -3673,6 +3695,16 @@ class NodeRuntimeService:
         work_dir.mkdir(parents=True, exist_ok=True)
         image_name = str(node.get("image", "")).strip()
         disks, isos = discover_qemu_media(self.settings.IMAGES_DIR, image_name)
+        if len(disks) > 1:
+            # Raises on an impossible slot layout while the node's overlays are still untouched.
+            self._build_qemu_storage_args(
+                machine=self._resolve_qemu_machine(node)[0],
+                qemu_version=qemu_version,
+                disk_overlays=[(spec, work_dir / name) for spec, name in plan_qemu_disks(node, disks)],
+                isos=isos,
+                effective_boot_order=self._effective_boot_order(extras, bool(isos)),
+                qemu_binary=qemu_binary,
+            )
         disk_overlays = self._ensure_qemu_overlays(work_dir, node, disks, isos)
         overlay_path = disk_overlays[0][1]
         iso_path = isos[0] if isos else None
@@ -8162,6 +8194,13 @@ class NodeRuntimeService:
             raise NodeRuntimeError(
                 f"Refusing to start the node on image {node.get('image')}: its existing disk "
                 f"overlay {legacy.name} {reason}. Wipe the node or move the overlay away first."
+            )
+        bus = _qemu_boot_bus(node)
+        planned = next(spec for spec, overlay_name in plan if overlay_name == target)
+        if planned.bus != _QEMU_DISK_BUS_TO_SPEC[bus][0]:
+            raise NodeRuntimeError(
+                f"Refusing to start the node on image {node.get('image')}: another disk of the image "
+                f"holds the slot its boot disk needs on the {bus} bus. Change Disk bus or wipe the node."
             )
         if target != legacy.name:
             os.replace(legacy, work_dir / target)

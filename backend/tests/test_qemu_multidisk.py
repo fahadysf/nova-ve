@@ -65,7 +65,8 @@ def test_discover_takes_bus_and_slot_from_file_names_and_follows_symlinks(tmp_pa
         ("virtio", "a", "virtioa.qcow2"),
         ("virtio", "b", "virtiob.qcow2"),
     ]
-    assert [p.name for p in isos] == ["cdrom.iso", "real.iso"]
+    # The cdrom.iso link to a disk is left out: that disk is attached as a disk.
+    assert [p.name for p in isos] == ["real.iso"]
 
 
 def test_an_image_without_a_bus_named_disk_has_one_disk_whose_bus_comes_from_the_node(tmp_path: Path) -> None:
@@ -384,7 +385,7 @@ def test_a_multi_disk_image_takes_buses_from_file_names_and_preview_is_dry_run(t
                 "image": "pan",
                 "console": "telnet",
                 "ethernet": 0,
-                "extras": {"disk_bus": "ide"},
+                "extras": {},
             }
         },
         "networks": {},
@@ -779,3 +780,65 @@ def test_multi_disk_storage_follows_the_nics_and_bootindex_replaces_the_boot_opt
     assert "ide-cd,bus=ide.1,unit=0,drive=drive-cd-0,id=cd-0,bootindex=1" in tokens
     assert "-boot" not in tokens
     assert "-no-reboot" in tokens
+
+
+@pytest.mark.parametrize(
+    ("disk_bus", "expected"),
+    [(None, ["virtio", "hd"]), ("virtio", ["virtio", "hd"]), ("sata", ["sata", "hd"]), ("ide", ["hd", "hd"])],
+)
+def test_the_boot_disk_of_several_disks_keeps_the_disk_bus_of_the_node(
+    tmp_path: Path, disk_bus: str | None, expected: list[str]
+) -> None:
+    img_dir = tmp_path / "qemu" / "pair"
+    _touch_qcow2(img_dir / "hda.qcow2")
+    _touch_qcow2(img_dir / "hdb.qcow2")
+    disks, _ = discover_qemu_media(tmp_path, "pair")
+    extras = {} if disk_bus is None else {"disk_bus": disk_bus}
+
+    plan = plan_qemu_disks({"extras": extras}, disks)
+
+    assert [spec.bus for spec, _ in plan] == expected
+    assert [name for _, name in plan] == ["hda.qcow2", "hdb.qcow2"]
+
+
+def test_an_overlay_is_not_moved_to_another_bus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "clash"
+    _touch_qcow2(img_dir / "hda.qcow2")
+    _touch_qcow2(img_dir / "virtioa.qcow2")
+    disks, isos = discover_qemu_media(tmp_path / "images", "clash")
+    monkeypatch.setattr(svc, "_qcow2_backing_file", lambda _p: str(img_dir / "hda.qcow2"))
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"CONFIG")
+
+    with pytest.raises(NodeRuntimeError, match="holds the slot"):
+        svc._ensure_qemu_overlays(work, {"image": "clash", "extras": {"disk_bus": "virtio"}}, disks, isos)
+
+    assert sorted(path.name for path in work.iterdir()) == ["virtioa.qcow2"]
+    assert (work / "virtioa.qcow2").read_bytes() == b"CONFIG"
+
+
+def test_an_impossible_slot_layout_leaves_the_overlay_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "full"
+    for letter in "abcd":
+        _touch_qcow2(img_dir / f"hd{letter}.qcow2")
+    (img_dir / "install.iso").write_bytes(b"ISO")
+    node = {
+        "id": 1, "type": "qemu", "name": "R1", "image": "full", "console": "telnet", "ethernet": 0,
+        "machine_override": "pc", "extras": {"disk_bus": "ide"},
+    }
+    lab_data = {"id": "lab", "nodes": {"1": node}, "networks": {}, "links": []}
+    work = svc._work_dir("lab", 1)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"CONFIG")
+    _stub_host_net_for_qemu_start(monkeypatch)
+    monkeypatch.setattr(svc, "_resolve_qemu_binary", lambda architecture, version="": "qemu-system-x86_64")
+
+    with pytest.raises(NodeRuntimeError, match="no free slot"):
+        svc._start_qemu_node(lab_data, node)
+
+    assert sorted(path.name for path in work.iterdir()) == ["virtioa.qcow2"]
