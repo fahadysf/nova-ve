@@ -630,6 +630,8 @@ def test_running_capture_uses_the_qmp_point_in_time_copy(backup_env, monkeypatch
     # The size rides on the raw node (its "assumed size" option): the file
     # driver has no such member and QEMU refuses unknown options.
     assert add["size"] == _FAKE_DISK_SIZE
+    # QEMU rejects block node names over 31 characters.
+    assert len(add["node-name"]) <= 31 and len(backup["job-id"]) <= 31
     assert backup["device"] == "drive0"
     assert backup["sync"] == "full"
     assert backup["job-id"] == add["node-name"]
