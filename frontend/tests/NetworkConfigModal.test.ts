@@ -689,3 +689,52 @@ describe('NetworkConfigModal linux_bridge edit (#325)', () => {
     expect(screen.queryByLabelText(/^Gateway/)).toBeNull();
   });
 });
+
+const bridgeCloud = (): NetworkData => ({
+  id: 9,
+  name: 'fy-lab-net',
+  type: 'bridge_cloud',
+  left: 0,
+  top: 0,
+  icon: '',
+  visibility: true,
+  config: { host_bridge: 'br-eth0' },
+  runtime: { bridge_name: 'br-eth0', driver: 'bridge_cloud' }
+});
+
+describe('NetworkConfigModal bridge_cloud edit (#668)', () => {
+  it('keeps the bridge_cloud type, shows the host bridge read-only, and saves a rename alone', async () => {
+    const { show, confirm } = open({ mode: 'edit', network: bridgeCloud() });
+    await show();
+
+    expect(screen.getByRole('dialog', { name: 'Configure Bridge-Cloud' })).toBeInTheDocument();
+    // Not the linux_bridge form the old type mapping produced.
+    expect(screen.queryByTestId('bridge-settings')).toBeNull();
+    expect(screen.queryByLabelText(/^CIDR/)).toBeNull();
+    expect(screen.queryByLabelText('Enable DHCP')).toBeNull();
+    expect(screen.queryByTestId('network-type-select')).toBeNull();
+
+    const hostBridge = screen.getByLabelText(/Host bridge/);
+    expect(hostBridge).toHaveValue('br-eth0');
+    expect(hostBridge).toHaveAttribute('readonly');
+    expect(screen.getByText('Host bridge fixed at creation – delete and recreate to retarget')).toBeInTheDocument();
+    expect(button()).toBeDisabled();
+
+    await fireEvent.input(screen.getByTestId('network-name-input'), { target: { value: 'uplink' } });
+    expect(button()).toBeEnabled();
+    await fireEvent.click(button());
+
+    // The dispatch preserves bridge_cloud and sends no config at all.
+    expect(confirm).toHaveBeenCalledWith({ name: 'uplink', type: 'bridge_cloud', config: {} });
+    expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it('stays disabled until the name actually changes', async () => {
+    const { show } = open({ mode: 'edit', network: bridgeCloud() });
+    await show();
+    await fireEvent.input(screen.getByTestId('network-name-input'), { target: { value: 'fy-lab-net ' } });
+    expect(button()).toBeDisabled();
+    await fireEvent.input(screen.getByTestId('network-name-input'), { target: { value: 'uplink' } });
+    expect(button()).toBeEnabled();
+  });
+});

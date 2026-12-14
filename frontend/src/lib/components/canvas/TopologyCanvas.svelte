@@ -3691,15 +3691,21 @@
             disabled={menuDhcpPending}
             title={menuSharing?.role === 'member'
               ? 'Settings are managed by the lab that owns this network.'
-              : menuNetwork.type === 'nat_cloud'
-                ? 'DHCP and name settings'
-                : 'Name, subnet and DHCP settings'}
+              : menuNetwork.type === 'bridge_cloud'
+                ? 'Name only; the host bridge is fixed at creation'
+                : menuNetwork.type === 'nat_cloud'
+                  ? 'DHCP and name settings'
+                  : 'Name, subnet and DHCP settings'}
             on:click|preventDefault|stopPropagation={() => handleNetworkConfigure(menu?.targetId ?? '')}
           >
             <span>Configure…</span>
             <span class="flex items-center gap-1.5">
               <span class="text-[9px] uppercase tracking-wide text-gray-500">
-                {menuSharing?.role === 'member' ? 'Read-only' : dhcpEnabled(menuNetwork) ? 'DHCP on' : 'DHCP off'}
+                {menuSharing?.role === 'member'
+                  ? 'Read-only'
+                  : menuNetwork.type === 'bridge_cloud'
+                    ? 'Host bridge fixed'
+                    : dhcpEnabled(menuNetwork) ? 'DHCP on' : 'DHCP off'}
               </span>
               <Settings2 class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
             </span>

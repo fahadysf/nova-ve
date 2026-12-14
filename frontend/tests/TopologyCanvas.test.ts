@@ -1178,10 +1178,23 @@ describe('TopologyCanvas lab controls', () => {
   });
 
   it('offers Configure on NAT-Clouds and bridges, read-only for shared members (#320, #325)', async () => {
-    renderCanvas({}, { '7': makeSharingNetwork({ type: 'bridge_cloud' }) });
+    renderCanvas({}, {
+      '7': makeSharingNetwork({
+        type: 'bridge_cloud',
+        config: { host_bridge: 'br-eth0' },
+        runtime: { bridge_name: 'br-eth0', driver: 'bridge_cloud' }
+      })
+    });
     await openNetworkMenu();
-    expect(screen.queryByTestId('network-menu-configure')).toBeNull();
+    // #668: Bridge-Clouds are rename-only configurable, with no DHCP toggle.
+    const bridgeCloudConfigure = screen.getByTestId('network-menu-configure');
+    expect(bridgeCloudConfigure).toHaveTextContent('Host bridge fixed');
+    expect(bridgeCloudConfigure).toHaveAttribute('title', expect.stringContaining('host bridge is fixed'));
     expect(screen.queryByTestId('network-menu-dhcp')).toBeNull();
+    await fireEvent.click(bridgeCloudConfigure);
+    expect(screen.getByRole('dialog', { name: 'Configure Bridge-Cloud' })).toBeVisible();
+    expect(screen.getByLabelText(/Host bridge/)).toHaveValue('br-eth0');
+    expect(screen.getByText(/Host bridge fixed at creation/)).toBeInTheDocument();
     cleanup();
 
     renderCanvas({}, { '7': makeSharingNetwork({ implicit: true, config: { cidr: '10.1.2.0/24' } }) });
