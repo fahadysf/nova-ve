@@ -943,7 +943,7 @@ def test_default_runner_runs_one_read_only_session_with_downloads_on_stdin(
     )
 
     command, script, timeout = commands[0]
-    assert command == ["/usr/bin/guestfish", "--ro", "--format", "qcow2", "-a", str(disk), "-i"]
+    assert command == ["/usr/bin/guestfish", "--ro", "--format=qcow2", "-a", str(disk), "-i"]
     script_lines = script.splitlines()
     # Required downloads are plain; optional ones carry guestfish's
     # ignore-errors prefix so a missing file cannot abort the session.
