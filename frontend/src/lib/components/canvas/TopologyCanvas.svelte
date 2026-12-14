@@ -464,6 +464,9 @@
   /** Nodes awaiting delete confirmation (#338, #527); no DELETE is sent until confirmed. */
   let nodeDeleteConfirm: Array<{ id: number; name: string }> | null = null;
   let nodeDeleteBusy = false;
+  /** Node awaiting wipe confirmation (#522); no wipe request is sent until confirmed. */
+  let nodeWipeConfirm: { id: number; name: string } | null = null;
+  let nodeWipeBusy = false;
 
   // #268 — the node the context menu currently targets. The Console entry
   // renders one pill per available console mode from this node's config.
@@ -1983,6 +1986,12 @@
       return;
     }
 
+    if (action === 'wipe') {
+      // #522: confirm first — wipe discards the node's disks and saved state.
+      nodeWipeConfirm = { id: decoded.id, name: node.name || `node ${decoded.id}` };
+      return;
+    }
+
     if (action === 'iol-snapshot') {
       await runIolSnapshot(node);
       return;
@@ -2009,6 +2018,7 @@
       zenMode ||
       nodeDeleteBusy ||
       nodeDeleteConfirm ||
+      nodeWipeConfirm ||
       nodeModalOpen ||
       networkModalOpen ||
       (typeof document !== 'undefined' &&
@@ -2102,6 +2112,28 @@
       }
     } finally {
       nodeDeleteBusy = false;
+    }
+  }
+
+  async function confirmNodeWipe() {
+    if (!nodeWipeConfirm || nodeWipeBusy) return;
+    const target = nodeWipeConfirm;
+    const node = $labState.nodes[String(target.id)];
+    if (!node) {
+      nodeWipeConfirm = null;
+      return;
+    }
+    nodeWipeBusy = true;
+    try {
+      const settled = await runNodeLifecycle('wipe', node);
+      // Only close on a settled wipe; otherwise keep the dialog so the user
+      // can retry or cancel (mirrors the delete dialog's failed targets).
+      if (settled) nodeWipeConfirm = null;
+    } catch {
+      // apiRequest already surfaced the error; keep the dialog so the user
+      // can retry the wipe or cancel.
+    } finally {
+      nodeWipeBusy = false;
     }
   }
 
@@ -3826,6 +3858,17 @@
       testId="node-delete-confirm"
       on:confirm={confirmNodeDelete}
       on:cancel={() => (nodeDeleteConfirm = null)}
+    />
+  {/if}
+  {#if nodeWipeConfirm}
+    <DeleteConfirmDialog
+      title={`Wipe node "${nodeWipeConfirm.name}"?`}
+      message="Its disks and saved configuration will be discarded. This cannot be undone."
+      confirmLabel="Wipe node"
+      busy={nodeWipeBusy}
+      testId="node-wipe-confirm"
+      on:confirm={confirmNodeWipe}
+      on:cancel={() => (nodeWipeConfirm = null)}
     />
   {/if}
   <div hidden={hideNetworkModal} inert={hideNetworkModal}>
