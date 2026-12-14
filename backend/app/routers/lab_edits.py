@@ -281,7 +281,10 @@ async def edit_lab(
     are stopped and nothing is changed on the host. `settings` changes an
     existing node as `PUT /nodes/{id}` does: a running node takes cpu, ram and
     delay for its next start (listed under `restart_required`) and must be
-    stopped for image, ethernet and the console modes. Removals are explicit,
+    stopped for image, ethernet, the console modes and supported QEMU
+    `launch_options`. Set an individual launch option to null to restore
+    its template default. Existing raw QEMU flags that override the same
+    option cause a `launch_option_conflict` refusal. Removals are explicit,
     refused for anything a host still holds, and for nodes and networks need a
     signed-in session. Send the reviewed body unchanged with an
     `Idempotency-Key` to recover a lost reply.
