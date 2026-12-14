@@ -1902,9 +1902,17 @@ class NetworkService:
                     try:
                         # #277: skip the privileged link-up spawn when the
                         # bridge is already admin-up (the common case on
-                        # every lab open after the first).
-                        _exists, _master, admin_up = host_net.link_state(bridge)
-                        if not admin_up:
+                        # every lab open after the first) — unless its
+                        # group_fwd_mask is not the lab mask yet (#444):
+                        # link_up then reconciles it in the helper, so a
+                        # pre-existing bridge picks the mask up on lab open.
+                        # (Sandbox: link_state reports not-exists/not-up, so
+                        # link_up is still called — a no-op there as before.)
+                        exists, _master, admin_up = host_net.link_state(bridge)
+                        if not admin_up or (
+                            exists
+                            and host_net.bridge_group_fwd_mask(bridge) != host_net.GROUP_FWD_MASK
+                        ):
                             host_net.link_up(bridge)
                         raised.append(bridge)
                     except host_net.HostNetError as exc:

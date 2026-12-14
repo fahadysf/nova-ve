@@ -1856,12 +1856,16 @@ def test_ensure_lab_bridges_skips_link_up_when_already_up(
 ):
     """#277: when sysfs already shows the bridge admin-up, the privileged
     link-up spawn is skipped — but the bridge still counts as raised
-    (ensured). This is the steady-state lab-open path."""
+    (ensured). This is the steady-state lab-open path. #444 keeps the skip
+    only when the bridge's group_fwd_mask is already the lab mask."""
     lab_id = "ensure-lab-up-1b"
     bridge = host_net.bridge_name(lab_id, 1)
     link_up_calls: list[str] = []
     monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
     monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, True))
+    monkeypatch.setattr(
+        host_net, "bridge_group_fwd_mask", lambda n: host_net.GROUP_FWD_MASK
+    )
     lab_name = _seed_lab_with_links(
         labs_dir,
         lab_id,
@@ -1880,6 +1884,71 @@ def test_ensure_lab_bridges_skips_link_up_when_already_up(
     assert summary["created"] == [bridge]
     assert summary["raised"] == [bridge]
     assert link_up_calls == []
+
+
+@pytest.mark.parametrize("mask", [0, None])
+def test_ensure_lab_bridges_reconciles_mask_on_already_up_bridge(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir, mask
+):
+    """#444: a pre-existing bridge that is already admin-up but whose
+    group_fwd_mask is not the lab mask (0 = kernel default, None =
+    unreadable) still gets link_up on lab open — the helper applies the
+    mask there, so the bridge converges without a node start."""
+    lab_id = "ensure-lab-up-1c"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, True))
+    monkeypatch.setattr(host_net, "bridge_group_fwd_mask", lambda n: mask)
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[
+            {
+                "id": "lnk_001",
+                "from": {"node_id": 7, "interface_index": 0},
+                "to": {"network_id": 1},
+            }
+        ],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["raised"] == [bridge]
+    assert link_up_calls == [bridge]
+
+
+def test_ensure_lab_bridges_raises_admin_down_bridge_even_with_mask(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir
+):
+    """#277+#444: admin-down always wins — link_up is called even when the
+    group_fwd_mask is already correct."""
+    lab_id = "ensure-lab-up-1d"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, False))
+    monkeypatch.setattr(
+        host_net, "bridge_group_fwd_mask", lambda n: host_net.GROUP_FWD_MASK
+    )
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[
+            {
+                "id": "lnk_001",
+                "from": {"node_id": 7, "interface_index": 0},
+                "to": {"network_id": 1},
+            }
+        ],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["raised"] == [bridge]
+    assert link_up_calls == [bridge]
 
 
 def test_ensure_lab_bridges_leaves_unused_bridge_down(

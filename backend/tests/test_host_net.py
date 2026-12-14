@@ -383,3 +383,38 @@ def test_link_state_tolerates_missing_flags(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(host_net, "_SYSFS_NET", base)
     # exists + master still reported; admin-up degrades to False.
     assert host_net.link_state("nve1234n1i0") == (True, "nve1lab-net1", False)
+
+
+def _make_sysfs_bridge_mask(base: Path, bridge: str, text: str) -> None:
+    bridge_dir = base / bridge / "bridge"
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    (bridge_dir / "group_fwd_mask").write_text(text)
+
+
+def test_bridge_group_fwd_mask_reads_sysfs(tmp_path, monkeypatch) -> None:
+    """#444: the kernel prints the mask in decimal; hex is accepted too."""
+    base = _make_sysfs_net(tmp_path, {"novec0den1": (None, "0x1103")})
+    monkeypatch.setattr(host_net, "_SYSFS_NET", base)
+    _make_sysfs_bridge_mask(base, "novec0den1", "65528\n")
+    assert host_net.bridge_group_fwd_mask("novec0den1") == 0xFFF8
+    _make_sysfs_bridge_mask(base, "novec0den1", "0xfff8\n")
+    assert host_net.bridge_group_fwd_mask("novec0den1") == host_net.GROUP_FWD_MASK
+
+
+def test_bridge_group_fwd_mask_none_when_unreadable(tmp_path, monkeypatch) -> None:
+    base = _make_sysfs_net(tmp_path, {"novec0den1": (None, "0x1103")})
+    monkeypatch.setattr(host_net, "_SYSFS_NET", base)
+    # No bridge/group_fwd_mask file at all.
+    assert host_net.bridge_group_fwd_mask("novec0den1") is None
+    assert host_net.bridge_group_fwd_mask("novec0den9") is None  # no such link
+    _make_sysfs_bridge_mask(base, "novec0den1", "garbage\n")
+    assert host_net.bridge_group_fwd_mask("novec0den1") is None
+    assert host_net.bridge_group_fwd_mask("../novec0den1") is None  # no traversal
+
+
+def test_bridge_group_fwd_mask_none_in_sandbox(tmp_path, monkeypatch) -> None:
+    base = _make_sysfs_net(tmp_path, {"novec0den1": (None, "0x1103")})
+    monkeypatch.setattr(host_net, "_SYSFS_NET", base)
+    _make_sysfs_bridge_mask(base, "novec0den1", "65528\n")
+    monkeypatch.setattr(host_net, "sandbox_mode", lambda: True)
+    assert host_net.bridge_group_fwd_mask("novec0den1") is None

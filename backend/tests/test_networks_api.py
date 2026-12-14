@@ -287,6 +287,13 @@ async def test_large_lab_reconcile_keeps_other_requests_responsive_and_bounds_he
     monkeypatch.setattr(NodeRuntimeService, "enrich_nodes", lambda _service, data: data["nodes"])
     monkeypatch.setattr(host_net, "bridge_exists", lambda name: name == bridge)
     monkeypatch.setattr(host_net, "bridge_fingerprint_check", lambda *_: "match")
+    # #444: the fake bridge models one created by the current helper, so it
+    # already carries group_fwd_mask 0xfff8 and the #277 link-up skip
+    # applies (an unstubbed reader would report None for this fake bridge
+    # and reconcile would spawn link-up on steady/drifted paths).
+    monkeypatch.setattr(
+        host_net, "bridge_group_fwd_mask", lambda name: host_net.GROUP_FWD_MASK
+    )
     monkeypatch.setattr(host_net, "link_state", link_state)
     monkeypatch.setattr(host_net, "_invoke_helper", mock_helper)
     monkeypatch.setattr(host_net, "_run", lambda *_, **__: pytest.fail("real host subprocess is prohibited"))
