@@ -44,6 +44,7 @@ from app.services.template_service import (
     TemplateService,
     _extras_schema_for,
     _matches_template_image_name,
+    _validate_qemu_options,
     invalidate_template_cache,
 )
 
@@ -292,6 +293,12 @@ def _validate_new_template(
     try:
         template = service._definition_from_payload(payload, target, template_type, user=True)
         validate_console_mode_for_type(template_type, template.console_type)
+        if template_type == "qemu":
+            # #698 — a newly saved template must not pin accel= in -machine
+            # (the runtime already supplies -machine …,accel=<kvm|tcg>).
+            _validate_qemu_options(
+                template.extras.get("qemu_options"), str(target), reject_machine_accel=True
+            )
     except (TemplateError, ValueError, TypeError) as exc:
         raise TemplateUpdateInvalid(str(exc)) from exc
 
@@ -834,6 +841,20 @@ class ImageLibraryService:
                 raise TemplateUpdateInvalid(f"Edit rejected: {exc}") from exc
             if template.type == "qemu":
                 _validate_qemu_machine_edit(template, validated)
+                # #698 — when the edit changes qemu_options, refuse a
+                # -machine accel= repeat (the runtime already passes
+                # -machine …,accel=<kvm|tcg>). Unchanged options are
+                # grandfathered: shipped templates carry -machine …,accel=kvm
+                # and edits that do not touch qemu_options must stay savable.
+                if validated.extras.get("qemu_options") != template.extras.get("qemu_options"):
+                    try:
+                        _validate_qemu_options(
+                            validated.extras.get("qemu_options"),
+                            f"template {template.key!r} ({template.type})",
+                            reject_machine_accel=True,
+                        )
+                    except TemplateError as exc:
+                        raise TemplateUpdateInvalid(f"Edit rejected: {exc}") from exc
             try:
                 _write_template_atomically(target, payload)
             except (OSError, ValueError, yaml.YAMLError) as exc:

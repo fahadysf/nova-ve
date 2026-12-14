@@ -546,6 +546,17 @@ def _merge_qemu_args(base_cmd: list[str], extra_str: str) -> list[str]:
     if not extra_str:
         return base_cmd
     extra_tokens = shlex.split(extra_str)
+    # #698 — refuse spellings QEMU itself rejects (``-accel=kvm``) here, where
+    # the caller can name the node's template, instead of letting QEMU fail
+    # the launch with a bare "invalid option". Existing nodes keep the
+    # qemu_options copied at creation, so this also diagnoses them after the
+    # originating template is fixed. Local import: template_service imports
+    # this module lazily too.
+    from app.services.template_service import qemu_options_problem
+
+    problem = qemu_options_problem(extra_str)
+    if problem is not None:
+        raise ValueError(problem)
     base_groups = _parse_qemu_tokens(base_cmd)
     extra_groups = _parse_qemu_tokens(extra_tokens)
     override_flags = {flag for flag, _ in extra_groups if flag.startswith("-")}
@@ -3948,7 +3959,9 @@ class NodeRuntimeService:
             # kernel objects when arg parsing rejects the launch.
             for tap in provisioned_taps:
                 host_net.try_link_del(tap)
-            raise NodeRuntimeError(f"Invalid qemu_options: {exc}") from exc
+            raise NodeRuntimeError(
+                f"Invalid qemu_options (template {node.get('template') or 'unknown'}): {exc}"
+            ) from exc
 
         try:
             with stdout_log.open("ab") as stdout_handle, stderr_log.open("ab") as stderr_handle:
@@ -4141,7 +4154,9 @@ class NodeRuntimeService:
         try:
             merged_cmd = _merge_qemu_args(cmd, extra_args)
         except ValueError as exc:
-            raise NodeRuntimeError(f"Invalid qemu_options: {exc}") from exc
+            raise NodeRuntimeError(
+                f"Invalid qemu_options (template {node.get('template') or 'unknown'}): {exc}"
+            ) from exc
 
         user_flags: set[str] = set()
         if extra_args:
