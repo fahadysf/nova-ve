@@ -550,6 +550,12 @@ class ImageLibraryService:
                     entry = cache.get(str(primary))
                     if entry is not None and self._cache_entry_valid(entry, primary.stat()):
                         sha256 = entry["sha256"]
+                if image_type == "qemu":
+                    from app.services.node_runtime_service import has_valid_qemu_media
+
+                    is_available = child.is_dir() and has_valid_qemu_media(child)
+                else:
+                    is_available = bool(files)
                 images.append(
                     {
                         "name": name,
@@ -560,7 +566,7 @@ class ImageLibraryService:
                         "size": size,
                         "mtime": mtime,
                         "sha256": sha256,
-                        "state": "available" if files else "missing",
+                        "state": "available" if is_available else "missing",
                     }
                 )
         return images

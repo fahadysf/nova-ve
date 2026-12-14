@@ -97,7 +97,7 @@ class RemoteAgent:
         return self._request("GET", f"/operations/{operation_id}").json()
 
     def execute(self, request: dict[str, Any]) -> dict[str, Any]:
-        timeout = 900 if request.get("action") in ("start", "iol_snapshot") else 180
+        timeout = 900 if request.get("action") in ("start", "iol_snapshot", "config_backup") else 180
         return self._request("POST", "/operations", json=request, timeout=timeout).json()
 
     def query(self, name: str, lab_id: str, node_id: int, args: dict[str, Any]) -> Any:
@@ -105,22 +105,30 @@ class RemoteAgent:
         return self._request("POST", "/query", json=body).json()["result"]
 
     def open_iol_snapshot(self, lab: dict[str, Any], node_id: int) -> BinaryIO:
+        return self._stream_binary("/snapshot", {"lab": lab, "node_id": node_id})
+
+    def open_config_backup(self, lab: dict[str, Any], node_id: int, name: str) -> BinaryIO:
+        return self._stream_binary(
+            "/config-backup", {"lab": lab, "node_id": node_id, "name": name}
+        )
+
+    def _stream_binary(self, path: str, body: dict[str, Any]) -> BinaryIO:
         # Spooled to disk as it arrives, never held in memory.
         handle = tempfile.TemporaryFile()
         try:
             with httpx.Client(verify=self.context, timeout=httpx.Timeout(600, connect=5),
                               trust_env=False) as client, client.stream(
-                "POST", self.base_url + "/snapshot", json={"lab": lab, "node_id": node_id},
+                "POST", self.base_url + path, json=body,
                 headers={"X-Nova-Host-Id": self.host_id},
                 extensions={"sni_hostname": agent_server_name(self.host_id)},
             ) as response:
                 if response.status_code >= 400:
-                    body = b""
+                    error_body = b""
                     for chunk in response.iter_bytes():
-                        body += chunk
-                        if len(body) > _MAX_ERROR_BYTES:
+                        error_body += chunk
+                        if len(error_body) > _MAX_ERROR_BYTES:
                             break
-                    raise self._refusal(response.status_code, body)
+                    raise self._refusal(response.status_code, error_body)
                 for chunk in response.iter_bytes():
                     handle.write(chunk)
         except (httpx.HTTPError, OSError) as exc:
