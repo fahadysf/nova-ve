@@ -48,12 +48,8 @@ RECIPE = ConfigBackupRecipe(
     ),
 )
 
-#: What the fake ``qemu-img info`` reports for the live overlay.
+#: What the fake QMP query reports for the live overlay's image size.
 _FAKE_DISK_SIZE = 1 << 20
-
-
-def _fake_image_info(disk: Path) -> dict:
-    return {"virtual-size": _FAKE_DISK_SIZE}
 
 VYOS_TEMPLATE = """\
 type: qemu
@@ -208,7 +204,8 @@ class FakeQmpSession:
                 {"node-name": "cd0", "drv": "raw", "file": "/images/cdrom.iso"},
                 # The protocol node beneath the overlay reports the same file.
                 {"node-name": "#block123", "drv": "file", "file": str(self.overlay)},
-                {"node-name": "drive0", "drv": "qcow2", "file": str(self.overlay)},
+                {"node-name": "drive0", "drv": "qcow2", "file": str(self.overlay),
+                 "image": {"virtual-size": _FAKE_DISK_SIZE}},
             ]}
         if command == "blockdev-add":
             # The engine pre-creates the raw target; QEMU only opens it.
@@ -235,18 +232,15 @@ def _fake_extraction(monkeypatch, files: dict[str, bytes]) -> None:
     """Give the real service a real engine with a fake guestfish session."""
     monkeypatch.setattr(
         "app.services.node_runtime_service.ConfigBackupEngine",
-        lambda: ConfigBackupEngine(
-            guestfish_runner=FakeGuestfish(files), image_info=_fake_image_info
-        ),
+        lambda: ConfigBackupEngine(guestfish_runner=FakeGuestfish(files)),
     )
 
 
 def _capture(
-    backup_env, guestfish, recipe=RECIPE, running=False,
-    transport_factory=None, image_info=_fake_image_info,
+    backup_env, guestfish, recipe=RECIPE, running=False, transport_factory=None,
 ):
     engine = ConfigBackupEngine(
-        guestfish_runner=guestfish, qmp_transport=transport_factory, image_info=image_info
+        guestfish_runner=guestfish, qmp_transport=transport_factory
     )
     node = backup_env.lab_data["nodes"]["7"]
     return engine.capture(backup_env.lab_dir, backup_env.work_dir, node, recipe, running)
@@ -650,7 +644,8 @@ def test_running_capture_pre_creates_the_raw_target_at_the_source_size(
         def __call__(self, command, arguments=None):
             if command == "query-named-block-nodes":
                 return {"return": [
-                    {"node-name": "drive0", "drv": "qcow2", "file": str(overlay)}
+                    {"node-name": "drive0", "drv": "qcow2", "file": str(overlay),
+                     "image": {"virtual-size": _FAKE_DISK_SIZE}}
                 ]}
             if command == "blockdev-add":
                 target = Path(arguments["file"]["filename"])
@@ -725,7 +720,8 @@ def test_a_job_that_auto_dismissed_without_an_error_succeeds(backup_env, monkeyp
 
         def __call__(self, command, arguments=None):
             if command == "query-named-block-nodes":
-                return {"return": [{"node-name": "drive0", "drv": "qcow2", "file": str(overlay)}]}
+                return {"return": [{"node-name": "drive0", "drv": "qcow2", "file": str(overlay),
+                                    "image": {"virtual-size": _FAKE_DISK_SIZE}}]}
             if command == "blockdev-add":
                 return {"return": {}}
             if command == "query-jobs":
@@ -751,7 +747,8 @@ def test_an_auto_dismissed_failed_job_is_reported_through_its_event(backup_env, 
 
         def __call__(self, command, arguments=None):
             if command == "query-named-block-nodes":
-                return {"return": [{"node-name": "drive0", "drv": "qcow2", "file": str(overlay)}]}
+                return {"return": [{"node-name": "drive0", "drv": "qcow2", "file": str(overlay),
+                                    "image": {"virtual-size": _FAKE_DISK_SIZE}}]}
             if command == "blockdev-add":
                 return {"return": {}}
             if command == "blockdev-backup":
@@ -829,7 +826,8 @@ def test_a_qmp_command_error_is_a_bad_gateway(backup_env):
             if command == "blockdev-backup":
                 return {"error": {"class": "GenericError", "desc": "Node not found"}}
             if command == "query-named-block-nodes":
-                return {"return": [{"node-name": "drive0", "drv": "qcow2", "file": str(overlay)}]}
+                return {"return": [{"node-name": "drive0", "drv": "qcow2", "file": str(overlay),
+                                    "image": {"virtual-size": _FAKE_DISK_SIZE}}]}
             return {"return": {}}
 
     with pytest.raises(ConfigBackupError) as refused:
@@ -844,53 +842,27 @@ def test_a_qmp_command_error_is_a_bad_gateway(backup_env):
     assert list((backup_env.work_dir / "config-backups").glob(".qmp-target-*")) == []
 
 
-def test_running_capture_refuses_when_the_disk_cannot_be_measured(backup_env):
+def test_running_capture_refuses_when_the_size_is_unknown(backup_env):
+    """The target is sized from the hypervisor's own query; without it the
+    capture refuses instead of guessing (and never runs a conflicting
+    ``qemu-img info`` against a locked live disk)."""
     overlay = backup_env.work_dir / "virtioa.qcow2"
     overlay.write_bytes(b"live overlay")
 
-    for image_info in (
-        lambda disk: {},
-        lambda disk: {"virtual-size": 0},
-        lambda disk: {"virtual-size": "big"},
-    ):
-        with pytest.raises(ConfigBackupError) as refused:
-            _capture(
-                backup_env, FakeGuestfish({"/config/config.boot": CONFIG_BOOT}),
-                running=True, image_info=image_info,
-            )
-        assert refused.value.reason == "image_info_failed"
-        assert refused.value.status == 500
-    assert list((backup_env.work_dir / "config-backups").glob(".qmp-target-*")) == []
+    class NoSize:
+        def __call__(self, command, arguments=None):
+            if command == "query-named-block-nodes":
+                return {"return": [{"node-name": "drive0", "drv": "qcow2", "file": str(overlay)}]}
+            return {"return": {}}
 
-
-def test_qemu_img_info_contract(monkeypatch, tmp_path):
-    """The default size probe shells out to ``qemu-img info --output=json``."""
-    disk = tmp_path / "virtioa.qcow2"
-    disk.write_bytes(b"disk")
-    commands: list[list[str]] = []
-    monkeypatch.setattr(
-        "app.services.node_config_backup.get_settings",
-        lambda: SimpleNamespace(QEMU_IMG_BINARY="/usr/bin/qemu-img"),
-    )
-
-    def fake_run(command, **kwargs):
-        commands.append(list(command))
-        return SimpleNamespace(returncode=0, stdout='{"virtual-size": 12345678}', stderr="")
-
-    monkeypatch.setattr(engine_module.subprocess, "run", fake_run)
-    info = engine_module._qemu_img_info(disk)
-    assert info == {"virtual-size": 12345678}
-    assert commands == [["/usr/bin/qemu-img", "info", "--output=json", str(disk)]]
-
-    monkeypatch.setattr(
-        engine_module.subprocess, "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout="", stderr="boom"),
-    )
     with pytest.raises(ConfigBackupError) as refused:
-        engine_module._qemu_img_info(disk)
-    assert refused.value.reason == "image_info_failed"
-    assert refused.value.status == 500
-    assert "qemu-img" in refused.value.message or "info" in refused.value.message
+        _capture(
+            backup_env, FakeGuestfish({"/config/config.boot": CONFIG_BOOT}), running=True,
+            transport_factory=lambda socket_path: NoSize(),
+        )
+    assert refused.value.reason == "qmp_size_unknown"
+    assert refused.value.status == 502
+    assert list((backup_env.work_dir / "config-backups").glob(".qmp-target-*")) == []
 
 
 # ---------------------------------------------------------------------------
