@@ -1898,30 +1898,38 @@ class NetworkService:
                     })
                     continue
 
-                if network_id in networks_with_links:
-                    try:
-                        # #277: skip the privileged link-up spawn when the
-                        # bridge is already admin-up (the common case on
-                        # every lab open after the first) — unless its
-                        # group_fwd_mask is not the lab mask yet (#444):
-                        # link_up then reconciles it in the helper, so a
-                        # pre-existing bridge picks the mask up on lab open.
-                        # (Sandbox: link_state reports not-exists/not-up, so
-                        # link_up is still called — a no-op there as before.)
-                        exists, _master, admin_up = host_net.link_state(bridge)
-                        if not admin_up or (
-                            exists
-                            and host_net.bridge_group_fwd_mask(bridge) != host_net.GROUP_FWD_MASK
-                        ):
-                            host_net.link_up(bridge)
+                try:
+                    # Reconcile every ensured bridge (#444/#717): cheap
+                    # sysfs reads decide whether the privileged link-up
+                    # spawn is needed at all.
+                    # - #277: a linked bridge that is admin-up with the
+                    #   correct group_fwd_mask needs no spawn (the common
+                    #   case on every lab open after the first).
+                    # - #444/#717: a bridge whose group_fwd_mask is not the
+                    #   lab mask yet gets link_up (the helper applies the
+                    #   mask there) — linked or not, so a pre-existing
+                    #   bridge picks the mask up on lab open even when its
+                    #   network currently has no links.
+                    # - A linked admin-down bridge is raised as before; an
+                    #   unlinked one is otherwise left down.
+                    # (Sandbox: link_state reports not-exists/not-up, so
+                    # mask_wrong is False and linked still calls link_up —
+                    # a no-op there as before.)
+                    exists, _master, admin_up = host_net.link_state(bridge)
+                    mask_wrong = exists and (
+                        host_net.bridge_group_fwd_mask(bridge) != host_net.GROUP_FWD_MASK
+                    )
+                    if mask_wrong or (network_id in networks_with_links and not admin_up):
+                        host_net.link_up(bridge)
+                    if mask_wrong or network_id in networks_with_links:
                         raised.append(bridge)
-                    except host_net.HostNetError as exc:
-                        logger.warning(
-                            "ensure_lab_bridges: link_up(%s) failed (%s); "
-                            "bridge will stay admin-down until next reconcile",
-                            bridge,
-                            exc,
-                        )
+                except host_net.HostNetError as exc:
+                    logger.warning(
+                        "ensure_lab_bridges: link_up(%s) failed (%s); "
+                        "will retry on next reconcile",
+                        bridge,
+                        exc,
+                    )
 
                 existing_runtime = network.setdefault("runtime", {})
                 if existing_runtime.get("bridge_name") != bridge:
