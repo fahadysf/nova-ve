@@ -57,12 +57,14 @@ Choose **Export snapshot** in the node's right-click menu to download the existi
 
 ### Backing up node configuration
 
-Templates that declare a configuration recipe — VyOS does, for `/config/config.boot` — offer **Back up configuration** in the node's right-click menu. The backup downloads the recipe's files from the node's own disk as a TAR archive with a manifest (capture time, method, per-file checksums), so a recovery can be verified. The action needs `libguestfs-tools` installed on the host running the node; no guest agent is required.
+Templates that declare a configuration recipe — VyOS does, for `/config/config.boot` — offer **Back up configuration** in the node's right-click menu. The backup downloads the recipe's files from the node's own disk as a TAR archive with a manifest (capture time, method, per-file checksums), so a recovery can be verified. The action needs `libguestfs-tools` installed on the host running the node — and on Ubuntu, the kernel images made readable for the service user (`sudo chmod 0644 /boot/vmlinuz-*`; kernel upgrades restore the restriction). No guest agent is required. See the [node configuration backup reference](../reference/node-config-backup.md) for the recipe schema, archive format and API.
 
 - **Stopped node:** the files are read from the node's disk (its overlay, or the base image before the first start). The capture is labelled `stopped-clean` in the manifest.
 - **Running node:** the platform first takes a point-in-time copy of the live disk through the hypervisor, then reads that copy. The guest is not paused, so the manifest labels the capture `crash-consistent` — like recovering configuration after a power cut. Save the configuration inside the guest first.
 
 The backup is read-only: the node's disk is never written to, and the platform never issues a command inside the guest. Missing optional recipe files are noted in the manifest; a missing required file fails the backup. Each node keeps its backups under its runtime directory, a new capture never overwrites an earlier one, and **wipe** removes them with it. The archive can contain private device configuration, so store and share it accordingly.
+
+Known limitation: the shipped VyOS rolling images boot as **live systems** — the saved configuration lives in the live overlay on the persistence partition, which the current reader cannot address yet, so captures from those images refuse with a clear reason. Filesystem-relative recipe paths that resolve this are tracked in [#704](https://github.com/fahadysf/nova-ve/issues/704).
 
 ## Deleting a lab
 
