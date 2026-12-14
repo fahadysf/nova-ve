@@ -48,6 +48,7 @@ from app.services.lab_service import (
     _drop_bridge_guard_after_delete,
     _normalize_relative_lab_path,
     allocate_network_id,
+    keep_ids_retired,
     keep_written_revision,
     locked_lab,
     preview_network_id,
@@ -2262,6 +2263,8 @@ class NetworkService:
                             extra={"references": _member_summaries(members)},
                         )
                 removed = dict(network)
+                # #603: record the ids in use, the deleted one included, before it is freed.
+                keep_ids_retired(data)
                 networks.pop(str(network_id), None)
                 data["networks"] = networks
                 data.pop("topology", None)

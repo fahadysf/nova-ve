@@ -1303,6 +1303,36 @@ async def test_delete_network_removes_bridge(
 
 
 @pytest.mark.asyncio
+async def test_legacy_lab_delete_network_keeps_its_id_retired_603(
+    instance_id, settings, helper_mocks, stub_publish, labs_dir
+):
+    """A lab without meta.last_network_id must record the deleted network's
+    id before freeing it, or the next network reuses it."""
+    lab_name = _seed_lab(labs_dir, lab_id="del-legacy-lab")
+    document = json.loads((labs_dir / lab_name).read_text())
+    assert "last_network_id" not in document["meta"]
+    for net_id in (1, 2):
+        document["networks"][str(net_id)] = {
+            "id": net_id,
+            "name": f"lan{net_id}",
+            "type": "linux_bridge",
+            "visibility": True,
+            "implicit": False,
+            "config": {},
+        }
+    (labs_dir / lab_name).write_text(json.dumps(document))
+
+    await NetworkService().delete_network(lab_name, 2)
+
+    saved = json.loads((labs_dir / lab_name).read_text())
+    assert list(saved["networks"]) == ["1"]
+    assert saved["meta"]["last_network_id"] == 2
+
+    created = await NetworkService().create_network(lab_name, {"name": "next"})
+    assert created["id"] == 3, "deleted network id 2 was reused"
+
+
+@pytest.mark.asyncio
 async def test_delete_network_tolerates_already_absent_bridge(
     instance_id, settings, monkeypatch, stub_publish, labs_dir
 ):

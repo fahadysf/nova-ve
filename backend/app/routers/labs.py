@@ -3884,6 +3884,8 @@ async def delete_network(
                 "message": "Network does not exist.",
             }
 
+        # #603: record the ids in use, the deleted ones included, before they are freed.
+        keep_ids_retired(data)
         networks.pop(str(network_id))
         for node in data.get("nodes", {}).values():
             for interface in node.get("interfaces", []):
