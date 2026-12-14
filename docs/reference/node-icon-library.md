@@ -39,7 +39,7 @@ The library pack picks an icon in this order:
 | Icon | Templates |
 | --- | --- |
 | Cisco IOS / IOL / IOS L2 | `vios`, `c7200` (Dynamips), `iol`, `viosl2` |
-| Cisco IOS XE | `csr`, `csr1000v`, `csr1000vng`, `c8000v`, `catalyst8000v`, `csr8000v`, `cat9kv`, `isrv` |
+| Cisco IOS XE | `csr`, `csr1000v`, `csr1000vng`, `c8000v`, `cat9kv`, `isrv` |
 | Cisco IOS XR | `xrv`, `xrv9k` |
 | Cisco NX-OS | `nxosv9k`, `titanium` |
 | Cisco ASA / FTD / FMC / ISE / WLC / SD-WAN | `asav`; `firepower`, `firepower6`, `ftd7`; `fmc7`; `ise`; `c9800cl`, `vwlc`; `vtbond`, `vtedge`, `vtmgmt`, `vtsmart` |

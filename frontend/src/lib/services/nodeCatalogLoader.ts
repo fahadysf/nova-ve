@@ -1,4 +1,4 @@
-import type { NodeCatalog } from '$lib/types';
+import type { NodeCatalog, NodeCatalogTemplate, NodeData } from '$lib/types';
 
 export type NodeCatalogLoaderOptions = {
   load: () => Promise<NodeCatalog>;
@@ -11,6 +11,21 @@ export type NodeCatalogLoader = {
   refresh: () => void;
   close: () => void;
 };
+
+/** The catalog entry a node's saved template names: by key, else by a key the entry lists. */
+export function findNodeTemplate(
+  templates: readonly NodeCatalogTemplate[],
+  node: Pick<NodeData, 'type' | 'template'>
+): NodeCatalogTemplate | undefined {
+  const typeMatches = (template: NodeCatalogTemplate) =>
+    template.type === node.type || (node.type === 'iou' && template.type === 'iol');
+  return (
+    templates.find((template) => typeMatches(template) && template.key === node.template) ??
+    templates.find(
+      (template) => typeMatches(template) && (template.key_aliases ?? []).includes(node.template)
+    )
+  );
+}
 
 export function createNodeCatalogLoader(
   options: NodeCatalogLoaderOptions
