@@ -3,6 +3,7 @@
 Reference-style pages — flat lists, tables, definitions.
 
 - [Full-lab build API](lab-build-api.md)
+- [Node configuration backup](node-config-backup.md)
 - [Console snippets](snippets/index.md) — YAML schema, examples, execution, and HTTP API
 - [CLI — `import-eveng-templates`](cli-import-eveng.md)
 - [Filesystem layout](filesystem.md)
