@@ -203,9 +203,15 @@ class FakeQmpSession:
             return {"return": [
                 {"node-name": "cd0", "drv": "raw", "file": "/images/cdrom.iso"},
                 # The protocol node beneath the overlay reports the same file.
-                {"node-name": "#block123", "drv": "file", "file": str(self.overlay)},
+                {"node-name": "#block217", "drv": "file", "file": str(self.overlay),
+                 "image": {"virtual-size": 197120}},
                 {"node-name": "drive0", "drv": "qcow2", "file": str(self.overlay),
                  "image": {"virtual-size": _FAKE_DISK_SIZE}},
+                # The BACKING image node: qcow2, same basename, different
+                # directory — exact-path matching must skip it.
+                {"node-name": "#block373", "drv": "qcow2",
+                 "file": "/images/qemu/vyos-clean/virtioa.qcow2",
+                 "image": {"virtual-size": 8589934592}},
             ]}
         if command == "blockdev-add":
             # The engine pre-creates the raw target; QEMU only opens it.
@@ -624,6 +630,8 @@ def test_running_capture_uses_the_qmp_point_in_time_copy(backup_env, monkeypatch
     # The size rides on the raw node (its "assumed size" option): the file
     # driver has no such member and QEMU refuses unknown options.
     assert add["size"] == _FAKE_DISK_SIZE
+    # QEMU rejects block node names over 31 characters.
+    assert len(add["node-name"]) <= 31 and len(backup["job-id"]) <= 31
     assert backup["device"] == "drive0"
     assert backup["sync"] == "full"
     assert backup["job-id"] == add["node-name"]
