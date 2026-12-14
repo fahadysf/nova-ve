@@ -45,7 +45,7 @@ See [Setting up](setup.md) for each setting and its default.
 ## Quick start for lab users
 
 1. Open a lab you can access and select **Assistant**.
-2. Check the provider and model shown in the panel, then start in **Observe**.
+2. Check the provider shown in the panel (administrators also see its endpoint and model), then start in **Observe**.
 3. Ask a question about the topology or a node. Open a step under **Activity** to see what the assistant looked up.
 4. If console access is enabled, open a node console and choose **Ask the assistant about this output**, then send the draft with the console attachment.
 5. If you need a change and have Review access, choose **Review**, ask for the change and inspect the card before approving.
