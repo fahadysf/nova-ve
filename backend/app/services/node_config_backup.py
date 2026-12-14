@@ -524,9 +524,10 @@ class QmpBlockBackup:
                 },
             )
             self._await_job(job_id)
-            # Concluded: dismiss the job, then release the target node so
-            # the file stands alone and readable.
-            self._call("job-dismiss", {"id": job_id})
+            # Concluded: release the job (QEMU's default auto-dismiss may
+            # already have removed it) and then the target node, so the file
+            # stands alone and readable.
+            self._best_effort("job-dismiss", {"id": job_id})
             self._call("blockdev-del", {"node-name": target_node})
             return target
         except BaseException:
