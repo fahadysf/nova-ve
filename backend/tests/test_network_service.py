@@ -2386,6 +2386,111 @@ async def test_patch_network_refuses_config_mutation_on_bridge_cloud(
 
 
 @pytest.mark.asyncio
+async def test_patch_network_allows_bridge_cloud_rename_and_placement(
+    instance_id, settings, helper_mocks, stub_publish, labs_dir
+):
+    """#668: a bridge_cloud rename (and canvas placement) lands, while
+    type and ``config.host_bridge`` stay exactly as created."""
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        "patch-bc-rename",
+        networks={
+            "1": {
+                "id": 1,
+                "name": "bc",
+                "type": "bridge_cloud",
+                "left": 1,
+                "top": 2,
+                "icon": "old.svg",
+                "config": {"host_bridge": "br-eth0"},
+                "runtime": {"bridge_name": "br-eth0", "driver": "bridge_cloud"},
+            }
+        },
+        links=[],
+    )
+
+    # Rename alone, as the canvas sends it (name only).
+    payload, event_type = await NetworkService().patch_network(
+        lab_name, 1, {"name": "uplink"}
+    )
+    assert event_type == "network_updated"
+    assert payload["name"] == "uplink"
+    assert payload["type"] == "bridge_cloud"
+    assert payload["config"] == {"host_bridge": "br-eth0"}
+
+    # Placement fields ride the same rename-only allowlist.
+    payload, _ = await NetworkService().patch_network(
+        lab_name,
+        1,
+        {
+            "name": "fy-lab-net",
+            "left": 10,
+            "top": 20,
+            "icon": "01-Cloud-Default.svg",
+            "visibility": False,
+        },
+    )
+    assert payload["name"] == "fy-lab-net"
+    assert payload["left"] == 10
+    assert payload["top"] == 20
+    assert payload["icon"] == "01-Cloud-Default.svg"
+    assert payload["visibility"] is False
+
+    # An identical type echo is a no-op, not a type change.
+    payload, _ = await NetworkService().patch_network(
+        lab_name, 1, {"name": "uplink-2", "type": "bridge_cloud"}
+    )
+    assert payload["name"] == "uplink-2"
+
+    saved = json.loads((labs_dir / lab_name).read_text())
+    record = saved["networks"]["1"]
+    assert record["type"] == "bridge_cloud"
+    assert record["config"] == {"host_bridge": "br-eth0"}
+    assert record["runtime"] == {"bridge_name": "br-eth0", "driver": "bridge_cloud"}
+
+
+@pytest.mark.asyncio
+async def test_patch_network_refuses_bridge_cloud_config_and_type_change_with_rename(
+    instance_id, settings, helper_mocks, stub_publish, labs_dir
+):
+    """#668: smuggling a config/type change alongside a rename is refused
+    atomically — the rename does not land either, and ``host_bridge``,
+    type and runtime stay untouched."""
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        "patch-bc-rename-refused",
+        networks={
+            "1": {
+                "id": 1,
+                "name": "bc",
+                "type": "bridge_cloud",
+                "config": {"host_bridge": "br-eth0"},
+                "runtime": {"bridge_name": "br-eth0", "driver": "bridge_cloud"},
+            }
+        },
+        links=[],
+    )
+    before = (labs_dir / lab_name).read_text()
+
+    for patch in (
+        {"name": "uplink", "config": {"host_bridge": "br-eth1"}},
+        {"name": "uplink", "config": {"host_bridge": "br-eth0"}},
+        {"name": "uplink", "type": "linux_bridge"},
+        {"name": "uplink", "type": "nat_cloud", "config": {}},
+    ):
+        with pytest.raises(NetworkServiceError) as ei:
+            await NetworkService().patch_network(lab_name, 1, patch)
+        assert ei.value.code == 422, patch
+        assert (labs_dir / lab_name).read_text() == before
+
+    saved = json.loads((labs_dir / lab_name).read_text())
+    record = saved["networks"]["1"]
+    assert record["name"] == "bc"
+    assert record["type"] == "bridge_cloud"
+    assert record["config"] == {"host_bridge": "br-eth0"}
+
+
+@pytest.mark.asyncio
 async def test_patch_network_refuses_runtime_id_implicit_mutation(
     instance_id, settings, helper_mocks, stub_publish, labs_dir
 ):

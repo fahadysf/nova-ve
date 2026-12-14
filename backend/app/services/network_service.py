@@ -2660,17 +2660,26 @@ class NetworkService:
                         "config.host_bridge is only valid on bridge_cloud "
                         "networks; cannot set it on a non-bridge_cloud record.",
                     )
-            # Bridge-Cloud is create-only — ``config`` (specifically
-            # ``host_bridge``) MUST NOT be re-targeted after create.
-            # Re-pointing a bridge_cloud network at a different host
-            # bridge requires delete + recreate so the runtime metadata,
-            # bridge ownership, and any attached links stay consistent.
-            if current_type == BRIDGE_CLOUD_TYPE and "config" in patch:
-                raise NetworkServiceError(
-                    422,
-                    "Cannot mutate config on a bridge_cloud network; "
-                    "delete and recreate to retarget the host bridge.",
-                )
+            # Bridge-Cloud is create-only for config/type — ``host_bridge``
+            # MUST NOT be re-targeted after create.  Re-pointing a
+            # bridge_cloud network at a different host bridge requires
+            # delete + recreate so the runtime metadata, bridge
+            # ownership, and any attached links stay consistent.  #668:
+            # renaming (and canvas placement) cannot retarget the host
+            # bridge, so allow exactly those fields — an identical
+            # ``type`` echo is a no-op, not a change — and refuse any
+            # ``config`` (even empty) or other field outright.
+            if current_type == BRIDGE_CLOUD_TYPE:
+                allowed = {"name", "left", "top", "icon", "visibility"}
+                keys = set(patch)
+                if new_type is not None and new_type == current_type:
+                    keys.discard("type")
+                if "config" in patch or not keys <= allowed:
+                    raise NetworkServiceError(
+                        422,
+                        "Cannot mutate config on a bridge_cloud network; "
+                        "delete and recreate to retarget the host bridge.",
+                    )
             # #319: same for joined networks, whose settings live in another lab.
             violation = patch_violation(network, patch)
             if violation:

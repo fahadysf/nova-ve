@@ -3709,15 +3709,24 @@ async def update_network(
                         "networks; cannot set it on a non-bridge_cloud record."
                     ),
                 }
-        if current_type == "bridge_cloud" and "config" in patch:
-            return {
-                "code": 422,
-                "status": "fail",
-                "message": (
-                    "Cannot mutate config on a bridge_cloud network; "
-                    "delete and recreate to retarget the host bridge."
-                ),
-            }
+        # #668: same narrow allowlist as NetworkService.patch_network —
+        # rename/placement fields only (an identical ``type`` echo is a
+        # no-op); any ``config`` (even empty) stays refused so
+        # ``host_bridge`` cannot be re-targeted after create.
+        if current_type == "bridge_cloud":
+            allowed = {"name", "left", "top", "icon", "visibility"}
+            keys = set(patch)
+            if new_type is not None and new_type == current_type:
+                keys.discard("type")
+            if "config" in patch or not keys <= allowed:
+                return {
+                    "code": 422,
+                    "status": "fail",
+                    "message": (
+                        "Cannot mutate config on a bridge_cloud network; "
+                        "delete and recreate to retarget the host bridge."
+                    ),
+                }
 
         violation = patch_violation(network, patch)
         if violation:
