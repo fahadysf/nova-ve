@@ -68,7 +68,8 @@ export type AssistantAutonomyStatus = {
 export type AssistantStatus = {
   enabled: boolean;
   configured: boolean;
-  provider: { url: string; model: string } | null;
+  /** Endpoint and model for administrators (#625); a generic label for everyone else. */
+  provider: { url: string; model: string } | { label: string } | null;
   usage: AssistantUsage | null;
   active_requests: number;
   limits: AssistantLimits;

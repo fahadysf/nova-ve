@@ -812,12 +812,17 @@ def _local_specs() -> list[model.ToolSpec]:
             ),
             model.ToolSpec(
                 "draft_snippet",
-                "Check a console snippet definition (YAML) and show it as a draft. Saves and runs nothing. "
-                "Pass the node_id used by probe_console_prompt to check the draft's prompt against that observation.",
+                # The skeleton (#661) is the minimum a valid draft needs, in place of the
+                # error-by-error discovery it took before; kept short enough that the
+                # tool definitions stay within their size bound.
+                "Check a snippet draft (YAML); saves/runs nothing. "
+                "Skeleton (console: primary|second; errors: 1-32 regexes; step key command, not commands/send/expect): "
+                "version: 1, id: show-if, name: Show interfaces, console: primary, prompt: '^R1#', "
+                "errors: ['^%'], steps: [{command: show interfaces}]. Pass probe node_id to check prompt.",
                 {
                     "type": "object",
                     "properties": {
-                        "yaml": {"type": "string", "description": "One snippet definition as YAML."},
+                        "yaml": {"type": "string"},
                         "node_id": {"type": "integer", "minimum": 1},
                     },
                     "required": ["yaml"],
@@ -1753,8 +1758,14 @@ class AgentLoop:
         try:
             definition = snippet_definitions.parse_snippet_definition(text, source="draft")
         except snippet_definitions.SnippetDefinitionError as exc:
-            call.body = {"valid": False, "errors": [model.clip(str(exc), 400)], "definition": None,
-                         "note": "Fix the problem and call draft_snippet again. Nothing was saved."}
+            # The required keys ride with the first error (#661), so one refusal teaches
+            # the whole skeleton instead of rule by rule.
+            call.body = {"valid": False, "errors": [model.clip(model.sanitize_surrogates(str(exc)), 400)],
+                         "required": ["version", "id", "name", "console", "prompt", "errors", "steps"],
+                         "definition": None,
+                         "note": "Fix the problem and call draft_snippet again. Required keys: version, id, name, "
+                                 "console, prompt, errors, steps. console is primary or second; errors needs 1-32 "
+                                 "entries; each step uses command. Nothing was saved."}
             return
         call.step["draft"] = {"yaml": text, "id": definition.id, "name": definition.name}
         call.body = {"valid": True, "errors": [], "definition": definition.canonical(),
@@ -2058,14 +2069,20 @@ class AgentLoop:
             try:
                 parsed = json.loads(raw.arguments) if raw.arguments and raw.arguments.strip() else {}
                 if isinstance(parsed, dict):
-                    args = parsed
+                    # The arguments as the step, the tools and the transcript keep them (#594): a lone
+                    # surrogate becomes U+FFFD before anything stores or shows it.
+                    args = model.sanitize_surrogates(parsed)
                 else:
                     parse_error = "Tool arguments must be a JSON object."
             except ValueError:
                 parse_error = "Tool arguments were not valid JSON."
-            call = _Call(index=index, id=raw.id, name=raw.name, args=args, step=self._new_step(raw.name, args))
-            if raw.name not in self.allowed:
-                out[index] = self._refuse(call, f'The tool "{raw.name}" is not available in {self.mode} mode.', "not_in_mode")
+            name = model.sanitize_surrogates(raw.name)
+            call = _Call(
+                index=index, id=model.sanitize_surrogates(raw.id), name=name, args=args,
+                step=self._new_step(name, args),
+            )
+            if name not in self.allowed:
+                out[index] = self._refuse(call, f'The tool "{name}" is not available in {self.mode} mode.', "not_in_mode")
             elif self.tool_calls >= self.max_tool_calls:
                 self.budget_hit = True
                 out[index] = self._refuse(
@@ -2077,7 +2094,7 @@ class AgentLoop:
                 out[index] = self._complete_call(call)
             else:
                 self.tool_calls += 1
-                if raw.name in CONSOLE_TOOLS | CHECK_TOOLS:
+                if name in CONSOLE_TOOLS | CHECK_TOOLS:
                     self._disclose_console()
                 self._emit_step(call.step)
                 pending.append(call)
@@ -2169,8 +2186,15 @@ class AgentLoop:
                 # An empty answer with no tool calls: ask for the final answer instead of failing the turn.
                 return await self._final_answer(messages)
             entry: dict[str, Any] = {
-                "role": "assistant", "content": completion.text,
-                "tool_calls": [{"id": call.id, "name": call.name, "arguments": call.arguments} for call in completion.tool_calls],
+                "role": "assistant",
+                "content": model.sanitize_surrogates(completion.text),
+                "tool_calls": [
+                    {
+                        "id": model.sanitize_surrogates(call.id), "name": model.sanitize_surrogates(call.name),
+                        "arguments": model.sanitize_surrogates(call.arguments),
+                    }
+                    for call in completion.tool_calls
+                ],
             }
             if completion.assistant_blocks:
                 # Signed reasoning blocks go back exactly as received.
@@ -2288,7 +2312,8 @@ class AgentLoop:
         from app.services.lab_assistant import ROLE_ASSISTANT, Message, _now
 
         svc, turn, conversation = self.service, self.turn, self.conversation
-        text = (reply or "").strip()
+        # The reply as it is stored on the message and the turn (#594): no lone surrogates.
+        text = model.sanitize_surrogates((reply or "").strip())
         if len(text) > MAX_REPLY_CHARS:
             text = text[:MAX_REPLY_CHARS].rstrip() + REPLY_TRUNCATED_NOTE
         if not text:
