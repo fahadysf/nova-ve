@@ -447,6 +447,144 @@ describe('TopologyCanvas lab controls', () => {
     }
   });
 
+  it('asks before wiping a node from the context menu and sends nothing on cancel (#522)', async () => {
+    const node = makeNode(1, 'edge-a', 2, capabilities);
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: {
+        type: 'nodecontextmenu',
+        detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') },
+      },
+    }));
+    await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Wipe' }));
+
+    expect(screen.getByTestId('node-wipe-confirm-dialog')).toBeTruthy();
+    expect(screen.getByText('Wipe node "edge-a"?')).toBeTruthy();
+    expect(
+      screen.getByText('Its disks and saved configuration will be discarded. This cannot be undone.')
+    ).toBeTruthy();
+    expect(apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/wipe`)).toHaveLength(0);
+
+    await fireEvent.keyDown(screen.getByTestId('node-wipe-confirm-dialog'), { key: 'Escape' });
+
+    expect(screen.queryByTestId('node-wipe-confirm-dialog')).toBeNull();
+    expect(apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/wipe`)).toHaveLength(0);
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: {
+        type: 'nodecontextmenu',
+        detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') },
+      },
+    }));
+    await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Wipe' }));
+    await fireEvent.click(screen.getByTestId('node-wipe-confirm-cancel'));
+
+    expect(screen.queryByTestId('node-wipe-confirm-dialog')).toBeNull();
+    expect(apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/wipe`)).toHaveLength(0);
+    expect(get(labState).nodes['1']).toMatchObject({ status: 2 });
+  });
+
+  it('sends exactly one wipe request after confirmation and closes the dialog (#522)', async () => {
+    const node = makeNode(1, 'edge-a', 2, capabilities);
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    apiMock.mockResolvedValueOnce({ code: 200, status: 'success', message: '', data: {} });
+    apiMock.mockResolvedValueOnce({
+      code: 200,
+      status: 'success',
+      message: '',
+      data: { '1': { ...node, status: 0 } },
+    });
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: {
+        type: 'nodecontextmenu',
+        detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') },
+      },
+    }));
+    await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Wipe' }));
+    expect(apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/wipe`)).toHaveLength(0);
+
+    await fireEvent.click(screen.getByTestId('node-wipe-confirm-confirm'));
+
+    await waitFor(() => expect(screen.queryByTestId('node-wipe-confirm-dialog')).toBeNull());
+    expect(apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/wipe`)).toHaveLength(1);
+    expect(get(labState).nodes['1']).toMatchObject({ status: 0 });
+  });
+
+  it('sends only one wipe request on a double confirm while busy (#522)', async () => {
+    const node = makeNode(1, 'edge-a', 2, capabilities);
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    let finishWipe!: () => void;
+    const wipePending = new Promise<void>((resolve) => {
+      finishWipe = resolve;
+    });
+    apiMock.mockImplementationOnce(async () => {
+      await wipePending;
+      return { code: 200, status: 'success', message: '', data: {} };
+    });
+    apiMock.mockResolvedValueOnce({
+      code: 200,
+      status: 'success',
+      message: '',
+      data: { '1': { ...node, status: 0 } },
+    });
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: {
+        type: 'nodecontextmenu',
+        detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') },
+      },
+    }));
+    await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Wipe' }));
+    const confirm = screen.getByTestId('node-wipe-confirm-confirm');
+    await fireEvent.click(confirm);
+    await fireEvent.click(confirm);
+    expect(apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/wipe`)).toHaveLength(1);
+
+    finishWipe();
+    await waitFor(() => expect(screen.queryByTestId('node-wipe-confirm-dialog')).toBeNull());
+    expect(apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/wipe`)).toHaveLength(1);
+    expect(get(labState).nodes['1']).toMatchObject({ status: 0 });
+  });
+
+  it('keeps the wipe dialog open when the wipe never settles, so it can be cancelled (#522)', async () => {
+    const node = makeNode(1, 'edge-a', 2, capabilities);
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    vi.useFakeTimers();
+    try {
+      apiMock.mockResolvedValueOnce({ code: 200, status: 'success', message: '', data: {} });
+      for (let poll = 0; poll < 5; poll += 1) {
+        apiMock.mockResolvedValueOnce({ code: 200, status: 'success', message: '', data: { '1': node } });
+      }
+
+      await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+        detail: {
+          type: 'nodecontextmenu',
+          detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') },
+        },
+      }));
+      await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Wipe' }));
+      await fireEvent.click(screen.getByTestId('node-wipe-confirm-confirm'));
+      await vi.advanceTimersByTimeAsync(4000);
+
+      expect(apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/wipe`)).toHaveLength(1);
+      expect(screen.getByTestId('node-wipe-confirm-dialog')).toBeTruthy();
+
+      await fireEvent.click(screen.getByTestId('node-wipe-confirm-cancel'));
+      expect(screen.queryByTestId('node-wipe-confirm-dialog')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('reports an accepted lifecycle request that never reaches its requested state', async () => {
     const node = makeNode(1, 'edge-a', 0, capabilities);
     renderCanvas({ '1': node });

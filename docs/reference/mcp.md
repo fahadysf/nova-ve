@@ -10,7 +10,7 @@ CLI clients generally send no `Origin` header. Browser clients must send an allo
 
 ## Create a personal access token
 
-Open **Account → Profile → MCP tab**. Under **Personal access tokens**, choose a name, expiry and scopes. To limit the token to a folder or lab, supply a path such as `/training` or `/training/routing.json`. The account's current folder and role permissions still apply. Builds and edits made with personal tokens use catalog-supplied launch settings. Launcher overrides and host placement require a signed-in session. Copy the token when it is created. Later the profile shows its public prefix, expiry and last use.
+Open **Account → Profile → MCP tab**. Under **Personal access tokens**, choose a name, expiry and scopes. To limit the token to a folder or lab, supply a path such as `/training` or `/training/routing.json`. The account's current folder and role permissions still apply. Nodes built with personal tokens start with catalog-supplied launch settings. A token with `labs:write` can then change supported QEMU launch options on a stopped node. Raw launcher extras and host placement require a signed-in session. Copy the token when it is created. Later the profile shows its public prefix, expiry and last use.
 
 | Scope | MCP capabilities |
 | --- | --- |
@@ -164,7 +164,7 @@ The REST equivalent is `POST /api/labs/{lab}/edits?mode=validate|apply` with an 
 
 ### Change node settings
 
-The batch's `settings` list changes existing nodes under the rules of the node edit dialog. Each entry names a `node_id` and any of `image`, `cpu`, `ram` (MB), `ethernet`, `console`, `second_console` (`null` clears it), `icon` and `delay`, plus `interfaces`: a list of `{index, planned_mac, port_position}` entries, where `null` clears a value. A node's name stays in `rename`. Unknown fields and a node listed twice are refused with reason `invalid_edit`. A value equal to the stored one is no change: it is ignored and not checked, so repeating a node's current icon never refuses the rest. A batch whose settings change nothing and that asks for nothing else is refused with `invalid_edit` ("nothing to change"); `update_node` and `update_interface` refuse such a request the same way. An icon that is not in the catalog is refused with a few valid icon names in the message. Each entry and each interface entry counts toward the 200 operations.
+The batch's `settings` list changes existing nodes under the rules of the node edit dialog. Each entry names a `node_id` and any of `image`, `cpu`, `ram` (MB), `ethernet`, `console`, `second_console` (`null` clears it), `icon`, `delay` and `launch_options`. It also accepts `interfaces`, a list of `{index, planned_mac, port_position}` entries where `null` clears a value. A node's name stays in `rename`. Unknown fields and a node listed twice are refused with reason `invalid_edit`. A value equal to the stored one is no change: it is ignored and not checked, so repeating a node's current icon never refuses the rest. A batch whose settings change nothing and that asks for nothing else is refused with `invalid_edit` ("nothing to change"); `update_node` and `update_interface` refuse such a request the same way. An icon that is not in the catalog is refused with a few valid icon names in the message. Each entry and each interface entry counts toward the 200 operations.
 
 - A stopped node accepts every field. A running node accepts `cpu`, `ram` and `delay`; they apply at its next start and the diff lists them under `restart_required`. `image`, `ethernet`, `console` and `second_console` are refused with reason `node_running` until the node is stopped.
 - `ethernet` cannot go below the highest connected interface: the batch is refused with reason `interface_linked`. Interfaces are added or removed in the same write, and each entry's `interfaces` indexes are checked against the node's interfaces after that change.
@@ -173,11 +173,40 @@ The batch's `settings` list changes existing nodes under the rules of the node e
 
 The diff gains three lists beside the existing keys: `changed` (`node_id`, `node`, `field`, `before`, `after`), `interfaces_changed` (the same with `index`) and `restart_required` (`node_id`, `node`, `fields`). Only real changes are listed. The audit entry records counts, never values.
 
-`update_node` takes `lab`, `node_id` and `changes` (`name`, `image`, `cpu`, `ram`, `ethernet`, `console`, `second_console`, `icon`, `delay`; give only the fields to change). `update_interface` takes `lab`, `node_id`, `interface_index` and `changes` (`planned_mac`, `port_position`). `remove_node` takes `lab` and `node_id`, and lists every link of the node in the same batch. All three accept `expected_revision`, `expected_lab_id` and `idempotency_key`, and return the edit result with its diff. Removing a node needs a signed-in session: a token receives `session_required`.
+`update_node` takes `lab`, `node_id` and `changes` (`name`, `image`, `cpu`, `ram`, `ethernet`, `console`, `second_console`, `icon`, `delay`, `launch_options`). Give only the fields to change. `update_interface` takes `lab`, `node_id`, `interface_index` and `changes` (`planned_mac`, `port_position`). `remove_node` takes `lab` and `node_id`, and lists every link of the node in the same batch. All three accept `expected_revision`, `expected_lab_id` and `idempotency_key`, and return the edit result with its diff. Removing a node needs a signed-in session: a token receives `session_required`.
 
 `DELETE /api/labs/{lab}/nodes/{node_id}` accepts an optional `If-Match` header carrying the lab's revision. A different revision answers `412` with reason `stale_revision` and the current revision, and nothing is removed. The header is checked before the node is stopped and again under the lab lock. A change that lands between those two checks is still refused, but only after the node's host files were removed.
 
 Call `plan_auto_layout` for a preview arranged by connectivity, with optional direction and spacing. Use the returned batch to validate and apply the proposed positions. Use `list_lab_annotations` to read saved plain-text notes. An edit batch can add, move, update or remove a note through its `annotations` field.
+
+#### Override QEMU launch options
+
+Build or add the node from the catalog first. While the node is stopped, call `update_node` with `changes.launch_options`. The token needs `labs:write` and access to edit the lab. The REST equivalent is `settings[].launch_options` on `POST /api/labs/{lab}/edits?mode=validate|apply`. Get the lab's current ID and revision before submitting a REST batch.
+
+| Option | Accepted values |
+| --- | --- |
+| `architecture` | `x86_64`, `aarch64`, `i386` |
+| `qemu_nic` | `virtio-net-pci`, `e1000`, `e1000e`, `rtl8139`, `vmxnet3`, `pcnet` |
+| `boot_order` | `cd` for disk first, `dc` for CD-ROM first, `""` for the runtime default |
+| `nested_virt` | Boolean `true` or `false` |
+
+Choose an architecture supported by the image and its compute host. When no QEMU version is pinned, nova-ve looks for the requested non-`x86_64` emulator and falls back to the host's configured QEMU binary if that emulator is missing. `nested_virt` takes effect only when the node runs with KVM acceleration and the host supports nested virtualization.
+
+For example, pass these arguments to `update_node` to change the boot order of node `1`.
+
+```json
+{
+  "lab": "/training/routing.json",
+  "node_id": 1,
+  "changes": {"launch_options": {"boot_order": "dc"}}
+}
+```
+
+Include at least one key in `launch_options` and omit any options you want to keep. Set an individual option to `null` to restore its catalog default, or remove it if the template has no supported default. Changes take effect at the next start. Read `get_node` to confirm the saved `launch_options`. The object contains supported stored values and may be empty. The edit diff names each changed option, for example `launch_options.boot_order`.
+
+Changing or resetting an option returns `409 launch_option_conflict` if the node's **Extra QEMU args** would override it. The conflicting flags are `-boot` for `boot_order`, `-cpu` for `nested_virt` and `-device` for `qemu_nic`. Malformed Extra QEMU args also prevent launch option changes. Edit those arguments in a signed-in session before retrying. Tokens receive the conflict reason without the saved argument values.
+
+Raw extras, including emulator arguments and host paths, can affect the host that runs the node and require a signed-in session. See [Edit raw launch settings with a signed-in session](lab-build-api.md#edit-raw-launch-settings-with-a-signed-in-session).
 
 ## Operate a lab
 

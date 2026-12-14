@@ -21,3 +21,9 @@ interface_naming:
   format: "eth{n}"
 # Console profile (#561): how the server drives the console.
 console_profile: vyos
+# Persisted configuration backup (#428): files captured by the node config
+# backup action, read from the node's disk while stopped or running.
+config_backup:
+  notes: "VyOS persistent configuration"
+  files:
+    - path: /config/config.boot
