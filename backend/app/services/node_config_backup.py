@@ -229,7 +229,9 @@ class GuestfishProcessRunner:
             marker = "-" if spec.optional else ""
             script.append(f"{marker}download {guest_path} {host_path}")
         script.append("exit")
-        command = [binary, "--ro", "--format", image_format, "-a", str(disk), "-i"]
+        # The equals form is required: guestfish (observed on 1.58.1) parses
+        # the space-separated ``--format qcow2`` as a command.
+        command = [binary, "--ro", f"--format={image_format}", "-a", str(disk), "-i"]
         try:
             result = subprocess.run(
                 command,
