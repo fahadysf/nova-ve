@@ -378,6 +378,25 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
     expect(JSON.parse(screen.getByTestId('submit-payload').textContent ?? 'null').payload).not.toHaveProperty('extras');
   });
 
+  it('edits a node saved under a key that resolves to another template', async () => {
+    const base = makeTemplate();
+    const c8000v: NodeCatalogTemplate = {
+      ...base,
+      key: 'c8000v',
+      name: 'Cisco Catalyst 8000V',
+      defaults: { ...base.defaults, template: 'c8000v' },
+      images: [{ image: 'csr8000v-universalk9.17.09.01a' }],
+      key_aliases: ['catalyst8000v', 'csr8000v'],
+    };
+    const veos: NodeCatalogTemplate = { ...base, key: 'veos', name: 'Arista vEOS' };
+    const node = makeNode({ template: 'csr8000v', image: 'csr8000v-universalk9.17.09.01a' });
+    render(NodeConfigModal, { props: { open: true, mode: 'edit', catalog: makeCatalog(veos, c8000v), node } });
+
+    await tick();
+
+    expect(screen.getByLabelText('Image')).toHaveTextContent('csr8000v-universalk9.17.09.01a');
+  });
+
   it('shows hot-plug supported for IOL when the catalog marks hotplug true', async () => {
     const catalog = makeCatalog(makeIolTemplate({ hotplug: true, max_nics: 8, machine: null }));
     vi.mocked(apiGetData).mockResolvedValueOnce({
