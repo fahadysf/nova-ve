@@ -1951,6 +1951,90 @@ def test_ensure_lab_bridges_raises_admin_down_bridge_even_with_mask(
     assert link_up_calls == [bridge]
 
 
+@pytest.mark.parametrize("mask", [0, None])
+def test_ensure_lab_bridges_reconciles_mask_on_unlinked_bridge(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir, mask
+):
+    """#717: a network with no links still gets its bridge's
+    group_fwd_mask reconciled on lab open — link_up is spawned when the
+    existing bridge's mask is wrong/unreadable, even though an unlinked
+    bridge is otherwise left alone."""
+    lab_id = "ensure-lab-up-1e"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, True))
+    monkeypatch.setattr(host_net, "bridge_group_fwd_mask", lambda n: mask)
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["created"] == [bridge]
+    assert summary["raised"] == [bridge]
+    assert link_up_calls == [bridge]
+
+
+def test_ensure_lab_bridges_skips_link_up_for_unlinked_bridge_with_correct_mask(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir
+):
+    """#717+#277: an unlinked bridge that exists with the correct mask
+    needs no spawn at all."""
+    lab_id = "ensure-lab-up-1f"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, True))
+    monkeypatch.setattr(
+        host_net, "bridge_group_fwd_mask", lambda n: host_net.GROUP_FWD_MASK
+    )
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["created"] == [bridge]
+    assert summary["raised"] == []
+    assert link_up_calls == []
+
+
+def test_ensure_lab_bridges_unlinked_missing_bridge_skips_mask_check(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir
+):
+    """#717: when the bridge does not exist (the sandbox shape), the mask
+    check is skipped entirely — no read, no spawn for an unlinked network."""
+    lab_id = "ensure-lab-up-1g"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (False, None, False))
+    monkeypatch.setattr(
+        host_net,
+        "bridge_group_fwd_mask",
+        lambda n: pytest.fail("mask must not be read for a missing bridge"),
+    )
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["created"] == [bridge]
+    assert summary["raised"] == []
+    assert link_up_calls == []
+
+
 def test_ensure_lab_bridges_leaves_unused_bridge_down(
     instance_id, settings, helper_mocks, monkeypatch, labs_dir
 ):
