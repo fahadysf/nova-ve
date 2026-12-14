@@ -203,9 +203,15 @@ class FakeQmpSession:
             return {"return": [
                 {"node-name": "cd0", "drv": "raw", "file": "/images/cdrom.iso"},
                 # The protocol node beneath the overlay reports the same file.
-                {"node-name": "#block123", "drv": "file", "file": str(self.overlay)},
+                {"node-name": "#block217", "drv": "file", "file": str(self.overlay),
+                 "image": {"virtual-size": 197120}},
                 {"node-name": "drive0", "drv": "qcow2", "file": str(self.overlay),
                  "image": {"virtual-size": _FAKE_DISK_SIZE}},
+                # The BACKING image node: qcow2, same basename, different
+                # directory — exact-path matching must skip it.
+                {"node-name": "#block373", "drv": "qcow2",
+                 "file": "/images/qemu/vyos-clean/virtioa.qcow2",
+                 "image": {"virtual-size": 8589934592}},
             ]}
         if command == "blockdev-add":
             # The engine pre-creates the raw target; QEMU only opens it.

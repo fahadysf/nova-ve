@@ -387,7 +387,7 @@ class QmpBlockBackup:
                 return str(data.get("error") or "the live disk backup job failed")
         return None
 
-    def _find_source(self, overlay_basename: str) -> tuple[str, int]:
+    def _find_source(self, overlay: Path) -> tuple[str, int]:
         response = self._call("query-named-block-nodes")
         nodes = response.get("return")
         if not isinstance(nodes, list):
@@ -395,26 +395,27 @@ class QmpBlockBackup:
                 "qmp_error", "The live disk backup could not discover the node's disks.",
                 status=502,
             )
-        # The overlay is launched as a qcow2 drive, so the node with the
-        # overlay's path and the qcow2 format driver is the virtual disk.
-        # The protocol node underneath reports the same filename; copying
-        # that one would duplicate the file, not the disk. The same query
-        # carries the image's virtual size, which sizes the backup target:
-        # reading it over QMP avoids a ``qemu-img info`` that would fight
-        # the hypervisor's exclusive image lock on a running node.
+        # The overlay is launched as a qcow2 drive, but the query walks the
+        # whole graph: the backing IMAGE node is qcow2 too and its file ends
+        # with the same basename, so a suffix match would see two candidates.
+        # Match the node whose file IS the node's overlay (exact path). The
+        # same query carries the image's virtual size, which sizes the backup
+        # target: reading it over QMP avoids a ``qemu-img info`` that would
+        # fight the hypervisor's exclusive image lock on a running node.
+        expected = overlay.resolve()
         matches: list[tuple[str, Any]] = []
         for entry in nodes:
             if not isinstance(entry, dict) or not entry.get("node-name"):
                 continue
             if str(entry.get("drv") or "") != "qcow2":
                 continue
-            if not str(entry.get("file") or "").endswith("/" + overlay_basename):
+            if Path(str(entry.get("file") or "")).resolve() != expected:
                 continue
             matches.append((str(entry["node-name"]), (entry.get("image") or {}).get("virtual-size")))
         if len(matches) != 1:
             raise ConfigBackupError(
                 "qmp_disk_not_found",
-                f"The node's active disk ({overlay_basename}) could not be identified "
+                f"The node's active disk ({overlay.name}) could not be identified "
                 "uniquely among the running disks.",
                 status=502,
             )
@@ -463,7 +464,7 @@ class QmpBlockBackup:
             delay = min(delay * 2, _QMP_POLL_MAX_S)
 
     def capture_disk(
-        self, socket_path: str | Path, overlay_basename: str, target_dir: Path,
+        self, socket_path: str | Path, overlay: Path, target_dir: Path,
     ) -> Path:
         """Copy the live overlay into a detached raw target; return its path.
 
@@ -473,7 +474,7 @@ class QmpBlockBackup:
         caller owns the returned file. On any failure the target file is
         deleted and the QMP job/node are released best-effort.
         """
-        source_node, size_bytes = self._find_source(overlay_basename)
+        source_node, size_bytes = self._find_source(overlay)
         target_dir.mkdir(parents=True, exist_ok=True)
         stamp = _utc_now().strftime("%Y%m%dT%H%M%S") + f"-{uuid.uuid4().hex[:8]}"
         target = target_dir / f".qmp-target-{stamp}.raw.tmp"
@@ -587,7 +588,7 @@ class ConfigBackupEngine:
                     raise ConfigBackupError("no_disk", "The running node has no disk to back up.")
                 transport = self._qmp_transport_factory(str(work_dir / "qmp.sock"))
                 qmp_target = QmpBlockBackup(transport).capture_disk(
-                    str(work_dir / "qmp.sock"), overlay.name, backups_dir,
+                    str(work_dir / "qmp.sock"), overlay, backups_dir,
                 )
                 disk, image_format, source_disk = qmp_target, "raw", overlay.name
             else:
