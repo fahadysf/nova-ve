@@ -631,12 +631,61 @@ async def test_patch_qemu_machine_agrees_with_versioned_runtime_args(client, lib
 
     valid = await client.patch(endpoint, json={
         "capabilities": {"machine": "q35", "hotplug": True},
-        "extras": {"qemu_options": "-machine pc-q35-8.2,accel=kvm -cpu host"},
+        # #698 — a saved -machine must not repeat accel=: the runtime already
+        # passes -machine …,accel=<kvm|tcg>. (The seeded builtin above still
+        # carries accel=kvm and loads fine; only new saves are refused.)
+        "extras": {"qemu_options": "-machine pc-q35-8.2 -cpu host"},
     })
     assert valid.json()["code"] == 200
     template = TemplateService().get_template("qemu", "veos")
     assert template.capabilities["machine"] == "q35"
-    assert template.extras["qemu_options"] == "-machine pc-q35-8.2,accel=kvm -cpu host"
+    assert template.extras["qemu_options"] == "-machine pc-q35-8.2 -cpu host"
+
+
+@pytest.mark.asyncio
+async def test_template_save_rejects_qemu_options_qemu_rejects(client, lib_settings):
+    """#698 — a template whose qemu_options QEMU rejects (``-accel=kvm``, or a
+    ``-machine`` accel= repeat) gets a clear, template-naming error when
+    saved, instead of failing only when a node from it is started."""
+    endpoint = "/api/library/templates"
+
+    bad = await client.post(endpoint, json={
+        "type": "qemu", "key": "badaccel", "name": "Bad accel",
+        "extras": {"qemu_options": "-accel=kvm -cpu host"},
+    })
+    assert bad.json()["code"] == 422
+    assert "badaccel" in bad.json()["message"]
+    assert "-accel=kvm" in bad.json()["message"]
+    assert not (lib_settings.USER_TEMPLATES_DIR / "qemu" / "badaccel.yml").exists()
+
+    pinned = await client.post(endpoint, json={
+        "type": "qemu", "key": "pinnedaccel", "name": "Pinned accel",
+        "extras": {"qemu_options": "-machine type=pc,accel=kvm -cpu host"},
+    })
+    assert pinned.json()["code"] == 422
+    assert "accel=" in pinned.json()["message"]
+    assert not (lib_settings.USER_TEMPLATES_DIR / "qemu" / "pinnedaccel.yml").exists()
+
+    ok = await client.post(endpoint, json={
+        "type": "qemu", "key": "goodpanorama", "name": "Good panorama",
+        "extras": {"qemu_options": "-rtc base=utc -cpu host"},
+    })
+    assert ok.json()["code"] == 200
+
+    # Editing qemu_options to pin accel= is refused the same way, and the
+    # saved template is left untouched.
+    path = lib_settings.USER_TEMPLATES_DIR / "qemu" / "goodpanorama.yml"
+    before = path.read_bytes()
+    bad_patch = await client.patch(
+        "/api/library/templates/qemu/goodpanorama",
+        # type=q35 agrees with the template's default capabilities.machine, so
+        # the machine-agreement check passes and the accel= repeat is what
+        # gets refused.
+        json={"extras": {"qemu_options": "-machine type=q35,accel=kvm -cpu host"}},
+    )
+    assert bad_patch.json()["code"] == 422
+    assert "accel=" in bad_patch.json()["message"]
+    assert path.read_bytes() == before
 
 
 @pytest.mark.asyncio

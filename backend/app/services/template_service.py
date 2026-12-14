@@ -7,6 +7,7 @@ from pathlib import Path
 import logging
 import os
 import re
+import shlex
 import shutil
 from stat import S_ISREG
 import subprocess
@@ -284,6 +285,12 @@ def validate_paired_template(data: dict[str, Any]) -> str | None:
                 child.get("capabilities"), child_kind, source=child_source
             )
             _validate_console_profile(child.get("console_profile"), source=child_source)
+            if child_kind == "qemu":
+                # #698 — same hard-invalid check as standalone templates.
+                child_extras = (
+                    child.get("extras") if isinstance(child.get("extras"), dict) else {}
+                )
+                _validate_qemu_options(child_extras.get("qemu_options"), child_source)
         except TemplateError as exc:
             return f"child {child_id!r} {exc}"
 
@@ -396,6 +403,107 @@ def _validate_capabilities(payload: Any, template_type: str, source: str) -> dic
         )
 
     return result
+
+
+# QEMU options that take their value as the following argv token. QEMU
+# matches these flags exactly, so the joined spelling (``-accel=kvm``) is
+# rejected at launch with "invalid option" (#698, verified on QEMU 10.2.1).
+# This is a conservative denylist of well-known separate-argument options —
+# deliberately not a wholesale allowlist — so extend it only when a joined
+# form is known to be invalid.
+_QEMU_SEPARATE_ARG_OPTIONS = {
+    "accel",
+    "machine",
+    "M",
+    "cpu",
+    "rtc",
+    "boot",
+    "display",
+    "vga",
+    "m",
+    "smp",
+    "device",
+    "drive",
+    "nic",
+    "netdev",
+    "name",
+    "serial",
+    "monitor",
+    "chardev",
+    "global",
+    "smbios",
+    "usbdevice",
+}
+
+
+def qemu_options_problem(
+    options: Any, *, reject_machine_accel: bool = False
+) -> str | None:
+    """Return why QEMU would reject (or mis-handle) a ``qemu_options`` string,
+    or ``None`` when it looks launchable. (#698)
+
+    Two known-invalid classes are checked:
+
+    1. Value options joined with ``=`` (``-accel=kvm``) where QEMU requires
+       a separate argument (``-accel kvm``). QEMU itself rejects these, so
+       they are refused at template load/save and at node start.
+    2. With ``reject_machine_accel``, a ``-machine``/``-M`` argument that
+       repeats ``accel=``. The runtime already passes
+       ``-machine type=<machine>,accel=<kvm|tcg>`` (``_qemu_accel`` picks
+       kvm only when /dev/kvm exists), and the flag-level merge in
+       ``_merge_qemu_args`` replaces that with the template's ``-machine``
+       wholesale — a pinned ``accel=kvm`` therefore overrides the tcg
+       fallback on hosts without KVM. Shipped templates still carry
+       ``-machine …,accel=kvm`` and load with this check off; it is enforced
+       when a user saves a template (create/upload, or an edit that changes
+       ``qemu_options``) so existing templates stay editable.
+    """
+    if options is None or options == "":
+        return None
+    if not isinstance(options, str):
+        return f"qemu_options must be a string of QEMU arguments (got {options!r})."
+    try:
+        tokens = shlex.split(options)
+    except ValueError as exc:
+        return f"qemu_options cannot be tokenized ({exc}); check the quoting."
+    for index, token in enumerate(tokens):
+        if not token.startswith("-"):
+            continue
+        if "=" in token:
+            name, _, value = token.lstrip("-").partition("=")
+            if name in _QEMU_SEPARATE_ARG_OPTIONS:
+                return (
+                    f"option {token!r} is invalid: QEMU option -{name} takes its "
+                    f"value as a separate argument (use '-{name} {value}')."
+                )
+        if (
+            reject_machine_accel
+            and token in ("-machine", "-M")
+            and index + 1 < len(tokens)
+            and not tokens[index + 1].startswith("-")
+        ):
+            argument = tokens[index + 1]
+            if any(
+                part == "accel" or part.startswith("accel=")
+                for part in argument.split(",")
+            ):
+                return (
+                    f"option {token} {argument!r} repeats accel=: the runtime "
+                    "already passes -machine type=<machine>,accel=<kvm|tcg>, and "
+                    "a template accel= overrides that fallback. Drop "
+                    "'accel=…' from -machine."
+                )
+    return None
+
+
+def _validate_qemu_options(
+    options: Any, source: str, *, reject_machine_accel: bool = False
+) -> None:
+    """Raise :class:`TemplateError` naming ``source`` and the offending
+    option when :func:`qemu_options_problem` finds a problem (#698)."""
+    problem = qemu_options_problem(options, reject_machine_accel=reject_machine_accel)
+    if problem is not None:
+        raise TemplateError(f"qemu_options on {source}: {problem}")
 
 
 # ``ICON_TYPE_TO_FILENAME`` and ``ICON_MEDIA_TYPES`` are imported from
@@ -2149,6 +2257,13 @@ class TemplateService:
             schema_key = schema_field["key"]
             if schema_key in payload and schema_key not in yaml_extras:
                 yaml_extras[schema_key] = payload[schema_key]
+        if template_type == "qemu":
+            # #698 — refuse option spellings QEMU itself rejects (joined
+            # ``-accel=kvm`` and friends) at load, so the error names this
+            # template instead of surfacing as a bare QEMU launch failure.
+            # The ``-machine accel=`` repeat check stays save-only (see
+            # qemu_options_problem): shipped templates still carry it.
+            _validate_qemu_options(yaml_extras.get("qemu_options"), source)
         interface_naming = payload.get("interface_naming")
         if interface_naming is not None:
             interface_naming = _validate_interface_naming(interface_naming, source=source)
@@ -2432,6 +2547,10 @@ class TemplateService:
                         if isinstance(child.get("extras"), dict)
                         else {}
                     )
+                    if child_kind == "qemu":
+                        # #698 — skip (and log, via the except below) a child
+                        # whose qemu_options QEMU itself would reject.
+                        _validate_qemu_options(yaml_extras.get("qemu_options"), source)
                     synthetic.append(
                         TemplateDefinition(
                             key=synthetic_key,
