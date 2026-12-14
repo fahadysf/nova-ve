@@ -484,8 +484,11 @@ class QmpBlockBackup:
                 "The temporary backup target already exists.",
                 status=500,
             )
-        target_node = f"config-backup-{stamp}"
-        job_id = f"config-backup-{stamp}"
+        # QEMU rejects block node names over 31 characters, so the internal
+        # node/job names stay short; only the host-side file name carries the
+        # full stamp.
+        target_node = f"cfgbk-{uuid.uuid4().hex[:12]}"
+        job_id = target_node
         try:
             # QEMU's file driver opens but never creates the file: make the
             # target host-side, sparse and exactly the source's virtual size,
