@@ -60,6 +60,12 @@ from app.services.lab_paths import (
 )
 from app.config import get_settings
 from app.services import host_net, qemu_versions, runtime_pids
+from app.services.node_config_backup import (
+    ConfigBackupEngine,
+    ConfigBackupError,
+    list_config_backup_archives,
+    open_config_backup_archive,
+)
 from app.services.console_recording import RECORDINGS_FOLDER
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.mac_address import is_unicast_mac
@@ -1804,6 +1810,110 @@ class NodeRuntimeService:
                 raise NodeRuntimeError(
                     "No valid IOL snapshot is available. Capture a snapshot while the node is stopped."
                 ) from exc
+
+    # -- node configuration backups (#428) ------------------------------
+
+    def _config_backup_recipe(self, node: dict[str, Any]) -> "ConfigBackupRecipe | None":
+        """The recipe the node's CURRENT template declares, or ``None``.
+
+        Resolved server-side at capture time; never snapshotted into the
+        node's own data, so a recipe fix applies to the next backup.
+        """
+        from app.services.template_service import TemplateError, TemplateService
+
+        template_key = str(node.get("template") or "").strip()
+        if not template_key:
+            return None
+        try:
+            return TemplateService().config_backup_recipe("qemu", template_key)
+        except TemplateError as exc:
+            raise NodeRuntimeError(str(exc)) from exc
+
+    def capture_config_backup(self, lab_data: dict[str, Any], node_id: int) -> dict[str, Any]:
+        """Back up the node's declared persisted configuration (#428).
+
+        Running nodes are captured through a QMP point-in-time copy
+        (crash-consistent); stopped nodes are read with a read-only guestfish
+        session on their effective disk. Returns the archive's manifest.
+        """
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                result = self._cluster().run_operation("config_backup", lab_data, entry)
+            keys = (
+                "version", "lab", "node_id", "node_name", "template", "image", "method",
+                "consistency", "source_disk", "captured_at", "recipe", "files", "notes",
+                "name", "digest",
+            )
+            return {
+                key: result[key] for key in keys if isinstance(result, dict) and key in result
+            }
+        with self._node_lifecycle_lock(lab_id, node_id):
+            node = self._node_data(lab_data, node_id)
+            if str(node.get("type") or "") != "qemu":
+                raise ConfigBackupError(
+                    "config_backup_unsupported",
+                    "Configuration backups are not supported for this node type: "
+                    "its configuration does not live on a disk the platform can read.",
+                    status=422,
+                )
+            recipe = self._config_backup_recipe(node)
+            if recipe is None:
+                raise ConfigBackupError(
+                    "config_backup_unsupported",
+                    f"Template {node.get('template') or '<none>'} declares no "
+                    "config_backup recipe, so the node's persisted configuration "
+                    "cannot be backed up.",
+                    status=422,
+                )
+            runtime = self._runtime_record(
+                lab_id, node_id, include_stopped=True, require_valid=True
+            )
+            if runtime and runtime.get("lab_cleanup_pending"):
+                raise NodeRuntimeError("Retry the pending lab deletion before capturing this node.")
+            running = self._runtime_record(lab_id, node_id) is not None
+            work_dir = self._work_dir(lab_id, node_id)
+            return ConfigBackupEngine().capture(
+                self.settings.TMP_DIR / lab_id, work_dir, node, recipe, running
+            )
+
+    def list_config_backups(
+        self, lab_data: dict[str, Any], node_id: int
+    ) -> list[dict[str, Any]]:
+        """The node's published configuration backups, newest first."""
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().query("config_backups", entry, lab=lab_data)
+        node = self._node_data(lab_data, node_id)
+        if str(node.get("type") or "") != "qemu":
+            raise ConfigBackupError(
+                "config_backup_unsupported",
+                "Configuration backups are not supported for this node type: "
+                "its configuration does not live on a disk the platform can read.",
+                status=422,
+            )
+        return list_config_backup_archives(self._work_dir(lab_id, node_id))
+
+    def open_config_backup(self, lab_data: dict[str, Any], node_id: int, name: str) -> BinaryIO:
+        """Open one published backup for streaming; the caller owns the handle."""
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().open_config_backup(lab_data, entry, name)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            node = self._node_data(lab_data, node_id)
+            if str(node.get("type") or "") != "qemu":
+                raise ConfigBackupError(
+                    "config_backup_unsupported",
+                    "Configuration backups are not supported for this node type: "
+                    "its configuration does not live on a disk the platform can read.",
+                    status=422,
+                )
+            return open_config_backup_archive(self._work_dir(lab_id, node_id), name)
 
     def _ensure_iol_capture_stopped(
         self, pid: int | None, expected_create_time: float | None

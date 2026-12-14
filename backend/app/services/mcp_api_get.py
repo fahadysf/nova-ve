@@ -56,6 +56,8 @@ DENIED_ROUTE_SUFFIXES: tuple[str, ...] = (
     "/files/{capture}",  # snippet-run capture file, plain-text download
     "/files/{capture}/content",  # the same capture, bulk text
     "/iol-snapshot",  # IOL snapshot, binary tar
+    "/config-backups",  # node config backup listing: the assistant has no config-backup tooling (#428)
+    "/config-backups/{backup_name}",  # node config backup, binary tar with secret-bearing config
     "/icons/{filename}",  # node icon, binary image
     "/console",  # console endpoint for a client to connect to: a launcher
     "/telnet",  # telnet:// launcher file; records a console opening

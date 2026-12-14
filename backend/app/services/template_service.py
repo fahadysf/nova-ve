@@ -6,6 +6,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 import logging
 import os
+import re
 import shutil
 from stat import S_ISREG
 import subprocess
@@ -28,6 +29,11 @@ from app.services.icon_assets import (
 )
 from app.schemas.node import validate_second_console_mode_for_type
 from app.services.console_profiles import ConsoleProfileError, PROFILE_ID_RE, get_profile
+from app.services.node_config_backup import (
+    MAX_RECIPE_FILES,
+    ConfigBackupFileSpec,
+    ConfigBackupRecipe,
+)
 
 
 _logger = logging.getLogger("nova-ve.template_service")
@@ -1119,6 +1125,92 @@ def _validate_console_profile(payload: Any, source: str) -> str | None:
     return payload
 
 
+#: A recipe guest path: simple absolute Unix path — it travels verbatim on
+#: the guestfish command stream and becomes an archive member name.
+_RECIPE_PATH_RE = re.compile(r"/[A-Za-z0-9][A-Za-z0-9/._-]*")
+
+
+def _validate_config_backup(payload: Any, source: str) -> ConfigBackupRecipe | None:
+    """Normalize + validate a template's optional ``config_backup`` recipe (#428).
+
+    ``None`` (or an empty value) leaves the template without a recipe — the
+    node's configuration cannot be backed up, and the capture refuses with a
+    clear reason instead of guessing. A declared recipe must name 1..16
+    absolute, unambiguous guest paths; unknown keys are refused so a recipe
+    never silently drops a field. Raises :class:`TemplateError` on invalid
+    input (failures surface at template-load time, like ``capabilities``).
+    """
+
+    if payload is None or payload == "":
+        return None
+    if not isinstance(payload, dict):
+        raise TemplateError(
+            f"config_backup on {source} must be an object with optional fields "
+            f"notes (str) and files (a non-empty list)."
+        )
+    unknown = set(payload) - {"notes", "files"}
+    if unknown:
+        raise TemplateError(
+            f"config_backup on {source} has unknown field(s): {', '.join(sorted(unknown))}."
+        )
+    notes = payload.get("notes")
+    if notes is not None and (not isinstance(notes, str) or not notes.strip()):
+        raise TemplateError(
+            f"config_backup.notes on {source} must be a non-empty string when present."
+        )
+    entries = payload.get("files")
+    if not isinstance(entries, list) or not entries:
+        raise TemplateError(
+            f"config_backup.files on {source} must be a non-empty list of file entries."
+        )
+    if len(entries) > MAX_RECIPE_FILES:
+        raise TemplateError(
+            f"config_backup.files on {source} may declare at most {MAX_RECIPE_FILES} files."
+        )
+    files: list[ConfigBackupFileSpec] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise TemplateError(
+                f"config_backup.files on {source} entries must be objects with a path."
+            )
+        unknown_entry = set(entry) - {"path", "optional"}
+        if unknown_entry:
+            raise TemplateError(
+                f"config_backup.files on {source} has unknown field(s): "
+                f"{', '.join(sorted(unknown_entry))}."
+            )
+        path = entry.get("path")
+        if not isinstance(path, str) or not path.startswith("/") or len(path) < 2:
+            raise TemplateError(
+                f"config_backup.files on {source} must use absolute guest paths (got {path!r})."
+            )
+        if ".." in path.split("/"):
+            raise TemplateError(
+                f"config_backup.files on {source} must not use '..' segments (got {path!r})."
+            )
+        # The path travels verbatim on the guestfish command stream and becomes
+        # an archive member name, so it must stay whitespace- and shell-free.
+        if not _RECIPE_PATH_RE.fullmatch(path):
+            raise TemplateError(
+                f"config_backup.files on {source} must use a simple absolute guest "
+                f"path (letters, digits, '/', '.', '_', '-'; got {path!r})."
+            )
+        if path in seen:
+            raise TemplateError(
+                f"config_backup.files on {source} declares {path!r} more than once."
+            )
+        seen.add(path)
+        optional = entry.get("optional", False)
+        if not isinstance(optional, bool):
+            raise TemplateError(
+                f"config_backup.files on {source} entry {path!r} has an optional "
+                f"field that is not a boolean."
+            )
+        files.append(ConfigBackupFileSpec(path=path, optional=optional))
+    return ConfigBackupRecipe(notes=notes, files=tuple(files))
+
+
 _INTERFACE_NAMING_FORMAT_PLACEHOLDERS = ("{n}", "{slot}", "{port}", "{bay}", "{unit}")
 DEFAULT_PORTS_PER_BAY = 4
 MAX_PORTS_PER_BAY = 64
@@ -1314,6 +1406,10 @@ class TemplateDefinition:
     # #561 — console profile id (backend/console_profiles) that says how the
     # server drives this template's consoles. Resolved server-side only.
     console_profile: str | None = None
+    # #428 — the declared config backup recipe (what persisted files the
+    # node's disks hold). Resolved server-side at capture time, never
+    # snapshotted into node data; absent on templates without one.
+    config_backup: ConfigBackupRecipe | None = None
 
     @property
     def custom_icon(self) -> str | None:
@@ -1814,6 +1910,15 @@ class TemplateService:
         template = self.get_template(template_type, template_key)
         return dict(template.interface_naming or {})
 
+    def config_backup_recipe(self, template_type: str, template_key: str) -> ConfigBackupRecipe | None:
+        """Return the template's validated ``config_backup`` recipe, or ``None``.
+
+        Read at capture time from the current template (#428); a template
+        without a declared recipe yields ``None`` and the capture refuses
+        rather than guessing at the guest's paths.
+        """
+        return self.get_template(template_type, template_key).config_backup
+
     @staticmethod
     def _compose_extras(
         template_type: str, schema: list[dict[str, Any]], yaml_overrides: dict[str, Any]
@@ -2064,6 +2169,7 @@ class TemplateService:
             inherited_image_aliases=inherited,
             user_template_path=path if user else None,
             console_profile=_validate_console_profile(payload.get("console_profile"), source=source),
+            config_backup=_validate_config_backup(payload.get("config_backup"), source=source),
         )
 
     def _load_standalone_templates(
@@ -2082,6 +2188,10 @@ class TemplateService:
         # platform's console, which the override does not change.
         builtin_profiles: dict[tuple[str, str], str | None] = {}
         builtin_naming: dict[tuple[str, str], dict[str, Any] | None] = {}
+        # #428 — a user override that says nothing about the recipe keeps the
+        # builtin's: the recipe describes where the image stores its config,
+        # which the override does not change.
+        builtin_recipes: dict[tuple[str, str], ConfigBackupRecipe | None] = {}
 
         parsed_by_path = dict(parsed_templates) if parsed_templates is not None else {}
         templates: list[TemplateDefinition] = []
@@ -2127,6 +2237,7 @@ class TemplateService:
                 builtin_aliases[type_key] = template.image_aliases
                 builtin_profiles[type_key] = template.console_profile
                 builtin_naming[type_key] = template.interface_naming
+                builtin_recipes[type_key] = template.config_backup
             else:
                 if "console_profile" not in payload and builtin_profiles.get(type_key):
                     template.console_profile = builtin_profiles[type_key]
@@ -2134,6 +2245,8 @@ class TemplateService:
                 # ``ports_per_bay`` included; an explicit value, even null, wins.
                 if "interface_naming" not in payload and builtin_naming.get(type_key):
                     template.interface_naming = builtin_naming[type_key]
+                if "config_backup" not in payload and builtin_recipes.get(type_key):
+                    template.config_backup = builtin_recipes[type_key]
             templates.append(template)
         templates.sort(key=lambda t: (t.type, t.name.casefold(), t.key.casefold()))
         return templates
