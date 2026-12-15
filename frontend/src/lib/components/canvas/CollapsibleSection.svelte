@@ -20,16 +20,37 @@
   /** The section holds an error or warning the user has to see. */
   export let attention = false;
   export let testId = '';
+
+  let element: HTMLDetailsElement;
+
+  /**
+   * #725 — a click sets `open` here instead of leaving the toggle to the
+   * browser. `toggle` is delivered as a queued task, and until it arrives the
+   * element is ahead of `open`; a flush in that window, say an auto-open of
+   * another section, writes the stale `open` back and undoes the click.
+   *
+   * preventDefault carries as much weight: left to the browser, the toggle
+   * would run as the click's default action after the flush has written the
+   * new state, and the two would cancel out, so every click would do nothing.
+   * No jsdom test notices its removal; jsdom runs the default action inside
+   * the dispatch, before the flush.
+   */
+  function toggleOpen(event: MouseEvent) {
+    event.preventDefault();
+    open = !element.open;
+  }
 </script>
 
 <details
   class="group rounded-2xl border border-slate-800 bg-slate-900/40"
+  bind:this={element}
   bind:open
   data-testid={testId || undefined}
 >
   <!-- list-none plus a flex display drops the native marker in Gecko and Blink. -->
   <summary
     class="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-[11px] font-medium uppercase tracking-[0.06em] text-slate-300 transition-colors hover:text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[color:var(--accent-ring)]"
+    on:click={toggleOpen}
   >
     <ChevronRight
       class="h-3.5 w-3.5 shrink-0 text-slate-500 transition-transform duration-150 motion-reduce:transition-none group-open:rotate-90"
