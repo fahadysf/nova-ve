@@ -280,8 +280,8 @@ def test_non_owner_removes_every_stale_service_before_joining(helper, kernel, ca
     status = _status(capsys)
 
     assert status["host"] == {
-        "addresses": [], "dhcp": False, "dhcp_mtu": None, "nat": None, "forward": [],
-        "ip_forward": False,
+        "addresses": [], "group_fwd_mask": 0xFFF8, "dhcp": False, "dhcp_mtu": None,
+        "nat": None, "forward": [], "ip_forward": False,
     }
     assert ("inet", "nova_ve_bridge_guard", f"in_{BRIDGE}") not in kernel.chains
     joined = kernel.mutations.index(["ip", "link", "set", DEVICE, "up"])
@@ -615,3 +615,68 @@ def test_query_tolerates_ubuntu_fan_map_text_in_vxlan_json(helper, monkeypatch):
     )
 
     assert helper._link_show("novx5")["linkinfo"]["info_data"] == {"id": 5, "port": 4789}
+
+
+# -- group_fwd_mask (#444) ----------------------------------------------------
+
+
+def test_ensure_sets_group_fwd_mask_on_create_and_status_reports_it(helper, kernel, capsys):  # noqa: F811
+    assert _ensure(helper, "192.0.2.2") == 0
+    status = _status(capsys)
+
+    assert kernel.group_fwd_mask(BRIDGE) == 0xFFF8
+    assert status["group_fwd_mask"] == 0xFFF8
+    assert status["host"]["group_fwd_mask"] == 0xFFF8
+    assert status["state"] == "ready"
+
+
+def test_ensure_adopts_existing_bridge_and_reconciles_its_mask(helper, kernel, capsys):  # noqa: F811
+    kernel.add_bridge(BRIDGE)  # pre-existing standalone bridge, kernel-default mask
+    assert kernel.group_fwd_mask(BRIDGE) == 0
+
+    assert _ensure(helper, "192.0.2.2") == 0
+
+    assert kernel.group_fwd_mask(BRIDGE) == 0xFFF8
+    assert _status(capsys)["state"] == "ready"
+
+
+def test_status_reports_group_fwd_mask_drift_without_mutating(helper, kernel, capsys):  # noqa: F811
+    assert _ensure(helper, "192.0.2.2") == 0
+    capsys.readouterr()
+    kernel.set_group_fwd_mask(BRIDGE, 0)
+    kernel.mutations.clear()
+
+    assert helper.main(_args("overlay-status", "192.0.2.2")) == 0
+    status = _status(capsys)
+
+    assert status["state"] == "degraded"
+    assert status["group_fwd_mask"] == 0
+    assert any("group_fwd_mask is 0" in issue for issue in status["issues"])
+    assert not kernel.mutations
+    assert kernel.group_fwd_mask(BRIDGE) == 0  # status changed nothing
+
+    # A re-ensure reconciles the mask back.
+    assert _ensure(helper, "192.0.2.2") == 0
+    assert kernel.group_fwd_mask(BRIDGE) == 0xFFF8
+    assert _status(capsys)["state"] == "ready"
+
+
+def test_underlay_fault_path_still_sets_group_fwd_mask(helper, kernel, capsys):  # noqa: F811
+    kernel.links["eth0"]["mtu"] = 1400  # underlay cannot carry the tunnel
+
+    assert _ensure(helper, "192.0.2.2") == 0
+
+    assert kernel.group_fwd_mask(BRIDGE) == 0xFFF8
+    assert _status(capsys)["fault"] == "mtu"
+
+
+def test_release_restores_group_fwd_mask_for_standalone_use(helper, kernel, capsys):  # noqa: F811
+    assert _ensure(helper, "192.0.2.2") == 0
+    kernel.set_group_fwd_mask(BRIDGE, 0)
+    assert helper.main(_fence(2, "released")) == 0
+    capsys.readouterr()
+
+    assert helper.main(_remove(2, delete=False)) == 0
+
+    assert _status(capsys)["bridge_restored"] is True
+    assert kernel.group_fwd_mask(BRIDGE) == 0xFFF8

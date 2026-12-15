@@ -302,6 +302,30 @@ def with_data_notes(notes: list[str | None], text: str) -> str:
     return "\n\n".join(present) + "\n\n" + USER_MESSAGE_MARKER + "\n" + text
 
 
+def sanitize_surrogates(value: Any) -> Any:
+    """``value`` with every lone UTF-16 surrogate replaced by U+FFFD (#594), recursively.
+
+    A model can answer with a lone surrogate (``\\ud800`` in its JSON). Python keeps it
+    as a character that no UTF-8 encoder accepts, so a stored step, reply or event
+    carrying it would fail to render at all. The utf-16 round trip leaves valid pairs
+    (one code point in Python) untouched and replaces only the unpaired halves.
+    """
+    if isinstance(value, str):
+        if not any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+            return value
+        return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    if isinstance(value, dict):
+        return {
+            sanitize_surrogates(key) if isinstance(key, str) else key: sanitize_surrogates(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [sanitize_surrogates(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(sanitize_surrogates(item) for item in value)
+    return value
+
+
 def clip(text: Any, limit: int) -> str:
     if not isinstance(text, str):
         return ""
@@ -586,6 +610,8 @@ def parse_reply(text: str) -> tuple[str, dict | None, dict | None, dict | None]:
         raise ProviderError("bad_output", "The model did not answer with a JSON object.") from None
     if not isinstance(payload, dict):
         raise ProviderError("bad_output", "The model did not answer with a JSON object.")
+    # A lone surrogate anywhere in the answer (#594) must not reach a stored reply or plan.
+    payload = sanitize_surrogates(payload)
     reply = payload.get("reply")
     if not isinstance(reply, str):
         reply = ""
@@ -738,7 +764,7 @@ async def _stream_anthropic(
                         elif event_type == "content_block_delta":
                             delta = event.get("delta") or {}
                             if isinstance(delta, dict) and delta.get("type") == "text_delta":
-                                text = delta.get("text")
+                                text = sanitize_surrogates(delta.get("text"))
                                 if isinstance(text, str) and text:
                                     length += len(text)
                                     if length > MAX_OUTPUT_CHARS:
@@ -863,7 +889,7 @@ async def stream_completion(
                             if isinstance(choice.get("finish_reason"), str):
                                 finish_reason = choice["finish_reason"]
                             delta = choice.get("delta") or {}
-                            text = delta.get("content") if isinstance(delta, dict) else None
+                            text = sanitize_surrogates(delta.get("content")) if isinstance(delta, dict) else None
                             if isinstance(text, str) and text:
                                 length += len(text)
                                 if length > MAX_OUTPUT_CHARS:
@@ -1034,7 +1060,7 @@ def _tool_input(arguments: Any) -> dict:
         parsed = json.loads(arguments) if isinstance(arguments, str) and arguments.strip() else {}
     except ValueError:
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return sanitize_surrogates(parsed) if isinstance(parsed, dict) else {}
 
 
 def _anthropic_messages(messages: list[dict]) -> tuple[str, list[dict]]:
@@ -1119,6 +1145,7 @@ class _ToolStream:
         self._progress(size)
 
     def add_text(self, text: Any, block: int | None = None) -> None:
+        text = sanitize_surrogates(text)
         if isinstance(text, str) and text:
             self._grow(len(text))
             self.parts.append(text)
@@ -1161,6 +1188,7 @@ class _ToolStream:
         return entry
 
     def add_arguments(self, entry: dict[str, Any], piece: Any) -> None:
+        piece = sanitize_surrogates(piece)
         if isinstance(piece, str) and piece:
             self._grow(len(piece))
             entry["args"].append(piece)
@@ -1227,12 +1255,17 @@ class _ToolStream:
 
     def result(self) -> ToolCompletion:
         calls = tuple(
-            ToolCall(entry["id"] or entry["fallback"], entry["name"], "".join(entry["args"]).strip() or "{}")
+            ToolCall(
+                sanitize_surrogates(entry["id"] or entry["fallback"]),
+                sanitize_surrogates(entry["name"]),
+                sanitize_surrogates("".join(entry["args"]).strip() or "{}"),
+            )
             for entry in self.calls
             if entry["name"]
         )
         return ToolCompletion(
-            "".join(self.parts), calls, self.prompt_tokens, self.completion_tokens, self.finish_reason,
+            sanitize_surrogates("".join(self.parts)), calls,
+            self.prompt_tokens, self.completion_tokens, self.finish_reason,
             self._assistant_blocks(),
         )
 

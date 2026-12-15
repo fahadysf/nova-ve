@@ -81,3 +81,29 @@ Use `lab.body` for exercise instructions. The five optional JSON collections ret
 `data.refs.nodes` and `data.refs.networks` map authored references to numeric IDs. Each `data.refs.links` entry is a list. A direct node-to-node connection uses two links through an implicit network. Use the IDs returned by **apply** for subsequent edits. Validation returns a null revision and reserves neither the path nor resources. `data.resources` estimates total vCPUs and RAM in MB. The normal quota checks run when nodes start.
 
 `data.provisioning` is `deferred`. Creation saves the design with nodes stopped. To inspect it, use `GET /api/labs/{lab}` for metadata and the `/nodes`, `/networks` and `/links` subroutes for the authored topology. Edit existing labs through the individual node, network, link, metadata and layout operations. See [Adding nodes](../user-guides/adding-nodes.md) and [Connecting nodes](../user-guides/connecting-nodes.md) for the corresponding canvas actions.
+
+## Edit launch settings with a personal access token
+
+After building the lab, use `POST /api/labs/{lab}/edits?mode=validate` with a personal access token that has `labs:write` and can edit the lab. Put the options in `settings[].launch_options` for an existing, stopped QEMU node. Substitute the saved ID and revision from `GET /api/labs/{lab}` and the node ID from the build result.
+
+```json
+{
+  "expected_lab_id": "a41b68ec-1c52-4e28-9443-7c693856a173",
+  "expected_revision": 1,
+  "settings": [{"node_id": 1, "launch_options": {"boot_order": "dc"}}]
+}
+```
+
+Review the proposed diff, then submit the same body with `mode=apply`. Read `data.launch_options` from `GET /api/labs/{lab}/nodes/{node_id}` with the personal token to confirm the saved settings. For the permitted values, how to restore defaults, and the equivalent `update_node` tool, see [Override QEMU launch options](mcp.md#override-qemu-launch-options).
+
+## Edit raw launch settings with a signed-in session
+
+Use the session bearer from `POST /api/auth/login` to call `GET /api/labs/{lab}/nodes/{node_id}`. Read the saved settings from `data.extras`. Stop the node before changing them. Send the edited object as `extras` to `PUT /api/labs/{lab}/nodes/{node_id}`. This example keeps the QEMU NIC model and sets the node to try the CD-ROM before the disk at its next start.
+
+```json
+{"extras": {"qemu_nic": "virtio-net-pci", "boot_order": "dc"}}
+```
+
+For QEMU and other non-Dynamips nodes, `extras` replaces the stored object. Copy the current object before updating it so you keep settings the node already uses. Omit a key from the replacement to remove it, or omit the entire `extras` field to leave it unchanged. Dynamips merges the supplied keys with the current object.
+
+Read `data.extras` in the successful response to confirm the saved values. The direct node API refuses `extras` from a personal access token with HTTP 403 and reason `node_launch_settings_denied`. The [MCP reference](mcp.md#change-node-settings) lists the settings an agent can change with a personal token.

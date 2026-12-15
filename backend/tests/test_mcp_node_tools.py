@@ -19,6 +19,7 @@ from app.schemas.user import UserRead
 from app.services import mcp_tools
 from app.services.mcp_tools import (
     InterfaceChanges,
+    McpNodeChanges,
     NodeChanges,
     ToolError,
     interface_settings_batch,
@@ -217,12 +218,17 @@ def test_the_input_shapes_are_as_documented():
     assert set(NodeChanges.model_json_schema()["properties"]) == {
         "name", "image", "cpu", "ram", "ethernet", "console", "second_console", "icon", "delay",
     }
+    assert set(McpNodeChanges.model_json_schema()["properties"]) == {
+        *NodeChanges.model_json_schema()["properties"], "launch_options",
+    }
     assert set(InterfaceChanges.model_json_schema()["properties"]) == {"planned_mac", "port_position"}
     assert NodeChanges.model_json_schema()["additionalProperties"] is False
 
 
 @pytest.mark.parametrize("changes", [
     {}, {"cpu": None}, {"cpu": 0}, {"ethernet": 257}, {"console": "ssh"}, {"extras": {"a": "b"}}, {"icon": "a/b.png"},
+    {"launch_options": None}, {"launch_options": {}}, {"launch_options": {"qemu_options": "arbitrary"}},
+    {"launch_options": {"qemu_nic": "other"}}, {"launch_options": {"nested_virt": "true"}},
 ])
 async def test_node_changes_are_checked_before_anything_is_sent(client, lab_root, changes):
     write_lab(lab_root)
@@ -302,6 +308,95 @@ async def test_update_node_applies_a_rename_and_settings_as_one_revision(client,
     node = saved(lab_root)["nodes"]["1"]
     assert (node["name"], node["cpu"], node["ram"]) == ("Edge", 3, 1024)
     assert len(trail.audit) == 1 and trail.published == [(LAB, "topology_updated", {"revision": 8})]
+
+
+async def test_update_node_sets_and_resets_launch_options_without_exposing_other_extras(client, lab_root, monkeypatch):
+    as_token(monkeypatch)
+    path = write_lab(lab_root)
+    fixture = saved(lab_root)
+    node = fixture["nodes"]["1"]
+    node["extras"].update({"qemu_nic": "private-prior-value", "qemu_options": "-name private-raw-options"})
+    path.write_text(json.dumps(fixture))
+    target = {"lab": LAB, "node_id": 1}
+
+    result, body = await call("update_node", {
+        **target, "changes": {"launch_options": {"qemu_nic": "virtio-net-pci", "nested_virt": True}},
+    })
+    assert "isError" not in result, body
+    assert body["revision"] == 8
+    assert [(change["field"], change["before"], change["after"]) for change in body["diff"]["changed"]] == [
+        ("launch_options.qemu_nic", None, "virtio-net-pci"), ("launch_options.nested_virt", None, True),
+    ]
+    assert "private-" not in str(result)
+    _, data = await call("get_node", target, "labs:read")
+    assert data["launch_options"] == {"qemu_nic": "virtio-net-pci", "nested_virt": True}
+    assert "extras" not in data
+
+    _, body = await call("update_node", {**target, "changes": {"launch_options": {"qemu_nic": None}}})
+    assert body["revision"] == 9
+    assert [(change["field"], change["after"]) for change in body["diff"]["changed"]] == [
+        ("launch_options.qemu_nic", "e1000"),
+    ]
+    extras = saved(lab_root)["nodes"]["1"]["extras"]
+    assert extras["qemu_nic"] == "e1000" and extras["nested_virt"] is True
+    assert extras["uuid"] == node["extras"]["uuid"] and extras["qemu_options"] == "-name private-raw-options"
+
+
+@pytest.mark.parametrize(("raw", "changes", "expected"), [
+    ("-boot order=dc -name private-suffix", {"boot_order": "cd"}, "boot_order (-boot)"),
+    ("-boot order=dc -name private-suffix", {"boot_order": None}, "boot_order (-boot)"),
+    ("-cpu host,private-suffix", {"nested_virt": False}, "nested_virt (-cpu)"),
+    ("-device test-device,id=private-suffix", {"qemu_nic": "e1000"}, "qemu_nic (-device)"),
+    ('-name "private-suffix', {"architecture": "i386"}, "Fix the node's Extra QEMU args"),
+])
+async def test_launch_option_changes_refuse_shadowed_settings_without_exposing_raw_options(
+    client, lab_root, monkeypatch, raw, changes, expected,
+):
+    as_token(monkeypatch)
+    path = write_lab(lab_root)
+    fixture = saved(lab_root)
+    fixture["nodes"]["1"]["extras"]["qemu_options"] = raw
+    path.write_text(json.dumps(fixture))
+    before = path.read_bytes()
+    result, body = await call("update_node", {
+        "lab": LAB, "node_id": 1, "changes": {"launch_options": changes, "cpu": 2},
+    })
+    assert result["isError"] and (body["code"], body["reason"]) == (409, "launch_option_conflict"), body
+    assert expected in body["message"] and "signed-in session" in body["message"]
+    assert "private-suffix" not in str(result)
+    assert path.read_bytes() == before
+
+
+async def test_echoed_launch_option_does_not_block_unrelated_changes(client, lab_root):
+    path = write_lab(lab_root)
+    fixture = saved(lab_root)
+    extras = fixture["nodes"]["1"]["extras"]
+    extras.update({"boot_order": "cd", "qemu_options": "-boot order=dc"})
+    path.write_text(json.dumps(fixture))
+
+    result, body = await call("update_node", {
+        "lab": LAB, "node_id": 1, "changes": {
+            "launch_options": {"boot_order": "cd", "qemu_nic": "e1000"}, "cpu": 2,
+        },
+    })
+    assert "isError" not in result, body
+    assert [change["field"] for change in body["diff"]["changed"]] == ["launch_options.qemu_nic", "cpu"]
+    assert saved(lab_root)["nodes"]["1"]["extras"] == {**extras, "qemu_nic": "e1000"}
+
+
+async def test_launch_option_changes_need_a_stopped_qemu_node(client, lab_root, monkeypatch):
+    path = write_lab(lab_root)
+    fixture = saved(lab_root)
+    fixture["nodes"]["2"]["type"] = "iol"
+    path.write_text(json.dumps(fixture))
+    before = path.read_bytes()
+    monkeypatch.setattr(labs, "_node_is_running", lambda data, node_id: node_id == 1)
+    for node_id, code, reason in [(1, 409, "node_running"), (2, 422, "invalid_edit")]:
+        result, body = await call("update_node", {
+            "lab": LAB, "node_id": node_id, "changes": {"launch_options": {"boot_order": "dc"}},
+        })
+        assert result["isError"] and (body["code"], body["reason"]) == (code, reason), body
+    assert path.read_bytes() == before
 
 
 async def test_update_node_reports_what_a_running_node_needs_a_restart_for(client, lab_root, monkeypatch):

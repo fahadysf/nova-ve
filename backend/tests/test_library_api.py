@@ -61,8 +61,8 @@ def _seed_veos(settings):
     image_dir = settings.IMAGES_DIR / "qemu" / "veos"
     image_dir.mkdir(parents=True, exist_ok=True)
     content = b"fake-qcow2-bytes"
-    (image_dir / "veos-4.31.qcow2").write_bytes(content)
-    return image_dir / "veos-4.31.qcow2", hashlib.sha256(content).hexdigest()
+    (image_dir / "virtioa.qcow2").write_bytes(content)
+    return image_dir / "virtioa.qcow2", hashlib.sha256(content).hexdigest()
 
 
 def _seed_referencing_lab(settings):
@@ -99,7 +99,7 @@ def _audited(audit_events, event):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("kind", "filename"), [("qemu", "disk.qcow2"), ("iol", "disk.bin"), ("dynamips", "disk.image")])
+@pytest.mark.parametrize(("kind", "filename"), [("qemu", "hda.qcow2"), ("iol", "disk.bin"), ("dynamips", "disk.image")])
 async def test_upload_library_disk_without_template(client, lib_settings, audit_events, kind, filename):
     content = b"fixture disk contents"
     form = {"image_name": "appliance"} if kind == "qemu" else {}
@@ -406,7 +406,7 @@ async def test_verify_checksum_computes_and_caches(client, lib_settings):
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["sha256"] == expected
-    assert data["file"] == "veos-4.31.qcow2"
+    assert data["file"] == "virtioa.qcow2"
 
     # The cached value now flows through the inventory without recompute.
     images_response = await client.get("/api/library/images")
@@ -631,12 +631,61 @@ async def test_patch_qemu_machine_agrees_with_versioned_runtime_args(client, lib
 
     valid = await client.patch(endpoint, json={
         "capabilities": {"machine": "q35", "hotplug": True},
-        "extras": {"qemu_options": "-machine pc-q35-8.2,accel=kvm -cpu host"},
+        # #698 — a saved -machine must not repeat accel=: the runtime already
+        # passes -machine …,accel=<kvm|tcg>. (The seeded builtin above still
+        # carries accel=kvm and loads fine; only new saves are refused.)
+        "extras": {"qemu_options": "-machine pc-q35-8.2 -cpu host"},
     })
     assert valid.json()["code"] == 200
     template = TemplateService().get_template("qemu", "veos")
     assert template.capabilities["machine"] == "q35"
-    assert template.extras["qemu_options"] == "-machine pc-q35-8.2,accel=kvm -cpu host"
+    assert template.extras["qemu_options"] == "-machine pc-q35-8.2 -cpu host"
+
+
+@pytest.mark.asyncio
+async def test_template_save_rejects_qemu_options_qemu_rejects(client, lib_settings):
+    """#698 — a template whose qemu_options QEMU rejects (``-accel=kvm``, or a
+    ``-machine`` accel= repeat) gets a clear, template-naming error when
+    saved, instead of failing only when a node from it is started."""
+    endpoint = "/api/library/templates"
+
+    bad = await client.post(endpoint, json={
+        "type": "qemu", "key": "badaccel", "name": "Bad accel",
+        "extras": {"qemu_options": "-accel=kvm -cpu host"},
+    })
+    assert bad.json()["code"] == 422
+    assert "badaccel" in bad.json()["message"]
+    assert "-accel=kvm" in bad.json()["message"]
+    assert not (lib_settings.USER_TEMPLATES_DIR / "qemu" / "badaccel.yml").exists()
+
+    pinned = await client.post(endpoint, json={
+        "type": "qemu", "key": "pinnedaccel", "name": "Pinned accel",
+        "extras": {"qemu_options": "-machine type=pc,accel=kvm -cpu host"},
+    })
+    assert pinned.json()["code"] == 422
+    assert "accel=" in pinned.json()["message"]
+    assert not (lib_settings.USER_TEMPLATES_DIR / "qemu" / "pinnedaccel.yml").exists()
+
+    ok = await client.post(endpoint, json={
+        "type": "qemu", "key": "goodpanorama", "name": "Good panorama",
+        "extras": {"qemu_options": "-rtc base=utc -cpu host"},
+    })
+    assert ok.json()["code"] == 200
+
+    # Editing qemu_options to pin accel= is refused the same way, and the
+    # saved template is left untouched.
+    path = lib_settings.USER_TEMPLATES_DIR / "qemu" / "goodpanorama.yml"
+    before = path.read_bytes()
+    bad_patch = await client.patch(
+        "/api/library/templates/qemu/goodpanorama",
+        # type=q35 agrees with the template's default capabilities.machine, so
+        # the machine-agreement check passes and the accel= repeat is what
+        # gets refused.
+        json={"extras": {"qemu_options": "-machine type=q35,accel=kvm -cpu host"}},
+    )
+    assert bad_patch.json()["code"] == 422
+    assert "accel=" in bad_patch.json()["message"]
+    assert path.read_bytes() == before
 
 
 @pytest.mark.asyncio
@@ -645,7 +694,7 @@ async def test_patch_image_wildcard_filters_picker_and_library_until_cleared(cli
     for name in ("EDGE-1", "other-edge-1"):
         image = lib_settings.IMAGES_DIR / "qemu" / name
         image.mkdir()
-        (image / "disk.qcow2").touch()
+        (image / "virtioa.qcow2").touch()
     endpoint = "/api/library/templates/qemu/veos"
 
     for aliases, expected in [(["edge-*"], {"EDGE-1", "veos"}), ([], {"veos"})]:
@@ -860,3 +909,39 @@ async def test_remove_override_reveals_builtin_and_blocks_deleting_shipped_templ
     assert veos["source"] == "builtin"
     assert veos["name"] == "vEOS"
     assert _audited(audit_events, "template.delete")[0].detail["reverted_override"] is True
+
+
+def test_symlinked_and_plain_named_qemu_media_keep_an_image_available(tmp_path, monkeypatch):
+    from app.services.image_library_service import ImageLibraryService
+    from app.services.template_service import TemplateService
+
+    images_dir = tmp_path / "images"
+    real_dir = tmp_path / "external"
+    real_dir.mkdir(parents=True)
+    real_disk = real_dir / "disk.qcow2"
+    real_disk.write_bytes(b"QFI\xfb" + b"\x00" * 64)
+
+    linked_dir = images_dir / "qemu" / "linked"
+    linked_dir.mkdir(parents=True)
+    (linked_dir / "cdrom.iso").symlink_to(real_disk)
+
+    plain_dir = images_dir / "qemu" / "plain"
+    plain_dir.mkdir(parents=True)
+    (plain_dir / "a.qcow2").write_bytes(b"QFI\xfb" + b"\x00" * 64)
+
+    empty_dir = images_dir / "qemu" / "empty"
+    empty_dir.mkdir(parents=True)
+    (empty_dir / "notes.txt").write_bytes(b"no media")
+
+    svc = TemplateService()
+    monkeypatch.setattr(svc, "images_dir", images_dir)
+    assert svc._image_info(linked_dir, template_type="qemu") is not None
+    assert svc._image_info(plain_dir, template_type="qemu") is not None
+    assert svc._image_info(empty_dir, template_type="qemu") is None
+
+    lib_svc = ImageLibraryService()
+    monkeypatch.setattr(lib_svc, "images_dir", images_dir)
+    scanned = {item["name"]: item for item in lib_svc._scan_filesystem_images()}
+    assert scanned["linked"]["state"] == "available"
+    assert scanned["plain"]["state"] == "available"
+    assert scanned["empty"]["state"] == "missing"

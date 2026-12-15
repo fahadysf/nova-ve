@@ -4465,6 +4465,17 @@ def test_merge_qemu_args_malformed_extra_raises_value_error():
         _merge_qemu_args(base, "-name 'unclosed")
 
 
+def test_merge_qemu_args_rejects_equals_joined_option():
+    # #698 — QEMU rejects -accel=kvm outright ("invalid option"); refuse it at
+    # merge time so the start error names the option (and the template).
+    base = ["qemu-system-x86_64", "-display", "none"]
+    with pytest.raises(ValueError, match="-accel=kvm"):
+        _merge_qemu_args(base, "-accel=kvm -rtc base=utc -cpu host")
+    # The separate-argument spelling used by the Panorama template merges fine.
+    merged = _merge_qemu_args(base, "-rtc base=utc -cpu host")
+    assert merged[merged.index("-rtc") + 1] == "base=utc"
+
+
 # ---------------------------------------------------------------------------
 # Fixed console port ranges (#276): allocation is first-free from the mode's
 # per-protocol range, probed on the wildcard (listeners are wildcard-bound in

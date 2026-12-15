@@ -284,6 +284,57 @@ def test_reply_is_clipped():
     assert len(reply) == model.MAX_REPLY_CHARS
 
 
+# -- lone surrogates from the model (#594) ------------------------------------------------------------
+
+
+def test_lone_surrogates_become_replacement_characters():
+    lone = chr(0xD800)
+    assert model.sanitize_surrogates(f"a{lone}b") == "a\ufffdb"
+    assert model.sanitize_surrogates({f"k{lone}": [f"v{chr(0xDFFF)}", 1, None]}) == {"k\ufffd": ["v\ufffd", 1, None]}
+    # A valid pair is one code point in Python and stays as it is.
+    assert model.sanitize_surrogates("ok \U0001F600") == "ok \U0001F600"
+    assert model.sanitize_surrogates(7) == 7
+    assert model.sanitize_surrogates("plain") == "plain"
+
+
+def test_a_reply_with_a_lone_surrogate_is_safe_to_store():
+    lone = chr(0xD800)
+    reply, design, _moves, _edits = model.parse_reply(
+        json.dumps({"reply": f"bad {lone} here", "design": {"lab": {"name": f"x{chr(0xDFFF)}"}}})
+    )
+    assert reply == "bad \ufffd here" and design == {"lab": {"name": "x\ufffd"}}
+    json.dumps({"reply": reply, "design": design}).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_completion_with_a_lone_surrogate_is_sanitized():
+    lone = chr(0xD800)
+    seen = []
+    transport = httpx.MockTransport(stream_handler([delta(f'{{"reply": "a{lone}b"}}', "stop")]))
+    completion = await model.stream_completion(**ENDPOINT, messages=MESSAGES, on_text=seen.append, transport=transport)
+    assert completion.text == '{"reply": "a\ufffdb"}'
+    assert "".join(seen) == completion.text
+
+
+def test_a_tool_stream_with_a_lone_surrogate_is_sanitized():
+    lone = chr(0xD800)
+    state = model._ToolStream(None)
+    model._handle_openai_event(state, {"choices": [{
+        "delta": {
+            "content": f"t{lone}",
+            "tool_calls": [{"index": 0, "id": "c1", "function": {
+                "name": "draft_snippet", "arguments": f'{{"yaml": "x{lone}y"}}',
+            }}],
+        },
+        "finish_reason": "tool_calls",
+    }]})
+    result = state.result()
+    assert result.text == "t\ufffd"
+    assert json.loads(result.tool_calls[0].arguments) == {"yaml": "x\ufffdy"}
+    result.text.encode("utf-8")
+    result.tool_calls[0].arguments.encode("utf-8")
+
+
 # -- bounded context --------------------------------------------------------------
 
 

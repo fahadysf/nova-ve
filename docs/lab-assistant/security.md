@@ -6,7 +6,7 @@ When you send a request, nova-ve sends your message and recent conversation, a b
 
 Lab names, annotations, hostnames, addresses and other free text can reach the provider. Configuration lines shown for approval have already been seen by the model that drafted them. Short-lived nova-ve credentials, saved console sign-in values and console passwords, and the assistant's saved snapshot exports, diffs, checkpoint names and restore commands are kept out of the model context. The provider API key authenticates the HTTP request and stays out of the prompt.
 
-The assistant panel and `GET /api/lab-assistant/status` show the configured model and provider base URL when the assistant is enabled and configured. The URL includes the scheme, host, any port and path. User information, query strings and fragments are stripped. Users can see the destination before sending a request.
+When the assistant is enabled and configured, the assistant panel and `GET /api/lab-assistant/status` show the configured model and provider base URL to administrators only. The URL includes the scheme, host, any port and path; user information, query strings and fragments are stripped. Everyone else sees only a generic label saying a provider is configured, with no endpoint or model, so administrators can see the destination before sending a request without disclosing the chosen provider to every user.
 
 ## Redaction and untrusted output
 
