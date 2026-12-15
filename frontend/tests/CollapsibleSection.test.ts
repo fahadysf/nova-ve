@@ -10,13 +10,18 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { describe, expect, it } from 'vitest';
 import CollapsibleSectionHarness from './CollapsibleSectionHarness.svelte';
+import CollapsibleSectionPairHarness from './CollapsibleSectionPairHarness.svelte';
 
 function details(): HTMLDetailsElement {
   return screen.getByTestId('section') as HTMLDetailsElement;
 }
 
-/** What a browser does for a click on the summary: flip `open`, then fire `toggle`. */
-async function clickHeader(open: boolean): Promise<void> {
+function header(): HTMLElement {
+  return details().querySelector('summary') as HTMLElement;
+}
+
+/** A `toggle` event with no click behind it, as a script or the browser would fire it. */
+async function deliverToggle(open: boolean): Promise<void> {
   details().open = open;
   await fireEvent(details(), new Event('toggle'));
 }
@@ -42,15 +47,50 @@ describe('CollapsibleSection (#721)', () => {
     expect(screen.getByLabelText('Delay')).not.toBeVisible();
   });
 
-  it('writes a click back to the parent through bind:open', async () => {
+  it('opens on a click and tells the parent in the same task (#725)', async () => {
+    render(CollapsibleSectionHarness);
+    expect(screen.getByTestId('parent-open')).toHaveTextContent('false');
+
+    // Nothing fires `toggle` here: the browser queues it as a task after the
+    // click, so the parent must hear about the click from the click itself.
+    await fireEvent.click(header());
+    expect(details()).toHaveAttribute('open');
+    expect(screen.getByLabelText('Delay')).toBeVisible();
+    expect(screen.getByTestId('parent-open')).toHaveTextContent('true');
+
+    await fireEvent.click(header());
+    expect(details()).not.toHaveAttribute('open');
+    expect(screen.getByTestId('parent-open')).toHaveTextContent('false');
+  });
+
+  it('keeps a clicked section open when another section changes before its toggle event arrives (#725)', async () => {
+    render(CollapsibleSectionPairHarness);
+    const advanced = screen.getByTestId('advanced') as HTMLDetailsElement;
+    const detailsSection = screen.getByTestId('details') as HTMLDetailsElement;
+
+    await fireEvent.click(detailsSection.querySelector('summary') as HTMLElement);
+    expect(detailsSection).toHaveAttribute('open');
+
+    // An async auto-open writes to the shared state, which re-runs every
+    // section's bound write-back. Until #725 a click reached the state only
+    // with its toggle event, a later task, so this closed the section again.
+    await fireEvent.click(screen.getByRole('button', { name: 'Expand Advanced' }));
+    // A toggle event that turns up after the click changes nothing.
+    await fireEvent(detailsSection, new Event('toggle'));
+
+    expect(advanced).toHaveAttribute('open');
+    expect(detailsSection).toHaveAttribute('open');
+    expect(screen.getByTestId('parent-open')).toHaveTextContent('advanced details');
+  });
+
+  it('follows a toggle event that arrives without a click, and the parent stays in charge', async () => {
     const { rerender } = render(CollapsibleSectionHarness);
     expect(screen.getByTestId('parent-open')).toHaveTextContent('false');
 
-    await clickHeader(true);
+    await deliverToggle(true);
     expect(screen.getByTestId('parent-open')).toHaveTextContent('true');
     expect(details()).toHaveAttribute('open');
 
-    // The parent stays the source of truth.
     await rerender({ open: false });
     expect(details()).not.toHaveAttribute('open');
   });

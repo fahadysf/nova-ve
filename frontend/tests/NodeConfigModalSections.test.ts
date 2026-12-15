@@ -216,14 +216,14 @@ function attentionMarker(key: SectionKey): HTMLElement | null {
 }
 
 /**
- * What a browser does for a click on the summary: flip `open`, then fire
- * `toggle`. jsdom has no activation behaviour for <summary>, and Svelte's
- * bind:open follows the toggle event.
+ * A click on the summary. jsdom runs the summary's activation behaviour for
+ * a dispatched click and queues its `toggle` as a task, as a browser does.
+ * The section cancels that behaviour and sets the state itself (#725), so
+ * the element ends up following the state; the assertion pins that.
  */
 async function clickHeader(key: SectionKey, open: boolean): Promise<void> {
-  const details = section(key);
-  details.open = open;
-  await fireEvent(details, new Event('toggle'));
+  await fireEvent.click(section(key).querySelector('summary') as HTMLElement);
+  expect(section(key).open).toBe(open);
 }
 
 function expectOpenState(expected: Record<SectionKey, boolean>): void {
@@ -443,6 +443,25 @@ describe('node form sections (#721)', () => {
     expect(screen.queryByTestId('node-config-placement-error')).toBeNull();
     expect(section('advanced')).toHaveAttribute('open');
     expect(attentionMarker('advanced')).toBeNull();
+  });
+
+  it('keeps a section open that was clicked just before the placement lookup fails (#725)', async () => {
+    loadPlacementOptions.mockRejectedValue(new ApiError('backend down', { statusCode: 502 }));
+    render(NodeConfigModalHarness, {
+      props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()) },
+    });
+    await tick();
+
+    // The failed lookup lands right after the click. Until #725 a click
+    // reached the state only with its toggle event, a later task, and the
+    // lookup's flush closed the section again.
+    await fireEvent.click(section('details').querySelector('summary') as HTMLElement);
+    expect(section('details')).toHaveAttribute('open');
+
+    await resolvePlacementProbe();
+
+    expect(section('advanced')).toHaveAttribute('open');
+    expect(section('details')).toHaveAttribute('open');
   });
 
   it('does not open Advanced for a placement lookup that only says there is no cluster', async () => {
