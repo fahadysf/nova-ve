@@ -55,6 +55,15 @@ Save the device configuration into native NVRAM before stopping the node. Then c
 
 Choose **Export snapshot** in the node's right-click menu to download the existing snapshot as a TAR archive. The action is available while the node is running or stopped. The archive can contain private device configuration, so store and share it accordingly. **Wipe** removes the node's saved snapshot.
 
+### Backing up node configuration
+
+Templates that declare a configuration recipe — VyOS does, for the saved `config.boot` in its live-boot persistence filesystem — offer **Back up configuration** in the node's right-click menu. The backup downloads the recipe's files from the node's own disk as a TAR archive with a manifest (capture time, method, per-file checksums, and which filesystem each file came from), so a recovery can be verified. Recipe paths are relative to a filesystem on the node's disk and may contain one wildcard segment (the VyOS recipe uses it for the boot version directory), so the capture also reaches files that live outside an inspectable operating system — the shipped VyOS rolling images included. The action needs `libguestfs-tools` installed on the host running the node — and on Ubuntu, the kernel images made readable for the service user (`sudo chmod 0644 /boot/vmlinuz-*`; kernel upgrades restore the restriction). No guest agent is required. See the [node configuration backup reference](../reference/node-config-backup.md) for the recipe schema, archive format and API.
+
+- **Stopped node:** the files are read from the node's disk (its overlay, or the base image before the first start). The capture is labelled `stopped-clean` in the manifest.
+- **Running node:** the platform first takes a point-in-time copy of the live disk through the hypervisor, then reads that copy. The guest is not paused, so the manifest labels the capture `crash-consistent` — like recovering configuration after a power cut. Save the configuration inside the guest first.
+
+The backup is read-only: the node's disk is never written to, and the platform never issues a command inside the guest. Missing optional recipe files are noted in the manifest; a missing required file fails the backup. Each node keeps its backups under its runtime directory, a new capture never overwrites an earlier one, and **wipe** removes them with it. The archive can contain private device configuration, so store and share it accordingly.
+
 ## Deleting a lab
 
 From the **Labs** page:

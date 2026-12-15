@@ -39,6 +39,13 @@ Long-running processes:
 - `nova-ve-backend.service` for FastAPI/Uvicorn on `127.0.0.1:8000`
 - Docker-managed `guacdb` + `guacd` + Guacamole webapp containers for HTML5 console access
 
+Host tooling the backend shells out to:
+
+- `libguestfs-tools` for node configuration backups (#428). The guestfish
+  appliance is built as the service user, which on Ubuntu also requires the
+  kernel images readable: `sudo chmod 0644 /boot/vmlinuz-*` (kernel upgrades
+  restore `0600`). See [Node configuration backup](../reference/node-config-backup.md).
+
 No `nova-ve-frontend.service` exists in this lane because the frontend is served as static assets by Caddy.
 
 ### TAP ownership

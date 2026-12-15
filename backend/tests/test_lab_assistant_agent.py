@@ -749,7 +749,9 @@ async def test_the_notice_and_the_status_carry_the_one_tools_unsupported_message
         assert private not in message
 
     before_status = (await client.get(f"{BASE}/status")).json()["data"]
-    assert before_status["provider"] == {"url": "http://model.test:11434/v1", "model": "test-model"}
+    # A plain user (#625): a generic label only, never the endpoint or model.
+    assert before_status["provider"] == {"label": "the configured model provider"}
+    assert not any(private in json.dumps(before_status["provider"]) for private in ("model.test", "test-model", "http"))
     before = before_status["tools"]
     assert before["provider_rejects_tools"] is False and before["provider_rejects_tools_message"] is None
 
@@ -769,6 +771,45 @@ async def test_the_notice_and_the_status_carry_the_one_tools_unsupported_message
     after = after_status["tools"]
     assert after["provider_rejects_tools"] is True and after["provider_rejects_tools_message"] == message
     assert not any(private in json.dumps(after) for private in ("model.test", "test-model", "test-key"))
+
+
+async def test_the_status_provider_details_are_for_administrators(client, who, make_service):
+    # #625: a plain user sees availability and a generic label, never the endpoint or model.
+    make_service()
+    plain = (await client.get(f"{BASE}/status")).json()["data"]
+    assert plain["enabled"] and plain["configured"] and plain["can_send"]
+    assert plain["provider"] == {"label": "the configured model provider"}
+    assert "tools" in plain and plain["tools"]["modes"]
+    assert not any(private in json.dumps(plain["provider"]) for private in ("model.test", "test-model", "test-key"))
+    who["user"] = ROOT
+    admin = (await client.get(f"{BASE}/status")).json()["data"]
+    assert admin["provider"] == {"url": "http://model.test:11434/v1", "model": "test-model"}
+    assert "test-key" not in json.dumps(admin)
+
+
+async def test_a_lone_surrogate_in_tool_arguments_and_the_reply_stays_readable(client, make_service):
+    # #594: the turn view, the SSE journal and the conversation all carry U+FFFD, never a
+    # character no UTF-8 encoder accepts.
+    lone = chr(0xD800)
+    service = make_service(
+        use(call("draft_snippet", yaml=lone)),
+        say(f"Checked it {lone} done."),
+    )
+    snapshot, events = await run_turn(client, service)
+    assert snapshot["status"] == "succeeded"
+    step = next(item for item in snapshot["steps"] if item["tool"] == "draft_snippet")
+    assert step["detail"]["args"]["yaml"] == "\ufffd"
+    assert snapshot["reply"] == "Checked it \ufffd done."
+    step_events = [entry["data"]["step"] for entry in events if entry["event"] == "step"]
+    assert any(item["detail"]["args"].get("yaml") == "\ufffd" for item in step_events)
+    message_events = [entry["data"]["message"] for entry in events if entry["event"] == "message"]
+    assert message_events and message_events[-1]["text"] == "Checked it \ufffd done."
+    conversation = await client.get(f"{BASE}/conversations/{snapshot['conversation_id']}")
+    assert conversation.status_code == 200, conversation.text
+    messages = conversation.json()["data"]["messages"]
+    assert messages[-1]["text"] == "Checked it \ufffd done."
+    for text in (snapshot["reply"], messages[-1]["text"]):
+        assert all(not 0xD800 <= ord(char) <= 0xDFFF for char in text)
 
 
 async def test_a_settings_reset_during_fallback_keeps_the_cache_empty(client, make_service):
@@ -1463,6 +1504,17 @@ async def test_the_status_reports_a_clamped_tool_limit(client, make_service, mon
 
 def _wire(value):
     return json.dumps(value, separators=(",", ":"))
+
+
+def test_the_draft_snippet_description_carries_the_definition_skeleton():
+    # #661: the skeleton is up front, so a first draft needs no error-by-error discovery.
+    # (The live-turn check - a valid draft within two calls - needs a real model.)
+    spec = next(item for item in agent.tool_specs("observe") if item.name == "draft_snippet")
+    for phrase in (
+        "version: 1", "id:", "name:", "console: primary|second", "prompt:", "errors:", "1-32",
+        "steps:", "command", "show interfaces",
+    ):
+        assert phrase in spec.description, phrase
 
 
 def test_the_tool_definitions_stay_small():

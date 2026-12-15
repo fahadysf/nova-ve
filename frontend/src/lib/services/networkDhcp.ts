@@ -30,11 +30,15 @@ export function dhcpEnabled(network: NetworkData): boolean {
   return config.dhcp === true && BRIDGE_DHCP_KEYS.every((key) => Boolean(config[key]));
 }
 
-/** NAT-Clouds and lab bridges have settings; point-to-point and host networks do not. */
+/**
+ * NAT-Clouds and lab bridges have settings; Bridge-Clouds (#668) have a
+ * name to rename (their host bridge is fixed at creation); point-to-point
+ * and other host networks do not.
+ */
 export function networkConfigurable(network: NetworkData): boolean {
   if (network.implicit === true) return false;
   const kind = networkKind(network);
-  return kind === 'nat_cloud' || kind === 'linux_bridge';
+  return kind === 'nat_cloud' || kind === 'linux_bridge' || kind === 'bridge_cloud';
 }
 
 /**
@@ -43,7 +47,10 @@ export function networkConfigurable(network: NetworkData): boolean {
  */
 export function dhcpToggle(network: NetworkData): { enabled: boolean } | null {
   if (!networkConfigurable(network) || networkSharing(network).role === 'member') return null;
-  if (networkKind(network) === 'linux_bridge') {
+  const kind = networkKind(network);
+  // #668: a Bridge-Cloud is configurable (rename) but has no DHCP setting.
+  if (kind !== 'nat_cloud' && kind !== 'linux_bridge') return null;
+  if (kind === 'linux_bridge') {
     const cidr = network.config?.cidr;
     if (typeof cidr !== 'string' || !bridgeDhcpCidr(cidr)) return null;
   }

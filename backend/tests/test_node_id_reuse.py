@@ -1015,6 +1015,84 @@ def test_a_bookkeeping_save_after_an_edit_keeps_the_backfilled_node_mark_599(set
 
 
 @pytest.mark.asyncio
+async def test_legacy_lab_canvas_delete_of_a_network_keeps_its_id_retired_603(settings):
+    # No meta marks; network 2 is the highest and carries the highest link.
+    link = {"id": "lnk_003", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 2}}
+    keep = {"id": "lnk_001", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 1}}
+    _seed(
+        settings,
+        nodes={"1": _docker_node(1, "a")},
+        networks={"1": _network(1), "2": _network(2)},
+        links=[keep, link],
+    )
+    assert "last_network_id" not in _saved(settings)["meta"]
+
+    deleted = await labs.delete_network(LAB, 2, current_user=ADMIN)
+    assert deleted["code"] == 200, deleted
+
+    saved = _saved(settings)
+    assert list(saved["networks"]) == ["1"]
+    assert [item["id"] for item in saved["links"]] == ["lnk_001"]
+    assert (saved["meta"]["last_network_id"], saved["meta"]["last_link_id"]) == (2, 3)
+
+    created = await labs.create_network(LAB, NetworkCreate(name="next"), current_user=ADMIN)
+    assert created["data"]["id"] == 3, "deleted network id 2 was reused"
+
+
+@pytest.mark.asyncio
+async def test_legacy_lab_link_delete_keeps_its_id_retired_603(settings):
+    _seed(
+        settings,
+        nodes={"1": _docker_node(1, "a"), "2": _docker_node(2, "b")},
+        networks={"1": _network(1)},
+        links=[
+            {"id": "lnk_001", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 1}},
+            {"id": "lnk_002", "from": {"node_id": 2, "interface_index": 0}, "to": {"network_id": 1}},
+        ],
+    )
+    assert "last_link_id" not in _saved(settings)["meta"]
+
+    already_gone, _implicit = await LinkService().delete_link(LAB, "lnk_002")
+    assert already_gone is False
+
+    saved = _saved(settings)
+    assert [item["id"] for item in saved["links"]] == ["lnk_001"]
+    assert saved["meta"]["last_link_id"] == 2
+    assert allocate_link_id(saved) == "lnk_003", "deleted link id 2 was reused"
+
+
+@pytest.mark.asyncio
+async def test_legacy_lab_link_delete_cascade_keeps_orphan_and_implicit_ids_retired_603(
+    settings, monkeypatch
+):
+    # Deleting lnk_001 cascade-removes its implicit-bridge half lnk_002 and
+    # GCs the implicit network 2: all three ids must stay retired.
+    monkeypatch.setattr(host_net, "bridge_exists", lambda _name: False)
+    monkeypatch.setattr(host_net, "bridge_del", lambda _name: None)
+    _seed(
+        settings,
+        nodes={"1": _docker_node(1, "a"), "2": _docker_node(2, "b")},
+        networks={"1": _network(1), "2": _network(2, implicit=True)},
+        links=[
+            {"id": "lnk_001", "from": {"node_id": 1, "interface_index": 0}, "to": {"network_id": 2}},
+            {"id": "lnk_002", "from": {"node_id": 2, "interface_index": 0}, "to": {"network_id": 2}},
+        ],
+    )
+    assert not {"last_network_id", "last_link_id"} & _saved(settings)["meta"].keys()
+
+    already_gone, deleted_implicit = await LinkService().delete_link(LAB, "lnk_001")
+    assert already_gone is False
+    assert deleted_implicit is not None and deleted_implicit["id"] == 2
+
+    saved = _saved(settings)
+    assert saved["links"] == []
+    assert list(saved["networks"]) == ["1"]
+    assert (saved["meta"]["last_network_id"], saved["meta"]["last_link_id"]) == (2, 2)
+    assert allocate_network_id(saved) == 3, "deleted implicit network id 2 was reused"
+    assert allocate_link_id(saved) == "lnk_003", "deleted orphan link id 2 was reused"
+
+
+@pytest.mark.asyncio
 async def test_canvas_delete_also_retires_the_link_ids_in_use_599(settings, docker_template):
     link = {"id": "lnk_005", "from": {"node_id": 2, "interface_index": 0}, "to": {"network_id": 1}}
     _seed(
