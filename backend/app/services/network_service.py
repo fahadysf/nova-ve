@@ -48,6 +48,7 @@ from app.services.lab_service import (
     _drop_bridge_guard_after_delete,
     _normalize_relative_lab_path,
     allocate_network_id,
+    keep_ids_retired,
     keep_written_revision,
     locked_lab,
     preview_network_id,
@@ -1897,22 +1898,38 @@ class NetworkService:
                     })
                     continue
 
-                if network_id in networks_with_links:
-                    try:
-                        # #277: skip the privileged link-up spawn when the
-                        # bridge is already admin-up (the common case on
-                        # every lab open after the first).
-                        _exists, _master, admin_up = host_net.link_state(bridge)
-                        if not admin_up:
-                            host_net.link_up(bridge)
+                try:
+                    # Reconcile every ensured bridge (#444/#717): cheap
+                    # sysfs reads decide whether the privileged link-up
+                    # spawn is needed at all.
+                    # - #277: a linked bridge that is admin-up with the
+                    #   correct group_fwd_mask needs no spawn (the common
+                    #   case on every lab open after the first).
+                    # - #444/#717: a bridge whose group_fwd_mask is not the
+                    #   lab mask yet gets link_up (the helper applies the
+                    #   mask there) — linked or not, so a pre-existing
+                    #   bridge picks the mask up on lab open even when its
+                    #   network currently has no links.
+                    # - A linked admin-down bridge is raised as before; an
+                    #   unlinked one is otherwise left down.
+                    # (Sandbox: link_state reports not-exists/not-up, so
+                    # mask_wrong is False and linked still calls link_up —
+                    # a no-op there as before.)
+                    exists, _master, admin_up = host_net.link_state(bridge)
+                    mask_wrong = exists and (
+                        host_net.bridge_group_fwd_mask(bridge) != host_net.GROUP_FWD_MASK
+                    )
+                    if mask_wrong or (network_id in networks_with_links and not admin_up):
+                        host_net.link_up(bridge)
+                    if mask_wrong or network_id in networks_with_links:
                         raised.append(bridge)
-                    except host_net.HostNetError as exc:
-                        logger.warning(
-                            "ensure_lab_bridges: link_up(%s) failed (%s); "
-                            "bridge will stay admin-down until next reconcile",
-                            bridge,
-                            exc,
-                        )
+                except host_net.HostNetError as exc:
+                    logger.warning(
+                        "ensure_lab_bridges: link_up(%s) failed (%s); "
+                        "will retry on next reconcile",
+                        bridge,
+                        exc,
+                    )
 
                 existing_runtime = network.setdefault("runtime", {})
                 if existing_runtime.get("bridge_name") != bridge:
@@ -2262,6 +2279,8 @@ class NetworkService:
                             extra={"references": _member_summaries(members)},
                         )
                 removed = dict(network)
+                # #603: record the ids in use, the deleted one included, before it is freed.
+                keep_ids_retired(data)
                 networks.pop(str(network_id), None)
                 data["networks"] = networks
                 data.pop("topology", None)
@@ -2660,17 +2679,26 @@ class NetworkService:
                         "config.host_bridge is only valid on bridge_cloud "
                         "networks; cannot set it on a non-bridge_cloud record.",
                     )
-            # Bridge-Cloud is create-only — ``config`` (specifically
-            # ``host_bridge``) MUST NOT be re-targeted after create.
-            # Re-pointing a bridge_cloud network at a different host
-            # bridge requires delete + recreate so the runtime metadata,
-            # bridge ownership, and any attached links stay consistent.
-            if current_type == BRIDGE_CLOUD_TYPE and "config" in patch:
-                raise NetworkServiceError(
-                    422,
-                    "Cannot mutate config on a bridge_cloud network; "
-                    "delete and recreate to retarget the host bridge.",
-                )
+            # Bridge-Cloud is create-only for config/type — ``host_bridge``
+            # MUST NOT be re-targeted after create.  Re-pointing a
+            # bridge_cloud network at a different host bridge requires
+            # delete + recreate so the runtime metadata, bridge
+            # ownership, and any attached links stay consistent.  #668:
+            # renaming (and canvas placement) cannot retarget the host
+            # bridge, so allow exactly those fields — an identical
+            # ``type`` echo is a no-op, not a change — and refuse any
+            # ``config`` (even empty) or other field outright.
+            if current_type == BRIDGE_CLOUD_TYPE:
+                allowed = {"name", "left", "top", "icon", "visibility"}
+                keys = set(patch)
+                if new_type is not None and new_type == current_type:
+                    keys.discard("type")
+                if "config" in patch or not keys <= allowed:
+                    raise NetworkServiceError(
+                        422,
+                        "Cannot mutate config on a bridge_cloud network; "
+                        "delete and recreate to retarget the host bridge.",
+                    )
             # #319: same for joined networks, whose settings live in another lab.
             violation = patch_violation(network, patch)
             if violation:

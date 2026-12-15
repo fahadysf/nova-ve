@@ -272,9 +272,12 @@ async def test_unconfigured_endpoint_refuses_before_any_model_call(client, servi
 
 
 async def test_status_shows_where_requests_go_before_anything_is_sent(client):
+    # The caller is a plain user (#625): a generic label, never the endpoint or model;
+    # the administrator view is covered in test_lab_assistant_agent.
     data = (await client.get(f"{BASE}/status")).json()["data"]
     assert data["enabled"] and data["configured"] and data["can_send"]
-    assert data["provider"] == {"url": "http://model.test:11434/v1", "model": "test-model"}
+    assert data["provider"] == {"label": "the configured model provider"}
+    assert not any(private in json.dumps(data["provider"]) for private in ("model.test", "test-model", "http"))
     assert "test-key" not in json.dumps(data)
     assert data["usage"] == {"limit": 100_000, "used": 0, "reserved": 0, "remaining": 100_000, "unlimited": False}
 

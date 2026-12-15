@@ -1221,8 +1221,12 @@
     <div class="shrink-0 space-y-1 border-b border-gray-800 px-3 py-2 text-[11px] text-gray-400">
       {#if status.provider}
         <p class="break-all" data-testid="assistant-provider">
-          Requests go to <span class="font-mono text-gray-300">{status.provider.url}</span>
-          · model <span class="font-mono text-gray-300">{status.provider.model}</span>
+          {#if 'url' in status.provider}
+            Requests go to <span class="font-mono text-gray-300">{status.provider.url}</span>
+            · model <span class="font-mono text-gray-300">{status.provider.model}</span>
+          {:else}
+            Requests go to {status.provider.label}.
+          {/if}
         </p>
       {/if}
       <p data-testid="assistant-usage">{describeUsage(usage)}</p>

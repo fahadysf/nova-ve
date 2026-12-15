@@ -31,6 +31,7 @@ from app.services.lab_service import (
     allocate_link_id,
     allocate_network_id,
     keep_high_water_marks,
+    keep_ids_retired,
     keep_written_revision,
 )
 from app.services.link_utils import _endpoint_key, _link_pair_key  # noqa: F401 — re-exported
@@ -1661,6 +1662,9 @@ class LinkService:
                     # already ran for our copy of the link record.
                     return True, None
 
+                # #603: record the ids in use before this link, any orphaned
+                # implicit-bridge half below, and a GC'd implicit network are freed.
+                keep_ids_retired(data)
                 removed_link = links.pop(target_index)
                 data["links"] = links
 

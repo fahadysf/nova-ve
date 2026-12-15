@@ -134,6 +134,12 @@ def host(monkeypatch, settings):
     monkeypatch.setattr(host_net, "bridge_exists", lambda name: name in h.existing)
     monkeypatch.setattr(host_net, "bridge_fingerprint_check", lambda *a: "match")
     monkeypatch.setattr(host_net, "link_state", lambda name: (True, None, True))
+    # #717: fake bridges model ones created by the current helper, already
+    # carrying group_fwd_mask 0xfff8 — otherwise the unconditional lab-open
+    # mask reconcile would spawn link_up into the recorded call sequences.
+    monkeypatch.setattr(
+        host_net, "bridge_group_fwd_mask", lambda name: host_net.GROUP_FWD_MASK
+    )
     monkeypatch.setattr(host_net, "list_ipv4_addrs", returning("list_ipv4_addrs", lambda: h.host_addrs))
     monkeypatch.setattr(
         "app.services.network_info_service.dhcp_server_pid",
