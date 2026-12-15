@@ -458,7 +458,7 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
 
     const select = consoleSelect();
     expect(select.value).toBe('vnc');
-    expect([...select.options].map((option) => option.value)).toEqual(['vnc', 'telnet']);
+    expect([...select.options].map((option) => option.value)).toEqual(['vnc', 'telnet', 'ssh', 'http', 'https']);
   });
 
   it('offers RDP for either console on a Docker node', async () => {
@@ -467,7 +467,7 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
     await tick();
 
     const primary = consoleSelect();
-    expect([...primary.options].map((option) => option.value)).toEqual(['telnet', 'vnc', 'rdp']);
+    expect([...primary.options].map((option) => option.value)).toEqual(['telnet', 'vnc', 'rdp', 'ssh', 'http', 'https']);
     expect(primary.querySelector('option[value="rdp"]')?.textContent).toBe('RDP');
 
     const second = screen.getByTestId('node-second-console');
@@ -581,7 +581,7 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
 
     const select = consoleSelect();
     expect(select.value).toBe('vnc');
-    expect([...select.options].map((option) => option.value)).toEqual(['vnc', 'telnet']);
+    expect([...select.options].map((option) => option.value)).toEqual(['vnc', 'telnet', 'ssh', 'http', 'https']);
   });
 
   it('offers registered icons and clears the persisted override to inherit the template', async () => {

@@ -21,6 +21,7 @@
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
   import NodeConsolePassword from './NodeConsolePassword.svelte';
   import NodeMgmtNic from './NodeMgmtNic.svelte';
+  import NodePortForwards from './NodePortForwards.svelte';
   import CollapsibleSection from './CollapsibleSection.svelte';
 
   export let open = false;
@@ -107,11 +108,17 @@
     qemu: [
       { value: 'vnc', label: 'vnc' },
       { value: 'telnet', label: 'telnet' },
+      { value: 'ssh', label: 'ssh' },
+      { value: 'http', label: 'http' },
+      { value: 'https', label: 'https' },
     ],
     docker: [
       { value: 'telnet', label: 'telnet' },
       { value: 'vnc', label: 'vnc' },
       { value: 'rdp', label: 'RDP' },
+      { value: 'ssh', label: 'ssh' },
+      { value: 'http', label: 'http' },
+      { value: 'https', label: 'https' },
     ],
     iol: [{ value: 'telnet', label: 'telnet' }],
     iou: [{ value: 'telnet', label: 'telnet' }],
@@ -235,6 +242,9 @@
     { value: 'telnet', label: 'telnet' },
     { value: 'vnc', label: 'vnc' },
     { value: 'rdp', label: 'RDP' },
+    { value: 'ssh', label: 'ssh' },
+    { value: 'http', label: 'http' },
+    { value: 'https', label: 'https' },
   ] as ReadonlyArray<ConsoleOption>;
 
   function secondConsoleOptionsFor(type: NodeTypeKey, primary: ConsoleModeValue): Array<{ value: string; label: string }> {
@@ -1336,7 +1346,7 @@
               </label>
             </div>
 
-            {#if mode === 'edit' && node && labPath && consoleMode === 'telnet'}
+            {#if mode === 'edit' && node && labPath && ['telnet', 'ssh'].includes(consoleMode)}
               {#key node.id}
                 <NodeConsoleLogin labId={labPath} nodeId={node.id} />
               {/key}
@@ -1359,6 +1369,16 @@
               disabled={isStoppedOnly('extras')}
               on:change={(event) => patchExtras(event.detail)}
             />
+
+            {#if ['qemu', 'docker'].includes(node?.type ?? selectedTemplate?.type ?? '')}
+              <NodePortForwards
+                nodeType={node?.type ?? selectedTemplate?.type}
+                {ethernet}
+                {extras}
+                disabled={isStoppedOnly('extras')}
+                on:change={(event) => patchExtras(event.detail)}
+              />
+            {/if}
             </div>
             </CollapsibleSection>
 

@@ -386,6 +386,16 @@ def test_command_preview_shows_the_management_nic(settings, host):
     ]
 
 
+def test_command_preview_shows_the_forwards_of_an_uplink_interface(settings, host):
+    _template_and_image(settings)
+    lab = _lab({"port_forwards": [{"protocol": "tcp", "host_port": 0, "target_port": 8080, "interface_index": 0}]})
+    lab["nodes"]["1"]["interfaces"] = [{"index": 0, "extras": {"uplink": True}}]
+
+    preview = NodeRuntimeService().qemu_command_preview(lab, 1)
+
+    assert "user,id=net0,hostfwd=tcp:0.0.0.0:8080-:8080" in [entry["token"] for entry in preview["tokens"]]
+
+
 def test_a_stop_leaves_the_dhcp_server_to_a_start_of_the_same_lab(settings, host):
     service, lab, _runtimes = _start(settings, host, {"mgmt_access": True}, {"mgmt_access": True})
     configured = host.dnsmasq.call_count
@@ -433,3 +443,26 @@ def test_reconcile_ignores_a_link_on_the_management_interface(settings, host, mo
     assert summary["applied"] == []
     assert host_net.tap_name("lab-mgmt", 1, 0) not in host.taps
     assert "net0" not in _set_link_names(host)
+
+
+def test_an_ssh_console_of_a_node_with_a_management_nic_is_forwarded_to_its_management_address(
+    settings, host, monkeypatch
+):
+    _template_and_image(settings)
+    started = []
+    monkeypatch.setattr(host_net, "console_proxy_start", lambda **kwargs: started.append(kwargs) or 4322)
+    service = NodeRuntimeService()
+    lab = _lab({"mgmt_access": "true"})
+    lab["nodes"]["1"]["console"] = "ssh"
+
+    runtime = service.start_node(lab, 1)
+
+    forward = runtime["port_forwards"][0]
+    assert started == [{
+        "node_pid": 0, "listen_port": forward["host_port"], "target_port": 22, "proto": "tcp",
+        "log_id": host_net.console_proxy_log_id("lab-mgmt", 1, "pf-console-primary"),
+        "watch_pid": runtime["pid"], "target_ip": runtime["mgmt"]["ip"],
+        "bind_bridge": runtime["mgmt"]["bridge"], "netns": None, "lease_mode": False,
+    }]
+    assert (forward["mode"], runtime["console_port"]) == ("proxy", forward["host_port"])
+    assert not any(token.startswith("telnet:") for token in runtime["command"])

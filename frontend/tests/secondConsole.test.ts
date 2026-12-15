@@ -336,7 +336,30 @@ describe('NodeConfigModal secondary console', () => {
     render(NodeConfigModalHarness, { props: { open: true, mode: 'edit', catalog, node } });
     await tick();
 
-    expect([...secondConsoleSelect().options].map((option) => option.value)).toEqual(['', 'vnc']);
+    expect([...secondConsoleSelect().options].map((option) => option.value)).toEqual([
+      '',
+      'vnc',
+      'ssh',
+      'http',
+      'https',
+    ]);
+  });
+
+  it('offers ssh, http and https as consoles of vms and containers', async () => {
+    const catalog = makeCatalog(makeTemplate());
+    const consolesOf = async (node: NodeData) => {
+      render(NodeConfigModalHarness, { props: { open: true, mode: 'edit', catalog, node } });
+      await tick();
+      const values = [...primaryConsoleSelect().options].map((option) => option.value);
+      cleanup();
+      return values;
+    };
+
+    expect(await consolesOf(makeModalNode())).toEqual(['vnc', 'telnet', 'ssh', 'http', 'https']);
+    expect(
+      await consolesOf(makeModalNode({ type: 'docker', template: 'alpine', image: 'alpine' }))
+    ).toEqual(['telnet', 'vnc', 'rdp', 'ssh', 'http', 'https']);
+    expect(await consolesOf(makeModalNode({ type: 'iol' }))).toEqual(['telnet']);
   });
 
   it('clears the secondary via the none option', async () => {
@@ -362,6 +385,9 @@ describe('NodeConfigModal secondary console', () => {
       'telnet',
       'vnc',
       'rdp',
+      'ssh',
+      'http',
+      'https',
     ]);
     const payload = await submitModalForm();
     expect(payload.payload.second_console).toBe('vnc');
@@ -398,6 +424,61 @@ describe('NodeConfigModal secondary console', () => {
     await fireEvent.change(primaryConsoleSelect(), { target: { value: 'vnc' } });
     await tick();
     expect(secondConsoleSelect().value).toBe('');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// NodeConfigModal — port forward editor
+// ---------------------------------------------------------------------------
+
+describe('NodeConfigModal port forwards', () => {
+  it('shows a node its stored forwards', async () => {
+    const catalog = makeCatalog(makeTemplate());
+    const node = makeModalNode({
+      extras: {
+        port_forwards: [
+          { id: 'web', protocol: 'udp', host_port: 5353, target_port: 53, interface_index: 1, target_ip: '', console_role: null },
+        ],
+      },
+    });
+    render(NodeConfigModalHarness, { props: { open: true, mode: 'edit', catalog, node } });
+    await tick();
+
+    expect((screen.getByTestId('pf-0-protocol') as HTMLSelectElement).value).toBe('udp');
+    expect((screen.getByTestId('pf-0-host-port') as HTMLInputElement).value).toBe('5353');
+    expect((screen.getByTestId('pf-0-interface') as HTMLSelectElement).value).toBe('1');
+  });
+
+  it('adds a forward and persists the list in the edit payload', async () => {
+    const catalog = makeCatalog(makeTemplate());
+    render(NodeConfigModalHarness, { props: { open: true, mode: 'edit', catalog, node: makeModalNode() } });
+    await tick();
+
+    await fireEvent.click(screen.getByTestId('pf-add'));
+    await tick();
+    await fireEvent.input(screen.getByTestId('pf-0-target-port'), { target: { value: '8443' } });
+    await tick();
+    const payload = await submitModalForm();
+
+    expect(payload.payload.extras.port_forwards).toEqual([
+      { id: '', protocol: 'tcp', host_port: 0, target_port: 8443, interface_index: null, target_ip: '', console_role: null },
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// NodeConfigModal — console sign-in of a network console
+// ---------------------------------------------------------------------------
+
+describe('NodeConfigModal console sign-in', () => {
+  it('offers the console sign-in to an ssh console', async () => {
+    const catalog = makeCatalog(makeTemplate());
+    render(NodeConfigModalHarness, {
+      props: { open: true, mode: 'edit', catalog, labPath: 'lab.json', node: makeModalNode({ console: 'ssh' }) },
+    });
+    await tick();
+
+    expect(screen.getByTestId('node-console-login')).toBeTruthy();
   });
 });
 
@@ -459,6 +540,6 @@ describe('TemplateDialog second console field', () => {
 
     const select = screen.getByTestId('template-dialog-second-console') as HTMLSelectElement;
     expect(select.value).toBe('');
-    expect([...select.options].map((option) => option.value)).toEqual(['', 'vnc']);
+    expect([...select.options].map((option) => option.value)).toEqual(['', 'vnc', 'ssh', 'http', 'https']);
   });
 });

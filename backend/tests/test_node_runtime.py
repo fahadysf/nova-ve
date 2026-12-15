@@ -4491,7 +4491,7 @@ async def test_concurrent_starts_reserve_primary_and_secondary_console_ports(mon
     barrier = Barrier(2, timeout=3)
     monkeypatch.setattr("app.services.host_net.sandbox_mode", lambda: False)
     monkeypatch.setattr("app.services.node_runtime_service._console_port_range", lambda mode: (19500, 19503))
-    monkeypatch.setattr(service, "_port_available", lambda port, bind_host: True)
+    monkeypatch.setattr(service, "_port_available", lambda port, bind_host, protocol="tcp": True)
     monkeypatch.setattr(service, "_reconcile_docker_node_runtime", lambda *_: None)
 
     def start_fixture(data, node):
@@ -4523,7 +4523,7 @@ def test_failed_start_releases_its_console_port_reservation(monkeypatch, patched
     chosen = []
     monkeypatch.setattr("app.services.host_net.sandbox_mode", lambda: False)
     monkeypatch.setattr("app.services.node_runtime_service._console_port_range", lambda mode: (19500, 19501))
-    monkeypatch.setattr(service, "_port_available", lambda port, bind_host: True)
+    monkeypatch.setattr(service, "_port_available", lambda port, bind_host, protocol="tcp": True)
 
     def start_fixture(data, node):
         port = service._allocate_console_port("telnet")
@@ -4543,7 +4543,7 @@ def test_failed_start_releases_its_console_port_reservation(monkeypatch, patched
 def test_docker_adoption_reserves_both_ports_before_opening_either_proxy(monkeypatch, patched_settings):
     service = NodeRuntimeService()
     monkeypatch.setattr("app.services.node_runtime_service._console_port_range", lambda mode: (19500, 19500))
-    monkeypatch.setattr(service, "_port_available", lambda port, bind_host: True)
+    monkeypatch.setattr(service, "_port_available", lambda port, bind_host, protocol="tcp": True)
     monkeypatch.setattr(service, "_resolve_binary", lambda *_: "/fixture/docker")
     monkeypatch.setattr(service, "_docker_container_running_by_name", lambda *_: True)
     monkeypatch.setattr(service, "docker_network_state", lambda *_: {"network_mode": "none", "pid": 123})
@@ -4562,7 +4562,7 @@ def test_docker_adoption_reserves_both_ports_before_opening_either_proxy(monkeyp
 def test_allocate_console_port_returns_range_start_per_mode(monkeypatch, patched_settings):
     probed = []
 
-    def fake_port_available(port, bind_host="127.0.0.1"):
+    def fake_port_available(port, bind_host="127.0.0.1", protocol="tcp"):
         probed.append((port, bind_host))
         return True
 
@@ -4581,7 +4581,7 @@ def test_allocate_console_port_ignores_external_host_setting(monkeypatch, patche
     # range port is allocated whether or not external links are advertised.
     probed = []
 
-    def fake_port_available(port, bind_host="127.0.0.1"):
+    def fake_port_available(port, bind_host="127.0.0.1", protocol="tcp"):
         probed.append((port, bind_host))
         return True
 
@@ -4593,6 +4593,55 @@ def test_allocate_console_port_ignores_external_host_setting(monkeypatch, patche
         assert probed[0] == (15000, "0.0.0.0")
 
 
+def test_ssh_and_http_consoles_take_ports_from_their_own_ranges(monkeypatch, patched_settings):
+    monkeypatch.setattr(
+        patched_settings, "CONSOLE_PORT_RANGE_SSH", "20005-20010", raising=False
+    )
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "_port_available",
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": True),
+    )
+    service = NodeRuntimeService()
+
+    with service._reserve_console_ports():
+        assert service._allocate_console_port("ssh") == 20005
+        assert service._allocate_console_port("http") == 30001
+        assert service._allocate_console_port("https") == 30002
+
+
+def test_forward_ports_are_allocated_per_protocol(monkeypatch, patched_settings):
+    monkeypatch.setattr(patched_settings, "PORT_FORWARD_RANGE", "41000-41003", raising=False)
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "_port_available",
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": port != 41001),
+    )
+    service = NodeRuntimeService()
+
+    with service._reserve_console_ports():
+        assert service._allocate_forward_port("tcp") == 41000
+        assert service._allocate_forward_port("tcp") == 41002
+        assert service._allocate_forward_port("udp") == 41000
+
+
+def test_requested_forward_port_is_kept_once_per_protocol(monkeypatch, patched_settings):
+    monkeypatch.setattr(
+        NodeRuntimeService,
+        "_port_available",
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": port != 21501),
+    )
+    service = NodeRuntimeService()
+
+    with service._reserve_console_ports():
+        assert service._allocate_forward_port("tcp", requested_port=21500) == 21500
+        assert service._allocate_forward_port("udp", requested_port=21500) == 21500
+        with pytest.raises(NodeRuntimeError, match="already in use"):
+            service._allocate_forward_port("tcp", requested_port=21500)
+    with pytest.raises(NodeRuntimeError, match="already in use"):
+        service._allocate_forward_port("tcp", requested_port=21501)
+
+
 def test_allocate_console_port_skips_occupied_ports(monkeypatch, patched_settings):
     monkeypatch.setattr(
         patched_settings, "CONSOLE_PORT_RANGE_TELNET", "15123-15125", raising=False
@@ -4600,7 +4649,7 @@ def test_allocate_console_port_skips_occupied_ports(monkeypatch, patched_setting
     monkeypatch.setattr(
         NodeRuntimeService,
         "_port_available",
-        staticmethod(lambda port, bind_host="127.0.0.1": port != 15123),
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": port != 15123),
     )
     assert NodeRuntimeService()._allocate_console_port("telnet") == 15124
 
@@ -4614,7 +4663,7 @@ def test_allocate_console_port_raises_when_range_exhausted(monkeypatch, patched_
     monkeypatch.setattr(
         NodeRuntimeService,
         "_port_available",
-        staticmethod(lambda port, bind_host="127.0.0.1": False),
+        staticmethod(lambda port, bind_host="127.0.0.1", protocol="tcp": False),
     )
     with pytest.raises(NodeRuntimeError) as exc_info:
         NodeRuntimeService()._allocate_console_port("telnet")
@@ -4674,6 +4723,58 @@ async def test_qemu_start_binds_telnet_wildcard_when_external_host_set(
     console = NodeRuntimeService().console_info(sample_lab, 1)
     port = console["port"]
     assert f"telnet:0.0.0.0:{port},server,nowait" in serial_args
+
+
+@pytest.mark.asyncio
+async def test_qemu_start_forwards_an_uplink_port_through_user_mode_networking(
+    monkeypatch, patched_settings, sample_lab
+):
+    lab_path = patched_settings.LABS_DIR / "sample.json"
+    lab = json.loads(lab_path.read_text())
+    node = lab["nodes"]["1"]
+    node["interfaces"] = [{"index": 0, "extras": {"uplink": True}}]
+    node["extras"] = {
+        "port_forwards": [{"protocol": "tcp", "host_port": 0, "target_port": 8080, "interface_index": 0}]
+    }
+    lab_path.write_text(json.dumps(lab))
+    recorded_popen = []
+    _mock_runtime_binaries(monkeypatch)
+    _stub_host_net_for_qemu_start(monkeypatch)
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.subprocess.run",
+        _fake_subprocess_run_factory([]),
+    )
+
+    def fake_popen(cmd, cwd=None, stdin=None, stdout=None, stderr=None, start_new_session=None):
+        recorded_popen.append({"cmd": cmd})
+        if stdout is not None:
+            stdout.write(b"boot ok\n")
+        return _FakeProcess(4321)
+
+    monkeypatch.setattr("app.services.node_runtime_service.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("app.services.node_runtime_service.time.sleep", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("app.services.node_runtime_service.psutil.Process", lambda pid: SimpleNamespace(
+        create_time=lambda: 111.0,
+        cpu_percent=lambda interval=0.0: 7.2,
+        memory_info=lambda: SimpleNamespace(rss=2048),
+        wait=lambda timeout=5: None,
+        is_running=lambda: True,
+        status=lambda: "sleeping",
+    ))
+
+    response = await labs.start_node(
+        "sample.json", 1, current_user=SimpleNamespace(username="admin"), db=_unregistered_lab_db()
+    )
+    assert response["code"] == 200
+
+    runtime = NodeRuntimeService()._runtime_record(lab["id"], 1)
+    assert runtime["port_forwards"] == [{
+        "id": "rule-0", "protocol": "tcp", "host_port": 40001, "target_port": 8080,
+        "interface_index": 0, "target_ip": "", "bind_bridge": None, "console_role": None,
+        "proxy_pid": None, "mode": "slirp",
+    }]
+    assert "user,id=net0,hostfwd=tcp:0.0.0.0:40001-:8080" in runtime["command"]
+    assert f"telnet:0.0.0.0:{runtime['console_port']},server,nowait" in runtime["command"]
 
 
 @pytest.mark.asyncio
@@ -4847,6 +4948,27 @@ async def test_external_console_endpoint_emits_telnet_link(
     # host:port only — the URL surface must never embed credentials.
     assert "password" not in json.dumps(response).lower()
     assert "@" not in json.dumps(data)
+
+
+@pytest.mark.parametrize(("mode", "scheme"), [("ssh", "ssh"), ("http", "http"), ("https", "https")])
+@pytest.mark.asyncio
+async def test_external_console_endpoint_advertises_network_consoles(
+    monkeypatch, patched_settings, sample_lab, mode, scheme
+):
+    _enable_external_console(monkeypatch, patched_settings)
+    _live_runtime(monkeypatch)
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console=mode, console_port=30001)
+
+    response = await labs.node_external_console(
+        "sample.json",
+        1,
+        mode="primary",
+        current_user=SimpleNamespace(username="admin", role="admin", html5=True, folder="/"),
+    )
+
+    assert response["data"] == {
+        "mode": "primary", "scheme": scheme, "host": "192.168.7.9", "port": 30001, "console": mode,
+    }
 
 
 @pytest.mark.asyncio
