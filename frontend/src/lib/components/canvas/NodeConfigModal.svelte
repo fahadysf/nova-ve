@@ -19,6 +19,7 @@
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
   import { findNodeTemplate } from '$lib/services/nodeCatalogLoader';
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
+  import CollapsibleSection from './CollapsibleSection.svelte';
 
   export let open = false;
   export let mode: 'create' | 'edit' = 'create';
@@ -384,10 +385,29 @@
     dirty = { ...dirty, [field]: true };
   }
 
+  // #721 — the form is a stack of collapsible sections. These are the
+  // defaults for every open: the fields an add or edit usually touches stay in
+  // view, while informational and specialist groups wait behind a header that
+  // says what they hold. `sectionOpen` is bound to each section, so a toggle
+  // writes straight back here.
+  type SectionKey = 'general' | 'console' | 'iourc' | 'resources' | 'advanced' | 'options' | 'details';
+  const DEFAULT_SECTION_OPEN: Record<SectionKey, boolean> = {
+    general: true,
+    console: true,
+    iourc: false,
+    resources: true,
+    advanced: false,
+    options: false,
+    details: false,
+  };
+  let sectionOpen: Record<SectionKey, boolean> = { ...DEFAULT_SECTION_OPEN };
+
   function initializeForm() {
     if (!catalog) {
       return;
     }
+
+    resetSections();
 
     if (mode === 'edit' && node) {
       const matchingTemplate = findNodeTemplate(catalog.templates, node);
@@ -420,6 +440,12 @@
       applyImageConsoleDefaults(matchingTemplate, {
         overrideExisting: !Object.prototype.hasOwnProperty.call(persistedExtras, 'vnc_port'),
       });
+      // A stored scheme that no longer validates blocks Save; show where.
+      // The reactive rule further down cannot do this: reopening the same
+      // node reassigns an unchanged scheme, so it never fires.
+      if (interfaceNamingErrorFor(interfaceNamingScheme, selectedType) !== null) {
+        sectionOpen.advanced = true;
+      }
       return;
     }
 
@@ -437,6 +463,10 @@
     placementLocalConfirmed = false;
     resetDirty();
     applyTemplateDefaults(templateForId(templateValue), { force: true });
+  }
+
+  function resetSections() {
+    sectionOpen = { ...DEFAULT_SECTION_OPEN };
   }
 
   function applyTemplateDefaults(
@@ -822,6 +852,9 @@
       // F11 — a transient failure (backend briefly down, 5xx, network):
       // keep the last choices so an in-progress pin or Automatic choice
       // survives, and offer an explicit retry instead of hiding the control.
+      // #721 — that retry sits in a collapsed section, so open it: a blocked
+      // submit button needs a visible cause.
+      if (placementError === '') sectionOpen.advanced = true;
       placementError = error instanceof Error ? error.message : 'Could not load placement choices.';
     }
   }
@@ -853,6 +886,39 @@
   $: ineligibleHosts = placementControlVisible
     ? placementHosts.filter((host) => host.eligible === false)
     : [];
+
+  // #721 — section headers. A hint is a live status shown in both states; a
+  // description lists what a collapsed section holds. `attention` marks a
+  // section with an error or warning the user has to act on.
+  $: optionsTitle = `${
+    NODE_TYPES.find((entry) => entry.key === selectedTemplate?.type)?.label ?? selectedTemplate?.type ?? ''
+  } options`;
+  $: advancedNeedsAttention = interfaceNamingError !== null || placementError !== '';
+  $: optionsNeedsAttention = selectedTemplate?.type === 'dynamips' && dynamipsMissingIoCard;
+  $: iourcNeedsAttention = iourcError !== '' || (!iourcLoading && iourcStatus !== null && !iourcStatus.installed);
+  // A scheme can also become invalid after the open — typed for one node
+  // type, then another type is picked — and that blocks Save just the same.
+  $: if (!pairedActive && interfaceNamingError !== null) sectionOpen.advanced = true;
+  $: iourcHint = iourcLoading
+    ? 'checking…'
+    : iourcError
+      ? 'status unavailable'
+      : iourcStatus === null
+        ? ''
+        : iourcStatus.installed
+          ? 'installed'
+          : 'not installed';
+  $: advancedDescription = [
+    'Delay',
+    'Interface naming',
+    mode === 'create' ? 'Canvas placement' : null,
+    placementBoxVisible ? 'Compute host' : null,
+  ].filter(Boolean).join(', ');
+  $: detailsDescription = [
+    'Template summary',
+    displayedCapabilities ? 'Capabilities' : null,
+    selectedTemplate?.type === 'qemu' && mode === 'edit' && node ? 'Computed command' : null,
+  ].filter(Boolean).join(', ');
 
   /**
    * F11 — the placement query counts the node's own reservation, so the
@@ -920,6 +986,10 @@
     iourcError = '';
     try {
       iourcStatus = await apiGetData<IourcStatus>('/system/iourc', { suppressToast: true });
+      // #721 — a missing licence keeps every IOL node from starting, so show
+      // the upload instead of a collapsed header. A reply that lands after the
+      // operator moved off IOL must not open anything.
+      if (!iourcStatus.installed && iourcRelevant) sectionOpen.iourc = true;
     } catch {
       iourcStatus = null;
       iourcError = 'IOURC status unavailable.';
@@ -1015,7 +1085,7 @@
         </div>
       {:else}
         <form class="flex flex-1 flex-col overflow-hidden" on:submit|preventDefault={submitForm}>
-          <div class="flex-1 space-y-5 overflow-y-auto px-5 py-5">
+          <div class="flex-1 space-y-3 overflow-y-auto px-5 py-5">
             <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {#each NODE_TYPES as entry}
                 {@const available = templatesForType(entry.key).length > 0}
@@ -1117,6 +1187,12 @@
             {/if}
 
             {#if !pairedActive}
+            <!-- #721 — each group sits in a collapsible section. The field
+                 markup keeps its earlier indentation on purpose: the open
+                 changes that edit these lines would all conflict with a
+                 re-indent. #723 tracks that cleanup. -->
+            <CollapsibleSection title="General" bind:open={sectionOpen.general} testId="node-config-section-general">
+            <div class="space-y-4">
             <div class="grid gap-4 md:grid-cols-3">
               {#if mode === 'create'}
                 <label class="block">
@@ -1176,7 +1252,7 @@
               {/if}
             </div>
 
-            <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+            <div class="grid gap-4 md:grid-cols-2">
               <label class="block">
                 <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Image</div>
                 <!-- Firefox desyncs an existing select whose options and bound value change in one
@@ -1213,7 +1289,13 @@
                   {/each}
                 </select>
               </label>
+            </div>
+            </div>
+            </CollapsibleSection>
 
+            <CollapsibleSection title="Console access" bind:open={sectionOpen.console} testId="node-config-section-console">
+            <div class="space-y-4">
+            <div class="grid gap-4 md:grid-cols-2">
               <label class="block">
                 <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Console</div>
                 <select
@@ -1249,12 +1331,20 @@
                 <NodeConsoleLogin labId={labPath} nodeId={node.id} />
               {/key}
             {/if}
+            </div>
+            </CollapsibleSection>
 
             {#if iourcRelevant}
-              <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-4" data-testid="iourc-status-panel">
+              <CollapsibleSection
+                title="IOURC license"
+                bind:open={sectionOpen.iourc}
+                hint={iourcHint}
+                attention={iourcNeedsAttention}
+                testId="node-config-section-iourc"
+              >
+              <div data-testid="iourc-status-panel">
                 <div class="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">IOURC license</div>
                     {#if iourcLoading}
                       <div class="mt-1 text-sm text-slate-400">Checking license status…</div>
                     {:else if iourcError}
@@ -1282,8 +1372,10 @@
                   {/if}
                 </div>
               </div>
+              </CollapsibleSection>
             {/if}
 
+            <CollapsibleSection title="Resources" bind:open={sectionOpen.resources} testId="node-config-section-resources">
             <div class="grid gap-4 md:grid-cols-3">
               <label class="block">
                 <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">CPU</div>
@@ -1332,7 +1424,16 @@
                 </label>
               {/if}
             </div>
+            </CollapsibleSection>
 
+            <CollapsibleSection
+              title="Advanced"
+              bind:open={sectionOpen.advanced}
+              description={advancedDescription}
+              attention={advancedNeedsAttention}
+              testId="node-config-section-advanced"
+            >
+            <div class="space-y-4">
             <div class="grid gap-4 md:grid-cols-3">
               <label class="block">
                 <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Delay (s)</div>
@@ -1397,7 +1498,7 @@
                    id pins the node. Ineligible hosts stay listed with their
                    reasons; a transient lookup failure keeps the last choices
                    with an explicit retry (F11). -->
-              <div class="space-y-2 rounded-2xl border border-slate-800 bg-slate-900/40 p-4">
+              <div class="space-y-2 rounded-xl bg-slate-950/60 p-4">
                 {#if placementControlVisible}
                   <label class="block" for="node-config-host">
                     <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Compute host</div>
@@ -1480,13 +1581,18 @@
                 {/if}
               </div>
             {/if}
+            </div>
+            </CollapsibleSection>
 
             {#if activeExtrasSchema.length > 0}
-              <div class="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/40 p-4">
-                <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">
-                  {selectedTemplate?.type ?? ''} options
-                </div>
-                <div class="grid gap-4 md:grid-cols-3">
+              <CollapsibleSection
+                title={optionsTitle}
+                bind:open={sectionOpen.options}
+                hint={`${activeExtrasSchema.length} ${activeExtrasSchema.length === 1 ? 'setting' : 'settings'}`}
+                attention={optionsNeedsAttention}
+                testId="node-config-section-options"
+              >
+              <div class="grid gap-4 md:grid-cols-3">
                   {#each activeExtrasSchema as field (field.key)}
                     {#if field.type === 'textarea' || field.type === 'env'}
                       <div class="md:col-span-3">
@@ -1594,11 +1700,18 @@
                     {/if}
                   {/each}
                 </div>
-              </div>
+              </CollapsibleSection>
             {/if}
 
+            <CollapsibleSection
+              title="Details"
+              bind:open={sectionOpen.details}
+              description={detailsDescription}
+              testId="node-config-section-details"
+            >
+            <div class="space-y-3">
             {#if selectedTemplate?.type === 'qemu' && mode === 'edit' && node}
-              <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-4">
+              <div class="rounded-xl bg-slate-950/60 p-3">
                 <div class="mb-2 flex items-center gap-2">
                   <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Computed command</div>
                   {#if previewRunning}
@@ -1619,7 +1732,7 @@
 
             {#if displayedCapabilities}
               {@const caps = displayedCapabilities}
-              <div class="rounded-2xl border border-slate-700 bg-slate-900/60 p-4" data-testid="capabilities-banner">
+              <div class="rounded-xl bg-slate-950/60 p-3" data-testid="capabilities-banner">
                 <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Capabilities</div>
                 <div class="mt-2 flex flex-wrap gap-2 text-[11px]">
                   {#if caps.hotplug}
@@ -1643,7 +1756,7 @@
               </div>
             {/if}
 
-            <div class="rounded-2xl border border-slate-800 bg-slate-950/80 p-4">
+            <div class="rounded-xl bg-slate-950/60 p-3">
               <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Template summary</div>
               <div class="mt-2 text-sm text-slate-100">{selectedTemplate?.name ?? 'No template selected'}</div>
               {#if selectedTemplate?.description}
@@ -1654,6 +1767,8 @@
                 <span class="rounded-full border border-slate-800 px-2 py-1">{image || 'no image'}</span>
               </div>
             </div>
+            </div>
+            </CollapsibleSection>
             {/if}
           </div>
 
