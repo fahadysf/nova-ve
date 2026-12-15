@@ -264,8 +264,16 @@ class FakeGuestfishDisk:
                     )
                 else:
                     target = Path(host)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(payload)
+                    # Real guestfish opens the host file with open(2): it
+                    # never creates missing parent directories (a latent
+                    # runner bug shipped in #702 and surfaced live in #704 —
+                    # the fake must not hide it).
+                    if not target.parent.is_dir():
+                        out.append(
+                            f"libguestfs: error: {host}: No such file or directory"
+                        )
+                    else:
+                        target.write_bytes(payload)
             # run/exit produce no output
         return SimpleNamespace(
             returncode=0,
