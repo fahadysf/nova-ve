@@ -239,7 +239,7 @@
   }
 </script>
 
-<div class="flex h-full min-h-[calc(100vh-4rem)] flex-col gap-4 p-6">
+<div class="flex h-full min-h-[calc(100vh-4rem)] flex-col gap-4 p-3 sm:p-6">
   <header class="flex flex-wrap items-center justify-between gap-3">
     <div>
       <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Labs Browser</div>
@@ -283,20 +283,33 @@
       <button class="mt-4 rounded-md border border-red-400/40 px-3 py-2 text-xs hover:bg-red-500/10" on:click={load}>Retry</button>
     </div>
   {:else}
-    <div class="grid flex-1 grid-cols-[16rem_1fr] overflow-hidden rounded-xl border border-gray-800 bg-gray-900/95">
-      <div class="overflow-y-auto border-r border-gray-800 p-2" role="tree" aria-label="Folders">
+    <!-- #682: narrow viewports stack the folder tree above the list (capped
+         and scrollable) instead of squeezing both beside the app sidebar;
+         side-by-side returns at lg, where there is room for it. -->
+    <div
+      class="grid flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-xl border border-gray-800 bg-gray-900/95 lg:grid-cols-[16rem_1fr] lg:grid-rows-1"
+    >
+      <div
+        class="max-h-52 min-h-0 overflow-y-auto border-b border-gray-800 p-2 lg:max-h-none lg:border-b-0 lg:border-r"
+        role="tree"
+        aria-label="Folders"
+      >
         <FolderTreeNode node={root} current={currentFolder} {expanded} onSelect={navigate} onToggle={toggle} />
       </div>
 
-      <section class="flex min-w-0 flex-col">
+      <section class="flex min-h-0 min-w-0 flex-col">
+        <!-- #682: columns appear as width allows — Name (+count) first, then
+             Resources at md, then Owner/Modified at xl (the old fixed
+             5-column template clipped between the sidebar and ~1280px).
+             Below sm the single column puts actions on their own row. -->
         <div
-          class="grid grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] items-center gap-4 border-b border-gray-800 px-4 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-500"
+          class="grid grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-1 border-b border-gray-800 px-3 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-500 sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4 md:grid-cols-[minmax(0,1fr)_6.5rem_auto] xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem]"
         >
           <div>Name</div>
-          <div>Owner</div>
-          <div>Modified</div>
-          <div>Resources</div>
-          <div class="text-right normal-case tracking-normal">{current.folders.length} folders · {current.labs.length} labs</div>
+          <div class="hidden xl:block">Owner</div>
+          <div class="hidden xl:block">Modified</div>
+          <div class="hidden md:block">Resources</div>
+          <div class="hidden text-right normal-case tracking-normal sm:block">{current.folders.length} folders · {current.labs.length} labs</div>
         </div>
 
         <ul class="flex-1 divide-y divide-gray-800/70 overflow-y-auto" role="listbox" aria-label="Contents of {current.name}">
@@ -305,7 +318,7 @@
               role="option"
               aria-selected={selected === folder.path}
               tabindex="0"
-              class="group grid cursor-default grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
+              class="group grid cursor-default grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4 md:grid-cols-[minmax(0,1fr)_6.5rem_auto] xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] {selected ===
               folder.path
                 ? 'bg-blue-500/15'
                 : 'hover:bg-gray-800/60'}"
@@ -322,13 +335,15 @@
                   <span class="rounded border border-blue-500/40 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-blue-300">Shared space</span>
                 {/if}
               </div>
-              <div class="flex items-center gap-1.5 truncate text-gray-400">
+              <div class="hidden items-center gap-1.5 truncate text-gray-400 xl:flex">
                 {#if folder.owner === SHARED_OWNER}<Users size={13} class="text-blue-300" />{:else if folder.owner === SYSTEM_OWNER}<Shield size={13} />{/if}
                 {ownerLabel(folder.owner)}
               </div>
-              <div class="whitespace-normal break-words text-gray-500">{fmtStamp(folder)}</div>
-              <div class="text-gray-600" aria-hidden="true">—</div>
-              <div class="flex justify-end gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
+              <div class="hidden whitespace-normal break-words text-gray-500 xl:block">{fmtStamp(folder)}</div>
+              <div class="hidden text-gray-600 md:block" aria-hidden="true">—</div>
+              <!-- #682: actions stay visible below xl — hover-reveal alone is
+                   unreachable on touch/narrow layouts. -->
+              <div class="flex justify-end gap-1 opacity-100 transition xl:opacity-0 xl:group-hover:opacity-100 xl:group-focus-within:opacity-100">
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700" on:click|stopPropagation={() => navigate(folder.path)}>Open</button>
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700 disabled:opacity-30" disabled={!canChangeFolder(folder.path, $authStore.user)} on:click|stopPropagation={() => renameFolder(folder)}>Rename</button>
                 <button class="rounded px-2 py-1 text-xs text-red-300 hover:bg-red-500/10 disabled:opacity-30" disabled={!canChangeFolder(folder.path, $authStore.user)} on:click|stopPropagation={() => deleteFolder(folder)}>Delete</button>
@@ -342,7 +357,7 @@
               aria-selected={selected === lab.path}
               tabindex="0"
               data-testid={`lab-row-${lab.file}`}
-              class="group grid cursor-default grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] items-center gap-4 px-4 py-2 text-sm {selected ===
+              class="group grid cursor-default grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4 md:grid-cols-[minmax(0,1fr)_6.5rem_auto] xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] {selected ===
               lab.path
                 ? 'bg-blue-500/15'
                 : 'hover:bg-gray-800/60'}"
@@ -363,11 +378,11 @@
                   </span>
                 {/if}
               </div>
-              <div class="truncate text-gray-400">{ownerLabel(lab.owner)}</div>
-              <div class="whitespace-normal break-words text-gray-500">{fmtStamp(lab)}</div>
+              <div class="hidden truncate text-gray-400 xl:block">{ownerLabel(lab.owner)}</div>
+              <div class="hidden whitespace-normal break-words text-gray-500 xl:block">{fmtStamp(lab)}</div>
               <!-- #479 — stacked vertically to keep the column narrow; the
                    name column takes the freed horizontal space. -->
-              <div class="flex min-w-0 flex-col gap-1 text-[11px] leading-tight text-gray-400" data-testid="lab-resources">
+              <div class="hidden min-w-0 flex-col gap-1 text-[11px] leading-tight text-gray-400 md:flex" data-testid="lab-resources">
                 {#if (lab.nodes_running ?? 0) > 0 && lab.resources}
                   <span
                     class="inline-flex items-center gap-1.5"
@@ -388,7 +403,7 @@
                   <span class="text-gray-600">—</span>
                 {/if}
               </div>
-              <div class="flex justify-end gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
+              <div class="flex justify-end gap-1 opacity-100 transition xl:opacity-0 xl:group-hover:opacity-100 xl:group-focus-within:opacity-100">
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700" on:click|stopPropagation={() => openLab(lab)}>Open</button>
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700 disabled:opacity-30" disabled={busy} on:click|stopPropagation={() => openMovePicker(lab)}>Move…</button>
                 <button class="rounded px-2 py-1 text-xs text-red-300 hover:bg-red-500/10" on:click|stopPropagation={() => deleteLab(lab)}>Delete</button>

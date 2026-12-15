@@ -1303,6 +1303,36 @@ async def test_delete_network_removes_bridge(
 
 
 @pytest.mark.asyncio
+async def test_legacy_lab_delete_network_keeps_its_id_retired_603(
+    instance_id, settings, helper_mocks, stub_publish, labs_dir
+):
+    """A lab without meta.last_network_id must record the deleted network's
+    id before freeing it, or the next network reuses it."""
+    lab_name = _seed_lab(labs_dir, lab_id="del-legacy-lab")
+    document = json.loads((labs_dir / lab_name).read_text())
+    assert "last_network_id" not in document["meta"]
+    for net_id in (1, 2):
+        document["networks"][str(net_id)] = {
+            "id": net_id,
+            "name": f"lan{net_id}",
+            "type": "linux_bridge",
+            "visibility": True,
+            "implicit": False,
+            "config": {},
+        }
+    (labs_dir / lab_name).write_text(json.dumps(document))
+
+    await NetworkService().delete_network(lab_name, 2)
+
+    saved = json.loads((labs_dir / lab_name).read_text())
+    assert list(saved["networks"]) == ["1"]
+    assert saved["meta"]["last_network_id"] == 2
+
+    created = await NetworkService().create_network(lab_name, {"name": "next"})
+    assert created["id"] == 3, "deleted network id 2 was reused"
+
+
+@pytest.mark.asyncio
 async def test_delete_network_tolerates_already_absent_bridge(
     instance_id, settings, monkeypatch, stub_publish, labs_dir
 ):
@@ -1826,12 +1856,16 @@ def test_ensure_lab_bridges_skips_link_up_when_already_up(
 ):
     """#277: when sysfs already shows the bridge admin-up, the privileged
     link-up spawn is skipped — but the bridge still counts as raised
-    (ensured). This is the steady-state lab-open path."""
+    (ensured). This is the steady-state lab-open path. #444 keeps the skip
+    only when the bridge's group_fwd_mask is already the lab mask."""
     lab_id = "ensure-lab-up-1b"
     bridge = host_net.bridge_name(lab_id, 1)
     link_up_calls: list[str] = []
     monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
     monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, True))
+    monkeypatch.setattr(
+        host_net, "bridge_group_fwd_mask", lambda n: host_net.GROUP_FWD_MASK
+    )
     lab_name = _seed_lab_with_links(
         labs_dir,
         lab_id,
@@ -1849,6 +1883,155 @@ def test_ensure_lab_bridges_skips_link_up_when_already_up(
 
     assert summary["created"] == [bridge]
     assert summary["raised"] == [bridge]
+    assert link_up_calls == []
+
+
+@pytest.mark.parametrize("mask", [0, None])
+def test_ensure_lab_bridges_reconciles_mask_on_already_up_bridge(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir, mask
+):
+    """#444: a pre-existing bridge that is already admin-up but whose
+    group_fwd_mask is not the lab mask (0 = kernel default, None =
+    unreadable) still gets link_up on lab open — the helper applies the
+    mask there, so the bridge converges without a node start."""
+    lab_id = "ensure-lab-up-1c"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, True))
+    monkeypatch.setattr(host_net, "bridge_group_fwd_mask", lambda n: mask)
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[
+            {
+                "id": "lnk_001",
+                "from": {"node_id": 7, "interface_index": 0},
+                "to": {"network_id": 1},
+            }
+        ],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["raised"] == [bridge]
+    assert link_up_calls == [bridge]
+
+
+def test_ensure_lab_bridges_raises_admin_down_bridge_even_with_mask(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir
+):
+    """#277+#444: admin-down always wins — link_up is called even when the
+    group_fwd_mask is already correct."""
+    lab_id = "ensure-lab-up-1d"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, False))
+    monkeypatch.setattr(
+        host_net, "bridge_group_fwd_mask", lambda n: host_net.GROUP_FWD_MASK
+    )
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[
+            {
+                "id": "lnk_001",
+                "from": {"node_id": 7, "interface_index": 0},
+                "to": {"network_id": 1},
+            }
+        ],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["raised"] == [bridge]
+    assert link_up_calls == [bridge]
+
+
+@pytest.mark.parametrize("mask", [0, None])
+def test_ensure_lab_bridges_reconciles_mask_on_unlinked_bridge(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir, mask
+):
+    """#717: a network with no links still gets its bridge's
+    group_fwd_mask reconciled on lab open — link_up is spawned when the
+    existing bridge's mask is wrong/unreadable, even though an unlinked
+    bridge is otherwise left alone."""
+    lab_id = "ensure-lab-up-1e"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, True))
+    monkeypatch.setattr(host_net, "bridge_group_fwd_mask", lambda n: mask)
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["created"] == [bridge]
+    assert summary["raised"] == [bridge]
+    assert link_up_calls == [bridge]
+
+
+def test_ensure_lab_bridges_skips_link_up_for_unlinked_bridge_with_correct_mask(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir
+):
+    """#717+#277: an unlinked bridge that exists with the correct mask
+    needs no spawn at all."""
+    lab_id = "ensure-lab-up-1f"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (True, None, True))
+    monkeypatch.setattr(
+        host_net, "bridge_group_fwd_mask", lambda n: host_net.GROUP_FWD_MASK
+    )
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["created"] == [bridge]
+    assert summary["raised"] == []
+    assert link_up_calls == []
+
+
+def test_ensure_lab_bridges_unlinked_missing_bridge_skips_mask_check(
+    instance_id, settings, helper_mocks, monkeypatch, labs_dir
+):
+    """#717: when the bridge does not exist (the sandbox shape), the mask
+    check is skipped entirely — no read, no spawn for an unlinked network."""
+    lab_id = "ensure-lab-up-1g"
+    bridge = host_net.bridge_name(lab_id, 1)
+    link_up_calls: list[str] = []
+    monkeypatch.setattr(host_net, "link_up", lambda n: link_up_calls.append(n))
+    monkeypatch.setattr(host_net, "link_state", lambda n: (False, None, False))
+    monkeypatch.setattr(
+        host_net,
+        "bridge_group_fwd_mask",
+        lambda n: pytest.fail("mask must not be read for a missing bridge"),
+    )
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        lab_id,
+        networks={"1": {"id": 1, "name": "lan"}},
+        links=[],
+    )
+
+    summary = NetworkService().ensure_lab_bridges(lab_name)
+
+    assert summary["created"] == [bridge]
+    assert summary["raised"] == []
     assert link_up_calls == []
 
 
@@ -2383,6 +2566,111 @@ async def test_patch_network_refuses_config_mutation_on_bridge_cloud(
     saved = json.loads((labs_dir / lab_name).read_text())
     assert saved["networks"]["1"]["config"] == {"host_bridge": "br-eth0"}
     assert saved["networks"]["1"]["runtime"]["bridge_name"] == "br-eth0"
+
+
+@pytest.mark.asyncio
+async def test_patch_network_allows_bridge_cloud_rename_and_placement(
+    instance_id, settings, helper_mocks, stub_publish, labs_dir
+):
+    """#668: a bridge_cloud rename (and canvas placement) lands, while
+    type and ``config.host_bridge`` stay exactly as created."""
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        "patch-bc-rename",
+        networks={
+            "1": {
+                "id": 1,
+                "name": "bc",
+                "type": "bridge_cloud",
+                "left": 1,
+                "top": 2,
+                "icon": "old.svg",
+                "config": {"host_bridge": "br-eth0"},
+                "runtime": {"bridge_name": "br-eth0", "driver": "bridge_cloud"},
+            }
+        },
+        links=[],
+    )
+
+    # Rename alone, as the canvas sends it (name only).
+    payload, event_type = await NetworkService().patch_network(
+        lab_name, 1, {"name": "uplink"}
+    )
+    assert event_type == "network_updated"
+    assert payload["name"] == "uplink"
+    assert payload["type"] == "bridge_cloud"
+    assert payload["config"] == {"host_bridge": "br-eth0"}
+
+    # Placement fields ride the same rename-only allowlist.
+    payload, _ = await NetworkService().patch_network(
+        lab_name,
+        1,
+        {
+            "name": "fy-lab-net",
+            "left": 10,
+            "top": 20,
+            "icon": "01-Cloud-Default.svg",
+            "visibility": False,
+        },
+    )
+    assert payload["name"] == "fy-lab-net"
+    assert payload["left"] == 10
+    assert payload["top"] == 20
+    assert payload["icon"] == "01-Cloud-Default.svg"
+    assert payload["visibility"] is False
+
+    # An identical type echo is a no-op, not a type change.
+    payload, _ = await NetworkService().patch_network(
+        lab_name, 1, {"name": "uplink-2", "type": "bridge_cloud"}
+    )
+    assert payload["name"] == "uplink-2"
+
+    saved = json.loads((labs_dir / lab_name).read_text())
+    record = saved["networks"]["1"]
+    assert record["type"] == "bridge_cloud"
+    assert record["config"] == {"host_bridge": "br-eth0"}
+    assert record["runtime"] == {"bridge_name": "br-eth0", "driver": "bridge_cloud"}
+
+
+@pytest.mark.asyncio
+async def test_patch_network_refuses_bridge_cloud_config_and_type_change_with_rename(
+    instance_id, settings, helper_mocks, stub_publish, labs_dir
+):
+    """#668: smuggling a config/type change alongside a rename is refused
+    atomically — the rename does not land either, and ``host_bridge``,
+    type and runtime stay untouched."""
+    lab_name = _seed_lab_with_links(
+        labs_dir,
+        "patch-bc-rename-refused",
+        networks={
+            "1": {
+                "id": 1,
+                "name": "bc",
+                "type": "bridge_cloud",
+                "config": {"host_bridge": "br-eth0"},
+                "runtime": {"bridge_name": "br-eth0", "driver": "bridge_cloud"},
+            }
+        },
+        links=[],
+    )
+    before = (labs_dir / lab_name).read_text()
+
+    for patch in (
+        {"name": "uplink", "config": {"host_bridge": "br-eth1"}},
+        {"name": "uplink", "config": {"host_bridge": "br-eth0"}},
+        {"name": "uplink", "type": "linux_bridge"},
+        {"name": "uplink", "type": "nat_cloud", "config": {}},
+    ):
+        with pytest.raises(NetworkServiceError) as ei:
+            await NetworkService().patch_network(lab_name, 1, patch)
+        assert ei.value.code == 422, patch
+        assert (labs_dir / lab_name).read_text() == before
+
+    saved = json.loads((labs_dir / lab_name).read_text())
+    record = saved["networks"]["1"]
+    assert record["name"] == "bc"
+    assert record["type"] == "bridge_cloud"
+    assert record["config"] == {"host_bridge": "br-eth0"}
 
 
 @pytest.mark.asyncio

@@ -94,6 +94,7 @@ from app.services.node_catalog_service import NodeCatalogService
 from app.services.cloud_inventory_service import SharedCloudReferenceError
 from app.services.shared_network_service import patch_violation
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
+from app.services.node_config_backup import ConfigBackupError
 from app.services.cluster.protocol import ACTIVE_STATES, ClusterError
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import StartView, cluster_service
@@ -1174,9 +1175,15 @@ def _visible_node(node: dict) -> dict:
     # environment, arbitrary extras and host endpoints are session data.
     from app.request_context import current_credential
 
-    if not current_credential():
-        return node
-    return {key: value for key, value in node.items() if key in _TOKEN_NODE_FIELDS}
+    from app.services.node_launch_options import visible_launch_options
+
+    result = dict(node) if not current_credential() else {
+        key: value for key, value in node.items() if key in _TOKEN_NODE_FIELDS
+    }
+    launch_options = visible_launch_options(node)
+    if launch_options is not None:
+        result["launch_options"] = launch_options
+    return result
 
 
 @router.get("/{lab_path:path}/nodes", dependencies=[LAB_ACCESS])
@@ -2732,6 +2739,203 @@ async def download_iol_snapshot(
     return _IolSnapshotDownload(data, node_id)
 
 
+@router.post(
+    "/{lab_path:path}/nodes/{node_id}/config-backup",
+    dependencies=[LAB_ACCESS],
+    summary="Capture a node configuration backup",
+)
+async def capture_config_backup(
+    lab_path: str,
+    node_id: int,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Back up the node's persisted configuration files (#428).
+
+    Reads the declared recipe's files from the node's disk: read-only
+    extraction while stopped, a point-in-time QMP copy while running. The
+    guest is never written to and no guest command is issued.
+    """
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = _read_lab_data(scoped_path)
+        manifest, cancelled = await run_mutation(
+            lambda: NodeRuntimeService().capture_config_backup(data, node_id)
+        )
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except FileNotFoundError:
+        return {
+            "code": 404,
+            "status": "fail",
+            "message": "Lab does not exist (60038).",
+        }
+    except ConfigBackupError as e:
+        return {
+            "code": e.status,
+            "status": "fail",
+            "message": e.message,
+        }
+    except NodeRuntimeError as e:
+        return {
+            "code": 400,
+            "status": "fail",
+            "message": str(e),
+        }
+    except PermissionError as e:
+        return {
+            "code": 403,
+            "status": "fail",
+            "message": str(e),
+        }
+
+    manifest = manifest if isinstance(manifest, dict) else {}
+    captured = [
+        entry for entry in manifest.get("files") or [] if isinstance(entry, dict)
+    ]
+    summary = {
+        "name": manifest.get("name"),
+        "method": manifest.get("method"),
+        "consistency": manifest.get("consistency"),
+        "captured_at": manifest.get("captured_at"),
+        "template": manifest.get("template"),
+        "image": manifest.get("image"),
+        "files": len(captured),
+        "bytes": sum(int(entry.get("bytes") or 0) for entry in captured),
+        "digest": manifest.get("digest"),
+    }
+    await notify_after_mutation(
+        audit_service.record(
+            "node.config_backup",
+            actor=current_user.username,
+            **audit_service.node_context(
+                data,
+                node_id,
+                scoped_path,
+                detail={
+                    "backup": summary["name"],
+                    "method": summary["method"],
+                    "consistency": summary["consistency"],
+                    "files": summary["files"],
+                    "bytes": summary["bytes"],
+                    "digest": summary["digest"],
+                },
+            ),
+        ),
+        cancelled,
+    )
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Node configuration backup captured.",
+        "data": summary,
+    }
+
+
+@router.get(
+    "/{lab_path:path}/nodes/{node_id}/config-backups",
+    dependencies=[LAB_ACCESS],
+    summary="List a node's configuration backups",
+)
+async def list_config_backups(
+    lab_path: str,
+    node_id: int,
+    current_user: UserRead = Depends(get_current_user),
+):
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+    except LegacyLabSchemaError as exc:
+        return _json_error(422, _legacy_schema_response(exc))
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+    except PermissionError:
+        return _json_error(403, {"code": 403, "status": "fail", "message": "Access denied."})
+    try:
+        backups, cancelled = await run_mutation(
+            lambda: NodeRuntimeService().list_config_backups(data, node_id)
+        )
+    except ConfigBackupError as e:
+        return _json_error(e.status, {"code": e.status, "status": "fail", "message": e.message})
+    except NodeRuntimeError as e:
+        return _json_error(400, {"code": 400, "status": "fail", "message": str(e)})
+    if cancelled:
+        raise asyncio.CancelledError
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Node configuration backups.",
+        "data": {"backups": list(backups or [])},
+    }
+
+
+class _ConfigBackupDownload(Response):
+    media_type = "application/x-tar"
+
+    def __init__(self, lab_data: dict, node_id: int, backup_name: str):
+        super().__init__()
+        self.lab_data = lab_data
+        self.node_id = node_id
+        self.backup_name = backup_name
+
+    async def __call__(self, scope, receive, send):
+        # Acquire the descriptor inside the ASGI response lifetime, so cancellation
+        # between the route returning and the response starting cannot leak it.
+        try:
+            archive, cancelled = await run_mutation(
+                lambda: NodeRuntimeService().open_config_backup(
+                    self.lab_data, self.node_id, self.backup_name
+                )
+            )
+        except ConfigBackupError as exc:
+            error = _json_error(
+                exc.status, {"code": exc.status, "status": "fail", "message": exc.message}
+            )
+            await error(scope, receive, send)
+            return
+        except NodeRuntimeError as exc:
+            error = _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
+            await error(scope, receive, send)
+            return
+        with archive:
+            if cancelled:
+                raise asyncio.CancelledError
+            response = StreamingResponse(
+                iter(partial(archive.read, 64 * 1024), b""),
+                media_type=self.media_type,
+                headers={
+                    "Content-Disposition": f'attachment; filename="node-{self.node_id}-config-backup-{self.backup_name}"',
+                    "Cache-Control": "private, no-store",
+                },
+            )
+            await response(scope, receive, send)
+
+
+@router.get(
+    "/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}",
+    dependencies=[LAB_ACCESS],
+    summary="Download a node configuration backup",
+    response_class=_ConfigBackupDownload,
+    status_code=200,
+    responses={200: {"content": {"application/x-tar": {"schema": {"type": "string", "format": "binary"}}}}},
+)
+async def download_config_backup(
+    lab_path: str,
+    node_id: int,
+    backup_name: str,
+    current_user: UserRead = Depends(get_current_user),
+):
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+    except LegacyLabSchemaError as exc:
+        return _json_error(422, _legacy_schema_response(exc))
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+    except PermissionError:
+        return _json_error(403, {"code": 403, "status": "fail", "message": "Access denied."})
+    return _ConfigBackupDownload(data, node_id, backup_name)
+
+
 @router.get("/{lab_path:path}/nodes/{node_id}/wipe", dependencies=[LAB_ACCESS],
           summary="Wipe a node",
           description="State-changing GET, kept for API compatibility. Stops the node and deletes its runtime files.",
@@ -3575,15 +3779,24 @@ async def update_network(
                         "networks; cannot set it on a non-bridge_cloud record."
                     ),
                 }
-        if current_type == "bridge_cloud" and "config" in patch:
-            return {
-                "code": 422,
-                "status": "fail",
-                "message": (
-                    "Cannot mutate config on a bridge_cloud network; "
-                    "delete and recreate to retarget the host bridge."
-                ),
-            }
+        # #668: same narrow allowlist as NetworkService.patch_network —
+        # rename/placement fields only (an identical ``type`` echo is a
+        # no-op); any ``config`` (even empty) stays refused so
+        # ``host_bridge`` cannot be re-targeted after create.
+        if current_type == "bridge_cloud":
+            allowed = {"name", "left", "top", "icon", "visibility"}
+            keys = set(patch)
+            if new_type is not None and new_type == current_type:
+                keys.discard("type")
+            if "config" in patch or not keys <= allowed:
+                return {
+                    "code": 422,
+                    "status": "fail",
+                    "message": (
+                        "Cannot mutate config on a bridge_cloud network; "
+                        "delete and recreate to retarget the host bridge."
+                    ),
+                }
 
         violation = patch_violation(network, patch)
         if violation:
@@ -3680,6 +3893,8 @@ async def delete_network(
                 "message": "Network does not exist.",
             }
 
+        # #603: record the ids in use, the deleted ones included, before they are freed.
+        keep_ids_retired(data)
         networks.pop(str(network_id))
         for node in data.get("nodes", {}).values():
             for interface in node.get("interfaces", []):

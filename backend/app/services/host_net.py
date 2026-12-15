@@ -1321,6 +1321,30 @@ def link_state(name: str) -> tuple[bool, str | None, bool]:
     return True, master, admin_up
 
 
+# #444: the mask the privileged helper applies to lab network bridges
+# (deploy/nova-ve-net.py GROUP_FWD_MASK). Mirrored here so the lab-open
+# reconcile can tell a pre-#444 bridge (kernel default 0) from one already
+# carrying it, without spawning the helper.
+GROUP_FWD_MASK = 0xFFF8
+
+
+def bridge_group_fwd_mask(name: str) -> int | None:
+    """``group_fwd_mask`` of a host bridge, read unprivileged from sysfs.
+
+    ``None`` when unreadable — missing link, no such file, garbage content,
+    or sandbox mode (the kernel holds nothing there, mirroring
+    :func:`link_state`). A caller that knows the bridge exists treats
+    ``None`` as "mask not known to be correct".
+    """
+    if sandbox_mode() or "/" in name:
+        return None
+    try:
+        text = (_SYSFS_NET / name / "bridge" / "group_fwd_mask").read_text().strip()
+        return int(text, 0)
+    except (OSError, ValueError):
+        return None
+
+
 def tap_add(name: str) -> None:
     """Create a Linux TAP device with ``name`` via the privileged helper.
 

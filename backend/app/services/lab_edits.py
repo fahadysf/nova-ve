@@ -55,7 +55,9 @@ from app.services.lab_service import (
 )
 from app.services.link_service import _recompute_mac_registry
 from app.services.network_service import _network_name_in_use
+from app.services.node_launch_options import QemuLaunchChanges, check_qemu_launch_overrides, visible_launch_options
 from app.services.node_settings import NodeSettingsRefusal, check_node_icon, check_node_settings, planned_mac_collision
+from app.services.template_service import TemplateError, TemplateService
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +158,8 @@ class EditNodeSettings(_Authored):
     """New launch settings for one existing node, with the bounds of a new node.
 
     Omitting a field leaves it as it is. ``second_console: null`` clears the
-    secondary console; no other field takes ``null``.
+    secondary console. Individual launch options accept ``null`` to restore
+    their template defaults.
     """
 
     node_id: int = Field(ge=1)
@@ -168,11 +171,12 @@ class EditNodeSettings(_Authored):
     second_console: ConsoleMode | None = None
     icon: str | None = Field(default=None, max_length=255, pattern=r"^[^/\\\x00]*$")
     delay: int | None = Field(default=None, ge=0)
+    launch_options: QemuLaunchChanges | None = None
     interfaces: list[EditInterface] = Field(default_factory=list, max_length=256)
 
     @model_validator(mode="after")
     def changes(self):
-        given = self.model_fields_set & set(SETTING_FIELDS)
+        given = self.model_fields_set & {*SETTING_FIELDS, "launch_options"}
         nulls = sorted(field for field in given if getattr(self, field) is None and field != "second_console")
         if nulls:
             raise ValueError(f"{', '.join(nulls)} cannot be null; omit the ones to leave unchanged")
@@ -458,6 +462,56 @@ def _over_quota(path: str, node_id: int, node: dict, limits: tuple[int, int]) ->
     return None
 
 
+def _launch_option_settings(spec: EditNodeSettings, node: dict, path: str) -> tuple[dict, list[dict]]:
+    """Merge typed launch options and report only the credential-visible values."""
+    if spec.launch_options is None:
+        return {}, []
+    previous = visible_launch_options(node)
+    if previous is None:
+        raise EditError(
+            422, "invalid_edit", f"{path}.launch_options: supported only for QEMU nodes.",
+            path=f"{path}.launch_options", node_id=spec.node_id,
+        )
+    requested = spec.launch_options.model_dump(exclude_unset=True)
+    existing = node.get("extras")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    defaults = {}
+    if any(value is None for value in requested.values()):
+        try:
+            default_extras = TemplateService().template_extras("qemu", node.get("template", ""))
+            defaults = visible_launch_options({"type": "qemu", "extras": default_extras}) or {}
+        except TemplateError:
+            # A lab with a removed template still allows removal of stored overrides.
+            pass
+    changed_options = {}
+    for key, requested_value in requested.items():
+        value = defaults.get(key) if requested_value is None else requested_value
+        if value is None:
+            if key not in merged:
+                continue
+            del merged[key]
+        else:
+            if value == previous.get(key):
+                continue
+            merged[key] = value
+        changed_options[key] = value
+    if not changed_options:
+        return merged, []
+    try:
+        check_qemu_launch_overrides(merged, changed_options)
+    except ValueError as exc:
+        raise EditError(
+            409, "launch_option_conflict", str(exc), path=f"{path}.launch_options", node_id=spec.node_id,
+        ) from None
+    return merged, [
+        {
+            "node_id": spec.node_id, "node": node.get("name", spec.node_id),
+            "field": f"launch_options.{key}", "before": previous.get(key), "after": value,
+        }
+        for key, value in changed_options.items()
+    ]
+
+
 def _settings(batch: LabEditBatch, candidate: dict, live: dict, *, filename: str, limits) -> dict:
     """Change the settings of existing nodes by the rules of ``PUT /nodes/{id}``.
 
@@ -486,6 +540,9 @@ def _settings(batch: LabEditBatch, candidate: dict, live: dict, *, filename: str
             field: getattr(spec, field) for field in SETTING_FIELDS
             if field in spec.model_fields_set and getattr(spec, field) != node.get(field)
         }
+        extras, launch_changes = _launch_option_settings(spec, node, path)
+        if launch_changes:
+            payload["extras"] = extras
         running = bool(payload) and labs._node_is_running(live, spec.node_id)
         try:
             check_node_settings(node, payload, node_running=running, restart_fields=RESTART_FIELDS)
@@ -493,9 +550,10 @@ def _settings(batch: LabEditBatch, candidate: dict, live: dict, *, filename: str
                 check_node_icon(payload["icon"])
         except NodeSettingsRefusal as exc:
             if exc.reason == "node_running":
-                where = f"{path}.{exc.fields[0]}" if len(exc.fields) == 1 else path
+                fields = ["launch_options" if field == "extras" else field for field in exc.fields]
+                where = f"{path}.{fields[0]}" if len(fields) == 1 else path
                 raise EditError(
-                    409, "node_running", f"Stop {name} before changing {', '.join(exc.fields)}.",
+                    409, "node_running", f"Stop {name} before changing {', '.join(fields)}.",
                     path=where, node_id=spec.node_id,
                 ) from exc
             raise EditError(422, "invalid_edit", f"{path}: {exc}", path=path, node_id=spec.node_id) from exc
@@ -527,6 +585,9 @@ def _settings(batch: LabEditBatch, candidate: dict, live: dict, *, filename: str
                 raise refusal
         deferred = []
         reported = len(report["changed"]) + len(report["interfaces_changed"])
+        if launch_changes:
+            node["extras"] = payload.pop("extras")
+            report["changed"].extend(launch_changes)
         for field, value in payload.items():
             before = node.get(field)
             if before == value:

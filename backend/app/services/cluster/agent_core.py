@@ -39,7 +39,7 @@ from app.services.node_runtime_service import (
 _logger = logging.getLogger("nova-ve.cluster.agent")
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-_ACTIONS = ("start", "stop", "wipe", "reconcile_links", "iol_snapshot")
+_ACTIONS = ("start", "stop", "wipe", "reconcile_links", "iol_snapshot", "config_backup")
 
 
 def as_host(function):
@@ -212,6 +212,10 @@ class AgentCore:
                 runtime.wipe_node(lab, node_id)
             elif action == "iol_snapshot":
                 runtime.capture_iol_snapshot(lab, node_id)
+            elif action == "config_backup":
+                # The manifest rides back inside the operation record so the
+                # controller can report what was captured (never file contents).
+                outcome.update(runtime.capture_config_backup(lab, node_id) or {})
             else:
                 outcome["links"] = self._reconcile_links(runtime, lab, lab_id, node_id)
         except Exception as exc:  # noqa: BLE001 - every failure is reported, never lost
@@ -476,6 +480,13 @@ class AgentCore:
                 )
             if name == "qemu_preview":
                 return runtime.qemu_command_preview(lab, node_id)
+            if name == "config_backups":
+                from app.services.node_config_backup import ConfigBackupError
+
+                try:
+                    return runtime.list_config_backups(lab, node_id)
+                except ConfigBackupError as exc:
+                    raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
         except NodeRuntimeError as exc:
             raise ClusterError("runtime_error", str(exc), status=400) from exc
         raise ClusterError("invalid_request", f"Unknown query {name!r}.", status=400)
@@ -484,6 +495,17 @@ class AgentCore:
     def open_iol_snapshot(self, lab: dict[str, Any], node_id: int):
         try:
             return NodeRuntimeService().open_iol_snapshot(lab, node_id)
+        except NodeRuntimeError as exc:
+            raise ClusterError("runtime_error", str(exc), status=400) from exc
+
+    @as_host
+    def open_config_backup(self, lab: dict[str, Any], node_id: int, name: str):
+        from app.services.node_config_backup import ConfigBackupError
+
+        try:
+            return NodeRuntimeService().open_config_backup(lab, node_id, name)
+        except ConfigBackupError as exc:
+            raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
         except NodeRuntimeError as exc:
             raise ClusterError("runtime_error", str(exc), status=400) from exc
 

@@ -243,6 +243,9 @@ async def test_draft_snippet_reports_errors_and_attaches_no_draft(client, who, l
     assert len(results) == 4
     first = results[0]["untrusted_data"]
     assert first["valid"] is False and first["errors"] and first["definition"] is None
+    # The first refusal names the whole skeleton (#661), not one rule at a time.
+    assert first["required"] == ["version", "id", "name", "console", "prompt", "errors", "steps"]
+    assert "Required keys" in first["note"] and "1-32" in first["note"]
     assert results[1]["untrusted_data"]["valid"] is False
     assert "too_large" in json.dumps(results[2]) and 'Send "yaml"' in results[3]["untrusted_message"]
     steps = [item for item in snapshot["steps"] if item["tool"] == "draft_snippet"]

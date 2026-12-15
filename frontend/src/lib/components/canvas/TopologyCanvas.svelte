@@ -102,7 +102,7 @@
     type LinkChangeEvent,
     type NodeRuntimeEvent,
   } from '$lib/stores/labWs';
-  import { createNodeCatalogLoader, type NodeCatalogLoader } from '$lib/services/nodeCatalogLoader';
+  import { createNodeCatalogLoader, findNodeTemplate, type NodeCatalogLoader } from '$lib/services/nodeCatalogLoader';
   import { deriveEdges, attachRouteObstacles, slotPosition } from '$lib/services/canvasEdges';
   import { createdFromLinkResponse, type LinkCreateResponse } from '$lib/services/linkCreate';
   import {
@@ -464,6 +464,9 @@
   /** Nodes awaiting delete confirmation (#338, #527); no DELETE is sent until confirmed. */
   let nodeDeleteConfirm: Array<{ id: number; name: string }> | null = null;
   let nodeDeleteBusy = false;
+  /** Node awaiting wipe confirmation (#522); no wipe request is sent until confirmed. */
+  let nodeWipeConfirm: { id: number; name: string } | null = null;
+  let nodeWipeBusy = false;
 
   // #268 — the node the context menu currently targets. The Console entry
   // renders one pill per available console mode from this node's config.
@@ -528,11 +531,7 @@
   }
 
   function resolveNodeCapabilities(node: NodeData): TemplateCapabilities {
-    const templateCapabilities = node.capabilities ?? nodeCatalog?.templates.find(
-      (template) =>
-        template.key === node.template &&
-        (template.type === node.type || (node.type === 'iou' && template.type === 'iol'))
-    )?.capabilities;
+    const templateCapabilities = node.capabilities ?? findNodeTemplate(nodeCatalog?.templates ?? [], node)?.capabilities;
     return templateCapabilities ?? defaultTemplateCapabilities;
   }
 
@@ -1983,6 +1982,12 @@
       return;
     }
 
+    if (action === 'wipe') {
+      // #522: confirm first — wipe discards the node's disks and saved state.
+      nodeWipeConfirm = { id: decoded.id, name: node.name || `node ${decoded.id}` };
+      return;
+    }
+
     if (action === 'iol-snapshot') {
       await runIolSnapshot(node);
       return;
@@ -2009,6 +2014,7 @@
       zenMode ||
       nodeDeleteBusy ||
       nodeDeleteConfirm ||
+      nodeWipeConfirm ||
       nodeModalOpen ||
       networkModalOpen ||
       (typeof document !== 'undefined' &&
@@ -2102,6 +2108,28 @@
       }
     } finally {
       nodeDeleteBusy = false;
+    }
+  }
+
+  async function confirmNodeWipe() {
+    if (!nodeWipeConfirm || nodeWipeBusy) return;
+    const target = nodeWipeConfirm;
+    const node = $labState.nodes[String(target.id)];
+    if (!node) {
+      nodeWipeConfirm = null;
+      return;
+    }
+    nodeWipeBusy = true;
+    try {
+      const settled = await runNodeLifecycle('wipe', node);
+      // Only close on a settled wipe; otherwise keep the dialog so the user
+      // can retry or cancel (mirrors the delete dialog's failed targets).
+      if (settled) nodeWipeConfirm = null;
+    } catch {
+      // apiRequest already surfaced the error; keep the dialog so the user
+      // can retry the wipe or cancel.
+    } finally {
+      nodeWipeBusy = false;
     }
   }
 
@@ -3663,15 +3691,21 @@
             disabled={menuDhcpPending}
             title={menuSharing?.role === 'member'
               ? 'Settings are managed by the lab that owns this network.'
-              : menuNetwork.type === 'nat_cloud'
-                ? 'DHCP and name settings'
-                : 'Name, subnet and DHCP settings'}
+              : menuNetwork.type === 'bridge_cloud'
+                ? 'Name only; the host bridge is fixed at creation'
+                : menuNetwork.type === 'nat_cloud'
+                  ? 'DHCP and name settings'
+                  : 'Name, subnet and DHCP settings'}
             on:click|preventDefault|stopPropagation={() => handleNetworkConfigure(menu?.targetId ?? '')}
           >
             <span>Configure…</span>
             <span class="flex items-center gap-1.5">
               <span class="text-[9px] uppercase tracking-wide text-gray-500">
-                {menuSharing?.role === 'member' ? 'Read-only' : dhcpEnabled(menuNetwork) ? 'DHCP on' : 'DHCP off'}
+                {menuSharing?.role === 'member'
+                  ? 'Read-only'
+                  : menuNetwork.type === 'bridge_cloud'
+                    ? 'Host bridge fixed'
+                    : dhcpEnabled(menuNetwork) ? 'DHCP on' : 'DHCP off'}
               </span>
               <Settings2 class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
             </span>
@@ -3826,6 +3860,17 @@
       testId="node-delete-confirm"
       on:confirm={confirmNodeDelete}
       on:cancel={() => (nodeDeleteConfirm = null)}
+    />
+  {/if}
+  {#if nodeWipeConfirm}
+    <DeleteConfirmDialog
+      title={`Wipe node "${nodeWipeConfirm.name}"?`}
+      message="Its disks and saved configuration will be discarded. This cannot be undone."
+      confirmLabel="Wipe node"
+      busy={nodeWipeBusy}
+      testId="node-wipe-confirm"
+      on:confirm={confirmNodeWipe}
+      on:cancel={() => (nodeWipeConfirm = null)}
     />
   {/if}
   <div hidden={hideNetworkModal} inert={hideNetworkModal}>

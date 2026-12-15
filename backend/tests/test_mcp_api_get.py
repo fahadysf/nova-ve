@@ -71,6 +71,8 @@ DENIED = [
     f"{LAB}/snippets/runs/run1/files/cap1",
     f"{LAB}/snippets/runs/run1/files/cap1/content",
     f"{NODE}/iol-snapshot",
+    f"{NODE}/config-backups",  # config backup listing: no assistant tooling (#428)
+    f"{NODE}/config-backups/20260101T000000Z-stopped.tar",  # secret-bearing config archive
     f"{NODE}/console",  # session launchers
     f"{NODE}/telnet",
     f"{NODE}/rdp",

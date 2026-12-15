@@ -124,10 +124,11 @@ describe('network DHCP state (#325)', () => {
     expect(dhcpToggle(network)).toEqual(expected);
   });
 
-  it('offers Configure on NAT-Clouds and lab bridges only', () => {
+  it('offers Configure on NAT-Clouds, lab bridges and Bridge-Clouds (#668)', () => {
     expect(networkConfigurable(net())).toBe(true);
     expect(networkConfigurable(net({ type: 'nat_cloud' }))).toBe(true);
-    expect(networkConfigurable(net({ type: 'bridge_cloud' }))).toBe(false);
+    // Rename-only: configurable, but dhcpToggle above still refuses it.
+    expect(networkConfigurable(net({ type: 'bridge_cloud' }))).toBe(true);
     expect(networkConfigurable(net({ type: 'pnet0' }))).toBe(false);
     expect(networkConfigurable(net({ implicit: true }))).toBe(false);
   });

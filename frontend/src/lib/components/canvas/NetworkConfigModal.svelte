@@ -181,8 +181,18 @@
       session += 1;
       returnFocusEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
       const editedBridge = editing && network !== null && networkKind(network) !== 'nat_cloud';
+      const editedKind = editing && network !== null ? networkKind(network) : '';
       name = editing ? (network?.name ?? '') : defaultName;
-      type = editing ? (editedBridge ? 'linux_bridge' : 'nat_cloud') : defaultType;
+      // #668: a Bridge-Cloud keeps its type on edit (rename only); mapping
+      // it to linux_bridge showed the bridge form and dispatched a type
+      // change the server rightly refuses.
+      type = editing
+        ? editedKind === 'bridge_cloud'
+          ? 'bridge_cloud'
+          : editedBridge
+            ? 'linux_bridge'
+            : 'nat_cloud'
+        : defaultType;
       cidr = editing ? configText('cidr') : '';
       gateway = editing ? configText('gateway') : '';
       dhcp = editing ? network?.config?.dhcp !== false : true;
@@ -209,7 +219,11 @@
       natCloudMode = 'new';
       selectedNatCloudId = '';
       natClouds = [];
-      selectedHostBridge = '';
+      // #668: on a Bridge-Cloud edit the stored host bridge is shown
+      // read-only; the create form starts unselected as before.
+      selectedHostBridge = editing && editedKind === 'bridge_cloud'
+        ? configText('host_bridge') || text(network?.runtime?.bridge_name)
+        : '';
       hostBridges = [];
       natCloudsError = null;
       natCloudsLoaded = false;
@@ -237,7 +251,9 @@
   $: if (needsNatCloudInventory && !natCloudsLoaded && !natCloudsLoading) {
     void loadCloudInventory();
   }
-  $: if (open && type === 'bridge_cloud' && !hostBridgesLoaded && !hostBridgesLoading) {
+  // #668: editing shows the stored host bridge read-only, so the host
+  // bridge inventory is only needed when creating one.
+  $: if (open && type === 'bridge_cloud' && !editing && !hostBridgesLoaded && !hostBridgesLoading) {
     void loadHostBridges();
   }
 
@@ -304,6 +320,9 @@
   $: member = editing && network !== null && networkSharing(network).role === 'member';
   $: natForm = !member && type === 'nat_cloud' && (editing || natCloudMode === 'new');
   $: bridgeForm = !member && type === 'linux_bridge';
+  // #668: editing a Bridge-Cloud can only rename it; its host bridge is
+  // read-only and no config is sent back.
+  $: bridgeCloudForm = editing && type === 'bridge_cloud';
   // A NAT-Cloud's subnet is fixed at creation; a bridge's once it has one.
   $: cidrLocked = editing && (type === 'nat_cloud' || text(stored.cidr) !== '');
   $: defaults = natDefaults(cidr);
@@ -361,7 +380,13 @@
   // The live-state warning describes the saved setting; once the user flips
   // the DHCP toggle it no longer applies to what will be saved.
   $: showLiveProblem = editing && !!liveStatus?.problem && liveDhcp?.enabled === currentDhcp;
-  $: kindLabel = type === 'nat_cloud' ? 'NAT-Cloud' : type === 'linux_bridge' ? 'bridge' : 'network';
+  $: kindLabel = type === 'nat_cloud'
+    ? 'NAT-Cloud'
+    : type === 'bridge_cloud'
+      ? 'Bridge-Cloud'
+      : type === 'linux_bridge'
+        ? 'bridge'
+        : 'network';
   // The saved setting is right but the server is not in that state.
   // Never combined with a rename, which must not fail because DHCP cannot start.
   $: repairOnly =
@@ -384,7 +409,9 @@
     Object.keys(liveErrors).length === 0 &&
     trimmedName.length > 0 &&
     (type !== 'nat_cloud' || natCloudMode !== 'existing' || selectedNatCloudId.length > 0) &&
-    (type !== 'bridge_cloud' || selectedHostBridge.length > 0) &&
+    // Creating a Bridge-Cloud needs a host bridge (#668: editing one is
+    // rename-only, so the stored read-only value is never re-required).
+    (type !== 'bridge_cloud' || editing || selectedHostBridge.length > 0) &&
     (type !== 'shared_network' || selectedShared !== null);
 
   async function loadCloudInventory() {
@@ -534,7 +561,13 @@
     const name = trimmedName;
     const submitType = type;
     if (editing) {
-      const editType = submitType === 'nat_cloud' ? 'nat_cloud' : 'linux_bridge';
+      // #668: never dispatch linux_bridge for a Bridge-Cloud rename (and
+      // no config is collected for it below, so the patch is name-only).
+      const editType = submitType === 'nat_cloud'
+        ? 'nat_cloud'
+        : submitType === 'bridge_cloud'
+          ? 'bridge_cloud'
+          : 'linux_bridge';
       if (member) {
         // Settings belong to the owning lab; a rename is all this lab can do.
       } else if (natForm && (dhcpChanged || repairOnly)) {
@@ -1167,8 +1200,24 @@
               the upstream network.
             </div>
             <label class="block space-y-1.5">
-              <span class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Host bridge</span>
-              {#if hostBridgesLoading}
+              <span class="flex items-center gap-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">
+                Host bridge
+                {#if bridgeCloudForm}<Lock class="h-3 w-3" aria-hidden="true" />{/if}
+              </span>
+              {#if bridgeCloudForm}
+                <input
+                  id="bridge-cloud-host-bridge"
+                  value={selectedHostBridge}
+                  type="text"
+                  readonly
+                  class={fieldClass(undefined, true)}
+                  data-testid="network-host-bridge-input"
+                  aria-describedby="bridge-cloud-host-bridge-note"
+                />
+                <p id="bridge-cloud-host-bridge-note" class="text-xs text-slate-400">
+                  Host bridge fixed at creation – delete and recreate to retarget
+                </p>
+              {:else if hostBridgesLoading}
                 <div class="rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-2 text-sm text-slate-400">
                   Loading host bridges…
                 </div>

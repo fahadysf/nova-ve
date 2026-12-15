@@ -1263,9 +1263,10 @@ async def test_the_disclosure_notice_comes_once_per_conversation(client, make_se
 
     first, events = await run_turn(client, turn_service)
     notices = [item["data"] for item in event(events, "notice")]
+    # A plain user (#625): the generic wording, with no endpoint named.
     assert notices == [{
         "reason": "console_disclosure",
-        "message": "Console output the assistant reads is sent to the configured model provider (http://model.test:11434/v1).",
+        "message": "Console output the assistant reads is sent to the configured model provider.",
     }]
     # Before the first console call's step, not after it.
     kinds = [item["event"] for item in events if item["event"] in ("notice", "step")]

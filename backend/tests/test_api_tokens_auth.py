@@ -1019,13 +1019,33 @@ class TestEditSettingsWithAToken:
         path = self.write_routers(labs)
 
         response = await http.post(self.EDITS, params={"mode": "apply"}, headers=bearer(raw), json={
-            "expected_revision": 3, "settings": [{"node_id": 1, "cpu": 2, "ram": 256}],
+            "expected_revision": 3, "settings": [{"node_id": 1, "cpu": 2, "ram": 256,
+                                                    "launch_options": {"boot_order": "dc"}}],
         })
 
         assert response.status_code == 201, response.text
-        assert [change["field"] for change in response.json()["data"]["diff"]["changed"]] == ["cpu", "ram"]
+        assert {change["field"] for change in response.json()["data"]["diff"]["changed"]} == {
+            "cpu", "ram", "launch_options.boot_order",
+        }
         saved = json.loads(path.read_text())
         assert (saved["nodes"]["1"]["cpu"], saved["nodes"]["1"]["ram"], saved["meta"]["revision"]) == (2, 256, 4)
+        assert saved["nodes"]["1"]["extras"] == {"uuid": "u-1", "boot_order": "dc"}
+
+    async def test_token_reads_safe_launch_options_without_other_extras(self, http, engine, labs):
+        seed(engine, user_row("alice"))
+        raw = await mint(engine, scopes=["labs:read"])
+        path = self.write_routers(labs)
+        document = json.loads(path.read_text())
+        document["nodes"]["1"]["extras"].update({"boot_order": "dc", "qemu_options": "private"})
+        path.write_text(json.dumps(document))
+
+        response = await http.get(self.EDITS.removesuffix("/edits") + "/nodes/1", headers=bearer(raw))
+
+        assert response.status_code == 200, response.text
+        node = response.json()["data"]
+        assert node["launch_options"]["boot_order"] == "dc"
+        assert "extras" not in node
+        assert "qemu_options" not in node["launch_options"]
 
     async def test_a_token_may_not_set_launch_overrides_or_reach_beyond_labs_write(self, http, engine, labs):
         seed(engine, user_row("alice"))
