@@ -166,6 +166,15 @@ describe('LabAssistant before sending', () => {
     expect(startAssistantTurn).not.toHaveBeenCalled();
   });
 
+  it('shows only the generic provider label without an endpoint or model (#625)', async () => {
+    loadLabAssistantStatus.mockResolvedValue(status({ provider: { label: 'the configured model provider' } }));
+    renderPanel();
+    const provider = await screen.findByTestId('assistant-provider');
+    expect(provider).toHaveTextContent('Requests go to the configured model provider.');
+    expect(provider).not.toHaveTextContent('model.test');
+    expect(provider).not.toHaveTextContent('test-model');
+  });
+
   it('stays silent when the server blocks the user', async () => {
     loadLabAssistantStatus.mockResolvedValue(status({ can_send: false, blocked_reason: 'usage_limit' }));
     renderPanel();

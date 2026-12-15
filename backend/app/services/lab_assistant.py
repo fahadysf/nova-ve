@@ -114,6 +114,8 @@ TOOLS_UNAVAILABLE_MESSAGE = (
 )
 PROGRESS_INTERVAL_SECONDS = 0.5
 HEARTBEAT_SECONDS = 15.0
+# The provider as non-administrators see it (#625): configured, but no endpoint or model.
+PROVIDER_LABEL = "the configured model provider"
 # The smallest prompt plus the output cap; a user with less headroom is refused
 # before a turn starts rather than after the model was called.
 MIN_RESERVATION_TOKENS = 500
@@ -1756,12 +1758,19 @@ class LabAssistantService:
             scoped, data = await self._read_scoped_lab(user, lab, credential)
             target = self._target_view(scoped, data)
         rejected = provider is not None and self._tools_active() and self._tools_known_unsupported(provider)
+        # Where the request will go, shown before anything is sent (#625): the endpoint and
+        # model are for administrators; everyone else sees only that a provider is configured.
+        provider_view = None
+        if provider is not None:
+            provider_view = (
+                {"url": model.provider_display_url(settings.LAB_ASSISTANT_BASE_URL), "model": provider.model}
+                if getattr(user, "role", None) == "admin"
+                else {"label": PROVIDER_LABEL}
+            )
         return {
             "enabled": True,
             "configured": provider is not None,
-            # Where the request will go, shown before anything is sent.
-            "provider": {"url": model.provider_display_url(settings.LAB_ASSISTANT_BASE_URL), "model": provider.model}
-            if provider is not None else None,
+            "provider": provider_view,
             "usage": usage,
             "active_requests": self._active_runs(),
             "limits": self._limits_view(),
@@ -1871,11 +1880,13 @@ class LabAssistantService:
         if conversation.console_disclosed:
             return
         conversation.console_disclosed = True
-        where = model.provider_display_url(self._settings().LAB_ASSISTANT_BASE_URL) or "the configured provider"
-        self._emit(turn, "notice", {
-            "reason": "console_disclosure",
-            "message": f"Console output the assistant reads is sent to the configured model provider ({where}).",
-        })
+        # The endpoint is named only for administrators (#625), as in the status view.
+        if getattr(turn.principal, "role", None) == "admin":
+            where = model.provider_display_url(self._settings().LAB_ASSISTANT_BASE_URL) or "the configured provider"
+            message = f"Console output the assistant reads is sent to the configured model provider ({where})."
+        else:
+            message = "Console output the assistant reads is sent to the configured model provider."
+        self._emit(turn, "notice", {"reason": "console_disclosure", "message": message})
 
     def _require_tools(self) -> None:
         """A console screen or a recording reaches the provider only through the assistant's tools being on."""
@@ -2091,6 +2102,9 @@ class LabAssistantService:
         if conversation is not None and conversation.scrub_tails and event not in ("plan", "open_console"):
             # A console plan of this conversation ended: what is sent from now on never repeats its lines.
             data = self._scrubber(conversation)(data)
+        # The journal is replayed as sent bytes: nothing in it may carry a lone surrogate (#594),
+        # whatever produced the event.
+        data = model.sanitize_surrogates(data)
         turn.seq += 1
         turn.journal.append((turn.seq, event, json.dumps(data, ensure_ascii=False)))
         turn.updated.set()

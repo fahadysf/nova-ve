@@ -151,6 +151,15 @@ RE_NETWORK_BRIDGE_NAME = re.compile(r"^nove[a-f0-9]{4}n[0-9]{1,5}\Z")
 # and ``link-up`` (bring admin-UP) accept them.  Capped to IFNAMSIZ (15 chars).
 RE_HOST_BRIDGE_NAME = re.compile(r"^br-eth[0-9]{1,9}\Z")
 
+# #444: forward the kernel-permitted IEEE 802.1D link-local groups (LLDP,
+# 802.1X EAPOL, ...) between lab devices instead of letting the bridge
+# consume them. 0xfff8 is the largest mask the kernel accepts: bits 0-2
+# (STP, MAC control, slow protocols) are always refused — #443 covers those.
+# Applied only to lab network bridges (see _is_lab_network_bridge): never to
+# the per-lab management bridge or a host-owned Bridge-Cloud bridge, whose
+# traffic must not be forwarded onto, or accepted from, a physical segment.
+GROUP_FWD_MASK = 0xFFF8
+
 # TAP (QEMU): nve<lab_hash:04x>d<node 1-3>i<iface 1-2>     max 13
 # The management NIC of a node uses ``mt`` in place of ``i<iface>``.
 RE_TAP_NAME = re.compile(r"^nve[a-f0-9]{4}d[0-9]{1,3}(i[0-9]{1,2}|mt)$")
@@ -588,9 +597,55 @@ def _nsenter_print_mac(pid: int, iface: str) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _is_lab_network_bridge(name: str) -> bool:
+    """A lab network bridge (``nove{h}n{id}``) — never the per-lab mgmt
+    bridge (``nove{h}mg``) or a host-owned ``br-eth*`` bridge.
+
+    The helper is only ever handed a bridge name, never the backend network
+    type, so this name classification is the only distinction available —
+    and it is the helper's existing one. A NAT-Cloud owner's bridge shares
+    the ``n...`` namespace: it is an isolated lab bridge (its NAT is routed
+    L3 through the host, not bridged to a physical segment), so reserved
+    groups forwarded on it stay between lab guests. The NAT verbs
+    themselves never set the mask.
+    """
+    return RE_NETWORK_BRIDGE_NAME.match(name) is not None
+
+
+def _group_fwd_mask_path(bridge: str) -> Path:
+    return SYSFS_NET_ROOT / bridge / "bridge" / "group_fwd_mask"
+
+
+def _group_fwd_mask(bridge: str) -> int | None:
+    """The bridge's applied ``group_fwd_mask``, or None when unreadable."""
+    try:
+        return int(_group_fwd_mask_path(bridge).read_text().strip(), 0)
+    except (OSError, ValueError):
+        return None
+
+
+def _set_lab_group_fwd_mask(bridge: str) -> int:
+    """Forward link-local groups on a lab network bridge (#444); idempotent.
+
+    No-op (0) for mgmt/host bridges and non-bridge names. Returns 1 with a
+    diagnostic when a lab bridge's mask cannot be written.
+    """
+    if not _is_lab_network_bridge(bridge):
+        return 0
+    try:
+        _group_fwd_mask_path(bridge).write_text(f"{GROUP_FWD_MASK:#x}\n")
+    except OSError as exc:
+        print(f"failed to set group_fwd_mask on {bridge}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_bridge_add(args: argparse.Namespace) -> int:
     name = validate_bridge_name(args.name)
-    return _ip("link", "add", name, "type", "bridge")
+    rc = _ip("link", "add", name, "type", "bridge")
+    if rc == 0:
+        rc = _set_lab_group_fwd_mask(name)
+    return rc
 
 
 def cmd_bridge_del(args: argparse.Namespace) -> int:
@@ -599,9 +654,23 @@ def cmd_bridge_del(args: argparse.Namespace) -> int:
     return _gated(name, None, (), lambda: _ip("link", "del", name))
 
 
+def _tap_owner() -> str:
+    """The uid that owns the TAPs the helper creates.
+
+    QEMU, IOL and Dynamips run as the service account and attach to their
+    TAPs themselves. The kernel lets a process attach to a persistent TAP
+    only as the owner of the TAP or with CAP_NET_ADMIN, so the TAP belongs
+    to the account that invoked the helper through sudo.
+    """
+    uid = os.environ.get("SUDO_UID", "")
+    if not uid.isdecimal() or int(uid) == 0:
+        raise _ValidationError("tap_owner_unavailable")
+    return uid
+
+
 def cmd_tap_add(args: argparse.Namespace) -> int:
     name = validate_tap_name(args.name)
-    return _ip("tuntap", "add", "dev", name, "mode", "tap")
+    return _ip("tuntap", "add", "dev", name, "mode", "tap", "user", _tap_owner())
 
 
 def cmd_tap_del(args: argparse.Namespace) -> int:
@@ -625,7 +694,12 @@ def cmd_veth_pair_add(args: argparse.Namespace) -> int:
 def cmd_link_master(args: argparse.Namespace) -> int:
     iface = validate_iface_name(args.iface)
     bridge = validate_bridge_name(args.bridge)
-    return _ip("link", "set", iface, "master", bridge)
+    rc = _ip("link", "set", iface, "master", bridge)
+    if rc == 0:
+        # Reconcile (#444): attaching to a lab bridge also adopts a bridge
+        # created before the mask existed. A mgmt bridge is excluded.
+        rc = _set_lab_group_fwd_mask(bridge)
+    return rc
 
 
 def cmd_link_master_host(args: argparse.Namespace) -> int:
@@ -656,7 +730,12 @@ def cmd_link_netns(args: argparse.Namespace) -> int:
 
 def cmd_link_up(args: argparse.Namespace) -> int:
     iface = validate_iface_name(args.iface, allow_host_bridge=True)
-    return _ip("link", "set", iface, "up")
+    rc = _ip("link", "set", iface, "up")
+    if rc == 0:
+        # Reconcile (#444) for a lab network bridge being raised; TAPs,
+        # veths, the mgmt bridge and host bridges are not lab bridges.
+        rc = _set_lab_group_fwd_mask(iface)
+    return rc
 
 
 def cmd_reconcile_taps(_args: argparse.Namespace) -> int:
@@ -673,6 +752,8 @@ def cmd_reconcile_taps(_args: argparse.Namespace) -> int:
         raise _ValidationError("TAP batch must contain 1 to 100 interfaces")
 
     commands: dict[str, list[list[str]]] = {}
+    master_bridge: dict[str, str] = {}
+    master_step: dict[str, int] = {}
     for name, change in changes.items():
         tap = validate_tap_name(name)
         flags = {"create", "up", "detach", "host_bridge"}
@@ -697,18 +778,21 @@ def cmd_reconcile_taps(_args: argparse.Namespace) -> int:
             raise _ValidationError("conflicting or empty TAP change")
         operations = commands[tap] = []
         if create:
-            operations.append([IP_BIN, "tuntap", "add", "dev", tap, "mode", "tap"])
+            operations.append([IP_BIN, "tuntap", "add", "dev", tap, "mode", "tap", "user", _tap_owner()])
         if master is not None:
             validate = validate_host_bridge_name if host_bridge else validate_bridge_name
             operations.append([IP_BIN, "link", "set", tap, "master", validate(master)])
+            master_bridge[tap] = operations[-1][-1]
+            master_step[tap] = len(operations) - 1
         if up:
             operations.append([IP_BIN, "link", "set", tap, "up"])
         if detach:
             operations.append([IP_BIN, "link", "set", tap, "nomaster"])
 
     failures: dict[str, str] = {}
+    masked: set[str] = set()
     for tap, operations in commands.items():
-        for operation in operations:
+        for step, operation in enumerate(operations):
             try:
                 result = _run_capture(operation)
             except OSError:
@@ -717,6 +801,15 @@ def cmd_reconcile_taps(_args: argparse.Namespace) -> int:
             if result.returncode:
                 failures[tap] = result.stderr.strip()[:512] or "Host link command failed."
                 break
+            # #444: adopting/attaching to a lab bridge reconciles its
+            # group_fwd_mask once per bridge per batch. Host bridges
+            # (host_bridge=True) and the mgmt bridge keep their mask.
+            if step == master_step.get(tap) and master_bridge[tap] not in masked:
+                bridge = master_bridge[tap]
+                if _set_lab_group_fwd_mask(bridge) != 0:
+                    failures[tap] = f"Could not set group_fwd_mask on {bridge}."
+                    break
+                masked.add(bridge)
     print(json.dumps(failures))
     return 0
 
@@ -1409,6 +1502,12 @@ def _clear_alias(name: str) -> None:
     (SYSFS_NET_ROOT / name / "ifalias").write_text("\n")
 
 
+def _apply_lab_group_fwd_mask(bridge: str) -> None:
+    """Set the lab ``group_fwd_mask`` (#444), raising _OverlayError on failure."""
+    if _set_lab_group_fwd_mask(bridge) != 0:
+        raise _OverlayError("failed", f"could not set group_fwd_mask on {bridge}")
+
+
 def _underlay_state(underlay: str, local: str, mtu: int) -> tuple[int | None, tuple[str, str] | None]:
     """``(underlay MTU, problem)`` where a problem is ``(kind, message)``."""
     link = _link_show(underlay)
@@ -1627,6 +1726,7 @@ def _service_facts(bridge: str) -> dict:
         forwarding = False
     return {
         "addresses": _bridge_addresses(bridge),
+        "group_fwd_mask": _group_fwd_mask(bridge),
         "dhcp": bool(_dnsmasq_candidates(_dnsmasq_config_arguments(bridge))),
         "dhcp_mtu": int(advertised.group(1)) if advertised else None,
         "nat": _nat_facts(bridge),
@@ -1709,6 +1809,8 @@ def _vxlan_add(device: str, vni: int, local: str, underlay: str, port: int) -> N
 def _restore_standalone(bridge: str, mtu: int) -> None:
     """Return a converted bridge to standalone use; it carries no address."""
     _clear_alias(bridge)
+    # Still a lab network bridge once released: keep #444 forwarding.
+    _apply_lab_group_fwd_mask(bridge)
     _mutate(IP_BIN, "link", "set", "dev", bridge, "mtu", str(mtu))
     _set_ipv6_disabled(bridge, "0")
     _set_arp_ignore(bridge, "0", missing_ok=True)
@@ -1733,6 +1835,10 @@ def _overlay_ensure(spec: argparse.Namespace) -> None:
             _mutate(IP_BIN, "link", "add", spec.bridge, "type", "bridge")
             created.append(spec.bridge)
         _mutate(IP_BIN, "link", "set", "dev", spec.bridge, "alias", tag)
+        # Forward link-local groups (LLDP, 802.1X, #444) on the lab bridge:
+        # created, adopted and reconciled alike — also on the underlay-fault
+        # path below, which keeps local guests working without the tunnel.
+        _apply_lab_group_fwd_mask(spec.bridge)
         # Isolation and cleanup come before anything can join the segment.
         _overlay_guard_apply(spec, spec.service)
         try:
@@ -1811,6 +1917,7 @@ def _overlay_status(spec: argparse.Namespace) -> dict:
         issues.append(str(exc))
     master = _link_show(spec.bridge)
     tunnel = _link_show(device)
+    group_fwd_mask = _group_fwd_mask(spec.bridge)
     peers: set[str] = set()
     for name, link, kind in ((spec.bridge, master, "bridge"), (device, tunnel, "vxlan")):
         if link is None:
@@ -1844,6 +1951,11 @@ def _overlay_status(spec: argparse.Namespace) -> dict:
             arp = ""
         if arp != ("8" if spec.service == "none" else "1"):
             issues.append(f"ARP on {spec.bridge} is not restricted")
+        if group_fwd_mask != GROUP_FWD_MASK:
+            issues.append(
+                f"{spec.bridge} group_fwd_mask is {group_fwd_mask}, "
+                f"expected {GROUP_FWD_MASK}"
+            )
     listing = _nft_listing("inet", OVERLAY_GUARD_TABLE, _filter_chain(spec.vni))
     if listing is None or f'"nova-ve sig {_filter_signature(spec)}"' not in listing:
         issues.append("VXLAN source filter differs from the desired membership")
@@ -1856,6 +1968,7 @@ def _overlay_status(spec: argparse.Namespace) -> dict:
         "peers": sorted(peers),
         "received": _filter_counters(listing or ""),
         "mtu": master.get("mtu") if master else None,
+        "group_fwd_mask": group_fwd_mask,
         "underlay_mtu": underlay_mtu,
         "host": _service_facts(spec.bridge),
     }
@@ -3958,7 +4071,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("bridge-del", help="ip link del <name>")
     p.add_argument("name")
 
-    p = sub.add_parser("tap-add", help="ip tuntap add dev <name> mode tap")
+    p = sub.add_parser("tap-add", help="ip tuntap add dev <name> mode tap user <invoker uid>")
     p.add_argument("name")
 
     p = sub.add_parser("tap-del", help="ip link del <name>")

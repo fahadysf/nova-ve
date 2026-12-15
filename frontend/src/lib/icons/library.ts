@@ -275,9 +275,10 @@ export const TEMPLATE_LIBRARY_ICONS: Readonly<Record<string, string>> = {
   'qemu:asav': 'cisco-asa',
   'qemu:bigip': 'f5-bigip',
   'qemu:c8000v': 'cisco-iosxe',
+  // Keys that saved nodes carry and that the catalog resolves to `c8000v`.
+  'qemu:catalyst8000v': 'cisco-iosxe',
   'qemu:c9800cl': 'cisco-wlc',
   'qemu:cat9kv': 'cisco-iosxe',
-  'qemu:catalyst8000v': 'cisco-iosxe',
   'qemu:clearpass': 'generic-server',
   'qemu:cpsg': 'generic-firewall',
   'qemu:csr': 'cisco-iosxe',

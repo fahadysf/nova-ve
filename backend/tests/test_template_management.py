@@ -16,7 +16,12 @@ from app.main import app
 from app.routers import labs, listing
 from app.schemas.node import NodeBatchCreate, NodeCreate, NodeFromTemplate, NodeUpdate
 from app.services.lab_service import LabService
-from app.services.template_service import TemplateService
+from app.services.template_service import (
+    TemplateError,
+    TemplateService,
+    _validate_qemu_options,
+    qemu_options_problem,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -446,6 +451,55 @@ def test_builtin_vyos_template_defaults_to_virtio_nic(
     assert templates["panorama"]["extras"]["qemu_nic"] == "virtio-net-pci"
 
 
+def test_builtin_panorama_template_defaults(monkeypatch, template_settings):
+    """#698 — the Panorama settings verified booting on QEMU 10.2.1: serial
+    (telnet) console, 8 vCPU / 32 GiB, and qemu_options without the
+    ``-machine …,accel=kvm`` repeat that overrode the runtime's kvm/tcg
+    fallback."""
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    panorama = TemplateService().list_templates("qemu")["panorama"]
+
+    assert panorama["cpu"] == 8
+    assert panorama["ram"] == 32768
+    assert panorama["console_type"] == "telnet"
+    assert panorama["extras"]["qemu_nic"] == "virtio-net-pci"
+    assert panorama["extras"]["qemu_options"] == "-rtc base=utc -cpu host"
+
+
+@pytest.mark.parametrize(
+    "options",
+    ["-accel=kvm -rtc base=utc -cpu host", "-cpu=host", "-machine=pc", "-rtc=base=utc"],
+)
+def test_qemu_options_validation_rejects_equals_joined_values(options):
+    """#698 — joined ``-flag=value`` spellings are rejected by QEMU itself, so
+    saving/loading a template with one fails naming template + option."""
+    with pytest.raises(TemplateError) as excinfo:
+        _validate_qemu_options(options, "template 'panorama' (/templates/panorama.yml)")
+    message = str(excinfo.value)
+    assert "panorama" in message
+    assert options.split()[0] in message
+
+
+def test_qemu_options_validation_accepts_separate_argument_values():
+    """The Panorama template's options (separate-argument spelling) pass."""
+    _validate_qemu_options("-rtc base=utc -cpu host", "template 'panorama'")
+    assert qemu_options_problem("-rtc base=utc -cpu host") is None
+    assert qemu_options_problem("") is None
+    assert qemu_options_problem(None) is None
+
+
+def test_qemu_options_validation_rejects_machine_accel_only_when_saving():
+    """Shipped templates carry ``-machine …,accel=kvm`` and must keep loading;
+    a user save that pins accel= is refused because the runtime already
+    passes ``-machine …,accel=<kvm|tcg>`` (#698)."""
+    options = "-machine type=pc,accel=kvm -cpu host"
+    _validate_qemu_options(options, "builtin fortinet")
+    with pytest.raises(TemplateError, match="accel"):
+        _validate_qemu_options(options, "template 'x'", reject_machine_accel=True)
+
+
 def test_builtin_fortinet_template_matches_fgt_image_aliases(
     monkeypatch, template_settings
 ):
@@ -539,6 +593,11 @@ def test_builtin_iol_template_matches_imported_i86bi_linux_folders(
             ["fortinet-FWB-v700-build0638", "fortiweb-7.0"],
             ["fortinet-FGT-v7.6.2", "fortinet-FAZ-v7.6.2", "fortinet-FMG-v7.6.2", "fortinet-FAD-v700"],
         ),
+        (
+            "c8000v",
+            ["c8000v-17.16.01a", "cat8000v-17.12.01", "csr8000v-17.9.01"],
+            ["csr1000v-universalk9-15.4", "csr1000vng-universalk9.16.12"],
+        ),
     ],
 )
 def test_builtin_qemu_image_patterns_match_the_appliance_family(
@@ -550,6 +609,42 @@ def test_builtin_qemu_image_patterns_match_the_appliance_family(
         _write_text(template_settings.IMAGES_DIR / "qemu" / image_name / "virtioa.qcow2", "image")
 
     assert set(TemplateService().list_images("qemu", template_key)) == set(matching)
+
+
+def test_node_saved_under_a_replaced_template_key_still_resolves(monkeypatch, template_settings):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+    service = TemplateService()
+
+    csr = service.get_template("qemu", "csr8000v")
+    catalyst = service.get_template("qemu", "catalyst8000v")
+
+    assert csr.key == "c8000v"
+    assert csr.console_profile == "ios"
+    assert catalyst.key == "c8000v"
+
+
+def test_node_catalog_lists_the_keys_that_resolve_to_a_template(monkeypatch, template_settings):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    catalog = TemplateService().build_node_catalog()
+
+    assert {entry["key"]: entry["key_aliases"] for entry in catalog["templates"] if entry["key_aliases"]} == {
+        "c8000v": ["catalyst8000v", "csr8000v"]
+    }
+
+
+def test_user_template_wins_over_the_key_another_template_is_reached_by(monkeypatch, template_settings, tmp_path):
+    template_settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
+    template_settings.USER_TEMPLATES_DIR = tmp_path / "user-templates"
+    builtin = (template_settings.TEMPLATES_DIR / "qemu" / "csr.yml").read_text()
+    _write_text(template_settings.USER_TEMPLATES_DIR / "qemu" / "csr8000v.yml", builtin)
+    monkeypatch.setattr("app.services.template_service.get_settings", lambda: template_settings)
+
+    template = TemplateService().get_template("qemu", "csr8000v")
+
+    assert template.source == "user"
 
 
 @pytest.mark.asyncio
