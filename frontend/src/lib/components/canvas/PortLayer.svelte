@@ -13,6 +13,8 @@
   export let nodeName: string | undefined = undefined;
   export let interfaces: NodeInterface[] = [];
   export let connectedInterfaceIndexes: number[] = [];
+  /** Interface index the node's management NIC occupies; links never use it. */
+  export let reservedMgmtInterfaceIndex: number | null = null;
   export let portPositionsByInterfaceIndex: Record<string, PortPosition> = {};
   export let portRefsByInterfaceIndex: Record<string, NodeConnectionPointRef> = {};
   /** Canvas-computed position for the dotted new-connection slot (#258). */
@@ -41,23 +43,20 @@
     if (linkPosition) return linkPosition;
     return defaults[index] ?? ({ side: 'top', offset: 0 } as PortPosition);
   });
-  $: visibleInterfaceEntries = interfaces
-    .map((iface, index) => ({
-      iface,
-      index,
-      interfaceIndex: iface.index ?? index,
-      connected: connectedSet.has(iface.index ?? index) || (iface.network_id ?? 0) > 0,
-    }))
-    .filter((entry) => entry.connected);
+  $: entries = interfaces.map((iface, index) => ({
+    iface,
+    index,
+    interfaceIndex: iface.index ?? index,
+    connected: connectedSet.has(iface.index ?? index) || (iface.network_id ?? 0) > 0,
+  }));
+  $: visibleInterfaceEntries = entries.filter((entry) => entry.connected);
   $: firstAvailableEntry =
-    interfaces
-      .map((iface, index) => ({
-        iface,
-        index,
-        interfaceIndex: iface.index ?? index,
-        connected: connectedSet.has(iface.index ?? index) || (iface.network_id ?? 0) > 0,
-      }))
-      .find((entry) => !entry.connected) ?? null;
+    entries.find((entry) => !entry.connected && entry.interfaceIndex !== reservedMgmtInterfaceIndex) ??
+    null;
+  $: reservedMgmtEntry =
+    entries.find(
+      (entry) => !entry.connected && entry.interfaceIndex === reservedMgmtInterfaceIndex
+    ) ?? null;
 
   function handlePortMouseDown(detail: {
     event: MouseEvent;
@@ -107,6 +106,27 @@
         on:port:mouseenter={(e) => dispatch('port:mouseenter', e.detail)}
         on:port:mouseleave={(e) => dispatch('port:mouseleave', e.detail)}
       />
+    </div>
+  {/if}
+  {#if reservedMgmtEntry}
+    {@const port = resolvedPorts[reservedMgmtEntry.index]}
+    <div
+      class="pointer-events-none absolute z-10"
+      style={port.side === 'top'
+        ? `top: 0; left: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`
+        : port.side === 'right'
+          ? `right: 0; top: ${(port.offset * 100).toFixed(2)}%; transform: translate(50%, -50%);`
+          : port.side === 'bottom'
+            ? `bottom: 0; left: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, 50%);`
+            : `left: 0; top: ${(port.offset * 100).toFixed(2)}%; transform: translate(-50%, -50%);`}
+      data-testid="port-mgmt-badge"
+      title={`${reservedMgmtEntry.iface.name} is the management NIC`}
+    >
+      <span
+        class="block rounded border border-amber-400/70 bg-amber-950/90 px-1 py-px font-mono text-[7px] leading-none text-amber-200 shadow-sm"
+      >
+        mgmt
+      </span>
     </div>
   {/if}
 </div>

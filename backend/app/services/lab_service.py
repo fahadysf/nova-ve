@@ -350,7 +350,18 @@ def _drop_bridge_guard_after_delete(bridge: str, context: str) -> None:
         logger.warning("%s: bridge_guard_remove(%s) failed (%s)", context, bridge, exc)
 
 
+def _stop_mgmt_bridge_dnsmasq(lab_id: str) -> None:
+    """Stop the DHCP server of a lab's management bridge, which a crashed backend leaves running."""
+    try:
+        bridge = host_net.mgmt_bridge_name(lab_id)
+        if host_net.bridge_exists(bridge):
+            host_net.dnsmasq_stop(bridge)
+    except (host_net.HostNetError, host_net.HostNetInstanceIdMissing) as exc:
+        logger.warning("delete_lab: dnsmasq_stop on the management bridge of lab %s failed (%s)", lab_id, exc)
+
+
 def _cleanup_lab_network_runtime(data: dict, lab_filename: str) -> None:
+    _stop_mgmt_bridge_dnsmasq(str(data.get("id") or lab_filename))
     networks = data.get("networks", {}) or {}
     if not isinstance(networks, dict):
         return

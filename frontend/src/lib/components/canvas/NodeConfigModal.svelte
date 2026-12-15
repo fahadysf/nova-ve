@@ -20,6 +20,7 @@
   import { findNodeTemplate } from '$lib/services/nodeCatalogLoader';
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
   import NodeConsolePassword from './NodeConsolePassword.svelte';
+  import NodeMgmtNic from './NodeMgmtNic.svelte';
   import CollapsibleSection from './CollapsibleSection.svelte';
 
   export let open = false;
@@ -1351,6 +1352,13 @@
                 />
               {/each}
             {/if}
+            <NodeMgmtNic
+              nodeType={node?.type ?? selectedTemplate?.type}
+              {ethernet}
+              {extras}
+              disabled={isStoppedOnly('extras')}
+              on:change={(event) => patchExtras(event.detail)}
+            />
             </div>
             </CollapsibleSection>
 
