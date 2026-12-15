@@ -76,6 +76,9 @@ def helper(monkeypatch, tmp_path):
     # The tree is this test user's own; production keeps the default of root.
     monkeypatch.setattr(mod, "_TRUSTED_UID", os.geteuid(), raising=True)
 
+    # sudo names the service account that ran the helper; its hypervisors
+    # attach to the TAPs it creates.
+    monkeypatch.setenv("SUDO_UID", str(os.geteuid()))
     # Numeric signals are forbidden even when a test simulates pidfd signals.
     def no_kill(pid, sig):
         raise AssertionError(f"os.kill({pid}, {sig}) called without a stub")
@@ -191,7 +194,7 @@ def test_tap_batch_reports_failures_without_running_later_steps_for_that_tap(hel
     assert helper.main(["reconcile-taps"]) == 0
     assert json.loads(capsys.readouterr().out) == {attached: "fixture attach failed"}
     assert commands == [
-        ["tuntap", "add", "dev", attached, "mode", "tap"],
+        ["tuntap", "add", "dev", attached, "mode", "tap", "user", str(os.geteuid())],
         ["link", "set", attached, "master", changes[attached]["master"]],
         ["link", "set", detached, "nomaster"],
     ]
@@ -255,7 +258,7 @@ def _seed_pid(mod, pid: int, *, kind: str = "docker", cgroup: str | None = None)
         ),
         (
             ["tap-add", "nvec0ded1i2"],
-            ["tuntap", "add", "dev", "nvec0ded1i2", "mode", "tap"],
+            ["tuntap", "add", "dev", "nvec0ded1i2", "mode", "tap", "user", str(os.geteuid())],
         ),
         (
             ["tap-del", "nvec0ded1i2"],
@@ -1821,7 +1824,7 @@ def test_reconcile_taps_reports_a_mask_failure_for_that_tap(helper, monkeypatch,
         "nveabcdd1i0": "Could not set group_fwd_mask on novec0den1."
     }
     assert [call[1:] for call in helper._test_capture_calls] == [
-        ["tuntap", "add", "dev", "nveabcdd1i0", "mode", "tap"],
+        ["tuntap", "add", "dev", "nveabcdd1i0", "mode", "tap", "user", str(os.geteuid())],
         ["link", "set", "nveabcdd1i0", "master", "novec0den1"],
     ]
 
@@ -1866,6 +1869,33 @@ def test_tap_add_rejects_bad_name(helper, name):
     rc = helper.main(["tap-add", name])
     assert rc == 2
     assert not helper._test_calls
+
+
+def test_tap_add_gives_the_tap_to_the_account_that_invoked_the_helper(helper):
+    assert helper.main(["tap-add", "nvec0ded1i2"]) == 0
+    assert helper._test_calls == [
+        [helper.IP_BIN, "tuntap", "add", "dev", "nvec0ded1i2", "mode", "tap", "user", str(os.geteuid())]
+    ]
+
+
+@pytest.mark.parametrize("invoker", [None, "0", "root", "-1"])
+def test_tap_add_is_refused_without_an_unprivileged_invoker(helper, monkeypatch, invoker):
+    if invoker is None:
+        monkeypatch.delenv("SUDO_UID", raising=False)
+    else:
+        monkeypatch.setenv("SUDO_UID", invoker)
+
+    assert helper.main(["tap-add", "nvec0ded1i2"]) == 2
+    assert helper._test_calls == []
+
+
+def test_tap_batch_is_refused_without_an_unprivileged_invoker(helper, monkeypatch):
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    changes = {"nveabcdd1i0": {"create": True, "master": "noveabcdn1", "up": True}}
+    monkeypatch.setattr(helper.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(changes).encode())))
+
+    assert helper.main(["reconcile-taps"]) == 2
+    assert not helper._test_capture_calls
 
 
 def test_veth_pair_rejects_identical_names(helper):
