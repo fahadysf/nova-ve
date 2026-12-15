@@ -1,0 +1,117 @@
+# Node configuration backup
+
+Reference for the per-node configuration backup (#428): what a template's
+`config_backup` recipe declares, how the capture runs for each node state,
+the archive format, and the HTTP API. The operator-facing walkthrough lives
+in [the lab lifecycle guide](../user-guides/lab-lifecycle.md).
+
+## The recipe
+
+A template's optional `config_backup` block declares the persisted files the
+node's disks hold. The capture reads exactly those files and nothing else.
+The node's **current template** is authoritative at capture time — a recipe
+fix applies to the next capture without touching existing nodes.
+
+```yaml
+config_backup:
+  notes: "VyOS persistent configuration (live-boot overlay)"
+  files:
+    - path: /boot/*/rw/opt/vyatta/etc/config/config.boot
+    - path: /config/extra.cfg
+      optional: true
+```
+
+A path is **relative to a filesystem root on the node's disk** — the leading
+`/` names that root and is kept for readability. The capture mounts every
+readable filesystem the disk has and tries the path on each; the first
+match wins. One whole segment may be `*`: it expands to the sorted entries
+of its parent directory at capture time (only entries that look like safe
+file names). The shipped VyOS recipe uses it because the rolling images
+are live-boot disks: the saved configuration lives in the persistence
+filesystem under `boot/<version>/rw/...`, where the version directory
+changes with every image release.
+
+Validation rules, enforced when the template loads (an invalid recipe refuses
+to load):
+
+- 1–16 entries.
+- `path` is a `/`-separated list of segments using only letters, digits,
+  `.`, `_` and `-`, plus at most one whole `*` segment — the path travels
+  verbatim on the guestfish command stream and resolved entries become
+  archive member names, so whitespace and shell characters are refused;
+  `..` segments, empty segments, a path made only of the wildcard and
+  duplicate paths are refused too.
+- `optional: true` marks a file the capture skips — with a note in the
+  manifest — when it is absent from the disk; a missing **required** file
+  fails the capture.
+- Unknown keys are refused, so a field is never silently dropped.
+
+## How the capture works
+
+The reader never uses guestfish's `-i` inspection — live-boot disks have no
+inspectable operating system. Instead, one read-only guestfish session
+lists the disk's partitions and their filesystem types; every non-swap,
+known-type filesystem is then mounted read-only at its own private
+mountpoint (a second session, only when the recipe declares a wildcard,
+lists the wildcard's parent directories to resolve the candidates —
+unique `echo` markers separate the listings in the output stream); a final
+session mounts the filesystems again and downloads every candidate, the
+first one that lands winning per file.
+
+- **Stopped node** — the above runs on the effective disk (the node's
+  overlay, or the base image before the first start). The manifest labels
+  the capture `stopped-clean`.
+- **Running node** — the platform drives the hypervisor over QMP: the live
+  disk is discovered by its exact overlay path, a detached raw target
+  pre-created at the disk's virtual size is attached, a full
+  `blockdev-backup` copies the disk, and the concluded job is dismissed and
+  the node released. The copy is then read like any other disk. The manifest
+  labels the capture `crash-consistent` — the guest is not paused, so save
+  the configuration inside the guest first. The copy reads the whole virtual
+  disk, so large disks take a while.
+- **No write path.** Nothing is ever written to the node's disks and no
+  command is issued inside the guest.
+
+## The archive
+
+`<UTC stamp>-<stopped|running>.tar` under the node's runtime work directory,
+written atomically and never overwriting an earlier capture:
+
+- `manifest.json` — archive version, lab, node, template, image, method
+  (`guestfish-ro` or `qmp-blockdev-backup`), consistency
+  (`stopped-clean` or `crash-consistent`), source disk, capture time, the
+  recipe as declared, per-file `path` (as declared), `member`, `bytes`,
+  `sha256`, `fs` (the filesystem device the file was read from) and
+  `disk_path` (the path inside that filesystem, wildcards resolved), and
+  notes (such as skipped optional files).
+- `files/<index>/<basename>` — the captured files.
+
+Archive names are `<date>T<time>Z-(stopped|running).tar`, with an optional
+`-<n>` disambiguating two captures in the same second. Listings are newest
+first. **Wipe** removes a node's backups together with its runtime directory
+(retention policy is tracked separately).
+
+## HTTP API
+
+All routes need lab access, and API tokens cover them under the same scope
+as IOL snapshots (`console:config`):
+
+```text
+POST /api/labs/{lab}/nodes/{node}/config-backup          # capture now
+GET  /api/labs/{lab}/nodes/{node}/config-backups         # list, newest first
+GET  /api/labs/{lab}/nodes/{node}/config-backups/{name}  # download the TAR
+```
+
+A capture answers with a summary: archive name, method, consistency,
+captured-at, per-capture file count and bytes, and the manifest digest.
+Audit events carry ids, counts and digests — never configuration text. The
+lab assistant can neither list nor download backups.
+
+## Host prerequisites
+
+- `libguestfs-tools` on the host running the node (the `guestfish`
+  appliance). No guest agent is required.
+- On Ubuntu, `/boot/vmlinuz-*` ships root-only (`0600`); the appliance is
+  built as the service user and needs them readable:
+  `sudo chmod 0644 /boot/vmlinuz-*`. Kernel upgrades restore the
+  restriction — re-apply after upgrading the host kernel.

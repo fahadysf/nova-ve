@@ -35,6 +35,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPER_PATH = REPO_ROOT / "deploy" / "nova-ve-net.py"
 
 
+def _write_sysfs_bridge(root: Path, name: str, mask: str = "0\n") -> Path:
+    """Model a bridge that already exists: sysfs present, kernel-default mask."""
+    path = root / name / "bridge" / "group_fwd_mask"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(mask)
+    return path
+
+
 @pytest.fixture
 def helper(monkeypatch, tmp_path):
     """Load the helper as a module without executing it as __main__."""
@@ -66,9 +74,14 @@ def helper(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "IPV4_CONF_ROOT", tmp_path / "ipv4-conf", raising=True)
     monkeypatch.setattr(mod, "GUARD_LOCK_PATH", tmp_path / "guard.lock", raising=True)
     monkeypatch.setattr(mod, "OVERLAY_STATE_DIR", tmp_path / "overlay-state", raising=True)
+    sysfs_net_root = tmp_path / "sysfs-net"
+    monkeypatch.setattr(mod, "SYSFS_NET_ROOT", sysfs_net_root, raising=True)
     # The tree is this test user's own; production keeps the default of root.
     monkeypatch.setattr(mod, "_TRUSTED_UID", os.geteuid(), raising=True)
 
+    # sudo names the service account that ran the helper; its hypervisors
+    # attach to the TAPs it creates.
+    monkeypatch.setenv("SUDO_UID", str(os.geteuid()))
     # Numeric signals are forbidden even when a test simulates pidfd signals.
     def no_kill(pid, sig):
         raise AssertionError(f"os.kill({pid}, {sig}) called without a stub")
@@ -112,6 +125,9 @@ def helper(monkeypatch, tmp_path):
 
     def fake_run(argv):
         calls.append(list(argv))
+        # The kernel creates a bridge's sysfs with the default mask (#444).
+        if list(argv[1:3]) == ["link", "add"] and list(argv[4:6]) == ["type", "bridge"]:
+            _write_sysfs_bridge(sysfs_net_root, argv[3])
         return 0
 
     def fake_run_capture(argv):
@@ -181,7 +197,7 @@ def test_tap_batch_reports_failures_without_running_later_steps_for_that_tap(hel
     assert helper.main(["reconcile-taps"]) == 0
     assert json.loads(capsys.readouterr().out) == {attached: "fixture attach failed"}
     assert commands == [
-        ["tuntap", "add", "dev", attached, "mode", "tap"],
+        ["tuntap", "add", "dev", attached, "mode", "tap", "user", str(os.geteuid())],
         ["link", "set", attached, "master", changes[attached]["master"]],
         ["link", "set", detached, "nomaster"],
     ]
@@ -245,7 +261,7 @@ def _seed_pid(mod, pid: int, *, kind: str = "docker", cgroup: str | None = None)
         ),
         (
             ["tap-add", "nvec0ded1i2"],
-            ["tuntap", "add", "dev", "nvec0ded1i2", "mode", "tap"],
+            ["tuntap", "add", "dev", "nvec0ded1i2", "mode", "tap", "user", str(os.geteuid())],
         ),
         (
             ["tap-del", "nvec0ded1i2"],
@@ -283,6 +299,7 @@ def _seed_pid(mod, pid: int, *, kind: str = "docker", cgroup: str | None = None)
     ],
 )
 def test_non_pid_verbs_emit_correct_argv(helper, argv, expected_argv_tail):
+    _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "novec0den1")  # link-master target
     rc = helper.main(argv)
     assert rc == 0, f"verb {argv[0]} returned {rc}"
     assert helper._test_calls, "helper did not invoke _run"
@@ -1685,6 +1702,136 @@ def test_bridge_add_rejects_bad_mgmt_names(helper, capsys, name):
     assert not helper._test_calls
 
 
+# ---------------------------------------------------------------------------
+# #444 — group_fwd_mask on lab network bridges only
+# ---------------------------------------------------------------------------
+
+
+def _mask(path: Path) -> int:
+    return int(path.read_text().strip(), 0)
+
+
+@pytest.mark.parametrize(
+    ("name", "lab_network"),
+    [
+        ("novec0den1", True),
+        ("novec0den99999", True),
+        ("novec0demg", False),   # per-lab management bridge
+        ("br-eth0", False),      # host-owned Bridge-Cloud bridge
+        ("nvec0ded1i2", False),  # TAP, not a bridge
+        ("eth0", False),
+    ],
+)
+def test_lab_network_bridge_classification(helper, name, lab_network):
+    assert helper._is_lab_network_bridge(name) is lab_network
+
+
+def test_group_fwd_mask_reader(helper):
+    path = _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "novec0den1", "65528\n")
+    assert helper._group_fwd_mask("novec0den1") == 0xFFF8
+    path.write_text("not-a-number\n")
+    assert helper._group_fwd_mask("novec0den1") is None
+    assert helper._group_fwd_mask("novec0den9") is None
+
+
+def test_bridge_add_sets_group_fwd_mask_on_lab_network_bridge(helper):
+    assert helper.main(["bridge-add", "novec0den1"]) == 0
+    assert helper._test_calls[0][1:] == ["link", "add", "novec0den1", "type", "bridge"]
+    path = helper.SYSFS_NET_ROOT / "novec0den1" / "bridge" / "group_fwd_mask"
+    assert _mask(path) == 0xFFF8
+
+
+def test_bridge_add_leaves_mgmt_bridge_mask_unchanged(helper):
+    assert helper.main(["bridge-add", "novec0demg"]) == 0
+    path = helper.SYSFS_NET_ROOT / "novec0demg" / "bridge" / "group_fwd_mask"
+    assert _mask(path) == 0
+
+
+def test_link_up_reconciles_mask_on_existing_lab_bridge(helper):
+    # A bridge created before #444 (kernel-default mask) is adopted on raise.
+    path = _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "novec0den1")
+    assert helper.main(["link-up", "novec0den1"]) == 0
+    assert helper._test_calls[-1][1:] == ["link", "set", "novec0den1", "up"]
+    assert _mask(path) == 0xFFF8
+
+
+@pytest.mark.parametrize("bridge", ["br-eth0", "novec0demg"])
+def test_link_up_leaves_host_and_mgmt_bridge_masks_unchanged(helper, bridge):
+    path = _write_sysfs_bridge(helper.SYSFS_NET_ROOT, bridge)
+    assert helper.main(["link-up", bridge]) == 0
+    assert _mask(path) == 0
+
+
+def test_link_master_reconciles_mask_on_lab_bridge(helper):
+    path = _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "novec0den1")
+    assert helper.main(["link-master", "nve0000d1i1", "novec0den1"]) == 0
+    assert _mask(path) == 0xFFF8
+
+
+def test_link_master_leaves_mgmt_bridge_mask_unchanged(helper):
+    path = _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "novec0demg")
+    assert helper.main(["link-master", "nvec0ded1mth", "novec0demg"]) == 0
+    assert _mask(path) == 0
+
+
+def test_link_master_host_leaves_host_bridge_mask_unchanged(helper):
+    path = _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "br-eth0")
+    assert helper.main(["link-master-host", "nvec0ded1i2h", "br-eth0"]) == 0
+    assert _mask(path) == 0
+
+
+def _reconcile_taps(helper, monkeypatch, changes):
+    monkeypatch.setattr(
+        helper.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(changes).encode()))
+    )
+    return helper.main(["reconcile-taps"])
+
+
+def test_reconcile_taps_sets_mask_on_lab_bridge(helper, monkeypatch, capsys):
+    path = _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "novec0den1")
+    changes = {
+        "nveabcdd1i0": {"create": True, "master": "novec0den1", "up": True},
+        "nveabcdd1i1": {"master": "novec0den1"},
+    }
+    assert _reconcile_taps(helper, monkeypatch, changes) == 0
+    assert json.loads(capsys.readouterr().out) == {}
+    assert _mask(path) == 0xFFF8
+
+
+@pytest.mark.parametrize(
+    ("master", "extra"),
+    [("br-eth0", {"host_bridge": True}), ("novec0demg", {})],
+)
+def test_reconcile_taps_leaves_host_and_mgmt_masks_unchanged(helper, monkeypatch, capsys, master, extra):
+    path = _write_sysfs_bridge(helper.SYSFS_NET_ROOT, master)
+    changes = {"nveabcdd1i0": {"master": master, **extra}}
+    assert _reconcile_taps(helper, monkeypatch, changes) == 0
+    assert json.loads(capsys.readouterr().out) == {}
+    assert _mask(path) == 0
+
+
+def test_reconcile_taps_reports_a_mask_failure_for_that_tap(helper, monkeypatch, capsys):
+    # No sysfs bridge: the mask write fails, later steps for the tap are skipped.
+    changes = {"nveabcdd1i0": {"create": True, "master": "novec0den1", "up": True}}
+    assert _reconcile_taps(helper, monkeypatch, changes) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "nveabcdd1i0": "Could not set group_fwd_mask on novec0den1."
+    }
+    assert [call[1:] for call in helper._test_capture_calls] == [
+        ["tuntap", "add", "dev", "nveabcdd1i0", "mode", "tap", "user", str(os.geteuid())],
+        ["link", "set", "nveabcdd1i0", "master", "novec0den1"],
+    ]
+
+
+def test_nat_verbs_leave_group_fwd_mask_unchanged(helper):
+    # The mask is a property of the lab bridge, set at create/reconcile; the
+    # NAT verbs themselves never touch it.
+    path = _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "novec0den1")
+    assert helper.main(["nat-apply", "novec0den1", "10.255.0.0/24", "ens18"]) == 0
+    assert helper.main(["forward-apply", "novec0den1", "10.255.0.0/24", "ens18"]) == 0
+    assert _mask(path) == 0
+
+
 def test_mgmt_netns_verbs_accept_mgmt0(helper):
     """#287: the container-side ``mgmt0`` interface passes netns validation."""
     _seed_pid(helper, 4242)
@@ -1716,6 +1863,33 @@ def test_tap_add_rejects_bad_name(helper, name):
     rc = helper.main(["tap-add", name])
     assert rc == 2
     assert not helper._test_calls
+
+
+def test_tap_add_gives_the_tap_to_the_account_that_invoked_the_helper(helper):
+    assert helper.main(["tap-add", "nvec0ded1i2"]) == 0
+    assert helper._test_calls == [
+        [helper.IP_BIN, "tuntap", "add", "dev", "nvec0ded1i2", "mode", "tap", "user", str(os.geteuid())]
+    ]
+
+
+@pytest.mark.parametrize("invoker", [None, "0", "root", "-1"])
+def test_tap_add_is_refused_without_an_unprivileged_invoker(helper, monkeypatch, invoker):
+    if invoker is None:
+        monkeypatch.delenv("SUDO_UID", raising=False)
+    else:
+        monkeypatch.setenv("SUDO_UID", invoker)
+
+    assert helper.main(["tap-add", "nvec0ded1i2"]) == 2
+    assert helper._test_calls == []
+
+
+def test_tap_batch_is_refused_without_an_unprivileged_invoker(helper, monkeypatch):
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    changes = {"nveabcdd1i0": {"create": True, "master": "noveabcdn1", "up": True}}
+    monkeypatch.setattr(helper.sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(changes).encode())))
+
+    assert helper.main(["reconcile-taps"]) == 2
+    assert not helper._test_capture_calls
 
 
 def test_veth_pair_rejects_identical_names(helper):
@@ -1854,11 +2028,13 @@ def test_no_verb_returns_nonzero(helper):
 
 
 def test_link_master_accepts_tap_iface(helper):
+    _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "novec0den1")
     rc = helper.main(["link-master", "nve0000d1i1", "novec0den1"])
     assert rc == 0
 
 
 def test_link_master_accepts_veth_iface(helper):
+    _write_sysfs_bridge(helper.SYSFS_NET_ROOT, "novec0den1")
     rc = helper.main(["link-master", "nve0000d1i1h", "novec0den1"])
     assert rc == 0
 

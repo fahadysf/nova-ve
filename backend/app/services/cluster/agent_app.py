@@ -68,7 +68,14 @@ def create_agent_app(core: AgentCore, host_id: str) -> FastAPI:
     @router.post("/snapshot")
     def snapshot(body: dict[str, Any]):
         handle = core.open_iol_snapshot(body["lab"], int(body["node_id"]))
+        return _tar_stream(handle)
 
+    @router.post("/config-backup")
+    def config_backup(body: dict[str, Any]):
+        handle = core.open_config_backup(body["lab"], int(body["node_id"]), str(body["name"]))
+        return _tar_stream(handle)
+
+    def _tar_stream(handle) -> StreamingResponse:
         def stream() -> Iterator[bytes]:
             with handle:
                 while chunk := handle.read(1 << 20):

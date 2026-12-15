@@ -287,6 +287,13 @@ async def test_large_lab_reconcile_keeps_other_requests_responsive_and_bounds_he
     monkeypatch.setattr(NodeRuntimeService, "enrich_nodes", lambda _service, data: data["nodes"])
     monkeypatch.setattr(host_net, "bridge_exists", lambda name: name == bridge)
     monkeypatch.setattr(host_net, "bridge_fingerprint_check", lambda *_: "match")
+    # #444: the fake bridge models one created by the current helper, so it
+    # already carries group_fwd_mask 0xfff8 and the #277 link-up skip
+    # applies (an unstubbed reader would report None for this fake bridge
+    # and reconcile would spawn link-up on steady/drifted paths).
+    monkeypatch.setattr(
+        host_net, "bridge_group_fwd_mask", lambda name: host_net.GROUP_FWD_MASK
+    )
     monkeypatch.setattr(host_net, "link_state", link_state)
     monkeypatch.setattr(host_net, "_invoke_helper", mock_helper)
     monkeypatch.setattr(host_net, "_run", lambda *_, **__: pytest.fail("real host subprocess is prohibited"))
@@ -717,3 +724,54 @@ async def test_put_rejects_nat_cloud_type_change_without_config(
 
     assert resp.status_code == 422, resp.text
     assert (patched_route_settings.LABS_DIR / lab_name).read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_bridge_cloud_rename_via_patch_and_put_but_config_and_type_refused(
+    patched_route_settings, auth_override
+):
+    """#668: PATCH (networks router) and PUT (labs router, duplicate
+    guard) both allow a bridge_cloud rename, and both still refuse any
+    config/type change with 422, leaving the record untouched."""
+    network = _explicit_network(1, "fy-lab-net")
+    network.update(
+        {
+            "type": "bridge_cloud",
+            "config": {"host_bridge": "br-eth0"},
+            "runtime": {"bridge_name": "br-eth0", "driver": "bridge_cloud"},
+        }
+    )
+    lab_name = _seed_lab(patched_route_settings.LABS_DIR, networks={"1": network})
+
+    def record():
+        return json.loads((patched_route_settings.LABS_DIR / lab_name).read_text())["networks"]["1"]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        resp = await c.patch(f"/api/labs/{lab_name}/networks/1", json={"name": "uplink"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["network"]["name"] == "uplink"
+        assert record()["config"] == {"host_bridge": "br-eth0"}
+        assert record()["type"] == "bridge_cloud"
+
+        resp = await c.put(f"/api/labs/{lab_name}/networks/1", json={"name": "fy-lab-net"})
+        assert resp.status_code == 200, resp.text
+        assert record()["name"] == "fy-lab-net"
+        assert record()["config"] == {"host_bridge": "br-eth0"}
+
+        before = (patched_route_settings.LABS_DIR / lab_name).read_text()
+        for method in (c.patch, c.put):
+            for body in (
+                {"config": {"host_bridge": "br-eth1"}},
+                {"config": {}},
+                {"type": "linux_bridge"},
+                {"name": "escape", "type": "linux_bridge"},
+            ):
+                resp = await method(f"/api/labs/{lab_name}/networks/1", json=body)
+                # PATCH answers a real 422; the legacy PUT answers its
+                # envelope code 422 in the body (HTTP 200) for guards
+                # checked in the router. Either way it is refused.
+                refused = resp.status_code == 422 or (
+                    resp.status_code == 200 and resp.json().get("code") == 422
+                )
+                assert refused, f"{method} {body}: {resp.status_code} {resp.text}"
+                assert (patched_route_settings.LABS_DIR / lab_name).read_text() == before

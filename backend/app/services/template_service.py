@@ -6,6 +6,8 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 import logging
 import os
+import re
+import shlex
 import shutil
 from stat import S_ISREG
 import subprocess
@@ -28,12 +30,22 @@ from app.services.icon_assets import (
 )
 from app.schemas.node import validate_second_console_mode_for_type
 from app.services.console_profiles import ConsoleProfileError, PROFILE_ID_RE, get_profile
+from app.services.node_config_backup import (
+    MAX_RECIPE_FILES,
+    ConfigBackupFileSpec,
+    ConfigBackupRecipe,
+)
 
 
 _logger = logging.getLogger("nova-ve.template_service")
 
 
 SUPPORTED_TEMPLATE_TYPES = {"qemu", "docker", "iol", "dynamips"}
+# Node records in saved labs may name a template by one of these keys.
+TEMPLATE_KEY_ALIASES = {
+    ("qemu", "catalyst8000v"): "c8000v",
+    ("qemu", "csr8000v"): "c8000v",
+}
 _IMAGE_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY
 _IMAGE_COPY_CHUNK_BYTES = 1024 * 1024
 _IMAGE_ACCESS_ACL = "system.posix_acl_access"
@@ -273,6 +285,12 @@ def validate_paired_template(data: dict[str, Any]) -> str | None:
                 child.get("capabilities"), child_kind, source=child_source
             )
             _validate_console_profile(child.get("console_profile"), source=child_source)
+            if child_kind == "qemu":
+                # #698 — same hard-invalid check as standalone templates.
+                child_extras = (
+                    child.get("extras") if isinstance(child.get("extras"), dict) else {}
+                )
+                _validate_qemu_options(child_extras.get("qemu_options"), child_source)
         except TemplateError as exc:
             return f"child {child_id!r} {exc}"
 
@@ -385,6 +403,107 @@ def _validate_capabilities(payload: Any, template_type: str, source: str) -> dic
         )
 
     return result
+
+
+# QEMU options that take their value as the following argv token. QEMU
+# matches these flags exactly, so the joined spelling (``-accel=kvm``) is
+# rejected at launch with "invalid option" (#698, verified on QEMU 10.2.1).
+# This is a conservative denylist of well-known separate-argument options —
+# deliberately not a wholesale allowlist — so extend it only when a joined
+# form is known to be invalid.
+_QEMU_SEPARATE_ARG_OPTIONS = {
+    "accel",
+    "machine",
+    "M",
+    "cpu",
+    "rtc",
+    "boot",
+    "display",
+    "vga",
+    "m",
+    "smp",
+    "device",
+    "drive",
+    "nic",
+    "netdev",
+    "name",
+    "serial",
+    "monitor",
+    "chardev",
+    "global",
+    "smbios",
+    "usbdevice",
+}
+
+
+def qemu_options_problem(
+    options: Any, *, reject_machine_accel: bool = False
+) -> str | None:
+    """Return why QEMU would reject (or mis-handle) a ``qemu_options`` string,
+    or ``None`` when it looks launchable. (#698)
+
+    Two known-invalid classes are checked:
+
+    1. Value options joined with ``=`` (``-accel=kvm``) where QEMU requires
+       a separate argument (``-accel kvm``). QEMU itself rejects these, so
+       they are refused at template load/save and at node start.
+    2. With ``reject_machine_accel``, a ``-machine``/``-M`` argument that
+       repeats ``accel=``. The runtime already passes
+       ``-machine type=<machine>,accel=<kvm|tcg>`` (``_qemu_accel`` picks
+       kvm only when /dev/kvm exists), and the flag-level merge in
+       ``_merge_qemu_args`` replaces that with the template's ``-machine``
+       wholesale — a pinned ``accel=kvm`` therefore overrides the tcg
+       fallback on hosts without KVM. Shipped templates still carry
+       ``-machine …,accel=kvm`` and load with this check off; it is enforced
+       when a user saves a template (create/upload, or an edit that changes
+       ``qemu_options``) so existing templates stay editable.
+    """
+    if options is None or options == "":
+        return None
+    if not isinstance(options, str):
+        return f"qemu_options must be a string of QEMU arguments (got {options!r})."
+    try:
+        tokens = shlex.split(options)
+    except ValueError as exc:
+        return f"qemu_options cannot be tokenized ({exc}); check the quoting."
+    for index, token in enumerate(tokens):
+        if not token.startswith("-"):
+            continue
+        if "=" in token:
+            name, _, value = token.lstrip("-").partition("=")
+            if name in _QEMU_SEPARATE_ARG_OPTIONS:
+                return (
+                    f"option {token!r} is invalid: QEMU option -{name} takes its "
+                    f"value as a separate argument (use '-{name} {value}')."
+                )
+        if (
+            reject_machine_accel
+            and token in ("-machine", "-M")
+            and index + 1 < len(tokens)
+            and not tokens[index + 1].startswith("-")
+        ):
+            argument = tokens[index + 1]
+            if any(
+                part == "accel" or part.startswith("accel=")
+                for part in argument.split(",")
+            ):
+                return (
+                    f"option {token} {argument!r} repeats accel=: the runtime "
+                    "already passes -machine type=<machine>,accel=<kvm|tcg>, and "
+                    "a template accel= overrides that fallback. Drop "
+                    "'accel=…' from -machine."
+                )
+    return None
+
+
+def _validate_qemu_options(
+    options: Any, source: str, *, reject_machine_accel: bool = False
+) -> None:
+    """Raise :class:`TemplateError` naming ``source`` and the offending
+    option when :func:`qemu_options_problem` finds a problem (#698)."""
+    problem = qemu_options_problem(options, reject_machine_accel=reject_machine_accel)
+    if problem is not None:
+        raise TemplateError(f"qemu_options on {source}: {problem}")
 
 
 # ``ICON_TYPE_TO_FILENAME`` and ``ICON_MEDIA_TYPES`` are imported from
@@ -695,8 +814,13 @@ def _qemu_extras_schema() -> list[dict[str, Any]]:
                 {"value": "virtio", "label": "VirtIO (virtioa)"},
                 {"value": "sata", "label": "SATA / AHCI (sataa)"},
                 {"value": "ide", "label": "IDE (hda)"},
+                {"value": "scsi", "label": "VirtIO SCSI (scsia)"},
+                {"value": "lsi", "label": "LSI Logic SCSI (lsia)"},
+                {"value": "megasas", "label": "MegaRAID SAS (megasasa)"},
+                {"value": "virtide", "label": "VirtIO IDE alias (virtidea)"},
             ],
             "default": "virtio",
+            "description": "Bus of the boot disk, and of the blank install disk when the image has only ISOs. An image with several disks boots hda.qcow2, else its first slot-a disk by name, on this bus; the others take their bus from their file name.",
             "stoppedOnly": True,
             "runtime": True,
         },
@@ -1114,6 +1238,110 @@ def _validate_console_profile(payload: Any, source: str) -> str | None:
     return payload
 
 
+#: A recipe path segment: a literal segment starts with a letter or digit
+#: and continues with the filesystem-safe set; a lone ``*`` is the single
+#: wildcard segment a path may declare (#704). Paths travel verbatim on the
+#: guestfish command stream and resolved entries become archive member
+#: names, so both stay shell- and whitespace-free.
+_RECIPE_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _validate_config_backup(payload: Any, source: str) -> ConfigBackupRecipe | None:
+    """Normalize + validate a template's optional ``config_backup`` recipe (#428).
+
+    ``None`` (or an empty value) leaves the template without a recipe — the
+    node's configuration cannot be backed up, and the capture refuses with a
+    clear reason instead of guessing. A declared recipe must name 1..16
+    filesystem-relative paths (written with a leading ``/``, at most one
+    ``*`` segment each); unknown keys are refused so a recipe never
+    silently drops a field. Raises :class:`TemplateError` on invalid input
+    (failures surface at template-load time, like ``capabilities``).
+    """
+
+    if payload is None or payload == "":
+        return None
+    if not isinstance(payload, dict):
+        raise TemplateError(
+            f"config_backup on {source} must be an object with optional fields "
+            f"notes (str) and files (a non-empty list)."
+        )
+    unknown = set(payload) - {"notes", "files"}
+    if unknown:
+        raise TemplateError(
+            f"config_backup on {source} has unknown field(s): {', '.join(sorted(unknown))}."
+        )
+    notes = payload.get("notes")
+    if notes is not None and (not isinstance(notes, str) or not notes.strip()):
+        raise TemplateError(
+            f"config_backup.notes on {source} must be a non-empty string when present."
+        )
+    entries = payload.get("files")
+    if not isinstance(entries, list) or not entries:
+        raise TemplateError(
+            f"config_backup.files on {source} must be a non-empty list of file entries."
+        )
+    if len(entries) > MAX_RECIPE_FILES:
+        raise TemplateError(
+            f"config_backup.files on {source} may declare at most {MAX_RECIPE_FILES} files."
+        )
+    files: list[ConfigBackupFileSpec] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise TemplateError(
+                f"config_backup.files on {source} entries must be objects with a path."
+            )
+        unknown_entry = set(entry) - {"path", "optional"}
+        if unknown_entry:
+            raise TemplateError(
+                f"config_backup.files on {source} has unknown field(s): "
+                f"{', '.join(sorted(unknown_entry))}."
+            )
+        path = entry.get("path")
+        if not isinstance(path, str) or not path.startswith("/") or len(path) < 2:
+            raise TemplateError(
+                f"config_backup.files on {source} must use absolute paths "
+                f"(a leading '/', naming a path relative to a filesystem root "
+                f"on the node's disk; got {path!r})."
+            )
+        if ".." in path.split("/"):
+            raise TemplateError(
+                f"config_backup.files on {source} must not use '..' segments (got {path!r})."
+            )
+        # The path is filesystem-relative: '/'-separated segments of letters,
+        # digits, '.', '_', '-', with at most one whole segment as '*' (a
+        # wildcard expanded against the directory's entries at capture
+        # time, #704). It travels verbatim on the guestfish command stream
+        # and resolved entries become archive member names, so whitespace
+        # and shell characters are refused; empty segments, a path made only
+        # of the wildcard and duplicates are refused too.
+        segments = path[1:].split("/")
+        literals = [segment for segment in segments if segment != "*"]
+        if (
+            segments.count("*") > 1
+            or not literals
+            or any(not _RECIPE_SEGMENT_RE.fullmatch(segment) for segment in literals)
+        ):
+            raise TemplateError(
+                f"config_backup.files on {source} must use a simple filesystem-relative "
+                f"path (letters, digits, '/', '.', '_', '-', with at most one '*' "
+                f"segment; got {path!r})."
+            )
+        if path in seen:
+            raise TemplateError(
+                f"config_backup.files on {source} declares {path!r} more than once."
+            )
+        seen.add(path)
+        optional = entry.get("optional", False)
+        if not isinstance(optional, bool):
+            raise TemplateError(
+                f"config_backup.files on {source} entry {path!r} has an optional "
+                f"field that is not a boolean."
+            )
+        files.append(ConfigBackupFileSpec(path=path, optional=optional))
+    return ConfigBackupRecipe(notes=notes, files=tuple(files))
+
+
 _INTERFACE_NAMING_FORMAT_PLACEHOLDERS = ("{n}", "{slot}", "{port}", "{bay}", "{unit}")
 DEFAULT_PORTS_PER_BAY = 4
 MAX_PORTS_PER_BAY = 64
@@ -1309,6 +1537,10 @@ class TemplateDefinition:
     # #561 — console profile id (backend/console_profiles) that says how the
     # server drives this template's consoles. Resolved server-side only.
     console_profile: str | None = None
+    # #428 — the declared config backup recipe (what persisted files the
+    # node's disks hold). Resolved server-side at capture time, never
+    # snapshotted into node data; absent on templates without one.
+    config_backup: ConfigBackupRecipe | None = None
 
     @property
     def custom_icon(self) -> str | None:
@@ -1375,9 +1607,15 @@ class TemplateService:
 
     def get_template(self, template_type: str, key: str) -> TemplateDefinition:
         template_type = self._normalize_type(template_type)
-        for template in self._load_templates():
-            if template.type == template_type and template.key == key:
-                return template
+        templates = self._load_templates()
+        # A template carrying the key itself wins: a user template may take it over.
+        keys = [key]
+        if alias := TEMPLATE_KEY_ALIASES.get((template_type, key)):
+            keys.append(alias)
+        for wanted in keys:
+            for template in templates:
+                if template.type == template_type and template.key == wanted:
+                    return template
         raise TemplateError(f"Template {key} does not exist for type {template_type}.")
 
     def _read_user_template_payloads(self) -> Iterator[tuple[Path, Any]]:
@@ -1528,7 +1766,7 @@ class TemplateService:
         image_root = self.images_dir / template.type
         if image_root.exists():
             for child in sorted(image_root.iterdir()):
-                image_info = self._image_info(child)
+                image_info = self._image_info(child, template_type=template.type)
                 if not image_info:
                     continue
                 folder_match = str(image_info["image"])
@@ -1682,6 +1920,11 @@ class TemplateService:
                     # filter these out of the standalone create-flow type tabs
                     # but still resolve them by key for edit + capability lookups.
                     "paired_parent": template.paired_parent,
+                    "key_aliases": [
+                        alias
+                        for (alias_type, alias), target in TEMPLATE_KEY_ALIASES.items()
+                        if alias_type == template.type and target == template.key
+                    ],
                 }
             )
         paired_catalog = self._build_paired_catalog(
@@ -1808,6 +2051,15 @@ class TemplateService:
         """Return the validated ``interface_naming`` block for a template, or ``{}``."""
         template = self.get_template(template_type, template_key)
         return dict(template.interface_naming or {})
+
+    def config_backup_recipe(self, template_type: str, template_key: str) -> ConfigBackupRecipe | None:
+        """Return the template's validated ``config_backup`` recipe, or ``None``.
+
+        Read at capture time from the current template (#428); a template
+        without a declared recipe yields ``None`` and the capture refuses
+        rather than guessing at the guest's paths.
+        """
+        return self.get_template(template_type, template_key).config_backup
 
     @staticmethod
     def _compose_extras(
@@ -2023,6 +2275,13 @@ class TemplateService:
             schema_key = schema_field["key"]
             if schema_key in payload and schema_key not in yaml_extras:
                 yaml_extras[schema_key] = payload[schema_key]
+        if template_type == "qemu":
+            # #698 — refuse option spellings QEMU itself rejects (joined
+            # ``-accel=kvm`` and friends) at load, so the error names this
+            # template instead of surfacing as a bare QEMU launch failure.
+            # The ``-machine accel=`` repeat check stays save-only (see
+            # qemu_options_problem): shipped templates still carry it.
+            _validate_qemu_options(yaml_extras.get("qemu_options"), source)
         interface_naming = payload.get("interface_naming")
         if interface_naming is not None:
             interface_naming = _validate_interface_naming(interface_naming, source=source)
@@ -2059,6 +2318,7 @@ class TemplateService:
             inherited_image_aliases=inherited,
             user_template_path=path if user else None,
             console_profile=_validate_console_profile(payload.get("console_profile"), source=source),
+            config_backup=_validate_config_backup(payload.get("config_backup"), source=source),
         )
 
     def _load_standalone_templates(
@@ -2077,6 +2337,10 @@ class TemplateService:
         # platform's console, which the override does not change.
         builtin_profiles: dict[tuple[str, str], str | None] = {}
         builtin_naming: dict[tuple[str, str], dict[str, Any] | None] = {}
+        # #428 — a user override that says nothing about the recipe keeps the
+        # builtin's: the recipe describes where the image stores its config,
+        # which the override does not change.
+        builtin_recipes: dict[tuple[str, str], ConfigBackupRecipe | None] = {}
 
         parsed_by_path = dict(parsed_templates) if parsed_templates is not None else {}
         templates: list[TemplateDefinition] = []
@@ -2122,6 +2386,7 @@ class TemplateService:
                 builtin_aliases[type_key] = template.image_aliases
                 builtin_profiles[type_key] = template.console_profile
                 builtin_naming[type_key] = template.interface_naming
+                builtin_recipes[type_key] = template.config_backup
             else:
                 if "console_profile" not in payload and builtin_profiles.get(type_key):
                     template.console_profile = builtin_profiles[type_key]
@@ -2129,6 +2394,8 @@ class TemplateService:
                 # ``ports_per_bay`` included; an explicit value, even null, wins.
                 if "interface_naming" not in payload and builtin_naming.get(type_key):
                     template.interface_naming = builtin_naming[type_key]
+                if "config_backup" not in payload and builtin_recipes.get(type_key):
+                    template.config_backup = builtin_recipes[type_key]
             templates.append(template)
         templates.sort(key=lambda t: (t.type, t.name.casefold(), t.key.casefold()))
         return templates
@@ -2298,6 +2565,10 @@ class TemplateService:
                         if isinstance(child.get("extras"), dict)
                         else {}
                     )
+                    if child_kind == "qemu":
+                        # #698 — skip (and log, via the except below) a child
+                        # whose qemu_options QEMU itself would reject.
+                        _validate_qemu_options(yaml_extras.get("qemu_options"), source)
                     synthetic.append(
                         TemplateDefinition(
                             key=synthetic_key,
@@ -2338,8 +2609,13 @@ class TemplateService:
             raise TemplateError(f"Unsupported template type: {template_type}")
         return normalized
 
-    def _image_info(self, path: Path) -> dict[str, Any] | None:
+    def _image_info(self, path: Path, *, template_type: str | None = None) -> dict[str, Any] | None:
         if path.is_dir():
+            if template_type == "qemu":
+                from app.services.node_runtime_service import has_valid_qemu_media
+
+                if not has_valid_qemu_media(path):
+                    return None
             files = sorted(child.name for child in path.iterdir() if child.is_file())
             if not files:
                 return None
@@ -2350,6 +2626,8 @@ class TemplateService:
             }
 
         if path.is_file():
+            if template_type == "qemu":
+                return None
             return {
                 "image": path.stem,
                 "files": [path.name],

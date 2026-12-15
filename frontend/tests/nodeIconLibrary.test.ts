@@ -69,6 +69,11 @@ describe('library coverage (#431)', () => {
     }
   });
 
+  it('keeps the icon of a node saved under a key that resolves to another template', () => {
+    expect(libraryIconFor('qemu', 'qemu:catalyst8000v', 'router')).toBe('cisco-iosxe');
+    expect(libraryIconFor('qemu', 'qemu:csr8000v', 'router')).toBe('cisco-iosxe');
+  });
+
   it('only maps to icons that exist', () => {
     for (const id of [
       ...Object.values(TEMPLATE_LIBRARY_ICONS),

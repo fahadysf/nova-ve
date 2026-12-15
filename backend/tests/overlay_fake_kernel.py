@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 
 ZERO_MAC = "00:00:00:00:00:00"
@@ -47,6 +48,11 @@ class FakeKernel:
             (root / name).mkdir(parents=True, exist_ok=True)
         (self.helper.IPV4_CONF_ROOT / name / "arp_ignore").write_text("0\n")
         (self.helper.IPV6_CONF_ROOT / name / "disable_ipv6").write_text("0\n")
+        if kind == "bridge":
+            # A real bridge appears in sysfs with the kernel default mask (#444).
+            bridge_dir = self.helper.SYSFS_NET_ROOT / name / "bridge"
+            bridge_dir.mkdir(parents=True, exist_ok=True)
+            (bridge_dir / "group_fwd_mask").write_text("0\n")
 
     def add_bridge(self, name, **values):
         self.add_link(name, kind="bridge", **values)
@@ -64,11 +70,22 @@ class FakeKernel:
             for entry in (root / name).iterdir():
                 entry.unlink()
             (root / name).rmdir()
+        net_dir = self.helper.SYSFS_NET_ROOT / name
+        if net_dir.is_dir():
+            shutil.rmtree(net_dir)
 
     def sysctl(self, name):
         arp = (self.helper.IPV4_CONF_ROOT / name / "arp_ignore").read_text().strip()
         ipv6 = (self.helper.IPV6_CONF_ROOT / name / "disable_ipv6").read_text().strip()
         return arp, ipv6
+
+    def group_fwd_mask(self, name):
+        path = self.helper.SYSFS_NET_ROOT / name / "bridge" / "group_fwd_mask"
+        return int(path.read_text().strip(), 0)
+
+    def set_group_fwd_mask(self, name, value):
+        path = self.helper.SYSFS_NET_ROOT / name / "bridge" / "group_fwd_mask"
+        path.write_text(f"{value}\n")
 
     def guard(self, bridge, chain="in"):
         return self.chains.get(("inet", "nova_ve_overlay_guard", f"{chain}_{bridge}"))
@@ -276,6 +293,7 @@ def install(helper, monkeypatch, tmp_path):
         ("OVERLAY_STATE_DIR", tmp_path / "fence" / "overlay"),
         ("IPV4_CONF_ROOT", tmp_path / "ipv4-conf"),
         ("IPV6_CONF_ROOT", tmp_path / "ipv6-conf"),
+        ("SYSFS_NET_ROOT", tmp_path / "sysfs-net"),
         ("OVERLAY_TRUST_PATH", tmp_path / "overlay-trust.json"),
     ):
         monkeypatch.setattr(helper, name, path)

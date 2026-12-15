@@ -102,6 +102,7 @@ nav:
       - Using the assistant: user-guides/lab-assistant.md
       - MCP clients and tools: reference/mcp.md
       - Console profiles: reference/console-profiles.md
+      - Node configuration backup: reference/node-config-backup.md
       - Security and privacy: lab-assistant/security.md
       - Troubleshooting: lab-assistant/troubleshooting.md
   - Importing from EVE-NG:
