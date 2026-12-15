@@ -7,17 +7,24 @@ Backs up the persisted configuration files declared by a template's
 ``config_backup`` recipe, from a QEMU node's disks:
 
 * **Stopped node** — read-only extraction of the effective disk (the node's
-  qcow2 overlay, or the resolved base image when no overlay exists) with a
-  single read-only guestfish session. Labelled ``stopped-clean``.
+  qcow2 overlay, or the resolved base image when no overlay exists) with
+  read-only guestfish sessions. Labelled ``stopped-clean``.
 * **Running node, no guest agent** — a point-in-time ``blockdev-backup`` of
   the live overlay driven over QMP into a detached temporary raw target,
   which is then read with the same read-only extraction. Labelled
   ``crash-consistent``: the guest was never quiesced.
 
+Recipe paths are **filesystem-relative** (#704): each one names a path on
+whichever filesystem of the node's disk holds it, with an optional single
+``*`` segment that the capture expands against the directory's entries. No
+guestfish ``-i`` inspection is used — live-boot disks have no inspectable
+operating system — the disk's partitions are walked directly.
+
 Every captured archive carries a manifest with the node/template/image
-identity, the method and consistency labels, and a sha256 per file, so a
-restore can be verified. There is **no write path**: nothing here ever
-issues a guest command, mounts a writable disk, or writes to the node.
+identity, the method and consistency labels, a sha256 per file, and where
+each file came from (filesystem device and path on the disk), so a restore
+can be verified. There is **no write path**: nothing here ever issues a
+guest command, mounts a writable disk, or writes to the node.
 
 The two host dependencies (guestfish, the QMP socket) are injected as
 callables so the whole engine is testable without libguestfs or a
@@ -43,7 +50,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol
+from typing import Any, BinaryIO, NamedTuple, Protocol
 
 from app.config import get_settings
 
@@ -154,6 +161,80 @@ def _guestfish_binary() -> str | None:
     return shutil.which("guestfish")
 
 
+#: The one wildcard segment a recipe path may declare (#704).
+_WILDCARD_SEGMENT = "*"
+#: A directory entry a wildcard may expand to: the same charset as literal
+#: recipe segments, so resolved names stay command-stream-safe and can
+#: never collide with a marker (they cannot contain ``@``).
+_ENTRY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+#: A partition device as printed by ``list-partitions`` (one per line).
+_DEVICE_RE = re.compile(r"/dev/[A-Za-z0-9/._-]+")
+#: Filesystem types that can never hold a readable file.
+_UNMOUNTABLE_TYPES = frozenset({"", "swap", "unknown"})
+
+
+def _wildcard_segments(path: str) -> tuple[list[str], list[str]] | None:
+    """Split a validated recipe path around its ``*`` segment.
+
+    Returns ``(segments_before, segments_after)`` — both relative to a
+    filesystem root, the leading ``/`` already dropped — or ``None`` for
+    a plain path.
+    """
+    segments = path[1:].split("/")
+    for index, segment in enumerate(segments):
+        if segment == _WILDCARD_SEGMENT:
+            return segments[:index], segments[index + 1:]
+    return None
+
+
+def _mountpoint(index: int) -> str:
+    """The guestfish mountpoint of the n-th mountable filesystem (1-based).
+
+    Nothing is ever mounted at ``/`` itself: the first filesystem mounted
+    there would shadow every sibling mountpoint (``mount`` resolves ``/2``
+    inside the filesystem mounted at ``/``, and a read-only mount cannot
+    create the directory), so each filesystem gets its own pre-created
+    numbered mountpoint — guestfish's documented pattern for mixing
+    unrelated read-only filesystems. Mountpoint numbers are internal:
+    provenance is recorded against the filesystem, never the mountpoint.
+    """
+    return f"/{index}"
+
+
+def _split_on_markers(output: str, markers: list[str]) -> list[str]:
+    """Split one session's combined output stream on its marker lines.
+
+    Marker ``k`` is echoed right after the ``ls`` it closes, so the text
+    between marker ``k-1`` and marker ``k`` is that ``ls``'s output (the
+    text before the first marker also carries the session's earlier
+    output — anything that is not a plain entry name is filtered by the
+    caller). Text after the last marker is dropped.
+    """
+    parts: list[list[str]] = [[] for _ in markers]
+    index = 0
+    for line in output.splitlines():
+        if index < len(markers) and line.strip() == markers[index]:
+            index += 1
+            continue
+        if index < len(markers):
+            parts[index].append(line)
+    return ["\n".join(part) for part in parts]
+
+
+class _Candidate(NamedTuple):
+    """One downloadable occurrence of a recipe file.
+
+    ``appliance_path`` is what the ``download`` command takes (the guestfish
+    mountpoint joined onto the file's path); ``device`` and ``disk_path``
+    record where the file lives on the disk — the mountpoint stripped, so
+    the provenance names the filesystem and the path inside it.
+    """
+
+    appliance_path: str
+    device: str
+    disk_path: str
+
+
 class GuestfishRunner(Protocol):
     """Extract guest files from a disk image without a writable path."""
 
@@ -163,25 +244,36 @@ class GuestfishRunner(Protocol):
         image_format: str,
         files: Sequence[ConfigBackupFileSpec],
         staging_dir: Path,
-    ) -> dict[str, Path]:
-        """Download each recipe file into ``staging_dir/<i>/<basename>``.
+    ) -> tuple[dict[str, Path], dict[str, tuple[str, str]]]:
+        """Download each recipe file into ``staging_dir/<i>/<attempt>/<name>``.
 
-        A session reading commands from stdin exits at the first command
-        that fails, so optional files are requested with guestfish's
-        ignore-errors prefix (``-download``); required downloads stay plain
-        so a genuinely unreadable disk fails fast. Returns
-        ``{guest_path: host_path}`` for the files that landed. A file that
-        does not exist in the guest simply does not appear; deciding whether
-        that is fatal is the engine's job (it knows the recipe).
+        Recipe paths are relative to a filesystem root on the disk, so the
+        runner mounts every mountable partition read-only, resolves each
+        path's single wildcard segment (if any) against the directory's
+        entries, and downloads the candidates in order — the first one
+        that lands wins. Returns ``(extracted, sources)``: the declared
+        path of every file that landed, mapped to its staging path, and
+        the declared path mapped to ``(filesystem device, path inside
+        that filesystem)`` for the manifest's provenance. A file that
+        does not exist on the disk simply does not appear; deciding
+        whether that is fatal is the engine's job (it knows the recipe).
         """
         ...
 
 
 class GuestfishProcessRunner:
-    """The default :class:`GuestfishRunner`: one ``guestfish --ro`` session.
+    """The default :class:`GuestfishRunner`: read-only ``guestfish`` sessions.
 
-    One appliance boot per capture; the ``download`` commands are fed on
-    stdin so the (expensive) boot cost is paid once for the whole recipe.
+    No ``-i`` inspection — live-boot disks have no inspectable operating
+    system (#704) — so each capture walks the disk itself, in one-shot
+    sessions whose scripts are fully built before the appliance boots (a
+    prebuilt script cannot react to output, and interactive driving is
+    off the table): one boot enumerates the partitions and their
+    filesystem types; a second boot (only when a recipe declares a
+    wildcard) mounts every filesystem read-only and lists the wildcard
+    directories, unique ``echo`` markers separating the listings in the
+    combined stdout/stderr stream; a final boot mounts them again and
+    downloads every candidate.
     """
 
     def extract(
@@ -190,7 +282,7 @@ class GuestfishProcessRunner:
         image_format: str,
         files: Sequence[ConfigBackupFileSpec],
         staging_dir: Path,
-    ) -> dict[str, Path]:
+    ) -> tuple[dict[str, Path], dict[str, tuple[str, str]]]:
         binary = _guestfish_binary()
         if not binary:
             raise ConfigBackupError(
@@ -200,24 +292,30 @@ class GuestfishProcessRunner:
                 status=503,
             )
         staging_dir.mkdir(parents=True, exist_ok=True)
-        script: list[str] = []
-        for index, spec in enumerate(files):
-            guest_path = spec.path
-            host_path = staging_dir / str(index) / Path(guest_path).name
-            # A missing OPTIONAL file must not abort the session: guestfish
-            # exits at the first failed command in a script, so the `-`
-            # (ignore-errors) prefix lets later required downloads still run.
-            marker = "-" if spec.optional else ""
-            script.append(f"{marker}download {guest_path} {host_path}")
-        script.append("exit")
         # The equals form is required: guestfish (observed on 1.58.1) parses
         # the space-separated ``--format qcow2`` as a command.
-        command = [binary, "--ro", f"--format={image_format}", "-a", str(disk), "-i"]
+        command = [binary, "--ro", f"--format={image_format}", "-a", str(disk)]
+        mounts = self._enumerate_mounts(command)
+        candidates: dict[str, list[_Candidate]] = {}
+        if any(_wildcard_segments(spec.path) is not None for spec in files):
+            candidates = self._resolve_wildcards(command, mounts, files)
+        return self._download(command, mounts, files, candidates, staging_dir)
+
+    def _session(
+        self, command: list[str], script: list[str]
+    ) -> subprocess.CompletedProcess[str]:
+        """Run one one-shot session; stderr merges into stdout.
+
+        Merging avoids pipe deadlocks (the error output of ``-``-prefixed
+        failures would otherwise fill the stderr pipe) and lets the caller
+        split the single stream on its markers.
+        """
         try:
-            result = subprocess.run(
+            return subprocess.run(
                 command,
                 input="\n".join(script) + "\n",
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
                 timeout=_GUESTFISH_TIMEOUT_S,
             )
@@ -233,19 +331,160 @@ class GuestfishProcessRunner:
                 f"Running guestfish failed: {exc}",
             ) from exc
 
-        extracted: dict[str, Path] = {}
-        for index, spec in enumerate(files):
-            host_path = staging_dir / str(index) / Path(spec.path).name
-            if host_path.is_file():
-                extracted[spec.path] = host_path
-        if result.returncode != 0 and not extracted:
-            detail = (result.stderr or result.stdout or "").strip().splitlines()
-            raise ConfigBackupError(
-                "guestfish_failed",
-                "Reading the node's disks failed"
-                + (f": {detail[0]}" if detail else " (guestfish reported an error)"),
+    @staticmethod
+    def _session_failure(result: subprocess.CompletedProcess[str]) -> ConfigBackupError:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        return ConfigBackupError(
+            "guestfish_failed",
+            "Reading the node's disks failed"
+            + (f": {detail[0]}" if detail else " (guestfish reported an error)"),
+        )
+
+    def _enumerate_mounts(self, command: list[str]) -> list[tuple[str, str]]:
+        """One session: which partitions exist and what they hold.
+
+        Returns the mountable partitions as ``(device, mountpoint)`` in
+        partition order. ``list-filesystems`` reports every device's type
+        in one command — the per-partition ``vfs-type`` probe would need
+        its own appliance boot, because a prebuilt script cannot name
+        devices before ``list-partitions`` output has been parsed. Swap,
+        unknown and empty types are never mounted.
+        """
+        result = self._session(
+            command, ["run", "list-partitions", "list-filesystems", "exit"]
+        )
+        if result.returncode != 0:
+            # An unreadable disk fails the first session that touches it.
+            raise self._session_failure(result)
+        devices: list[str] = []
+        types: dict[str, str] = {}
+        for raw in (result.stdout or "").splitlines():
+            line = raw.strip()
+            if not line.startswith("/dev/"):
+                continue  # appliance/noise lines from the merged stderr
+            if ":" in line:
+                device, _, fs_type = line.partition(":")
+                types[device.strip()] = fs_type.strip()
+            elif _DEVICE_RE.fullmatch(line):
+                devices.append(line)
+        mounts: list[tuple[str, str]] = []
+        for device in devices:
+            if types.get(device, "").lower() in _UNMOUNTABLE_TYPES:
+                continue
+            mounts.append((device, _mountpoint(len(mounts) + 1)))
+        return mounts
+
+    @staticmethod
+    def _mount_script(mounts: list[tuple[str, str]]) -> list[str]:
+        """The mount prologue shared by the resolve and download sessions.
+
+        Every command carries guestfish's ignore-errors prefix (``-``): a
+        swap partition that slipped through, an unreadable filesystem or
+        a failed mount must never abort the session.
+        """
+        return [f"-mkmountpoint {mountpoint}" for _, mountpoint in mounts] + [
+            f"-mount-ro {device} {mountpoint}" for device, mountpoint in mounts
+        ]
+
+    def _resolve_wildcards(
+        self,
+        command: list[str],
+        mounts: list[tuple[str, str]],
+        files: Sequence[ConfigBackupFileSpec],
+    ) -> dict[str, list[_Candidate]]:
+        """One session: expand every wildcard path against the disk.
+
+        Mounts every filesystem read-only and lists the parent directory
+        of each wildcard segment; a unique marker (echoed with a per-run
+        uuid) closes every ``ls`` so the listings can be split out of the
+        combined output stream. Only entries whose names fit the recipe
+        charset are kept — ``.``, ``..`` and error lines never match —
+        sorted, in mountpoint order: the order the download session tries
+        them in.
+        """
+        token = uuid.uuid4().hex
+        markers: list[str] = []
+        planned: list[tuple[ConfigBackupFileSpec, str, str, list[str], list[str]]] = []
+        script: list[str] = ["run", *self._mount_script(mounts)]
+        for spec in files:
+            split = _wildcard_segments(spec.path)
+            if split is None:
+                continue
+            prefix, suffix = split
+            for device, mountpoint in mounts:
+                script.append(f"-ls {mountpoint}" + (f"/{'/'.join(prefix)}" if prefix else ""))
+                marker = f"@CFGPAUSE-{token}-{len(markers)}@"
+                script.append(f"echo {marker}")
+                markers.append(marker)
+                planned.append((spec, device, mountpoint, prefix, suffix))
+        script.append("exit")
+        result = self._session(command, script)
+        if result.returncode != 0:
+            raise self._session_failure(result)
+        parts = _split_on_markers(result.stdout or "", markers)
+        candidates: dict[str, list[_Candidate]] = {}
+        for index, (spec, device, mountpoint, prefix, suffix) in enumerate(planned):
+            entries = sorted(
+                stripped
+                for line in parts[index].splitlines()
+                if _ENTRY_NAME_RE.fullmatch(stripped := line.strip())
             )
-        return extracted
+            for entry in entries:
+                relative = "/" + "/".join([*prefix, entry, *suffix])
+                candidates.setdefault(spec.path, []).append(
+                    _Candidate(mountpoint + relative, device, relative)
+                )
+        return candidates
+
+    def _download(
+        self,
+        command: list[str],
+        mounts: list[tuple[str, str]],
+        files: Sequence[ConfigBackupFileSpec],
+        candidates: dict[str, list[_Candidate]],
+        staging_dir: Path,
+    ) -> tuple[dict[str, Path], dict[str, tuple[str, str]]]:
+        """One session: download every candidate, keep the first that lands.
+
+        Every download carries the ignore-errors prefix, so a missing
+        candidate never aborts the session, and each candidate gets its
+        own staging slot (``<spec index>/<attempt>/<name>``) so a later
+        failure cannot overwrite an earlier success. Plain paths are
+        tried at every filesystem root in order; wildcard paths try the
+        resolved candidates in mountpoint-then-sorted order.
+        """
+        script: list[str] = ["run", *self._mount_script(mounts)]
+        plan: list[list[tuple[_Candidate, Path]]] = []
+        for index, spec in enumerate(files):
+            if _wildcard_segments(spec.path) is not None:
+                spec_candidates = candidates.get(spec.path, [])
+            else:
+                spec_candidates = [
+                    _Candidate(f"{mountpoint}{spec.path}", device, spec.path)
+                    for device, mountpoint in mounts
+                ]
+            row: list[tuple[_Candidate, Path]] = []
+            for attempt, candidate in enumerate(spec_candidates):
+                host_path = (
+                    staging_dir / str(index) / str(attempt)
+                    / Path(candidate.appliance_path).name
+                )
+                script.append(f"-download {candidate.appliance_path} {host_path}")
+                row.append((candidate, host_path))
+            plan.append(row)
+        script.append("exit")
+        result = self._session(command, script)
+        extracted: dict[str, Path] = {}
+        sources: dict[str, tuple[str, str]] = {}
+        for spec, row in zip(files, plan):
+            for candidate, host_path in row:
+                if host_path.is_file():
+                    extracted[spec.path] = host_path
+                    sources[spec.path] = (candidate.device, candidate.disk_path)
+                    break
+        if result.returncode != 0 and not extracted:
+            raise self._session_failure(result)
+        return extracted, sources
 
 
 # ---------------------------------------------------------------------------
@@ -608,11 +847,12 @@ class ConfigBackupEngine:
 
             staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=backups_dir))
             try:
-                extracted = self._guestfish.extract(
+                extracted, sources = self._guestfish.extract(
                     disk, image_format, recipe.files, staging
                 )
                 manifest, file_payloads = self._build_manifest(
-                    lab_dir, node, recipe, captured_at, state, source_disk, extracted
+                    lab_dir, node, recipe, captured_at, state, source_disk,
+                    extracted, sources,
                 )
                 archive_path, digest = self._publish(
                     backups_dir, stamp, state, manifest, file_payloads
@@ -636,6 +876,7 @@ class ConfigBackupEngine:
         state: str,
         source_disk: str,
         extracted: dict[str, Path],
+        sources: dict[str, tuple[str, str]],
     ) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
         files: list[dict[str, Any]] = []
         payloads: list[tuple[str, bytes]] = []
@@ -652,12 +893,18 @@ class ConfigBackupEngine:
                 )
             payload = host_path.read_bytes()
             member = f"files/{index}/{host_path.name}"
+            # Provenance: which filesystem of the disk held the file, and
+            # the path inside it (wildcards resolved). Informational — a
+            # runner that cannot know reports ("unknown", "").
+            device, disk_path = sources.get(spec.path, ("unknown", ""))
             files.append(
                 {
-                    "guest_path": spec.path,
+                    "path": spec.path,
                     "member": member,
                     "bytes": len(payload),
                     "sha256": hashlib.sha256(payload).hexdigest(),
+                    "fs": device,
+                    "disk_path": disk_path,
                 }
             )
             payloads.append((member, payload))

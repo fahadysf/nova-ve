@@ -1238,9 +1238,12 @@ def _validate_console_profile(payload: Any, source: str) -> str | None:
     return payload
 
 
-#: A recipe guest path: simple absolute Unix path — it travels verbatim on
-#: the guestfish command stream and becomes an archive member name.
-_RECIPE_PATH_RE = re.compile(r"/[A-Za-z0-9][A-Za-z0-9/._-]*")
+#: A recipe path segment: a literal segment starts with a letter or digit
+#: and continues with the filesystem-safe set; a lone ``*`` is the single
+#: wildcard segment a path may declare (#704). Paths travel verbatim on the
+#: guestfish command stream and resolved entries become archive member
+#: names, so both stay shell- and whitespace-free.
+_RECIPE_SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _validate_config_backup(payload: Any, source: str) -> ConfigBackupRecipe | None:
@@ -1249,9 +1252,10 @@ def _validate_config_backup(payload: Any, source: str) -> ConfigBackupRecipe | N
     ``None`` (or an empty value) leaves the template without a recipe — the
     node's configuration cannot be backed up, and the capture refuses with a
     clear reason instead of guessing. A declared recipe must name 1..16
-    absolute, unambiguous guest paths; unknown keys are refused so a recipe
-    never silently drops a field. Raises :class:`TemplateError` on invalid
-    input (failures surface at template-load time, like ``capabilities``).
+    filesystem-relative paths (written with a leading ``/``, at most one
+    ``*`` segment each); unknown keys are refused so a recipe never
+    silently drops a field. Raises :class:`TemplateError` on invalid input
+    (failures surface at template-load time, like ``capabilities``).
     """
 
     if payload is None or payload == "":
@@ -1296,18 +1300,32 @@ def _validate_config_backup(payload: Any, source: str) -> ConfigBackupRecipe | N
         path = entry.get("path")
         if not isinstance(path, str) or not path.startswith("/") or len(path) < 2:
             raise TemplateError(
-                f"config_backup.files on {source} must use absolute guest paths (got {path!r})."
+                f"config_backup.files on {source} must use absolute paths "
+                f"(a leading '/', naming a path relative to a filesystem root "
+                f"on the node's disk; got {path!r})."
             )
         if ".." in path.split("/"):
             raise TemplateError(
                 f"config_backup.files on {source} must not use '..' segments (got {path!r})."
             )
-        # The path travels verbatim on the guestfish command stream and becomes
-        # an archive member name, so it must stay whitespace- and shell-free.
-        if not _RECIPE_PATH_RE.fullmatch(path):
+        # The path is filesystem-relative: '/'-separated segments of letters,
+        # digits, '.', '_', '-', with at most one whole segment as '*' (a
+        # wildcard expanded against the directory's entries at capture
+        # time, #704). It travels verbatim on the guestfish command stream
+        # and resolved entries become archive member names, so whitespace
+        # and shell characters are refused; empty segments, a path made only
+        # of the wildcard and duplicates are refused too.
+        segments = path[1:].split("/")
+        literals = [segment for segment in segments if segment != "*"]
+        if (
+            segments.count("*") > 1
+            or not literals
+            or any(not _RECIPE_SEGMENT_RE.fullmatch(segment) for segment in literals)
+        ):
             raise TemplateError(
-                f"config_backup.files on {source} must use a simple absolute guest "
-                f"path (letters, digits, '/', '.', '_', '-'; got {path!r})."
+                f"config_backup.files on {source} must use a simple filesystem-relative "
+                f"path (letters, digits, '/', '.', '_', '-', with at most one '*' "
+                f"segment; got {path!r})."
             )
         if path in seen:
             raise TemplateError(

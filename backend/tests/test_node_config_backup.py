@@ -48,6 +48,15 @@ RECIPE = ConfigBackupRecipe(
     ),
 )
 
+#: The shipped VyOS rolling images are live-boot disks: the saved config
+#: lives under /boot/<version>/rw/... on the persistence filesystem (#704).
+VYOS_VERSION = "2026.11.20-0016-rolling"
+WILDCARD_PATH = "/boot/*/rw/opt/vyatta/etc/config/config.boot"
+WILDCARD_RECIPE = ConfigBackupRecipe(
+    notes="VyOS persistent configuration (live-boot overlay)",
+    files=(ConfigBackupFileSpec(path=WILDCARD_PATH),),
+)
+
 #: What the fake QMP query reports for the live overlay's image size.
 _FAKE_DISK_SIZE = 1 << 20
 
@@ -165,8 +174,10 @@ def backup_env(monkeypatch, tmp_path):
 
 
 class FakeGuestfish:
-    """Stands in for the read-only guestfish session: writes the files a
-    real extraction would have downloaded."""
+    """Stands in for the read-only guestfish sessions: writes the files a
+    real extraction would have downloaded. It reports no provenance — the
+    engine records ``("unknown", "")`` for it, the fields are
+    informational."""
 
     def __init__(self, files: dict[str, bytes] | None = None):
         self.files = dict(files or {})
@@ -175,6 +186,7 @@ class FakeGuestfish:
     def extract(self, disk, image_format, files, staging_dir):
         self.calls.append((Path(disk), image_format, list(files), Path(staging_dir)))
         extracted: dict[str, Path] = {}
+        sources: dict[str, tuple[str, str]] = {}
         for index, spec in enumerate(files):
             if spec.path not in self.files:
                 continue
@@ -182,7 +194,122 @@ class FakeGuestfish:
             host_path.parent.mkdir(parents=True, exist_ok=True)
             host_path.write_bytes(self.files[spec.path])
             extracted[spec.path] = host_path
-        return extracted
+            sources[spec.path] = ("unknown", "")
+        return extracted, sources
+
+
+class FakeGuestfishDisk:
+    """A scripted disk behind ``subprocess.run`` for the default runner.
+
+    Models what the appliance would see: ``filesystems`` maps partition
+    devices to their ``list-filesystems`` types; ``files`` and ``listings``
+    map a path inside a filesystem (keyed ``device + path``) to its bytes
+    and to the raw ``ls`` output (decoys the charset filter must skip
+    included); ``mount_failures`` names devices whose ``mount-ro`` fails
+    mid-session. Records every session's command and script for
+    assertions.
+    """
+
+    def __init__(
+        self,
+        *,
+        filesystems: dict[str, str],
+        files: dict[str, bytes] | None = None,
+        listings: dict[str, str] | None = None,
+        mount_failures: set[str] | None = None,
+    ):
+        self.filesystems = dict(filesystems)
+        self.files = dict(files or {})
+        self.listings = dict(listings or {})
+        self.mount_failures = set(mount_failures or ())
+        self.commands: list[list[str]] = []
+        self.scripts: list[list[str]] = []
+        self._mounts: dict[str, str] = {}  # mountpoint -> device (this session)
+
+    def run(self, command, input=None, stdout=None, stderr=None, text=True, timeout=None):
+        assert stderr == engine_module.subprocess.STDOUT  # merged, marker-safe
+        script = input.splitlines()
+        self.commands.append(list(command))
+        self.scripts.append(script)
+        self._mounts = {}
+        out: list[str] = []
+        for line in script:
+            body = line[1:] if line.startswith("-") else line
+            head, _, rest = body.partition(" ")
+            if head == "list-partitions":
+                out += list(self.filesystems)
+            elif head == "list-filesystems":
+                out += [f"{device}: {fs_type}" for device, fs_type in self.filesystems.items()]
+            elif head == "mkmountpoint":
+                pass
+            elif head == "mount-ro":
+                device, _, mountpoint = rest.partition(" ")
+                if device in self.mount_failures:
+                    out.append(
+                        f"libguestfs: error: mount_ro: {device} on {mountpoint}: "
+                        "input/output error"
+                    )
+                else:
+                    self._mounts[mountpoint] = device
+            elif head == "ls":
+                out.append(self._listing(rest))
+            elif head == "echo":
+                out.append(rest)
+            elif head == "download":
+                guest, _, host = rest.partition(" ")
+                payload = self._payload(guest)
+                if payload is None:
+                    out.append(
+                        f"libguestfs: error: download: {guest}: No such file or directory"
+                    )
+                else:
+                    target = Path(host)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(payload)
+            # run/exit produce no output
+        return SimpleNamespace(
+            returncode=0,
+            stdout="\n".join(out) + ("\n" if out else ""),
+            stderr=None,
+        )
+
+    def _resolve(self, path: str) -> tuple[str, str] | None:
+        """The (device, filesystem-relative path) behind an appliance path."""
+        for mountpoint in sorted(self._mounts, key=len, reverse=True):
+            if path.startswith(mountpoint + "/"):
+                return self._mounts[mountpoint], path[len(mountpoint):]
+        return None
+
+    def _listing(self, path: str) -> str:
+        resolved = self._resolve(path)
+        if resolved is None:
+            return f"libguestfs: error: ls: {path}: No such file or directory"
+        device, relative = resolved
+        listing = self.listings.get(device + relative)
+        if listing is None:
+            return f"libguestfs: error: ls: {path}: No such file or directory"
+        return listing
+
+    def _payload(self, path: str) -> bytes | None:
+        resolved = self._resolve(path)
+        if resolved is None:
+            return None
+        device, relative = resolved
+        return self.files.get(device + relative)
+
+
+def _vyos_like_disk() -> FakeGuestfishDisk:
+    """The shipped VyOS rolling image's shape: a 1MB non-filesystem sda1,
+    a vfat EFI sda2 (no /boot), and the ext4 persistence sda3 whose /boot
+    holds one version directory (plus entries the charset filter must
+    skip)."""
+    return FakeGuestfishDisk(
+        filesystems={"/dev/sda1": "unknown", "/dev/sda2": "vfat", "/dev/sda3": "ext4"},
+        files={
+            f"/dev/sda3/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot": CONFIG_BOOT
+        },
+        listings={f"/dev/sda3/boot": f".\n..\nlost+found\n{VYOS_VERSION}"},
+    )
 
 
 class FakeQmpSession:
@@ -261,7 +388,7 @@ def _command_names(transport) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def test_builtin_vyos_template_declares_the_config_boot_recipe(backup_env):
+def test_builtin_vyos_template_declares_the_live_boot_recipe(backup_env):
     backup_env.settings.TEMPLATES_DIR = REPO_ROOT / "backend" / "templates"
     invalidate_template_cache()
     try:
@@ -270,8 +397,8 @@ def test_builtin_vyos_template_declares_the_config_boot_recipe(backup_env):
         backup_env.settings.TEMPLATES_DIR = backup_env.templates_dir
         invalidate_template_cache()
     assert recipe == ConfigBackupRecipe(
-        notes="VyOS persistent configuration",
-        files=(ConfigBackupFileSpec(path="/config/config.boot", optional=False),),
+        notes="VyOS persistent configuration (live-boot overlay)",
+        files=(ConfigBackupFileSpec(path=WILDCARD_PATH, optional=False),),
     )
 
 
@@ -295,6 +422,48 @@ def test_valid_recipe_parses_with_optional_flag(backup_env):
             {"path": "/config/config.json", "optional": True},
         ],
     }
+
+
+def test_valid_recipe_accepts_one_wildcard_segment(backup_env):
+    """Filesystem-relative paths may declare one whole ``*`` segment (#704):
+    the shipped VyOS live-boot recipe resolves the boot version with it."""
+    _write_template(
+        backup_env.templates_dir,
+        "wild",
+        BASE_TEMPLATE
+        + "config_backup:\n"
+        + '  notes: "n"\n'
+        + "  files:\n"
+        + f"    - path: {WILDCARD_PATH}\n",
+    )
+    recipe = TemplateService().config_backup_recipe("qemu", "wild")
+    assert recipe.files == (ConfigBackupFileSpec(path=WILDCARD_PATH),)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # two wildcard segments
+        "/boot/*/rw/*/config.boot",
+        "/*/*/config.boot",
+        # '*' inside a segment, not a whole segment
+        "/config/x*y",
+        "/config*",
+        # the whole path is the wildcard: nothing literal to anchor it
+        "/*",
+    ],
+)
+def test_recipe_wildcards_outside_the_rules_are_refused(backup_env, path):
+    _write_template(
+        backup_env.templates_dir,
+        "wildbad",
+        BASE_TEMPLATE
+        + "config_backup:\n  files:\n    - path: "
+        + json.dumps(path)
+        + "\n",
+    )
+    with pytest.raises(TemplateError):
+        TemplateService().list_templates("qemu")
 
 
 def test_templates_without_a_recipe_have_none(backup_env):
@@ -352,8 +521,9 @@ def test_invalid_recipe_blocks_are_refused_at_load_time(backup_env, block):
     ],
 )
 def test_recipe_paths_outside_the_allowed_charset_are_refused(backup_env, path):
-    """The path travels verbatim on the guestfish command stream and becomes
-    an archive member name, so only letters, digits and ``/ . _ -`` survive."""
+    """The path travels verbatim on the guestfish command stream and its
+    resolved entries become archive member names, so only letters, digits
+    and ``/ . _ -`` (plus one whole ``*`` segment) survive."""
     _write_template(
         backup_env.templates_dir,
         "charset",
@@ -397,12 +567,15 @@ def test_stopped_capture_writes_archive_with_manifest(backup_env, monkeypatch):
 
     boot, extra = manifest["files"]
     assert boot == {
-        "guest_path": "/config/config.boot",
+        "path": "/config/config.boot",
         "member": "files/0/config.boot",
         "bytes": len(CONFIG_BOOT),
         "sha256": hashlib.sha256(CONFIG_BOOT).hexdigest(),
+        # FakeGuestfish reports no provenance; the fields are informational.
+        "fs": "unknown",
+        "disk_path": "",
     }
-    assert extra["guest_path"] == "/config/config.json"
+    assert extra["path"] == "/config/config.json"
     assert extra["member"] == "files/1/config.json"
 
     with tarfile.open(archive, "r:") as tar:
@@ -473,11 +646,71 @@ def test_optional_file_missing_is_skipped_with_a_note(backup_env, monkeypatch):
     assert manifest["notes"] == [
         "skipped optional file /config/config.json: not present on the disk"
     ]
-    assert [entry["guest_path"] for entry in manifest["files"]] == ["/config/config.boot"]
+    assert [entry["path"] for entry in manifest["files"]] == ["/config/config.boot"]
     with tarfile.open(backup_env.work_dir / "config-backups" / "20261213T123456Z-stopped.tar", "r:") as tar:
         assert {member.name for member in tar.getmembers()} == {
             "manifest.json", "files/0/config.boot"
         }
+
+
+def test_missing_wildcard_target_fails_naming_the_pattern(backup_env, monkeypatch):
+    """A wildcard recipe that resolves to nothing reports the pattern
+    itself, so the operator sees which declaration came up empty."""
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+
+    with pytest.raises(ConfigBackupError) as refused:
+        _capture(backup_env, FakeGuestfish({}), recipe=WILDCARD_RECIPE)
+
+    assert refused.value.reason == "file_missing"
+    assert WILDCARD_PATH in refused.value.message
+    assert list((backup_env.work_dir / "config-backups").glob("*.tar")) == []
+
+
+def test_optional_wildcard_target_missing_is_noted(backup_env, monkeypatch):
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    recipe = ConfigBackupRecipe(
+        notes=None,
+        files=(ConfigBackupFileSpec(path=WILDCARD_PATH, optional=True),),
+    )
+
+    manifest = _capture(backup_env, FakeGuestfish({}), recipe=recipe)
+
+    assert manifest["files"] == []
+    assert manifest["notes"] == [
+        f"skipped optional file {WILDCARD_PATH}: not present on the disk"
+    ]
+    with tarfile.open(backup_env.work_dir / "config-backups" / "20261213T123456Z-stopped.tar", "r:") as tar:
+        assert {member.name for member in tar.getmembers()} == {"manifest.json"}
+
+
+def test_engine_manifest_records_provenance_from_the_default_runner(
+    backup_env, monkeypatch
+):
+    """With the real runner (a scripted disk behind subprocess.run), the
+    manifest names the filesystem the file came from and the path inside
+    it — the wildcard resolved, no mountpoint prefix."""
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    staged = _vyos_like_disk()
+    monkeypatch.setattr(engine_module.subprocess, "run", staged.run)
+    monkeypatch.setattr(engine_module, "_guestfish_binary", lambda: "/usr/bin/guestfish")
+
+    manifest = _capture(backup_env, None, recipe=WILDCARD_RECIPE)
+
+    assert manifest["files"] == [
+        {
+            "path": WILDCARD_PATH,
+            "member": "files/0/config.boot",
+            "bytes": len(CONFIG_BOOT),
+            "sha256": hashlib.sha256(CONFIG_BOOT).hexdigest(),
+            "fs": "/dev/sda3",
+            "disk_path": f"/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot",
+        }
+    ]
+    with tarfile.open(backup_env.work_dir / "config-backups" / "20261213T123456Z-stopped.tar", "r:") as tar:
+        assert tar.extractfile("files/0/config.boot").read() == CONFIG_BOOT
 
 
 def test_second_capture_in_the_same_second_never_overwrites(backup_env, monkeypatch):
@@ -889,117 +1122,200 @@ def test_missing_guestfish_binary_names_the_package(monkeypatch, tmp_path):
     assert "libguestfs-tools" in refused.value.message
 
 
-def test_default_runner_runs_one_read_only_session_with_downloads_on_stdin(
-    monkeypatch, tmp_path
-):
+def test_default_runner_walks_the_disk_without_inspection(monkeypatch, tmp_path):
+    """The VyOS live-boot shape end to end: no ``-i`` (live-boot disks have
+    nothing to inspect), the unmountable partition skipped, the wildcard
+    expanded to the one version directory (non-matching entries dropped),
+    and the file downloaded from the filesystem that holds it."""
     disk = tmp_path / "virtioa.qcow2"
     disk.write_bytes(b"disk")
-    staging = tmp_path / "staging"
-    commands: list[tuple[list[str], str, int]] = []
-
-    def fake_run(command, input=None, capture_output=True, text=True, timeout=None):
-        commands.append((list(command), input, timeout))
-        for line in input.splitlines():
-            body = line[1:] if line.startswith("-") else line
-            head, _, rest = body.partition(" ")
-            if head == "download":
-                guest, host = rest.split(" ", 1)
-                target = Path(host)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(CONFIG_BOOT if guest == "/config/config.boot" else b"")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(engine_module.subprocess, "run", fake_run)
+    staged = _vyos_like_disk()
+    monkeypatch.setattr(engine_module.subprocess, "run", staged.run)
     monkeypatch.setattr(engine_module, "_guestfish_binary", lambda: "/usr/bin/guestfish")
 
-    extracted = GuestfishProcessRunner().extract(
-        disk,
-        "qcow2",
-        (
-            ConfigBackupFileSpec(path="/config/config.boot"),
-            ConfigBackupFileSpec(path="/config/config.json", optional=True),
-        ),
-        staging,
+    extracted, sources = GuestfishProcessRunner().extract(
+        disk, "qcow2", WILDCARD_RECIPE.files, tmp_path / "staging"
     )
 
-    command, script, timeout = commands[0]
-    assert command == ["/usr/bin/guestfish", "--ro", "--format=qcow2", "-a", str(disk), "-i"]
-    script_lines = script.splitlines()
-    # Required downloads are plain; optional ones carry guestfish's
-    # ignore-errors prefix so a missing file cannot abort the session.
-    assert script_lines[0] == f"download /config/config.boot {staging / '0' / 'config.boot'}"
-    assert script_lines[1] == f"-download /config/config.json {staging / '1' / 'config.json'}"
-    assert script_lines[-1] == "exit"
-    assert timeout == engine_module._GUESTFISH_TIMEOUT_S
-    assert extracted == {
-        "/config/config.boot": staging / "0" / "config.boot",
-        "/config/config.json": staging / "1" / "config.json",
+    # Every session: the same one-shot argv, no -i inspection.
+    argv = ["/usr/bin/guestfish", "--ro", "--format=qcow2", "-a", str(disk)]
+    assert staged.commands == [argv, argv, argv]
+    # Session 1: enumerate partitions and their filesystem types.
+    assert staged.scripts[0] == ["run", "list-partitions", "list-filesystems", "exit"]
+    # Session 2 (wildcards only): mount every mountable filesystem read-only,
+    # then list each wildcard's parent directory, marker-closed. sda1 (no
+    # filesystem) never gets a mountpoint; sda2 (vfat) is mounted at /1,
+    # sda3 (ext4 persistence) at /2.
+    assert staged.scripts[1][:5] == [
+        "run",
+        "-mkmountpoint /1",
+        "-mkmountpoint /2",
+        "-mount-ro /dev/sda2 /1",
+        "-mount-ro /dev/sda3 /2",
+    ]
+    assert staged.scripts[1][5] == "-ls /1/boot"
+    assert staged.scripts[1][6].startswith("echo @CFGPAUSE-") and staged.scripts[1][6].endswith("-0@")
+    assert staged.scripts[1][7] == "-ls /2/boot"
+    assert staged.scripts[1][8].startswith("echo @CFGPAUSE-") and staged.scripts[1][8].endswith("-1@")
+    assert staged.scripts[1][-1] == "exit"
+    # Session 3: mount again and download the resolved candidate. Only the
+    # version directory survived the ls listing's decoys (".", "..",
+    # "lost+found"), so there is exactly one candidate.
+    staging = tmp_path / "staging"
+    assert staged.scripts[2] == [
+        "run",
+        "-mkmountpoint /1",
+        "-mkmountpoint /2",
+        "-mount-ro /dev/sda2 /1",
+        "-mount-ro /dev/sda3 /2",
+        f"-download /2/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot"
+        f" {staging / '0' / '0' / 'config.boot'}",
+        "exit",
+    ]
+    assert extracted == {WILDCARD_PATH: staging / "0" / "0" / "config.boot"}
+    assert (staging / "0" / "0" / "config.boot").read_bytes() == CONFIG_BOOT
+    # Provenance: the filesystem and the path inside it, mountpoint-stripped.
+    assert sources == {
+        WILDCARD_PATH: (
+            "/dev/sda3",
+            f"/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot",
+        )
     }
 
 
-def test_default_runner_ignores_missing_optionals_without_aborting(
+def test_default_runner_skips_the_resolve_session_without_wildcards(
     monkeypatch, tmp_path
 ):
-    """A missing OPTIONAL file must not abort the guestfish script: the
-    `-` (ignore-errors) prefix keeps later required downloads running.
-
-    The fake process models the real abort semantics — an unprefixed failed
-    download ends the session — so this proves the ordering outcome, not
-    just the constructed script.
-    """
     disk = tmp_path / "virtioa.qcow2"
     disk.write_bytes(b"disk")
-    staging = tmp_path / "staging"
-    scripts: list[str] = []
-    available = {"/config/config.boot": CONFIG_BOOT}
-
-    def fake_run(command, input=None, capture_output=True, text=True, timeout=None):
-        scripts.append(input)
-        returncode = 0
-        for line in input.splitlines():
-            optional = line.startswith("-")
-            body = line[1:] if optional else line
-            head, _, rest = body.partition(" ")
-            if head != "download":
-                continue
-            guest, host = rest.split(" ", 1)
-            if guest in available:
-                target = Path(host)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(available[guest])
-            elif not optional:
-                # An unprefixed failed download aborts the session.
-                returncode = 1
-                break
-        return SimpleNamespace(returncode=returncode, stdout="", stderr="")
-
-    monkeypatch.setattr(engine_module.subprocess, "run", fake_run)
+    staged = FakeGuestfishDisk(
+        filesystems={"/dev/sda1": "ext4"},
+        files={"/dev/sda1/config/config.boot": CONFIG_BOOT},
+    )
+    monkeypatch.setattr(engine_module.subprocess, "run", staged.run)
     monkeypatch.setattr(engine_module, "_guestfish_binary", lambda: "/usr/bin/guestfish")
 
-    recipe = ConfigBackupRecipe(
-        notes=None,
-        files=(
-            ConfigBackupFileSpec(path="/config/optional.json", optional=True),
-            ConfigBackupFileSpec(path="/config/config.boot"),
-        ),
+    extracted, sources = GuestfishProcessRunner().extract(
+        disk, "qcow2",
+        [ConfigBackupFileSpec(path="/config/config.boot")], tmp_path / "staging",
     )
-    extracted = GuestfishProcessRunner().extract(disk, "qcow2", recipe.files, staging)
 
-    optional_line, required_line, exit_line = scripts[0].splitlines()
-    assert optional_line.startswith(
-        f"-download /config/optional.json {staging / '0' / 'optional.json'}"
+    # Plain paths need no wildcard resolution: enumeration + download.
+    assert len(staged.scripts) == 2
+    assert extracted == {"/config/config.boot": tmp_path / "staging" / "0" / "0" / "config.boot"}
+    assert sources == {"/config/config.boot": ("/dev/sda1", "/config/config.boot")}
+
+
+def test_default_runner_tries_plain_paths_at_every_filesystem(monkeypatch, tmp_path):
+    """A plain path is downloaded from every filesystem root in order; the
+    first staging file that lands wins (here: the second filesystem), and
+    a failed download never aborts the session."""
+    disk = tmp_path / "virtioa.qcow2"
+    disk.write_bytes(b"disk")
+    staged = FakeGuestfishDisk(
+        filesystems={"/dev/sda1": "ext4", "/dev/sda2": "ext4"},
+        # Only the second filesystem holds the file: the first candidate's
+        # download fails (ignore-errors prefix) and is skipped.
+        files={"/dev/sda2/config/config.boot": CONFIG_BOOT},
     )
-    assert required_line == f"download /config/config.boot {staging / '1' / 'config.boot'}"
-    assert exit_line == "exit"
-    assert len(scripts) == 1  # one appliance boot for the whole recipe
-    # The required file after the missing optional one still downloaded.
-    assert extracted == {"/config/config.boot": staging / "1" / "config.boot"}
+    monkeypatch.setattr(engine_module.subprocess, "run", staged.run)
+    monkeypatch.setattr(engine_module, "_guestfish_binary", lambda: "/usr/bin/guestfish")
+
+    extracted, sources = GuestfishProcessRunner().extract(
+        disk, "qcow2",
+        [ConfigBackupFileSpec(path="/config/config.boot")], tmp_path / "staging",
+    )
+
+    staging = tmp_path / "staging"
+    assert staged.scripts[1] == [
+        "run",
+        "-mkmountpoint /1",
+        "-mkmountpoint /2",
+        "-mount-ro /dev/sda1 /1",
+        "-mount-ro /dev/sda2 /2",
+        f"-download /1/config/config.boot {staging / '0' / '0' / 'config.boot'}",
+        f"-download /2/config/config.boot {staging / '0' / '1' / 'config.boot'}",
+        "exit",
+    ]
+    # First match in candidate order: the second filesystem's attempt slot.
+    assert extracted == {"/config/config.boot": staging / "0" / "1" / "config.boot"}
+    assert not (staging / "0" / "0" / "config.boot").exists()
+    assert sources == {"/config/config.boot": ("/dev/sda2", "/config/config.boot")}
+
+
+def test_default_runner_tolerates_a_mount_failure_mid_session(monkeypatch, tmp_path):
+    """A partition whose mount-ro fails after the type probe is simply not
+    there: its ls and download fail too (ignore-errors prefix) and the
+    candidate list for it stays empty."""
+    disk = tmp_path / "virtioa.qcow2"
+    disk.write_bytes(b"disk")
+    staged = FakeGuestfishDisk(
+        filesystems={"/dev/sda1": "ext4", "/dev/sda2": "ext4", "/dev/sda3": "ext4"},
+        files={
+            f"/dev/sda3/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot": CONFIG_BOOT
+        },
+        listings={f"/dev/sda3/boot": VYOS_VERSION},
+        mount_failures={"/dev/sda2"},
+    )
+    monkeypatch.setattr(engine_module.subprocess, "run", staged.run)
+    monkeypatch.setattr(engine_module, "_guestfish_binary", lambda: "/usr/bin/guestfish")
+
+    extracted, sources = GuestfishProcessRunner().extract(
+        disk, "qcow2", WILDCARD_RECIPE.files, tmp_path / "staging"
+    )
+
+    # The failed mount still consumed its numbered mountpoint (/2) but
+    # produced no candidates; sda3 is reachable at /3.
+    assert "-mount-ro /dev/sda2 /2" in staged.scripts[1]
+    assert "-ls /3/boot" in staged.scripts[1]
+    assert extracted == {WILDCARD_PATH: tmp_path / "staging" / "0" / "0" / "config.boot"}
+    assert sources[WILDCARD_PATH][0] == "/dev/sda3"
+
+
+def test_default_runner_expands_multiple_versions_in_sorted_order(
+    monkeypatch, tmp_path
+):
+    """Several matching entries expand to several candidates, sorted; the
+    first that lands wins, so the order is deterministic."""
+    disk = tmp_path / "virtioa.qcow2"
+    disk.write_bytes(b"disk")
+    older = "2026.10.01-0001-rolling"
+    staged = FakeGuestfishDisk(
+        filesystems={"/dev/sda1": "ext4"},
+        # Both versions exist; only the newer one holds a config.boot, so
+        # the second candidate is the one that lands.
+        files={
+            f"/dev/sda1/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot": CONFIG_BOOT
+        },
+        listings={f"/dev/sda1/boot": f"{VYOS_VERSION}\n{older}"},
+    )
+    monkeypatch.setattr(engine_module.subprocess, "run", staged.run)
+    monkeypatch.setattr(engine_module, "_guestfish_binary", lambda: "/usr/bin/guestfish")
+
+    extracted, sources = GuestfishProcessRunner().extract(
+        disk, "qcow2", WILDCARD_RECIPE.files, tmp_path / "staging"
+    )
+
+    staging = tmp_path / "staging"
+    downloads = [
+        line for line in staged.scripts[2] if line.startswith("-download ")
+    ]
+    assert downloads == [
+        f"-download /1/boot/{older}/rw/opt/vyatta/etc/config/config.boot"
+        f" {staging / '0' / '0' / 'config.boot'}",
+        f"-download /1/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot"
+        f" {staging / '0' / '1' / 'config.boot'}",
+    ]
+    assert extracted == {WILDCARD_PATH: staging / "0" / "1" / "config.boot"}
+    assert sources[WILDCARD_PATH] == (
+        "/dev/sda1", f"/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot"
+    )
 
 
 def test_default_runner_reports_an_unreadable_disk(monkeypatch, tmp_path):
     monkeypatch.setattr(engine_module, "_guestfish_binary", lambda: "/usr/bin/guestfish")
 
-    def fake_run(command, input=None, capture_output=True, text=True, timeout=None):
+    def fake_run(command, input=None, stdout=None, stderr=None, text=True, timeout=None):
         return SimpleNamespace(returncode=1, stdout="", stderr="libguestfs: cannot inspect disk")
 
     monkeypatch.setattr(engine_module.subprocess, "run", fake_run)
@@ -1267,10 +1583,12 @@ async def test_capture_route_contract_auth_and_audit(backup_env, monkeypatch, au
                 "digest": "d" * 64,
                 "files": [
                     {
-                        "guest_path": "/config/config.boot",
+                        "path": "/config/config.boot",
                         "member": "files/0/config.boot",
                         "bytes": 12,
                         "sha256": "a" * 64,
+                        "fs": "/dev/sda1",
+                        "disk_path": "/config/config.boot",
                     }
                 ],
             }
