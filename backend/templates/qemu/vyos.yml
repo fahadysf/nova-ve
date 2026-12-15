@@ -22,8 +22,11 @@ interface_naming:
 # Console profile (#561): how the server drives the console.
 console_profile: vyos
 # Persisted configuration backup (#428): files captured by the node config
-# backup action, read from the node's disk while stopped or running.
+# backup action, read from the node's disk while stopped or running. The
+# shipped rolling images are live-boot disks: the saved config lives in the
+# persistence filesystem under /boot/<version>/rw/..., so the version
+# segment is a wildcard resolved at capture time (#704).
 config_backup:
-  notes: "VyOS persistent configuration"
+  notes: "VyOS persistent configuration (live-boot overlay)"
   files:
-    - path: /config/config.boot
+    - path: /boot/*/rw/opt/vyatta/etc/config/config.boot

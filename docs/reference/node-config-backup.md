@@ -14,21 +14,33 @@ fix applies to the next capture without touching existing nodes.
 
 ```yaml
 config_backup:
-  notes: "VyOS persistent configuration"
+  notes: "VyOS persistent configuration (live-boot overlay)"
   files:
-    - path: /config/config.boot
+    - path: /boot/*/rw/opt/vyatta/etc/config/config.boot
     - path: /config/extra.cfg
       optional: true
 ```
+
+A path is **relative to a filesystem root on the node's disk** — the leading
+`/` names that root and is kept for readability. The capture mounts every
+readable filesystem the disk has and tries the path on each; the first
+match wins. One whole segment may be `*`: it expands to the sorted entries
+of its parent directory at capture time (only entries that look like safe
+file names). The shipped VyOS recipe uses it because the rolling images
+are live-boot disks: the saved configuration lives in the persistence
+filesystem under `boot/<version>/rw/...`, where the version directory
+changes with every image release.
 
 Validation rules, enforced when the template loads (an invalid recipe refuses
 to load):
 
 - 1–16 entries.
-- `path` is an absolute guest path using only letters, digits, `/`, `.`, `_`
-  and `-` — the path travels verbatim on the guestfish command stream and
-  becomes an archive member name, so whitespace and shell characters are
-  refused; `..` segments and duplicate paths are refused too.
+- `path` is a `/`-separated list of segments using only letters, digits,
+  `.`, `_` and `-`, plus at most one whole `*` segment — the path travels
+  verbatim on the guestfish command stream and resolved entries become
+  archive member names, so whitespace and shell characters are refused;
+  `..` segments, empty segments, a path made only of the wildcard and
+  duplicate paths are refused too.
 - `optional: true` marks a file the capture skips — with a note in the
   manifest — when it is absent from the disk; a missing **required** file
   fails the capture.
@@ -36,9 +48,19 @@ to load):
 
 ## How the capture works
 
-- **Stopped node** — one read-only `guestfish` session on the effective disk
-  (the node's overlay, or the base image before the first start) downloads
-  each recipe file. The manifest labels the capture `stopped-clean`.
+The reader never uses guestfish's `-i` inspection — live-boot disks have no
+inspectable operating system. Instead, one read-only guestfish session
+lists the disk's partitions and their filesystem types; every non-swap,
+known-type filesystem is then mounted read-only at its own private
+mountpoint (a second session, only when the recipe declares a wildcard,
+lists the wildcard's parent directories to resolve the candidates —
+unique `echo` markers separate the listings in the output stream); a final
+session mounts the filesystems again and downloads every candidate, the
+first one that lands winning per file.
+
+- **Stopped node** — the above runs on the effective disk (the node's
+  overlay, or the base image before the first start). The manifest labels
+  the capture `stopped-clean`.
 - **Running node** — the platform drives the hypervisor over QMP: the live
   disk is discovered by its exact overlay path, a detached raw target
   pre-created at the disk's virtual size is attached, a full
@@ -58,8 +80,10 @@ written atomically and never overwriting an earlier capture:
 - `manifest.json` — archive version, lab, node, template, image, method
   (`guestfish-ro` or `qmp-blockdev-backup`), consistency
   (`stopped-clean` or `crash-consistent`), source disk, capture time, the
-  recipe as declared, per-file `guest_path`, `member`, `bytes` and `sha256`,
-  and notes (such as skipped optional files).
+  recipe as declared, per-file `path` (as declared), `member`, `bytes`,
+  `sha256`, `fs` (the filesystem device the file was read from) and
+  `disk_path` (the path inside that filesystem, wildcards resolved), and
+  notes (such as skipped optional files).
 - `files/<index>/<basename>` — the captured files.
 
 Archive names are `<date>T<time>Z-(stopped|running).tar`, with an optional
@@ -91,12 +115,3 @@ lab assistant can neither list nor download backups.
   built as the service user and needs them readable:
   `sudo chmod 0644 /boot/vmlinuz-*`. Kernel upgrades restore the
   restriction — re-apply after upgrading the host kernel.
-
-## Known limitation
-
-The shipped VyOS rolling images are live-boot disks: the guest's saved
-configuration lives in the live overlay (`boot/<version>/rw/...` on the
-persistence partition) rather than at a fixed guest path an inspected mount
-exposes, so captures from those images refuse with a clear reason. The
-filesystem-relative recipe paths that resolve this are tracked in
-[#704](https://github.com/fahadysf/nova-ve/issues/704).
