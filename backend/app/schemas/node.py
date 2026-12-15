@@ -1,7 +1,7 @@
 from typing import Annotated, Any, Dict, Optional, Literal, List
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, Field, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, model_validator
 
 from app.schemas.port import PortPosition
 
@@ -11,6 +11,49 @@ ConsoleMode = Literal["telnet", "vnc", "rdp"]
 # A blank scheme means no scheme: the template's naming applies.
 InterfaceNamingScheme = Annotated[
     Optional[str], BeforeValidator(lambda value: (value.strip() or None) if isinstance(value, str) else value)
+]
+
+
+RDP_SECURITY_MODES = frozenset({"any", "nla", "nla-ext", "tls", "rdp"})
+
+
+def _normalize_rdp_options(extras: Dict[str, Any]) -> Dict[str, Any]:
+    """Check the RDP options in node extras and spell them the way guacd does."""
+    security = extras.get("rdp_security")
+    if security is not None:
+        mode = security.strip().lower() if isinstance(security, str) else ""
+        if mode not in RDP_SECURITY_MODES:
+            raise ValueError(f"extras.rdp_security must be one of: {', '.join(sorted(RDP_SECURITY_MODES))}.")
+        extras["rdp_security"] = mode
+    ignore_cert = extras.get("rdp_ignore_cert")
+    if ignore_cert is not None:
+        if isinstance(ignore_cert, bool):
+            ignore_cert = "true" if ignore_cert else "false"
+        choice = ignore_cert.strip().lower() if isinstance(ignore_cert, str) else ""
+        if choice not in {"true", "false"}:
+            raise ValueError("extras.rdp_ignore_cert must be a boolean or 'true'/'false'.")
+        extras["rdp_ignore_cert"] = choice
+    return extras
+
+
+def _refuse_console_passwords(extras: Dict[str, Any]) -> Dict[str, Any]:
+    """A node receives its uuid when it is created, so its console passwords are saved by a later edit."""
+    if CONSOLE_PASSWORD_KEYS & extras.keys():
+        raise ValueError("Console passwords are saved by editing the node once it exists.")
+    return extras
+
+
+# Console passwords travel in node extras for one request: the vault holds
+# the values and the lab file only the ``has_*`` flags.
+CONSOLE_PASSWORDS = ("vnc_password", "rdp_password")
+CONSOLE_PASSWORD_KEYS = frozenset(
+    name for password in CONSOLE_PASSWORDS for name in (password, f"clear_{password}", f"has_{password}")
+)
+
+# An RDP console reads ``rdp_security`` and ``rdp_ignore_cert`` from node extras.
+ConsoleExtras = Annotated[Dict[str, Any], AfterValidator(_normalize_rdp_options)]
+CreateExtras = Annotated[
+    Dict[str, Any], AfterValidator(_refuse_console_passwords), AfterValidator(_normalize_rdp_options)
 ]
 
 SUPPORTED_CONSOLE_MODES_BY_TYPE: dict[str, set[str]] = {
@@ -122,7 +165,7 @@ class NodeBase(BaseModel):
     sat: int = 0
     computed_sat: int = 0
     interfaces: List[NodeInterface] = Field(default_factory=list)
-    extras: Dict[str, Any] = Field(default_factory=dict)
+    extras: CreateExtras = Field(default_factory=dict)
     interface_naming_scheme: InterfaceNamingScheme = None
     # US-301: pinned QEMU machine type. ``None`` means "inherit from
     # ``template.capabilities.machine``"; pre-Wave-7 nodes are stamped
@@ -163,7 +206,7 @@ class NodeCreate(BaseModel):
     left: int = 0
     top: int = 0
     icon: Optional[str] = None
-    extras: Dict[str, Any] = Field(default_factory=dict)
+    extras: CreateExtras = Field(default_factory=dict)
     # #436: omitted keeps the node on the controller's host, explicit null
     # places it automatically, a host id pins it.
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
@@ -199,7 +242,7 @@ class NodeFromTemplate(BaseModel):
     ethernet: Optional[int] = None
     left: int = 0
     top: int = 0
-    extras: Dict[str, Any] = Field(default_factory=dict)
+    extras: CreateExtras = Field(default_factory=dict)
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
 
     @model_validator(mode='after')
@@ -253,7 +296,7 @@ class NodeBatchCreate(BaseModel):
     left: int = 0
     top: int = 0
     icon: Optional[str] = None
-    extras: Dict[str, Any] = Field(default_factory=dict)
+    extras: CreateExtras = Field(default_factory=dict)
     # #436: omitted keeps the node on the controller's host, explicit null
     # places it automatically, a host id pins it.
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
@@ -288,6 +331,6 @@ class NodeUpdate(BaseModel):
     top: Optional[int] = None
     icon: Optional[str] = None
     config: Optional[str] = None
-    extras: Optional[Dict[str, Any]] = None
+    extras: Optional[ConsoleExtras] = None
     placement_host_id: Optional[str] = Field(default=None, max_length=36)
     interface_naming_scheme: InterfaceNamingScheme = None

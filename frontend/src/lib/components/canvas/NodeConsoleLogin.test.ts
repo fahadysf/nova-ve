@@ -35,7 +35,7 @@ describe('NodeConsoleLogin', () => {
     render(NodeConsoleLogin, { props: { labId: 'folder/demo.json', nodeId: 3 } });
 
     expect(screen.getByTestId('node-console-login').textContent?.replace(/\s+/g, ' ')).toContain(
-      "Used only by the assistant to sign in to this node's console. Values are stored encrypted and never shown again."
+      "The assistant signs in to this node's console with it, and an HTML5 telnet console opens signed in. Values are stored encrypted and never shown again."
     );
     await waitFor(() => {
       expect(screen.getByTestId('node-console-login-saved-username')).toBeTruthy();

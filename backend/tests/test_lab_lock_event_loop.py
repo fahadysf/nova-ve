@@ -377,7 +377,7 @@ async def test_cancelled_lab_action_finishes_and_audits(monkeypatch, action, can
     def worker(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return {"code": 200, "data": {"lab": LAB, "name": LAB, "stopped": [1]}}
+        return {"code": 200, "data": {"lab": LAB, "name": LAB, "lab_id": LAB, "stopped": [1], "wiped": []}}
 
     async def record(event, **kwargs):
         audit.append(event)
@@ -460,7 +460,7 @@ async def test_shutdown_during_notification_does_not_retry(monkeypatch, kind):
         action = svc.create_network(LAB, {})
     else:
         monkeypatch.setattr(manage, "_stop_or_wipe", lambda *a, **k: {
-            "code": 200, "data": {"lab": LAB, "name": LAB, "stopped": [1]}
+            "code": 200, "data": {"lab": LAB, "name": LAB, "lab_id": LAB, "stopped": [1], "wiped": []}
         })
         monkeypatch.setattr(manage.audit_service, "record", notification)
         action = manage.stop_lab(LAB, SimpleNamespace(username="admin", role="admin"))

@@ -19,6 +19,7 @@
   import { validateInterfaceNamingScheme } from '$lib/services/interfaceNaming';
   import { findNodeTemplate } from '$lib/services/nodeCatalogLoader';
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
+  import NodeConsolePassword from './NodeConsolePassword.svelte';
   import CollapsibleSection from './CollapsibleSection.svelte';
 
   export let open = false;
@@ -534,9 +535,13 @@
     return mode === 'edit' && node?.status === 2 && Boolean(field.stoppedOnly);
   }
 
+  function patchExtras(patch: Record<string, unknown>) {
+    extras = { ...extras, ...patch };
+    for (const key of Object.keys(patch)) markDirty(`extras.${key}`);
+  }
+
   function setExtra(key: string, value: unknown) {
-    extras = { ...extras, [key]: value };
-    markDirty(`extras.${key}`);
+    patchExtras({ [key]: value });
   }
 
   function applyImageConsoleDefaults(
@@ -778,6 +783,10 @@
   $: currentConsoleType = mode === 'edit' && node ? node.type : selectedTemplate?.type ?? selectedType;
   $: consoleOptions = consoleOptionsForType(currentConsoleType, consoleMode);
   $: secondConsoleOptions = secondConsoleOptionsFor(currentConsoleType, consoleMode);
+  $: credentialProtocols = ([consoleMode, secondConsoleChoice] as string[]).filter(
+    (value, index, all): value is 'vnc' | 'rdp' =>
+      (value === 'vnc' || value === 'rdp') && all.indexOf(value) === index
+  );
   // A secondary equal to the (possibly changed) primary is meaningless —
   // reset the choice instead of submitting an invalid pair.
   $: if (secondConsoleChoice !== SECONDARY_NONE_VALUE && secondConsoleChoice === consoleMode) {
@@ -1330,6 +1339,17 @@
               {#key node.id}
                 <NodeConsoleLogin labId={labPath} nodeId={node.id} />
               {/key}
+            {/if}
+
+            {#if mode === 'edit' && node}
+              {#each credentialProtocols as protocol (protocol)}
+                <NodeConsolePassword
+                  {protocol}
+                  {extras}
+                  disabled={isStoppedOnly('extras')}
+                  on:change={(event) => patchExtras(event.detail)}
+                />
+              {/each}
             {/if}
             </div>
             </CollapsibleSection>
