@@ -469,6 +469,11 @@ class GuestfishProcessRunner:
                     staging_dir / str(index) / str(attempt)
                     / Path(candidate.appliance_path).name
                 )
+                # guestfish's download opens the host file with open(2): it
+                # never creates missing parent directories, so every staging
+                # slot's directory must exist before the session runs — a
+                # failure here is silent (the download is `-`-prefixed).
+                host_path.parent.mkdir(parents=True, exist_ok=True)
                 script.append(f"-download {candidate.appliance_path} {host_path}")
                 row.append((candidate, host_path))
             plan.append(row)
