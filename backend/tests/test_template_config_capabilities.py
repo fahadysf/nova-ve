@@ -215,7 +215,7 @@ def test_user_override_with_explicit_config_inherits_profile_and_recipe(monkeypa
     }
 
 
-def test_enrich_nodes_reads_shared_capability_map_once(monkeypatch, tmp_path):
+def test_enrich_nodes_uses_shared_capability_map_without_per_node_deepcopy(monkeypatch, tmp_path):
     settings = SimpleNamespace(
         TEMPLATES_DIR=BUILTIN_TEMPLATES,
         USER_TEMPLATES_DIR=None,
@@ -240,6 +240,11 @@ def test_enrich_nodes_reads_shared_capability_map_once(monkeypatch, tmp_path):
         "get_template",
         lambda *args, **kwargs: pytest.fail("enrich_nodes must not deep-copy templates per node"),
     )
+    monkeypatch.setattr(
+        TemplateService,
+        "_load_templates",
+        lambda *args, **kwargs: pytest.fail("enrich_nodes must not deep-copy templates per node"),
+    )
     NodeRuntimeService.reset_registry()
     try:
         lab_data = {
@@ -252,7 +257,7 @@ def test_enrich_nodes_reads_shared_capability_map_once(monkeypatch, tmp_path):
         enriched = NodeRuntimeService().enrich_nodes(lab_data)
         assert enriched["1"]["config_capabilities"]["snapshot"] == "disk"
         assert enriched["2"]["config_capabilities"]["snapshot"] == "nvram"
-        assert len(calls) == 1
+        assert len(calls) == 2
     finally:
         NodeRuntimeService.reset_registry()
 
