@@ -1,10 +1,6 @@
 <!-- Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com> -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-  Console sign-in of a node (#561). The assistant types it at the console's
-  prompts and an HTML5 telnet console opens signed in with it. Write-only:
-  the API reports which fields are saved, and the inputs never show a stored value.
--->
 <script lang="ts">
   import { onMount } from 'svelte';
   import { toastStore } from '$lib/stores/toasts';
@@ -90,8 +86,8 @@
     Console sign-in
   </legend>
   <p id="node-console-login-help" class="text-xs text-slate-400">
-    The assistant signs in to this node's console with it, and an HTML5 telnet console opens
-    signed in. Values are stored encrypted and never shown again.
+    The assistant and HTML5 Telnet console use these credentials to sign in.
+    Saved values are encrypted and hidden.
   </p>
 
   {#if loadFailed}
