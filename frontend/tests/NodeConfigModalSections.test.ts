@@ -12,7 +12,7 @@
  * 4. a section that needs attention expands itself and stays marked.
  */
 
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -33,7 +33,7 @@ vi.mock('$lib/api', async (importOriginal) => {
 });
 
 import NodeConfigModalHarness from './NodeConfigModalHarness.svelte';
-import { ApiError, apiGetData } from '$lib/api';
+import { ApiError, apiGetData, apiRequest } from '$lib/api';
 import type {
   NodeCatalog,
   NodeCatalogExtraField,
@@ -48,6 +48,7 @@ const SECTION = {
   console: 'node-config-section-console',
   iourc: 'node-config-section-iourc',
   resources: 'node-config-section-resources',
+  disks: 'node-config-section-disks',
   advanced: 'node-config-section-advanced',
   options: 'node-config-section-options',
   details: 'node-config-section-details',
@@ -558,6 +559,109 @@ describe('node form sections (#721)', () => {
       expect(section('iourc')).not.toHaveAttribute('open');
       expect(headerText('iourc')).toBe('IOURC license status unavailable');
       expect(attentionMarker('iourc')).not.toBeNull();
+    });
+  });
+
+  describe('Disks section (#701)', () => {
+    const DISKS_URL = '/labs/folder/demo.json/nodes/7/disks';
+    const MANAGED_INVENTORY = {
+      layout: 'managed',
+      mode: 'multi',
+      host: 'local',
+      attached: [
+        { id: 'a'.repeat(32), bus: 'virtio', slot: 0, slot_name: 'virtioa', boot: true, backing: 'qemu/vyos-1.4/hda.qcow2', size_mib: 8192 },
+      ],
+      detached: [{ id: 'c'.repeat(32), backing: null, size_mib: 2048 }],
+      orphans: [],
+    };
+
+    beforeEach(() => {
+      vi.mocked(apiRequest).mockReset();
+    });
+
+    afterEach(() => {
+      vi.mocked(apiRequest).mockReset();
+    });
+
+    it('sits collapsed after Resources for an editable QEMU node and loads its inventory on open', async () => {
+      vi.mocked(apiRequest).mockResolvedValue({
+        code: 200, status: 'success', message: 'Node disks listed.', data: MANAGED_INVENTORY,
+      });
+      render(NodeConfigModalHarness, {
+        props: { open: true, mode: 'edit', catalog: makeCatalog(makeTemplate()), node: makeNode(), labPath: 'folder/demo.json' },
+      });
+      await tick();
+
+      // Between Resources and Advanced; collapsed like the other
+      // specialist sections, with the live inventory as its hint.
+      expect(section('disks').previousElementSibling).toBe(section('resources'));
+      expect(section('resources').nextElementSibling).toBe(section('disks'));
+      expect(section('disks')).not.toHaveAttribute('open');
+      // A collapsed <details> keeps its content, so the disks load without
+      // a click — the section is ready the moment it is opened.
+      expect(apiRequest).toHaveBeenCalledWith(DISKS_URL, expect.objectContaining({ suppressToast: true }));
+      await waitFor(() => expect(headerText('disks')).toBe('Disks 1 attached, 1 detached'));
+
+      await clickHeader('disks', true);
+      expect(screen.getByTestId('node-disk-row-virtioa')).toBeVisible();
+      expect(screen.getByTestId('node-detached-row-cccccccc')).toBeVisible();
+    });
+
+    it('is absent in create mode, for non-QEMU nodes, and without a lab path', async () => {
+      const first = render(NodeConfigModalHarness, {
+        props: { open: true, mode: 'create', catalog: makeCatalog(makeTemplate()), labPath: 'folder/demo.json' },
+      });
+      await tick();
+      expect(screen.queryByTestId(SECTION.disks)).toBeNull();
+      expect(apiRequest).not.toHaveBeenCalledWith(DISKS_URL, expect.anything());
+      first.unmount();
+
+      const second = render(NodeConfigModalHarness, {
+        props: {
+          open: true, mode: 'edit',
+          catalog: makeCatalog(makeTemplate(), makeDockerTemplate()),
+          node: makeNode({ type: 'docker', template: 'docker', image: 'accetto/ubuntu-vnc-xfce-firefox-g3:latest' }),
+          labPath: 'folder/demo.json',
+        },
+      });
+      await tick();
+      expect(screen.queryByTestId(SECTION.disks)).toBeNull();
+      second.unmount();
+
+      const third = render(NodeConfigModalHarness, {
+        props: { open: true, mode: 'edit', catalog: makeCatalog(makeTemplate()), node: makeNode() },
+      });
+      await tick();
+      expect(screen.queryByTestId(SECTION.disks)).toBeNull();
+      third.unmount();
+    });
+
+    it('stays for a running node but keeps the panel read-only', async () => {
+      vi.mocked(apiRequest).mockResolvedValue({
+        code: 200, status: 'success', message: 'Node disks listed.', data: MANAGED_INVENTORY,
+      });
+      render(NodeConfigModalHarness, {
+        props: { open: true, mode: 'edit', catalog: makeCatalog(makeTemplate()), node: makeNode({ status: 2 }), labPath: 'folder/demo.json' },
+      });
+      await tick();
+
+      await clickHeader('disks', true);
+      expect(screen.getByTestId('node-disks-running-hint')).toBeVisible();
+      expect(screen.getByTestId('node-disk-row-virtioa')).toBeVisible();
+      expect(screen.queryByTestId('node-disk-virtioa-move')).toBeNull();
+      expect(screen.queryByTestId('node-disks-add')).toBeNull();
+    });
+
+    it('is marked with an unavailable hint when the inventory cannot be read', async () => {
+      vi.mocked(apiRequest).mockRejectedValue(new Error('offline'));
+      render(NodeConfigModalHarness, {
+        props: { open: true, mode: 'edit', catalog: makeCatalog(makeTemplate()), node: makeNode(), labPath: 'folder/demo.json' },
+      });
+
+      await waitFor(() => {
+        expect(headerText('disks')).toBe('Disks unavailable');
+        expect(attentionMarker('disks')).not.toBeNull();
+      });
     });
   });
 });

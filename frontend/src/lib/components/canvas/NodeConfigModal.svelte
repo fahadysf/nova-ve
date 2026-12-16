@@ -21,8 +21,10 @@
   import NodeConsoleLogin from './NodeConsoleLogin.svelte';
   import NodeConsolePassword from './NodeConsolePassword.svelte';
   import NodeMgmtNic from './NodeMgmtNic.svelte';
+  import NodeDisks from './NodeDisks.svelte';
   import NodePortForwards from './NodePortForwards.svelte';
   import CollapsibleSection from './CollapsibleSection.svelte';
+  import type { DisksStats } from '$lib/services/nodeDisks';
 
   export let open = false;
   export let mode: 'create' | 'edit' = 'create';
@@ -402,17 +404,21 @@
   // view, while informational and specialist groups wait behind a header that
   // says what they hold. `sectionOpen` is bound to each section, so a toggle
   // writes straight back here.
-  type SectionKey = 'general' | 'console' | 'iourc' | 'resources' | 'advanced' | 'options' | 'details';
+  type SectionKey = 'general' | 'console' | 'iourc' | 'resources' | 'disks' | 'advanced' | 'options' | 'details';
   const DEFAULT_SECTION_OPEN: Record<SectionKey, boolean> = {
     general: true,
     console: true,
     iourc: false,
     resources: true,
+    disks: false,
     advanced: false,
     options: false,
     details: false,
   };
   let sectionOpen: Record<SectionKey, boolean> = { ...DEFAULT_SECTION_OPEN };
+
+  // #701 — live disks summary for the section header (#721 hint + attention).
+  let diskStats: DisksStats | null = null;
 
   function initializeForm() {
     if (!catalog) {
@@ -420,6 +426,7 @@
     }
 
     resetSections();
+    diskStats = null;
 
     if (mode === 'edit' && node) {
       const matchingTemplate = findNodeTemplate(catalog.templates, node);
@@ -688,10 +695,18 @@
         });
         return;
       }
-      const changedExtras = Object.fromEntries(Object.entries(extras).filter(([key]) => dirty[`extras.${key}`]));
+      // #701 — extras.disks is owned by the node disks API, never a node
+      // edit: the server keeps the stored layout when the key is absent,
+      // so it is stripped instead of echoed back.
+      const payloadExtras = Object.fromEntries(
+        Object.entries(extras).filter(([key]) => key !== 'disks')
+      );
+      const changedExtras = Object.fromEntries(
+        Object.entries(extras).filter(([key]) => key !== 'disks' && dirty[`extras.${key}`])
+      );
       const editExtras = node.type === 'dynamips'
         ? (Object.keys(changedExtras).length ? changedExtras : undefined)
-        : extras;
+        : payloadExtras;
       dispatch('submit', {
         mode: 'edit',
         nodeId: node.id,
@@ -913,6 +928,9 @@
   $: optionsTitle = `${
     NODE_TYPES.find((entry) => entry.key === selectedTemplate?.type)?.label ?? selectedTemplate?.type ?? ''
   } options`;
+  // #701 — the disks section header shows the live inventory summary.
+  $: disksHint = diskStats?.hint ?? '';
+  $: disksNeedsAttention = diskStats?.attention ?? false;
   $: advancedNeedsAttention = interfaceNamingError !== null || placementError !== '';
   $: optionsNeedsAttention = selectedTemplate?.type === 'dynamips' && dynamipsMissingIoCard;
   $: iourcNeedsAttention = iourcError !== '' || (!iourcLoading && iourcStatus !== null && !iourcStatus.installed);
@@ -1473,6 +1491,28 @@
               {/if}
             </div>
             </CollapsibleSection>
+
+            {#if mode === 'edit' && node?.type === 'qemu' && labPath}
+              <!-- #701 — the node's disks: read-only while it runs, a
+                   one-click upgrade when the layout is legacy, and full
+                   move/swap/detach/attach/grow/add/delete once managed. -->
+              <CollapsibleSection
+                title="Disks"
+                bind:open={sectionOpen.disks}
+                hint={disksHint}
+                attention={disksNeedsAttention}
+                testId="node-config-section-disks"
+              >
+                {#key node.id}
+                  <NodeDisks
+                    labId={labPath}
+                    nodeId={node.id}
+                    running={node.status === 2}
+                    on:stats={(event) => (diskStats = event.detail)}
+                  />
+                {/key}
+              </CollapsibleSection>
+            {/if}
 
             <CollapsibleSection
               title="Advanced"
