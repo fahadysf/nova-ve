@@ -237,6 +237,45 @@ describe('NodeConfigModal live interface naming (#639)', () => {
       disk_bus: 'virtio',
     });
   });
+
+  it('keeps the stored disk layout out of the edit payload (#701 — the disks API owns it)', async () => {
+    const onSubmit = vi.fn();
+    render(NodeConfigModal, {
+      props: {
+        open: true,
+        mode: 'edit',
+        catalog: CATALOG,
+        node: makeNode({
+          status: 0,
+          extras: {
+            architecture: 'x86_64',
+            qemu_nic: 'e1000',
+            disks: {
+              attached: [{ id: 'a'.repeat(32), bus: 'virtio', slot: 0, name: 'virtioa', backing: 'hda.qcow2' }],
+              detached: [],
+              mode: 'single',
+            },
+          },
+        }),
+        labPath: 'demo.json',
+      },
+      events: {
+        submit: (event: CustomEvent) => onSubmit(event.detail),
+      },
+    });
+
+    // The console sign-in buttons also say "Save …" once a lab path is
+    // present, so the modal's submit is addressed exactly.
+    await fireEvent.click(screen.getByRole('button', { name: 'Save node' }));
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0][0].payload.extras).not.toHaveProperty('disks');
+    expect(onSubmit.mock.calls[0][0].payload.extras).toEqual({
+      architecture: 'x86_64',
+      qemu_nic: 'e1000',
+      disk_bus: 'virtio',
+    });
+  });
 });
 
 
