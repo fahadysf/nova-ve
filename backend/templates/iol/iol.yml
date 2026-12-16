@@ -20,3 +20,8 @@ interface_naming:
   ports_per_bay: 4
 # Console profile (#561): how the server drives the console.
 console_profile: ios
+# Startup-config capabilities (#693): guest-saved NVRAM with platform snapshots.
+config:
+  save: native-nvram
+  snapshot: nvram
+  checkpoint: none

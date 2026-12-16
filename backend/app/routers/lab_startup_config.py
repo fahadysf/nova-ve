@@ -110,6 +110,8 @@ class StartupCapability(BaseModel):
     profile: str | None = None
     operations: list[Literal["read", "save_running_as_startup"]]
     semantics: dict[str, str]
+    config: dict[str, str] = Field(default_factory=dict)
+    config_reasons: dict[str, str | None] = Field(default_factory=dict)
 
 
 class StartupCapabilityResponse(BaseModel):

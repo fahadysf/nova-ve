@@ -12,7 +12,7 @@ import shutil
 from stat import S_ISREG
 import subprocess
 import threading
-from typing import Any, BinaryIO, Iterable, Iterator
+from typing import Any, BinaryIO, Iterable, Iterator, Mapping
 from uuid import uuid4
 
 import yaml
@@ -284,7 +284,15 @@ def validate_paired_template(data: dict[str, Any]) -> str | None:
             _validate_capabilities(
                 child.get("capabilities"), child_kind, source=child_source
             )
-            _validate_console_profile(child.get("console_profile"), source=child_source)
+            child_profile = _validate_console_profile(child.get("console_profile"), source=child_source)
+            child_recipe = _validate_config_backup(child.get("config_backup"), source=child_source)
+            _validate_config_capabilities(
+                child.get("config"),
+                child_kind,
+                console_profile=child_profile,
+                config_backup=child_recipe,
+                source=child_source,
+            )
             if child_kind == "qemu":
                 # #698 — same hard-invalid check as standalone templates.
                 child_extras = (
@@ -1342,6 +1350,115 @@ def _validate_config_backup(payload: Any, source: str) -> ConfigBackupRecipe | N
     return ConfigBackupRecipe(notes=notes, files=tuple(files))
 
 
+CONFIG_SAVE_MODES = frozenset({"console", "native-nvram", "container", "none"})
+CONFIG_SNAPSHOT_MODES = frozenset({"nvram", "disk", "container", "none"})
+CONFIG_CHECKPOINT_MODES = frozenset({"disk", "none"})
+
+
+@dataclass(frozen=True)
+class ConfigCapabilities:
+    """Declared startup-config and recovery axes (#693); nothing inferred."""
+
+    save: str = "none"
+    snapshot: str = "none"
+    checkpoint: str = "none"
+
+    def as_dict(self) -> dict[str, str]:
+        return {"save": self.save, "snapshot": self.snapshot, "checkpoint": self.checkpoint}
+
+
+def _validate_config_axes(
+    caps: ConfigCapabilities,
+    template_type: str,
+    *,
+    console_profile: str | None,
+    config_backup: ConfigBackupRecipe | None,
+    source: str,
+) -> ConfigCapabilities:
+    if caps.save == "console" and not console_profile:
+        raise TemplateError(
+            f"config.save='console' on {source} requires a console_profile."
+        )
+    if caps.snapshot == "disk" and config_backup is None:
+        raise TemplateError(
+            f"config.snapshot='disk' on {source} requires a config_backup recipe."
+        )
+    if (caps.save == "native-nvram" or caps.snapshot == "nvram") and template_type not in (
+        "iol",
+        "iou",
+        "dynamips",
+    ):
+        raise TemplateError(
+            f"config native-nvram save and nvram snapshot on {source} are only valid "
+            "for iol/iou or dynamips templates."
+        )
+    if (caps.save == "container" or caps.snapshot == "container") and template_type != "docker":
+        raise TemplateError(
+            f"config container save and snapshot on {source} are only valid for docker templates."
+        )
+    if caps.checkpoint == "disk" and template_type != "qemu":
+        raise TemplateError(
+            f"config.checkpoint='disk' on {source} is only valid for qemu templates."
+        )
+    return caps
+
+
+def _validate_config_capabilities(
+    payload: Any,
+    template_type: str,
+    *,
+    console_profile: str | None,
+    config_backup: ConfigBackupRecipe | None,
+    source: str,
+) -> ConfigCapabilities:
+    """Normalize + validate a template's optional ``config`` block (#693).
+
+    ``None`` (or an empty value) leaves every axis at ``none`` — surfaced
+    explicitly, never inferred. Cross-field rules keep a declared capability
+    backed by its handler: ``save: console`` needs a ``console_profile`` and
+    ``snapshot: disk`` needs a ``config_backup`` recipe. Unknown axes or
+    values raise :class:`TemplateError` at load time.
+    """
+
+    if payload is None or payload == "":
+        return ConfigCapabilities()
+    if not isinstance(payload, dict):
+        raise TemplateError(
+            f"config on {source} must be an object with optional save, snapshot "
+            "and checkpoint fields."
+        )
+    unknown = set(payload) - {"save", "snapshot", "checkpoint"}
+    if unknown:
+        raise TemplateError(
+            f"config on {source} has unknown field(s): {', '.join(sorted(unknown))}."
+        )
+    checkpoint = payload.get("checkpoint", "none")
+    if checkpoint == "multi-disk":
+        raise TemplateError(
+            f"config.checkpoint='multi-disk' on {source} is reserved and not yet supported."
+        )
+    axes = {
+        "save": (payload.get("save", "none"), CONFIG_SAVE_MODES),
+        "snapshot": (payload.get("snapshot", "none"), CONFIG_SNAPSHOT_MODES),
+        "checkpoint": (checkpoint, CONFIG_CHECKPOINT_MODES),
+    }
+    normalized: dict[str, str] = {}
+    for axis, (value, allowed) in axes.items():
+        if not isinstance(value, str) or value not in allowed:
+            raise TemplateError(
+                f"config.{axis} on {source} must be one of: "
+                f"{', '.join(sorted(allowed))} (got {value!r})."
+            )
+        normalized[axis] = value
+    return _validate_config_axes(
+        ConfigCapabilities(**normalized),
+        template_type,
+        console_profile=console_profile,
+        config_backup=config_backup,
+        source=source,
+    )
+
+
 _INTERFACE_NAMING_FORMAT_PLACEHOLDERS = ("{n}", "{slot}", "{port}", "{bay}", "{unit}")
 DEFAULT_PORTS_PER_BAY = 4
 MAX_PORTS_PER_BAY = 64
@@ -1541,6 +1658,8 @@ class TemplateDefinition:
     # node's disks hold). Resolved server-side at capture time, never
     # snapshotted into node data; absent on templates without one.
     config_backup: ConfigBackupRecipe | None = None
+    # #693 — declared startup-config and recovery axes; never inferred.
+    config_capabilities: ConfigCapabilities = field(default_factory=ConfigCapabilities)
 
     @property
     def custom_icon(self) -> str | None:
@@ -1579,6 +1698,7 @@ class TemplateDefinition:
             "image_aliases": list(self.image_aliases),
             "paired_parent": self.paired_parent,
             "console_profile": self.console_profile,
+            "config": self.config_capabilities.as_dict(),
         }
 
 
@@ -1916,6 +2036,10 @@ class TemplateService:
                     # Read defensively: callers may pass lightweight template doubles.
                     # #615 — the console profile id, so the assistant can say which devices it can drive.
                     "console_profile": getattr(template, "console_profile", None),
+                    # #693 — declared startup-config and recovery axes.
+                    "config": getattr(
+                        template, "config_capabilities", ConfigCapabilities()
+                    ).as_dict(),
                     # #206 — set on synthetic per-child entries; frontends should
                     # filter these out of the standalone create-flow type tabs
                     # but still resolve them by key for edit + capability lookups.
@@ -2060,6 +2184,41 @@ class TemplateService:
         rather than guessing at the guest's paths.
         """
         return self.get_template(template_type, template_key).config_backup
+
+    def config_capabilities_for_node(self, node: Mapping[str, Any]) -> ConfigCapabilities:
+        """The declared axes of a node's current template (#693).
+
+        Resolved at read time and never snapshotted into node data. A node
+        whose template is missing or unknown reports every axis as ``none``
+        rather than failing the lab's node listing.
+        """
+        if not isinstance(node, Mapping):
+            return ConfigCapabilities()
+        template_key = str(node.get("template") or "").strip()
+        template_type = str(node.get("type") or "").strip().lower()
+        if template_type == "iou":
+            template_type = "iol"
+        if not template_key or not template_type:
+            return ConfigCapabilities()
+        return self.config_capabilities_map().get(
+            (template_type, template_key), ConfigCapabilities()
+        )
+
+    def config_capabilities_map(self) -> dict[tuple[str, str], ConfigCapabilities]:
+        """Read-only map of ``(type, key)`` → declared axes (#693).
+
+        Reads the shared template cache without deep-copying every template,
+        so node listings resolve capabilities once per request. The frozen
+        ``ConfigCapabilities`` values are safe to share.
+        """
+        result = {
+            (template.type, template.key): template.config_capabilities
+            for template in self._shared_templates()
+        }
+        for (alias_type, alias), target in TEMPLATE_KEY_ALIASES.items():
+            if (alias_type, target) in result:
+                result.setdefault((alias_type, alias), result[(alias_type, target)])
+        return result
 
     @staticmethod
     def _compose_extras(
@@ -2267,6 +2426,8 @@ class TemplateService:
         *,
         user: bool,
         inherited_image_aliases: list[str] | None = None,
+        inherited_console_profile: str | None = None,
+        inherited_config_backup: ConfigBackupRecipe | None = None,
     ) -> TemplateDefinition:
         source = str(path)
         yaml_extras = payload.get("extras")
@@ -2294,6 +2455,19 @@ class TemplateService:
             if "image_aliases" in payload
             else list(inherited or [])
         )
+        # #693 — resolve effective profile and recipe before validating the
+        # axes so an explicit ``config:`` block on a user override validates
+        # against the builtin's inherited profile/recipe.
+        console_profile = (
+            _validate_console_profile(payload["console_profile"], source=source)
+            if "console_profile" in payload
+            else inherited_console_profile
+        )
+        config_backup = (
+            _validate_config_backup(payload["config_backup"], source=source)
+            if "config_backup" in payload
+            else inherited_config_backup
+        )
         return TemplateDefinition(
             key=path.stem,
             type=template_type,
@@ -2317,8 +2491,15 @@ class TemplateService:
             image_aliases=aliases,
             inherited_image_aliases=inherited,
             user_template_path=path if user else None,
-            console_profile=_validate_console_profile(payload.get("console_profile"), source=source),
-            config_backup=_validate_config_backup(payload.get("config_backup"), source=source),
+            console_profile=console_profile,
+            config_backup=config_backup,
+            config_capabilities=_validate_config_capabilities(
+                payload.get("config"),
+                template_type,
+                console_profile=console_profile,
+                config_backup=config_backup,
+                source=source,
+            ),
         )
 
     def _load_standalone_templates(
@@ -2341,6 +2522,10 @@ class TemplateService:
         # builtin's: the recipe describes where the image stores its config,
         # which the override does not change.
         builtin_recipes: dict[tuple[str, str], ConfigBackupRecipe | None] = {}
+        # #693 — same for the declared config axes; re-validated against the
+        # effective profile/recipe below so clearing one cannot leave an
+        # unbacked axis behind.
+        builtin_configs: dict[tuple[str, str], ConfigCapabilities] = {}
 
         parsed_by_path = dict(parsed_templates) if parsed_templates is not None else {}
         templates: list[TemplateDefinition] = []
@@ -2381,21 +2566,28 @@ class TemplateService:
                 template_type,
                 user=source == "user",
                 inherited_image_aliases=builtin_aliases.get(type_key) if source == "user" else None,
+                inherited_console_profile=builtin_profiles.get(type_key) if source == "user" else None,
+                inherited_config_backup=builtin_recipes.get(type_key) if source == "user" else None,
             )
             if source == "builtin":
                 builtin_aliases[type_key] = template.image_aliases
                 builtin_profiles[type_key] = template.console_profile
                 builtin_naming[type_key] = template.interface_naming
                 builtin_recipes[type_key] = template.config_backup
+                builtin_configs[type_key] = template.config_capabilities
             else:
-                if "console_profile" not in payload and builtin_profiles.get(type_key):
-                    template.console_profile = builtin_profiles[type_key]
                 # An override that says nothing about naming keeps the builtin's,
                 # ``ports_per_bay`` included; an explicit value, even null, wins.
                 if "interface_naming" not in payload and builtin_naming.get(type_key):
                     template.interface_naming = builtin_naming[type_key]
-                if "config_backup" not in payload and builtin_recipes.get(type_key):
-                    template.config_backup = builtin_recipes[type_key]
+                if "config" not in payload and type_key in builtin_configs:
+                    template.config_capabilities = _validate_config_axes(
+                        builtin_configs[type_key],
+                        template_type,
+                        console_profile=template.console_profile,
+                        config_backup=template.config_backup,
+                        source=str(template_path),
+                    )
             templates.append(template)
         templates.sort(key=lambda t: (t.type, t.name.casefold(), t.key.casefold()))
         return templates
@@ -2560,6 +2752,16 @@ class TemplateService:
                     child_profile = _validate_console_profile(
                         child.get("console_profile"), source=source
                     )
+                    child_recipe = _validate_config_backup(
+                        child.get("config_backup"), source=source
+                    )
+                    child_config = _validate_config_capabilities(
+                        child.get("config"),
+                        child_kind,
+                        console_profile=child_profile,
+                        config_backup=child_recipe,
+                        source=source,
+                    )
                     yaml_extras = (
                         dict(child.get("extras") or {})
                         if isinstance(child.get("extras"), dict)
@@ -2590,6 +2792,8 @@ class TemplateService:
                             capabilities=child_caps,
                             paired_parent=paired_key,
                             console_profile=child_profile,
+                            config_backup=child_recipe,
+                            config_capabilities=child_config,
                         )
                     )
                 except (TemplateError, ValueError, TypeError) as exc:

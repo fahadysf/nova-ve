@@ -1712,6 +1712,7 @@
   }
 
   function supportsIolSnapshots(node: NodeData) {
+    if (node.config_capabilities) return node.config_capabilities.snapshot === 'nvram';
     return node.type === 'iol' || node.type === 'iou';
   }
 

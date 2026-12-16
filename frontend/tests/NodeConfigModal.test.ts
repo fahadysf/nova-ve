@@ -441,6 +441,20 @@ describe('NodeConfigModal capabilities banner — static paths', () => {
     expect(screen.queryByText('Hot-plug supported')).toBeNull();
   });
 
+  it('shows declared startup-config axes and explicit None defaults (#693)', async () => {
+    const template: NodeCatalogTemplate = {
+      ...makeTemplate(),
+      config: { save: 'console', snapshot: 'disk', checkpoint: 'none' },
+    };
+    render(NodeConfigModal, { props: { open: true, mode: 'create', catalog: makeCatalog(template), node: null } });
+    await tick();
+
+    expect(screen.getByTestId('config-capabilities-banner')).toBeTruthy();
+    expect(screen.getByTestId('config-axis-save')).toHaveTextContent('save: Console');
+    expect(screen.getByTestId('config-axis-snapshot')).toHaveTextContent('snapshot: Disk backup');
+    expect(screen.getByTestId('config-axis-checkpoint')).toHaveTextContent('checkpoint: None');
+  });
+
   it('TemplateCapabilities type accepts all three variants (type-level smoke)', () => {
     const qemu: TemplateCapabilities = { hotplug: true, max_nics: 8, machine: 'q35' };
     const docker: TemplateCapabilities = { hotplug: true, max_nics: 99, machine: null };

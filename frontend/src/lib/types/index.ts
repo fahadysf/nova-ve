@@ -918,6 +918,8 @@ export interface NodeData {
   extras?: Record<string, unknown>;
   /** Optional runtime/template capabilities echoed by newer backend responses. */
   capabilities?: TemplateCapabilities;
+  /** #693 — declared startup-config axes of the node's current template. */
+  config_capabilities?: ConfigCapabilities;
   interface_naming_scheme?: string | null;
   /**
    * #436 — requested compute host. `null` means Automatic placement; the
@@ -999,6 +1001,13 @@ export interface TemplateCapabilities {
   machine: 'q35' | 'pc' | null;
 }
 
+/** #693 — declared startup-config and recovery axes on a template. */
+export interface ConfigCapabilities {
+  save: 'console' | 'native-nvram' | 'container' | 'none';
+  snapshot: 'nvram' | 'disk' | 'container' | 'none';
+  checkpoint: 'disk' | 'none';
+}
+
 export interface NodeCatalogTemplate {
   key: string;
   /** Keys saved on nodes that resolve to this template. */
@@ -1011,6 +1020,7 @@ export interface NodeCatalogTemplate {
   icon_options: string[];
   extras_schema?: NodeCatalogExtraField[];
   capabilities?: TemplateCapabilities;
+  config?: ConfigCapabilities;
   /**
    * #206 — when set, this template entry was synthesized from a paired
    * template's child block (key shape ``<paired_parent>__<child_id>``).

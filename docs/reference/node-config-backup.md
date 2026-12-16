@@ -46,6 +46,45 @@ to load):
   fails the capture.
 - Unknown keys are refused, so a field is never silently dropped.
 
+## Declared capability axes (`config`)
+
+A template's optional `config` block (#693) declares three independent axes so
+the UI, API and MCP tools report what a node supports without inferring it
+from its type or image. A template that omits `config` has `none` on every
+axis:
+
+```yaml
+config:
+  save: console        # console | native-nvram | container | none
+  snapshot: disk       # nvram | disk | container | none
+  checkpoint: none     # disk | none (multi-disk is reserved and refused)
+```
+
+- **`save`** — how the guest's startup configuration is explicitly saved.
+  `console` requires a [`console_profile`](console-profiles.md);
+  `native-nvram` (IOL and Dynamips only) means the operator saves in the
+  guest; `container` (Docker only) means declared container setup.
+- **`snapshot`** — what a platform-held configuration snapshot captures.
+  `nvram` (IOL and Dynamips only) is the NVRAM snapshot artifact; `disk`
+  requires a `config_backup` recipe; `container` (Docker only) covers
+  declared container state.
+- **`checkpoint`** — whole-disk persistent-state recovery points (`qemu`
+  only). No built-in template declares one yet; `multi-disk` is reserved
+  until disk-identity management (#701) lands.
+
+Template-load validation refuses unknown axes or values, and refuses
+`save: console` without a `console_profile` or `snapshot: disk` without a
+`config_backup` recipe. User template overrides inherit the built-in's
+`config` block when they omit it, re-validated against the effective
+profile and recipe.
+
+Node list and detail responses carry the resolved axes as
+`config_capabilities`, and the startup-config capability endpoint (and MCP
+`get_startup_config_capabilities`) reports them as `config` with per-axis
+`config_reasons`. On the canvas, snapshot actions follow the node's
+declared `snapshot` axis when present, and the node configuration dialog's
+Details section shows all three axes.
+
 ## How the capture works
 
 The reader never uses guestfish's `-i` inspection — live-boot disks have no

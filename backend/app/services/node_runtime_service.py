@@ -1847,6 +1847,23 @@ class NodeRuntimeService:
 
     # -- node configuration backups (#428) ------------------------------
 
+    @staticmethod
+    def _config_capabilities(
+        node: dict[str, Any],
+        capabilities_map: "dict[tuple[str, str], ConfigCapabilities] | None" = None,
+    ) -> dict[str, str]:
+        """The node's declared startup-config axes (#693), or all ``none``."""
+        from app.services.template_service import ConfigCapabilities, TemplateService
+
+        if capabilities_map is None:
+            capabilities_map = TemplateService().config_capabilities_map()
+        template_key = str(node.get("template") or "").strip()
+        template_type = str(node.get("type") or "").strip().lower()
+        if template_type == "iou":
+            template_type = "iol"
+        caps = capabilities_map.get((template_type, template_key), ConfigCapabilities())
+        return caps.as_dict()
+
     def _config_backup_recipe(self, node: dict[str, Any]) -> "ConfigBackupRecipe | None":
         """The recipe the node's CURRENT template declares, or ``None``.
 
@@ -1978,11 +1995,14 @@ class NodeRuntimeService:
         self._note_local_change(lab_id, node_id, wiped=True)
 
     def enrich_nodes(self, lab_data: dict[str, Any]) -> dict[str, Any]:
+        from app.services.template_service import TemplateService
+
         lab_id = self._lab_id(lab_data)
+        capabilities_map = TemplateService().config_capabilities_map()
         enriched: dict[str, Any] = {}
         for key, node in lab_data.get("nodes", {}).items():
             node_id = int(key)
-            enriched[key] = self.enrich_node(lab_id, node_id, node)
+            enriched[key] = self.enrich_node(lab_id, node_id, node, capabilities_map=capabilities_map)
         return enriched
 
     def enrich_node(
@@ -1992,6 +2012,7 @@ class NodeRuntimeService:
         node: dict[str, Any],
         *,
         lab_file: Path | None = None,
+        capabilities_map: "dict[tuple[str, str], ConfigCapabilities] | None" = None,
     ) -> dict[str, Any]:
         cluster = self._cluster()
         entry = cluster.get(lab_id, node_id) if cluster else None
@@ -2010,6 +2031,7 @@ class NodeRuntimeService:
                 running = entry["state"] in ("running", "unknown", "reserved")
                 return {
                     **node, **placement,
+                    "config_capabilities": self._config_capabilities(node, capabilities_map),
                     # While unknown or reserved this is the last known intent;
                     # clients read ``runtime_state`` for the truth.
                     "status": 2 if running else 0,
@@ -2019,7 +2041,11 @@ class NodeRuntimeService:
                     "disk_usage": metrics.get("disk_usage"),
                 }
         runtime = self._runtime_record(lab_id, node_id)
-        enriched = {**node, **placement}
+        enriched = {
+            **node,
+            **placement,
+            "config_capabilities": self._config_capabilities(node, capabilities_map),
+        }
         if placement:
             enriched["runtime_state"] = "running" if runtime else (
                 "stopped" if entry["state"] == "running" else entry["state"]
