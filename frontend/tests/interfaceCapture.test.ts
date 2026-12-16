@@ -9,7 +9,8 @@
  * browser download flow.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Blob as NodeBlob } from 'node:buffer';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 
@@ -27,6 +28,12 @@ import {
   downloadPcap,
   isCaptureCancelled,
 } from '$lib/services/interfaceCapture';
+
+// The pinned jsdom's Blob has no text(), and on Node 24 Response#blob() takes
+// the Blob constructor from the global object, so a capture's blob would lack
+// the method a browser has. On Node 22 undici uses node:buffer's Blob itself,
+// which is why CI never sees it (#747).
+beforeEach(() => vi.stubGlobal('Blob', NodeBlob));
 
 afterEach(() => vi.unstubAllGlobals());
 
