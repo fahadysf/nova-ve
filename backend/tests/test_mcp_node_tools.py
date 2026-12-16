@@ -43,6 +43,8 @@ from tests.test_lab_edits_api import (  # noqa: F401  (fixtures)
 pytestmark = pytest.mark.asyncio
 
 NEW_TOOLS = {"update_node", "update_interface", "remove_node"}
+#: #701 Lane 1: the read-only node disk inventory tool.
+DISK_TOOLS = {"list_node_disks"}
 #: Every tool the registry offered before these three, for any scope.
 EXISTING_TOOLS = {
     "whoami", "host_capacity", "list_labs", "get_lab", "plan_auto_layout", "list_lab_annotations", "list_templates",
@@ -159,14 +161,23 @@ def as_token(monkeypatch):
 
 
 def test_the_new_tools_need_labs_write_and_the_rest_of_the_registry_is_unchanged():
-    assert set(mcp_tools.TOOLS) == EXISTING_TOOLS | NEW_TOOLS
+    assert set(mcp_tools.TOOLS) == EXISTING_TOOLS | NEW_TOOLS | DISK_TOOLS
     for scope in ("labs:read", "nodes:run", "console:config"):
         assert NEW_TOOLS.isdisjoint(tool["name"] for tool in mcp_tools.list_tools(principal(scope)))
+        if scope == "labs:read":
+            assert DISK_TOOLS <= {tool["name"] for tool in mcp_tools.list_tools(principal(scope))}
+        else:
+            assert DISK_TOOLS.isdisjoint(tool["name"] for tool in mcp_tools.list_tools(principal(scope)))
     listed = {tool["name"]: tool for tool in mcp_tools.list_tools(principal("labs:write"))}
     assert NEW_TOOLS <= listed.keys()
     for name in NEW_TOOLS:
         assert mcp_tools.TOOLS[name].scope == "labs:write" and mcp_tools.TOOLS[name].readonly is False
         assert listed[name]["annotations"]["readOnlyHint"] is False
+    readable = {tool["name"]: tool for tool in mcp_tools.list_tools(principal("labs:read"))}
+    for name in DISK_TOOLS:
+        tool = mcp_tools.TOOLS[name]
+        assert (tool.scope, tool.readonly, tool.destructive, tool.idempotent) == ("labs:read", True, False, True)
+        assert readable[name]["annotations"]["readOnlyHint"] is True
     assert "session_required" not in listed["update_node"]["description"]
     assert "signed-in session" in listed["remove_node"]["description"]
 
@@ -537,3 +548,46 @@ async def test_the_node_catalog_snapshot_carries_each_templates_console_profile(
     templates = {t["key"]: t for t in TemplateService().build_node_catalog()["templates"]}
     assert templates["vyos"]["console_profile"] == "vyos"
     assert all("console_profile" in t for t in templates.values())
+
+
+# --- list_node_disks (#701) ------------------------------------------------------------------------
+
+
+async def test_list_node_disks_reads_a_legacy_node_through_the_route(client, lab_root):
+    write_lab(lab_root)
+
+    result, body = await call("list_node_disks", {"lab": LAB, "node_id": 1}, "labs:read")
+
+    assert "isError" not in result, body
+    assert body["node_id"] == 1
+    assert body["layout"] == "legacy" and body["mode"] == "single" and body["host"] == "local"
+    assert body["attached"] == [{
+        "id": None, "bus": "virtio", "slot": 0, "slot_name": "virtioa", "boot": True,
+        "backing": "qemu/router-1.0/hda.qcow2", "size_mib": None, "exists": False,
+    }]
+    assert body["detached"] == [] and body["orphans"] == []
+
+
+async def test_list_node_disks_reads_a_managed_node_and_its_errors(client, lab_root):
+    path = write_lab(lab_root)
+    fixture = saved(lab_root)
+    fixture["nodes"]["1"]["extras"]["disks"] = {
+        "version": 1, "mode": "single",
+        "attached": [{"id": "a" * 32, "bus": "sata", "slot": 0, "boot": True,
+                      "backing": "qemu/router-1.0/hda.qcow2", "name": "virtioa.qcow2"}],
+    }
+    path.write_text(json.dumps(fixture))
+
+    result, body = await call("list_node_disks", {"lab": LAB, "node_id": 1}, "labs:read")
+
+    assert "isError" not in result, body
+    assert body["layout"] == "managed" and body["mode"] == "single"
+    assert body["attached"][0]["id"] == "a" * 32 and body["attached"][0]["bus"] == "sata"
+    # slot_name follows the layout's bus and slot; the presentation file name
+    # (virtioa.qcow2) is a separate fact kept for the argv.
+    assert body["attached"][0]["slot_name"] == "sataa"
+
+    fixture["nodes"]["1"]["extras"]["disks"]["attached"][0]["boot"] = False
+    path.write_text(json.dumps(fixture))
+    result, body = await call("list_node_disks", {"lab": LAB, "node_id": 1}, "labs:read")
+    assert result["isError"] and body["code"] == 400 and "boot" in body["message"]

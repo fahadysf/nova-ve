@@ -991,6 +991,14 @@ async def _interfaces(request, principal, credential, args):
     return {"interfaces": data}
 
 
+async def _list_node_disks(request, principal, credential, args):
+    # #701: proxies the read-only disks GET, so every rule of the route (lab
+    # confinement, remote placement, legacy derivation) holds for the tool too.
+    lab = quote(_filename(principal, args.lab))
+    result = await _rest(request, credential, "GET", f"/api/labs/{lab}/nodes/{args.node_id}/disks")
+    return {"node_id": args.node_id, **result["data"]}
+
+
 def _node_peer(data: dict, link: dict, far: dict) -> dict | None:
     """What the far end of a link is: a node, or a network (an implicit one resolves to its other node)."""
     nodes, networks = data.get("nodes") or {}, data.get("networks") or {}
@@ -1512,6 +1520,10 @@ TOOLS = {
     "get_node": Tool("Read one node's settings, supported QEMU launch options, observed state and interface peers.",
                      "labs:read", NodeTarget, _get_node, output=NodeDetail),
     "get_node_interfaces": Tool("Read interface indexes and names for one node.", "labs:read", NodeTarget, _interfaces),
+    "list_node_disks": Tool(
+        "Read one node's disks: attached disks with bus, slot and the boot disk, detached disks, "
+        "and files the layout no longer references. Read-only; a legacy node shows its derived plan.",
+        "labs:read", NodeTarget, _list_node_disks),
     "api_get": Tool("Read any allowlisted nova-ve GET endpoint as the caller; JSON only, secrets redacted.",
                     "labs:read", ApiGet, run_api_get),
     "get_headless_console": Tool("List approved template console operations and local eligibility.", "console:config", NodeTarget, _headless_capabilities),

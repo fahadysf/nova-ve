@@ -232,6 +232,7 @@ READABLE_TEMPLATES = {
     _N,
     f"{_N}/console/headless",
     f"{_N}/console/headless/config/approvals/{{approval_id}}",
+    f"{_N}/disks",
     f"{_N}/interfaces",
     f"{_N}/interfaces/v2",
     f"{_N}/logs",
@@ -270,7 +271,7 @@ def test_the_assistant_readable_routes_are_pinned():
         template for method, template in api_tokens.REST_PAT_ROUTES if method == "GET" and not is_denied(template)
     }
     assert readable == READABLE_TEMPLATES
-    assert len(READABLE_TEMPLATES) == 53
+    assert len(READABLE_TEMPLATES) == 54
 
 
 @pytest.mark.asyncio

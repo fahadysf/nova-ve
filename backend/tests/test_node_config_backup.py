@@ -1786,3 +1786,109 @@ def test_download_route_reports_a_missing_archive(route_client):
     )
     assert response.status_code == 404
     assert response.json()["code"] == 404
+
+
+# --- boot disk selection (#701) --------------------------------------------------
+
+
+def _managed_node_extras() -> dict:
+    return {
+        "disks": {
+            "version": 1,
+            "mode": "single",
+            "attached": [
+                {"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": True,
+                 "backing": "qemu/vyos-sandbox/hda.qcow2", "name": "virtioa.qcow2"},
+            ],
+            "detached": [],
+        }
+    }
+
+
+def test_a_managed_node_backs_up_its_layout_boot_disk(backup_env, monkeypatch):
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    node = backup_env.lab_data["nodes"]["7"]
+    node["extras"] = _managed_node_extras()
+    data_file = backup_env.work_dir / f"{'a' * 32}.qcow2"
+    data_file.write_bytes(b"managed overlay")
+    (backup_env.work_dir / "virtioa.qcow2").symlink_to(data_file.name)
+    guestfish = FakeGuestfish({"/config/config.boot": CONFIG_BOOT})
+
+    manifest = _capture(backup_env, guestfish)
+
+    # The extraction reads the boot disk through its presentation name.
+    assert guestfish.calls[0][0] == backup_env.work_dir / "virtioa.qcow2"
+    assert manifest["source_disk"] == "virtioa.qcow2"
+
+
+def test_a_managed_running_node_backs_up_its_layout_boot_disk(backup_env, monkeypatch):
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    node = backup_env.lab_data["nodes"]["7"]
+    node["extras"] = _managed_node_extras()
+    data_file = backup_env.work_dir / f"{'a' * 32}.qcow2"
+    data_file.write_bytes(b"managed live overlay")
+    (backup_env.work_dir / "virtioa.qcow2").symlink_to(data_file.name)
+    # The hypervisor reports the file it holds through the link; exact-path
+    # matching resolves both sides to the same disk.
+    transport = FakeQmpSession(data_file)
+
+    manifest = _capture(
+        backup_env, FakeGuestfish({"/config/config.boot": CONFIG_BOOT}),
+        running=True, transport_factory=lambda _path: transport,
+    )
+
+    assert manifest["method"] == "qmp-blockdev-backup"
+    assert manifest["source_disk"] == "virtioa.qcow2"
+    assert "query-named-block-nodes" in _command_names(transport)
+
+
+def test_a_legacy_multi_disk_node_backs_up_the_bootindex_overlay_when_stopped(backup_env, monkeypatch):
+    # Intended change (#701): a multi-disk stopped backup reads the disk that
+    # actually holds the bootindex (hda.qcow2) instead of falling back to the
+    # base image for lack of a virtioa.qcow2.
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    image_dir = backup_env.images_dir / "qemu" / "vyos-sandbox"
+    image_dir.mkdir(parents=True)
+    (image_dir / "hda.qcow2").write_bytes(b"base a")
+    (image_dir / "hdb.qcow2").write_bytes(b"base b")
+    overlay = backup_env.work_dir / "hda.qcow2"
+    overlay.write_bytes(b"multi-disk overlay")
+    guestfish = FakeGuestfish({"/config/config.boot": CONFIG_BOOT})
+
+    manifest = _capture(backup_env, guestfish)
+
+    assert guestfish.calls[0][0] == overlay
+    assert manifest["source_disk"] == "hda.qcow2"
+
+
+def test_a_legacy_multi_disk_node_without_overlays_still_reads_the_base_image(backup_env, monkeypatch):
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    image_dir = backup_env.images_dir / "qemu" / "vyos-sandbox"
+    image_dir.mkdir(parents=True)
+    (image_dir / "hda.qcow2").write_bytes(b"base a")
+    (image_dir / "hdb.qcow2").write_bytes(b"base b")
+
+    manifest = _capture(backup_env, FakeGuestfish({"/config/config.boot": CONFIG_BOOT}))
+
+    assert manifest["source_disk"] == "hda.qcow2"
+
+
+def test_a_legacy_single_disk_node_keeps_virtioa_exactly(backup_env, monkeypatch):
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"single overlay")
+    guestfish = FakeGuestfish({"/config/config.boot": CONFIG_BOOT})
+
+    manifest = _capture(backup_env, guestfish)
+
+    assert guestfish.calls[0][0] == backup_env.work_dir / "virtioa.qcow2"
+    assert manifest["source_disk"] == "virtioa.qcow2"
+
+
+def test_a_managed_node_without_attached_disks_has_no_disk_to_back_up(backup_env):
+    node = backup_env.lab_data["nodes"]["7"]
+    node["extras"] = {"disks": {"version": 1, "mode": "single", "attached": []}}
+
+    with pytest.raises(ConfigBackupError) as refused:
+        _capture(backup_env, FakeGuestfish({}))
+
+    assert refused.value.reason == "no_disk"

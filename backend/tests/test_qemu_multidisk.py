@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1093,3 +1094,259 @@ def test_an_impossible_slot_layout_leaves_the_overlay_untouched(
     assert "hda.qcow2" in message and "hdd.qcow2" in message
 
     assert sorted(path.name for path in work.iterdir()) == ["virtioa.qcow2"]
+
+
+# --- managed disk layout (#701) ------------------------------------------------
+
+
+def _managed_node(disks: dict, *, image: str = "router") -> dict:
+    return {"image": image, "extras": {"disks": disks}}
+
+
+def test_managed_overlays_create_the_uuid_file_and_the_presentation_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    _fake_qemu_img(monkeypatch)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    layout = {
+        "version": 1, "mode": "multi",
+        "attached": [
+            {"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": True,
+             "backing": "qemu/router/hda.qcow2", "name": "hda.qcow2"},
+            {"id": "b" * 32, "bus": "hd", "slot": 1, "boot": False,
+             "backing": "qemu/router/hdb.qcow2", "name": "hdb.qcow2"},
+        ],
+    }
+
+    result = svc._ensure_qemu_overlays(work, _managed_node(layout), disks, isos)
+
+    assert [(spec.bus, path) for spec, path in result] == [
+        ("virtio", work / "hda.qcow2"),
+        ("hd", work / "hdb.qcow2"),
+    ]
+    # The data files carry the disk ids; the argv names are relative symlinks to them.
+    assert (work / f"{'a' * 32}.qcow2").read_bytes() == b"FRESH"
+    assert (work / f"{'b' * 32}.qcow2").read_bytes() == b"FRESH"
+    assert (work / "hda.qcow2").is_symlink() and os.readlink(work / "hda.qcow2") == f"{'a' * 32}.qcow2"
+    assert (work / "hdb.qcow2").is_symlink() and os.readlink(work / "hdb.qcow2") == f"{'b' * 32}.qcow2"
+
+
+def test_a_managed_blank_disk_gets_no_backing_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    commands: list[list[str]] = []
+    blank_file = work_path = tmp_path / "tmp" / "lab" / "1" / f"{'b' * 32}.qcow2"
+
+    def fake_run(cmd, **_kwargs):
+        commands.append(list(cmd))
+        overlay = next(part for part in cmd[4:] if part.endswith(".qcow2"))
+        Path(overlay).write_bytes(b"BLANK")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    monkeypatch.setattr("app.services.node_runtime_service.subprocess.run", fake_run)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    layout = {
+        "version": 1, "mode": "multi",
+        "attached": [
+            {"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": True, "backing": "qemu/router/hda.qcow2"},
+            {"id": "b" * 32, "bus": "virtio", "slot": 1, "boot": False, "backing": None},
+        ],
+    }
+
+    svc._ensure_qemu_overlays(work, _managed_node(layout), disks, isos)
+
+    blank_commands = [cmd for cmd in commands if str(blank_file) in cmd]
+    assert blank_commands == [
+        ["qemu-img", "create", "-f", "qcow2", str(work_path), "10G"]
+    ]
+    assert blank_file.read_bytes() == b"BLANK"
+
+
+def test_managed_overlays_reuse_an_existing_uuid_file_and_correct_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    _fake_qemu_img(monkeypatch)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / f"{'a' * 32}.qcow2").write_bytes(b"KEPT-CONFIG")
+    os.symlink(f"{'a' * 32}.qcow2", work / "virtioa.qcow2")
+    layout = {
+        "version": 1, "mode": "single",
+        "attached": [{"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": True,
+                      "backing": "qemu/router/hda.qcow2"}],
+    }
+
+    result = svc._ensure_qemu_overlays(work, _managed_node(layout), disks, isos)
+
+    assert [(spec.bus, path) for spec, path in result] == [("virtio", work / "virtioa.qcow2")]
+    assert (work / f"{'a' * 32}.qcow2").read_bytes() == b"KEPT-CONFIG"
+    assert os.readlink(work / "virtioa.qcow2") == f"{'a' * 32}.qcow2"
+
+
+def test_a_managed_wrong_or_missing_link_is_recreated_without_touching_the_disk_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    _fake_qemu_img(monkeypatch)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / f"{'a' * 32}.qcow2").write_bytes(b"KEPT-CONFIG")
+    # A plain file squatting on the presentation name: the disk's data is safe
+    # at its id-named file, so the link replaces it.
+    (work / "virtioa.qcow2").write_bytes(b"STALE-FILE")
+    layout = {
+        "version": 1, "mode": "single",
+        "attached": [{"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": True,
+                      "backing": "qemu/router/hda.qcow2"}],
+    }
+
+    svc._ensure_qemu_overlays(work, _managed_node(layout), disks, isos)
+
+    assert (work / f"{'a' * 32}.qcow2").read_bytes() == b"KEPT-CONFIG"
+    assert (work / "virtioa.qcow2").is_symlink()
+    assert os.readlink(work / "virtioa.qcow2") == f"{'a' * 32}.qcow2"
+
+
+def test_a_managed_plain_file_at_the_presentation_name_without_the_disk_file_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An overlay that was never moved to its disk-id name: replacing it with a
+    # link would discard the node's data, so nothing is touched instead.
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    _fake_qemu_img(monkeypatch)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"UNMIGRATED-CONFIG")
+    layout = {
+        "version": 1, "mode": "single",
+        "attached": [{"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": True,
+                      "backing": "qemu/router/hda.qcow2"}],
+    }
+
+    with pytest.raises(NodeRuntimeError, match="Complete the disk migration"):
+        svc._ensure_qemu_overlays(work, _managed_node(layout), disks, isos)
+
+    assert sorted(path.name for path in work.iterdir()) == ["virtioa.qcow2"]
+    assert (work / "virtioa.qcow2").read_bytes() == b"UNMIGRATED-CONFIG"
+
+
+def test_a_managed_layout_refuses_a_directory_at_the_disk_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / f"{'a' * 32}.qcow2").mkdir()
+    layout = {
+        "version": 1, "mode": "single",
+        "attached": [{"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": True, "backing": None}],
+    }
+
+    with pytest.raises(NodeRuntimeError, match="not a regular file"):
+        svc._ensure_qemu_overlays(work, _managed_node(layout), disks, isos)
+
+
+def test_a_malformed_managed_layout_is_refused_before_any_file_is_touched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    _fake_qemu_img(monkeypatch)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    # Two attached disks on mode single, and no boot flag: both refusals must
+    # happen before qemu-img or a link is touched.
+    layout = {
+        "version": 1, "mode": "single",
+        "attached": [
+            {"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": True, "backing": None},
+            {"id": "b" * 32, "bus": "hd", "slot": 1, "boot": False, "backing": None},
+        ],
+    }
+
+    with pytest.raises(NodeRuntimeError, match="Invalid extras.disks"):
+        svc._ensure_qemu_overlays(work, _managed_node(layout), disks, isos)
+
+    assert sorted(path.name for path in work.iterdir()) == []
+
+
+def test_an_iso_only_managed_node_gets_no_implicit_blank_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Called-out difference from the legacy path: 0 attached disks means no
+    # -drive at all, not a blank virtioa.qcow2.
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "installer"
+    img_dir.mkdir(parents=True)
+    (img_dir / "setup.iso").write_bytes(b"ISO")
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    _fake_qemu_img(monkeypatch)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    disks, isos = discover_qemu_media(tmp_path / "images", "installer")
+    layout = {"version": 1, "mode": "single", "attached": []}
+
+    assert svc._ensure_qemu_overlays(work, _managed_node(layout, image="installer"), disks, isos) == []
+    assert sorted(path.name for path in work.iterdir()) == []
+
+
+def test_managed_adopt_never_runs_and_disk_bus_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The legacy single-overlay adoption is name-derived and must not run for a
+    # managed node, whatever sits in the work directory; the layout also wins
+    # over extras.disk_bus.
+    svc, disks, isos = _image_with_two_disks(tmp_path)
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    _fake_qemu_img(monkeypatch)
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"LEGACY-LEFTOVER")
+    layout = {
+        "version": 1, "mode": "single",
+        "attached": [{"id": "a" * 32, "bus": "sata", "slot": 0, "boot": True,
+                      "backing": "qemu/router/hda.qcow2", "name": "sataa.qcow2"}],
+    }
+    node = _managed_node(layout)
+    node["extras"]["disk_bus"] = "scsi"
+
+    result = svc._ensure_qemu_overlays(work, node, disks, isos)
+
+    assert [(spec.bus, path) for spec, path in result] == [("sata", work / "sataa.qcow2")]
+    assert (work / "virtioa.qcow2").read_bytes() == b"LEGACY-LEFTOVER"
+    assert os.readlink(work / "sataa.qcow2") == f"{'a' * 32}.qcow2"
+
+
+def test_runtime_recovery_from_the_command_line_reads_link_paths(tmp_path: Path) -> None:
+    # A managed node's argv carries the presentation links; recovery parses
+    # them exactly like any other -drive file.
+    work_dir = tmp_path / "tmp" / "lab-ml" / "1"
+    work_dir.mkdir(parents=True)
+    (work_dir / f"{'a' * 32}.qcow2").write_bytes(b"DATA")
+    os.symlink(f"{'a' * 32}.qcow2", work_dir / "virtioa.qcow2")
+
+    recovered = NodeRuntimeService._runtime_from_qemu_cmdline(
+        lab_id="lab-ml",
+        node_id=1,
+        node={"name": "R1", "console": "telnet", "ethernet": 1},
+        cmdline=[
+            "qemu-system-x86_64",
+            "-machine", "type=pc,accel=tcg",
+            "-drive", f"file={work_dir / 'virtioa.qcow2'},if=virtio,index=0,format=qcow2,cache=writeback",
+            "-serial", "telnet:0.0.0.0:15000,server,nowait",
+            "-qmp", f"unix:{work_dir / 'qmp.sock'},server,nowait",
+        ],
+        pid=1234,
+        create_time=1.0,
+    )
+    assert recovered["overlay_path"] == str(work_dir / "virtioa.qcow2")
+    assert recovered["overlay_paths"] == [str(work_dir / "virtioa.qcow2")]

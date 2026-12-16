@@ -1,4 +1,5 @@
 import ipaddress
+import re
 from typing import Annotated, Any, Dict, Optional, Literal, List
 from uuid import UUID
 
@@ -227,6 +228,175 @@ def validate_mgmt_options(
 
 MAX_PORT_FORWARDS_PER_NODE = 32
 
+# -- node disk layout (#701) ------------------------------------------------
+#
+# A QEMU node whose ``extras.disks`` is present manages its disks by identity:
+# every disk is an object with a stable id, and the slot/bus/boot assignment is
+# data instead of being derived from overlay file names. A node without the key
+# is "legacy" and keeps the file-name-derived behavior unchanged.
+
+#: Canonical QEMU disk buses, spelled the way ``QemuDiskSpec`` names them.
+QEMU_DISK_BUSES: frozenset[str] = frozenset(
+    {"virtio", "sata", "hd", "scsi", "lsi", "megasas", "virtide"}
+)
+#: Disk slots are letter indexes (0 = ``a`` … 25 = ``z``).
+MAX_DISK_SLOT = 25
+#: A disk id: ``uuid4().hex``.
+DISK_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+#: A presentation (link) name. It must look exactly like a legacy disk file
+#: name, so it can never collide with the ``<disk-id>.qcow2`` files and the
+#: runtime's ``_QEMU_DISK_PATTERN`` keeps matching it.
+QEMU_DISK_NAME_RE = re.compile(
+    r"^(lsi|hd|virtide|virtio|scsi|sata|megasas)[a-z]\.qcow2$", re.IGNORECASE
+)
+#: The managed layout's pinned data-model version.
+DISKS_LAYOUT_VERSION = 1
+
+
+def _disk_backing(value: Any) -> Optional[str]:
+    """A backing file as the layout stores it: an images-root-relative path, or blank (``None``)."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("disks backing must be null or a non-empty images-root-relative path.")
+    backing = value.strip()
+    if backing.startswith("/") or "\\" in backing:
+        raise ValueError(f"disks backing {backing!r} must be a relative path under the images root.")
+    segments = backing.split("/")
+    if any(segment in ("", ".", "..") for segment in segments):
+        raise ValueError(f"disks backing {backing!r} must not contain empty, '.' or '..' segments.")
+    return "/".join(segments)
+
+
+def _disk_size_mib(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("disks size_mib must be a positive integer or null.")
+    if value <= 0:
+        raise ValueError("disks size_mib must be a positive integer.")
+    return value
+
+
+def _validate_disk_entry(
+    entry: Any, *, index: int, attached: bool
+) -> Dict[str, Any]:
+    """Validate and normalize one ``attached``/``detached`` disk entry."""
+    where = f"disks {'attached' if attached else 'detached'}[{index}]"
+    if not isinstance(entry, dict):
+        raise ValueError(f"{where} must be an object.")
+    allowed = {"id", "backing", "size_mib"} | ({"bus", "slot", "boot", "name"} if attached else set())
+    unknown = set(entry) - allowed
+    if unknown:
+        raise ValueError(f"{where} has unknown field(s): {', '.join(sorted(unknown))}.")
+
+    disk_id = entry.get("id")
+    if not isinstance(disk_id, str) or not DISK_ID_RE.fullmatch(disk_id):
+        raise ValueError(f"{where} id must be a 32-character lowercase hex string (uuid4().hex).")
+
+    normalized: Dict[str, Any] = {"id": disk_id}
+    if attached:
+        bus = entry.get("bus")
+        if not isinstance(bus, str) or bus not in QEMU_DISK_BUSES:
+            raise ValueError(
+                f"{where} bus must be one of: {', '.join(sorted(QEMU_DISK_BUSES))}."
+            )
+        slot = entry.get("slot")
+        if isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot <= MAX_DISK_SLOT:
+            raise ValueError(f"{where} slot must be an integer between 0 and {MAX_DISK_SLOT}.")
+        boot = entry.get("boot")
+        if not isinstance(boot, bool):
+            raise ValueError(f"{where} boot must be a boolean.")
+        name = entry.get("name")
+        if name is not None:
+            if not isinstance(name, str) or not QEMU_DISK_NAME_RE.fullmatch(name):
+                raise ValueError(
+                    f"{where} name must be a disk file name like 'virtioa.qcow2' (bus + slot letter)."
+                )
+            name = name.lower()
+        normalized.update(bus=bus, slot=slot, boot=boot)
+        if name is not None:
+            normalized["name"] = name
+    normalized["backing"] = _disk_backing(entry.get("backing"))
+    size_mib = _disk_size_mib(entry.get("size_mib"))
+    if size_mib is not None:
+        normalized["size_mib"] = size_mib
+    return normalized
+
+
+def validate_disks(payload: Any) -> Dict[str, Any]:
+    """Validate and normalize the value of ``extras.disks`` (#701).
+
+    Returns the canonical layout — ``version``/``mode``/``attached``/``detached``
+    with normalized entries — or raises ``ValueError`` describing the first
+    problem. Slot-limit rules (IDE has four slots, controller pools per machine
+    type) stay with the start-path pre-flight; this layer checks only the
+    data model: version, mode and the single/multi boundary, unique bus/slot
+    and ids, one boot disk exactly when a disk is attached, safe backing
+    paths, and presentation names that can never collide with disk-id files.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("extras.disks must be an object.")
+    unknown = set(payload) - {"version", "mode", "attached", "detached"}
+    if unknown:
+        raise ValueError(f"extras.disks has unknown field(s): {', '.join(sorted(unknown))}.")
+
+    version = payload.get("version")
+    if isinstance(version, bool) or version != DISKS_LAYOUT_VERSION:
+        raise ValueError(f"extras.disks version must be {DISKS_LAYOUT_VERSION}.")
+
+    mode = payload.get("mode")
+    if not isinstance(mode, str) or mode not in ("single", "multi"):
+        raise ValueError("extras.disks mode must be 'single' or 'multi'.")
+
+    for key in ("attached", "detached"):
+        if key in payload and not isinstance(payload[key], list):
+            raise ValueError(f"extras.disks {key} must be a list.")
+
+    attached_raw = payload.get("attached") or []
+    detached_raw = payload.get("detached") or []
+    attached = [_validate_disk_entry(entry, index=i, attached=True) for i, entry in enumerate(attached_raw)]
+    detached = [_validate_disk_entry(entry, index=i, attached=False) for i, entry in enumerate(detached_raw)]
+
+    if mode == "single" and len(attached) not in (0, 1):
+        raise ValueError("extras.disks mode 'single' takes at most one attached disk.")
+    if mode == "multi" and len(attached) < 2:
+        raise ValueError("extras.disks mode 'multi' takes at least two attached disks.")
+
+    slots: set[tuple[str, int]] = set()
+    names: set[str] = set()
+    for entry in attached:
+        slot = (entry["bus"], entry["slot"])
+        if slot in slots:
+            raise ValueError(
+                f"extras.disks attached declares slot {entry['bus']}{chr(ord('a') + entry['slot'])} twice."
+            )
+        slots.add(slot)
+        name = entry.get("name")
+        if name is not None:
+            if name in names:
+                raise ValueError(f"extras.disks attached declares the file name {name!r} twice.")
+            names.add(name)
+
+    ids = [entry["id"] for entry in attached] + [entry["id"] for entry in detached]
+    if len(ids) != len(set(ids)):
+        raise ValueError("extras.disks disk ids must be unique across attached and detached.")
+
+    boots = [entry for entry in attached if entry["boot"]]
+    if attached and len(boots) != 1:
+        raise ValueError("extras.disks attached must flag exactly one boot disk when it is not empty.")
+
+    return {"version": DISKS_LAYOUT_VERSION, "mode": mode, "attached": attached, "detached": detached}
+
+
+def _validate_disks_extras(extras: Dict[str, Any], *, node_type: Optional[str]) -> None:
+    """Normalize ``extras.disks`` in place; absent or ``None`` means a legacy node."""
+    if "disks" not in extras or extras.get("disks") is None:
+        return
+    if node_type is not None and node_type != "qemu":
+        raise ValueError("Only qemu nodes take extras.disks.")
+    extras["disks"] = validate_disks(extras["disks"])
+
 
 class PortForwardRule(BaseModel):
     id: str = ""
@@ -323,6 +493,7 @@ def validate_node_extras(
         return
     validate_mgmt_options(extras, node_type=node_type, ethernet=ethernet)
     validate_port_forwards(extras, node_type=node_type, second_console=second_console)
+    _validate_disks_extras(extras, node_type=node_type)
 
 
 SUPPORTED_CONSOLE_MODES_BY_TYPE: dict[str, set[str]] = {

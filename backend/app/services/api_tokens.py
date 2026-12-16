@@ -935,6 +935,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_NODE}/interfaces",
             f"{_NODE}/interfaces/v2",
             f"{_NODE}/interfaces/{{idx}}/live_mac",
+            f"{_NODE}/disks",
             "/api/list/templates/{template_type}",
             "/api/list/images/{template_type}/{template_key}",
             "/api/list/icons/{filename}",
