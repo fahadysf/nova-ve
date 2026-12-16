@@ -14,7 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.schemas.node import NodeCreate, NodeUpdate
-from app.services import host_net, node_runtime_service
+from app.services import host_net, network_service, node_runtime_service
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 
 
@@ -374,6 +374,48 @@ def test_reconcile_leaves_the_management_nic_carrier_alone(settings, host, monke
     assert "net0" not in _set_link_names(host)
     assert "net1" in _set_link_names(host)
     assert [entry["interface_index"] for entry in summary["pinned_down"]] == [1]
+
+
+@pytest.mark.parametrize(
+    ("extras", "management", "carrier"),
+    [
+        pytest.param(
+            {"mgmt_mode": "static", "mgmt_static_cidr": "192.168.1.1/24", "mgmt_nic_position": "first"},
+            "net0",
+            {"net0": True, "net1": False},
+            id="static-first",
+        ),
+        pytest.param(
+            {"mgmt_mode": "dhcp_server", "mgmt_nic_position": "manual", "mgmt_nic_index": 1},
+            "net1",
+            {"net0": False, "net1": True},
+            id="dhcp-server-manual",
+        ),
+        pytest.param(
+            {"mgmt_mode": "dhcp_client", "mgmt_nic_position": "last"},
+            "net2",
+            {"net0": False, "net1": False, "net2": True},
+            id="dhcp-client-appended",
+        ),
+    ],
+)
+def test_lab_open_recovers_management_carrier_and_keeps_unconnected_data_down(
+    settings, host, monkeypatch, extras, management, carrier
+):
+    _service, lab, [_runtime] = _start(settings, host, {"mgmt_access": True, **extras})
+    monkeypatch.setattr(host_net, "link_state", lambda tap: (tap in host.taps, host.masters.get(tap), True))
+
+    for _ in range(2):
+        host.qmp.reset_mock()
+        network_service._reconcile_qemu_nic_link_state(lab["id"], lab)
+
+        updates = [
+            (entry.args[2]["name"], entry.args[2]["up"])
+            for entry in host.qmp.call_args_list
+            if entry.args[1] == "set_link"
+        ]
+        assert dict(updates) == carrier
+        assert (management, False) not in updates
 
 
 def test_command_preview_shows_the_management_nic(settings, host):
