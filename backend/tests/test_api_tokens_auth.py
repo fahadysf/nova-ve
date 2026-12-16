@@ -910,6 +910,27 @@ class TestRouteList:
         assert api_tokens.REST_PAT_ROUTES[approved_apply] == api_tokens.SCOPE_NODES_RUN
         assert approved_apply not in api_tokens._INTERACTIVE_PAT_ROUTES
 
+    def test_the_mutating_disk_routes_follow_the_node_edit_scope(self):
+        """#701: the disks write paths change lab topology data, exactly like
+        ``PUT /nodes/{id}`` — a labs:write, not a lifecycle run."""
+        node = "/api/labs/{lab_path:path}/nodes/{node_id}"
+        disk_ops = {
+            ("POST", f"{node}/disks"),
+            ("POST", f"{node}/disks/migrate"),
+            ("POST", f"{node}/disks/move"),
+            ("POST", f"{node}/disks/swap"),
+            ("POST", f"{node}/disks/attach"),
+            ("POST", f"{node}/disks/{{disk_id}}/detach"),
+            ("POST", f"{node}/disks/{{disk_id}}/grow"),
+            ("DELETE", f"{node}/disks/{{disk_id}}"),
+        }
+
+        assert disk_ops <= set(api_tokens.REST_PAT_ROUTES)
+        assert {api_tokens.REST_PAT_ROUTES[key] for key in disk_ops} == {api_tokens.SCOPE_LABS_WRITE}
+        # A disk deletion is topology data too — no wipe-approval flow here.
+        assert disk_ops.isdisjoint(set(api_tokens._INTERACTIVE_PAT_ROUTES))
+        assert disk_ops.isdisjoint(set(api_tokens.REST_SESSION_ONLY_ROUTES))
+
     def test_every_lab_node_network_and_folder_deletion_is_a_persons(self):
         deletions = {
             ("DELETE", "/api/labs/_/{lab_path:path}"),

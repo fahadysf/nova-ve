@@ -603,3 +603,29 @@ async def test_an_approved_wipe_expires_before_apply(app, env):
         applied = await token.post(APPLY, json={"approval_id": approval["id"]})
     assert (applied.status_code, applied.json()["reason"]) == (409, "approval_expired")
     assert env.wipes == []
+
+
+async def test_an_applied_wipe_clears_a_recorded_disk_layout(app, env, audit_events):
+    """#701: a wiped node re-derives its disks from its image; the layout the
+    approval flow itself holds the lab lock, so it clears the key there — the
+    node route it delegates to cannot take that lock again."""
+    lab_file = env.labs_dir / LAB
+    document = json.loads(lab_file.read_text())
+    document["nodes"]["1"]["extras"] = {"disks": {
+        "version": 1, "mode": "single",
+        "attached": [{"id": "a" * 32, "bus": "virtio", "slot": 0, "boot": True}],
+    }}
+    lab_file.write_text(json.dumps(document))
+
+    async with _client(app, CI) as token:
+        approval = await _draft(token, (1, 2))
+    await _approve(app, approval)
+
+    async with _client(app, CI) as token:
+        applied = await token.post(APPLY, json={"approval_id": approval["id"]})
+
+    assert applied.status_code == 200, applied.text
+    wiped = json.loads(lab_file.read_text())
+    assert "disks" not in wiped["nodes"]["1"]["extras"]
+    # The revision bumped: the layout clear is one lab-file write.
+    assert wiped["meta"]["revision"] == 8

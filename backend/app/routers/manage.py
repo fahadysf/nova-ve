@@ -275,6 +275,9 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
     stopped: list[int] = []
     wiped: list[int] = []
     failed: list[dict[str, Any]] = []
+    # #701: a wiped QEMU node re-derives its disks from its image, so a
+    # recorded layout leaves with the work directory.
+    layouts_cleared: list[int] = []
     try:
         with lab_lock(lab_file.relative_to(labs_dir).as_posix(), labs_dir, create_parent=False):
             data = LabService.read_lab_json_static(
@@ -305,11 +308,23 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
                     if wipe:
                         runtime.wipe_node(data, node_id)
                         wiped.append(node_id)
+                        extras = node.get("extras")
+                        if (
+                            str(node.get("type") or "") == "qemu"
+                            and isinstance(extras, dict)
+                            and extras.get("disks") is not None
+                        ):
+                            del extras["disks"]
+                            layouts_cleared.append(node_id)
                     else:
                         runtime.stop_node(data, node_id)
                         stopped.append(node_id)
                 except NodeRuntimeError as exc:
                     failed.append({"node_id": node_id, "error": str(exc)})
+            if layouts_cleared:
+                LabService.write_lab_json_static(
+                    lab_file.relative_to(labs_dir).as_posix(), data
+                )
     except LabLockTimeout:
         return _fail("Lab is busy; retry in a moment.", code=503)
     except FileNotFoundError:

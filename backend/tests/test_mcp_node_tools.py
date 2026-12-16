@@ -7,6 +7,7 @@ of the route holds for them.
 
 import hashlib
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +46,13 @@ pytestmark = pytest.mark.asyncio
 NEW_TOOLS = {"update_node", "update_interface", "remove_node"}
 #: #701 Lane 1: the read-only node disk inventory tool.
 DISK_TOOLS = {"list_node_disks"}
+#: #701 Lane 2: the mutating node disk operations, proxied to the REST routes.
+DISK_WRITE_TOOLS = {
+    "migrate_node_disks", "move_node_disk", "swap_node_disks", "attach_node_disk",
+    "detach_node_disk", "add_node_disk", "grow_node_disk", "delete_node_disk",
+}
+#: The disk operations that discard data, so the destructive hint is set.
+DISK_DESTRUCTIVE_TOOLS = {"detach_node_disk", "delete_node_disk"}
 #: Every tool the registry offered before these three, for any scope.
 EXISTING_TOOLS = {
     "whoami", "host_capacity", "list_labs", "get_lab", "plan_auto_layout", "list_lab_annotations", "list_templates",
@@ -161,9 +169,10 @@ def as_token(monkeypatch):
 
 
 def test_the_new_tools_need_labs_write_and_the_rest_of_the_registry_is_unchanged():
-    assert set(mcp_tools.TOOLS) == EXISTING_TOOLS | NEW_TOOLS | DISK_TOOLS
+    assert set(mcp_tools.TOOLS) == EXISTING_TOOLS | NEW_TOOLS | DISK_TOOLS | DISK_WRITE_TOOLS
     for scope in ("labs:read", "nodes:run", "console:config"):
         assert NEW_TOOLS.isdisjoint(tool["name"] for tool in mcp_tools.list_tools(principal(scope)))
+        assert DISK_WRITE_TOOLS.isdisjoint(tool["name"] for tool in mcp_tools.list_tools(principal(scope)))
         if scope == "labs:read":
             assert DISK_TOOLS <= {tool["name"] for tool in mcp_tools.list_tools(principal(scope))}
         else:
@@ -173,6 +182,17 @@ def test_the_new_tools_need_labs_write_and_the_rest_of_the_registry_is_unchanged
     for name in NEW_TOOLS:
         assert mcp_tools.TOOLS[name].scope == "labs:write" and mcp_tools.TOOLS[name].readonly is False
         assert listed[name]["annotations"]["readOnlyHint"] is False
+    for name in DISK_WRITE_TOOLS:
+        tool = mcp_tools.TOOLS[name]
+        assert (tool.scope, tool.readonly) == ("labs:write", False), name
+        assert listed[name]["annotations"]["readOnlyHint"] is False
+        assert listed[name]["annotations"]["destructiveHint"] is (name in DISK_DESTRUCTIVE_TOOLS)
+        # Retrying migrate/move/swap/attach/grow lands on the same layout;
+        # detach, add and delete do not.
+        idempotent = name not in ("detach_node_disk", "add_node_disk", "delete_node_disk")
+        assert tool.idempotent is idempotent, name
+    assert listed["delete_node_disk"]["annotations"]["destructiveHint"] is True
+    assert listed["migrate_node_disks"]["annotations"]["destructiveHint"] is False
     readable = {tool["name"]: tool for tool in mcp_tools.list_tools(principal("labs:read"))}
     for name in DISK_TOOLS:
         tool = mcp_tools.TOOLS[name]
@@ -591,3 +611,80 @@ async def test_list_node_disks_reads_a_managed_node_and_its_errors(client, lab_r
     path.write_text(json.dumps(fixture))
     result, body = await call("list_node_disks", {"lab": LAB, "node_id": 1}, "labs:read")
     assert result["isError"] and body["code"] == 400 and "boot" in body["message"]
+
+
+# --- node disk operations (#701 Lane 2) -----------------------------------------------------------
+
+
+async def test_migrate_node_disks_proxies_the_route_and_reports_the_revision(client, lab_root):
+    write_lab(lab_root)
+    work = lab_root.parent / "tmp_dir" / LAB_ID / "1"
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"OVERLAY")
+
+    result, body = await call(
+        "migrate_node_disks", {"lab": LAB, "node_id": 1}, "labs:write",
+    )
+
+    assert "isError" not in result, body
+    assert body["node_id"] == 1 and body["layout"] == "managed" and body["host"] == "local"
+    assert body["revision"] == saved(lab_root)["meta"]["revision"]
+    disk_id = body["attached"][0]["id"]
+    assert (work / f"{disk_id}.qcow2").read_bytes() == b"OVERLAY"
+    assert os.readlink(work / "virtioa.qcow2") == f"{disk_id}.qcow2"
+
+
+async def test_migrate_node_disks_needs_labs_write(client, lab_root):
+    write_lab(lab_root)
+
+    result, body = await call("migrate_node_disks", {"lab": LAB, "node_id": 1}, "labs:read")
+
+    assert result["isError"] and body["code"] == 403
+
+
+async def test_delete_node_disk_proxies_the_confirm_query(client, lab_root, monkeypatch):
+    from tests.test_node_disks_api import _migrated_multi
+
+    entries = await _migrated_multi(client, lab_root, monkeypatch)
+    work = lab_root.parent / "tmp_dir" / LAB_ID / "1"
+    hdb = entries["hdb.qcow2"]
+
+    result, body = await call(
+        "delete_node_disk", {"lab": LAB, "node_id": 1, "disk_id": hdb["id"], "force": True},
+        "labs:write",
+    )
+
+    assert "isError" not in result, body
+    assert not (work / f"{hdb['id']}.qcow2").exists()
+    assert not (work / "hdb.qcow2").exists()
+
+
+async def test_a_disk_operation_refusal_maps_to_the_tools_error_envelope(client, lab_root, monkeypatch):
+    from app.services.node_runtime_service import NodeRuntimeService
+
+    write_lab(lab_root)
+    running = {"kind": "qemu", "pid": 4242, "state": "running"}
+    monkeypatch.setattr(NodeRuntimeService, "_runtime_record", lambda self, *a, **k: running)
+
+    result, body = await call("migrate_node_disks", {"lab": LAB, "node_id": 1}, "labs:write")
+
+    assert result["isError"]
+    assert body["code"] == 409 and body["reason"] == "node_running"
+
+
+async def test_move_node_disk_carries_the_body_fields(client, lab_root, monkeypatch):
+    from tests.test_node_disks_api import _migrated_multi, _layout_of
+
+    entries = await _migrated_multi(client, lab_root, monkeypatch)
+    hdb = entries["hdb.qcow2"]
+
+    result, body = await call(
+        "move_node_disk",
+        {"lab": LAB, "node_id": 1, "disk_id": hdb["id"], "bus": "sata", "slot": 2},
+        "labs:write",
+    )
+
+    assert "isError" not in result, body
+    stored = {e["id"]: e for e in _layout_of(lab_root)["attached"]}
+    assert (stored[hdb["id"]]["bus"], stored[hdb["id"]]["slot"]) == ("sata", 2)
+    assert body["revision"] == saved(lab_root)["meta"]["revision"]

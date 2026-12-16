@@ -691,6 +691,23 @@ export interface NodeDisksResponse {
   note?: string;
 }
 
+/**
+ * Response envelope of a mutating node-disk operation (#701 Lane 2):
+ * the GET inventory plus the lab revision the next If-Match write uses.
+ */
+export interface NodeDiskOperationResponse {
+  code: number;
+  status: 'success' | 'fail';
+  message: string;
+  /** Lab revision after the operation (for the next If-Match write). */
+  revision: number;
+  data: NodeDisksResponse;
+  /** The journal of a crashed operation this request recovered and completed. */
+  pending_disks_op?: { op: string; completed: boolean };
+  /** Machine-readable refusal cause on failures. */
+  reason?: string;
+}
+
 // --- v2 schema (US-058) ---------------------------------------------------
 
 export type PortSide = 'top' | 'right' | 'bottom' | 'left';

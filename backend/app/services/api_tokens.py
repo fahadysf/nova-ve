@@ -1007,6 +1007,20 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         (_NODE, f"{_LAB}/networks/{{network_id}}", f"{_LAB}/links/{{link_id}}", _FOLDER, "/api/labs/_/{lab_path:path}"),
         SCOPE_LABS_WRITE,
     ),
+    **_routes(
+        "POST",
+        (
+            f"{_NODE}/disks/migrate",
+            f"{_NODE}/disks/move",
+            f"{_NODE}/disks/swap",
+            f"{_NODE}/disks/attach",
+            f"{_NODE}/disks/{{disk_id}}/detach",
+            f"{_NODE}/disks",
+            f"{_NODE}/disks/{{disk_id}}/grow",
+        ),
+        SCOPE_LABS_WRITE,
+    ),
+    **_routes("DELETE", (f"{_NODE}/disks/{{disk_id}}",), SCOPE_LABS_WRITE),
     # ---- nodes:run: operate what is already authored ----------------------
     # The legacy lifecycle routes are GETs with side effects; the POST
     # aliases and the scoped bulk operations (#438) are their replacements.
