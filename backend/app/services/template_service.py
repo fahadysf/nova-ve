@@ -820,7 +820,7 @@ def _qemu_extras_schema() -> list[dict[str, Any]]:
                 {"value": "virtide", "label": "VirtIO IDE alias (virtidea)"},
             ],
             "default": "virtio",
-            "description": "Bus of the boot disk, and of the blank install disk when the image has only ISOs. An image with several disks boots hda.qcow2, else its first slot-a disk by name, on this bus; the others take their bus from their file name.",
+            "description": "Bus of the boot disk, and of the blank install disk when the image has only ISOs. An image with several disks boots hda.qcow2, else its first slot-a disk by name, on this bus; the others take their bus from their file name. A disk never silently changes bus: if another disk of the image already holds this bus's boot slot, the node refuses to start until the Disk bus is changed or one of the image files is removed or renamed.",
             "stoppedOnly": True,
             "runtime": True,
         },

@@ -16,6 +16,7 @@ from app.services.node_runtime_service import (
     NodeRuntimeError,
     NodeRuntimeService,
     _dir_tree_bytes,
+    _without_boot_option,
     discover_qemu_media,
     has_valid_qemu_media,
     iter_qemu_media_candidates,
@@ -292,7 +293,7 @@ def test_hd_slot_above_3_and_pc_ide_pool_full_raise(tmp_path: Path) -> None:
         _touch_qcow2(img_dir2 / f"hd{letter}.qcow2")
     (img_dir2 / "install.iso").write_bytes(b"\x00" * 16)
     disks2, isos2 = discover_qemu_media(tmp_path / "images", "pcfull")
-    with pytest.raises(NodeRuntimeError, match="IDE"):
+    with pytest.raises(NodeRuntimeError) as exc_info:
         svc._build_qemu_storage_args(
             machine="pc",
             qemu_version="11.1.3",
@@ -300,6 +301,11 @@ def test_hd_slot_above_3_and_pc_ide_pool_full_raise(tmp_path: Path) -> None:
             isos=isos2,
             effective_boot_order="cd",
         )
+    # #700: the refusal names the ISO to drop and the files holding the four IDE slots.
+    message = str(exc_info.value)
+    assert "no free slot for ISO install.iso" in message
+    assert "occupied by hda.qcow2, hdb.qcow2, hdc.qcow2, hdd.qcow2" in message
+    assert "remove one of these files or change Disk bus" in message
 
 
 def test_bootindex_respects_dc_vs_cd_effective_order(tmp_path: Path) -> None:
@@ -590,6 +596,57 @@ def test_effective_boot_order_precedence_and_last_wins() -> None:
     assert NodeRuntimeService._effective_boot_order({}, has_iso=False) == "c"
 
 
+def test_without_boot_option_removes_only_the_boot_order() -> None:
+    # #700: a multi-disk command orders boot with bootindex, so only the order leaves.
+    assert _without_boot_option("-boot order=cd") == ""
+    assert _without_boot_option("-no-reboot -boot order=dc") == "-no-reboot"
+    # The legacy bare spelling is an order too.
+    assert _without_boot_option("-boot d -no-reboot") == "-no-reboot"
+    # Other -boot keys survive, in both the -boot and -boot= spellings.
+    assert (
+        _without_boot_option("-boot order=dc,menu=on,reboot-timeout=3000 -no-reboot")
+        == "-boot menu=on,reboot-timeout=3000 -no-reboot"
+    )
+    assert _without_boot_option("-boot=order=dc,menu=on -no-reboot") == "-boot=menu=on -no-reboot"
+    assert _without_boot_option("-boot menu=on,strict=on") == "-boot menu=on,strict=on"
+    # Arguments without -boot pass through unchanged, quoting included.
+    assert _without_boot_option("-serial telnet:0.0.0.0:15000,server -boot order=dc") == (
+        "-serial telnet:0.0.0.0:15000,server"
+    )
+    assert _without_boot_option("") == ""
+    assert _without_boot_option("-m 1024") == "-m 1024"
+    # A -boot without a value is malformed; the flag drops instead of eating the next one.
+    assert _without_boot_option("-boot -no-reboot") == "-no-reboot"
+
+
+@pytest.mark.parametrize(
+    ("machine", "nic_count", "expected"),
+    [
+        ("pc", 0, "ahci,id=ahci0,bus=pci.0,addr=0x10"),
+        ("pc", 13, "ahci,id=ahci0,bus=pci.0,addr=0x10"),
+        ("pc", 14, "ahci,id=ahci0,bus=pci.0"),
+        ("pc", 16, "ahci,id=ahci0,bus=pci.0"),
+        ("q35", 0, "ahci,id=ahci0"),
+        ("q35", 16, "ahci,id=ahci0"),
+    ],
+)
+def test_qemu_ahci0_device_pins_pc_slot_16_only_while_the_nics_leave_it_free(
+    machine: str, nic_count: int, expected: str
+) -> None:
+    # #700: pc NIC devices auto-place from slot 0x03, so the fixed 0x10 pin holds up to
+    # 13 of them; q35 has no pci.0 bus at all.
+    assert NodeRuntimeService._qemu_ahci0_device(machine, nic_count) == expected
+
+
+def test_qemu_nic_device_count_counts_the_emitted_nic_devices() -> None:
+    node = {"ethernet": 3}
+    assert NodeRuntimeService._qemu_nic_device_count(node, None) == 3
+    # A management NIC inside the range replaces the regular device at its index.
+    assert NodeRuntimeService._qemu_nic_device_count(node, 1) == 3
+    # One declared beyond the ethernets adds a device.
+    assert NodeRuntimeService._qemu_nic_device_count(node, 3) == 4
+
+
 def test_ensure_qemu_overlays_empty_media_raises(tmp_path: Path) -> None:
     svc = _service(tmp_path)
     work_dir = tmp_path / "tmp" / "empty"
@@ -758,8 +815,91 @@ def test_a_single_disk_node_keeps_its_drive_and_boot_order_argv(
     assert tokens[tokens.index("-boot") + 1] == "order=cd"
 
 
-def test_multi_disk_storage_follows_the_nics_and_bootindex_replaces_the_boot_option(
+@pytest.mark.parametrize(
+    ("disk_bus", "controller_token"),
+    [
+        ("scsi", "virtio-scsi-pci,id=vscsi0"),
+        ("lsi", "lsi,id=lsi0"),
+        ("megasas", "megasas,id=megasas0"),
+        ("virtide", "virtio-blk-pci,drive=drive-virtide-0,id=virtidea"),
+        ("sata", "ahci,id=ahci0,bus=pci.0,addr=0x10"),
+    ],
+)
+def test_single_disk_controller_storage_follows_the_nics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disk_bus: str, controller_token: str
+) -> None:
+    # #700: a single-disk controller -device emitted before the NIC loop would take the
+    # PCI slots the NICs auto-place into on pc, renumbering a stopped node's interfaces
+    # when its Disk bus changes. Only ide/virtio (-drive if=) stay ahead of the NICs.
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "one"
+    _touch_qcow2(img_dir / "disk.qcow2")
+    node = {
+        "name": "R1", "image": "one", "console": "telnet", "ethernet": 3,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "pc",
+        "extras": {"disk_bus": disk_bus},
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    last_nic = max(index for index, token in enumerate(tokens) if token.startswith("e1000,netdev=net"))
+    assert tokens.index(controller_token) > last_nic
+    assert tokens.index("-drive") > last_nic
+
+
+def test_single_disk_sata_drops_the_pc_ahci_pin_from_the_14th_nic_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #700: pc NIC devices auto-place from slot 0x03, so the 14th holds the fixed 0x10
+    # slot of the first AHCI controller; the controller then auto-places after the NICs.
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "one"
+    _touch_qcow2(img_dir / "disk.qcow2")
+    node = {
+        "name": "R1", "image": "one", "console": "telnet", "ethernet": 14,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "pc",
+        "extras": {"disk_bus": "sata"},
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    assert "ahci,id=ahci0,bus=pci.0" in tokens
+    assert "ahci,id=ahci0,bus=pci.0,addr=0x10" not in tokens
+    assert not any("addr=0x10" in token for token in tokens)
+    assert tokens.count("-device") == 16  # 14 NICs + the AHCI controller + its ide-hd
+    assert "ide-hd,bus=ahci0.0,drive=drive-sata-disk0,id=drive-sata-disk0,bootindex=1" in tokens
+
+
+def test_single_disk_sata_on_q35_uses_an_unpinned_ahci(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # q35 has no pci.0 bus to pin, so the controller auto-places; the NICs sit on root
+    # ports and never share its address space.
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "one"
+    _touch_qcow2(img_dir / "disk.qcow2")
+    node = {
+        "name": "R1", "image": "one", "console": "telnet", "ethernet": 3,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "q35",
+        "extras": {"disk_bus": "sata"},
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    assert "ahci,id=ahci0" in tokens
+    assert not any("pci.0" in token for token in tokens)
+    assert "ide-hd,bus=ahci0.0,drive=drive-sata-disk0,id=drive-sata-disk0,bootindex=1" in tokens
+
+
+@pytest.mark.parametrize(
+    ("qemu_options", "expected_boot"),
+    [
+        ("-boot order=dc -no-reboot", ""),
+        ("-boot order=dc,menu=on,reboot-timeout=3000 -no-reboot", "-boot menu=on,reboot-timeout=3000"),
+    ],
+)
+def test_multi_disk_storage_follows_the_nics_and_bootindex_replaces_only_the_boot_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qemu_options: str, expected_boot: str
 ) -> None:
     svc = _service(tmp_path)
     img_dir = tmp_path / "images" / "qemu" / "pair"
@@ -769,7 +909,7 @@ def test_multi_disk_storage_follows_the_nics_and_bootindex_replaces_the_boot_opt
     node = {
         "name": "R1", "image": "pair", "console": "telnet", "ethernet": 3,
         "firstmac": "00:50:00:00:00:00", "machine_override": "pc",
-        "extras": {"qemu_options": "-boot order=dc -no-reboot"},
+        "extras": {"qemu_options": qemu_options},
     }
 
     tokens = _preview_tokens(svc, node, monkeypatch)
@@ -778,8 +918,59 @@ def test_multi_disk_storage_follows_the_nics_and_bootindex_replaces_the_boot_opt
     assert tokens.index("-drive") > last_nic
     assert "virtio-blk-pci,drive=drive-virtio-0,id=virtioa,bootindex=2" in tokens
     assert "ide-cd,bus=ide.1,unit=0,drive=drive-cd-0,id=cd-0,bootindex=1" in tokens
-    assert "-boot" not in tokens
+    # #700: the order= is what bootindex replaces; the other -boot keys survive.
+    joined = " ".join(tokens)
+    assert "order=" not in joined
+    if expected_boot:
+        assert expected_boot in joined
+    else:
+        assert "-boot" not in tokens
     assert "-no-reboot" in tokens
+
+
+def test_pc_multi_disk_sata_keeps_the_ahci0_pin_with_few_nics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #700: while no NIC device holds pc slot 0x10, the first AHCI controller stays pinned
+    # there and a guest keeps the address it was installed with.
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "sata-pair"
+    _touch_qcow2(img_dir / "sataa.qcow2")
+    _touch_qcow2(img_dir / "satab.qcow2")
+    node = {
+        "name": "SW1", "image": "sata-pair", "console": "telnet", "ethernet": 3,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "pc",
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    assert "ahci,id=ahci0,bus=pci.0,addr=0x10" in tokens
+    last_nic = max(index for index, token in enumerate(tokens) if token.startswith("e1000,netdev=net"))
+    assert tokens.index("ahci,id=ahci0,bus=pci.0,addr=0x10") > last_nic
+
+
+def test_pc_multi_disk_sata_with_16_nics_auto_places_the_ahci0_controller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #700 (Dell OS10 layout): with 16 e1000 NICs on pc, NIC 14 owns slot 0x10, so the
+    # pinned AHCI controller would make QEMU exit. The pin drops and the controller
+    # auto-places after the NICs, leaving every NIC address unchanged.
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "sata16"
+    _touch_qcow2(img_dir / "sataa.qcow2")
+    _touch_qcow2(img_dir / "satab.qcow2")
+    node = {
+        "name": "SW1", "image": "sata16", "console": "telnet", "ethernet": 16,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "pc",
+    }
+
+    tokens = _preview_tokens(svc, node, monkeypatch)
+
+    assert "ahci,id=ahci0,bus=pci.0" in tokens
+    assert not any("addr=0x10" in token for token in tokens)
+    assert sum(1 for token in tokens if token.startswith("e1000,netdev=net")) == 16
+    last_nic = max(index for index, token in enumerate(tokens) if token.startswith("e1000,netdev=net"))
+    assert tokens.index("ahci,id=ahci0,bus=pci.0") > last_nic
 
 
 @pytest.mark.parametrize(
@@ -819,6 +1010,62 @@ def test_an_overlay_is_not_moved_to_another_bus(tmp_path: Path, monkeypatch: pyt
     assert (work / "virtioa.qcow2").read_bytes() == b"CONFIG"
 
 
+def test_the_boot_disk_bus_clash_refuses_a_new_node_before_any_file_is_touched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #700: hda.qcow2 + virtioa.qcow2 with disk_bus virtio — the plan itself refuses, so
+    # preview, start and overlay creation fail identically, new node or not.
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "clash"
+    _touch_qcow2(img_dir / "hda.qcow2")
+    _touch_qcow2(img_dir / "virtioa.qcow2")
+    disks, isos = discover_qemu_media(tmp_path / "images", "clash")
+    node = {"image": "clash", "extras": {"disk_bus": "virtio"}}
+
+    with pytest.raises(NodeRuntimeError, match="holds the slot") as plan_exc:
+        plan_qemu_disks(node, disks)
+    message = str(plan_exc.value)
+    assert "virtioa.qcow2" in message and "hda.qcow2" in message
+    assert "virtio bus" in message
+    assert "Change Disk bus or remove/rename one of the image files" in message
+
+    preview_node = {
+        "name": "R1", "image": "clash", "console": "telnet", "ethernet": 1,
+        "firstmac": "00:50:00:00:00:00", "machine_override": "pc",
+        "extras": {"disk_bus": "virtio"},
+    }
+    with pytest.raises(NodeRuntimeError, match="holds the slot"):
+        _preview_tokens(svc, preview_node, monkeypatch)
+
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    with pytest.raises(NodeRuntimeError, match="holds the slot"):
+        svc._ensure_qemu_overlays(work, node, disks, isos)
+    assert sorted(path.name for path in work.iterdir()) == []
+
+
+def test_the_adopt_backstop_still_refuses_when_the_backed_disk_changed_bus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The plan of hda + satab on disk_bus virtio has no clash; the single-disk overlay
+    # backed by satab would silently change bus, which _adopt_single_disk_overlay refuses.
+    svc = _service(tmp_path)
+    img_dir = tmp_path / "images" / "qemu" / "grew"
+    _touch_qcow2(img_dir / "hda.qcow2")
+    _touch_qcow2(img_dir / "satab.qcow2")
+    disks, isos = discover_qemu_media(tmp_path / "images", "grew")
+    monkeypatch.setattr(svc, "_qcow2_backing_file", lambda _p: str(img_dir / "satab.qcow2"))
+    work = tmp_path / "tmp" / "lab" / "1"
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"CONFIG")
+
+    with pytest.raises(NodeRuntimeError, match="holds the slot"):
+        svc._ensure_qemu_overlays(work, {"image": "grew", "extras": {"disk_bus": "virtio"}}, disks, isos)
+
+    assert sorted(path.name for path in work.iterdir()) == ["virtioa.qcow2"]
+    assert (work / "virtioa.qcow2").read_bytes() == b"CONFIG"
+
+
 def test_an_impossible_slot_layout_leaves_the_overlay_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -838,7 +1085,11 @@ def test_an_impossible_slot_layout_leaves_the_overlay_untouched(
     _stub_host_net_for_qemu_start(monkeypatch)
     monkeypatch.setattr(svc, "_resolve_qemu_binary", lambda architecture, version="": "qemu-system-x86_64")
 
-    with pytest.raises(NodeRuntimeError, match="no free slot"):
+    with pytest.raises(NodeRuntimeError, match="no free slot") as exc_info:
         svc._start_qemu_node(lab_data, node)
+    # #700: the message says which file to remove.
+    message = str(exc_info.value)
+    assert "no free slot for ISO install.iso" in message
+    assert "hda.qcow2" in message and "hdd.qcow2" in message
 
     assert sorted(path.name for path in work.iterdir()) == ["virtioa.qcow2"]

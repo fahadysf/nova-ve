@@ -171,6 +171,16 @@ _QEMU_DISK_BUS_TO_SPEC: dict[str, tuple[str, str]] = {
     "megasas": ("megasas", "megasasa.qcow2"),
     "virtide": ("virtide", "virtidea.qcow2"),
 }
+# Issue #700: buses whose single-disk storage attaches through an explicit controller
+# ``-device`` rather than a ``-drive if=`` option. That storage follows the NICs, like
+# multi-disk storage, so the NICs keep the PCI addresses QEMU auto-places for them.
+_QEMU_CONTROLLER_DISK_BUSES: frozenset[str] = frozenset({"sata", "scsi", "lsi", "virtide", "megasas"})
+# Issue #700: on ``pc`` the NIC devices auto-place from PCI slot 0x03 upward, so the fixed
+# 0x10 address of the first AHCI controller stays free while the command emits at most
+# 13 NIC devices; from the 14th on, a NIC holds the slot and the controller auto-places
+# after the NICs instead of refusing to start.
+_QEMU_PC_FIRST_NIC_SLOT = 0x03
+_QEMU_PC_AHCI0_SLOT = 0x10
 
 
 @dataclass(frozen=True)
@@ -252,6 +262,8 @@ def plan_qemu_disks(node: dict[str, Any], disks: list[QemuDiskSpec]) -> list[tup
     One disk, or none behind an ISO, shares the ``virtioa.qcow2`` overlay and takes its bus
     from ``disk_bus``. With several disks every overlay carries its disk's file name, the
     boot disk still takes ``disk_bus``, and the others take their bus from their file name.
+    A disk never silently changes bus: when another disk already holds the ``disk_bus`` slot
+    the boot disk would move to, the plan refuses (#700), before any overlay is touched.
     """
     bus = _qemu_boot_bus(node)
     if len(disks) < 2:
@@ -269,11 +281,17 @@ def plan_qemu_disks(node: dict[str, Any], disks: list[QemuDiskSpec]) -> list[tup
         ]
     boot = _qemu_boot_disk(disks)
     spec_bus = _QEMU_DISK_BUS_TO_SPEC[bus][0]
-    taken = any(d != boot and (d.bus, d.slot_index) == (spec_bus, boot.slot_index) for d in disks)
-    return [
-        (replace(spec, bus=spec_bus) if spec == boot and not taken else spec, spec.filename)
-        for spec in disks
-    ]
+    clash = next(
+        (d for d in disks if d != boot and (d.bus, d.slot_index) == (spec_bus, boot.slot_index)),
+        None,
+    )
+    if clash is not None:
+        raise NodeRuntimeError(
+            f"QEMU image disk {clash.filename} holds the slot {clash.slot_letter} of the {bus} bus "
+            f"the boot disk {boot.filename} would take. Change Disk bus or remove/rename one of "
+            f"the image files."
+        )
+    return [(replace(spec, bus=spec_bus) if spec == boot else spec, spec.filename) for spec in disks]
 
 
 def _qemu_boot_bus(node: dict[str, Any]) -> str:
@@ -337,21 +355,53 @@ def _extract_boot_order_from_qemu_options(qemu_options: str) -> str:
     return last_order
 
 
+def _boot_argument_without_order(boot_argument: str) -> str | None:
+    """A ``-boot`` argument without its boot-order keys; ``None`` when nothing remains.
+
+    QEMU reads ``order=`` and ``once=`` parts, and a part without ``=`` (the legacy
+    ``-boot dc`` spelling), as the boot order. The other parts — ``menu=``, ``splash=``,
+    ``splash-time=``, ``reboot-timeout=``, ``strict=`` — are independent keys that stay.
+    """
+    kept = [
+        part
+        for part in boot_argument.split(",")
+        if part and "=" in part and not part.startswith(("order=", "once="))
+    ]
+    return ",".join(kept) if kept else None
+
+
 def _without_boot_option(qemu_options: str) -> str:
-    """``qemu_options`` without its ``-boot`` flag, for a command that orders boot with bootindex."""
+    """``qemu_options`` without the boot-order keys of ``-boot``, for a command that orders boot with bootindex.
+
+    Only the order leaves, so the other ``-boot`` keys survive — a ``-boot order=dc,menu=on``
+    becomes ``-boot menu=on`` — and a ``-boot`` that held nothing but an order is dropped,
+    in both the ``-boot order=dc`` and ``-boot=order=dc`` spellings.
+    """
     try:
         tokens = shlex.split(qemu_options)
     except ValueError:
         return qemu_options
     kept: list[str] = []
-    skip_value = False
-    for token in tokens:
-        if skip_value:
-            skip_value = False
-        elif token == "-boot":
-            skip_value = True
-        elif not token.startswith("-boot="):
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "-boot":
+            if index + 1 < len(tokens) and not tokens[index + 1].startswith("-"):
+                value = _boot_argument_without_order(tokens[index + 1])
+                if value is not None:
+                    kept += ["-boot", value]
+                index += 2
+            else:
+                # A -boot without a value is malformed; drop it instead of eating the next flag.
+                index += 1
+        elif token.startswith("-boot="):
+            value = _boot_argument_without_order(token.split("=", 1)[1])
+            if value is not None:
+                kept.append(f"-boot={value}")
+            index += 1
+        else:
             kept.append(token)
+            index += 1
     return " ".join(shlex.quote(token) for token in kept)
 
 def _node_extras(node: dict[str, Any]) -> dict[str, Any]:
@@ -3418,16 +3468,52 @@ class NodeRuntimeService:
         parsed_major = _parse_qemu_major_version(resolved_binary, qemu_version=qemu_version)
         return ",scsi=off" if (parsed_major is not None and parsed_major < 5) else ""
 
-    def _single_disk_storage_args(self, spec: QemuDiskSpec, overlay_path: Path, virtide_scsi_off: str) -> list[str]:
+    @staticmethod
+    def _qemu_nic_device_count(node: dict[str, Any], mgmt_index: int | None) -> int:
+        """How many NIC ``-device`` arguments the QEMU command emits.
+
+        Each declared ethernet emits exactly one — a management NIC inside the range
+        replaces the regular device at its index — and a management NIC declared beyond
+        the ethernets adds one more.
+        """
+        ethernet_count = int(node.get("ethernet", 0) or 0)
+        return ethernet_count + (1 if mgmt_index is not None and mgmt_index >= ethernet_count else 0)
+
+    @staticmethod
+    def _qemu_ahci0_device(machine: str, nic_count: int) -> str:
+        """The ``-device`` argument of the first AHCI controller (#700).
+
+        On ``pc`` the controller is pinned to ``pci.0`` slot 0x10 — the address a guest was
+        installed with — while the command's NIC devices, auto-placed from slot 0x03 upward,
+        leave it free. From the 14th NIC device on a NIC holds the slot, so the controller
+        auto-places after the NICs instead of refusing to start. ``q35`` has no ``pci.0``
+        bus and never pins.
+        """
+        if machine != "pc":
+            return "ahci,id=ahci0"
+        pinned = nic_count <= _QEMU_PC_AHCI0_SLOT - _QEMU_PC_FIRST_NIC_SLOT
+        return f"ahci,id=ahci0,bus=pci.0{',addr=0x10' if pinned else ''}"
+
+    def _single_disk_storage_args(
+        self,
+        spec: QemuDiskSpec,
+        overlay_path: Path,
+        virtide_scsi_off: str,
+        *,
+        machine: str,
+        nic_count: int,
+    ) -> list[str]:
         """Storage argv of a node with one disk.
 
-        VirtIO and IDE disks use ``-drive if=``, SATA an AHCI controller at a fixed PCI address,
-        which leaves a guest its disks at the PCI addresses it was installed with.
+        VirtIO and IDE disks use ``-drive if=``, SATA an AHCI controller that keeps its
+        fixed ``pc`` PCI address while the NICs leave it free (#700), and the other buses
+        their own controller — which leaves a guest its disks at the PCI addresses it was
+        installed with.
         """
         overlay = str(overlay_path)
         if spec.bus == "sata":
             return [
-                "-device", "ahci,id=ahci0,bus=pci.0,addr=0x10",
+                "-device", self._qemu_ahci0_device(machine, nic_count),
                 "-drive", f"file={overlay},if=none,id=drive-sata-disk0,format=qcow2,cache=writeback",
                 "-device", "ide-hd,bus=ahci0.0,drive=drive-sata-disk0,id=drive-sata-disk0,bootindex=1",
             ]
@@ -3448,6 +3534,7 @@ class NodeRuntimeService:
         isos: list[Path],
         effective_boot_order: str,
         qemu_binary: str = "",
+        nic_count: int = 0,
     ) -> list[str]:
         args: list[str] = []
         first_disk_bi, first_iso_bi = self._bootindex_targets(
@@ -3542,6 +3629,7 @@ class NodeRuntimeService:
                 ]
         else:
             piix3_free: set[int] = {0, 1, 2, 3}
+            piix3_disk_files: dict[int, str] = {}
             for spec, path in disk_overlays:
                 bi = first_disk_bi if spec == first_disk else None
                 if spec.bus == "hd":
@@ -3554,6 +3642,7 @@ class NodeRuntimeService:
                             f"QEMU pc IDE slot {spec.slot_index} for {spec.filename} is already occupied."
                         )
                     piix3_free.remove(spec.slot_index)
+                    piix3_disk_files[spec.slot_index] = spec.filename
                     if bi is not None:
                         drive_id = f"drive-hd-{spec.slot_index}"
                         args += [
@@ -3574,7 +3663,9 @@ class NodeRuntimeService:
                     if ctrl_id not in emitted_controllers:
                         emitted_controllers.add(ctrl_id)
                         if ctrl == 0:
-                            args += ["-device", "ahci,id=ahci0,bus=pci.0,addr=0x10"]
+                            # #700: pinned at 0x10 only while no NIC device holds it; see
+                            # _qemu_ahci0_device.
+                            args += ["-device", self._qemu_ahci0_device(machine, nic_count)]
                         else:
                             args += ["-device", f"ahci,id={ctrl_id}"]
                     drive_id = f"drive-sata-{spec.slot_index}"
@@ -3594,8 +3685,11 @@ class NodeRuntimeService:
             for iso_idx, iso_path in enumerate(isos):
                 chosen_slot = next((s for s in iso_priority if s in piix3_free), None)
                 if chosen_slot is None:
+                    # #700: name the files to remove instead of just the count.
+                    occupied = ", ".join(piix3_disk_files[slot] for slot in sorted(piix3_disk_files))
                     raise NodeRuntimeError(
-                        f"QEMU pc IDE bus has no free slot for ISO {iso_path.name} (4 IDE slots occupied)."
+                        f"QEMU pc IDE bus has no free slot for ISO {iso_path.name} (4 IDE slots "
+                        f"occupied by {occupied}); remove one of these files or change Disk bus."
                     )
                 piix3_free.remove(chosen_slot)
                 drive_id = f"drive-cd-{iso_idx}"
@@ -3732,6 +3826,19 @@ class NodeRuntimeService:
 
         single_disk = len(resolved_disks) < 2
         effective_boot_order = "" if single_disk else self._effective_boot_order(extras, bool(resolved_isos))
+        nic_count = self._qemu_nic_device_count(
+            node, int(mgmt["index"]) if mgmt is not None else None
+        )
+        virtide_scsi_off = self._virtide_scsi_off(qemu_binary, qemu_version)
+        # Issue #700: single-disk storage that QEMU places through an explicit controller
+        # ``-device`` (SATA, SCSI, LSI, virtide, MegaRAID) follows the NICs, like multi-disk
+        # storage — emitted ahead of the NIC loop it would take the PCI slots the NICs
+        # auto-place into on ``pc`` and renumber a stopped node's interfaces when its Disk
+        # bus changes. VirtIO and IDE are ``-drive if=`` options, whose devices QEMU itself
+        # creates after every ``-device``, so they stay ahead of the NICs.
+        single_disk_storage_follows_nics = (
+            single_disk and resolved_disks[0][0].bus in _QEMU_CONTROLLER_DISK_BUSES
+        )
 
         cmd: list[str] = [
             qemu_binary,
@@ -3742,9 +3849,10 @@ class NodeRuntimeService:
             "-name", str(node.get("name", f"node-{node_id}")),
             "-uuid", str(node.get("uuid") or extras.get("uuid") or f"{lab_id}-{node_id}"),
         ]
-        if single_disk:
+        if single_disk and not single_disk_storage_follows_nics:
             cmd += self._single_disk_storage_args(
-                resolved_disks[0][0], resolved_disks[0][1], self._virtide_scsi_off(qemu_binary, qemu_version)
+                resolved_disks[0][0], resolved_disks[0][1], virtide_scsi_off,
+                machine=machine, nic_count=nic_count,
             )
         if accel == "kvm":
             cpu_model = (
@@ -3837,6 +3945,14 @@ class NodeRuntimeService:
         if mgmt is not None and mgmt["index"] >= ethernet_count:
             cmd += self._qemu_mgmt_nic_args(mgmt, nic_model, machine, max_nics)
 
+        if single_disk_storage_follows_nics:
+            # Issue #700: controller-bus single-disk storage, same placement rule as the
+            # multi-disk path below.
+            cmd += self._single_disk_storage_args(
+                resolved_disks[0][0], resolved_disks[0][1], virtide_scsi_off,
+                machine=machine, nic_count=nic_count,
+            )
+
         if single_disk:
             if resolved_isos:
                 cmd += ["-cdrom", str(resolved_isos[0])]
@@ -3853,6 +3969,7 @@ class NodeRuntimeService:
                 isos=resolved_isos,
                 effective_boot_order=effective_boot_order,
                 qemu_binary=qemu_binary,
+                nic_count=nic_count,
             )
 
         return cmd
@@ -3937,6 +4054,7 @@ class NodeRuntimeService:
                 isos=isos,
                 effective_boot_order=self._effective_boot_order(extras, bool(isos)),
                 qemu_binary=qemu_binary,
+                nic_count=self._qemu_nic_device_count(node, self._mgmt_nic_index(node)),
             )
         disk_overlays = self._ensure_qemu_overlays(work_dir, node, disks, isos)
         overlay_path = disk_overlays[0][1]
