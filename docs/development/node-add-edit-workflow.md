@@ -242,7 +242,7 @@ This keeps the behavior predictable and avoids stacking all new nodes at the exa
 
 ### 7. Advanced Template-Specific Fields
 
-Now implemented (see the status banner): the runtime honors per-node `qemu_nic`, `qemu_version`, `architecture` (`qemu_arch` was renamed during implementation), `nested_virt`, `boot_order`, arbitrary `qemu_options`, and `firstmac` — all exposed through the catalog's `extras_schema` with `stoppedOnly` / `runtime` flags. HDD sizing/management remains future work.
+Now implemented (see the status banner): the runtime honors per-node `qemu_nic`, `qemu_version`, `architecture` (`qemu_arch` was renamed during implementation), `nested_virt`, `boot_order`, arbitrary `qemu_options`, and `firstmac` — all exposed through the catalog's `extras_schema` with `stoppedOnly` / `runtime` flags. Node disks are managed by identity through the node editor's Disks section (#701): slot, bus, boot role, attach/detach, add blank, grow and delete on stopped nodes, with the layout kept in `extras.disks`. See [Node disks](../user-guides/node-disks.md).
 
 ## Issue Slices
 

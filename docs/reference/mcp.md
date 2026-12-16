@@ -75,6 +75,7 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | `validate_lab_build`, `build_lab` | Validate and create a complete lab through the same operation as `POST /api/labs/build`. |
 | `set_lab_layout`, `rename_node`, `add_node`, `connect`, `disconnect` | Edit positions, rename a node, place a template node or change wiring. |
 | `update_node`, `update_interface` | Change a node's settings, planned MAC address or port anchor. Need `labs:write`. The registered `remove_node` tool requires a signed-in session, so token calls are refused. See [Change node settings](#change-node-settings). |
+| `list_node_disks`, `migrate_node_disks`, `move_node_disk`, `swap_node_disks`, `detach_node_disk`, `attach_node_disk`, `add_node_disk`, `grow_node_disk`, `delete_node_disk` | Inspect and manage a stopped QEMU node's disks by identity. Writes need `labs:write`; `delete_node_disk` is destructive. See [Node disks](../user-guides/node-disks.md). |
 | `move_lab`, `clone_lab`, `set_lab_instructions` | Move or copy an authorized lab or update exercise instructions. |
 | `request_lab_deletion`, `get_lab_deletion_approval`, `delete_lab` | Request, check and apply a human-approved lab deletion. |
 | `start_nodes`, `stop_nodes`, `wait_for_node` | Operate and observe the selected lab. |
