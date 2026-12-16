@@ -1754,7 +1754,7 @@
               type="button"
               data-testid="external-console-toggle"
               aria-pressed={$externalConsoleStore === 'on'}
-              title="Launch consoles in desktop apps via telnet://, vnc://, rdp:// or ssh:// links (http/https open in a new tab using the configured host when enabled). The OS needs a client registered for the scheme; the first click shows the browser's allow prompt."
+              title="Use the desktop client registered for Telnet, SSH, VNC or RDP. Web consoles always open in a new tab."
               class={`inline-flex items-center justify-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] uppercase tracking-[0.18em] transition ${
                 $externalConsoleStore === 'on'
                   ? 'border-blue-500/60 bg-blue-500/20 text-[color:var(--fg-on-accent-soft)]'

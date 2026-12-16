@@ -30,7 +30,7 @@
     {label} console credentials
   </legend>
   <p class="text-xs text-slate-400">
-    Stored encrypted and never shown again. An HTML5 console signs in with them.
+    The HTML5 console uses this password to sign in. Saved passwords are encrypted and hidden.
   </p>
 
   <div class="mt-3 grid gap-3 md:grid-cols-2">

@@ -32,11 +32,13 @@ describe('NodeConsoleLogin', () => {
     apiRequestMock.mockResolvedValue(
       flagsResponse({ username: true, password: true, enable_secret: false })
     );
-    render(NodeConsoleLogin, { props: { labId: 'folder/demo.json', nodeId: 3 } });
+    const { container } = render(NodeConsoleLogin, { props: { labId: 'folder/demo.json', nodeId: 3 } });
 
-    expect(screen.getByTestId('node-console-login').textContent?.replace(/\s+/g, ' ')).toContain(
-      "The assistant signs in to this node's console with it, and an HTML5 telnet console opens signed in. Values are stored encrypted and never shown again."
-    );
+    expect(container.textContent).not.toMatch(/#561|Write-only:|-->/);
+    expect(screen.queryByRole('group', {
+      name: 'Console sign-in',
+      description: /encrypted.*hidden/i
+    })).not.toBeNull();
     await waitFor(() => {
       expect(screen.getByTestId('node-console-login-saved-username')).toBeTruthy();
     });
