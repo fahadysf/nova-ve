@@ -2257,9 +2257,27 @@ class NetworkService:
                 network = networks.get(str(network_id))
                 if not isinstance(network, dict):
                     raise NetworkServiceError(404, "Network does not exist.")
-                if network.get("implicit") is True:
-                    raise NetworkServiceError(404, "Network does not exist.")
-                count = _refcount(data, int(network_id))
+                implicit = network.get("implicit") is True
+                stale_links: set[int] = set()
+                if implicit:
+                    # A manually edited lab can retain link halves to nodes that are gone.
+                    count = 0
+                    nodes = data.get("nodes") or {}
+                    for index, link in enumerate(data.get("links") or []):
+                        a, b = link.get("from") or {}, link.get("to") or {}
+                        for endpoint, peer in ((a, b), (b, a)):
+                            if "network_id" not in endpoint or int(endpoint["network_id"]) != network_id:
+                                continue
+                            if (
+                                "node_id" in peer
+                                and "network_id" not in peer
+                                and str(peer["node_id"]) not in nodes
+                            ):
+                                stale_links.add(index)
+                            else:
+                                count += 1
+                else:
+                    count = _refcount(data, network_id)
                 if count > 0:
                     raise NetworkServiceError(
                         409,
@@ -2283,6 +2301,10 @@ class NetworkService:
                 keep_ids_retired(data)
                 networks.pop(str(network_id), None)
                 data["networks"] = networks
+                if stale_links:
+                    data["links"] = [
+                        link for index, link in enumerate(data["links"]) if index not in stale_links
+                    ]
                 data.pop("topology", None)
                 LabService.write_lab_json_static(normalized, data)
                 _recompute_mac_registry(normalized, data)
@@ -2290,11 +2312,11 @@ class NetworkService:
                 # a bridge that has already been removed (e.g. by the orphan
                 # sweeper from US-206) is logged but not propagated as a 5xx —
                 # the network record is gone either way.
+                lab_id = str(data.get("id") or normalized)
                 runtime = network.get("runtime") or {}
                 bridge = runtime.get("bridge_name")
                 if not bridge:
                     # Pre-Wave-6 record — recompute the name to clean up.
-                    lab_id = str(data.get("id") or normalized)
                     try:
                         bridge = host_net.bridge_name(lab_id, int(network_id))
                     except Exception:  # noqa: BLE001 — defensive
@@ -2328,6 +2350,11 @@ class NetworkService:
                             "delete_network: cross-host bridge %s left to cluster cleanup",
                             bridge,
                         )
+                    elif (
+                        implicit
+                        and host_net.bridge_fingerprint_check(bridge, lab_id, network_id) == "mismatch"
+                    ):
+                        logger.info("delete_network: bridge %s belongs to another network", bridge)
                     else:
                         if is_nat_cloud:
                             self._cleanup_nat_cloud_runtime(
