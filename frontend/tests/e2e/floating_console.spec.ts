@@ -79,6 +79,31 @@ async function clickNodeConsole(page: Page, nodeId: number, mode: 'primary' | 's
   await page.getByTestId(`node-menu-console-${mode === 'second' ? 'secondary' : 'primary'}`).click();
 }
 
+for (const [mode, scheme] of [['primary', 'http'], ['second', 'https']] as const) {
+  test(`${scheme} console opens without sending the lab referrer`, async ({ page, context }) => {
+    await setUpConsoleLab(page, false, undefined, (nodes) => {
+      Object.assign(nodes['1'], { console: 'http', second_console: 'https' });
+    });
+    const host = 'console.test';
+    const port = 30003;
+    const url = `${scheme}://${host}:${port}/`;
+    await page.route('**/nodes/1/external-console*', (route) => route.fulfill({
+      json: { code: 200, status: 'success', data: { host, port, scheme, mode } }
+    }));
+    await context.route(url, (route) => route.fulfill({ contentType: 'text/html', body: 'Console' }));
+
+    const [request, tab] = await Promise.all([
+      context.waitForEvent('request', (req) => req.url() === url && req.isNavigationRequest()),
+      page.waitForEvent('popup'),
+      clickNodeConsole(page, 1, mode)
+    ]);
+    await tab.waitForURL(url);
+    expect(await request.headerValue('referer')).toBeNull();
+    expect(await tab.evaluate(() => document.referrer)).toBe('');
+    expect(await tab.evaluate(() => window.opener === null)).toBe(true);
+  });
+}
+
 async function openNodeConsole(page: Page, nodeId: number, name: string) {
   await clickNodeConsole(page, nodeId);
   const window = page.getByRole('dialog', { name: `Console window for ${name}` });
