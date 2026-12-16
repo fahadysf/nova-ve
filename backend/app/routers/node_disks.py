@@ -234,7 +234,7 @@ async def _mutate_disks(
         scoped_path, "node_updated", {"node_id": node_id, "revision": revision}
     )
     await audit_service.record(
-        f"node.disks.{op}",
+        f"node.disk_{op}",
         actor=current_user.username,
         **{
             **audit_context,
