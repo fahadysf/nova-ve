@@ -96,6 +96,11 @@ from app.services.lab_service import (
     lab_membership_lock,
     locked_lab_async,
 )
+from app.services.link_service import (
+    _recompute_mac_registry,
+    collect_implicit_orphans,
+    remove_implicit_bridges,
+)
 from app.services.network_service import NetworkServiceError, network_service
 from app.services.node_catalog_service import NodeCatalogService
 from app.services.cloud_inventory_service import SharedCloudReferenceError
@@ -2566,8 +2571,9 @@ async def delete_node(
             "message": str(e),
         }
 
+    node_key = str(node_id)
     nodes = data.get("nodes", {})
-    if str(node_id) not in nodes:
+    if node_key not in nodes:
         return {
             "code": 404,
             "status": "fail",
@@ -2582,6 +2588,7 @@ async def delete_node(
     audit_context = audit_service.node_context(data, node_id, scoped_path)
 
     lab_id = str(data.get("id", ""))
+    cancelled = False
     try:
         await cluster_service.require_state(db)
         # No start may reserve this node between its cleanup and its removal:
@@ -2603,8 +2610,8 @@ async def delete_node(
                 if (stale := _stale_if_match(if_match, data)) is not None:
                     return stale
                 # Deleted meanwhile, or the id now belongs to a node created since.
-                current = data.get("nodes", {}).get(str(node_id))
-                if not isinstance(current, dict) or _node_identity(current) != _node_identity(nodes[str(node_id)]):
+                current = data.get("nodes", {}).get(node_key)
+                if not isinstance(current, dict) or _node_identity(current) != _node_identity(nodes[node_key]):
                     return {
                         "code": 404,
                         "status": "fail",
@@ -2612,33 +2619,30 @@ async def delete_node(
                     }
                 # #599: record the ids in use, the deleted one included, before it is freed.
                 keep_ids_retired(data)
-                data["nodes"].pop(str(node_id))
-                data["topology"] = [
-                    link
-                    for link in data.get("topology", [])
-                    if link.get("source") != f"node{node_id}" and link.get("destination") != f"node{node_id}"
-                ]
-                # Issue #174 follow-up: write_lab_json_static no longer regenerates
-                # links[] from topology[] for v2 labs (it preserves links[] as
-                # authoritative). Drop links[] entries referencing the deleted node
-                # explicitly so the topology[] filter above doesn't leave stale links.
-                data["links"] = [
-                    link
-                    for link in data.get("links", []) or []
-                    if not (
-                        isinstance(link, dict)
-                        and (
-                            (isinstance(link.get("from"), dict) and link["from"].get("node_id") == node_id)
-                            or (isinstance(link.get("to"), dict) and link["to"].get("node_id") == node_id)
-                        )
-                    )
-                ]
+                data["nodes"].pop(node_key)
+                removed_links, kept_links = [], []
+                for link in data.get("links") or []:
+                    if any(str((link.get(end) or {}).get("node_id")) == node_key for end in ("from", "to")):
+                        removed_links.append(link)
+                    else:
+                        kept_links.append(link)
+                data["links"] = kept_links
+                removed_networks, _ = collect_implicit_orphans(data, removed_links)
+                data.pop("topology", None)
                 lab.save()
+                _recompute_mac_registry(lab.path, data)
+                if removed_networks:
+                    _, cancelled = await run_mutation(
+                        remove_implicit_bridges, str(data.get("id") or lab.path), removed_networks
+                    )
     except ClusterError as exc:
         return exc.envelope()
 
-    await asyncio.to_thread(_forget_console_credentials, lab_id, [nodes[str(node_id)]])
-    await ws_hub.publish(lab.path, "node_deleted", {"node_id": node_id, "revision": lab.revision})
+    await asyncio.to_thread(_forget_console_credentials, lab_id, [nodes[node_key]])
+    await notify_after_mutation(
+        ws_hub.publish(lab.path, "node_deleted", {"node_id": node_id, "revision": lab.revision}),
+        cancelled,
+    )
     await audit_service.record("node.delete", actor=current_user.username, **audit_context)
     return {
         "code": 200,
@@ -4472,7 +4476,6 @@ async def patch_node_interface(
         data.pop("topology", None)
         lab.save()
 
-        from app.services.link_service import _recompute_mac_registry
         _recompute_mac_registry(normalized, data)
 
         derived_network_id = _interface_network_id(data, node_id, interface_index)
