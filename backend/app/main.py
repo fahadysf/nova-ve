@@ -34,6 +34,7 @@ from app.routers import (
     manage,
     mcp_endpoint,
     networks,
+    node_disks,
     recordings,
     snippet_library,
     snippets,
@@ -149,6 +150,8 @@ app.include_router(lab_startup_config.router)
 # #564: /tasks suffix routes must precede the labs catch-all.
 app.include_router(lab_tasks.router)
 app.include_router(lab_faults.router)
+# #701: the /nodes/{node_id}/disks suffix route must precede the labs catch-all.
+app.include_router(node_disks.router)
 app.include_router(labs.router)
 app.include_router(listing.router)
 # #429: the snippet definition library (/api/library/snippets) precedes the

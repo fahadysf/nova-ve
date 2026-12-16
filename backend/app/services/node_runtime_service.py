@@ -75,6 +75,7 @@ from app.schemas.node import (
     MGMT_MODES,
     is_mgmt_access_enabled,
     resolve_mgmt_host_cidr,
+    validate_disks,
     validate_mgmt_dhcp_target,
     validate_port_forwards,
 )
@@ -303,6 +304,302 @@ def _qemu_boot_bus(node: dict[str, Any]) -> str:
 def _qemu_boot_disk(disks: list[QemuDiskSpec]) -> QemuDiskSpec:
     """``hda.qcow2``, else the first slot-``a`` disk by file name, else the first disk by file name."""
     return min(disks, key=lambda spec: (spec.filename != "hda.qcow2", spec.slot_index != 0, spec.filename))
+
+
+# -- managed disk layout (#701) --------------------------------------------
+#
+# A node with ``extras.disks`` (validated by ``app.schemas.node.validate_disks``)
+# manages its disks by identity: every disk is an object with a stable id and a
+# slot/bus/boot assignment taken from that data, never from file names. A node
+# without the key is legacy and keeps today's behavior bit-for-bit.
+
+#: A managed disk's data file: ``<disk-id>.qcow2``. The pattern never matches a
+#: presentation name (``virtioa.qcow2`` & co.), so the two can never clash.
+_QEMU_DISK_ID_FILE_RE = re.compile(r"^[0-9a-f]{32}\.qcow2$")
+
+
+def disk_slot_letter(slot: int) -> str:
+    """The slot letter of a validated slot index (0 = ``a`` … 25 = ``z``)."""
+    return chr(ord("a") + int(slot))
+
+
+def disk_link_name(bus: str, slot: int) -> str:
+    """The canonical presentation name of a disk: ``<bus><slot-letter>.qcow2``."""
+    return f"{bus}{disk_slot_letter(slot)}.qcow2"
+
+
+def disk_layout_from_extras(node: dict[str, Any]) -> dict[str, Any] | None:
+    """The validated managed disk layout of *node*, or ``None`` for a legacy node.
+
+    A malformed ``extras.disks`` raises :class:`NodeRuntimeError`: the runtime
+    never falls back to file-name derivation for a node that declared a layout.
+    """
+    extras = _node_extras(node)
+    raw = extras.get("disks")
+    if raw is None:
+        return None
+    try:
+        return validate_disks(raw)
+    except ValueError as exc:
+        node_name = node.get("name") or node.get("id") or "node"
+        raise NodeRuntimeError(f"Invalid extras.disks on node {node_name}: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class ManagedDisk:
+    """One attached disk of a managed layout, resolved onto a work directory.
+
+    The disk's data lives in ``file_path`` (``<work_dir>/<disk-id>.qcow2``);
+    ``link_path`` is its presentation name, the exact path QEMU's argv uses so
+    a migrated node keeps the command line it has today.
+    """
+
+    disk_id: str
+    spec: QemuDiskSpec
+    file_path: Path
+    link_path: Path
+    boot: bool
+    backing: str | None
+    size_mib: int | None
+
+
+def _qemu_disk_name_sort_key(spec: QemuDiskSpec) -> tuple[int, int, str]:
+    """The emission-order key of a planned disk: bus and slot parsed from its name.
+
+    Mirrors :func:`discover_qemu_media`'s sort over the presentation names, so a
+    managed layout built from a legacy plan emits its drives in the same order
+    the node's command line has today even when a boot disk's effective bus
+    differs from the bus in its name.
+    """
+    match = _QEMU_DISK_PATTERN.match(spec.filename)
+    bus = match.group(1).lower() if match else spec.bus
+    slot = (ord(match.group(2).lower()) - ord("a")) if match else spec.slot_index
+    return (_QEMU_BUS_RANK[bus], slot, spec.filename)
+
+
+def plan_disks_from_layout(
+    layout: dict[str, Any], work_dir: Path, images_dir: Path
+) -> list[ManagedDisk]:
+    """The planned attached disks of a validated managed layout on *work_dir*.
+
+    ``QemuDiskSpec.bus``/``slot_index`` come from the layout data (never from
+    the file name), ``filename`` is the presentation (link) name the argv uses,
+    and ``base_path`` the resolved backing file, or the disk's own file for a
+    blank disk. The single ``boot: true`` disk is the bootindex holder; the
+    entries are sorted the way :func:`discover_qemu_media` orders image disks.
+    """
+    try:
+        normalized = validate_disks(layout)
+    except ValueError as exc:
+        raise NodeRuntimeError(f"Invalid disk layout: {exc}") from exc
+    planned: list[ManagedDisk] = []
+    for entry in normalized["attached"]:
+        disk_id = entry["id"]
+        name = entry.get("name") or disk_link_name(entry["bus"], entry["slot"])
+        backing = entry.get("backing")
+        file_path = work_dir / f"{disk_id}.qcow2"
+        spec = QemuDiskSpec(
+            bus=entry["bus"],
+            slot_letter=disk_slot_letter(entry["slot"]),
+            slot_index=entry["slot"],
+            base_path=(images_dir / backing) if backing is not None else file_path,
+            filename=name,
+        )
+        planned.append(
+            ManagedDisk(
+                disk_id=disk_id,
+                spec=spec,
+                file_path=file_path,
+                link_path=work_dir / name,
+                boot=bool(entry["boot"]),
+                backing=backing,
+                size_mib=entry.get("size_mib"),
+            )
+        )
+    planned.sort(key=lambda disk: _qemu_disk_name_sort_key(disk.spec))
+    return planned
+
+
+def _qemu_first_disk(plan: list[tuple[QemuDiskSpec, Any]]) -> QemuDiskSpec | None:
+    """The disk ``_build_qemu_storage_args`` gives the bootindex to today."""
+    return (
+        min(
+            (spec for spec, _ in plan),
+            key=lambda spec: (spec.slot_index, _QEMU_BUS_RANK[spec.bus], spec.filename),
+        )
+        if plan
+        else None
+    )
+
+
+def qemu_boot_disk_overlay(
+    node: dict[str, Any], work_dir: Path, images_dir: Path
+) -> Path | None:
+    """The disk a node boots from, as its QEMU argv names it (#701).
+
+    A managed node yields the ``boot: true`` disk's presentation path; a legacy
+    node the disk today's argv builder gives the bootindex to (``virtioa.qcow2``
+    for a single-disk node). ``None`` when a managed layout has no attached disk.
+    """
+    layout = disk_layout_from_extras(node)
+    if layout is not None:
+        planned = plan_disks_from_layout(layout, work_dir, images_dir)
+        boot = next((disk for disk in planned if disk.boot), None)
+        return boot.link_path if boot is not None else None
+    image_name = str(node.get("image", "")).strip()
+    disks, _ = discover_qemu_media(images_dir, image_name)
+    plan = plan_qemu_disks(node, disks)
+    first = _qemu_first_disk(plan)
+    if first is None:
+        return None
+    overlay_name = next(name for spec, name in plan if spec == first)
+    return work_dir / overlay_name
+
+
+def _disk_backing_relative(spec: QemuDiskSpec, images_dir: Path) -> str | None:
+    """A spec's base file as an images-root-relative path, when it is under the root."""
+    try:
+        return str(spec.base_path.resolve().relative_to(images_dir.resolve()))
+    except (OSError, ValueError):
+        return None
+
+
+def _managed_disk_view(disk: ManagedDisk, *, report_exists: bool) -> dict[str, Any]:
+    view: dict[str, Any] = {
+        "id": disk.disk_id,
+        "bus": disk.spec.bus,
+        "slot": disk.spec.slot_index,
+        "slot_name": f"{disk.spec.bus}{disk.spec.slot_letter}",
+        "boot": disk.boot,
+        "backing": disk.backing,
+        "size_mib": disk.size_mib,
+    }
+    if report_exists:
+        view["exists"] = disk.file_path.is_file()
+    return view
+
+
+def node_disk_inventory(
+    node: dict[str, Any], work_dir: Path, images_dir: Path
+) -> dict[str, Any]:
+    """The local read-only disk inventory of a node (#701).
+
+    A managed node lists its layout — attached disks with existence, detached
+    disks, and the work directory's unreferenced disk files as orphans. A
+    legacy node derives its view from the image media and today's planner,
+    without creating anything. Never writes.
+    """
+    layout = disk_layout_from_extras(node)
+    if layout is not None:
+        planned = plan_disks_from_layout(layout, work_dir, images_dir)
+        referenced = {disk.link_path.name for disk in planned}
+        referenced.update(f"{disk.disk_id}.qcow2" for disk in planned)
+        referenced.update(f"{entry['id']}.qcow2" for entry in layout["detached"])
+        orphans = _work_dir_disk_orphans(work_dir, referenced)
+        return {
+            "layout": "managed",
+            "mode": layout["mode"],
+            "attached": [_managed_disk_view(disk, report_exists=True) for disk in planned],
+            "detached": [
+                {
+                    "id": entry["id"],
+                    "backing": entry.get("backing"),
+                    "size_mib": entry.get("size_mib"),
+                    "exists": (work_dir / f"{entry['id']}.qcow2").is_file(),
+                }
+                for entry in layout["detached"]
+            ],
+            "orphans": orphans,
+        }
+
+    image_name = str(node.get("image", "")).strip()
+    disks, _ = discover_qemu_media(images_dir, image_name)
+    plan = plan_qemu_disks(node, disks)
+    first = _qemu_first_disk(plan)
+    attached = [
+        {
+            "id": None,
+            "bus": spec.bus,
+            "slot": spec.slot_index,
+            "slot_name": f"{spec.bus}{spec.slot_letter}",
+            "boot": spec == first,
+            "backing": _disk_backing_relative(spec, images_dir),
+            "size_mib": None,
+            "exists": (work_dir / overlay_name).is_file(),
+        }
+        for spec, overlay_name in plan
+    ]
+    return {
+        "layout": "legacy",
+        "mode": "single" if len(plan) < 2 else "multi",
+        "attached": attached,
+        "detached": [],
+        "orphans": _work_dir_disk_orphans(work_dir, {name for _, name in plan}),
+    }
+
+
+def _work_dir_disk_orphans(work_dir: Path, referenced: set[str]) -> list[str]:
+    """Work-directory disk files (or links) no plan references, sorted by name."""
+    if not work_dir.is_dir():
+        return []
+    orphans: list[str] = []
+    try:
+        entries = list(work_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.name in referenced:
+            continue
+        if _QEMU_DISK_PATTERN.fullmatch(entry.name) or _QEMU_DISK_ID_FILE_RE.fullmatch(entry.name):
+            orphans.append(entry.name)
+    return sorted(orphans)
+
+
+def remote_disk_inventory(node: dict[str, Any]) -> dict[str, Any]:
+    """The layout-only disk inventory of a node placed on another compute host.
+
+    The controller cannot see that host's work directory, so nothing local is
+    probed: no file existence, no orphans — only the recorded layout data. A
+    legacy remote node has no recorded layout, so its view is empty with a note.
+    """
+    layout = disk_layout_from_extras(node)
+    if layout is None:
+        return {
+            "layout": "legacy",
+            "mode": None,
+            "attached": [],
+            "detached": [],
+            "orphans": [],
+            "note": (
+                "This node runs on another compute host and keeps legacy "
+                "file-named disks there; its disk layout is not recorded."
+            ),
+        }
+    return {
+        "layout": "managed",
+        "mode": layout["mode"],
+        "attached": [
+            {
+                "id": entry["id"],
+                "bus": entry["bus"],
+                "slot": entry["slot"],
+                "slot_name": f"{entry['bus']}{disk_slot_letter(entry['slot'])}",
+                "boot": entry["boot"],
+                "backing": entry.get("backing"),
+                "size_mib": entry.get("size_mib"),
+            }
+            for entry in layout["attached"]
+        ],
+        "detached": [
+            {
+                "id": entry["id"],
+                "backing": entry.get("backing"),
+                "size_mib": entry.get("size_mib"),
+            }
+            for entry in layout["detached"]
+        ],
+        "orphans": [],
+    }
 
 
 def _qemu_drive_path(path: Path) -> str:
@@ -3535,13 +3832,16 @@ class NodeRuntimeService:
         effective_boot_order: str,
         qemu_binary: str = "",
         nic_count: int = 0,
+        boot_spec: QemuDiskSpec | None = None,
     ) -> list[str]:
         args: list[str] = []
         first_disk_bi, first_iso_bi = self._bootindex_targets(
             effective_boot_order, bool(disk_overlays), bool(isos)
         )
         virtide_scsi_off = self._virtide_scsi_off(qemu_binary, qemu_version)
-        first_disk = (
+        # #701: a managed layout names its bootindex holder explicitly (its
+        # ``boot: true`` disk); without one, today's ordering rule decides.
+        first_disk = boot_spec if boot_spec is not None else (
             min(
                 (spec for spec, _ in disk_overlays),
                 key=lambda spec: (spec.slot_index, _QEMU_BUS_RANK[spec.bus], spec.filename),
@@ -3797,12 +4097,19 @@ class NodeRuntimeService:
         qemu_version: str = "",
         disk_overlays: list[tuple[QemuDiskSpec, Path]] | None = None,
         isos: list[Path] | None = None,
+        boot_spec: QemuDiskSpec | None = None,
+        disks_from_layout: bool = False,
     ) -> list[str]:
         """Assemble the base QEMU argv (before user extra-args merge).
 
         Variable parts (binary, paths, ports, tap mapping) are supplied by
         the caller; everything derivable from the node dict is computed here.
         The caller must apply _merge_qemu_args on the returned list.
+
+        #701: ``disks_from_layout`` marks ``disk_overlays`` as resolved from a
+        managed ``extras.disks`` layout — then an empty disk set is the
+        layout's decision (no fallback drive), and ``boot_spec`` is the
+        layout's bootindex holder. Legacy callers pass neither.
         """
         node_id = int(node["id"])
         machine, max_nics, _ = self._resolve_qemu_machine(node)
@@ -3818,11 +4125,11 @@ class NodeRuntimeService:
         else:
             resolved_isos = list(isos)
 
-        if not disk_overlays:
+        if not disk_overlays and not disks_from_layout:
             ((fallback_spec, _),) = plan_qemu_disks(node, [])
             resolved_disks = [(fallback_spec, Path(overlay_path))]
         else:
-            resolved_disks = list(disk_overlays)
+            resolved_disks = list(disk_overlays or [])
 
         single_disk = len(resolved_disks) < 2
         effective_boot_order = "" if single_disk else self._effective_boot_order(extras, bool(resolved_isos))
@@ -3837,7 +4144,9 @@ class NodeRuntimeService:
         # bus changes. VirtIO and IDE are ``-drive if=`` options, whose devices QEMU itself
         # creates after every ``-device``, so they stay ahead of the NICs.
         single_disk_storage_follows_nics = (
-            single_disk and resolved_disks[0][0].bus in _QEMU_CONTROLLER_DISK_BUSES
+            single_disk
+            and bool(resolved_disks)
+            and resolved_disks[0][0].bus in _QEMU_CONTROLLER_DISK_BUSES
         )
 
         cmd: list[str] = [
@@ -3849,7 +4158,7 @@ class NodeRuntimeService:
             "-name", str(node.get("name", f"node-{node_id}")),
             "-uuid", str(node.get("uuid") or extras.get("uuid") or f"{lab_id}-{node_id}"),
         ]
-        if single_disk and not single_disk_storage_follows_nics:
+        if single_disk and resolved_disks and not single_disk_storage_follows_nics:
             cmd += self._single_disk_storage_args(
                 resolved_disks[0][0], resolved_disks[0][1], virtide_scsi_off,
                 machine=machine, nic_count=nic_count,
@@ -3970,6 +4279,7 @@ class NodeRuntimeService:
                 effective_boot_order=effective_boot_order,
                 qemu_binary=qemu_binary,
                 nic_count=nic_count,
+                boot_spec=boot_spec,
             )
 
         return cmd
@@ -4045,7 +4355,27 @@ class NodeRuntimeService:
         work_dir.mkdir(parents=True, exist_ok=True)
         image_name = str(node.get("image", "")).strip()
         disks, isos = discover_qemu_media(self.settings.IMAGES_DIR, image_name)
-        if len(disks) > 1:
+        # #701: validate a managed layout before anything is touched; its plan
+        # supplies the disks (image media only the ISOs) and the bootindex
+        # holder. A malformed layout is a typed error, never a name fallback.
+        managed_layout = disk_layout_from_extras(node)
+        managed_boot_spec: QemuDiskSpec | None = None
+        if managed_layout is not None:
+            managed_plan = plan_disks_from_layout(managed_layout, work_dir, self.settings.IMAGES_DIR)
+            managed_boot_spec = next((disk.spec for disk in managed_plan if disk.boot), None)
+            if len(managed_plan) > 1:
+                # Raises on an impossible slot layout while the node's disks are still untouched.
+                self._build_qemu_storage_args(
+                    machine=self._resolve_qemu_machine(node)[0],
+                    qemu_version=qemu_version,
+                    disk_overlays=[(disk.spec, disk.link_path) for disk in managed_plan],
+                    isos=isos,
+                    effective_boot_order=self._effective_boot_order(extras, bool(isos)),
+                    qemu_binary=qemu_binary,
+                    nic_count=self._qemu_nic_device_count(node, self._mgmt_nic_index(node)),
+                    boot_spec=managed_boot_spec,
+                )
+        elif len(disks) > 1:
             # Raises on an impossible slot layout while the node's overlays are still untouched.
             self._build_qemu_storage_args(
                 machine=self._resolve_qemu_machine(node)[0],
@@ -4057,7 +4387,7 @@ class NodeRuntimeService:
                 nic_count=self._qemu_nic_device_count(node, self._mgmt_nic_index(node)),
             )
         disk_overlays = self._ensure_qemu_overlays(work_dir, node, disks, isos)
-        overlay_path = disk_overlays[0][1]
+        overlay_path = disk_overlays[0][1] if disk_overlays else None
         iso_path = isos[0] if isos else None
         stdout_log = work_dir / "stdout.log"
         stderr_log = work_dir / "stderr.log"
@@ -4177,7 +4507,7 @@ class NodeRuntimeService:
             lab_id=lab_id,
             qemu_binary=qemu_binary,
             console_port=console_port,
-            overlay_path=str(overlay_path),
+            overlay_path=str(overlay_path) if overlay_path else "",
             qmp_path=str(qmp_socket_path),
             tap_names=tap_names,
             attachment_by_index=attachment_by_index,
@@ -4188,6 +4518,8 @@ class NodeRuntimeService:
             qemu_version=qemu_version,
             disk_overlays=disk_overlays,
             isos=isos,
+            boot_spec=managed_boot_spec,
+            disks_from_layout=managed_layout is not None,
         )
         # Compute the NIC indices whose guest carrier starts OFF for the
         # post-spawn QMP set_link calls. Issue #174: every non-uplink iface
@@ -4301,7 +4633,7 @@ class NodeRuntimeService:
             "second_console_port": second_console_port,
             "pid": process.pid,
             "pid_create_time": process_info.create_time(),
-            "overlay_path": str(overlay_path),
+            "overlay_path": str(overlay_path) if overlay_path else None,
             "overlay_paths": [str(path) for _, path in disk_overlays],
             "cdrom_path": str(iso_path) if iso_path else None,
             "work_dir": str(work_dir),
@@ -4405,14 +4737,27 @@ class NodeRuntimeService:
 
         image_name = str(node.get("image", "")).strip()
         disks, preview_isos = discover_qemu_media(self.settings.IMAGES_DIR, image_name)
-        preview_disk_overlays: list[tuple[QemuDiskSpec, Path]] = (
-            [
-                (spec, Path(f"<work-dir>/{overlay_name}"))
-                for spec, overlay_name in plan_qemu_disks(node, disks)
-            ]
-            if disks or preview_isos
-            else []
-        )
+        preview_boot_spec: QemuDiskSpec | None = None
+        disks_from_layout = False
+        preview_disk_overlays: list[tuple[QemuDiskSpec, Path]]
+        # #701: a managed layout plans its disks from the data — placeholder
+        # paths in the same ``<work-dir>/<name>`` shape, so the preview equals
+        # the argv the node would start with.
+        managed_layout = disk_layout_from_extras(node)
+        if managed_layout is not None:
+            managed_preview = plan_disks_from_layout(managed_layout, Path("<work-dir>"), self.settings.IMAGES_DIR)
+            preview_disk_overlays = [(disk.spec, disk.link_path) for disk in managed_preview]
+            preview_boot_spec = next((disk.spec for disk in managed_preview if disk.boot), None)
+            disks_from_layout = True
+        else:
+            preview_disk_overlays = (
+                [
+                    (spec, Path(f"<work-dir>/{overlay_name}"))
+                    for spec, overlay_name in plan_qemu_disks(node, disks)
+                ]
+                if disks or preview_isos
+                else []
+            )
         cmd = self._build_qemu_base_cmd(
             node=node,
             extras=extras,
@@ -4430,6 +4775,8 @@ class NodeRuntimeService:
             qemu_version=qemu_version,
             disk_overlays=preview_disk_overlays,
             isos=preview_isos,
+            boot_spec=preview_boot_spec,
+            disks_from_layout=disks_from_layout,
         )
 
         extra_args = _extra_str(extras, "qemu_options")
@@ -4472,6 +4819,25 @@ class NodeRuntimeService:
                 is not None
             ),
         }
+
+    def node_disks(self, lab_data: dict[str, Any], node_id: int) -> dict[str, Any]:
+        """The read-only disk inventory of one node (#701).
+
+        A node placed on another compute host answers from its recorded layout
+        only (``host: "remote"``): the controller never probes that host's
+        work directory from here. Locally, a managed node lists its layout plus
+        file existence and orphans, a legacy node today's derived plan — and
+        nothing is ever created.
+        """
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        node = self._node_data(lab_data, node_id)
+        if str(node.get("type") or "") != "qemu":
+            raise NodeRuntimeError("Disks are managed for QEMU nodes only.")
+        if entry is not None:
+            return {**remote_disk_inventory(node), "host": "remote"}
+        inventory = node_disk_inventory(node, self._work_dir(lab_id, node_id), self.settings.IMAGES_DIR)
+        return {**inventory, "host": "local"}
 
     @staticmethod
     def _interface_uplink(interfaces: list[Any], interface_index: int) -> bool:
@@ -9182,6 +9548,10 @@ class NodeRuntimeService:
         disks: list[QemuDiskSpec],
         isos: list[Path],
     ) -> list[tuple[QemuDiskSpec, Path]]:
+        # #701: a managed layout is authoritative; image media only supplies the ISOs.
+        layout = disk_layout_from_extras(node)
+        if layout is not None:
+            return self._ensure_managed_disk_files(work_dir, node, layout)
         if not disks and not isos:
             raise NodeRuntimeError(f"QEMU base image not found for node image: {node.get('image')}")
         plan = plan_qemu_disks(node, disks)
@@ -9200,6 +9570,67 @@ class NodeRuntimeService:
                 self._create_qemu_overlay(overlay_path, spec.base_path)
             overlays.append((spec, overlay_path))
         return overlays
+
+    def _ensure_managed_disk_files(
+        self, work_dir: Path, node: dict[str, Any], layout: dict[str, Any]
+    ) -> list[tuple[QemuDiskSpec, Path]]:
+        """Materialize a managed layout's disks; ``[(spec, argv path)]`` for the command build.
+
+        Each attached disk's data lives at ``<disk-id>.qcow2`` — created from its
+        resolved backing file, or blank when it has none — with a presentation
+        symlink at the name its slot's argv has always used. An ISO-only managed
+        node gets no implicit blank disk (called-out difference from legacy).
+        Nothing is touched before the whole layout validated.
+        """
+        plan = plan_disks_from_layout(layout, work_dir, self.settings.IMAGES_DIR)
+        for disk in plan:
+            if disk.file_path.is_symlink() or (disk.file_path.exists() and not disk.file_path.is_file()):
+                raise NodeRuntimeError(
+                    f"Refusing to start node {node.get('name') or node.get('id')}: its disk file "
+                    f"{disk.file_path.name} exists but is not a regular file."
+                )
+            if not disk.file_path.exists():
+                if disk.link_path.exists() and not disk.link_path.is_symlink():
+                    # The presentation name is still a plain file — an overlay that was
+                    # never moved to its disk-id name. Replacing it with a link would
+                    # discard the node's data, so refuse and leave everything as it is.
+                    raise NodeRuntimeError(
+                        f"Refusing to start node {node.get('name') or node.get('id')}: "
+                        f"{disk.link_path.name} is a plain file but the layout keeps the disk "
+                        f"at {disk.file_path.name}. Complete the disk migration or wipe the node."
+                    )
+                backing = (self.settings.IMAGES_DIR / disk.backing) if disk.backing else None
+                self._create_qemu_overlay(disk.file_path, backing)
+            self._ensure_disk_presentation_link(disk.link_path, disk.file_path)
+        return [(disk.spec, disk.link_path) for disk in plan]
+
+    @staticmethod
+    def _ensure_disk_presentation_link(link_path: Path, file_path: Path) -> None:
+        """Point ``link_path`` at ``file_path``'s name, atomically, whatever it is now.
+
+        The link target is relative (a sibling file), and the swap goes through a
+        temporary link plus :func:`os.replace`, so a crash leaves either the old
+        name or the new link, never a half-written one. A stale link, a wrong
+        target or a leftover plain file at the name (with the disk's data safe at
+        its id-named file) is replaced; a directory is refused.
+        """
+        target = file_path.name
+        if (
+            link_path.is_symlink()
+            and os.readlink(link_path) == target
+            and link_path.resolve() == file_path.resolve()
+        ):
+            return
+        temporary = link_path.with_name(f".{link_path.name}.link-tmp")
+        try:
+            temporary.unlink(missing_ok=True)
+            os.symlink(target, temporary)
+            os.replace(temporary, link_path)
+        except OSError as exc:
+            temporary.unlink(missing_ok=True)
+            raise NodeRuntimeError(
+                f"Could not present the node's disk {link_path.name} as {target}: {exc}"
+            ) from exc
 
     def _create_qemu_overlay(self, overlay_path: Path, backing: Path | None) -> None:
         """Create ``overlay_path``: a copy-on-write overlay of ``backing``, or a blank 10G disk."""

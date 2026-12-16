@@ -640,6 +640,57 @@ export interface ClusterStatusSummary {
 
 // --- end cluster (#436) ----------------------------------------------------
 
+// --- node disks (#701) -----------------------------------------------------
+
+/**
+ * One attached disk of a node, as returned by
+ * `GET /api/labs/{lab}/nodes/{nodeId}/disks`.
+ *
+ * `id` is null on legacy nodes, whose disks are derived from overlay file
+ * names instead of being managed by identity.
+ */
+export interface NodeDiskEntry {
+  /** Stable disk identity (`uuid4().hex`); null on legacy-derived disks. */
+  id: string | null;
+  bus: string;
+  /** Slot index 0..25 (letter index; 0 = `a`). */
+  slot: number;
+  /** Bus + slot letter, e.g. `virtioa`. */
+  slot_name: string;
+  /** Whether this disk holds the bootindex (the disk the node boots from). */
+  boot: boolean;
+  /** Images-root-relative backing path (e.g. `qemu/<image>/hda.qcow2`), or null for a blank disk. */
+  backing: string | null;
+  /** Size in MiB when recorded; null when unknown (legacy derivation). */
+  size_mib: number | null;
+  /** Whether the disk's data file exists in the node's work dir (local host only). */
+  exists?: boolean;
+}
+
+/** A detached disk: kept by identity, not attached to any slot. */
+export interface NodeDetachedDisk {
+  id: string;
+  backing: string | null;
+  size_mib: number | null;
+  exists?: boolean;
+}
+
+/** Response of `GET /api/labs/{lab}/nodes/{nodeId}/disks` (`data` field). */
+export interface NodeDisksResponse {
+  /** `managed` when the node carries `extras.disks`; `legacy` when derived from file names. */
+  layout: 'legacy' | 'managed';
+  /** Pinned single/multi boundary; null when unknown (a legacy node on a remote host). */
+  mode: 'single' | 'multi' | null;
+  attached: NodeDiskEntry[];
+  detached: NodeDetachedDisk[];
+  /** Work-dir disk files no plan references. */
+  orphans: string[];
+  /** `remote` when the node's disks live on another compute host (no local probing then). */
+  host: 'local' | 'remote';
+  /** Present when the inventory could only be partially derived. */
+  note?: string;
+}
+
 // --- v2 schema (US-058) ---------------------------------------------------
 
 export type PortSide = 'top' | 'right' | 'bottom' | 'left';

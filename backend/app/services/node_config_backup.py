@@ -67,7 +67,9 @@ __all__ = [
     "open_config_backup_archive",
 ]
 
-#: Per-node overlay filename as created by the QEMU launch path.
+#: Fallback overlay name for legacy single-disk nodes; a node's real boot disk
+#: (managed layout, or a multi-disk node's bootindex holder) is resolved by the
+#: planner (``_node_boot_disk``).
 _OVERLAY_NAME = "virtioa.qcow2"
 #: Directory under a node's work directory holding the backups.
 _BACKUP_DIR_NAME = "config-backups"
@@ -120,6 +122,20 @@ def _resolve_node_image(node: dict[str, Any]) -> Path | None:
     if not name:
         return None
     return next(iter_qemu_media_candidates(get_settings().IMAGES_DIR, name), None)
+
+
+def _node_boot_disk(node: dict[str, Any], work_dir: Path) -> Path | None:
+    """The disk the node boots from, as its QEMU argv names it (#701).
+
+    A node with a managed ``extras.disks`` layout yields its ``boot: true``
+    disk (the presentation path QEMU runs). A legacy node yields today's
+    planner choice: ``virtioa.qcow2`` for a single-disk node — unchanged —
+    and, for a multi-disk node, the overlay that actually holds the bootindex
+    instead of a ``virtioa.qcow2`` that never exists there.
+    """
+    from app.services.node_runtime_service import qemu_boot_disk_overlay  # local: avoid cycles
+
+    return qemu_boot_disk_overlay(node, work_dir, get_settings().IMAGES_DIR)
 
 
 # ---------------------------------------------------------------------------
@@ -830,8 +846,9 @@ class ConfigBackupEngine:
         qmp_target: Path | None = None
         transport: Any = None
         try:
+            boot_disk = _node_boot_disk(node, work_dir)
             if running:
-                overlay = work_dir / _OVERLAY_NAME
+                overlay = boot_disk or work_dir / _OVERLAY_NAME
                 if not overlay.is_file():
                     raise ConfigBackupError("no_disk", "The running node has no disk to back up.")
                 transport = self._qmp_transport_factory(str(work_dir / "qmp.sock"))
@@ -840,7 +857,7 @@ class ConfigBackupEngine:
                 )
                 disk, image_format, source_disk = qmp_target, "raw", overlay.name
             else:
-                overlay = work_dir / _OVERLAY_NAME
+                overlay = boot_disk or work_dir / _OVERLAY_NAME
                 image = _resolve_node_image(node)
                 if overlay.is_file():
                     disk, source_disk = overlay, overlay.name
