@@ -295,6 +295,25 @@ async def _wipe_under_lock(record: _Record, lab_path: str, principal: Any, db: A
             targets = {node_id: ops._Target(node_id, nodes[node_id], before[node_id]) for node_id in selected}
             await ops._run_targets("wipe_node", lab_path, selected, targets, runtime, lab_id, "stopped",
                                    principal.user, db)
+            # #701: wipe is a factory reset, so a wiped QEMU node's recorded
+            # disk layout leaves with its work directory; the route each
+            # target ran through cannot take this lock (we hold it).
+            cleared = False
+            for node_id in selected:
+                if targets[node_id].outcome == "failed":
+                    continue
+                node = nodes.get(node_id)
+                extras = node.get("extras") if isinstance(node, dict) else None
+                if (
+                    isinstance(node, dict)
+                    and str(node.get("type") or "") == "qemu"
+                    and isinstance(extras, dict)
+                    and extras.get("disks") is not None
+                ):
+                    del extras["disks"]
+                    cleared = True
+            if cleared:
+                lab.save()
             response, result = ops._aggregate("wipe", "selected", record.approval.lab,
                                               record.approval.revision, selected, targets)
     except LabLockTimeout:

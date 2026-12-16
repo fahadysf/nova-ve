@@ -9582,6 +9582,12 @@ class NodeRuntimeService:
         node gets no implicit blank disk (called-out difference from legacy).
         Nothing is touched before the whole layout validated.
         """
+        # #701 Lane 2: a mutating operation that crashed after its metadata
+        # write may have left destructive cleanup in the journal; converge it
+        # (files-only — the runtime never writes lab.json) before planning.
+        from app.services.node_disk_ops import recover_disks_journal
+
+        recover_disks_journal(work_dir)
         plan = plan_disks_from_layout(layout, work_dir, self.settings.IMAGES_DIR)
         for disk in plan:
             if disk.file_path.is_symlink() or (disk.file_path.exists() and not disk.file_path.is_file()):

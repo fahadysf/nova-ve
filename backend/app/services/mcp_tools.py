@@ -508,6 +508,61 @@ class WaitNode(NodeTarget):
     timeout_seconds: int = Field(15, ge=1, le=60)
 
 
+# #701 Lane 2: the mutating node-disk operations, one model per REST body.
+_DISK_ID_FIELD = Field(pattern=r"^[0-9a-f]{32}$")
+_DISK_BUS = Literal["virtio", "sata", "hd", "scsi", "lsi", "megasas", "virtide"]
+_DISK_SLOT = Field(ge=0, le=25)
+
+
+class MigrateNodeDisks(NodeTarget):
+    force: bool = Field(False, description="Allow switching the pinned single/multi layout.")
+
+
+class MoveNodeDisk(NodeTarget):
+    disk_id: str = _DISK_ID_FIELD
+    bus: _DISK_BUS
+    slot: int = _DISK_SLOT
+    boot: bool | None = Field(None, description="Make this disk the boot disk, or explicitly not.")
+    force: bool = False
+
+
+class SwapNodeDisks(NodeTarget):
+    disk_id_a: str = _DISK_ID_FIELD
+    disk_id_b: str = _DISK_ID_FIELD
+    force: bool = False
+
+
+class AttachNodeDisk(NodeTarget):
+    disk_id: str = _DISK_ID_FIELD
+    bus: _DISK_BUS
+    slot: int = _DISK_SLOT
+    boot: bool | None = None
+    force: bool = False
+
+
+class DetachNodeDisk(NodeTarget):
+    disk_id: str = _DISK_ID_FIELD
+    force: bool = Field(False, description="Allow switching the pinned single/multi layout.")
+
+
+class AddNodeDisk(NodeTarget):
+    bus: _DISK_BUS
+    slot: int = _DISK_SLOT
+    size_gib: int | None = Field(None, ge=1, le=4096)
+    boot: bool | None = None
+    force: bool = False
+
+
+class GrowNodeDisk(NodeTarget):
+    disk_id: str = _DISK_ID_FIELD
+    size_gib: int = Field(ge=1, le=4096)
+
+
+class DeleteNodeDisk(NodeTarget):
+    disk_id: str = _DISK_ID_FIELD
+    force: bool = Field(False, description="Allow switching the pinned single/multi layout.")
+
+
 def _filename(principal, target: str) -> str:
     try:
         canonical = labs._existing_lab_path(target)
@@ -997,6 +1052,79 @@ async def _list_node_disks(request, principal, credential, args):
     lab = quote(_filename(principal, args.lab))
     result = await _rest(request, credential, "GET", f"/api/labs/{lab}/nodes/{args.node_id}/disks")
     return {"node_id": args.node_id, **result["data"]}
+
+
+async def _disk_operation(request, principal, credential, args, op, suffix="", body=None, params=None):
+    """Proxy one mutating disk operation; the route's rules all hold."""
+    lab = quote(_filename(principal, args.lab))
+    path = f"/api/labs/{lab}/nodes/{args.node_id}/disks"
+    if suffix:
+        path += f"/{suffix}"
+    result = await _rest(request, credential, "POST", path, body=body, params=params)
+    data = {"node_id": args.node_id, **result["data"], "revision": result.get("revision")}
+    if result.get("pending_disks_op") is not None:
+        data["pending_disks_op"] = result["pending_disks_op"]
+    return data
+
+
+async def _migrate_node_disks(request, principal, credential, args):
+    return await _disk_operation(
+        request, principal, credential, args, "migrate", suffix="migrate",
+        body={"force": args.force},
+    )
+
+
+async def _move_node_disk(request, principal, credential, args):
+    return await _disk_operation(
+        request, principal, credential, args, "move", suffix="move",
+        body=args.model_dump(include={"disk_id", "bus", "slot", "boot", "force"}),
+    )
+
+
+async def _swap_node_disks(request, principal, credential, args):
+    return await _disk_operation(
+        request, principal, credential, args, "swap", suffix="swap",
+        body=args.model_dump(include={"disk_id_a", "disk_id_b", "force"}),
+    )
+
+
+async def _attach_node_disk(request, principal, credential, args):
+    return await _disk_operation(
+        request, principal, credential, args, "attach", suffix="attach",
+        body=args.model_dump(include={"disk_id", "bus", "slot", "boot", "force"}),
+    )
+
+
+async def _detach_node_disk(request, principal, credential, args):
+    return await _disk_operation(
+        request, principal, credential, args, "detach", suffix=args.disk_id,
+        body={"force": args.force},
+    )
+
+
+async def _add_node_disk(request, principal, credential, args):
+    return await _disk_operation(
+        request, principal, credential, args, "add",
+        body=args.model_dump(include={"bus", "slot", "size_gib", "boot", "force"}),
+    )
+
+
+async def _grow_node_disk(request, principal, credential, args):
+    return await _disk_operation(
+        request, principal, credential, args, "grow", suffix=args.disk_id,
+        body={"size_gib": args.size_gib},
+    )
+
+
+async def _delete_node_disk(request, principal, credential, args):
+    lab = quote(_filename(principal, args.lab))
+    path = f"/api/labs/{lab}/nodes/{args.node_id}/disks/{args.disk_id}"
+    params = {"confirm": "true", "force": "true" if args.force else "false"}
+    result = await _rest(request, credential, "DELETE", path, params=params)
+    data = {"node_id": args.node_id, **result["data"], "revision": result.get("revision")}
+    if result.get("pending_disks_op") is not None:
+        data["pending_disks_op"] = result["pending_disks_op"]
+    return data
 
 
 def _node_peer(data: dict, link: dict, far: dict) -> dict | None:
@@ -1524,6 +1652,36 @@ TOOLS = {
         "Read one node's disks: attached disks with bus, slot and the boot disk, detached disks, "
         "and files the layout no longer references. Read-only; a legacy node shows its derived plan.",
         "labs:read", NodeTarget, _list_node_disks),
+    "migrate_node_disks": Tool(
+        "Record a legacy node's effective disk plan as its managed layout, renaming overlays to "
+        "id-named files behind links of their current names (the QEMU command line does not change). "
+        "Idempotent; the node must be stopped.",
+        "labs:write", MigrateNodeDisks, _migrate_node_disks, False, True),
+    "move_node_disk": Tool(
+        "Move one attached disk to another bus and slot on a stopped node. The boot role follows the "
+        "disk unless boot is set explicitly.",
+        "labs:write", MoveNodeDisk, _move_node_disk, False),
+    "swap_node_disks": Tool(
+        "Swap the bus and slot of two attached disks on a stopped node; each keeps its boot role.",
+        "labs:write", SwapNodeDisks, _swap_node_disks, False),
+    "attach_node_disk": Tool(
+        "Attach a detached disk to a bus and slot on a stopped node. Attaching a second disk to a "
+        "single-disk node needs force.",
+        "labs:write", AttachNodeDisk, _attach_node_disk, False),
+    "detach_node_disk": Tool(
+        "Detach one attached disk on a stopped node; its data file is kept for a later attach.",
+        "labs:write", DetachNodeDisk, _detach_node_disk, False, False, True),
+    "add_node_disk": Tool(
+        "Add a blank disk (10 GiB by default) to a stopped node and attach it. A second disk on a "
+        "single-disk node needs force.",
+        "labs:write", AddNodeDisk, _add_node_disk, False, False),
+    "grow_node_disk": Tool(
+        "Grow one disk to an absolute size in GiB on a stopped node. Shrinking is refused.",
+        "labs:write", GrowNodeDisk, _grow_node_disk, False),
+    "delete_node_disk": Tool(
+        "Delete one disk of a stopped node, its presentation link and its data file. Deleting the "
+        "boot disk while others stay attached moves the boot role to the next disk.",
+        "labs:write", DeleteNodeDisk, _delete_node_disk, False, False, True),
     "api_get": Tool("Read any allowlisted nova-ve GET endpoint as the caller; JSON only, secrets redacted.",
                     "labs:read", ApiGet, run_api_get),
     "get_headless_console": Tool("List approved template console operations and local eligibility.", "console:config", NodeTarget, _headless_capabilities),

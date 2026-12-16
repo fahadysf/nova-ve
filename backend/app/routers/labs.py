@@ -65,6 +65,7 @@ from app.services.docker_image_service import DockerImageError
 from app.services import audit_service, console_logins
 from app.services.html5_service import Html5SessionError, Html5SessionService, terminal_color_scheme
 from app.services.lab_annotations import read_annotations
+from app.services.lab_lock import LabLockTimeout, lab_lock_async
 from app.services.lab_paths import find_runtime_lab_path, lab_identity, publish_runtime_event, read_canonical_lab
 from app.services.mac_address import is_unicast_mac
 from app.services.node_settings import (
@@ -2148,6 +2149,48 @@ async def get_node(
     }
 
 
+def _same_disk_layout(submitted: Any, stored: Any) -> bool:
+    """Whether two ``extras.disks`` values mean the same layout (#701)."""
+    if submitted == stored:
+        return True
+    try:
+        from app.schemas.node import validate_disks
+
+        return validate_disks(submitted) == validate_disks(stored)
+    except (TypeError, ValueError):
+        return False
+
+
+def _guard_disks_extras(node: dict, request_extras: dict) -> dict | None:
+    """#701: ``extras.disks`` is owned by the node disks API, never a node edit.
+
+    A submit that carries the stored layout unchanged (an edit modal echoing
+    every field) is accepted by keeping the stored value; one that omits the
+    key keeps it too, since extras replace wholesale. Anything else — adding,
+    changing, or crafting a layout here — is refused: the route is
+    ``POST /api/labs/{lab}/nodes/{id}/disks/migrate`` and the operations
+    beside it. Returns the refusal envelope, or ``None`` after normalizing.
+    """
+    stored_extras = node.get("extras") if isinstance(node.get("extras"), dict) else {}
+    stored = stored_extras.get("disks")
+    if "disks" not in request_extras:
+        if stored is not None:
+            request_extras["disks"] = stored
+        return None
+    if _same_disk_layout(request_extras["disks"], stored):
+        request_extras["disks"] = stored
+        return None
+    return {
+        "code": 422,
+        "status": "fail",
+        "reason": "use_disks_api",
+        "message": (
+            "extras.disks is managed by the node disks API (migrate and the disk operations "
+            "under /nodes/{id}/disks); it cannot be set through a node update."
+        ),
+    }
+
+
 @router.put("/{lab_path:path}/nodes/{node_id}", dependencies=[LAB_ACCESS])
 async def update_node(
     lab_path: str,
@@ -2234,6 +2277,12 @@ async def update_node(
         # #297: shallow snapshot — the trail reports only what actually changed.
         before = dict(node)
         updates = request.model_dump(exclude_unset=True)
+        if updates.get("extras") is not None:
+            # #701: the disk layout is owned by the node disks API; a generic
+            # node update may never add, change or drop it.
+            refusal = _guard_disks_extras(node, updates["extras"])
+            if refusal:
+                return refusal
         if node.get("type") == "dynamips":
             updates.pop("ethernet", None)
             if updates.get("extras") is not None:
@@ -2618,6 +2667,35 @@ async def _start_admission(
                     lab.save(bump_revision=False)
 
             yield StartView(copy.deepcopy(lab.data), lab.path, quota, assign)
+
+
+async def _forget_disk_layout_after_wipe(scoped_path: str, node_id: int) -> None:
+    """#701: drop a wiped QEMU node's recorded disk layout, under the lab lock.
+
+    Wipe is a factory reset: with the work directory gone, the node must
+    re-derive its disks from its image on the next start, so ``extras.disks``
+    leaves with the files. The lock is taken without waiting: the
+    wipe-approval flow already holds it while it drives this route (and
+    clears the layout itself), and a concurrent editor is left alone — the
+    layout, if it stays, re-derives the files either way.
+    """
+    try:
+        async with lab_lock_async(scoped_path, get_settings().LABS_DIR, 0.1, create_parent=False):
+            data = _read_lab_data(scoped_path)
+            node = (data.get("nodes") or {}).get(str(node_id))
+            if not isinstance(node, dict) or str(node.get("type") or "") != "qemu":
+                return
+            extras = node.get("extras")
+            if not isinstance(extras, dict) or extras.get("disks") is None:
+                return
+            del extras["disks"]
+            LabService.write_lab_json_static(scoped_path, data)
+    except LabLockTimeout:
+        pass
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except LegacyLabSchemaError:
+        return
 
 
 async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession) -> None:
@@ -3038,6 +3116,10 @@ async def wipe_node(
             "status": "fail",
             "message": str(e),
         }
+
+    # #701: wipe is a factory reset — a wiped node re-derives its disks from
+    # its image on the next start, so a recorded layout leaves with the files.
+    await _forget_disk_layout_after_wipe(scoped_path, node_id)
 
     await audit_service.record(
         "node.wipe",
