@@ -16,11 +16,13 @@ All runtimes are added from the canvas's add-element menu.
 Templates pre-fill all the bits a runtime needs (image path, CPU, RAM, NIC count, boot disk, console settings). Built-in templates plus anything imported from EVE-NG appear in the "Add node" modal. Every node is instantiated from a template.
 
 1. From the lab editor, click the round **+** button at the bottom-left of the canvas ("Open add element menu").
-2. Pick **Node** — the "Add node" modal opens with type tabs (QEMU / Docker / IOL / Dynamips).
-3. Pick a template from the dropdown, then set the name prefix, how many nodes to add, and the placement grid.
+2. Pick **Node** — the "Add node" modal opens with type tabs (QEMU / Docker / IOL / Dynamips). Its fields sit in collapsible sections: **General**, **Console access** and **Resources** start open; **Advanced**, the type's options (for example **QEMU options**), **Details** and, for IOL, **IOURC license** start collapsed. On wider screens, the **Advanced** and **Details** headers list what they hold while collapsed; the IOURC and options headers carry a status or a setting count.
+3. Pick a template from the dropdown, then set the name prefix and how many nodes to add. **Placement** (grid or row) is in **Advanced**; click the section's header to open it.
 4. Confirm — the nodes appear on the canvas.
 
-On a multi-host installation the node editor also has a **Compute host** selector: **Automatic** lets nova-ve pick a host with capacity, or choose one. A node whose disks are on a host stays on that host until it is wiped. See [Multi-host clusters](../development/cluster.md).
+A section with something to act on, such as a failed placement lookup or a missing license, opens by itself; collapse it again and an amber dot next to its title keeps the reminder. A purely informational warning, such as an empty slot 0 on a Dynamips node, only sets the dot.
+
+On a multi-host installation the node editor's **Advanced** section also has a **Compute host** selector: **Automatic** lets nova-ve pick a host with capacity, or choose one. A node whose disks are on a host stays on that host until it is wiped. See [Multi-host clusters](../development/cluster.md).
 
 ## Canvas icons
 
@@ -69,7 +71,7 @@ Templates are YAML files. The built-in ones ship with the backend; your own live
 
 Each node's NICs are named after a naming scheme (e.g. `eth0`, `eth1` for Linux; `Gi0/0`, `Gi0/1` for Cisco IOSv; `ge-0/0/0` for Juniper). The scheme is template-defined; presets plus a **Custom…** entry are available in the node editor.
 
-To use your own scheme, open the node editor → **Interface naming** → choose **Custom…** → enter a comma-separated list (e.g. `mgmt0, lan0, lan1`). Interfaces already created keep their names, so a change to a template's naming applies to nodes added afterwards and to interfaces added when you raise a node's interface count (see [Growing a node](#growing-a-node)). Custom schemes are used exactly as typed.
+To use your own scheme, open the node editor, expand **Advanced**, and under **Interface naming** choose **Custom…** and enter a comma-separated list (e.g. `mgmt0, lan0, lan1`). Interfaces already created keep their names, so a change to a template's naming applies to nodes added afterwards and to interfaces added when you raise a node's interface count (see [Growing a node](#growing-a-node)). Custom schemes are used exactly as typed.
 
 ### Placeholders
 
@@ -102,7 +104,7 @@ interface_naming:
   ports_per_bay: 4
 ```
 
-Nodes that already exist keep the names stored in their lab, and no lab file is rewritten; only IOL nodes created after the update get the new names. To relabel an existing IOL node on the canvas, open the node editor, choose **Interface naming**, pick **Cisco IOL — e{bay}/{unit}** and save. That changes the labels drawn on the canvas; the names stored in the lab file, and so those the API and the lab assistant report, stay as they were. To get the stored names too, create the node again.
+Nodes that already exist keep the names stored in their lab, and no lab file is rewritten; only IOL nodes created after the update get the new names. To relabel an existing IOL node on the canvas, open the node editor, expand **Advanced**, and under **Interface naming** pick **Cisco IOL — e{bay}/{unit}** and save. That changes the labels drawn on the canvas; the names stored in the lab file, and so those the API and the lab assistant report, stay as they were. To get the stored names too, create the node again.
 
 ### Label abbreviations
 

@@ -35,7 +35,7 @@ Each `*.image` file under `addons/dynamips/` becomes a single-file image: it is 
 
 Each `*.bin` file under `addons/iol/bin/` becomes one image: moved like the other kinds. **The `iourc` license file is the exception — it stays copy-based** even in the default mode, because it is one shared license referenced by every IOL image; moving it for the first image would break the others. An IOL image imported with no license file found gets a `needs-manual-review` template entry noting the missing license.
 
-At runtime nova-ve first uses an image-local `iourc` next to the selected IOL image. If that file is absent, it falls back to the system IOURC directory, `/var/lib/nova-ve/iourc/` by default. Upload the license from the IOL node add modal, or place a valid file in that directory manually. The node add modal shows whether the system IOURC license is installed and displays the host identity details needed to prepare a license.
+At runtime nova-ve first uses an image-local `iourc` next to the selected IOL image. If that file is absent, it falls back to the system IOURC directory, `/var/lib/nova-ve/iourc/` by default. Upload the license from the **IOURC license** section of the IOL node editor, which opens by itself when no license is installed, or place a valid file in that directory manually. The section's header shows whether the system IOURC license is installed; the upload dialog displays the host identity details needed to prepare a license.
 
 ## Docker images
 

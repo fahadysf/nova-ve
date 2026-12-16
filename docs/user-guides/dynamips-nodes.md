@@ -114,15 +114,16 @@ extras:
   idlepc: "0x60c09320"
 ```
 
-The node editor lets you override the slot bindings, NPE / midplane,
-NVRAM and `idlepc` per node; the platform itself comes from the
-template.
+The node editor's **Dynamips options** section, which starts collapsed,
+lets you override the slot bindings, NPE / midplane, NVRAM, flash (disk0)
+and `idlepc` per node; the platform comes from the template and is shown
+read-only.
 
 ## Troubleshooting
 
 | Symptom | Where to look |
 |---|---|
-| Node refuses to start with `no idle-PC value...` | Add `idlepc` to the template, or set it under the node's extras |
+| Node refuses to start with `no idle-PC value...` | Add `idlepc` to the template, or set it for that node in the node editor's **Dynamips options** section |
 | One Dynamips node pegs a CPU core | Idle-PC is set but wrong for this IOS build — extract it once via the Dynamips hypervisor `vm extract_idle_pc` command and update the template |
 | `dynamips` binary not found | Re-run the nova-ve installer. It builds the supported GNS3 Dynamips fork under `/usr/local/bin/dynamips` |
 | `ubridge` binary not found when starting IOL | Re-run the nova-ve installer. It builds uBridge under `/usr/local/bin/ubridge` and applies the TAP/raw-socket capabilities needed by IOL networking |
@@ -147,9 +148,10 @@ Linux bridge through an isolated UDP-to-TAP bridge.
 
 IOL / IOU nodes need an IOURC license. nova-ve uses an image-local `iourc` file
 when one exists beside the selected image, otherwise it looks in the system
-license directory (`/var/lib/nova-ve/iourc/` by default). The IOL node add
-modal shows the system license status and can upload a license file into that
-directory.
+license directory (`/var/lib/nova-ve/iourc/` by default). In the IOL node
+editor the **IOURC license** section shows the system license status in its
+header and starts collapsed. When no license is installed it opens by itself
+and offers an upload button for that directory.
 
 A link added to a running IOL node is plugged in live when the interface
 already has its TAP device, and deleting a link unplugs the interface.
