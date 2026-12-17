@@ -69,8 +69,15 @@ LIST_LIMIT = 50
 # of the approval that nothing happens outside this list.
 WIPE_EFFECTS = [
     "Stops each listed node if it is running.",
-    "Deletes each listed node's work directory on the host that runs it, "
-    "including the disk overlays the node wrote to and its saved runtime state.",
+    "Deletes each listed node's guest disks and saved runtime state on the host that runs it.",
+    "Keeps platform-held configuration backups (IOL snapshots and disk configuration archives).",
+    "Leaves the lab topology, the node definitions and the installed images unchanged.",
+    "Disk state cannot be undone.",
+]
+PURGE_EFFECTS = [
+    "Stops each listed node if it is running.",
+    "Deletes each listed node's guest disks, saved runtime state, and platform-held "
+    "configuration backups (IOL snapshots and disk configuration archives).",
     "Leaves the lab topology, the node definitions and the installed images unchanged.",
     "Cannot be undone.",
 ]
@@ -294,7 +301,7 @@ async def _wipe_under_lock(record: _Record, lab_path: str, principal: Any, db: A
             nodes = ops._nodes(data)
             targets = {node_id: ops._Target(node_id, nodes[node_id], before[node_id]) for node_id in selected}
             await ops._run_targets("wipe_node", lab_path, selected, targets, runtime, lab_id, "stopped",
-                                   principal.user, db)
+                                   principal.user, db, purge=record.approval.purge)
             # #701: wipe is a factory reset, so a wiped QEMU node's recorded
             # disk layout leaves with its work directory; the route each
             # target ran through cannot take this lock (we hold it).
@@ -440,7 +447,7 @@ async def request_wipe_approval(lab_path: str, request: Request, body: WipeAppro
     observed = await ops._snapshot(ops.NodeRuntimeService(), lab_id, selected)
     now = time.time()
     approval = WipeApproval(
-        id=secrets.token_urlsafe(24), state="pending",
+        id=secrets.token_urlsafe(24), state="pending", purge=body.purge,
         actor=principal.user.username, credential_id=principal.credential_id,
         credential_name=str(getattr(principal, "name", "") or ""),
         lab="/" + path, lab_id=lab_id,
@@ -451,7 +458,8 @@ async def request_wipe_approval(lab_path: str, request: Request, body: WipeAppro
             type=str(nodes[node_id].get("type") or ""), template=str(nodes[node_id].get("template") or ""),
             image=str(nodes[node_id].get("image") or ""), observed=observed[node_id]["state"],
         ) for node_id in selected],
-        effects=list(WIPE_EFFECTS), created_at=_iso(now), expires_at=_iso(now + APPROVAL_TTL_SECONDS),
+        effects=list(PURGE_EFFECTS if body.purge else WIPE_EFFECTS),
+        created_at=_iso(now), expires_at=_iso(now + APPROVAL_TTL_SECONDS),
     )
     record = _Record(approval=approval, path=path,
                      identities={node_id: _node_identity(nodes[node_id]) for node_id in selected},

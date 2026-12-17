@@ -274,6 +274,7 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
     runtime = NodeRuntimeService()
     stopped: list[int] = []
     wiped: list[int] = []
+    retained_by_node: dict[int, list] = {}
     failed: list[dict[str, Any]] = []
     # #701: a wiped QEMU node re-derives its disks from its image, so a
     # recorded layout leaves with the work directory.
@@ -306,8 +307,10 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
                     continue
                 try:
                     if wipe:
-                        runtime.wipe_node(data, node_id)
+                        summary = runtime.wipe_node(data, node_id)
                         wiped.append(node_id)
+                        if summary.get("retained"):
+                            retained_by_node[node_id] = summary["retained"]
                         extras = node.get("extras")
                         if (
                             str(node.get("type") or "") == "qemu"
@@ -338,6 +341,7 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
             "lab_id": lab_id,
             "stopped": stopped,
             "wiped": wiped,
+            "retained_configs": retained_by_node,
             "failed": failed,
         },
     )
@@ -361,7 +365,7 @@ async def _audit_lab_action(event: str, result: dict, current_user: UserRead) ->
             lab_path=outcome.get("lab"),
             lab_name=outcome.get("name"),
             detail={
-                key: outcome.get(key) for key in ("stopped", "wiped", "failed")
+                key: outcome.get(key) for key in ("stopped", "wiped", "failed", "retained_configs")
             },
         )
     return result

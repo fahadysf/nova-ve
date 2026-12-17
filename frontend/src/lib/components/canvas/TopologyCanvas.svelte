@@ -468,6 +468,9 @@
   /** Node awaiting wipe confirmation (#522); no wipe request is sent until confirmed. */
   let nodeWipeConfirm: { id: number; name: string } | null = null;
   let nodeWipeBusy = false;
+  /** Node awaiting config-backup purge confirmation (#694). */
+  let nodePurgeConfirm: { id: number; name: string } | null = null;
+  let nodePurgeBusy = false;
 
   // #268 — the node the context menu currently targets. The Console entry
   // renders one pill per available console mode from this node's config.
@@ -1863,7 +1866,17 @@
     publishNodeAction({ ...node, transientStatus }, `node-${action}-pending`);
     try {
       const options = bulk ? { suppressToast: true, retry: 0 } : undefined;
-      await apiRequest(`/labs/${actionLabId}/nodes/${nodeId}/${action}`, options);
+      const response = await apiRequest<{ retained?: Array<{ name: string }> }>(
+        `/labs/${actionLabId}/nodes/${nodeId}/${action}`,
+        options
+      );
+      const retainedCount = action === 'wipe' ? (response?.data?.retained?.length ?? 0) : 0;
+      if (retainedCount > 0 && actionIsCurrent()) {
+        toastStore.push(
+          `Node wiped. Kept ${retainedCount} platform configuration backup${retainedCount === 1 ? '' : 's'}.`,
+          'success'
+        );
+      }
       return await settleNodeAction(nodeId, actionLabId, actionIsCurrent, action, targetStatus, transientStatus, bulk);
     } finally {
       if (actionIsCurrent()) {
@@ -1946,7 +1959,7 @@
   }
 
   async function handleNodeAction(
-    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'delete' | 'console' | 'recordings' | 'snippets' | 'run-snippet',
+    action: NodeLifecycleAction | 'iol-snapshot' | 'iol-export' | 'purge-backups' | 'delete' | 'console' | 'recordings' | 'snippets' | 'run-snippet',
     targetId: string,
     consoleMode: 'primary' | 'second' = 'primary'
   ) {
@@ -1993,6 +2006,14 @@
       return;
     }
 
+    if (action === 'purge-backups') {
+      // #694: purging destroys retained config backups only; guest disks stay.
+      if (node.status === 0 && !node.transientStatus) {
+        nodePurgeConfirm = { id: decoded.id, name: node.name || `node ${decoded.id}` };
+      }
+      return;
+    }
+
     if (action === 'iol-snapshot') {
       await runIolSnapshot(node);
       return;
@@ -2020,6 +2041,7 @@
       nodeDeleteBusy ||
       nodeDeleteConfirm ||
       nodeWipeConfirm ||
+      nodePurgeConfirm ||
       nodeModalOpen ||
       networkModalOpen ||
       (typeof document !== 'undefined' &&
@@ -2135,6 +2157,27 @@
       // can retry the wipe or cancel.
     } finally {
       nodeWipeBusy = false;
+    }
+  }
+
+  async function confirmNodePurge() {
+    if (!nodePurgeConfirm || nodePurgeBusy) return;
+    const target = nodePurgeConfirm;
+    const actionLabId = labId;
+    nodePurgeBusy = true;
+    try {
+      const response = await apiRequest(
+        `/labs/${actionLabId}/nodes/${target.id}/config-backups/purge`,
+        { method: 'POST' }
+      );
+      if (!canvasDestroyed && labId === actionLabId) {
+        toastStore.push(response.message || 'Configuration backups purged.', 'success');
+      }
+      nodePurgeConfirm = null;
+    } catch {
+      // apiRequest already surfaced the error; keep the dialog so the user can retry or cancel.
+    } finally {
+      nodePurgeBusy = false;
     }
   }
 
@@ -3578,6 +3621,17 @@
         <button type="button" class="menu-item" on:click|preventDefault|stopPropagation={() => handleNodeAction('wipe', menu?.targetId ?? '')}>
           <span>Wipe</span><Eraser class="h-3.5 w-3.5 text-gray-400" />
         </button>
+        {#if menuNode && menuNode.status === 0 && !menuNode.transientStatus}
+          <button
+            type="button"
+            class="menu-item disabled:cursor-not-allowed disabled:opacity-50"
+            data-testid="node-menu-purge-backups"
+            disabled={nodePurgeBusy}
+            on:click|preventDefault|stopPropagation={() => handleNodeAction('purge-backups', menu?.targetId ?? '')}
+          >
+            <span>Purge backups…</span><Trash2 class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+          </button>
+        {/if}
         <!-- #268: one clickable row per console session — the primary, plus
              a "2nd" row when the node declares a secondary console. The
              console type rides as small right-aligned text next to the
@@ -3870,12 +3924,23 @@
   {#if nodeWipeConfirm}
     <DeleteConfirmDialog
       title={`Wipe node "${nodeWipeConfirm.name}"?`}
-      message="Its disks and saved configuration will be discarded. This cannot be undone."
+      message="Its guest disks and saved configuration will be discarded. Platform-held configuration backups (IOL snapshots and disk configuration backups) are kept. This cannot be undone."
       confirmLabel="Wipe node"
       busy={nodeWipeBusy}
       testId="node-wipe-confirm"
       on:confirm={confirmNodeWipe}
       on:cancel={() => (nodeWipeConfirm = null)}
+    />
+  {/if}
+  {#if nodePurgeConfirm}
+    <DeleteConfirmDialog
+      title={`Purge backups for "${nodePurgeConfirm.name}"?`}
+      message="Permanently deletes the node's retained IOL snapshot and disk configuration backups. Its guest disks are not touched. This cannot be undone."
+      confirmLabel="Purge backups"
+      busy={nodePurgeBusy}
+      testId="node-purge-confirm"
+      on:confirm={confirmNodePurge}
+      on:cancel={() => (nodePurgeConfirm = null)}
     />
   {/if}
   <div hidden={hideNetworkModal} inert={hideNetworkModal}>

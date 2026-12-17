@@ -34,6 +34,7 @@
     lab: string;
     revision: number;
     effects: string[];
+    purge?: boolean;
     nodes?: Array<{ node_id: number; name: string; observed: string }>;
     node?: { id: number; name: string };
     snippet?: { name: string };
@@ -145,7 +146,7 @@
               <button type="button" class={actionButton}
                 on:click={() => decide(approval, false)} disabled={active !== null}>Deny request</button>
               <button type="button" class={dangerButton}
-                on:click={() => decide(approval, true)} disabled={active !== null}>{info.button}</button>
+                on:click={() => decide(approval, true)} disabled={active !== null}>{operation === 'wipe' && approval.purge ? 'Approve purge' : info.button}</button>
             </div>
           </details>
         </li>

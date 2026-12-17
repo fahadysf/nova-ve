@@ -2346,7 +2346,13 @@ async def _remove_runtime(data: dict, node_id: int, db: AsyncSession) -> dict | 
     node = (data.get("nodes") or {}).get(str(node_id)) or {}
     managed = bool(node.get("assigned_host_id")) or cluster_registry.get(lab_id, node_id) is not None
     try:
-        await _lifecycle(NodeRuntimeService().wipe_node, data, node_id, db)
+        # Deleting a node destroys everything on it, including retained backups (#694).
+        await _lifecycle(
+            lambda lab_data, nid: NodeRuntimeService().wipe_node(lab_data, nid, purge=True),
+            data,
+            node_id,
+            db,
+        )
     except NodeRuntimeError as exc:
         # Deleting a node that a host may still run would orphan it. A purely
         # local node keeps its existing behaviour.
@@ -2698,7 +2704,7 @@ async def _forget_disk_layout_after_wipe(scoped_path: str, node_id: int) -> None
         return
 
 
-async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession) -> None:
+async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession):
     """Run a stop or wipe without blocking the event loop on runtime I/O."""
     await cluster_service.require_state(db)
     lab_id = str(data.get("id", ""))
@@ -2709,10 +2715,10 @@ async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession) -> N
                 raise ClusterError(
                     "operation_pending", "The node is still starting. Retry when it finishes."
                 )
-            await run_mutation(operation, data, node_id)
+            result, _cancelled = await run_mutation(operation, data, node_id)
         else:
             try:
-                await run_mutation(operation, data, node_id)
+                result, _cancelled = await run_mutation(operation, data, node_id)
             finally:
                 await cluster_service.announce(lab_id, node_id)
     finally:
@@ -2721,6 +2727,7 @@ async def _lifecycle(operation, data: dict, node_id: int, db: AsyncSession) -> N
             await cluster_service.flush(db)
 
     forget_passwords_later(lab_id, [node_id])
+    return result
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/stop", dependencies=[LAB_ACCESS],
@@ -3087,13 +3094,20 @@ async def wipe_node(
     node_id: int,
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    *,
+    purge: bool = False,
 ):
     try:
         scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         await cluster_service.require_state(db)
         async with cluster_service.exclusive(str(data.get("id", "")), [node_id]):
-            await _lifecycle(NodeRuntimeService().wipe_node, data, node_id, db)
+            wipe_summary = await _lifecycle(
+                lambda lab_data, nid: NodeRuntimeService().wipe_node(lab_data, nid, purge=purge),
+                data,
+                node_id,
+                db,
+            )
     except ClusterError as exc:
         return exc.envelope()
     except LegacyLabSchemaError as exc:
@@ -3121,15 +3135,72 @@ async def wipe_node(
     # its image on the next start, so a recorded layout leaves with the files.
     await _forget_disk_layout_after_wipe(scoped_path, node_id)
 
-    await audit_service.record(
-        "node.wipe",
-        actor=current_user.username,
-        **audit_service.node_context(data, node_id, scoped_path),
-    )
+    wipe_summary = wipe_summary or {"retained": [], "purged": []}
+    wipe_context = audit_service.node_context(data, node_id, scoped_path)
+    wipe_context["detail"] = {
+        **(wipe_context.get("detail") or {}),
+        "purge": purge,
+        "purged_count": len(wipe_summary["purged"]),
+        "retained_count": len(wipe_summary["retained"]),
+        "retained_bytes": sum(item.get("bytes") or 0 for item in wipe_summary["retained"]),
+    }
+    await audit_service.record("node.wipe", actor=current_user.username, **wipe_context)
     return {
         "code": 200,
         "status": "success",
-        "message": "Node cleared (80053).",
+        "message": (
+            "Node cleared (80053). Platform-held configuration backups were kept."
+            if wipe_summary["retained"]
+            else "Node cleared (80053)."
+        ),
+        "data": wipe_summary,
+    }
+
+
+@router.post("/{lab_path:path}/nodes/{node_id}/config-backups/purge", dependencies=[LAB_ACCESS],
+          summary="Purge a node's platform-held configuration backups",
+          description="Permanently deletes the node's retained IOL snapshot and disk configuration "
+                      "backups without touching its guest disks. Interactive sessions only.")
+async def purge_node_config_backups(
+    lab_path: str,
+    node_id: int,
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = _read_lab_data(scoped_path)
+        await cluster_service.require_state(db)
+        async with cluster_service.exclusive(str(data.get("id", "")), [node_id]):
+            summary = await _lifecycle(NodeRuntimeService().purge_config_backups, data, node_id, db)
+    except ClusterError as exc:
+        return exc.envelope()
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except FileNotFoundError:
+        return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+    except NodeRuntimeError as e:
+        return {"code": 400, "status": "fail", "message": str(e)}
+    except PermissionError as e:
+        return {"code": 403, "status": "fail", "message": str(e)}
+
+    purged = (summary or {}).get("purged", [])
+    purge_context = audit_service.node_context(data, node_id, scoped_path)
+    purge_context["detail"] = {
+        **(purge_context.get("detail") or {}),
+        "purged_count": len(purged),
+        "purged_bytes": sum(item.get("bytes") or 0 for item in purged),
+    }
+    await audit_service.record("node.config_backups_purge", actor=current_user.username, **purge_context)
+    return {
+        "code": 200,
+        "status": "success",
+        "message": (
+            f"Purged {len(purged)} configuration backup{'s' if len(purged) != 1 else ''}."
+            if purged
+            else "No platform-held configuration backups to purge."
+        ),
+        "data": summary or {"retained": [], "purged": []},
     }
 
 

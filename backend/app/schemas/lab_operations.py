@@ -94,6 +94,9 @@ class TargetResult(BaseModel):
     code: str | None = None
     message: str | None = None
     timed_out: bool = False
+    #: #694 — platform-held config backups kept on a wipe or destroyed by a purge.
+    retained_configs: list[dict[str, Any]] = Field(default_factory=list)
+    purged_configs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class OutcomeSummary(BaseModel):
@@ -250,6 +253,8 @@ class WipeApprovalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     node_ids: Annotated[list[Annotated[int, Field(ge=1, strict=True)]], Field(min_length=1, max_length=MAX_SELECTED_NODES)]
+    #: #694 — ``True`` also destroys platform-held config backups; ``False`` keeps them.
+    purge: bool = False
 
     @field_validator("node_ids")
     @classmethod
@@ -289,6 +294,7 @@ class WipeApproval(BaseModel):
 
     id: str
     operation: Literal["wipe"] = "wipe"
+    purge: bool = False
     state: WipeApprovalState
     actor: str
     credential_id: str

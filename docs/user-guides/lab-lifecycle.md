@@ -41,7 +41,7 @@ Stopping a Docker node removes its container, so files written inside it are gon
 
 ## Wiping a node
 
-**Wipe** in a node's right-click menu stops the node and deletes its runtime directory, so the node starts again from its base image with empty disks. The lab JSON is unchanged; for an IOL node the saved snapshot is removed as well. For a Docker node the wipe also deletes the volumes of its persistent paths. Deleting a node or a lab does the same.
+**Wipe** in a node's right-click menu stops the node and deletes its guest disks and runtime state, so the node starts again from its base image with empty disks. The lab JSON is unchanged; for a Docker node the wipe also deletes the volumes of its persistent paths. **Platform-held configuration backups — an IOL node's saved snapshot and a QEMU node's configuration backup archives — survive wipe**, and the confirmation dialog and wipe response tell you what is kept. To destroy those backups without wiping the guest's disks, choose **Purge backups…** on a stopped node and confirm. Deleting a node or a lab removes its backups along with everything else.
 
 ## Saving
 
@@ -53,7 +53,7 @@ Save the device configuration into native NVRAM before stopping the node. Then c
 
 **Saved** startup mode uses a fresh copy of this snapshot. **Unconfigured** preserves the node's native IOL NVRAM. Older labs with the **Exported** startup setting now use **Unconfigured** behavior.
 
-Choose **Export snapshot** in the node's right-click menu to download the existing snapshot as a TAR archive. The action is available while the node is running or stopped. The archive can contain private device configuration, so store and share it accordingly. **Wipe** removes the node's saved snapshot.
+Choose **Export snapshot** in the node's right-click menu to download the existing snapshot as a TAR archive. The action is available while the node is running or stopped. The archive can contain private device configuration, so store and share it accordingly. **Wipe** keeps the saved snapshot so a later **Saved** start can still materialize it; **Purge backups…** (or deleting the node or lab) removes it.
 
 ### Backing up node configuration
 
@@ -62,7 +62,7 @@ Templates that declare a configuration recipe — VyOS does, for the saved `conf
 - **Stopped node:** the files are read from the node's disk (its overlay, or the base image before the first start). The capture is labelled `stopped-clean` in the manifest.
 - **Running node:** the platform first takes a point-in-time copy of the live disk through the hypervisor, then reads that copy. The guest is not paused, so the manifest labels the capture `crash-consistent` — like recovering configuration after a power cut. Save the configuration inside the guest first.
 
-The backup is read-only: the node's disk is never written to, and the platform never issues a command inside the guest. Missing optional recipe files are noted in the manifest; a missing required file fails the backup. Each node keeps its backups under its runtime directory, a new capture never overwrites an earlier one, and **wipe** removes them with it. The archive can contain private device configuration, so store and share it accordingly.
+The backup is read-only: the node's disk is never written to, and the platform never issues a command inside the guest. Missing optional recipe files are noted in the manifest; a missing required file fails the backup. Each node keeps its backups under its runtime directory, a new capture never overwrites an earlier one, and **wipe** keeps them; **Purge backups…** or deleting the node or lab removes them. The archive can contain private device configuration, so store and share it accordingly.
 
 ## Deleting a lab
 

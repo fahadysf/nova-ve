@@ -127,18 +127,35 @@ written atomically and never overwriting an earlier capture:
 
 Archive names are `<date>T<time>Z-(stopped|running).tar`, with an optional
 `-<n>` disambiguating two captures in the same second. Listings are newest
-first. **Wipe** removes a node's backups together with its runtime directory
-(retention policy is tracked separately).
+first.
+
+## Wipe retention and explicit purge (#694)
+
+Resetting a node and destroying its backups are separate actions:
+
+- **Wipe** stops the node and removes its guest disks and runtime state, but
+  **keeps** published configuration archives (and the IOL NVRAM snapshot).
+  The wipe response's `data.retained` lists what was kept, and the audit
+  event records the count and total bytes — never file contents. Deleting a
+  node (`purge=true` internally) or deleting the lab still removes its
+  backups with the runtime directory.
+- **Purge backups** is a separate, explicit action on a stopped node that
+  permanently deletes the retained archives and IOL snapshot while leaving
+  the guest's disks untouched. On the canvas, stopped nodes offer **Purge
+  backups…** after a confirmation dialog; the route is restricted to
+  interactive sessions. API tokens request a wipe with `purge: true`, which
+  shows purge-specific effects for signed-in approval before it can run.
 
 ## HTTP API
 
-All routes need lab access, and API tokens cover them under the same scope
-as IOL snapshots (`console:config`):
+All routes need lab access, and API tokens cover capture, list and download
+under the same scope as IOL snapshots (`console:config`):
 
 ```text
 POST /api/labs/{lab}/nodes/{node}/config-backup          # capture now
 GET  /api/labs/{lab}/nodes/{node}/config-backups         # list, newest first
 GET  /api/labs/{lab}/nodes/{node}/config-backups/{name}  # download the TAR
+POST /api/labs/{lab}/nodes/{node}/config-backups/purge   # purge backups (interactive session only)
 ```
 
 A capture answers with a summary: archive name, method, consistency,

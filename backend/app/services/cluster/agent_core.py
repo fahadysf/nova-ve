@@ -39,7 +39,7 @@ from app.services.node_runtime_service import (
 _logger = logging.getLogger("nova-ve.cluster.agent")
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-_ACTIONS = ("start", "stop", "wipe", "reconcile_links", "iol_snapshot", "config_backup")
+_ACTIONS = ("start", "stop", "wipe", "reconcile_links", "iol_snapshot", "config_backup", "config_purge")
 
 
 def as_host(function):
@@ -209,7 +209,12 @@ class AgentCore:
             elif action == "stop":
                 runtime.stop_node(lab, node_id, confirm_stopped=bool(request.get("confirm_stopped")))
             elif action == "wipe":
-                runtime.wipe_node(lab, node_id)
+                summary = runtime.wipe_node(lab, node_id, purge=bool(request.get("purge")))
+                outcome["retained_configs"] = summary["retained"]
+                outcome["purged_configs"] = summary["purged"]
+            elif action == "config_purge":
+                summary = runtime.purge_config_backups(lab, node_id)
+                outcome["purged_configs"] = summary["purged"]
             elif action == "iol_snapshot":
                 runtime.capture_iol_snapshot(lab, node_id)
             elif action == "config_backup":

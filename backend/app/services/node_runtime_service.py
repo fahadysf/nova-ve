@@ -2060,8 +2060,8 @@ class NodeRuntimeService:
             with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
                 cluster = self._cluster()
                 if confirm_stopped:
-                    # Lab deletion removes the node's disks with it.
-                    cluster.run_operation("wipe", lab_data, entry)
+                    # Lab deletion removes the node's disks and retained backups with it (#694).
+                    cluster.run_operation("wipe", lab_data, entry, purge=True)
                 else:
                     cluster.run_operation("stop", lab_data, entry)
             return
@@ -2315,13 +2315,102 @@ class NodeRuntimeService:
         if pid and self._cleanup_process(pid, expected_create_time) is not None:
             raise NodeRuntimeError("The IOL node must be stopped before capturing a snapshot.")
 
-    def wipe_node(self, lab_data: dict[str, Any], node_id: int) -> None:
+    # -- wipe retention & explicit config-backup purge (#694) -----------
+
+    @staticmethod
+    def _local_config_artifacts(work_dir: Path) -> list[dict[str, Any]]:
+        """Platform-held config artifacts in ``work_dir`` (names/sizes only)."""
+        if work_dir.is_symlink():
+            return []
+        artifacts: list[dict[str, Any]] = []
+        snapshot = work_dir / "iol-snapshot.tar"
+        try:
+            if snapshot.is_file() and not snapshot.is_symlink():
+                artifacts.append({
+                    "kind": "iol-snapshot",
+                    "name": snapshot.name,
+                    "bytes": snapshot.stat().st_size,
+                })
+        except OSError:
+            pass
+        for summary in list_config_backup_archives(work_dir):
+            artifacts.append({"kind": "config-backup", **summary})
+        return artifacts
+
+    @staticmethod
+    def _remove_work_path(path: Path) -> None:
+        if path.is_symlink() or not path.is_dir():
+            path.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(path)
+
+    @classmethod
+    def _purge_local_config_artifacts(cls, work_dir: Path) -> list[dict[str, Any]]:
+        """Delete only platform-held config backups, leaving guest disks alone."""
+        purged = cls._local_config_artifacts(work_dir)
+        cls._remove_work_path(work_dir / "iol-snapshot.tar")
+        cls._remove_work_path(work_dir / "config-backups")
+        try:
+            work_dir.rmdir()
+        except OSError:
+            pass
+        return purged
+
+    @classmethod
+    def _wipe_local_work_dir(cls, work_dir: Path, *, purge: bool) -> dict[str, Any]:
+        """Reset guest runtime state, keeping platform config backups unless ``purge``."""
+        if work_dir.is_symlink():
+            # Never traverse a symlinked work directory (#694).
+            cls._remove_work_path(work_dir)
+            return {"retained": [], "purged": []}
+        if not work_dir.exists():
+            return {"retained": [], "purged": []}
+        if purge:
+            purged = cls._local_config_artifacts(work_dir)
+            cls._remove_work_path(work_dir)
+            return {"retained": [], "purged": purged}
+        retained = cls._local_config_artifacts(work_dir)
+        if not retained:
+            cls._remove_work_path(work_dir)
+            return {"retained": [], "purged": []}
+        snapshot_path = work_dir / "iol-snapshot.tar"
+        keep_snapshot = snapshot_path.is_file() and not snapshot_path.is_symlink()
+        keep_backups = {item["name"] for item in retained if item["kind"] == "config-backup"}
+        for entry in work_dir.iterdir():
+            if entry.name == "iol-snapshot.tar" and keep_snapshot:
+                continue
+            if entry.name == "config-backups" and entry.is_dir() and not entry.is_symlink():
+                for child in entry.iterdir():
+                    if child.name not in keep_backups or child.is_symlink() or not child.is_file():
+                        cls._remove_work_path(child)
+                try:
+                    entry.rmdir()
+                except OSError:
+                    pass
+                continue
+            cls._remove_work_path(entry)
+        try:
+            work_dir.rmdir()
+        except OSError:
+            pass
+        return {"retained": retained, "purged": []}
+
+    def wipe_node(self, lab_data: dict[str, Any], node_id: int, *, purge: bool = False) -> dict[str, Any]:
+        """Reset a node's guest state (#694).
+
+        Platform-held config backups (the IOL snapshot and #428 archives)
+        survive by default; ``purge=True`` (node deletion or an explicit
+        purge) removes them too. Returns ``{"retained": [...], "purged": [...]}``.
+        """
         lab_id = self._lab_id(lab_data)
         entry = self._routed(lab_data, node_id)
         if entry is not None:
             with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
-                self._cluster().run_operation("wipe", lab_data, entry)
-            return
+                result = self._cluster().run_operation("wipe", lab_data, entry, purge=purge)
+            return {
+                "retained": list(result.get("retained_configs") or []),
+                "purged": list(result.get("purged_configs") or []),
+            }
         with self._node_lifecycle_lock(lab_id, node_id):
             self.stop_node(lab_data, node_id)
 
@@ -2332,10 +2421,24 @@ class NodeRuntimeService:
             if is_docker or not isinstance(node, dict):
                 self.remove_docker_volumes(lab_id, node_id, required=is_docker)
 
-            work_dir = self._work_dir(lab_id, node_id)
-            if work_dir.exists():
-                shutil.rmtree(work_dir)
+            summary = self._wipe_local_work_dir(self._work_dir(lab_id, node_id), purge=purge)
         self._note_local_change(lab_id, node_id, wiped=True)
+        return summary
+
+    def purge_config_backups(self, lab_data: dict[str, Any], node_id: int) -> dict[str, Any]:
+        """Explicitly destroy a stopped node's platform-held config backups (#694)."""
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                result = self._cluster().run_operation("config_purge", lab_data, entry)
+            return {"retained": [], "purged": list(result.get("purged_configs") or [])}
+        with self._node_lifecycle_lock(lab_id, node_id):
+            if self._runtime_record(lab_id, node_id) is not None:
+                raise NodeRuntimeError("Stop the node before purging its configuration backups.")
+            self._node_data(lab_data, node_id)
+            purged = self._purge_local_config_artifacts(self._work_dir(lab_id, node_id))
+        return {"retained": [], "purged": purged}
 
     def enrich_nodes(self, lab_data: dict[str, Any]) -> dict[str, Any]:
         lab_id = self._lab_id(lab_data)

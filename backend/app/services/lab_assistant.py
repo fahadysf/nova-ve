@@ -3143,7 +3143,8 @@ class LabAssistantService:
             erased = ", disks erased back to the image" if operation == "wipe" else ""
             lines.append(f"~ node {entry['node']} (id {entry['node_id']}): {entry['from_state']} → {entry['to_state']}{erased}")
         if operation == "wipe":
-            lines.append("  wiping deletes everything saved on the nodes' disks since they were created")
+            lines.append("  wiping deletes everything saved on the nodes' disks since they were created; "
+                         "platform-held configuration backups are kept")
         names = ", ".join(entry["node"] for entry in diff)
         preview = {
             "kind": KIND_LIFECYCLE, "operation": operation, "target": target, "text": _diff_text(lines),
