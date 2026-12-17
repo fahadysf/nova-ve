@@ -933,8 +933,9 @@ async def test_a_wiped_node_loses_its_recorded_layout(client, lab_root, monkeypa
     assert _layout_of(lab_root) is not None
 
     # The runtime's wipe removes the work directory; nothing may touch the host.
-    def wipe(self, lab_data, node_id):
+    def wipe(self, lab_data, node_id, *, purge=False):
         shutil.rmtree(work, ignore_errors=True)
+        return {"retained": [], "purged": []}
 
     monkeypatch.setattr(Runtime, "wipe_node", wipe)
     response = await client.get(f"/api/labs/{LAB}/nodes/1/wipe")
@@ -950,8 +951,8 @@ async def test_a_legacy_wiped_node_writes_no_lab_file(client, lab_root, monkeypa
     write_lab(lab_root)
     revision = _saved(lab_root)["meta"]["revision"]
 
-    def wipe(self, lab_data, node_id):
-        return None
+    def wipe(self, lab_data, node_id, *, purge=False):
+        return {"retained": [], "purged": []}
 
     monkeypatch.setattr(Runtime, "wipe_node", wipe)
     response = await client.get(f"/api/labs/{LAB}/nodes/1/wipe")

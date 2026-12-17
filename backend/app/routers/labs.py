@@ -3137,13 +3137,15 @@ async def wipe_node(
 
     wipe_summary = wipe_summary or {"retained": [], "purged": []}
     wipe_context = audit_service.node_context(data, node_id, scoped_path)
-    wipe_context["detail"] = {
-        **(wipe_context.get("detail") or {}),
-        "purge": purge,
-        "purged_count": len(wipe_summary["purged"]),
-        "retained_count": len(wipe_summary["retained"]),
-        "retained_bytes": sum(item.get("bytes") or 0 for item in wipe_summary["retained"]),
-    }
+    wipe_detail = dict(wipe_context.get("detail") or {})
+    if purge or wipe_summary["retained"] or wipe_summary["purged"]:
+        wipe_detail.update({
+            "purge": purge,
+            "purged_count": len(wipe_summary["purged"]),
+            "retained_count": len(wipe_summary["retained"]),
+            "retained_bytes": sum(item.get("bytes") or 0 for item in wipe_summary["retained"]),
+        })
+    wipe_context["detail"] = wipe_detail
     await audit_service.record("node.wipe", actor=current_user.username, **wipe_context)
     return {
         "code": 200,

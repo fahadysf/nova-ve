@@ -121,7 +121,8 @@ MAIN_REGISTRY = {
     "rename_node": ("labs:write", False, True, True, "71c57bf52d9f1423"),
     "request_console_config": ("console:config", False, False, False, "43050cb8739f37d1"),
     "request_lab_deletion": ("labs:write", False, False, False, "24f2df756fb34b0a"),
-    "request_node_wipe": ("nodes:run", False, False, False, "34ba0cbe77e4d975"),
+    # #694 added the optional ``purge`` flag (default False) to ``request_node_wipe``.
+    "request_node_wipe": ("nodes:run", False, False, False, "fa7048664f5952cd"),
     "request_startup_config_save": ("console:config", False, False, False, "cc287b73a447d17f"),
     "run_console_command": ("console:config", False, False, False, "23a6f869bb53fda7"),
     "run_console_commands": ("console:config", False, False, False, "9ded5a1db9cb32d8"),

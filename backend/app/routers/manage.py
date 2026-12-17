@@ -309,7 +309,7 @@ def _stop_or_wipe(lab_path: str, wipe: bool) -> dict:
                     if wipe:
                         summary = runtime.wipe_node(data, node_id)
                         wiped.append(node_id)
-                        if summary.get("retained"):
+                        if (summary or {}).get("retained"):
                             retained_by_node[node_id] = summary["retained"]
                         extras = node.get("extras")
                         if (
@@ -365,7 +365,9 @@ async def _audit_lab_action(event: str, result: dict, current_user: UserRead) ->
             lab_path=outcome.get("lab"),
             lab_name=outcome.get("name"),
             detail={
-                key: outcome.get(key) for key in ("stopped", "wiped", "failed", "retained_configs")
+                key: outcome.get(key)
+                for key in ("stopped", "wiped", "failed", "retained_configs")
+                if key != "retained_configs" or outcome.get(key)
             },
         )
     return result
