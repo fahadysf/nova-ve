@@ -1007,6 +1007,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
         (_NODE, f"{_LAB}/networks/{{network_id}}", f"{_LAB}/links/{{link_id}}", _FOLDER, "/api/labs/_/{lab_path:path}"),
         SCOPE_LABS_WRITE,
     ),
+    **_routes("POST", ("/api/labs/import-bundle",), SCOPE_LABS_WRITE),
     **_routes(
         "POST",
         (
@@ -1080,6 +1081,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_NODE}/logs",
             f"{_NODE}/iol-snapshot",
             f"{_NODE}/config-snapshot",
+            f"{_LAB}/bundle",
             f"{_NODE}/config-backups",
             f"{_NODE}/config-backups/{{backup_name}}",
             f"{_NODE}/recording",

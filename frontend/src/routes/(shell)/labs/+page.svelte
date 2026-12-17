@@ -7,8 +7,14 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { Cpu, FileText, Folder, FolderPlus, FilePlus, ChevronUp, HardDrive, MemoryStick, Users, Shield } from 'lucide-svelte';
+  import { Cpu, Download, FileText, Folder, FolderPlus, FilePlus, ChevronUp, HardDrive, MemoryStick, Upload, Users, Shield } from 'lucide-svelte';
   import { apiGetData, apiRequest, ApiError, moveLab } from '$lib/api';
+  import {
+    describeBundleWarning,
+    downloadLabBundle,
+    importLabBundle,
+    type BundleImportResult
+  } from '$lib/services/labBundles';
   import { formatDiskBytes } from '$lib/services/formatBytes';
   import { authStore } from '$lib/stores/auth';
   import { toastStore } from '$lib/stores/toasts';
@@ -193,6 +199,32 @@
 
   let movePicker: { lab: LabListItem; options: string[] } | null = null;
   let moveDestination = '';
+  let bundleInput: HTMLInputElement;
+  let bundleExporting: string | null = null;
+  let bundleImportResult: BundleImportResult | null = null;
+
+  async function exportBundle(lab: LabListItem) {
+    bundleExporting = lab.path;
+    try {
+      await downloadLabBundle(lab.path, lab.file);
+    } catch (error) {
+      toastStore.push(error instanceof Error ? error.message : 'Unable to export the lab bundle.', 'error');
+    } finally {
+      bundleExporting = null;
+    }
+  }
+
+  async function onBundleFileSelected(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !writableFolder) return;
+    await mutate(async () => {
+      bundleImportResult = await importLabBundle(file, currentFolder);
+      toastStore.push(`Imported "${bundleImportResult.lab.name}" (${bundleImportResult.artifact_count} configuration artifacts).`, 'success');
+      await load();
+    });
+  }
 
   function collectFolderPaths(node: ExplorerNode, into: Set<string>) {
     for (const child of node.folders) {
@@ -267,6 +299,19 @@
         on:click={createFolder}><FolderPlus size={14} /> New folder</button
       >
       <button
+        class="flex items-center gap-1.5 rounded-md border border-gray-700 px-3 py-2 text-xs text-gray-300 transition hover:border-blue-500 hover:text-white disabled:opacity-40"
+        disabled={busy || !writableFolder}
+        data-testid="labs-import-bundle"
+        on:click={() => bundleInput.click()}><Upload size={14} /> Import bundle</button
+      >
+      <input
+        bind:this={bundleInput}
+        type="file"
+        accept=".tar.gz,.tgz,.tar"
+        class="hidden"
+        on:change={onBundleFileSelected}
+      />
+      <button
         class="flex items-center gap-1.5 rounded-md border border-blue-500 px-3 py-2 text-xs text-blue-200 transition hover:bg-blue-500/10 disabled:opacity-40"
         disabled={busy || !writableFolder}
         on:click={createLab}><FilePlus size={14} /> New lab</button
@@ -303,7 +348,7 @@
              5-column template clipped between the sidebar and ~1280px).
              Below sm the single column puts actions on their own row. -->
         <div
-          class="grid grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-1 border-b border-gray-800 px-3 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-500 sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4 md:grid-cols-[minmax(0,1fr)_6.5rem_auto] xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem]"
+          class="grid grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-1 border-b border-gray-800 px-3 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-500 sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4 md:grid-cols-[minmax(0,1fr)_6.5rem_auto] xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_15rem]"
         >
           <div>Name</div>
           <div class="hidden xl:block">Owner</div>
@@ -318,7 +363,7 @@
               role="option"
               aria-selected={selected === folder.path}
               tabindex="0"
-              class="group grid cursor-default grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4 md:grid-cols-[minmax(0,1fr)_6.5rem_auto] xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] {selected ===
+              class="group grid cursor-default grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4 md:grid-cols-[minmax(0,1fr)_6.5rem_auto] xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_15rem] {selected ===
               folder.path
                 ? 'bg-blue-500/15'
                 : 'hover:bg-gray-800/60'}"
@@ -357,7 +402,7 @@
               aria-selected={selected === lab.path}
               tabindex="0"
               data-testid={`lab-row-${lab.file}`}
-              class="group grid cursor-default grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4 md:grid-cols-[minmax(0,1fr)_6.5rem_auto] xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem] {selected ===
+              class="group grid cursor-default grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4 md:grid-cols-[minmax(0,1fr)_6.5rem_auto] xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_15rem] {selected ===
               lab.path
                 ? 'bg-blue-500/15'
                 : 'hover:bg-gray-800/60'}"
@@ -405,6 +450,11 @@
               </div>
               <div class="flex justify-end gap-1 opacity-100 transition xl:opacity-0 xl:group-hover:opacity-100 xl:group-focus-within:opacity-100">
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700" on:click|stopPropagation={() => openLab(lab)}>Open</button>
+                <button
+                  class="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700 disabled:opacity-30"
+                  disabled={busy || bundleExporting !== null}
+                  data-testid={`lab-export-bundle-${lab.file}`}
+                  on:click|stopPropagation={() => exportBundle(lab)}><Download size={12} /> {bundleExporting === lab.path ? 'Exporting…' : 'Export'}</button>
                 <button class="rounded px-2 py-1 text-xs text-gray-300 hover:bg-gray-700 disabled:opacity-30" disabled={busy} on:click|stopPropagation={() => openMovePicker(lab)}>Move…</button>
                 <button class="rounded px-2 py-1 text-xs text-red-300 hover:bg-red-500/10" on:click|stopPropagation={() => deleteLab(lab)}>Delete</button>
               </div>
@@ -431,6 +481,51 @@
       on:confirm={confirmDeleteLab}
       on:cancel={() => (labDeleteConfirm = null)}
     />
+  {/if}
+
+  {#if bundleImportResult}
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+      <div class="w-full max-w-lg rounded-2xl border border-gray-700 bg-gray-900 p-5" data-testid="bundle-import-summary">
+        <div class="text-[10px] uppercase tracking-[0.05em] text-gray-500">Lab bundle imported</div>
+        <h2 class="mt-2 text-lg font-semibold text-gray-100">{bundleImportResult.lab.name}</h2>
+        <p class="mt-1 text-xs text-gray-400">
+          Restored {bundleImportResult.artifact_count} configuration artifact{bundleImportResult.artifact_count === 1 ? '' : 's'}.
+          Live guest disks and running state are never imported.
+        </p>
+        {#if bundleImportResult.node_mapping.length > 0}
+          <ul class="mt-4 max-h-72 space-y-3 overflow-y-auto text-sm">
+            {#each bundleImportResult.node_mapping as mapping (mapping.node_id)}
+              <li class="rounded-lg border border-gray-800 bg-gray-950/60 p-3">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-medium text-gray-200">{mapping.node_name || `Node ${mapping.node_id}`}</span>
+                  <span class="text-[10px] uppercase tracking-wider {mapping.warnings.length ? 'text-amber-300' : 'text-emerald-300'}">
+                    {mapping.artifacts.length} artifact{mapping.artifacts.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <div class="mt-1 text-xs text-gray-500">
+                  {mapping.artifacts.map((artifact) => `${artifact.kind} (${artifact.name})`).join(', ')}
+                </div>
+                {#each mapping.warnings as warning}
+                  <div class="mt-1.5 text-xs text-amber-300">{describeBundleWarning(warning)}</div>
+                {/each}
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="mt-4 text-xs text-gray-500">The lab had no saved configuration artifacts to restore.</p>
+        {/if}
+        <div class="mt-5 flex justify-end gap-2">
+          <button
+            class="rounded-md border border-gray-700 px-3 py-2 text-[10px] uppercase tracking-[0.05em] text-gray-300 transition hover:border-blue-500 hover:text-white"
+            on:click={() => (bundleImportResult = null)}>Close</button
+          >
+          <button
+            class="rounded-md border border-blue-500 px-3 py-2 text-[10px] uppercase tracking-[0.05em] text-blue-200 transition hover:bg-blue-500/10"
+            on:click={() => { const target = bundleImportResult!.lab.path; bundleImportResult = null; goto(`/labs${target}`); }}>Open lab</button
+          >
+        </div>
+      </div>
+    </div>
   {/if}
 
   {#if movePicker}

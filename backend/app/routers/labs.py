@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
@@ -20,8 +21,9 @@ from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, Header, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -904,6 +906,150 @@ async def create_lab(
             "lock": lab.lock,
             "sat": request.sat,
         },
+    }
+
+
+@router.get(
+    "/{lab_path:path}/bundle",
+    dependencies=[LAB_ACCESS],
+    summary="Export a lab bundle with its platform-held configuration artifacts",
+)
+async def export_lab_bundle_route(
+    lab_path: str,
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Download the lab JSON plus NVRAM snapshots, config backups and #438 records (#696)."""
+    from app.services.lab_bundle import LabBundleError, export_lab_bundle
+
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+        await cluster_service.require_state(db)
+        bundle_path, manifest = await run_in_threadpool(
+            export_lab_bundle,
+            scoped_path,
+            data,
+            service=NodeRuntimeService(),
+            lab_file=_lab_file_path(scoped_path),
+        )
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+    except PermissionError:
+        return _json_error(403, {"code": 403, "status": "fail", "message": "Access denied."})
+    except LabBundleError as exc:
+        return _json_error(exc.status, {"code": exc.status, "status": "fail", "message": str(exc)})
+    except ClusterError as exc:
+        return exc.envelope()
+
+    try:
+        await audit_service.record(
+            "lab.bundle_export",
+            actor=current_user.username,
+            target_type="lab",
+            target_id=data.get("id"),
+            target_name=(data.get("meta") or {}).get("name"),
+            lab_path="/" + scoped_path,
+            lab_name=(data.get("meta") or {}).get("name"),
+            detail={
+                "lab_id": data.get("id"),
+                "artifact_count": len(manifest["artifacts"]),
+                "nodes": manifest["lab"]["nodes"],
+                "lab_sha256": manifest["lab"]["sha256"],
+            },
+        )
+    except Exception:
+        bundle_path.unlink(missing_ok=True)
+        raise
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(scoped_path).stem).strip("-") or "lab"
+    return FileResponse(
+        bundle_path,
+        media_type="application/gzip",
+        filename=f"{slug}-bundle.tar.gz",
+        background=BackgroundTask(bundle_path.unlink, missing_ok=True),
+    )
+
+
+@router.post(
+    "/import-bundle",
+    summary="Import a lab bundle with its platform-held configuration artifacts",
+)
+async def import_lab_bundle_route(
+    http_request: Request,
+    file: UploadFile = File(...),
+    path: str = Form(""),
+    name: str = Form(""),
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Validate and import a ``.tar.gz`` lab bundle as a fresh lab (#696)."""
+    from app.services.lab_bundle import LabBundleError, import_lab_bundle
+
+    base_name = (name or Path(file.filename or "imported.json").stem.replace("-bundle", "")).strip() or "Imported lab"
+    try:
+        filename = _new_lab_filename(current_user, LabMetaCreate(name=base_name, path=path))
+        require_permitted_destination(http_request, filename)
+    except ValueError:
+        return _json_error(400, {"code": 400, "status": "fail", "message": "Invalid destination lab path."})
+    except PermissionError as exc:
+        return _json_error(403, {"code": 403, "status": "fail", "message": str(exc)})
+
+    upload_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".bundle-upload-", suffix=".tar.gz", delete=False) as tmp:
+            upload_path = Path(tmp.name)
+            total = 0
+            while chunk := await file.read(1024 * 1024):
+                total += len(chunk)
+                if total > 512 * 1024 * 1024:
+                    return _json_error(413, {"code": 413, "status": "fail", "message": "The bundle exceeds the maximum upload size."})
+                tmp.write(chunk)
+        from app.routers import lab_build
+
+        principal = getattr(http_request.state, "api_token", None)
+        allow_external = principal is None or ("admin" in principal.scopes and principal.lab_prefix is None)
+        result = await import_lab_bundle(
+            upload_path,
+            db=db,
+            user=current_user,
+            destination_path=filename,
+            name=base_name,
+            allow_external=allow_external,
+            preflight=lab_build._preflight_service_hosts,
+        )
+    except LabBundleError as exc:
+        return _json_error(exc.status, {"code": exc.status, "status": "fail", "message": str(exc)})
+    except (HostNetError, HostNetInstanceIdMissing):
+        return _json_error(503, {"code": 503, "status": "fail", "message": "Unable to verify host networking. Retry when the network service is available."})
+    except ClusterError as exc:
+        return exc.envelope()
+    finally:
+        if upload_path is not None:
+            upload_path.unlink(missing_ok=True)
+
+    lab = result["lab"]
+    await audit_service.record(
+        "lab.bundle_import",
+        actor=current_user.username,
+        target_type="lab",
+        target_id=lab["id"],
+        target_name=lab["name"],
+        lab_path=lab["path"],
+        lab_name=lab["name"],
+        detail={
+            "lab_id": lab["id"],
+            "artifact_count": result["artifact_count"],
+            "nodes": len(result["node_mapping"]),
+            "warnings": sum(len(n["warnings"]) for n in result["node_mapping"]),
+        },
+    )
+    return {
+        "code": 201,
+        "status": "success",
+        "message": "Lab bundle imported.",
+        "data": result,
     }
 
 

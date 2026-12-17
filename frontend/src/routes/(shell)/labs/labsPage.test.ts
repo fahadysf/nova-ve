@@ -41,7 +41,7 @@ describe('Labs browser narrow layout (#682)', () => {
     expect(layout?.className).toContain('grid-cols-1');
     expect(layout?.className).toContain('lg:grid-cols-[16rem_1fr]');
     expect(row.className).toContain('grid-cols-[minmax(0,1fr)]');
-    expect(row.className).toContain('xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_11rem]');
+    expect(row.className).toContain('xl:grid-cols-[minmax(0,1fr)_8rem_7rem_6.5rem_15rem]');
   });
 
   it('keeps lab actions visible (not hover-only) below xl', async () => {
