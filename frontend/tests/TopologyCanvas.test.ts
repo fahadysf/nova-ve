@@ -463,7 +463,10 @@ describe('TopologyCanvas lab controls', () => {
     expect(screen.getByTestId('node-wipe-confirm-dialog')).toBeTruthy();
     expect(screen.getByText('Wipe node "edge-a"?')).toBeTruthy();
     expect(
-      screen.getByText('Its disks and saved configuration will be discarded. This cannot be undone.')
+      screen.getByText(/Its guest disks and saved configuration will be discarded\./)
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/Platform-held configuration backups \(IOL snapshots and disk configuration backups\) are kept\./)
     ).toBeTruthy();
     expect(apiMock.mock.calls.filter(([path]) => path === `${nodesPath}/1/wipe`)).toHaveLength(0);
 
@@ -895,6 +898,101 @@ describe('TopologyCanvas lab controls', () => {
     await fireEvent.click(screen.getByRole('button', { name: /network container type/i }));
     await fireEvent.click(screen.getByRole('button', { name: /bridge network/i }));
     expect(screen.getByTestId('network-config-modal')).toBeVisible();
+  });
+
+  it('confirms before purging config backups and posts to the purge route (#694)', async () => {
+    const node = { ...makeNode(1, 'edge-a', 0, capabilities), type: 'iol' as const };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+    const toast = vi.spyOn(toastStore, 'push').mockImplementation(() => {});
+    const openMenu = () => fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: {
+        type: 'nodecontextmenu',
+        detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') },
+      },
+    }));
+
+    try {
+      await openMenu();
+      await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-purge-backups'));
+      expect(screen.getByText('Purge backups for "edge-a"?')).toBeTruthy();
+      expect(screen.getByText(/Its guest disks are not touched\./)).toBeTruthy();
+      await fireEvent.click(screen.getByTestId('node-purge-confirm-cancel'));
+      expect(apiMock.mock.calls.filter(([path]) => String(path).includes('/config-backups/purge'))).toHaveLength(0);
+
+      await openMenu();
+      await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-purge-backups'));
+      apiMock.mockResolvedValueOnce({
+        code: 200,
+        status: 'success',
+        message: 'Purged 1 configuration backup.',
+        data: { retained: [], purged: [{ kind: 'iol-snapshot', name: 'iol-snapshot.tar', bytes: 12 }] },
+      });
+      await fireEvent.click(screen.getByTestId('node-purge-confirm-confirm'));
+      await waitFor(() => expect(apiMock).toHaveBeenCalledWith(
+        `${nodesPath}/1/config-backups/purge`,
+        expect.objectContaining({ method: 'POST' })
+      ));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('Purged 1 configuration backup.', 'success'));
+      expect(screen.queryByText('Purge backups for "edge-a"?')).toBeNull();
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
+  it('hides purge backups for running nodes and keeps the dialog open on failure (#694)', async () => {
+    const running = { ...makeNode(1, 'edge-a', 2, capabilities), type: 'iol' as const };
+    const view = renderCanvas({ '1': running });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+    const openMenu = () => fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: {
+        type: 'nodecontextmenu',
+        detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') },
+      },
+    }));
+    await openMenu();
+    expect(screen.queryByTestId('node-menu-purge-backups')).toBeNull();
+    view.unmount();
+
+    renderCanvas({ '1': { ...running, status: 0 } });
+    await openMenu();
+    await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-purge-backups'));
+    apiMock.mockRejectedValueOnce(new Error('host unreachable'));
+    await fireEvent.click(screen.getByTestId('node-purge-confirm-confirm'));
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(
+      `${nodesPath}/1/config-backups/purge`,
+      expect.objectContaining({ method: 'POST' })
+    ));
+    expect(screen.getByText('Purge backups for "edge-a"?')).toBeTruthy();
+  });
+
+  it('reports retained configuration backups after a wipe (#694)', async () => {
+    const node = { ...makeNode(1, 'edge-a', 0, capabilities), type: 'iol' as const };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+    const toast = vi.spyOn(toastStore, 'push').mockImplementation(() => {});
+    try {
+      await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+        detail: {
+          type: 'nodecontextmenu',
+          detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') },
+        },
+      }));
+      await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Wipe' }));
+      apiMock.mockResolvedValueOnce({
+        code: 200,
+        status: 'success',
+        message: 'Node cleared (80053). Platform-held configuration backups were kept.',
+        data: { retained: [{ kind: 'iol-snapshot', name: 'iol-snapshot.tar', bytes: 12 }], purged: [] },
+      });
+      await fireEvent.click(screen.getByTestId('node-wipe-confirm-confirm'));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(
+        'Node wiped. Kept 1 platform configuration backup.',
+        'success'
+      ));
+    } finally {
+      toast.mockRestore();
+    }
   });
 
   it('saves a stopped IOL snapshot once and reports the server response', async () => {

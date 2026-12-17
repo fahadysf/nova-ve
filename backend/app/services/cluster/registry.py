@@ -189,7 +189,7 @@ class ClusterRegistry:
                 "error": result.get("error") or "The node could not be confirmed stopped.",
             }
             changes["error"] = result["error"]
-        if succeeded and action == "wipe" and result.get("has_data") is False:
+        if succeeded and action in ("wipe", "config_purge") and result.get("has_data") is False:
             changes["data_host_id"] = None
         self.update(key, **changes)
         if not succeeded:

@@ -232,7 +232,7 @@ def _schedule_recorder(monkeypatch) -> list:
     monkeypatch.setattr(labs.cluster_registry, "remote", lambda lab_id, node_id: None)
 
     async def run_mutation(operation, data, node_id):
-        operation()
+        return operation(), False
 
     monkeypatch.setattr(labs, "run_mutation", run_mutation)
     return scheduled

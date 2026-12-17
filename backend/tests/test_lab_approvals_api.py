@@ -348,6 +348,46 @@ async def test_the_approval_belongs_to_one_credential_and_one_lab(app, env):
     assert env.wipes == []
 
 
+async def test_purge_approval_uses_purge_effects_and_passes_purge_flag(app, env, monkeypatch):
+    from app.routers.lab_approvals import PURGE_EFFECTS, WIPE_EFFECTS
+
+    seen: list[bool] = []
+
+    async def recording_wipe(lab_path, node_id, *, current_user, db, purge=False):
+        seen.append(purge)
+        return {
+            "code": 200,
+            "status": "success",
+            "message": "Node cleared (80053).",
+            "data": {
+                "retained": [],
+                "purged": [{"kind": "iol-snapshot", "name": "iol-snapshot.tar", "bytes": 12}],
+            },
+        }
+
+    monkeypatch.setattr(labs, "wipe_node", recording_wipe)
+    async with _client(app, CI) as token:
+        normal = await _draft(token, (1,))
+        drafted = await token.post(DRAFT, json={"node_ids": [1], "purge": True})
+        assert drafted.status_code == 201, drafted.text
+        approval = drafted.json()["data"]
+
+    assert normal["purge"] is False
+    assert "Keeps platform-held configuration backups (IOL snapshots and disk configuration archives)." in normal["effects"]
+    assert approval["purge"] is True
+    assert approval["effects"] == PURGE_EFFECTS
+    assert approval["effects"] != WIPE_EFFECTS
+
+    await _approve(app, approval)
+    async with _client(app, CI) as token:
+        applied = await token.post(APPLY, json={"approval_id": approval["id"]})
+
+    assert applied.status_code == 200, applied.text
+    assert seen == [True]
+    result = applied.json()["data"]["results"][0]
+    assert result["purged_configs"] == [{"kind": "iol-snapshot", "name": "iol-snapshot.tar", "bytes": 12}]
+
+
 async def test_an_approved_wipe_runs_once_for_exactly_its_nodes(app, env, audit_events):
     env.registry.running.add(("ops-lab", 2))
     async with _client(app, CI) as token:

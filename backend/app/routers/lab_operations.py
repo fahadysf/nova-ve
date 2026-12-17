@@ -203,8 +203,10 @@ class _Target:
         self.http: int | None = None
         self.timed_out = False
 
-    def succeeded(self, desired: ObservedState, after: dict, *, wiped: bool = False) -> None:
+    def succeeded(self, desired: ObservedState, after: dict, *, wiped: bool = False,
+                  wipe_summary: dict | None = None) -> None:
         self.after = after
+        self.wipe_summary = wipe_summary or {}
         if not wiped and self.before["state"] == desired:
             self.outcome = "unchanged"
             self.message = f"Node was already {desired}."
@@ -234,6 +236,8 @@ class _Target:
             code=self.code,
             message=self.message,
             timed_out=self.timed_out,
+            retained_configs=list(getattr(self, "wipe_summary", {}).get("retained") or []),
+            purged_configs=list(getattr(self, "wipe_summary", {}).get("purged") or []),
         )
 
 
@@ -329,7 +333,7 @@ async def _run_targets(handler_name: str, lab_path: str, selected: list[int], ta
                        runtime: NodeRuntimeService, lab_id: str, desired: ObservedState,
                        user: UserRead, db: AsyncSession,
                        fingerprints: dict[int, list] | None = None,
-                       authorize: _Authorize | None = None) -> None:
+                       authorize: _Authorize | None = None, *, purge: bool = False) -> None:
     """Run the existing per-node handler for each target, in order.
 
     Start and stop are bound to ``lab_id`` and to each node as it was
@@ -357,7 +361,12 @@ async def _run_targets(handler_name: str, lab_path: str, selected: list[int], ta
                 continue
         try:
             with labs.selected_node(lab_id, fingerprint):
-                response = await handler(lab_path, node_id, current_user=user, db=db)
+                if handler_name == "wipe_node" and purge:
+                    response = await labs.wipe_node(
+                        lab_path, node_id, current_user=user, db=db, purge=True
+                    )
+                else:
+                    response = await handler(lab_path, node_id, current_user=user, db=db)
         except LabLockTimeout as exc:
             target.failed("busy", str(exc) or "Lab is busy; retry in 2s", 503)
         except LabMembershipPathError:
@@ -374,7 +383,12 @@ async def _run_targets(handler_name: str, lab_path: str, selected: list[int], ta
         else:
             after = (await _snapshot(runtime, lab_id, [node_id]))[node_id]
             if isinstance(response, dict) and response.get("code") == 200:
-                target.succeeded(desired, after, wiped=handler_name == "wipe_node")
+                target.succeeded(
+                    desired,
+                    after,
+                    wiped=handler_name == "wipe_node",
+                    wipe_summary=response.get("data") if handler_name == "wipe_node" else None,
+                )
             else:
                 code, message, http = _classify(response if isinstance(response, dict) else {})
                 target.failed(code, message, http, after)

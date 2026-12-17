@@ -497,6 +497,7 @@ class LinkControl(LinkTarget):
 
 class WipeDraft(LabTarget):
     node_ids: list[int] = Field(min_length=1, max_length=200)
+    purge: bool = Field(False, description="Also destroy platform-held configuration backups (IOL snapshots and disk archives).")
 
 
 class WipeTarget(LabTarget):
@@ -1524,7 +1525,7 @@ async def _request_wipe(request, principal, credential, args):
     lab = quote(_filename(principal, args.lab))
     result = await _rest(
         request, credential, "POST", f"/api/labs/{lab}/nodes/wipe/approvals",
-        body={"node_ids": args.node_ids},
+        body={"node_ids": args.node_ids, "purge": args.purge},
     )
     return result["data"]
 

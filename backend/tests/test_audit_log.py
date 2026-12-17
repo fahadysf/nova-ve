@@ -1056,7 +1056,7 @@ def lab_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(NodeRuntimeService, "start_node", _start)
     monkeypatch.setattr(NodeRuntimeService, "stop_node", lambda self, data, node_id: None)
-    monkeypatch.setattr(NodeRuntimeService, "wipe_node", lambda self, data, node_id: None)
+    monkeypatch.setattr(NodeRuntimeService, "wipe_node", lambda self, data, node_id, **kwargs: None)
     monkeypatch.setattr(
         NodeRuntimeService, "enrich_node", lambda self, lab_id, node_id, node: dict(node)
     )
@@ -1612,7 +1612,7 @@ class TestLabManagementEvents:
 
     async def test_wipe_all(self, audit_events, lab_env, monkeypatch):
         monkeypatch.setattr("app.routers.manage._labs_dir_from_config", lambda: lab_env.labs_dir)
-        monkeypatch.setattr(NodeRuntimeService, "wipe_node", lambda self, data, node_id: None)
+        monkeypatch.setattr(NodeRuntimeService, "wipe_node", lambda self, data, node_id, **kwargs: None)
 
         response = await manage.wipe_lab(LAB_FILE, current_user=_admin())
 

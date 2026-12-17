@@ -162,7 +162,8 @@ SEMANTICS = {
     "read": "Reports the running and the startup configuration separately.",
     "set": "Saves the reviewed running configuration as the startup configuration. "
            "Arbitrary startup configuration text cannot be written.",
-    "wipe": "Wiping the node discards its disk and with it the saved startup configuration.",
+    "wipe": "Wiping the node discards its disk and with it the saved startup configuration. "
+            "Platform-held configuration backups survive wipe unless explicitly purged.",
 }
 
 _MESSAGES: dict[str, tuple[int, str]] = {

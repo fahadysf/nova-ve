@@ -1009,7 +1009,7 @@ def _manifest_of(path: Path) -> dict[str, Any] | None:
 def list_config_backup_archives(work_dir: Path) -> list[dict[str, Any]]:
     """Every published archive of a node, newest first, with a summary."""
     directory = work_dir / _BACKUP_DIR_NAME
-    if not directory.is_dir():
+    if directory.is_symlink() or not directory.is_dir():
         return []
     try:
         entries = sorted(directory.iterdir(), key=lambda path: path.name)
