@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from app.services.audit_service import _EVENT_RE
 from app.services.cluster.registry import cluster_registry
 from tests.test_lab_edits_api import (  # noqa: F401  (fixtures)
     LAB,
@@ -314,7 +315,9 @@ async def test_migrate_renames_overlays_behind_links_and_saves_the_layout(client
     assert _layout_of(lab_root)["attached"][0]["id"] == disk_id
     assert not (work / DISKS_JOURNAL).exists()
     # The migration is one audited, broadcast event.
-    assert [entry.event for entry in trail.audit] == ["node.disks.migrate"]
+    events = [entry.event for entry in trail.audit]
+    assert events == ["node.disk_migrate"]
+    assert all(_EVENT_RE.fullmatch(event) for event in events)
     assert trail.published[-1][1] == "node_updated"
 
 
