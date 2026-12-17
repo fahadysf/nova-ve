@@ -271,7 +271,7 @@ def plan_qemu_disks(node: dict[str, Any], disks: list[QemuDiskSpec]) -> list[tup
         return [
             (
                 QemuDiskSpec(
-                    bus=bus,
+                    bus=_QEMU_DISK_BUS_TO_SPEC[bus][0],
                     slot_letter="a",
                     slot_index=0,
                     base_path=disks[0].base_path if disks else Path(_QEMU_SINGLE_OVERLAY_NAME),
@@ -4058,7 +4058,7 @@ class NodeRuntimeService:
                 "-drive", f"file={overlay},if=none,id=drive-sata-disk0,format=qcow2,cache=writeback",
                 "-device", "ide-hd,bus=ahci0.0,drive=drive-sata-disk0,id=drive-sata-disk0,bootindex=1",
             ]
-        if spec.bus == "ide":
+        if spec.bus == "hd":
             return ["-drive", f"file={overlay},if=ide,cache=writeback,format=qcow2"]
         if spec.bus == "virtio":
             return ["-drive", f"file={overlay},if=virtio,cache=writeback,format=qcow2"]
