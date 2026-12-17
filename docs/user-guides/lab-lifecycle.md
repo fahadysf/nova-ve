@@ -64,6 +64,12 @@ Templates that declare a configuration recipe — VyOS does, for the saved `conf
 
 The backup is read-only: the node's disk is never written to, and the platform never issues a command inside the guest. Missing optional recipe files are noted in the manifest; a missing required file fails the backup. Each node keeps its backups under its runtime directory, a new capture never overwrites an earlier one, and **wipe** keeps them; **Purge backups…** or deleting the node or lab removes them. The archive can contain private device configuration, so store and share it accordingly.
 
+## Exporting and importing a lab bundle
+
+On the **Labs** page, **Export** on a lab row downloads one `.tar.gz` bundle holding the lab's topology plus its platform-held configuration records: IOL and Dynamips NVRAM snapshots, configuration backup archives, and finished startup-config console read/save records. Live guest disks and running state are never included.
+
+**Import bundle** in the Labs toolbar uploads a bundle into the current folder as a **new lab** with a fresh identity, so importing next to the original never overwrites its runtime files. Every archive and manifest checksum is verified before anything is created; corrupt bundles are refused. After import, a summary lists the restored artifacts per node and flags any nodes whose template or image changed since export. Bundles can contain private device configuration, so store and share them accordingly.
+
 ## Deleting a lab
 
 From the **Labs** page:

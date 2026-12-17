@@ -182,6 +182,29 @@ captured-at, per-capture file count and bytes, and the manifest digest.
 Audit events carry ids, counts and digests — never configuration text. The
 lab assistant can neither list nor download backups.
 
+## Lab bundle export and import (#696)
+
+A lab can be exported as one portable `.tar.gz` bundle carrying the lab JSON
+plus its platform-held configuration records — never live guest disks or
+running state:
+
+- IOL/IOU (`iol-snapshot.tar`) and Dynamips (`dynamips-snapshot.tar`) NVRAM
+  snapshots;
+- every published configuration backup under `config-backups/`;
+- finished startup-config console read/save run records and captures (#438).
+
+`bundle.json` records each artifact's node, kind, method/consistency (or run
+status), byte count and SHA-256. Export is available from the **Export**
+button on a lab row (or `GET /api/labs/{lab}/bundle`); API tokens need the
+`console:config` scope.
+
+**Import bundle** on the Labs page (or `POST /api/labs/import-bundle`,
+`labs:write` scope) verifies the outer archive, the manifest hashes and every
+inner snapshot/backup archive before creating a **new lab identity** — so
+importing alongside the original lab never overwrites its runtime state.
+Nodes whose template or image changed since export are annotated in the
+per-node mapping report shown after import.
+
 ## Host prerequisites
 
 - `libguestfs-tools` on the host running the node (the `guestfish`
