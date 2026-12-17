@@ -1118,9 +1118,10 @@ describe('TopologyCanvas lab controls', () => {
       new Response('archive', { headers: { 'Content-Type': 'application/x-tar' } })
     );
     const createUrl = vi.fn(() => 'blob:mock-snapshot');
+    const revokeUrl = vi.fn();
     vi.stubGlobal('URL', Object.assign(class extends URL {}, {
       createObjectURL: createUrl,
-      revokeObjectURL: vi.fn(),
+      revokeObjectURL: revokeUrl,
     }));
     const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const openMenu = () => fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
@@ -1140,6 +1141,7 @@ describe('TopologyCanvas lab controls', () => {
       ));
       await waitFor(() => expect(download).toHaveBeenCalledTimes(1));
       expect(download.mock.contexts[0]).toMatchObject({ download: 'node-1-dynamips-snapshot.tar' });
+      await waitFor(() => expect(revokeUrl).toHaveBeenCalledWith('blob:mock-snapshot'));
     } finally {
       toast.mockRestore();
       fetchMock.mockRestore();
