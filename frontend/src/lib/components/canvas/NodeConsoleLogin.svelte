@@ -1,10 +1,6 @@
 <!-- Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com> -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-  Console sign-in of a node (#561). The assistant types it at the console's
-  prompts and an HTML5 telnet console opens signed in with it. Write-only:
-  the API reports which fields are saved, and the inputs never show a stored value.
--->
 <script lang="ts">
   import { onMount } from 'svelte';
   import { toastStore } from '$lib/stores/toasts';
