@@ -288,6 +288,26 @@ def _running(monkeypatch, running=True):
     monkeypatch.setattr(NodeRuntimeService, "_runtime_record", lambda self, *a, **k: record)
 
 
+async def test_single_ide_disk_keeps_its_slot_and_overlay_on_migration(client, lab_root):
+    write_lab(lab_root)
+    doc = _saved(lab_root)
+    doc["nodes"]["1"]["extras"]["disk_bus"] = "ide"
+    write_raw(lab_root, json.dumps(doc))
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    overlay = work / "virtioa.qcow2"
+    overlay.write_bytes(b"CONFIG")
+
+    inventory = await client.get(DISKS.format(node_id=1))
+    migrated = await client.post(MIGRATE.format(node_id=1), json={})
+    for response in (inventory, migrated):
+        assert response.status_code == 200, response.text
+        [disk] = response.json()["data"]["attached"]
+        assert (disk["bus"], disk["slot_name"], disk["boot"]) == ("hd", "hda", True)
+    assert overlay.is_symlink()
+    assert overlay.read_bytes() == b"CONFIG"
+
+
 async def test_migrate_renames_overlays_behind_links_and_saves_the_layout(client, lab_root, trail):
     write_lab(lab_root)
     work = _work(lab_root)
