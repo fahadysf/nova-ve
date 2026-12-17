@@ -47,13 +47,13 @@ Stopping a Docker node removes its container, so files written inside it are gon
 
 Canvas changes are saved automatically. Every change you make on the canvas — adding / removing nodes, adding / removing links, moving nodes and networks — is committed to the lab JSON server-side as you make it. The frontend treats the lab JSON as the canonical source of truth, and re-fetches it whenever the live runtime view needs reconciliation.
 
-### Saving an IOL or IOU snapshot
+### Saving an IOL, IOU or Dynamips snapshot
 
-Save the device configuration into native NVRAM before stopping the node. Then choose **Save snapshot** in its right-click menu. This captures the last stopped run and replaces any snapshot previously saved for that node.
+Save the device configuration inside the guest (`write memory`) and stop the node. Then choose **Save snapshot** in its right-click menu. This captures the last stopped run's NVRAM state and replaces any snapshot previously saved for that node. Capturing while the node is running is refused.
 
-**Saved** startup mode uses a fresh copy of this snapshot. **Unconfigured** preserves the node's native IOL NVRAM. Older labs with the **Exported** startup setting now use **Unconfigured** behavior.
+**Saved** startup mode (the node's **Config** field) boots from a private copy of this snapshot on the next start; writes during that run do not alter the saved snapshot until you capture again. **Unconfigured** uses the node's native NVRAM instead. Older IOL labs with the **Exported** startup setting now use **Unconfigured** behavior.
 
-Choose **Export snapshot** in the node's right-click menu to download the existing snapshot as a TAR archive. The action is available while the node is running or stopped. The archive can contain private device configuration, so store and share it accordingly. **Wipe** keeps the saved snapshot so a later **Saved** start can still materialize it; **Purge backups…** (or deleting the node or lab) removes it.
+Choose **Export snapshot** in the node's right-click menu to download the existing snapshot as a TAR archive. The action is available while the node is running or stopped. For Dynamips nodes the archive holds a `manifest.json` (platform, capture time, per-file SHA-256) plus the VM's ROM/NVRAM file and any ROMMON variables under `files/`. The archive can contain private device configuration, so store and share it accordingly. **Wipe** keeps the saved snapshot so a later **Saved** start can still materialize it; **Purge backups…** (or deleting the node or lab) removes it.
 
 ### Backing up node configuration
 

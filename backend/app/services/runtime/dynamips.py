@@ -24,6 +24,7 @@ VM is identified by a name that embeds the lab + node IDs.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -40,6 +41,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from app.services import runtime_pids
+from app.services.runtime.dynamips_snapshot import (
+    DynamipsSnapshotError,
+    DynamipsSnapshotStore,
+)
 from app.services.template_service import (
     DYNAMIPS_ETHERNET_ONLY,
     DYNAMIPS_MIDPLANE_OPTIONS,
@@ -53,6 +58,16 @@ from app.services.template_service import (
 
 
 _logger = logging.getLogger("nova-ve.runtime.dynamips")
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 _RUNTIME_ROOT = Path("/var/lib/nova-ve/runtime")
@@ -416,6 +431,7 @@ class DynamipsLauncher:
         attachments: Iterable[dict[str, Any]],
         console_port: int,
         tap_factory,
+        node_work_dir: Path | None = None,
     ) -> dict[str, Any]:
         """Bring one Dynamips VM up and return the runtime record.
 
@@ -456,14 +472,28 @@ class DynamipsLauncher:
             self._next_vm_id += 1
             work_dir = _DYNAMIPS_VM_ROOT / vm_name
             work_dir.mkdir(parents=True, exist_ok=True)
-            client.request(f"hypervisor working_dir {_DYNAMIPS_VM_ROOT}")
-
-            # 1. Create the VM under the generic ``vm`` namespace — in
-            #    dynamips 0.2.14 only ``vm create`` exists; the
-            #    platform-prefixed modules (c3600/c7200) have no
-            #    ``create`` command.
-            client.request(f"vm create {vm_name} {vm_id} {platform}")
+            # #695: a Saved start materializes the captured NVRAM snapshot
+            # into a private workspace so the run never mutates the snapshot
+            # or the base NVRAM files. ``hypervisor working_dir`` is issued
+            # under the launcher lock immediately before ``vm create``.
+            persisted_extras = node.get("extras") or {}
+            saved_work: Path | None = None
+            if persisted_extras.get("config") == "Saved":
+                try:
+                    saved_work = DynamipsSnapshotStore.materialize(
+                        node_work_dir or work_dir, platform=platform, vm_name=vm_name
+                    )
+                except DynamipsSnapshotError as exc:
+                    raise DynamipsError(str(exc)) from exc
+            vm_work_dir = saved_work if saved_work is not None else _DYNAMIPS_VM_ROOT
             try:
+                client.request(f"hypervisor working_dir {vm_work_dir}")
+
+                # 1. Create the VM under the generic ``vm`` namespace — in
+                #    dynamips 0.2.14 only ``vm create`` exists; the
+                #    platform-prefixed modules (c3600/c7200) have no
+                #    ``create`` command.
+                client.request(f"vm create {vm_name} {vm_id} {platform}")
                 # 2. Per-VM configuration. Everything common (RAM, IOS
                 #    image, idle-PC, console port) lives in the ``vm``
                 #    namespace; only hardware-shape knobs (chassis, NPE)
@@ -497,7 +527,6 @@ class DynamipsLauncher:
                 #    Build a slot inventory from the template, then emit
                 #    slot_add_binding for each slot that isn't pre-bound
                 #    at vm create time (c3725 slot 0 is motherboard-fixed).
-                persisted_extras = node.get("extras") or {}
                 inventory = self._build_slot_inventory(
                     platform, template, legacy=persisted_extras.get(DYNAMIPS_ETHERNET_ONLY) is not True,
                 )
@@ -537,14 +566,26 @@ class DynamipsLauncher:
                     tap_names.append(tap)
                     nio_names.append(nio_name)
 
-                # 5. Start the VM.
+                # 5. Start the VM, then restore the shared hypervisor's
+                # working_dir: it is a process-wide chdir() in dynamips, and
+                # leaving it inside a per-node Saved workspace would pollute
+                # calibration VMs or point at a deleted directory.
                 client.request(f"vm start {vm_name}")
+                client.request(f"hypervisor working_dir {_DYNAMIPS_VM_ROOT}")
             except Exception:
                 # Best-effort teardown of the half-built VM so a retry can succeed.
                 # Use _purge_vm_locked (clean_delete) — the partial VM has no
                 # startup-config worth keeping and leaving files behind would break
                 # the next attempt's directory layout.
+                # clean_delete runs while cwd is still the launch workspace so
+                # it only unlinks this attempt's files, never base NVRAM/flash.
                 self._purge_vm_locked(client, vm_name)
+                try:
+                    client.request(f"hypervisor working_dir {_DYNAMIPS_VM_ROOT}")
+                except DynamipsError:
+                    pass
+                if saved_work is not None:
+                    DynamipsSnapshotStore.discard_work(saved_work.parent, saved_work.name)
                 raise
 
             runtime = {
@@ -554,6 +595,7 @@ class DynamipsLauncher:
                 "vm_name": vm_name,
                 "vm_id": vm_id,
                 "platform": platform,
+                "workspace": saved_work.name if saved_work is not None else ".",
                 # External port: what guacd dials via host.docker.internal.
                 # Internal port: what dynamips bound on 127.0.0.1. The
                 # runtime service bridges them with a 0.0.0.0 proxy.
@@ -645,6 +687,52 @@ class DynamipsLauncher:
     def is_alive(self, runtime: dict[str, Any]) -> bool:
         return self._vm_status(runtime) == "2"
 
+    def vm_running_state(
+        self,
+        vm_name: str,
+        hypervisor_port: int | None,
+        hypervisor_pid: int | None = None,
+    ) -> bool | None:
+        """Whether ``vm_name`` is running on its recorded hypervisor.
+
+        Never spawns a hypervisor: if this launcher owns the recorded port it
+        reuses its client; otherwise it probes the existing listener with a
+        short-lived read-only connection. Returns ``True`` (running),
+        ``False`` (confirmed stopped or hypervisor gone), or ``None`` when
+        liveness cannot be verified.
+        """
+        if not hypervisor_port or not 1 <= hypervisor_port <= 65535:
+            return None
+        with self._lock:
+            if self._hypervisor_port == hypervisor_port and self._hypervisor_proc is not None:
+                if not self._hypervisor_running():
+                    return False
+                if self._client is None:
+                    return None
+                client = self._client
+                try:
+                    if not self._vm_list_contains(client, vm_name):
+                        return False
+                    return client.request(f"vm get_status {vm_name}").lines[-1].strip() != "0"
+                except (DynamipsError, OSError):
+                    client.close()
+                    return None
+        if hypervisor_pid and not _pid_alive(hypervisor_pid):
+            return False
+        probe = HypervisorClient(hypervisor_port)
+        try:
+            if not self._vm_list_contains(probe, vm_name):
+                return False
+            return probe.request(f"vm get_status {vm_name}").lines[-1].strip() != "0"
+        except DynamipsError as exc:
+            if "connection refused" in str(exc).lower():
+                return False
+            return None
+        except OSError as exc:
+            return False if exc.errno in (errno.ECONNREFUSED, errno.ECONNRESET) else None
+        finally:
+            probe.close()
+
     def quota_liveness(self, runtime: dict[str, Any]) -> bool | None:
         """An unreachable hypervisor cannot prove that a VM freed its quota."""
         status = self._vm_status(runtime)
@@ -694,6 +782,7 @@ class DynamipsLauncher:
 
         with self._lock:
             client = self._client_locked()
+            client.request(f"hypervisor working_dir {_DYNAMIPS_VM_ROOT}")
             client.request(f"vm create {vm_name} {vm_id} {platform}")
             try:
                 client.request(f"vm set_ram {vm_name} {ram}")

@@ -1104,6 +1104,50 @@ describe('TopologyCanvas lab controls', () => {
     }
   });
 
+  it('captures and exports a Dynamips NVRAM snapshot via /config-snapshot (#695)', async () => {
+    const node = {
+      ...makeNode(1, 'r1', 0, capabilities),
+      type: 'dynamips' as const,
+      config_capabilities: { save: 'native-nvram' as const, snapshot: 'nvram' as const, checkpoint: 'none' as const },
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+    const toast = vi.spyOn(toastStore, 'push').mockImplementation(() => {});
+    apiMock.mockResolvedValueOnce({ code: 200, status: 'success', message: 'Dynamips snapshot captured.', data: {} });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('archive', { headers: { 'Content-Type': 'application/x-tar' } })
+    );
+    const createUrl = vi.fn(() => 'blob:mock-snapshot');
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, {
+      createObjectURL: createUrl,
+      revokeObjectURL: vi.fn(),
+    }));
+    const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const openMenu = () => fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+
+    try {
+      await openMenu();
+      await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Save snapshot' }));
+      await waitFor(() => expect(apiMock).toHaveBeenCalledWith(`${nodesPath}/1/config-snapshot`, { method: 'POST' }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('Dynamips snapshot captured.', 'success'));
+
+      await openMenu();
+      await fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Export snapshot' }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+        '/api/labs/lab-hotplug/nodes/1/config-snapshot', expect.objectContaining({ credentials: 'include' })
+      ));
+      await waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+      expect(download.mock.contexts[0]).toMatchObject({ download: 'node-1-dynamips-snapshot.tar' });
+    } finally {
+      toast.mockRestore();
+      fetchMock.mockRestore();
+      download.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('cancels a snapshot download when the canvas switches labs', async () => {
     const view = renderCanvas({ '1': { ...makeNode(1, 'edge-a', 0, capabilities), type: 'iol' } });
     let finish!: (response: Response) => void;

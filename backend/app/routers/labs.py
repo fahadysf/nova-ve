@@ -2833,18 +2833,25 @@ async def capture_iol_snapshot(
 class _IolSnapshotDownload(Response):
     media_type = "application/x-tar"
 
-    def __init__(self, lab_data: dict, node_id: int):
+    def __init__(self, lab_data: dict, node_id: int, *, generic: bool = False):
         super().__init__()
         self.lab_data = lab_data
         self.node_id = node_id
+        self.generic = generic
 
     async def __call__(self, scope, receive, send):
         # Acquire the descriptor inside the ASGI response lifetime, so cancellation
         # between the route returning and the response starting cannot leak it.
         try:
-            archive, cancelled = await run_mutation(
-                lambda: NodeRuntimeService().open_iol_snapshot(self.lab_data, self.node_id)
-            )
+            if self.generic:
+                (archive, filename), cancelled = await run_mutation(
+                    lambda: NodeRuntimeService().open_config_snapshot(self.lab_data, self.node_id)
+                )
+            else:
+                archive, cancelled = await run_mutation(
+                    lambda: NodeRuntimeService().open_iol_snapshot(self.lab_data, self.node_id)
+                )
+                filename = f"node-{self.node_id}-iol-snapshot.tar"
         except NodeRuntimeError as exc:
             error = _json_error(400, {"code": 400, "status": "fail", "message": str(exc)})
             await error(scope, receive, send)
@@ -2856,7 +2863,7 @@ class _IolSnapshotDownload(Response):
                 iter(partial(archive.read, 64 * 1024), b""),
                 media_type=self.media_type,
                 headers={
-                    "Content-Disposition": f'attachment; filename="node-{self.node_id}-iol-snapshot.tar"',
+                    "Content-Disposition": f'attachment; filename="{filename}"',
                     "Cache-Control": "private, no-store",
                 },
             )
@@ -2886,6 +2893,86 @@ async def download_iol_snapshot(
     except PermissionError:
         return _json_error(403, {"code": 403, "status": "fail", "message": "Access denied."})
     return _IolSnapshotDownload(data, node_id)
+
+
+@router.post(
+    "/{lab_path:path}/nodes/{node_id}/config-snapshot",
+    dependencies=[LAB_ACCESS],
+    summary="Capture a node NVRAM snapshot",
+)
+async def capture_config_snapshot(
+    lab_path: str,
+    node_id: int,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Capture an explicitly saved NVRAM snapshot for IOL/IOU or Dynamips (#695)."""
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = _read_lab_data(scoped_path)
+        _, cancelled = await run_mutation(
+            lambda: NodeRuntimeService().capture_config_snapshot(data, node_id)
+        )
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except FileNotFoundError:
+        return {
+            "code": 404,
+            "status": "fail",
+            "message": "Lab does not exist (60038).",
+        }
+    except NodeRuntimeError as e:
+        return {
+            "code": 400,
+            "status": "fail",
+            "message": str(e),
+        }
+    except PermissionError as e:
+        return {
+            "code": 403,
+            "status": "fail",
+            "message": str(e),
+        }
+
+    node = (data.get("nodes") or {}).get(str(node_id)) or {}
+    is_dynamips = node.get("type") == "dynamips"
+    await notify_after_mutation(
+        audit_service.record(
+            "node.dynamips_snapshot" if is_dynamips else "node.iol_snapshot",
+            actor=current_user.username,
+            **audit_service.node_context(data, node_id, scoped_path),
+        ),
+        cancelled,
+    )
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Dynamips snapshot captured." if is_dynamips else "IOL snapshot captured.",
+    }
+
+
+@router.get(
+    "/{lab_path:path}/nodes/{node_id}/config-snapshot",
+    dependencies=[LAB_ACCESS],
+    summary="Download a node NVRAM snapshot",
+    response_class=_IolSnapshotDownload,
+    status_code=200,
+    responses={200: {"content": {"application/x-tar": {"schema": {"type": "string", "format": "binary"}}}}},
+)
+async def download_config_snapshot(
+    lab_path: str,
+    node_id: int,
+    current_user: UserRead = Depends(get_current_user),
+):
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+    except LegacyLabSchemaError as exc:
+        return _json_error(422, _legacy_schema_response(exc))
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+    except PermissionError:
+        return _json_error(403, {"code": 403, "status": "fail", "message": "Access denied."})
+    return _IolSnapshotDownload(data, node_id, generic=True)
 
 
 @router.post(

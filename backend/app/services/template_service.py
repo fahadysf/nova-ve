@@ -1129,6 +1129,17 @@ def _dynamips_extras_schema(platform: str = "c7200") -> list[dict[str, Any]]:
             "runtime": True,
         }
     )
+    schema.append(
+        {
+            "key": "config",
+            "label": "Config",
+            "type": "select",
+            "options": IOL_CONFIG_OPTIONS,
+            "default": "Unconfigured",
+            "stoppedOnly": True,
+            "runtime": True,
+        }
+    )
     return schema
 
 

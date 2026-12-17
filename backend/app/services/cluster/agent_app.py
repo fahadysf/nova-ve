@@ -70,6 +70,11 @@ def create_agent_app(core: AgentCore, host_id: str) -> FastAPI:
         handle = core.open_iol_snapshot(body["lab"], int(body["node_id"]))
         return _tar_stream(handle)
 
+    @router.post("/config-snapshot")
+    def config_snapshot(body: dict[str, Any]):
+        handle = core.open_config_snapshot(body["lab"], int(body["node_id"]))
+        return _tar_stream(handle)
+
     @router.post("/config-backup")
     def config_backup(body: dict[str, Any]):
         handle = core.open_config_backup(body["lab"], int(body["node_id"]), str(body["name"]))

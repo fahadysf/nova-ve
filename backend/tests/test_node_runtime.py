@@ -5401,7 +5401,7 @@ def test_dynamips_console_proxy_watches_the_hypervisor_of_the_node(monkeypatch) 
     launcher_record = {
         "console_internal_port": 21001,
         "hypervisor_pid": 4242,
-        "vm_name": "R1",
+        "vm_name": "nv_lab-dynamips_n1",
         "vm_id": 1,
         "platform": "c7200",
         "hypervisor_port": 17200,

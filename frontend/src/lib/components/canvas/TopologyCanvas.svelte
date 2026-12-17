@@ -1719,6 +1719,13 @@
     return node.type === 'iol' || node.type === 'iou';
   }
 
+  function nvramSnapshotPath(labId: string, nodeId: number, node: NodeData) {
+    const legacyIol = node.type === 'iol' || node.type === 'iou';
+    return legacyIol
+      ? `/labs/${labId}/nodes/${nodeId}/iol-snapshot`
+      : `/labs/${labId}/nodes/${nodeId}/config-snapshot`;
+  }
+
   function isEligibleForIolSnapshot(node: NodeData) {
     return supportsIolSnapshots(node) && node.status === 0 && !node.transientStatus;
   }
@@ -1901,7 +1908,7 @@
     nodeActionTokens.set(nodeId, token);
     iolSnapshotPending = { ...iolSnapshotPending, [nodeId]: true };
     try {
-      const response = await apiRequest(`/labs/${actionLabId}/nodes/${nodeId}/iol-snapshot`, { method: 'POST' });
+      const response = await apiRequest(nvramSnapshotPath(actionLabId, nodeId, node), { method: 'POST' });
       if (actionIsCurrent()) toastStore.push(response.message || 'Snapshot saved.', 'success');
     } catch (_error) {
       // apiRequest already surfaced a toast; nothing else to do here.
@@ -1930,14 +1937,15 @@
     iolExportPending = { ...iolExportPending, [nodeId]: controller };
 
     try {
-      const archive = await apiGetBlob(`/labs/${actionLabId}/nodes/${nodeId}/iol-snapshot`, controller.signal);
+      const archive = await apiGetBlob(nvramSnapshotPath(actionLabId, nodeId, node), controller.signal);
       if (!actionIsCurrent()) return;
-      if (archive.type !== 'application/x-tar') throw new Error('The server did not return an IOL snapshot.');
+      if (archive.type !== 'application/x-tar') throw new Error('The server did not return a snapshot.');
+      const snapshotKind = node.type === 'dynamips' ? 'dynamips' : 'iol';
 
       const url = URL.createObjectURL(archive);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `node-${nodeId}-iol-snapshot.tar`;
+      link.download = `node-${nodeId}-${snapshotKind}-snapshot.tar`;
       document.body.appendChild(link);
       try {
         link.click();
