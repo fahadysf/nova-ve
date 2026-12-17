@@ -10,3 +10,8 @@ ram: 512
 ethernet: 2
 console_type: telnet
 console_profile: ios
+# Startup-config capabilities (#693): guest-saved NVRAM; snapshots land in #695.
+config:
+  save: native-nvram
+  snapshot: none
+  checkpoint: none

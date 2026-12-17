@@ -17,3 +17,8 @@ image: nova-ve/mgmt-server:latest
 extras:
   mgmt_access: "true"
   persist_paths: "/root"
+# Startup-config capabilities (#693): declared container setup.
+config:
+  save: container
+  snapshot: none
+  checkpoint: none

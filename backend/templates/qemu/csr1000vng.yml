@@ -19,3 +19,8 @@ interface_naming:
 
 # Console profile (#561): how the server drives the console.
 console_profile: ios
+# Startup-config capabilities (#693): declared axes, never inferred.
+config:
+  save: console
+  snapshot: none
+  checkpoint: none

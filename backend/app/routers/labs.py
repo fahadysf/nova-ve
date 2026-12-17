@@ -1201,7 +1201,7 @@ async def update_topology(
 
 _TOKEN_NODE_FIELDS = frozenset({
     "id", "name", "type", "template", "image", "status", "runtime_state", "cpu", "ram",
-    "ethernet", "left", "top", "icon", "console", "second_console",
+    "ethernet", "left", "top", "icon", "console", "second_console", "config_capabilities",
 })
 
 

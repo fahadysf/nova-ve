@@ -263,6 +263,16 @@
     return template?.capabilities ?? null;
   }
 
+  const CONFIG_AXIS_LABELS: Record<string, Record<string, string>> = {
+    save: { console: 'Console', 'native-nvram': 'Guest NVRAM', container: 'Container setup', none: 'None' },
+    snapshot: { nvram: 'NVRAM snapshot', disk: 'Disk backup', container: 'Container state', none: 'None' },
+    checkpoint: { disk: 'Disk checkpoint', none: 'None' },
+  };
+
+  function configAxisLabel(axis: 'save' | 'snapshot' | 'checkpoint', value: string): string {
+    return CONFIG_AXIS_LABELS[axis][value] ?? value;
+  }
+
   function pairedTemplates(): NodeCatalogPairedTemplate[] {
     return [...(catalog?.paired_templates ?? [])].sort((a, b) =>
       a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
@@ -1840,6 +1850,25 @@
                       machine: {caps.machine}
                     </span>
                   {/if}
+                </div>
+              </div>
+            {/if}
+
+            {#if selectedTemplate}
+              {@const cfg = (mode === 'edit' && node?.config_capabilities) || selectedTemplate.config || { save: 'none', snapshot: 'none', checkpoint: 'none' }}
+              <div class="rounded-xl bg-slate-950/60 p-3" data-testid="config-capabilities-banner">
+                <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Startup configuration</div>
+                <div class="mt-2 flex flex-wrap gap-2 text-[11px]">
+                  {#each (['save', 'snapshot', 'checkpoint'] as const) as axis}
+                    <span
+                      class="rounded-full border px-2 py-1 {cfg[axis] === 'none'
+                        ? 'border-slate-800 bg-slate-900/60 text-slate-500'
+                        : 'border-sky-700/50 bg-sky-900/30 text-sky-300'}"
+                      data-testid="config-axis-{axis}"
+                    >
+                      {axis}: {configAxisLabel(axis, cfg[axis])}
+                    </span>
+                  {/each}
                 </div>
               </div>
             {/if}

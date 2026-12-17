@@ -16,3 +16,8 @@ image: nova-ve/browser:latest
 extras:
   mgmt_access: "true"
   persist_paths: "/root\n/home/lab"
+# Startup-config capabilities (#693): declared container setup.
+config:
+  save: container
+  snapshot: none
+  checkpoint: none

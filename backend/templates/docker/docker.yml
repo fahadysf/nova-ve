@@ -8,3 +8,8 @@ ethernet: 1
 console_type: telnet
 extras:
   persist_paths: "/root"
+# Startup-config capabilities (#693): declared container setup.
+config:
+  save: container
+  snapshot: none
+  checkpoint: none

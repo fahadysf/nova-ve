@@ -68,6 +68,7 @@ from app.services.lab_console_automation import (
 )
 from app.services.snippet_definitions import RenderedPlan, SnippetDefinition, parse_snippet_definition
 from app.services.snippet_library import BUILTIN
+from app.services.template_service import TemplateService
 
 _logger = logging.getLogger("nova-ve.lab_startup_config")
 
@@ -502,11 +503,21 @@ class StartupConfigService:
         node = self._node(lab_data, node_id)
         enabled = bool(get_settings().CONSOLE_SNIPPETS_ENABLED)
         supported = supports(node)
+        axes = TemplateService().config_capabilities_for_node(node)
         answer: dict[str, Any] = {
             "enabled": enabled, "supported": supported, "reason": None, "ready": False, "busy": False,
             "template": str(node.get("template") or ""), "profile": PROFILE_ID if supported else None,
             "operations": ["read", "save_running_as_startup"] if supported else [],
             "semantics": dict(SEMANTICS),
+            "config": axes.as_dict(),
+            "config_reasons": {
+                "save": "save_not_declared" if axes.save == "none" else None,
+                "snapshot": "snapshot_not_declared" if axes.snapshot == "none" else None,
+                "checkpoint": (
+                    "checkpoint_engine_pending" if axes.checkpoint == "none"
+                    else "checkpoint_not_implemented"
+                ),
+            },
         }
         if not enabled:
             return {**answer, "reason": "feature_disabled"}

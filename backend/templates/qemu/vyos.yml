@@ -30,3 +30,8 @@ config_backup:
   notes: "VyOS persistent configuration (live-boot overlay)"
   files:
     - path: /boot/*/rw/opt/vyatta/etc/config/config.boot
+# Startup-config capabilities (#693): console save plus the disk recipe above.
+config:
+  save: console
+  snapshot: disk
+  checkpoint: none

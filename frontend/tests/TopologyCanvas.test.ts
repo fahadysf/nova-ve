@@ -937,6 +937,26 @@ describe('TopologyCanvas lab controls', () => {
     }
   });
 
+  it('hides snapshot actions when the declared snapshot axis is none (#693)', async () => {
+    const node = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      type: 'iol' as const,
+      config_capabilities: { save: 'native-nvram' as const, snapshot: 'none' as const, checkpoint: 'none' as const },
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: {
+        type: 'nodecontextmenu',
+        detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') },
+      },
+    }));
+    const menu = within(screen.getByRole('menu'));
+    expect(menu.queryByRole('button', { name: 'Save snapshot' })).toBeNull();
+    expect(menu.queryByRole('button', { name: 'Export snapshot' })).toBeNull();
+  });
+
   it.each([
     { type: 'iou' as const, status: 2 as const },
     { type: 'iol' as const, status: 0 as const },
