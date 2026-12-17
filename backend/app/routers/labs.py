@@ -2283,6 +2283,8 @@ async def update_node(
             refusal = _guard_disks_extras(node, updates["extras"])
             if refusal:
                 return refusal
+            if node.get("type") == "qemu" and "disk_bus" in old_extras:
+                updates["extras"].setdefault("disk_bus", old_extras["disk_bus"])
         if node.get("type") == "dynamips":
             updates.pop("ethernet", None)
             if updates.get("extras") is not None:

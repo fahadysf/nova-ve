@@ -692,6 +692,7 @@ async def test_create_node_uses_template_defaults_and_validates_image(prepared_t
 
     lab_data = LabService.read_lab_json_static("demo.json")
     assert lab_data["nodes"]["1"]["image"] == "csr1000v"
+    assert lab_data["nodes"]["1"]["extras"]["disk_bus"] == "virtio"
 
     missing_image_response = await labs.create_node(
         "demo.json",
@@ -705,6 +706,30 @@ async def test_create_node_uses_template_defaults_and_validates_image(prepared_t
     )
     assert missing_image_response["code"] == 400
     assert "not available" in missing_image_response["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template_bus", "override", "expected"),
+    [("auto", {}, "auto"), ("auto", {"disk_bus": "virtio"}, "virtio"), ("ide", {"disk_bus": "auto"}, "auto")],
+)
+async def test_disk_bus_precedence_survives_unrelated_edits(prepared_template_data, template_bus, override, expected):
+    with (prepared_template_data.TEMPLATES_DIR / "qemu" / "csr.yml").open("a") as template:
+        template.write(f"disk_bus: {template_bus}\n")
+    user = SimpleNamespace(username="admin", role="admin")
+    created = await labs.create_node(
+        "demo.json",
+        NodeCreate(name="csr", type="qemu", template="csr", image="csr1000v", extras=override),
+        current_user=user,
+    )
+    assert created["code"] == 200, created
+    assert created["data"]["extras"]["disk_bus"] == expected
+
+    updated = await labs.update_node(
+        "demo.json", created["data"]["id"], NodeUpdate(extras={"qemu_nic": "e1000"}), current_user=user,
+    )
+    assert updated["code"] == 200, updated
+    assert updated["data"]["extras"]["disk_bus"] == expected
 
 
 @pytest.mark.asyncio
