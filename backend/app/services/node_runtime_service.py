@@ -2192,6 +2192,116 @@ class NodeRuntimeService:
                     "No valid IOL snapshot is available. Capture a snapshot while the node is stopped."
                 ) from exc
 
+    # -- node configuration snapshots (#695) ----------------------------
+
+    def capture_config_snapshot(self, lab_data: dict[str, Any], node_id: int) -> None:
+        """Capture a stopped node's NVRAM snapshot (IOL/IOU or Dynamips)."""
+        from app.services.runtime import dynamips as dynamips_mod
+        from app.services.runtime.dynamips import DynamipsError, DynamipsLauncher
+        from app.services.runtime.dynamips_snapshot import (
+            DynamipsSnapshotError,
+            DynamipsSnapshotStore,
+            DynamipsSource,
+        )
+
+        node = self._node_data(lab_data, node_id)
+        node_type = node.get("type")
+        if node_type in ("iol", "iou"):
+            self.capture_iol_snapshot(lab_data, node_id)
+            return
+        if node_type != "dynamips":
+            raise NodeRuntimeError("Configuration snapshots are available only for IOL/IOU or Dynamips nodes.")
+
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                self._cluster().run_operation("nvram_snapshot", lab_data, entry)
+            return
+        with self._node_lifecycle_lock(lab_id, node_id):
+            runtime = self._runtime_record(lab_id, node_id, include_stopped=True, require_valid=True)
+            if runtime and runtime.get("lab_cleanup_pending"):
+                raise NodeRuntimeError("Retry the pending lab deletion before capturing this node.")
+            work_dir = self._work_dir(lab_id, node_id)
+            launcher = DynamipsLauncher.instance()
+            try:
+                source = DynamipsSnapshotStore.read_source(work_dir)
+                if runtime and runtime.get("vm_name"):
+                    anchor = runtime
+                else:
+                    anchor = self._dynamips_sidecar(
+                        lab_id, node_id, source.vm_name if source else None
+                    )
+                if anchor and anchor.get("vm_name"):
+                    platform = str(anchor["platform"])
+                    vm_name = str(anchor["vm_name"])
+                    vm_id = int(anchor["vm_id"]) if anchor.get("vm_id") is not None else None
+                    workspace = str(anchor.get("workspace") or (source.workspace if source else "."))
+                    port = anchor.get("hypervisor_port")
+                    pid = anchor.get("hypervisor_pid")
+                    if port is not None and launcher.vm_running_state(vm_name, port, pid) is not False:
+                        raise DynamipsSnapshotError("The Dynamips node must be stopped before capturing a snapshot.")
+                elif source is not None:
+                    platform, vm_name, vm_id = source.platform, source.vm_name, source.vm_id
+                    workspace = source.workspace
+                    if (
+                        source.hypervisor_port is not None
+                        and launcher.vm_running_state(vm_name, source.hypervisor_port, source.hypervisor_pid) is not False
+                    ):
+                        raise DynamipsSnapshotError("The Dynamips node must be stopped before capturing a snapshot.")
+                else:
+                    if runtime and launcher.quota_liveness(runtime) is not False:
+                        raise DynamipsSnapshotError("The Dynamips node must be stopped before capturing a snapshot.")
+                    platform = DynamipsLauncher._resolve_platform(self._dynamips_template_for_node(node))
+                    vm_name = DynamipsLauncher._vm_name(lab_id, node_id)
+                    vm_id = None
+                    workspace = "."
+                reconciled = DynamipsSource(
+                    workspace=workspace,
+                    platform=platform,
+                    vm_name=vm_name,
+                    vm_id=vm_id,
+                    hypervisor_port=int(anchor.get("hypervisor_port")) if anchor and anchor.get("hypervisor_port") else source.hypervisor_port if source else None,
+                    hypervisor_pid=int(anchor.get("hypervisor_pid")) if anchor and anchor.get("hypervisor_pid") else source.hypervisor_pid if source else None,
+                )
+                if source != reconciled:
+                    DynamipsSnapshotStore.publish_source(work_dir, reconciled)
+                DynamipsSnapshotStore.capture(
+                    work_dir,
+                    vm_root=dynamips_mod._DYNAMIPS_VM_ROOT,
+                    platform=platform,
+                    vm_name=vm_name,
+                    vm_id=vm_id,
+                )
+            except (DynamipsError, DynamipsSnapshotError) as exc:
+                raise NodeRuntimeError(str(exc)) from exc
+
+    def open_config_snapshot(self, lab_data: dict[str, Any], node_id: int) -> tuple[BinaryIO, str]:
+        """Open a node's NVRAM snapshot for streaming; returns (handle, filename)."""
+        from app.services.runtime.dynamips_snapshot import (
+            DynamipsSnapshotError,
+            DynamipsSnapshotStore,
+        )
+
+        node = self._node_data(lab_data, node_id)
+        node_type = node.get("type")
+        if node_type in ("iol", "iou"):
+            return self.open_iol_snapshot(lab_data, node_id), f"node-{node_id}-iol-snapshot.tar"
+        if node_type != "dynamips":
+            raise NodeRuntimeError("Configuration snapshots are available only for IOL/IOU or Dynamips nodes.")
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                handle = self._cluster().open_config_snapshot(lab_data, entry)
+            return handle, f"node-{node_id}-dynamips-snapshot.tar"
+        with self._node_lifecycle_lock(lab_id, node_id):
+            try:
+                handle = DynamipsSnapshotStore.open_snapshot(self._work_dir(lab_id, node_id))
+            except DynamipsSnapshotError as exc:
+                raise NodeRuntimeError(str(exc)) from exc
+            return handle, f"node-{node_id}-dynamips-snapshot.tar"
+
     # -- node configuration backups (#428) ------------------------------
 
     @staticmethod
@@ -2323,16 +2433,17 @@ class NodeRuntimeService:
         if work_dir.is_symlink():
             return []
         artifacts: list[dict[str, Any]] = []
-        snapshot = work_dir / "iol-snapshot.tar"
-        try:
-            if snapshot.is_file() and not snapshot.is_symlink():
-                artifacts.append({
-                    "kind": "iol-snapshot",
-                    "name": snapshot.name,
-                    "bytes": snapshot.stat().st_size,
-                })
-        except OSError:
-            pass
+        for kind, filename in (("iol-snapshot", "iol-snapshot.tar"), ("dynamips-snapshot", "dynamips-snapshot.tar")):
+            snapshot = work_dir / filename
+            try:
+                if snapshot.is_file() and not snapshot.is_symlink():
+                    artifacts.append({
+                        "kind": kind,
+                        "name": snapshot.name,
+                        "bytes": snapshot.stat().st_size,
+                    })
+            except OSError:
+                pass
         for summary in list_config_backup_archives(work_dir):
             artifacts.append({"kind": "config-backup", **summary})
         return artifacts
@@ -2349,6 +2460,7 @@ class NodeRuntimeService:
         """Delete only platform-held config backups, leaving guest disks alone."""
         purged = cls._local_config_artifacts(work_dir)
         cls._remove_work_path(work_dir / "iol-snapshot.tar")
+        cls._remove_work_path(work_dir / "dynamips-snapshot.tar")
         cls._remove_work_path(work_dir / "config-backups")
         try:
             work_dir.rmdir()
@@ -2373,11 +2485,14 @@ class NodeRuntimeService:
         if not retained:
             cls._remove_work_path(work_dir)
             return {"retained": [], "purged": []}
-        snapshot_path = work_dir / "iol-snapshot.tar"
-        keep_snapshot = snapshot_path.is_file() and not snapshot_path.is_symlink()
+        keep_snapshots = {
+            name
+            for name in ("iol-snapshot.tar", "dynamips-snapshot.tar")
+            if (work_dir / name).is_file() and not (work_dir / name).is_symlink()
+        }
         keep_backups = {item["name"] for item in retained if item["kind"] == "config-backup"}
         for entry in work_dir.iterdir():
-            if entry.name == "iol-snapshot.tar" and keep_snapshot:
+            if entry.name in keep_snapshots:
                 continue
             if entry.name == "config-backups" and entry.is_dir() and not entry.is_symlink():
                 for child in entry.iterdir():
@@ -9472,6 +9587,7 @@ class NodeRuntimeService:
 
         lab_id = self._lab_id(lab_data)
         node_id = int(node["id"])
+        work_dir = self._work_dir(lab_id, node_id)
 
         # Reuse the qemu attachment resolver: shape is identical
         # ({interface_index, network_id, bridge_name}) and a single
@@ -9511,6 +9627,7 @@ class NodeRuntimeService:
                 attachments=attachments,
                 console_port=console_port,
                 tap_factory=_tap_factory,
+                node_work_dir=work_dir,
             )
         except DynamipsError as exc:
             # Sweep TAPs we just created so a retry can re-provision them.
@@ -9541,9 +9658,46 @@ class NodeRuntimeService:
                 DynamipsLauncher.instance().stop_node(launcher_record)
             except Exception:  # noqa: BLE001
                 pass
+            workspace = str(launcher_record.get("workspace") or ".")
+            if workspace != ".":
+                from app.services.runtime.dynamips_snapshot import DynamipsSnapshotStore
+
+                DynamipsSnapshotStore.discard_work(work_dir, workspace)
             for tap in provisioned_taps:
                 host_net.try_link_del(tap)
             raise
+
+        from app.services.runtime.dynamips_snapshot import (
+            DynamipsSnapshotError,
+            DynamipsSnapshotStore,
+            DynamipsSource,
+        )
+
+        current_source = DynamipsSource(
+            workspace=str(launcher_record.get("workspace") or "."),
+            platform=str(launcher_record["platform"]),
+            vm_name=str(launcher_record["vm_name"]),
+            vm_id=int(launcher_record["vm_id"]),
+            hypervisor_port=int(launcher_record["hypervisor_port"]),
+            hypervisor_pid=int(launcher_record["hypervisor_pid"]),
+        )
+        try:
+            previous_source = DynamipsSnapshotStore.publish_source(work_dir, current_source)
+        except DynamipsSnapshotError as exc:
+            try:
+                host_net.console_proxy_stop(console_proxy_pid)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                DynamipsLauncher.instance().stop_node(launcher_record)
+            except Exception:  # noqa: BLE001
+                pass
+            if current_source.workspace != ".":
+                DynamipsSnapshotStore.discard_work(work_dir, current_source.workspace)
+            for tap in provisioned_taps:
+                host_net.try_link_del(tap)
+            raise NodeRuntimeError("Failed to record the Dynamips launch source.") from exc
+        DynamipsSnapshotStore.cleanup_superseded_work(work_dir, previous_source, current_source.workspace)
 
         runtime = {
             "kind": "dynamips",
@@ -9558,7 +9712,9 @@ class NodeRuntimeService:
             "vm_name": launcher_record["vm_name"],
             "vm_id": launcher_record["vm_id"],
             "platform": launcher_record["platform"],
+            "workspace": current_source.workspace,
             "hypervisor_port": launcher_record["hypervisor_port"],
+            "hypervisor_pid": launcher_record["hypervisor_pid"],
             "work_dir": launcher_record["work_dir"],
             "image": launcher_record["image"],
             "idle_pc": launcher_record["idle_pc"],
@@ -9605,12 +9761,38 @@ class NodeRuntimeService:
         for tap in runtime.get("tap_names", []) or []:
             host_net.try_link_del(tap)
 
+    @staticmethod
+    def _dynamips_sidecar(lab_id: str, node_id: int, vm_name: str | None = None) -> dict[str, Any] | None:
+        """The launcher's own runtime record, when a launch outlived its controller record.
+
+        ``DynamipsLauncher`` persists ``dynamips.json`` under
+        ``_DYNAMIPS_VM_ROOT/<vm_name>/`` before the controller records the
+        launch, so a crash in that window is reconciled from here.
+        """
+        from app.services.runtime import dynamips as dynamips_mod
+        from app.services.runtime.dynamips import DynamipsLauncher
+
+        expected = vm_name or DynamipsLauncher._vm_name(lab_id, node_id)
+        if not expected or expected in {".", ".."} or any(c in expected for c in "/\\\0"):
+            return None
+        vm_dir = dynamips_mod._DYNAMIPS_VM_ROOT / expected
+        path = vm_dir / "dynamips.json"
+        try:
+            if vm_dir.is_symlink() or not path.is_file() or path.is_symlink():
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("vm_name") != expected:
+            return None
+        return data
+
     def _dynamips_template_for_node(self, node: dict[str, Any]) -> dict[str, Any]:
         template = dict(self._resolve_template_for_node(node))
         extras = _node_extras(node)
         slot_keys = tuple(f"slot{i}" for i in range(7))
         for key in (
-            "platform", "image", "ram", "idlepc", "idle_pc", "npe", "nvram", "midplane", "disk0",
+            "platform", "image", "ram", "idlepc", "idle_pc", "npe", "nvram", "midplane", "disk0", "config",
             *slot_keys,
         ):
             value = extras.get(key)

@@ -144,7 +144,7 @@ def test_iou_alias_resolves_nvram_axes():
         ("qemu", "vios", {"save": "console", "snapshot": "none", "checkpoint": "none"}),
         ("qemu", "viosl2", {"save": "console", "snapshot": "none", "checkpoint": "none"}),
         ("iol", "iol", {"save": "native-nvram", "snapshot": "nvram", "checkpoint": "none"}),
-        ("dynamips", "c7200", {"save": "native-nvram", "snapshot": "none", "checkpoint": "none"}),
+        ("dynamips", "c7200", {"save": "native-nvram", "snapshot": "nvram", "checkpoint": "none"}),
         ("docker", "docker", {"save": "container", "snapshot": "none", "checkpoint": "none"}),
         ("docker", "browser", {"save": "container", "snapshot": "none", "checkpoint": "none"}),
         ("docker", "desktop", {"save": "container", "snapshot": "none", "checkpoint": "none"}),

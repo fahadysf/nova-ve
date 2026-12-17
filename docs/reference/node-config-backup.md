@@ -134,17 +134,36 @@ first.
 Resetting a node and destroying its backups are separate actions:
 
 - **Wipe** stops the node and removes its guest disks and runtime state, but
-  **keeps** published configuration archives (and the IOL NVRAM snapshot).
-  The wipe response's `data.retained` lists what was kept, and the audit
-  event records the count and total bytes — never file contents. Deleting a
-  node (`purge=true` internally) or deleting the lab still removes its
-  backups with the runtime directory.
+  **keeps** published configuration archives and NVRAM snapshots (IOL and
+  Dynamips). The wipe response's `data.retained` lists what was kept, and
+  the audit event records the count and total bytes — never file contents.
+  Deleting a node (`purge=true` internally) or deleting the lab still
+  removes its backups with the runtime directory.
 - **Purge backups** is a separate, explicit action on a stopped node that
-  permanently deletes the retained archives and IOL snapshot while leaving
-  the guest's disks untouched. On the canvas, stopped nodes offer **Purge
-  backups…** after a confirmation dialog; the route is restricted to
+  permanently deletes the retained archives and NVRAM snapshots while
+  leaving the guest's disks untouched. On the canvas, stopped nodes offer
+  **Purge backups…** after a confirmation dialog; the route is restricted to
   interactive sessions. API tokens request a wipe with `purge: true`, which
   shows purge-specific effects for signed-in approval before it can run.
+
+## NVRAM snapshots (#695)
+
+Nodes whose template declares `save: native-nvram` and `snapshot: nvram`
+(IOL/IOU and Dynamips `c7200`) also expose the generic snapshot routes
+below. `/iol-snapshot` remains the IOL-specific alias:
+
+```text
+POST /api/labs/{lab}/nodes/{node}/config-snapshot  # capture while stopped
+GET  /api/labs/{lab}/nodes/{node}/config-snapshot  # download the TAR
+```
+
+Capture is refused while the node is running and is idempotent when stopped.
+A node with the `Saved` config extra materializes the archive into a private
+per-launch workspace; a clean (`Unconfigured`) start never reads it. For
+Dynamips the archive contains `manifest.json` plus `files/<name>` for the
+VM's NVRAM store (`<platform>_<vm>_rom` on c3725 or `<platform>_<vm>_nvram`
+on c7200, plus optional `_rommon_vars`), verified by SHA-256 before
+materialization.
 
 ## HTTP API
 

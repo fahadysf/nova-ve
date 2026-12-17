@@ -39,7 +39,10 @@ from app.services.node_runtime_service import (
 _logger = logging.getLogger("nova-ve.cluster.agent")
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-_ACTIONS = ("start", "stop", "wipe", "reconcile_links", "iol_snapshot", "config_backup", "config_purge")
+_ACTIONS = (
+    "start", "stop", "wipe", "reconcile_links",
+    "iol_snapshot", "nvram_snapshot", "config_backup", "config_purge",
+)
 
 
 def as_host(function):
@@ -217,6 +220,8 @@ class AgentCore:
                 outcome["purged_configs"] = summary["purged"]
             elif action == "iol_snapshot":
                 runtime.capture_iol_snapshot(lab, node_id)
+            elif action == "nvram_snapshot":
+                runtime.capture_config_snapshot(lab, node_id)
             elif action == "config_backup":
                 # The manifest rides back inside the operation record so the
                 # controller can report what was captured (never file contents).
@@ -500,6 +505,14 @@ class AgentCore:
     def open_iol_snapshot(self, lab: dict[str, Any], node_id: int):
         try:
             return NodeRuntimeService().open_iol_snapshot(lab, node_id)
+        except NodeRuntimeError as exc:
+            raise ClusterError("runtime_error", str(exc), status=400) from exc
+
+    @as_host
+    def open_config_snapshot(self, lab: dict[str, Any], node_id: int):
+        try:
+            handle, _ = NodeRuntimeService().open_config_snapshot(lab, node_id)
+            return handle
         except NodeRuntimeError as exc:
             raise ClusterError("runtime_error", str(exc), status=400) from exc
 

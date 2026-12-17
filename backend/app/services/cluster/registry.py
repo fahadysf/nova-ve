@@ -212,6 +212,9 @@ class ClusterRegistry:
     def open_iol_snapshot(self, lab: dict[str, Any], entry: dict[str, Any]) -> BinaryIO:
         return self.agent(self.target(entry)).open_iol_snapshot(lab, entry["node_id"])
 
+    def open_config_snapshot(self, lab: dict[str, Any], entry: dict[str, Any]) -> BinaryIO:
+        return self.agent(self.target(entry)).open_config_snapshot(lab, entry["node_id"])
+
     def open_config_backup(
         self, lab: dict[str, Any], entry: dict[str, Any], name: str
     ) -> BinaryIO:

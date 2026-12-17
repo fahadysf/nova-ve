@@ -48,6 +48,7 @@ class LocalAgent:
         self.execute = core.execute
         self.query = core.query
         self.open_iol_snapshot = core.open_iol_snapshot
+        self.open_config_snapshot = core.open_config_snapshot
         self.resolve_image = core.resolve_image
         self.capture = core.capture
 
@@ -106,6 +107,9 @@ class RemoteAgent:
 
     def open_iol_snapshot(self, lab: dict[str, Any], node_id: int) -> BinaryIO:
         return self._stream_binary("/snapshot", {"lab": lab, "node_id": node_id})
+
+    def open_config_snapshot(self, lab: dict[str, Any], node_id: int) -> BinaryIO:
+        return self._stream_binary("/config-snapshot", {"lab": lab, "node_id": node_id})
 
     def open_config_backup(self, lab: dict[str, Any], node_id: int, name: str) -> BinaryIO:
         return self._stream_binary(
