@@ -820,6 +820,7 @@ def _qemu_extras_schema() -> list[dict[str, Any]]:
             "type": "select",
             "options": [
                 {"value": "virtio", "label": "VirtIO (virtioa)"},
+                {"value": "auto", "label": "From image filenames"},
                 {"value": "sata", "label": "SATA / AHCI (sataa)"},
                 {"value": "ide", "label": "IDE (hda)"},
                 {"value": "scsi", "label": "VirtIO SCSI (scsia)"},
@@ -828,7 +829,7 @@ def _qemu_extras_schema() -> list[dict[str, Any]]:
                 {"value": "virtide", "label": "VirtIO IDE alias (virtidea)"},
             ],
             "default": "virtio",
-            "description": "Bus of the boot disk, and of the blank install disk when the image has only ISOs. An image with several disks boots hda.qcow2, else its first slot-a disk by name, on this bus; the others take their bus from their file name. A disk never silently changes bus: if another disk of the image already holds this bus's boot slot, the node refuses to start until the Disk bus is changed or one of the image files is removed or renamed.",
+            "description": "From image filenames uses each disk's prefix (hda for IDE, virtioa for VirtIO). Unrecognized names and blank install disks use VirtIO. A specific bus overrides only the boot disk. If its slot is occupied, the node cannot start.",
             "stoppedOnly": True,
             "runtime": True,
         },

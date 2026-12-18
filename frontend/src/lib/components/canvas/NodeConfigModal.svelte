@@ -464,6 +464,11 @@
       placementTouched = false;
       const baseExtras = defaultExtrasFromTemplate(matchingTemplate);
       const persistedExtras = ((node as unknown as { extras?: ExtrasMap }).extras ?? {}) as ExtrasMap;
+      // Template disk bus overrides apply only when creating nodes.
+      if (node.type === 'qemu' && !('disk_bus' in persistedExtras)) {
+        const diskBusDefault = matchingTemplate?.extras_schema?.find((field) => field.key === 'disk_bus')?.default;
+        if (diskBusDefault !== undefined) baseExtras.disk_bus = diskBusDefault;
+      }
       extras = normalizeIolConfig(node.type, { ...baseExtras, ...persistedExtras });
       resetDirty();
       applyImageConsoleDefaults(matchingTemplate, {
