@@ -86,8 +86,8 @@
     Console sign-in
   </legend>
   <p id="node-console-login-help" class="text-xs text-slate-400">
-    The assistant signs in to this node's console with it, and an HTML5 telnet console opens
-    signed in. Values are stored encrypted and never shown again.
+    The assistant and HTML5 Telnet console use these credentials to sign in.
+    Saved values are encrypted and hidden.
   </p>
 
   {#if loadFailed}
