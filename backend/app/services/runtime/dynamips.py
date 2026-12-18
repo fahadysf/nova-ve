@@ -655,6 +655,205 @@ class DynamipsLauncher:
                 self._destroy_vm_locked(client, vm_name, nio_names=nio_names)
             self._clear_runtime(runtime)
 
+    def delete_vm_artifacts(
+        self,
+        runtime: dict[str, Any],
+        *,
+        lab_id: str,
+        node_id: int,
+        node_work_dir: Path | None = None,
+    ) -> None:
+        """Destructively delete a VM (when still present) and its on-disk artifacts (#762).
+
+        Unlike ``stop_node`` — which preserves NVRAM/flash for a later start —
+        wipe, node deletion and lab deletion remove every ``<platform>_<vm>_``
+        file plus the per-VM metadata directory. When the running hypervisor
+        still owns the VM we issue ``vm clean_delete`` first; otherwise (or if
+        it fails) a contained, symlink-safe filesystem sweep removes the rest.
+        """
+        if (
+            not lab_id
+            or lab_id in {".", ".."}
+            or any(c in lab_id for c in "/\\\0")
+            or type(node_id) is not int
+            or node_id < 0
+        ):
+            raise DynamipsError("Invalid lab or node id for Dynamips cleanup.")
+        vm_name = self._vm_name(lab_id, node_id)
+        if not re.fullmatch(r"nv_[A-Za-z0-9][A-Za-z0-9_.-]*_n[0-9]+", vm_name):
+            raise DynamipsError("Invalid Dynamips VM name for cleanup.")
+        recorded_vm = runtime.get("vm_name")
+        if recorded_vm and str(recorded_vm) != vm_name:
+            raise DynamipsError("The recorded Dynamips VM name does not match this node.")
+
+        with self._lock:
+            sidecar = self._read_vm_sidecar(vm_name)
+            # Resolve (platform, vm_id) from one record so fields never mix.
+            platform, vm_id = self._valid_platform(runtime.get("platform")), self._valid_vm_id(runtime.get("vm_id"))
+            if (platform is None or vm_id is None) and sidecar is not None:
+                platform, vm_id = sidecar.get("platform"), sidecar.get("vm_id")
+            if vm_id is not None and self._vm_id_claimed_by_other(
+                node_work_dir, vm_name, platform=platform, vm_id=vm_id
+            ):
+                vm_id = None
+            if self._hypervisor_running() and self._client is not None:
+                self._clean_delete_owned_vm_locked(runtime, sidecar, vm_name, node_work_dir=node_work_dir)
+            self._unlink_vm_artifacts_locked(vm_name, platform=platform, vm_id=vm_id)
+
+    @staticmethod
+    def _vm_id_claimed_by_other(
+        node_work_dir: Path | None, vm_name: str, *, platform: str | None, vm_id: int
+    ) -> bool:
+        """Conservative guard: never unlink ``<platform>_i<vm_id>_*`` when another
+        node's launch marker claims the same id (``vm_id`` resets per backend process)."""
+        if node_work_dir is None or platform is None:
+            return False
+        lab_work_root = node_work_dir.parent
+        tmp_root = lab_work_root.parent
+        if not lab_work_root.name or not node_work_dir.name or not tmp_root.is_dir():
+            return False
+        try:
+            with os.scandir(tmp_root) as labs:
+                for lab_entry in labs:
+                    if not lab_entry.is_dir(follow_symlinks=False):
+                        continue
+                    lab_dir = Path(lab_entry.path)
+                    with os.scandir(lab_dir) as nodes:
+                        for node_entry in nodes:
+                            if lab_dir == lab_work_root and node_entry.name == node_work_dir.name:
+                                continue
+                            if not node_entry.is_dir(follow_symlinks=False):
+                                continue
+                            source_path = Path(node_entry.path) / ".dynamips-source.json"
+                            try:
+                                if not stat.S_ISREG(source_path.lstat().st_mode):
+                                    continue
+                                data = json.loads(source_path.read_text(encoding="utf-8"))
+                            except (OSError, ValueError):
+                                continue
+                            if (
+                                isinstance(data, dict)
+                                and data.get("vm_name") != vm_name
+                                and data.get("platform") == platform
+                                and type(data.get("vm_id")) is int
+                                and data.get("vm_id") == vm_id
+                            ):
+                                return True
+        except OSError:
+            return True
+        return False
+
+    @staticmethod
+    def _valid_platform(value: Any) -> str | None:
+        return value if isinstance(value, str) and re.fullmatch(r"[a-z0-9]+", value) else None
+
+    @staticmethod
+    def _valid_vm_id(value: Any) -> int | None:
+        return value if type(value) is int and value > 0 else None
+
+    def _read_vm_sidecar(self, vm_name: str) -> dict[str, Any] | None:
+        vm_dir = _DYNAMIPS_VM_ROOT / vm_name
+        path = vm_dir / "dynamips.json"
+        try:
+            if not stat.S_ISDIR(vm_dir.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("vm_name") != vm_name:
+            return None
+        return {
+            "platform": self._valid_platform(data.get("platform")),
+            "vm_id": self._valid_vm_id(data.get("vm_id")),
+            "workspace": data.get("workspace") if isinstance(data.get("workspace"), str) else None,
+        }
+
+    def _clean_delete_owned_vm_locked(
+        self,
+        runtime: dict[str, Any],
+        sidecar: dict[str, Any] | None,
+        vm_name: str,
+        *,
+        node_work_dir: Path | None,
+    ) -> None:
+        client = self._client
+        assert client is not None
+        try:
+            client.close()
+        except OSError:
+            pass
+        try:
+            if not self._vm_list_contains(client, vm_name):
+                return
+            workspace = runtime.get("workspace") or (sidecar or {}).get("workspace")
+            working_dir = _DYNAMIPS_VM_ROOT
+            if (
+                node_work_dir is not None
+                and isinstance(workspace, str)
+                and re.fullmatch(r"\.dynamips-saved-[A-Za-z0-9_]+", workspace)
+            ):
+                candidate = node_work_dir / workspace
+                try:
+                    if stat.S_ISDIR(candidate.lstat().st_mode):
+                        working_dir = candidate
+                except OSError:
+                    pass
+            client.request(f"hypervisor working_dir {working_dir}")
+            client.request(f"vm clean_delete {vm_name}")
+            client.request(f"hypervisor working_dir {_DYNAMIPS_VM_ROOT}")
+        except (DynamipsError, OSError) as exc:
+            # A timed-out or malformed reply desynchronizes the shared socket;
+            # drop it so a late reply cannot be read as the next command's reply.
+            try:
+                client.close()
+            except OSError:
+                pass
+            _logger.warning(
+                "dynamips.clean_delete.failed",
+                extra={"vm_name": vm_name, "error": str(exc)},
+            )
+
+    def _unlink_vm_artifacts_locked(
+        self, vm_name: str, *, platform: str | None, vm_id: int | None
+    ) -> None:
+        patterns = [re.compile(rf"\A[a-z0-9]+_{re.escape(vm_name)}_.+\Z")]
+        if platform and vm_id is not None:
+            patterns.append(re.compile(rf"\A{re.escape(platform)}_i{vm_id}_.+\Z"))
+        try:
+            with os.scandir(_DYNAMIPS_VM_ROOT) as entries:
+                for entry in entries:
+                    if not any(p.match(entry.name) for p in patterns):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                            os.unlink(entry.path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        raise DynamipsError(f"could not remove Dynamips artifact {entry.name}: {exc}") from exc
+        except FileNotFoundError:
+            pass
+        except NotADirectoryError as exc:
+            raise DynamipsError("Dynamips VM root is not a directory.") from exc
+
+        vm_dir = _DYNAMIPS_VM_ROOT / vm_name
+        try:
+            mode = vm_dir.lstat().st_mode
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise DynamipsError(f"could not inspect Dynamips VM directory: {exc}") from exc
+        try:
+            if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+                vm_dir.unlink()
+            else:
+                shutil.rmtree(vm_dir)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise DynamipsError(f"could not remove Dynamips VM directory {vm_name}: {exc}") from exc
+
     @staticmethod
     def _vm_list_contains(client: HypervisorClient, vm_name: str) -> bool:
         lines = client.request("vm list").lines

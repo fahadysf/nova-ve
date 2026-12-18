@@ -43,7 +43,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Coroutine, Iterator, Optional
 
@@ -2095,6 +2095,8 @@ class NodeRuntimeService:
                 if str(node_id) not in (lab_data.get("nodes") or {}):
                     return
             node = self._node_data(lab_data, node_id)
+            if confirm_stopped and node.get("type") == "dynamips":
+                self._delete_dynamips_vm_artifacts(lab_id, node_id, self._dynamips_cleanup_anchor(lab_id, node_id))
             if node.get("type") == "docker":
                 if confirm_stopped:
                     if not host_net.sandbox_mode():
@@ -2123,6 +2125,8 @@ class NodeRuntimeService:
             self._stop_iol_runtime(runtime, **stop_options)
         elif kind == "dynamips":
             self._stop_dynamips_runtime(runtime, **stop_options)
+            if confirm_stopped:
+                self._delete_dynamips_vm_artifacts(lab_id, node_id, runtime)
         elif confirm_stopped:
             raise NodeRuntimeError("The node runtime cannot be identified for cleanup.")
 
@@ -2527,11 +2531,15 @@ class NodeRuntimeService:
                 "purged": list(result.get("purged_configs") or []),
             }
         with self._node_lifecycle_lock(lab_id, node_id):
+            node = (lab_data.get("nodes") or {}).get(str(node_id))
+            is_dynamips = isinstance(node, dict) and node.get("type") == "dynamips"
+            anchor = self._dynamips_cleanup_anchor(lab_id, node_id) if is_dynamips else {}
             self.stop_node(lab_data, node_id)
+            if is_dynamips:
+                self._delete_dynamips_vm_artifacts(lab_id, node_id, anchor)
 
             # Volumes go before the work directory: if they cannot be removed
             # the node must still count as holding data.
-            node = (lab_data.get("nodes") or {}).get(str(node_id))
             is_docker = isinstance(node, dict) and node.get("type") == "docker"
             if is_docker or not isinstance(node, dict):
                 self.remove_docker_volumes(lab_id, node_id, required=is_docker)
@@ -9760,6 +9768,38 @@ class NodeRuntimeService:
 
         for tap in runtime.get("tap_names", []) or []:
             host_net.try_link_del(tap)
+
+    def _dynamips_cleanup_anchor(self, lab_id: str, node_id: int) -> dict[str, Any]:
+        """Best available identity record for wipe/delete, including stopped nodes."""
+        from app.services.runtime.dynamips_snapshot import (
+            DynamipsSnapshotError,
+            DynamipsSnapshotStore,
+        )
+
+        runtime = self._runtime_record(lab_id, node_id, include_stopped=True, require_valid=True)
+        if runtime:
+            return runtime
+        sidecar = self._dynamips_sidecar(lab_id, node_id)
+        if sidecar:
+            return sidecar
+        try:
+            source = DynamipsSnapshotStore.read_source(self._work_dir(lab_id, node_id))
+        except DynamipsSnapshotError:
+            return {}
+        return asdict(source) if source is not None else {}
+
+    def _delete_dynamips_vm_artifacts(self, lab_id: str, node_id: int, runtime: dict[str, Any]) -> None:
+        from app.services.runtime.dynamips import DynamipsError, DynamipsLauncher
+
+        try:
+            DynamipsLauncher.instance().delete_vm_artifacts(
+                runtime,
+                lab_id=lab_id,
+                node_id=node_id,
+                node_work_dir=self._work_dir(lab_id, node_id),
+            )
+        except (DynamipsError, OSError) as exc:
+            raise NodeRuntimeError(str(exc)) from exc
 
     @staticmethod
     def _dynamips_sidecar(lab_id: str, node_id: int, vm_name: str | None = None) -> dict[str, Any] | None:
