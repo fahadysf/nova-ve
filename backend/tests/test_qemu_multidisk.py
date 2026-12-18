@@ -79,7 +79,7 @@ def test_an_image_without_a_bus_named_disk_has_one_disk_whose_bus_comes_from_the
     disks, _ = discover_qemu_media(tmp_path, "plain")
 
     assert [(d.bus, d.slot_letter, d.filename) for d in disks] == [("virtio", "a", "alpha.qcow2")]
-    assert plan_qemu_disks({"extras": {"disk_bus": "ide"}}, disks)[0][0].bus == "ide"
+    assert plan_qemu_disks({"extras": {"disk_bus": "ide"}}, disks)[0][0].bus == "hd"
 
 
 def test_discover_sorts_all_seven_buses_deterministically(tmp_path: Path) -> None:
@@ -346,7 +346,7 @@ def test_a_single_disk_keeps_the_virtioa_overlay_and_takes_its_bus_from_the_node
 
     result = svc._ensure_qemu_overlays(work_dir, {"extras": {"disk_bus": "ide"}}, disks, isos)
 
-    assert [(spec.bus, path) for spec, path in result] == [("ide", work_dir / "virtioa.qcow2")]
+    assert [(spec.bus, path) for spec, path in result] == [("hd", work_dir / "virtioa.qcow2")]
     assert (work_dir / "virtioa.qcow2").read_bytes() == b"EXISTING-CONFIG"
 
 
@@ -372,7 +372,8 @@ def test_an_iso_only_image_gets_a_blank_virtioa_overlay_on_the_configured_bus(
 
     result = svc._ensure_qemu_overlays(work_dir, {"extras": {"disk_bus": disk_bus}}, disks, isos)
 
-    assert [(spec.bus, path) for spec, path in result] == [(disk_bus, work_dir / "virtioa.qcow2")]
+    expected_bus = "hd" if disk_bus == "ide" else disk_bus
+    assert [(spec.bus, path) for spec, path in result] == [(expected_bus, work_dir / "virtioa.qcow2")]
     assert (work_dir / "virtioa.qcow2").read_bytes() == b"BLANK-QCOW2"
 
 
