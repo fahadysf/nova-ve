@@ -68,11 +68,6 @@ export function preopenExternalBrowserTab(): Window | null {
     // Detach opener synchronously while keeping the handle so async resolution
     // can navigate or close the tab without losing transient user activation.
     popup.opener = null;
-    // The node's web server should not learn the address of the page that opened it.
-    const referrer = popup.document.createElement('meta');
-    referrer.name = 'referrer';
-    referrer.content = 'no-referrer';
-    popup.document.head.appendChild(referrer);
   }
   return popup;
 }
@@ -80,7 +75,11 @@ export function preopenExternalBrowserTab(): Window | null {
 export function navigateExternalBrowserTab(tab: Window, url: string): boolean {
   if (tab.closed) return false;
   tab.opener = null;
-  tab.location.replace(url);
+  // A location change from the lab page can send its origin to the appliance.
+  const link = tab.document.createElement('a');
+  link.rel = 'noreferrer';
+  link.href = url;
+  link.click();
   return true;
 }
 
