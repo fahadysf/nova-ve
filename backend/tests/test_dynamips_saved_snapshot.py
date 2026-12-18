@@ -26,6 +26,7 @@ from app.services.runtime.dynamips_snapshot import (
     SOURCE_NAME,
     DynamipsSnapshotError,
     DynamipsSnapshotStore,
+    DynamipsSource,
 )
 
 
@@ -39,6 +40,9 @@ class _FakeHypervisorClient:
         self.vms: dict[str, tuple[str, str]] = {}
         self.fail_on: str | None = None
         self.next_rom_payload = b"default-nvram-state"
+
+    def close(self) -> None:
+        pass
 
     def request(self, command: str):
         self.commands.append(command)
@@ -336,13 +340,17 @@ def test_dynamips_wipe_retains_snapshot_and_purge_deletes_only_backups(saved_dyn
     assert not (fx.work_dir / SOURCE_NAME).exists()
     assert not list(fx.work_dir.glob(".dynamips-saved-*"))
 
+    # #762: wipe removed the old base flash alongside the ROM; a new run
+    # writes fresh stopped state that purge_config_backups must leave alone.
+    assert not slot0.exists()
     fx.service.start_node(fx.lab_data, 7)
     fx.service.stop_node(fx.lab_data, 7)
+    slot0.write_bytes(b"post-wipe-flash")
     fx.service.capture_config_snapshot(fx.lab_data, 7)
     purged = fx.service.purge_config_backups(fx.lab_data, 7)
     assert [item["kind"] for item in purged["purged"]] == ["dynamips-snapshot"]
     assert not (fx.work_dir / SNAPSHOT_NAME).exists()
-    assert fx.rom_path.exists() and slot0.exists()
+    assert fx.rom_path.exists() and slot0.read_bytes() == b"post-wipe-flash"
 
 
 def test_dynamips_config_snapshot_routes_capture_download_and_audit(saved_dyn_runtime, monkeypatch):
@@ -446,7 +454,11 @@ def test_dynamips_legacy_portless_marker_allows_repeat_capture(saved_dyn_runtime
     fx.service.stop_node(fx.lab_data, 7)
     fx.service.capture_config_snapshot(fx.lab_data, 7)
     source = DynamipsSnapshotStore.read_source(fx.work_dir)
-    fx.service.wipe_node(fx.lab_data, 7)
+    # Publish the legacy portless marker shape over the captured stopped state.
+    DynamipsSnapshotStore.publish_source(
+        fx.work_dir,
+        DynamipsSource(workspace=".", platform=source.platform, vm_name=source.vm_name, vm_id=source.vm_id),
+    )
     fx.service.capture_config_snapshot(fx.lab_data, 7)
     source = DynamipsSnapshotStore.read_source(fx.work_dir)
     assert source.hypervisor_port is None

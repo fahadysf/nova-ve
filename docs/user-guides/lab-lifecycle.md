@@ -41,7 +41,7 @@ Stopping a Docker node removes its container, so files written inside it are gon
 
 ## Wiping a node
 
-**Wipe** in a node's right-click menu stops the node and deletes its guest disks and runtime state, so the node starts again from its base image with empty disks. The lab JSON is unchanged; for a Docker node the wipe also deletes the volumes of its persistent paths. **Platform-held configuration backups — an IOL node's saved snapshot and a QEMU node's configuration backup archives — survive wipe**, and the confirmation dialog and wipe response tell you what is kept. To destroy those backups without wiping the guest's disks, choose **Purge backups…** on a stopped node and confirm. Deleting a node or a lab removes its backups along with everything else.
+**Wipe** in a node's right-click menu stops the node and deletes its guest disks and runtime state, so the node starts again from its base image with empty disks. For a Dynamips node, wipe (and node or lab deletion) also deletes its base NVRAM and flash files from the emulator's VM directory, while an ordinary stop/start keeps them so an **Unconfigured** boot reloads the guest's saved configuration. The lab JSON is unchanged; for a Docker node the wipe also deletes the volumes of its persistent paths. **Platform-held configuration backups — an IOL or Dynamips node's saved snapshot and a QEMU node's configuration backup archives — survive wipe**, and the confirmation dialog and wipe response tell you what is kept. To destroy those backups without wiping the guest's disks, choose **Purge backups…** on a stopped node and confirm. Deleting a node or a lab removes its backups along with everything else.
 
 ## Saving
 
