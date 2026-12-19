@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from app.schemas.node import NodeCreate, NodeUpdate
 from app.services import host_net, node_runtime_service
+from app.services.lab_service import _cleanup_lab_network_runtime
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 
 
@@ -57,6 +58,7 @@ def host(monkeypatch):
         pids=iter(range(5001, 5200)),
         dnsmasq=Mock(return_value=4242),
         dnsmasq_stop=Mock(),
+        bridge_del=Mock(),
         netns_setup=Mock(return_value=0),
         sweep=Mock(return_value=[]),
         qmp=Mock(return_value={"return": {}}),
@@ -79,6 +81,9 @@ def host(monkeypatch):
     monkeypatch.setattr(host_net, "sweep_node_host_ifaces", host.sweep)
     monkeypatch.setattr(host_net, "dnsmasq_start_isolated", host.dnsmasq)
     monkeypatch.setattr(host_net, "dnsmasq_stop", host.dnsmasq_stop)
+    monkeypatch.setattr(
+        host_net, "bridge_del", lambda bridge: (host.bridge_del(bridge), host.bridges.discard(bridge))[1]
+    )
     monkeypatch.setattr(host_net, "oob_netns_setup", host.netns_setup)
 
     monkeypatch.setattr(NodeRuntimeService, "_resolve_binary", staticmethod(lambda name: name))
@@ -278,6 +283,63 @@ def test_stopping_the_last_node_stops_the_management_dhcp_server(settings, host)
     service.stop_node(lab, 1)
 
     host.dnsmasq_stop.assert_called_once_with(runtime["mgmt"]["bridge"])
+
+
+def test_deleting_the_lab_removes_the_management_bridge(settings, host):
+    service, lab, [runtime] = _start(settings, host, {"mgmt_access": "true"})
+    service.stop_node(lab, 1)
+    bridge = runtime["mgmt"]["bridge"]
+    assert bridge in host.bridges
+
+    _cleanup_lab_network_runtime(lab, "lab-mgmt.json")
+
+    assert bridge not in host.bridges
+    host.bridge_del.assert_called_once_with(bridge)
+
+
+def test_deleting_the_lab_without_a_management_bridge_skips_bridge_deletion(settings, host):
+    _template_and_image(settings)
+    lab = _lab({})
+
+    _cleanup_lab_network_runtime(lab, "lab-mgmt.json")
+
+    host.bridge_del.assert_not_called()
+    host.dnsmasq_stop.assert_not_called()
+
+
+def test_deleting_the_lab_removes_the_management_bridge_when_dnsmasq_stop_fails(settings, host):
+    service, lab, [runtime] = _start(settings, host, {"mgmt_access": "true"})
+    service.stop_node(lab, 1)
+    bridge = runtime["mgmt"]["bridge"]
+    host.dnsmasq_stop.side_effect = host_net.HostNetUnknown("dnsmasq already gone")
+
+    _cleanup_lab_network_runtime(lab, "lab-mgmt.json")
+
+    assert bridge not in host.bridges
+    host.bridge_del.assert_called_once_with(bridge)
+
+
+def test_deleting_the_lab_tolerates_an_already_absent_management_bridge(settings, host):
+    service, lab, [runtime] = _start(settings, host, {"mgmt_access": "true"})
+    service.stop_node(lab, 1)
+    bridge = runtime["mgmt"]["bridge"]
+    host.bridge_del.side_effect = host_net.HostNetEINVAL("already gone")
+
+    _cleanup_lab_network_runtime(lab, "lab-mgmt.json")
+
+    host.bridge_del.assert_called_once_with(bridge)
+
+
+def test_deleting_the_lab_logs_and_continues_when_management_bridge_deletion_fails(settings, host):
+    service, lab, [runtime] = _start(settings, host, {"mgmt_access": "true"})
+    service.stop_node(lab, 1)
+    bridge = runtime["mgmt"]["bridge"]
+    host.bridge_del.side_effect = host_net.HostNetUnknown("busy")
+
+    _cleanup_lab_network_runtime(lab, "lab-mgmt.json")
+
+    host.bridge_del.assert_called_once_with(bridge)
+    assert bridge in host.bridges
 
 
 @pytest.mark.parametrize(
