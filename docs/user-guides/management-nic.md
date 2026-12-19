@@ -29,7 +29,7 @@ a DNS server. It reaches the host and the management interfaces of the lab's
 other nodes on that bridge.
 
 The server starts with the first QEMU node that uses it and stops when the
-last one stops.
+last one stops. Deleting the lab removes the management bridge.
 
 ### Static address on a segment of its own
 

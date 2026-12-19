@@ -350,18 +350,33 @@ def _drop_bridge_guard_after_delete(bridge: str, context: str) -> None:
         logger.warning("%s: bridge_guard_remove(%s) failed (%s)", context, bridge, exc)
 
 
-def _stop_mgmt_bridge_dnsmasq(lab_id: str) -> None:
-    """Stop the DHCP server of a lab's management bridge, which a crashed backend leaves running."""
+def _cleanup_mgmt_bridge(lab_id: str) -> None:
+    """Best-effort DHCP stop and deletion of the lab's management bridge."""
     try:
         bridge = host_net.mgmt_bridge_name(lab_id)
-        if host_net.bridge_exists(bridge):
-            host_net.dnsmasq_stop(bridge)
-    except (host_net.HostNetError, host_net.HostNetInstanceIdMissing) as exc:
-        logger.warning("delete_lab: dnsmasq_stop on the management bridge of lab %s failed (%s)", lab_id, exc)
+    except host_net.HostNetInstanceIdMissing as exc:
+        logger.warning("delete_lab: management bridge name of lab %s unavailable (%s)", lab_id, exc)
+        return
+    try:
+        if not host_net.bridge_exists(bridge):
+            return
+    except host_net.HostNetError as exc:
+        logger.warning("delete_lab: bridge_exists(%s) failed during lab cleanup (%s)", bridge, exc)
+        return
+    try:
+        host_net.dnsmasq_stop(bridge)
+    except host_net.HostNetError as exc:
+        logger.warning("delete_lab: dnsmasq_stop(%s) failed during lab cleanup (%s)", bridge, exc)
+    try:
+        host_net.bridge_del(bridge)
+    except host_net.HostNetEINVAL:
+        logger.info("delete_lab: management bridge %s already absent", bridge)
+    except host_net.HostNetError as exc:
+        logger.warning("delete_lab: bridge_del(%s) failed during lab cleanup (%s)", bridge, exc)
 
 
 def _cleanup_lab_network_runtime(data: dict, lab_filename: str) -> None:
-    _stop_mgmt_bridge_dnsmasq(str(data.get("id") or lab_filename))
+    _cleanup_mgmt_bridge(str(data.get("id") or lab_filename))
     networks = data.get("networks", {}) or {}
     if not isinstance(networks, dict):
         return
