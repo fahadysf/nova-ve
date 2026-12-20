@@ -14,7 +14,8 @@ prompt: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\n$#]*\$[ \t]*$'
 modes:
   # Configuration mode: `vyos@vyos#`, after an `[edit]` line.
   config: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+#[ \t]*$'
-  login: '(?m)^[A-Za-z0-9._-]+ login:[ \t]*$'
+  # The host group binds a saved sign-in to the node's own host name (#619).
+  login: '(?m)^(?P<host>[A-Za-z0-9._-]+) login:[ \t]*$'
   password: '(?im)^[ \t]*password:[ \t]*$'
 pager: '(?m)^[ \t]*(:|\(END\)|lines [0-9]+-[0-9]+.*)[ \t]*$'
 errors:

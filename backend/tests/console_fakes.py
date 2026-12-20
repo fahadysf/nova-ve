@@ -511,14 +511,14 @@ class FakeIol(_Console):
 class FakeVyos(_Console):
     """A VyOS router's serial console.
 
-    ``vyos login:`` (printed on attach when ``banner``; otherwise RETURN or
+    ``<host> login:`` (printed on attach when ``banner``; otherwise RETURN or
     ``^C`` brings it up), ``Password:`` without echo, then the operational
     prompt ``vyos@R1:~$``. ``set terminal length``, ``show vrrp`` and
     ``ping <host> count <n>`` answer.
 
     ``agetty`` (#610) is the live VyOS serial console: a sign-in prompt
     printed before the attachment shows nothing, ^C draws nothing, RETURN on
-    an empty user name redraws ``\\r\\r\\nvyos login: ``, and every byte goes
+    an empty user name redraws ``\\r\\r\\n<host> login: ``, and every byte goes
     out on its own. ``logout_screen`` prints what the console showed after
     the last sign-out on attach. ``password_delay`` is how long ``login``
     takes to ask for the password and ``reject_delay`` how long PAM waits
@@ -527,7 +527,7 @@ class FakeVyos(_Console):
     After a rejected password the sign-in prompt is login(1)'s, not agetty's
     (#618); ``after_failure`` starts there, showing nothing on attach. ^C at
     login(1)'s prompt is echoed as ``^C`` at once and ends ``login``; agetty
-    redraws its banner and ``vyos login:`` ``redraw_delay`` seconds later
+    redraws its banner and ``<host> login:`` ``redraw_delay`` seconds later
     (``None``: never). Until then nothing reads the console, and agetty
     flushes the input when it starts, so keys typed meanwhile are lost.
 
@@ -575,7 +575,8 @@ class FakeVyos(_Console):
 
     def prompt(self) -> str:
         text = {
-            "login": "vyos login: ", "password": "Password: ", "op": f"vyos@{self.host}:~$ ",
+            # agetty's sign-in prompt names the host, as on a real VyOS.
+            "login": f"{self.host} login: ", "password": "Password: ", "op": f"vyos@{self.host}:~$ ",
             "config": f"vyos@{self.host}# ",
         }[self.mode]
         return "\x1b[?2004h" + text if self.escapes and self.mode in ("op", "config") else text
@@ -591,9 +592,9 @@ class FakeVyos(_Console):
 
     async def on_connect(self, send) -> None:
         if self.logout_screen:
-            await send("\rlogout\r\n\r\r\nWelcome to VyOS - vyos ttyS0\r\n\r\n" + self.prompt())
+            await send(f"\rlogout\r\n\r\r\nWelcome to VyOS - {self.host} ttyS0\r\n\r\n" + self.prompt())
         elif self.banner:
-            await send("\r\nWelcome to VyOS - R1 ttyS0\r\n\r\n" + self.prompt())
+            await send(f"\r\nWelcome to VyOS - {self.host} ttyS0\r\n\r\n" + self.prompt())
 
     def ignoring(self) -> bool:
         return self.restarting
@@ -623,7 +624,7 @@ class FakeVyos(_Console):
     async def _agetty(self, send) -> None:
         """agetty starts again after login(1) ended: banner and sign-in prompt."""
         self.restarting = False
-        await send("\r\r\nWelcome to VyOS - vyos ttyS0\r\n\r\n" + self.prompt())
+        await send(f"\r\r\nWelcome to VyOS - {self.host} ttyS0\r\n\r\n" + self.prompt())
 
     async def answer(self, line: str, send) -> None:
         if self.mode == "login":
