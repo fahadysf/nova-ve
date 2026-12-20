@@ -2,11 +2,14 @@
 """Create dummy node images for the UI sandbox (#252, #253).
 
 Walks the builtin qemu/iol/dynamips templates and, for each one, creates an
-empty (zero-byte) image file in ``IMAGES_DIR/<type>/`` whose stem contains the
-template's lowercased display name. ``TemplateService._matches_template_image_name``
-matches by substring, so each dummy shows up as an available image for its own
-template — enough for the add-node modal and creation-time validation to work
-in the sandbox without any real images. Nodes created from them never launch
+empty (zero-byte) image in ``IMAGES_DIR/<type>/`` whose stem contains the
+template's lowercased display name. QEMU images live in a per-image directory
+(``qemu/<stem>/<stem>.qcow2``) because the catalog only lists QEMU directories
+holding valid media; IOL and Dynamips use flat files (``<stem>.bin`` /
+``<stem>.image``). ``TemplateService._matches_template_image_name`` matches by
+substring, so each dummy shows up as an available image for its own template —
+enough for the add-node modal and creation-time validation to work in the
+sandbox without any real images. Nodes created from them never launch
 (sandbox mode start guard in node_runtime_service).
 
 Idempotent and conservative: existing files are never overwritten or removed,
@@ -25,6 +28,8 @@ import sys
 from pathlib import Path
 
 import yaml
+
+from app.services.node_runtime_service import has_valid_qemu_media
 
 # Per-type file extensions. Only the stem matters for catalog matching;
 # realistic extensions keep the picker and any future runtime plumbing sane.
@@ -94,10 +99,19 @@ def main() -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         for template_file in sorted(type_dir.glob("*.y*ml")):
             for name in _template_candidates(template_file):
-                target = out_dir / f"{_safe_stem(name)}{ext}"
+                stem = _safe_stem(name)
+                if template_type == "qemu":
+                    image_dir = out_dir / stem
+                    if has_valid_qemu_media(image_dir):
+                        skipped += 1
+                        continue
+                    target = image_dir / f"{stem}{ext}"
+                else:
+                    target = out_dir / f"{stem}{ext}"
                 if target.exists():
                     skipped += 1
                     continue
+                target.parent.mkdir(parents=True, exist_ok=True)
                 target.touch()
                 created += 1
 
