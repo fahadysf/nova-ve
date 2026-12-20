@@ -83,6 +83,15 @@ Deleting:
 - Tears down the lab's host bridges, stopping the DHCP server and removing the forwarding and NAT rules of NAT-Cloud networks. Bridges owned by the host (Bridge-Cloud) and by another lab (a shared network you joined) are preserved.
 - Removes the lab's runtime directory (`/var/lib/nova-ve/tmp/<lab>/`) with every node's disks and data, then the lab JSON.
 
+## Deleting a folder
+
+From the **Labs** page:
+
+1. Hover the folder's row → click **Delete**.
+2. Confirm the deletion.
+
+Deleting a folder deletes every lab inside it, nested folders included, each the way **Deleting a lab** describes: the nodes are stopped, the lab's bridges, DHCP/NAT state and Docker volumes are torn down, and every runtime directory is removed before the lab files and database rows go. A lab that cannot be cleaned up — a node is busy, or a compute host still holds nodes of an unreadable lab — refuses the whole deletion and leaves the folder with every lab file exactly as it was.
+
 ## Moving a lab
 
 From the **Labs** page:
