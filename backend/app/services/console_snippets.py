@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from app.config import get_settings
-from app.services import audit_service
+from app.services import audit_service, console_profiles
 from app.services.console_recording import (
     ConsoleRecordingService,
     ConsoleStalled,
@@ -245,6 +245,21 @@ def tail_line(raw: str) -> str | None:
     return clean_console_text(raw).rsplit("\n", 1)[-1]
 
 
+def line_behind_logs(text: str) -> str | None:
+    """The line asynchronous log lines follow in already cleaned console
+    output, when only they and blank lines follow it: the device is still at
+    that line. ``None`` when no log line follows, or nothing precedes them
+    (#616, the rule the prepare phase applies to a console at rest)."""
+    lines = text.split("\n")
+    logs = False
+    while lines and (not lines[-1].strip() or console_profiles.ASYNC_LOG_RE.match(lines[-1])):
+        logs = logs or bool(lines[-1].strip())
+        lines.pop()
+    if not logs or not lines:
+        return None
+    return lines[-1]
+
+
 def _after_prompt_redraws(line: str, prompt: str) -> str | None:
     """Return the text after one or more copies of the exact prompt."""
     if not prompt or not line.startswith(prompt):
@@ -294,6 +309,25 @@ def _without_trailing_prompt_redraws(text: str, prompt: str) -> str:
             break
         end = line_start
     return text[:end]
+
+
+def _response_behind_logs(complete: str, prompt: str) -> str:
+    """``complete`` without the copies of ``prompt`` that asynchronous log
+    lines followed: the command's output, then the log lines (#616). A capture
+    never holds the prompt itself, but the log lines stay in the result.
+
+    Two cosmetic cases are accepted: blank lines around the removed prompt
+    collapse to the ones after it, and a final log line still unterminated at
+    the acceptance (the device paused mid-line) is left to the next read."""
+    end = len(complete)
+    while end:
+        line_end = end - 1 if complete[end - 1] == "\n" else end
+        line_start = complete.rfind("\n", 0, line_end) + 1
+        line = complete[line_start:line_end]
+        if line.strip() and not console_profiles.ASYNC_LOG_RE.match(line):
+            break
+        end = line_start
+    return _without_trailing_prompt_redraws(complete[:end], prompt) + complete[end:]
 
 
 def _sanitize_line(line: str, limit: int = 160) -> str:
@@ -1050,6 +1084,13 @@ class SnippetRunService:
             if age is not None and age >= settle and not session.console_input_pending:
                 prompt = tail_line(session.console_tail) or ""
                 kind = matcher.classify(prompt, prefer_modes=run.config_write)
+                if kind != run.mode:
+                    # A prompt asynchronous log lines follow is still the
+                    # console's line (#616): they hide it, as at rest.
+                    behind = line_behind_logs(clean_console_text(session.console_tail))
+                    if behind is not None:
+                        prompt = behind
+                        kind = matcher.classify(behind, prefer_modes=run.config_write)
                 if kind == run.mode:
                     run.step_prompt = prompt.rstrip(" \t")
                     return
@@ -1107,7 +1148,10 @@ class SnippetRunService:
         output and are not mistaken for the end. The window must fit inside
         the step timeout — a prompt that arrives too late to be confirmed
         times the step out instead of being accepted. Slow or long output
-        keeps the reader waiting until the step timeout.
+        keeps the reader waiting until the step timeout. A prompt followed
+        only by asynchronous log lines counts as the prompt the same way the
+        prepare phase sees one through log lines at rest (#616); the log
+        lines stay part of the response, redacted as everything else.
         """
         stream, matcher = run.stream, run.matcher
         limits = run.definition.limits
@@ -1143,13 +1187,31 @@ class SnippetRunService:
                     )
             run.scanned = len(complete)
             kind = matcher.classify(tail, prefer_modes=run.config_write)
+            at_prompt = tail if kind == expected else None
+            behind = None
             if kind is not None and kind != expected:
                 raise self._prompt_failure(kind, what)
-            if kind == expected and (not expected_prompt or tail.rstrip(" \t") == expected_prompt):
-                response = (
-                    _without_trailing_prompt_redraws(complete, tail.rstrip(" \t"))
-                    if manual_capture else complete
-                )
+            if at_prompt is None and (not tail.strip() or console_profiles.ASYNC_LOG_RE.match(tail)):
+                # Only asynchronous log lines (and blanks) after the tail: the
+                # prompt the command answered may sit behind them (#616).
+                behind = line_behind_logs(text)
+                if behind is not None:
+                    kind = matcher.classify(behind, prefer_modes=run.config_write)
+                    if kind is not None and kind != expected:
+                        raise self._prompt_failure(kind, what)
+                    if kind == expected:
+                        at_prompt = behind
+            if at_prompt is not None and (not expected_prompt or at_prompt.rstrip(" \t") == expected_prompt):
+                if behind is not None:
+                    # The prompt the command answered is not the response's
+                    # end here: the response holds the output, then the log
+                    # lines, and never the prompt itself (#616).
+                    response = _response_behind_logs(complete, at_prompt.rstrip(" \t"))
+                else:
+                    response = (
+                        _without_trailing_prompt_redraws(complete, at_prompt.rstrip(" \t"))
+                        if manual_capture else complete
+                    )
                 # A quiet redisplay can arrive before the device produces any
                 # payload. Use the same framing rules that will publish it.
                 if not needs_response or _manual_capture_response(

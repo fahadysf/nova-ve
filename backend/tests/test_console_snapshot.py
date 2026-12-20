@@ -2765,8 +2765,9 @@ async def test_ios_restore_export_drops_the_prompt_and_log_lines_after_end(confi
     result = await restore(env, expected_host="Router", snapshot_host="Router")
 
     assert (result.status, result.reason) == ("restored", None), result
-    # The device printed the prompt and both log lines after `end`, and needed the redisplay key.
-    assert "\x12" in "".join(device.received)
+    # The device printed the prompt and both log lines after `end`; the read
+    # sees the prompt through the log lines (#616), so no redisplay key.
+    assert "\x12" not in "".join(device.received)
     assert result.export_text.endswith("!\nend\n")
     assert "Rollback" not in result.export_text and "%OSPF" not in result.export_text
     assert "Router#" not in result.export_text
@@ -2870,7 +2871,9 @@ async def test_real_engine_an_ios_restore_with_log_lines_after_end_leaves_no_dif
     result = body["console_restore"]
     assert (result["status"], result["reason"]) == ("restored", None), result
     assert result["remaining_diff"] == {"unified": "", "added": 0, "removed": 0, "truncated": False}
-    assert "\x12" in "".join(device.received)  # the log lines did reach the console after the export
+    # The log lines did reach the console after the export, and the read saw
+    # the prompt through them (#616): no redisplay key.
+    assert "\x12" not in "".join(device.received)
     (node,) = autonomy.summary(grant, service._plans, 0)["nodes"]
     assert (node["diff"]["status"], node["diff"]["added"], node["diff"]["removed"]) == ("ok", 0, 0), node["diff"]
     assert node["diff"]["unified"] == ""

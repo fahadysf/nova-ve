@@ -54,7 +54,10 @@ Safety rules, in order:
   EXEC after the sign-in still gets ``enable``); otherwise the run waits as
   for an unknown line. There the idle prompt behind them is redrawn with the
   redisplay key at once, but with ``^C`` only once the step timeout passed
-  with nothing more printed.
+  with nothing more printed. While commands run, a prompt followed only by
+  asynchronous log lines counts as the command's prompt too (#616): the
+  engine's reads and idle waits see through the lines, and IOS gets the
+  bounded redisplay key between slices when the lines do not resolve.
 * **Secrets.** Password keystrokes go to the device only: no cast ``"i"``
   event, no log line, no audit field, no result field. The enable secret is
   typed only right after this run's own ``enable``; a sign-in password prompt
@@ -135,6 +138,7 @@ from app.services.console_snippets import (
     _sanitize_line,
     clean_console_text,
     lab_event_key,
+    line_behind_logs,
     publish_console_lease,
     tail_line,
 )
@@ -844,11 +848,29 @@ class _CommandRunner(SnippetRunService):
         self.interruptible = interruptible
         self.interrupt_key = interrupt_key
         self.timed_out: set[str] = set()
+        # The redisplay key redraws the prompt a log line printed after it
+        # hides, when the read cannot see through the lines (#616).
+        self.redisplay_key = REDISPLAY_KEYS.get(getattr(profile, "id", ""))
+        self.nudges = 0
 
     def _offered(  # type: ignore[override]
         self, node: Mapping[str, Any], console: str, library: Any,
     ) -> list[tuple[SnippetDefinition, list[str]]]:
         return [(self.definition, [])] if console == self.definition.console else []
+
+    async def _nudge(self, run: Any) -> None:
+        """Redraw the prompt of a console that went quiet on a line no pattern
+        knows: an asynchronous log message printed after the prompt (IOS
+        without ``logging synchronous``) leaves the prompt out of sight."""
+        if self.redisplay_key is None or self.nudges >= MAX_NUDGES:
+            return
+        age = run.session.console_output_age
+        if age is None or age < NUDGE_QUIET:
+            return
+        if run.matcher.classify(tail_line(run.session.console_tail) or "") is not None:
+            return
+        self.nudges += 1
+        await run.session.send_console(run.owner, self.redisplay_key)
 
     async def _read_until_prompt(self, run: Any, step: Any, timeout: float, *, expected: str = PROMPT_MODE) -> str:
         """As the engine reads, but a diagnostic command (a traceroute, a long
@@ -856,7 +878,7 @@ class _CommandRunner(SnippetRunService):
         interrupt keystroke, then the idle prompt again. Its output so far is
         kept and reported truncated; the run goes on and restores paging."""
         try:
-            return await super()._read_until_prompt(run, step, timeout, expected=expected)
+            return await self._read_sliced(run, step, timeout, expected=expected)
         except RunFailure as failure:
             capture = getattr(step, "capture", None)
             if failure.reason != "prompt_timeout" or capture not in self.interruptible:
@@ -864,7 +886,7 @@ class _CommandRunner(SnippetRunService):
         for _attempt in range(INTERRUPT_ATTEMPTS):
             await run.session.send_console(run.owner, self.interrupt_key)
             try:
-                response = await super()._read_until_prompt(run, step, INTERRUPT_WAIT, expected=expected)
+                response = await self._read_sliced(run, step, INTERRUPT_WAIT, expected=expected)
             except RunFailure as failure:
                 if failure.reason != "prompt_timeout":
                     raise
@@ -874,6 +896,47 @@ class _CommandRunner(SnippetRunService):
         raise RunFailure(
             "command_timeout", f"{self._label(step)} outlived its time limit and did not stop when interrupted."
         )
+
+    async def _read_sliced(self, run: Any, step: Any, timeout: float, *, expected: str = PROMPT_MODE) -> str:
+        """As the engine reads, in slices: between slices a console that went
+        quiet without a recognized line gets the redisplay key (:meth:`_nudge`).
+        A slice is never shorter than the settle window, or the read inside it
+        could never hold the prompt long enough to confirm it."""
+        if self.redisplay_key is None:
+            return await super()._read_until_prompt(run, step, timeout, expected=expected)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        window = max(NUDGE_QUIET, run.definition.limits.settle_seconds)
+        while True:
+            remaining = deadline - loop.time()
+            try:
+                return await super()._read_until_prompt(run, step, max(min(remaining, window), 0.0),
+                                                        expected=expected)
+            except RunFailure as failure:
+                if failure.reason != "prompt_timeout":
+                    raise
+                if loop.time() >= deadline:
+                    # The node may have stopped or the run been cancelled
+                    # meanwhile: that, not the timeout, is the reason then.
+                    self._check(run)
+                    raise RunFailure(
+                        "prompt_timeout",
+                        f"{self._label(step)} did not return to the prompt within {timeout:g} seconds.",
+                    ) from None
+            await self._nudge(run)
+
+    async def _await_idle_prompt(self, run: Any, timeout: float, what: str) -> None:
+        try:
+            await super()._await_idle_prompt(run, timeout, what)
+            return
+        except RunFailure as failure:
+            if failure.reason != "unrecognized_prompt" or self.redisplay_key is None or self.nudges >= MAX_NUDGES:
+                raise
+        self.nudges += 1
+        version = run.stream.version
+        await run.session.send_console(run.owner, self.redisplay_key)
+        await run.stream.wait_change(version, CLEANUP_KEY_WAIT)
+        await super()._await_idle_prompt(run, timeout, what)
 
     def _capture(self, run: Any, step: Any, response: str) -> str:
         try:
@@ -928,7 +991,8 @@ class _CommandRunner(SnippetRunService):
     async def _at_prompt(self, run: Any, timeout: float) -> bool:
         """Whether, within ``timeout``, the console goes quiet at the run's
         prompt. Judged from the run's own output since its last command was
-        sent, so a prompt printed before that command never counts."""
+        sent, so a prompt printed before that command never counts; log lines
+        printed after the prompt do not hide it (#616)."""
         session = run.session
         settle = run.definition.limits.settle_seconds
         loop = asyncio.get_running_loop()
@@ -937,7 +1001,12 @@ class _CommandRunner(SnippetRunService):
             age = session.console_output_age
             if age is not None and age >= settle:
                 line = run.stream.text.rsplit("\n", 1)[-1]
-                return run.matcher.classify(line, prefer_modes=run.config_write) == run.mode
+                kind = run.matcher.classify(line, prefer_modes=run.config_write)
+                if kind != run.mode:
+                    behind = line_behind_logs(run.stream.text)
+                    if behind is not None:
+                        kind = run.matcher.classify(behind, prefer_modes=run.config_write)
+                return kind == run.mode
             if loop.time() >= deadline:
                 return False
             await asyncio.sleep(0.02)
@@ -1060,7 +1129,6 @@ class _ConfigRunner(_CommandRunner):
         self.applied = False
         self.discarded: bool | None = None
         self.phase: str | None = None  # of the last step sent
-        self.nudges = 0
         self._matcher: Any = None
         self._plan_redacted = False
 
@@ -1107,58 +1175,6 @@ class _ConfigRunner(_CommandRunner):
         if self.want == console_profiles.CONFIG_MODE and kind not in (None, "pager", console_profiles.CONFIG_MODE):
             return RunFailure("left_config_mode", f"{what}: the console left configuration mode.")
         return SnippetRunService._prompt_failure(kind, what)
-
-    async def _nudge(self, run: Any) -> None:
-        """Redraw the prompt of a console that went quiet on a line no pattern
-        knows: an asynchronous log message printed after the prompt (IOS
-        without ``logging synchronous``) leaves the prompt out of sight."""
-        if self.redisplay_key is None or self.nudges >= MAX_NUDGES:
-            return
-        age = run.session.console_output_age
-        if age is None or age < NUDGE_QUIET:
-            return
-        if run.matcher.classify(tail_line(run.session.console_tail) or "") is not None:
-            return
-        self.nudges += 1
-        await run.session.send_console(run.owner, self.redisplay_key)
-
-    async def _read_until_prompt(self, run: Any, step: Any, timeout: float, *, expected: str = PROMPT_MODE) -> str:
-        """As the engine reads, in slices: between slices a console that went
-        quiet without a recognized line gets the redisplay key (:meth:`_nudge`)."""
-        if self.redisplay_key is None:
-            return await super()._read_until_prompt(run, step, timeout, expected=expected)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while True:
-            remaining = deadline - loop.time()
-            try:
-                return await super()._read_until_prompt(run, step, max(min(remaining, NUDGE_QUIET), 0.0),
-                                                        expected=expected)
-            except RunFailure as failure:
-                if failure.reason != "prompt_timeout":
-                    raise
-                if loop.time() >= deadline:
-                    # The node may have stopped or the run been cancelled
-                    # meanwhile: that, not the timeout, is the reason then.
-                    self._check(run)
-                    raise RunFailure(
-                        "prompt_timeout",
-                        f"{self._label(step)} did not return to the prompt within {timeout:g} seconds.",
-                    ) from None
-            await self._nudge(run)
-
-    async def _await_idle_prompt(self, run: Any, timeout: float, what: str) -> None:
-        try:
-            await super()._await_idle_prompt(run, timeout, what)
-            return
-        except RunFailure as failure:
-            if failure.reason != "unrecognized_prompt" or self.redisplay_key is None or self.nudges >= MAX_NUDGES:
-                raise
-        self.nudges += 1
-        version = run.stream.version
-        await run.session.send_console(run.owner, self.redisplay_key)
-        await run.stream.wait_change(version, CLEANUP_KEY_WAIT)
-        await super()._await_idle_prompt(run, timeout, what)
 
     def _scrub(self, text: str) -> str:
         """``text`` with every line's text after its first word replaced."""
@@ -1394,7 +1410,11 @@ class _ConfigRunner(_CommandRunner):
         await SnippetRunService._finish(self, run, status, reason, message)
 
     def _current_line(self, run: Any) -> str:
-        """The console's current line, from the run's output since its last send."""
+        """The console's current line, from the run's output since its last
+        send; asynchronous log lines printed after it do not hide it (#616)."""
+        line = line_behind_logs(run.stream.text)
+        if line is not None:
+            return line
         return run.stream.text.rsplit("\n", 1)[-1]
 
     async def _settled_mode(self, run: Any, timeout: float, *, wanted: tuple[str, ...] = ()) -> str | None:
@@ -1648,15 +1668,11 @@ class _Prepare:
         without ``logging synchronous``) and blank lines follow a line the
         profile recognizes: the device is still at that line. ``None``
         otherwise."""
-        lines = clean_console_text(session.console_tail).split("\n")
-        logs = False
-        while lines and (not lines[-1].strip() or console_profiles.ASYNC_LOG_RE.match(lines[-1])):
-            logs = logs or bool(lines[-1].strip())
-            lines.pop()
-        if not logs or not lines:
+        line = line_behind_logs(clean_console_text(session.console_tail))
+        if line is None:
             return None
-        kind = self.matcher.classify(lines[-1])
-        return (lines[-1], kind) if kind is not None else None
+        kind = self.matcher.classify(line)
+        return (line, kind) if kind is not None else None
 
     def _mode_pattern(self, name: str | None) -> re.Pattern[str] | None:
         if name == PROMPT_MODE:
@@ -2750,6 +2766,11 @@ class ConsoleCommandService:
                 reason=COMMAND_TIMEOUT if timed_out else None,
             ))
         line, kind = context.prepare.classify(session)
+        if kind is None:
+            # The console may sit at its prompt behind asynchronous log lines (#616).
+            hidden = context.prepare.behind_logs(session)
+            if hidden is not None:
+                line, kind = hidden
         return CommandRunResult(
             node_id=context.node_id, via=via, status=str(record.get("status")), reason=record.get("reason"),
             run_id=run_id, outputs=tuple(outputs), prompt=line.strip() if kind == PROMPT_MODE else None,
