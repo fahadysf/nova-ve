@@ -87,7 +87,7 @@ console: primary
 prompt: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\n$#]*\$[ \t]*$'
 modes:
   config: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+#[ \t]*$'
-  login: '(?im)^\S+ login:[ \t]*$'
+  login: '(?im)^(?P<host>\S+) login:[ \t]*$'
   password: '(?im)^password:[ \t]*$'
 pager: '(?i)^[ \t]*--[ \t]*more[ \t]*--[ \t]*$'
 errors:
@@ -408,7 +408,7 @@ async def test_password_keystrokes_never_reach_recordings_logs_records_or_audit(
 async def test_a_secret_keystroke_reaches_the_device_but_not_the_recording(make_env):
     env = await make_env(FakeVyos(banner=True))
     session, viewer = await env.browser()
-    await viewer.wait_for("vyos login:")
+    await viewer.wait_for("R1 login:")
     session.start_recording()
     owner = object()
     assert session.acquire_console(owner)
@@ -539,7 +539,7 @@ def _keys(env):
 @pytest.mark.parametrize("logout_screen,typed", [(False, "\x03\r"), (True, "")])
 @pytest.mark.asyncio
 async def test_a_live_vyos_sign_in_prompt_without_any_sign_in_is_login_required(make_env, logout_screen, typed):
-    """#610: the live console redraws ``vyos login:`` one byte at a time after
+    """#610: the live console redraws ``R1 login:`` one byte at a time after
     a silent ^C and one RETURN; with the sign-out screen still in the relay's
     tail no key is needed at all. No user name is ever typed."""
     fake = FakeVyos(banner=False, agetty=True, logout_screen=logout_screen)
@@ -633,7 +633,7 @@ async def test_a_redraw_that_pauses_after_ctrl_c_is_awaited_without_more_keys(ma
         async def interrupt(self, send):
             await send("\r\n")
             await asyncio.sleep(1.0)
-            await send("\r\r\nWelcome to VyOS - vyos ttyS0\r\n\r\nvyos login: ")
+            await send("\r\r\nWelcome to VyOS - R1 ttyS0\r\n\r\nR1 login: ")
 
     env = await make_env(Restarting(banner=False), template="vyos-bare", node_type="qemu")
 
@@ -1556,10 +1556,76 @@ async def test_a_session_opened_to_another_device_never_gets_the_saved_sign_in(m
     assert env.fake.received == received and env.fake.secrets == []
 
 
+class _NestedLoginScreen(FakeVyos):
+    """The console was left inside a session to another device: that device's
+    sign-in prompt is the one shown on attach (or redrawn by the wake keys)."""
+
+    def __init__(self, *, after_wake: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self.after_wake = after_wake
+
+    async def on_connect(self, send) -> None:
+        if self.after_wake:
+            await send("\r\nTrying 10.0.0.2 ... Open\r\n\r\nConnection closed by foreign host.\r\n")
+        else:
+            await send("\r\nTrying 10.0.0.2 ... Open\r\n\r\nother login: ")
+
+    async def interrupt(self, send) -> None:
+        await send("\r\nother login: ")
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_prompt_for_another_host_gets_nothing_typed(make_env):
+    """#619: the console was left inside a session to another device and its
+    sign-in prompt is the one shown. A fresh headless tail holds no command
+    that opened the session, so the prompt's host is the check that remains:
+    the saved sign-in is never typed at another host's prompt."""
+    env = await make_env(_NestedLoginScreen(banner=False), template="vyos", node_type="qemu")
+    console_logins.set_login(LAB_ID, NODE_UUID, username="vyos", password="Pw-1")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "console_not_idle"
+    assert "does not name this node" in refused.value.message
+    assert env.fake.received == [] and env.fake.secrets == []
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_redrawn_sign_in_prompt_for_another_host_gets_no_secret(make_env):
+    """#619: the wake keys redraw the other device's sign-in prompt, the reach
+    the #572 wake sequence had. The host check refuses it after the wake keys:
+    no user name, no secret."""
+    env = await make_env(_NestedLoginScreen(banner=False, after_wake=True), template="vyos", node_type="qemu")
+    console_logins.set_login(LAB_ID, NODE_UUID, username="vyos", password="Pw-1")
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show vrrp"])
+
+    assert refused.value.reason == "console_not_idle"
+    assert "".join(env.fake.received) == "\x03" and env.fake.secrets == []
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_the_node_s_own_sign_in_prompt_still_signs_in(make_env):
+    """#619: a saved sign-in at the node's own sign-in prompt — its host names
+    the node — still signs in."""
+    env = await make_env(FakeVyos(banner=True, username="ops", password="Pw-1"), template="vyos", node_type="qemu")
+    console_logins.set_login(LAB_ID, NODE_UUID, username="ops", password="Pw-1")
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.status, result.reason) == ("succeeded", None), result
+    assert env.fake.secrets == ["Pw-1"] and env.fake.login_name == "ops"
+    await env.settled()
+
+
 @pytest.mark.parametrize(
     "make_fake,template,node_type,shown",
     [
-        (lambda: FakeVyos(banner=True), "vyos", "qemu", "vyos login:"),
+        (lambda: FakeVyos(banner=True), "vyos", "qemu", "R1 login:"),
         (lambda: FakeIol(setup=True), "iol", "iol", "[yes/no]:"),
     ],
 )
@@ -1600,6 +1666,44 @@ def test_a_password_prompt_is_answered_only_from_its_own_flow_and_never_for_anot
     assert not prepare.maybe_nested(console("Router#exit\r\n\r\nUsername: "))
     assert not prepare.maybe_nested(console("Router#ssh 10.0.0.2\r\nPress RETURN to get started!\r\nUsername: "))
     assert not prepare.maybe_nested(console("\r\nUsername: "))
+
+
+def test_a_saved_sign_in_is_bound_to_the_node_s_own_host():
+    """#619: the profile's ``login`` pattern extracts the prompt's host where
+    it carries one (VyOS ``<hostname> login:``); a saved sign-in is typed only
+    at a prompt that names the node. IOS ``Username:`` carries no host and
+    stays unbound."""
+    ios_profile = console_profiles.load_profile_text(IOS_PROFILE.lstrip("\n"), source="test")
+    ios_definition = console_profiles.build_command_definition(ios_profile, ["show vrrp"], definition_id="probe")
+    vyos_profile = console_profiles.load_profile_text(
+        VYOS_PROFILE.replace("<ID>", "vyos").replace("<DEFAULTS>", "defaults: {username: vyos, password: vyos}").lstrip("\n"),
+        source="test",
+    )
+    vyos_definition = console_profiles.build_command_definition(vyos_profile, ["show vrrp"], definition_id="probe-v")
+    vyos = lcc._Prepare(vyos_profile, vyos_definition, {"username": "admin", "password": "Pw-1"},
+                        node_name="r1", saved_sign_in=True)
+
+    def console(text):
+        return SimpleNamespace(console_tail=text)
+
+    assert vyos.bindable_sign_in("R1 login: ")  # the node's own host, in any case
+    assert not vyos.bindable_sign_in("other login: ")
+    assert not vyos.bindable_sign_in("r2 login: ")
+    assert vyos.prompt_host("R1 login: ") == "R1"
+    # The saved user name at the node's own sign-in prompt explains its password prompt.
+    flow, index, step = vyos.answered_flow(console("R1 login: admin\r\nPassword: "), "password")
+    assert (flow, index) == ("login", 1) and step.send == "{{password}}"
+    # The same context at another host's sign-in prompt: never.
+    assert vyos.answered_flow(console("other login: admin\r\nPassword: "), "password") is None
+    # Without a saved sign-in the prompt is not bound (the profile's public defaults).
+    defaults = lcc._Prepare(vyos_profile, vyos_definition, {"username": "vyos", "password": "vyos"})
+    assert defaults.bindable_sign_in("other login: ")
+    flow, index, _step = defaults.answered_flow(console("other login: vyos\r\nPassword: "), "password")
+    assert (flow, index) == ("login", 1)
+    # A profile whose ``login`` prompt carries no host: unbound, as before.
+    ios = lcc._Prepare(ios_profile, ios_definition, {"username": "admin", "password": "Pw-1"},
+                       node_name="r1", saved_sign_in=True)
+    assert ios.prompt_host("Username: ") is None and ios.bindable_sign_in("Username: ")
 
 
 @pytest.mark.asyncio

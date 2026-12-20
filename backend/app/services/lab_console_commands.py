@@ -63,7 +63,10 @@ Safety rules, in order:
   typed only right after this run's own ``enable``; a sign-in password prompt
   this run did not cause only when the line before it is the saved user name
   at the sign-in prompt, and never when a command typed at the node's own
-  prompt may have opened a session to another device.
+  prompt may have opened a session to another device. A saved sign-in is
+  typed only at a sign-in prompt that names the node itself, where the
+  profile's ``login`` pattern can extract the prompt's host (#619); the
+  profile's public defaults are typed as before.
 * Captures are redacted by the node's profile and then by every shipped
   profile's patterns **before** they are written (off the event loop), so the
   run's files, its record and every read path see redacted text only.
@@ -1602,9 +1605,15 @@ def _flow(steps: Any) -> list[Any]:
 class _Prepare:
     """Drives one console from wherever it is to the profile's idle prompt."""
 
-    def __init__(self, profile: Any, definition: SnippetDefinition, values: Mapping[str, str]) -> None:
+    def __init__(self, profile: Any, definition: SnippetDefinition, values: Mapping[str, str], *,
+                 node_name: str = "", saved_sign_in: bool = False) -> None:
         self.profile = profile
         self.values = dict(values)
+        # The node's own name, and whether the sign-in would type a field the
+        # user saved: a sign-in prompt whose host part the profile can extract
+        # is signed in only when it names the node (#619).
+        self.node_name = node_name
+        self.saved_sign_in = saved_sign_in
         self.matcher = ConsoleMatcher(
             prompt=re.compile(profile.prompt),
             modes={name: re.compile(pattern) for name, pattern in (profile.modes or {}).items()},
@@ -1711,8 +1720,12 @@ class _Prepare:
                 pattern = self._mode_pattern(prior.when)
                 if not text or pattern is None or not previous.endswith(text):
                     continue
-                if pattern.fullmatch(previous[: len(previous) - len(text)]):
-                    found.append((name, index, step))
+                prompt = previous[: len(previous) - len(text)]
+                if pattern.fullmatch(prompt) and not self.bindable_sign_in(prompt):
+                    # The sign-in prompt the saved user name was typed at does
+                    # not name this node: its password is never typed (#619).
+                    continue
+                found.append((name, index, step))
         return found[0] if len(found) == 1 else None
 
     def _own_command(self, line: str) -> str | None:
@@ -1738,6 +1751,35 @@ class _Prepare:
             if command is not None:
                 return command.split()[0].lower() not in _LOGOUT_WORDS
         return False
+
+    def prompt_host(self, line: str) -> str | None:
+        """The host the console's sign-in prompt names, when the profile's
+        ``login`` pattern can extract one (a pattern may name a group
+        ``host``, VyOS ``<hostname> login:``). ``None`` when it cannot (IOS
+        ``Username:`` carries none), so a sign-in there stays unbound (#619)."""
+        pattern = self.matcher.modes.get("login")
+        if pattern is None:
+            return None
+        match = pattern.fullmatch(line.strip())
+        if match is None:
+            return None
+        try:
+            return match.group("host")
+        except IndexError:  # the pattern names no ``host`` group
+            return None
+
+    def bindable_sign_in(self, line: str) -> bool:
+        """Whether the sign-in flow may be typed at the console's sign-in
+        prompt: where the profile can extract the prompt's host part, a saved
+        sign-in is typed only when it names the node itself — a redrawn
+        prompt for another device (a console server, a session to a
+        neighbour) gets nothing typed (#619). ``True`` when the prompt
+        carries no host the profile can extract (IOS ``Username:``), or the
+        sign-in would type only the profile's public defaults."""
+        host = self.prompt_host(line)
+        if host is None or not self.saved_sign_in:
+            return True
+        return host.casefold() == self.node_name.casefold()
 
     def login_complete(self, index: int) -> bool:
         """Whether every step of the sign-in flow from ``index`` can be typed."""
@@ -1965,11 +2007,25 @@ class _Prepare:
                         "console_not_idle",
                         "The console asks for a password and it is not clear what for. Nothing was typed.",
                     )
-            if found is not None and found[0] == "login" and last is None and self.maybe_nested(session):
-                raise ConsoleCommandError(
-                    "console_not_idle",
-                    "The sign-in prompt may belong to a session opened from this node's console. Nothing was typed.",
-                )
+            if found is not None and found[0] == "login" and found[1] == 0 and ("login", 0) not in sent:
+                # The sign-in flow's first step, which this run has not typed:
+                # after a ready step (an answered boot banner) too, where the
+                # banner and the sign-in prompt are the node's own.
+                if self.maybe_nested(session):
+                    raise ConsoleCommandError(
+                        "console_not_idle",
+                        "The sign-in prompt may belong to a session opened from this node's console. Nothing was typed.",
+                    )
+                if not self.bindable_sign_in(line):
+                    # A saved sign-in goes only to a sign-in prompt that names
+                    # this node; a fresh tail cannot show the command that
+                    # opened a session to another device, so its host is the
+                    # check that remains (#619).
+                    raise ConsoleCommandError(
+                        "console_not_idle",
+                        "The console shows a sign-in prompt that does not name this node. Nothing was typed; "
+                        "sign in on the console yourself, then run the command again.",
+                    )
             if found is None:
                 if kind == "config":
                     exits = _flow(self.profile.flows.config_exit)
@@ -2180,17 +2236,20 @@ class ConsoleCommandService:
         return normalized
 
     @staticmethod
-    def _login_values(lab_id: str, node: Mapping[str, Any], profile: Any) -> dict[str, str]:
-        """The sign-in values: the node's saved fields over the profile defaults."""
+    def _login_values(lab_id: str, node: Mapping[str, Any], profile: Any) -> tuple[dict[str, str], bool]:
+        """The sign-in values — the node's saved fields over the profile
+        defaults — and whether a saved user name or password would be typed."""
         values = {key: str(value) for key, value in dict(getattr(profile, "defaults", None) or {}).items() if value}
         node_uuid = node_identity(node)[2]
+        saved = False
         if node_uuid:
             try:
-                saved = console_logins.get_login(lab_id, str(node_uuid))
+                fields = console_logins.get_login(lab_id, str(node_uuid))
             except ValueError:
-                saved = None
-            values.update(saved or {})
-        return values
+                fields = None
+            values.update(fields or {})
+            saved = bool(fields and (fields.get("username") or fields.get("password")))
+        return values, saved
 
     def _node_profile(self, user: UserRead, lab_data: Mapping[str, Any], node_id: int) -> tuple[dict, Any]:
         """The node and its console profile, or the refusal that comes first."""
@@ -2233,6 +2292,7 @@ class ConsoleCommandService:
     ) -> tuple[_Context, Any]:
         """The run's context and console target for ``runner``'s definition."""
         definition = runner.definition
+        values, saved_sign_in = self._login_values(lab_id, node, profile)
         console = definition.console
         automation = _CommandAutomation(self._automation(), runner)
         try:
@@ -2248,7 +2308,10 @@ class ConsoleCommandService:
         context = _Context(
             user=user, lab_file=lab_file, lab_id=lab_id, lab_data=lab_data, node_id=node_id, console=console,
             profile=profile, commands=commands, definition=definition, runner=runner, automation=automation,
-            prepare=_Prepare(profile, definition, self._login_values(lab_id, node, profile)), audit=audit,
+            prepare=_Prepare(
+                profile, definition, values, node_name=str(node.get("name") or ""), saved_sign_in=saved_sign_in,
+            ),
+            audit=audit,
             lease=_Lease(lab_file, lab_id, node_id, console),
         )
         return context, target

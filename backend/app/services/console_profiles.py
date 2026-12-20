@@ -10,6 +10,11 @@ commands that switch paging off and back on, and — most importantly — which
 ad hoc commands may run at all. The server classifies every command against
 the profile; a model or a browser never decides that a command is safe.
 
+A mode's pattern may name a capture group ``host``: the part of the prompt
+that names the device's host (VyOS ``<hostname> login:``). The sign-in flow
+is bound to the node through it: a saved sign-in is typed only at a sign-in
+prompt whose host names the node itself (#619).
+
 Profiles are strict, versioned YAML documents under
 ``backend/console_profiles``. They are parsed with the same safe loader and
 validators as console snippet definitions

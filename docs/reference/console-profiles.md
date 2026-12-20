@@ -33,7 +33,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `name` | yes | A display name, up to 80 characters. |
 | `console` | yes | Which declared console the profile drives: `primary` or `second`. |
 | `prompt` | yes | The idle prompt that means the console is ready to take a command. |
-| `modes` | yes | One to 16 named console states, each a pattern for its last line. Names match `^[a-z][a-z0-9_-]{0,31}$`; `prompt` is reserved. Flow steps refer to these names. Typical modes are `exec`, `config`, `login`, `password` and `setup`. |
+| `modes` | yes | One to 16 named console states, each a pattern for its last line. Names match `^[a-z][a-z0-9_-]{0,31}$`; `prompt` is reserved. Flow steps refer to these names. Typical modes are `exec`, `config`, `login`, `password` and `setup`. A mode's pattern may name a capture group `host`: the part of a sign-in prompt that names the device's host, which binds a saved sign-in to the node (see the `login` flow). |
 | `pager` | no | A pattern for the "more" prompt of a pager. |
 | `errors` | yes | One to 32 patterns for lines that report a command error. |
 | `flows` | yes | The keystrokes that move the console between states. See below. |
@@ -51,7 +51,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | Flow | Form | Use |
 | --- | --- | --- |
 | `ready` | Steps | Bring the console to the idle `prompt`, for example by answering a setup dialog or entering privileged mode. |
-| `login` | Steps | Sign in at a login prompt. |
+| `login` | Steps | Sign in at a login prompt. Where the profile's `login` mode extracts the prompt's host (a `host` group, VyOS `<hostname> login:`), a sign-in that would type a saved field is typed only at a prompt that names the node itself; a prompt for another device is refused with nothing typed. A profile whose sign-in prompt carries no host (IOS `Username:`) is not bound. The profile's public `defaults` are typed wherever the prompt matches. |
 | `paging_off`, `paging_restore` | Commands | Turn paging off before a run and back on after it. |
 | `config_enter`, `config_exit` | Commands with `expect` | Enter configuration mode from the idle prompt, and return to it. |
 | `save` | Commands with `expect` | Save the running configuration, starting and ending at the idle prompt. |
