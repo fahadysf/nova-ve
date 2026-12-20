@@ -11,7 +11,7 @@ import asyncio
 import json
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -23,10 +23,11 @@ from app.schemas.network import NetworkCreate, NetworkUpdate
 from app.schemas.node import NodeBatchCreate, NodeCreate, NodeUpdate
 from app.services import network_service as network_service_mod
 from app.services.cloud_inventory_service import nat_cloud_ipam_lock
+from app.services.cluster.protocol import ClusterError
 from app.services.lab_lock import LabLockTimeout, lab_lock, lab_lock_async
 from app.services.lab_paths import FOLDER_DELETIONS, iter_lab_json_files
 from app.services.lab_service import LabMembershipPathError, LabService, lab_membership_lock, locked_lab, locked_lab_async
-from app.services.node_runtime_service import NodeRuntimeService
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.network_service import NetworkService
 
 LAB = "race.json"
@@ -1118,6 +1119,291 @@ async def test_failed_folder_commit_restores_the_subtree(settings, monkeypatch, 
     assert not (settings.LABS_DIR / "renamed").exists()
     assert not list((settings.LABS_DIR / FOLDER_DELETIONS).glob("folder-*"))
     assert not audit_events
+
+
+def _seed_folder_lab(settings, folder="group", nested="nested"):
+    """Seed the lab into ``<folder>/<nested>/`` and return its name and file."""
+    _seed(settings)
+    source_name = f"{folder}/{nested}/{LAB}" if nested else f"{folder}/{LAB}"
+    source = settings.LABS_DIR / source_name
+    source.parent.mkdir(parents=True, exist_ok=True)
+    (settings.LABS_DIR / LAB).rename(source)
+    return source_name, source
+
+
+def _allow_folder_delete(monkeypatch, row=None):
+    """Quiet the folder-delete assertions every folder-delete test shares."""
+    rows = [row] if row is not None else []
+
+    async def list_labs(_service):
+        return list(rows)
+
+    async def no_audit(*_args, **_kwargs):
+        pass
+
+    monkeypatch.setattr(LabService, "list_labs", list_labs)
+    monkeypatch.setattr(folders.audit_service, "record", no_audit)
+    monkeypatch.setattr(folders, "assert_no_external_members_for_scope", lambda *_: None)
+
+
+@pytest.mark.asyncio
+async def test_folder_delete_cleans_up_each_lab_like_lab_delete(settings, monkeypatch):
+    source_name, source = _seed_folder_lab(settings)
+    loose_name = "group/deep/loose.json"
+    loose = settings.LABS_DIR / loose_name
+    loose.parent.mkdir(parents=True)
+    loose.write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "id": "loose-lab",
+                "meta": {"name": "loose", "revision": 0},
+                "nodes": {},
+                "networks": {},
+            }
+        )
+    )
+    row = SimpleNamespace(filename=source_name, path=f"/{source_name}")
+    db = _RecordingDeleteDb()
+    stopped = []
+    torn_down = []
+
+    def stop_nodes(data, filename):
+        # #556: cleanup runs while the folder is staged away but before the
+        # rows go — a failure restores the files and keeps the rows.
+        assert not (settings.LABS_DIR / "group").exists()
+        assert db.commits == 0 and not db.deleted
+        work_root = settings.TMP_DIR / str(data["id"])
+        work_root.mkdir()
+        stopped.append(filename)
+        return work_root
+
+    def tear_down(_data, filename):
+        torn_down.append(filename)
+
+    monkeypatch.setattr("app.services.lab_service._cleanup_lab_node_runtime", stop_nodes)
+    monkeypatch.setattr("app.services.lab_service._cleanup_lab_network_runtime", tear_down)
+    _allow_folder_delete(monkeypatch, row)
+
+    result = await folders.delete_folder("group", current_user=ADMIN, db=db)
+
+    assert result["code"] == 200
+    assert sorted(stopped) == sorted([source_name, loose_name])
+    assert sorted(torn_down) == sorted(stopped)
+    assert not source.exists() and not loose.exists()
+    assert not (settings.LABS_DIR / "group").exists()
+    assert not (settings.TMP_DIR / "race-lab").exists()
+    assert not (settings.TMP_DIR / "loose-lab").exists()
+    assert db.deleted == [row] and db.commits == 1
+    assert not list((settings.LABS_DIR / FOLDER_DELETIONS).glob("folder-*"))
+
+
+@pytest.mark.asyncio
+async def test_failed_folder_cleanup_keeps_folder_rows_and_files(
+    settings, monkeypatch, audit_events
+):
+    source_name, source = _seed_folder_lab(settings)
+    row = SimpleNamespace(filename=source_name, path=f"/{source_name}")
+    db = _RecordingDeleteDb()
+
+    def fail(_data, _filename):
+        raise NodeRuntimeError("A node could not be stopped.")
+
+    monkeypatch.setattr("app.services.lab_service._cleanup_lab_node_runtime", fail)
+    _allow_folder_delete(monkeypatch, row)
+
+    result = await folders.delete_folder("group", current_user=ADMIN, db=db)
+
+    assert result == {"code": 409, "status": "fail", "message": "A node could not be stopped."}
+    assert source.is_file()
+    assert not db.deleted and db.commits == 0
+    assert not list((settings.LABS_DIR / FOLDER_DELETIONS).glob("folder-*"))
+    assert not audit_events
+
+
+@pytest.mark.asyncio
+async def test_folder_delete_refuses_while_a_node_is_busy(settings, monkeypatch, audit_events):
+    source_name, source = _seed_folder_lab(settings)
+    row = SimpleNamespace(filename=source_name, path=f"/{source_name}")
+    db = _RecordingDeleteDb()
+
+    def busy(_data, _filename):
+        raise LabLockTimeout("A lab node is busy. Retry the lab deletion.")
+
+    monkeypatch.setattr("app.services.lab_service._cleanup_lab_node_runtime", busy)
+    _allow_folder_delete(monkeypatch, row)
+
+    with pytest.raises(LabLockTimeout, match="A lab node is busy"):
+        await folders.delete_folder("group", current_user=ADMIN, db=db)
+
+    assert source.is_file()
+    assert not db.deleted and db.commits == 0
+    assert not list((settings.LABS_DIR / FOLDER_DELETIONS).glob("folder-*"))
+    assert not audit_events
+
+
+@pytest.mark.asyncio
+async def test_folder_delete_skips_an_unreadable_lab_file(settings, monkeypatch):
+    source_name, source = _seed_folder_lab(settings, nested="")
+    broken = source.with_name("broken.json")
+    broken.write_text("{ not json")
+    row = SimpleNamespace(filename=source_name, path=f"/{source_name}")
+    db = _RecordingDeleteDb()
+    stopped = []
+
+    monkeypatch.setattr(
+        "app.services.lab_service._cleanup_lab_node_runtime",
+        lambda _data, filename: stopped.append(filename),
+    )
+    _allow_folder_delete(monkeypatch, row)
+
+    result = await folders.delete_folder("group", current_user=ADMIN, db=db)
+
+    assert result["code"] == 200
+    assert stopped == [source_name]
+    assert not source.exists() and not broken.exists()
+    assert db.deleted == [row] and db.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_folder_delete_refuses_an_unreadable_lab_a_host_holds(
+    settings, monkeypatch, audit_events
+):
+    source_name, source = _seed_folder_lab(settings, nested="")
+    broken = source.with_name("broken.json")
+    broken.write_text("{ not json")
+    row = SimpleNamespace(filename=source_name, path=f"/{source_name}")
+    db = _RecordingDeleteDb()
+
+    monkeypatch.setattr(
+        folders.cluster_registry, "holds_lab_path", lambda path: path == "group/broken.json",
+    )
+    _allow_folder_delete(monkeypatch, row)
+
+    result = await folders.delete_folder("group", current_user=ADMIN, db=db)
+
+    assert result["code"] == 409
+    assert result["reason"] == "host_unknown_state"
+    assert "Repair the file" in result["message"]
+    assert source.is_file() and broken.is_file()
+    assert not db.deleted and db.commits == 0
+    assert not audit_events
+
+
+@pytest.mark.asyncio
+async def test_folder_delete_skips_non_lab_json_files(settings, monkeypatch):
+    source_name, source = _seed_folder_lab(settings, nested="")
+    exported = source.with_name("exported.json")
+    exported.write_text(json.dumps({"exported": "topology", "items": [1, 2]}))
+    legacy = source.with_name("legacy.json")
+    legacy.write_text(json.dumps({"schema": 1, "id": "legacy-lab", "nodes": {}, "networks": {}}))
+    row = SimpleNamespace(filename=source_name, path=f"/{source_name}")
+    db = _RecordingDeleteDb()
+    stopped = []
+
+    monkeypatch.setattr(
+        "app.services.lab_service._cleanup_lab_node_runtime",
+        lambda _data, filename: stopped.append(filename),
+    )
+    _allow_folder_delete(monkeypatch, row)
+
+    result = await folders.delete_folder("group", current_user=ADMIN, db=db)
+
+    assert result["code"] == 200
+    assert stopped == [source_name]
+    assert not source.exists() and not exported.exists() and not legacy.exists()
+    assert db.deleted == [row] and db.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_folder_delete_refuses_duplicate_lab_ids(settings, monkeypatch, audit_events):
+    source_name, source = _seed_folder_lab(settings, nested="")
+    twin = source.with_name("twin.json")
+    twin.write_text((settings.LABS_DIR / source_name).read_text())
+    row = SimpleNamespace(filename=source_name, path=f"/{source_name}")
+    db = _RecordingDeleteDb()
+
+    _allow_folder_delete(monkeypatch, row)
+
+    result = await folders.delete_folder("group", current_user=ADMIN, db=db)
+
+    assert result["code"] == 400
+    assert "share the id" in result["message"]
+    assert source.is_file() and twin.is_file()
+    assert not db.deleted and db.commits == 0
+    assert not list((settings.LABS_DIR / FOLDER_DELETIONS).glob("folder-*"))
+    assert not audit_events
+
+
+@pytest.mark.asyncio
+async def test_folder_delete_refuses_a_busy_lab_before_staging(
+    settings, monkeypatch, audit_events
+):
+    source_name, source = _seed_folder_lab(settings, nested="")
+    row = SimpleNamespace(filename=source_name, path=f"/{source_name}")
+    db = _RecordingDeleteDb()
+
+    @asynccontextmanager
+    async def busy_exclusive(lab_id, _node_ids):
+        if lab_id == "race-lab":
+            raise ClusterError(
+                "operation_pending",
+                "A node operation is still in progress. Nothing was changed; retry when it finishes.",
+            )
+        yield
+
+    monkeypatch.setattr(folders.cluster_service, "exclusive", busy_exclusive)
+    _allow_folder_delete(monkeypatch, row)
+
+    result = await folders.delete_folder("group", current_user=ADMIN, db=db)
+
+    assert result["code"] == 409
+    assert result["reason"] == "operation_pending"
+    assert source.is_file()
+    assert not db.deleted and db.commits == 0
+    assert not list((settings.LABS_DIR / FOLDER_DELETIONS).glob("folder-*"))
+    assert not audit_events
+
+
+@pytest.mark.asyncio
+async def test_folder_delete_forgets_credentials_and_tombstones_cluster_networks(
+    settings, monkeypatch
+):
+    source_name, source = _seed_folder_lab(settings, nested="")
+    lab = json.loads(source.read_text())
+    lab["nodes"] = {
+        "7": {"id": 7, "name": "r1", "type": "qemu", "template": "vyos", "uuid": "node-uuid-1"},
+    }
+    source.write_text(json.dumps(lab))
+    row = SimpleNamespace(filename=source_name, path=f"/{source_name}")
+    db = _RecordingDeleteDb()
+    forgotten = []
+    passwords = []
+    tombstoned = []
+
+    monkeypatch.setattr(
+        "app.routers.labs._forget_console_credentials",
+        lambda lab_id, nodes: forgotten.append((lab_id, list(nodes))),
+    )
+    monkeypatch.setattr(
+        folders, "forget_passwords_later",
+        lambda lab_id, node_ids: passwords.append((lab_id, set(node_ids))),
+    )
+
+    async def tombstone(_db, lab_id):
+        tombstoned.append(lab_id)
+
+    monkeypatch.setattr(folders.cluster_service, "tombstone_lab", tombstone)
+    monkeypatch.setattr(folders.cluster_registry, "hosts", {"remote-1": {"is_local": False}})
+    _allow_folder_delete(monkeypatch, row)
+
+    result = await folders.delete_folder("group", current_user=ADMIN, db=db)
+
+    assert result["code"] == 200
+    assert forgotten == [("race-lab", [lab["nodes"]["7"]])]
+    assert passwords == [("race-lab", {7})]
+    assert tombstoned == ["race-lab"]
+    assert not source.exists()
 
 
 @pytest.mark.asyncio

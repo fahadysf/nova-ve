@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from contextlib import AsyncExitStack
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,9 +15,14 @@ from app.schemas.user import UserRead
 from app.services.async_utils import notify_after_mutation, run_mutation, wait_for_mutation
 from app.services.cloud_inventory_service import SharedCloudReferenceError
 from app.services.shared_network_service import assert_no_external_members_for_scope
+from app.services.cluster.protocol import ClusterError
+from app.services.cluster.registry import cluster_registry
+from app.services.cluster.service import cluster_service
 from app.services.folder_service import FolderService, _normalize_folder_path, folder_mutation_lock
+from app.services.guacamole_db_service import forget_passwords_later
+from app.services.node_runtime_service import NodeRuntimeError
 from app.services import audit_service
-from app.services.lab_service import LabService
+from app.services.lab_service import LabService, cleanup_folder_lab_runtime, read_folder_labs
 
 logger = logging.getLogger("nova-ve.folders")
 
@@ -456,26 +462,63 @@ async def delete_folder(
     current_user: UserRead = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    async def delete_and_commit(folder_prefix: str) -> None:
+    async def delete_and_commit(folder_prefix: str) -> list[tuple[str, dict | None]]:
         descendants = [
             lab for lab in await LabService(db).list_labs()
             if lab.filename == folder_prefix or lab.filename.startswith(f"{folder_prefix}/")
         ]
         await _require_folder_mutation_ownership(current_user, folder_prefix, descendants)
         await asyncio.to_thread(assert_no_external_members_for_scope, folder_prefix)
-        async with FolderService.delete_folder(folder_prefix):
-            try:
-                for lab in descendants:
-                    await db.delete(lab)
-                await db.commit()
-            except BaseException:
-                await db.rollback()
-                raise
+        await cluster_service.require_state(db)
+        # #556: read the labs before anything moves. Cleanup needs each
+        # lab's nodes and networks, and an unreadable lab whose nodes a
+        # compute host still holds refuses the delete, as deleting that lab
+        # alone would.
+        folder_labs = await asyncio.to_thread(read_folder_labs, folder_prefix)
+        for filename, data in folder_labs:
+            if data is None and cluster_registry.holds_lab_path(filename):
+                raise ClusterError(
+                    "host_unknown_state",
+                    "A lab file cannot be read, and compute hosts still hold its nodes. Repair "
+                    "the file before deleting the folder.",
+                )
+        try:
+            async with AsyncExitStack() as exclusives:
+                for _, data in folder_labs:
+                    lab_id = str((data or {}).get("id") or "")
+                    if not lab_id:
+                        continue
+                    nodes = data.get("nodes") or {}
+                    if not isinstance(nodes, dict):
+                        # The cleanup below refuses the lab the way deleting
+                        # it alone would; don't guess its node ids here.
+                        nodes = {}
+                    node_ids = {int(i) for i in nodes if str(i).isdecimal()}
+                    node_ids |= cluster_registry.remote_node_ids(lab_id)
+                    await exclusives.enter_async_context(cluster_service.exclusive(lab_id, node_ids))
+                async with FolderService.delete_folder(folder_prefix):
+                    # #556: stop each lab's nodes and drop its host state
+                    # before the files go, the way deleting that lab does.
+                    # A failure restores the folder with every file in place.
+                    await asyncio.to_thread(cleanup_folder_lab_runtime, folder_labs)
+                    try:
+                        for lab in descendants:
+                            await db.delete(lab)
+                        await db.commit()
+                    except BaseException:
+                        await db.rollback()
+                        raise
+        finally:
+            if cluster_registry.dirty:
+                await cluster_service.flush(db)
+        return folder_labs
 
     try:
         folder_prefix = _normalize_folder_path(_scoped_folder_path(current_user, folder_path, treat_as_absolute=True))
         async with folder_mutation_lock():
-            _, cancelled = await wait_for_mutation(asyncio.create_task(delete_and_commit(folder_prefix)))
+            deleted_labs, cancelled = await wait_for_mutation(
+                asyncio.create_task(delete_and_commit(folder_prefix))
+            )
     except SharedCloudReferenceError as e:
         if current_user.role != "admin":
             return {
@@ -488,6 +531,14 @@ async def delete_folder(
             "status": "fail",
             "message": e.message,
             "data": {"references": e.references},
+        }
+    except ClusterError as e:
+        return e.envelope()
+    except NodeRuntimeError as e:
+        return {
+            "code": 409,
+            "status": "fail",
+            "message": str(e),
         }
     except FileNotFoundError as e:
         return {
@@ -507,6 +558,24 @@ async def delete_folder(
             "status": "fail",
             "message": str(e),
         }
+
+    # #556: forget what each deleted lab saved for its consoles, the way
+    # deleting that lab does. The Guacamole clear is a background task, so a
+    # database that is down costs a warning instead of a stalled delete.
+    from app.routers.labs import _forget_console_credentials
+
+    for _, data in deleted_labs:
+        nodes = (data or {}).get("nodes")
+        lab_id = str((data or {}).get("id") or "")
+        if not lab_id or not isinstance(nodes, dict) or not nodes:
+            continue
+        await asyncio.to_thread(_forget_console_credentials, lab_id, nodes.values())
+        forget_passwords_later(lab_id, {int(i) for i in nodes if str(i).isdecimal()})
+    if cluster_registry.enabled:
+        for _, data in deleted_labs:
+            lab_id = str((data or {}).get("id") or "")
+            if lab_id:
+                await cluster_service.tombstone_lab(db, lab_id)
 
     await notify_after_mutation(
         audit_service.record(

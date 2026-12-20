@@ -24,7 +24,12 @@ from app.services.cloud_inventory_service import (
 )
 from app.services.console_recording import ASSISTANT_FOLDER, RECORDINGS_FOLDER, lab_recordings_sidecar
 from app.services.lab_lock import LabLockTimeout, folder_namespace_lock_async, lab_lock, lab_lock_async
-from app.services.lab_paths import FOLDER_DELETIONS, LabMembershipPathError, lab_identity
+from app.services.lab_paths import (
+    FOLDER_DELETIONS,
+    LabMembershipPathError,
+    iter_lab_json_files,
+    lab_identity,
+)
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
 from app.services.shared_network_service import (
     assert_no_external_members_for_scope,
@@ -816,13 +821,18 @@ def keep_high_water_marks(snapshot: dict, live: dict) -> None:
         snapshot_meta[field] = max(_high_water_mark(snapshot, field), _high_water_mark(live, field))
 
 
-def _cleanup_and_unlink_lab(filename: str, data: dict) -> None:
-    """Clean up the lab while the caller holds its non-reentrant lock."""
-    assert_no_external_members_for_scope(filename)
+def _cleanup_lab_runtime(data: dict, filename: str) -> None:
+    """Stop the lab's nodes and remove its volumes, networks and work directory."""
     work_root = _cleanup_lab_node_runtime(data, filename)
     _cleanup_lab_network_runtime(data, filename)
     if work_root is not None and work_root.exists():
         shutil.rmtree(work_root)
+
+
+def _cleanup_and_unlink_lab(filename: str, data: dict) -> None:
+    """Clean up the lab while the caller holds its non-reentrant lock."""
+    assert_no_external_members_for_scope(filename)
+    _cleanup_lab_runtime(data, filename)
     _lab_file_path(filename).unlink(missing_ok=True)
     _remove_assistant_stores(filename)
 
@@ -839,6 +849,65 @@ def _remove_assistant_stores(filename: str) -> None:
             shutil.rmtree(stores)
     except (OSError, ValueError):
         logger.exception("delete_lab: could not remove the assistant's stores of %s", filename)
+
+
+def read_folder_labs(folder_prefix: str) -> list[tuple[str, dict | None]]:
+    """Read every lab file under a folder that is about to be deleted (#556).
+
+    Returns ``(filename, data)`` pairs. ``data`` is ``None`` for a file that
+    is not a readable v2 lab — unreadable, not a JSON object, or a legacy
+    schema — and its cleanup is skipped the way deleting that lab alone
+    would be: ``delete_lab_file`` unlinks such files without runtime
+    cleanup. The caller reads before anything moves: cleanup needs each
+    lab's nodes and networks, and the files leave with the folder.
+    """
+    labs_dir = _labs_dir()
+    if not folder_prefix.strip().replace("\\", "/").strip("/"):
+        return []
+    folder = labs_dir / _normalize_relative_lab_path(folder_prefix)
+    if not folder.is_dir():
+        return []
+    pairs: list[tuple[str, dict | None]] = []
+    seen_ids: dict[str, str] = {}
+    for path in sorted(iter_lab_json_files(folder)):
+        if path.name.endswith(".v1.bak.json"):
+            continue
+        filename = path.relative_to(labs_dir).as_posix()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pairs.append((filename, None))
+            continue
+        if not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION:
+            pairs.append((filename, None))
+            continue
+        lab_id = str(data.get("id") or "").strip()
+        if lab_id:
+            other = seen_ids.get(lab_id)
+            if other:
+                raise ValueError(
+                    f"Two labs share the id {lab_id!r} ({other} and {filename}). "
+                    "Give each lab its own id before deleting the folder."
+                )
+            seen_ids[lab_id] = filename
+        pairs.append((filename, data))
+    return pairs
+
+
+def cleanup_folder_lab_runtime(labs: list[tuple[str, dict | None]]) -> None:
+    """Drop every lab's host state before its folder is deleted (#556).
+
+    Deleting a folder removes the lab files and rows, but unlike deleting a
+    lab it left everything the labs put on the host behind: running
+    containers and processes, work directories with node disks, bridges,
+    Docker volumes. Run the same cleanup deleting each lab would, while the
+    lab rows are still in place. A failure raises, so the caller restores
+    the folder and refuses the deletion with every lab file as it was.
+    """
+    for filename, data in labs:
+        if not isinstance(data, dict) or not data:
+            continue
+        _cleanup_lab_runtime(data, filename)
 
 
 def _validate_lab_membership_path(filename: str) -> None:
