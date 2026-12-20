@@ -34,6 +34,7 @@ from app.services.template_service import TemplateService
 from app.services.ws_hub import ws_hub
 from tests.console_fakes import IOL_BANNER as IOL_BANNER_TEXT
 from tests.console_fakes import IOS_CONFIG_LOG
+from tests.console_fakes import IOL_VRRP
 from tests.console_fakes import FakeIol, FakeVyos
 from tests.test_console_snippets import LAB_ID, NODE_ID, FakeLibrary, seed_runtime, until
 
@@ -902,6 +903,120 @@ async def test_a_log_line_after_the_prompt_of_an_ios_sign_in_is_redrawn_at_once_
     assert _keys(env).startswith("\x03\x12\radmin\rPw-1\r\x12terminal length 0\r")
     # ^C and Ctrl-R wait 2 s each for an answer; the step timeout is 15 s.
     assert loop.time() - started < 8.0
+    await env.settled()
+
+
+class _LogsAfterEveryPrompt(FakeIol):
+    """IOS without ``logging synchronous``: a log line prints after every
+    prompt, while the run's commands run (#616)."""
+
+    async def answer(self, line, send):
+        await super().answer(line, send)
+        if self.mode == "privileged":
+            await asyncio.sleep(0.05)
+            await send(IOS_CONFIG_LOG)
+
+
+@pytest.mark.asyncio
+async def test_log_lines_after_every_command_s_prompt_complete_a_run_on_the_shipped_profile(
+    make_env, monkeypatch,
+):
+    """#616: a log line after each command's prompt does not time the run out.
+    The command loop sees the prompt through the log lines, so the run
+    completes promptly with every command's output, and the log lines stay in
+    the result (redacted), while the prompt itself does not."""
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    env = await make_env(_LogsAfterEveryPrompt(setup=False, mode="privileged"))
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    result = await env.run(["show vrrp", "show running-config"])
+
+    assert (result.status, result.reason) == ("succeeded", None), result
+    assert [output.command for output in result.outputs] == ["show vrrp", "show running-config"]
+    assert "State is Master" in result.outputs[0].output and "%SYS-5-CONFIG_I" in result.outputs[0].output
+    assert "Building configuration" in result.outputs[1].output
+    assert all("Router#" not in output.output for output in result.outputs)
+    assert result.prompt == "Router#"
+    # The shipped step timeout is 110 s: the run must not wait it out.
+    assert loop.time() - started < 30.0
+    await env.settled()
+
+
+class _LogInsideOutput(FakeIol):
+    """A log line the device prints in the middle of a command's output,
+    before its prompt."""
+
+    async def answer(self, line, send):
+        if line == "show vrrp":
+            await self.emit(send, IOL_VRRP[:4])
+            await send(IOS_CONFIG_LOG)
+            await self.emit(send, IOL_VRRP[4:])
+            await send(self.prompt())
+            return
+        await super().answer(line, send)
+
+
+@pytest.mark.asyncio
+async def test_a_log_line_inside_a_command_s_output_stays_part_of_it(make_env):
+    """#616: a log line inside a command's output, before its prompt, is not
+    read as the end: the run waits for the prompt and the log line stays part
+    of the output."""
+    env = await make_env(_LogInsideOutput(setup=False, mode="privileged"))
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.status, result.reason) == ("succeeded", None), result
+    output = result.outputs[0].output
+    assert "Ethernet0/0 - Group 1" in output and "Preemption enabled" in output
+    assert "%SYS-5-CONFIG_I" in output
+    assert output.index("%SYS-5-CONFIG_I") < output.index("Preemption enabled")
+    await env.settled()
+
+
+class _LogsAfterVyosPrompt(FakeVyos):
+    """An asynchronous log line printed after the operational prompt."""
+
+    async def answer(self, line, send):
+        await super().answer(line, send)
+        if self.mode == "op":
+            await asyncio.sleep(0.05)
+            await send(IOS_CONFIG_LOG)
+
+
+@pytest.mark.asyncio
+async def test_a_log_line_after_the_vyos_prompt_counts_as_its_prompt(make_env):
+    """#616 on VyOS: the same rule applies to its prompt — a log line printed
+    after it does not time the run out, and the output is intact."""
+    env = await make_env(_LogsAfterVyosPrompt(banner=True), template="vyos", node_type="qemu")
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.status, result.reason) == ("succeeded", None), result
+    assert "MASTER" in result.outputs[0].output
+    assert result.prompt == "vyos@R1:~$"
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_a_line_the_profile_does_not_know_after_the_prompt_still_times_out(make_env):
+    """#616: only log-format lines are seen through. On a profile without a
+    redisplay key (VyOS), anything else the device prints after the prompt
+    keeps the read waiting out its step timeout; IOS redraws such a line with
+    the bounded redisplay key instead."""
+
+    class _StrayLine(FakeVyos):
+        async def answer(self, line, send):
+            await super().answer(line, send)
+            if self.mode == "op" and line == "show vrrp":
+                await asyncio.sleep(0.05)
+                await send("\r\nsome line the profile does not know\r\n")
+
+    env = await make_env(_StrayLine(banner=True), template="vyos", node_type="qemu")
+
+    result = await env.run(["show vrrp"])
+
+    assert (result.status, result.reason) == ("failed", "prompt_timeout"), result
     await env.settled()
 
 

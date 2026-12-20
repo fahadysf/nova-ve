@@ -912,6 +912,33 @@ def test_headless_capture_still_requires_an_echo():
 
 
 @pytest.mark.asyncio
+async def test_capture_sees_the_prompt_through_log_lines_and_keeps_them(lab_file, monkeypatch):
+    """#616: asynchronous log lines after the prompt do not hide it. The
+    capture keeps the log lines and never the prompt itself."""
+    table = "Routes\nend of table\n"
+    log = "*Dec  2 10:00:00.000: %SYS-5-CONFIG_I: Configured from console by console"
+    yaml = PANOS_CAPTURE.replace("    ends_with: '^end of table$'\n", "")
+
+    async def respond(send):
+        await send("\x1b[2K" + PANOS_PROMPT)
+        # The answer arrives together with a log line printed after the prompt.
+        await asyncio.sleep(SETTLE * 2)
+        await send("\r\n" + table.replace("\n", "\r\n") + PANOS_PROMPT + "\r\n" + log + "\r\n")
+
+    node = FakePanOs(respond)
+    harness = await make_harness(lab_file, monkeypatch, FakeLibrary(definition(yaml)), node)
+    try:
+        await harness.browser.type("\r")
+        await harness.browser.read_until(PANOS_PROMPT)
+        await asyncio.sleep(SETTLE + 0.05)
+        record = await harness.run("firewall-routes")
+        assert record["status"] == "succeeded", record
+        assert harness.artifact(record, "routes") == table + log + "\n"
+    finally:
+        await teardown(harness)
+
+
+@pytest.mark.asyncio
 async def test_long_configuration_is_captured_to_its_known_ending(lab_file, monkeypatch):
     # A representative long configuration: every line different, known ending.
     lines = [f"interface GigabitEthernet{index}" for index in range(1, 1501)]

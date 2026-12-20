@@ -466,6 +466,21 @@ async def test_ios_lines_are_applied_and_saved(config_env):
 
 
 @pytest.mark.asyncio
+async def test_a_log_line_after_the_prompt_does_not_stop_a_config_run(config_env):
+    """#616: the %SYS-5-CONFIG_I line IOS prints after ``end``'s prompt does
+    not read as another device's prompt or time the run out."""
+    env = await config_env(FakeIol(setup=False, mode="privileged", config_log=True))
+    lines = ["interface Ethernet0/1", " no shutdown"]
+
+    result = await apply(env, lines)
+
+    assert (result.status, result.reason) == ("applied", None), result
+    assert statuses(result) == ["ok", "ok"]
+    assert env.fake.config_lines == ["interface Ethernet0/1", "no shutdown"]
+    await env.settled()
+
+
+@pytest.mark.asyncio
 async def test_vyos_signs_in_then_commits_and_saves(config_env):
     env = await config_env(FakeVyos(banner=True), template="vyos", node_type="qemu")
     head = ws_hub.head_seq(EVENT_KEY)
@@ -723,11 +738,36 @@ async def test_a_hung_vyos_line_is_interrupted_then_discarded(config_env):
 
 
 @pytest.mark.asyncio
-async def test_a_log_message_after_the_prompt_is_answered_with_the_redisplay_key(config_env, monkeypatch):
+async def test_a_log_message_after_the_prompt_does_not_need_the_redisplay_key(config_env):
     """IOS without ``logging synchronous`` prints %SYS-5-CONFIG_I after ``end``
-    and no new prompt: Ctrl-R redraws it."""
-    monkeypatch.setattr(lcc, "NUDGE_QUIET", 0.5)  # the test profile's step timeout is 2 s
+    and no new prompt: the read sees the prompt through the log lines (#616),
+    so the run applies without a redisplay key."""
     env = await config_env(FakeIol(setup=False, mode="privileged", config_log=True))
+
+    result = await apply(env, ["interface Ethernet0/1"], save=True)
+
+    assert (result.status, result.reason, result.saved) == ("applied", None, True), result
+    keys = "".join(env.fake.received)
+    assert "\x12" not in keys[keys.index("end\r"):keys.index("write memory")]
+    await env.settled()
+
+
+class _StrayAfterEnd(FakeIol):
+    """IOS prints a line no pattern knows after ``end``'s prompt."""
+
+    async def answer(self, line, send):
+        await super().answer(line, send)
+        if self.mode == "privileged" and line == "end":
+            await asyncio.sleep(0.05)
+            await send("\r\nsome line the profile does not know\r\n")
+
+
+@pytest.mark.asyncio
+async def test_a_stray_line_after_the_prompt_is_answered_with_the_redisplay_key(config_env, monkeypatch):
+    """A line the read cannot see through (not a log format) leaves the
+    prompt out of sight: the bounded redisplay key redraws it (#616)."""
+    monkeypatch.setattr(lcc, "NUDGE_QUIET", 0.5)  # the test profile's step timeout is 2 s
+    env = await config_env(_StrayAfterEnd(setup=False, mode="privileged"))
 
     result = await apply(env, ["interface Ethernet0/1"], save=True)
 
