@@ -16,7 +16,7 @@ That single command:
 6. Installs the privileged network helper at `/opt/nova-ve/bin/` plus its `visudo`-validated sudoers fragment, including NAT-Cloud DHCP, NAT, and forwarding verbs.
 7. Optionally installs the side-by-side QEMU version pack (`/opt/nova-ve/qemu/<version>`) from the `nova-ve-qemu` companion repo — enables per-node QEMU version selection; disable with `NOVA_VE_QEMU_PKGS=0`.
 8. Builds the bundled demo images (`nova-ve/alpine-telnet`, `nova-ve/alpine-vnc`) and installs the platform images (management server, browser station, lab desktop); skip with `NOVA_VE_SKIP_DEMO_IMAGES=1` and `NOVA_VE_SKIP_PLATFORM_IMAGES=1`.
-9. Drops the systemd units (`nova-ve-backend`, `caddy`, `nova-ve-ksm`, `nova-ve-postboot`, `nova-ve-bridge-cloud-learning`) and starts them.
+9. Drops the systemd units (`nova-ve-backend`, `caddy`, `nova-ve-ksm`) and starts them. When Bridge-Cloud is configured, it also installs `nova-ve-postboot` and `nova-ve-bridge-cloud-learning`; with `--skip-bridge-cloud` these two are added later by `install.sh --configure-bridge-cloud`.
 10. Reconciles existing NAT-Cloud bridge state on upgraded hosts.
 11. Runs the in-tree smoke check.
 12. Writes a private installation summary and reports its path.

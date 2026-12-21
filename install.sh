@@ -741,7 +741,7 @@ Plan: \`${BRIDGE_CLOUD_PLAN_SUMMARY}\`
 Status: \`${DEMO_IMAGES_STATUS}\` (one of: \`ok\`, \`skipped\`, \`failed\`, \`unknown\`)
 
 The \`nova-ve/alpine-telnet:latest\` image is built during provisioning so a docker node with
-\`image: alpine:latest\` and \`extras.command: "sleep infinity"\` (#181) works out of the box.
+\`image: alpine:3.22\` and \`extras.command: "sleep infinity"\` (#181) works out of the box.
 
 Re-build manually:
 

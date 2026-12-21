@@ -48,7 +48,8 @@ Standard locations for application state, configuration, and installed component
 | `/etc/nova-ve/backend.env` | root | 0600 | Backend environment file (generated from `deploy/env/backend.env.example`); referenced by the unit's absolute path. |
 | `/etc/nova-ve/instance_id` | root | 0644 | Per-host UUID written once at provisioning; bridge and TAP names derive from it. |
 | `/etc/nova-ve/nova-ve.env` | root | — | Optional `NOVA_VE_KSM_*` overrides read by the KSM tuner script; not created by the installer. |
-| `/etc/systemd/system/nova-ve-ksm.service`, `nova-ve-postboot.service`, `nova-ve-bridge-cloud-learning.service` | root | 0644 | Units installed alongside the backend. |
+| `/etc/systemd/system/nova-ve-ksm.service` | root | 0644 | KSM tuner unit installed alongside the backend. |
+| `/etc/systemd/system/nova-ve-postboot.service`, `nova-ve-bridge-cloud-learning.service` | root | 0644 | Bridge-Cloud units; installed only when Bridge-Cloud is configured (absent after `--skip-bridge-cloud` until `install.sh --configure-bridge-cloud`). |
 
 ## Source repo
 
