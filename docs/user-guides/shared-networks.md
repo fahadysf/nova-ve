@@ -35,5 +35,26 @@ or delete its lab or folder. The message names the labs that use it.
 Two nodes with the same MAC address cannot share a segment reliably. New QEMU
 nodes get addresses that differ between labs. QEMU nodes created by an earlier
 release were numbered per lab, so node 1 in two labs can have the same address.
-**Network Info** warns when it finds duplicates. Stop one of the nodes and change
-its first MAC address in **Edit Node**.
+**Network Info** shows a **Duplicate MAC addresses** warning that lists each
+address and its endpoints as `lab / node interface`. To fix a duplicate:
+
+1. Stop one of the nodes and identify the interface attached to the shared
+   network. Interface indexes are zero-based, so the first interface is `0`.
+2. Set a unique, nonzero unicast address on that interface with
+   `PATCH /api/labs/{lab}/nodes/{node_id}/interfaces/{interface_index}`. For
+   example, with `NOVA_URL` set to your nova-ve base URL and `NOVA_TOKEN` set
+   to the `access_token` returned by `POST /api/auth/login`:
+
+   ```sh
+   curl --fail-with-body -sS -X PATCH \
+     "$NOVA_URL/api/labs/routing.json/nodes/2/interfaces/0" \
+     -H "Authorization: Bearer $NOVA_TOKEN" \
+     -H 'Content-Type: application/json' \
+     --data '{"planned_mac":"02:00:00:00:00:01"}'
+   ```
+
+   If the address is already planned on the network, the request returns `409`
+   and a `suggested_mac` you can use instead. The MCP `update_interface` tool
+   accepts the same `planned_mac` change.
+3. Start the node. **Network Info** refreshes automatically, and the warning
+   disappears when no address is shared by multiple endpoints.
