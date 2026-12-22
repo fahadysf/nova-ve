@@ -7,6 +7,7 @@ Everything here is hermetic: guestfish and QMP are fakes injected into the
 engine; no appliance, hypervisor or host tool is required.
 """
 
+import builtins
 import hashlib
 import io
 import json
@@ -1562,6 +1563,59 @@ def test_read_refuses_a_byte_count_mismatch(backup_env, monkeypatch):
 
     assert refused.value.reason == "invalid_backup"
     assert captured["name"] in refused.value.message
+
+
+def test_open_refuses_a_tampered_payload_and_redacts_it(backup_env, monkeypatch):
+    """The download path verifies the archive before streaming: a payload
+    tampered after publication is refused, and the error names the archive
+    without leaking either the original or the tampered payload."""
+    captured = _captured_archive(backup_env, monkeypatch)
+    archive = backup_env.work_dir / "config-backups" / captured["name"]
+    tampered = b"set interfaces ethernet eth0 address 'dhcq'\n"
+    assert len(tampered) == len(CONFIG_BOOT)
+    _rebuild_archive(archive, payloads={"files/0/config.boot": tampered})
+
+    with pytest.raises(ConfigBackupError) as refused:
+        open_config_backup_archive(backup_env.work_dir, captured["name"])
+
+    assert refused.value.reason == "invalid_backup"
+    assert captured["name"] in refused.value.message
+    assert CONFIG_BOOT.decode() not in refused.value.message
+    assert tampered.decode() not in refused.value.message
+
+
+def test_open_closes_the_handle_when_verification_fails(backup_env, monkeypatch):
+    """The handle opened for verification is closed on the exception path,
+    never leaked to the caller."""
+    captured = _captured_archive(backup_env, monkeypatch)
+    archive = backup_env.work_dir / "config-backups" / captured["name"]
+    tampered = b"set interfaces ethernet eth0 address 'dhcq'\n"
+    _rebuild_archive(archive, payloads={"files/0/config.boot": tampered})
+
+    opened: list[io.IOBase] = []
+    real_open = open
+
+    def spy_open(path, *args, **kwargs):
+        handle = real_open(path, *args, **kwargs)
+        opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", spy_open)
+    with pytest.raises(ConfigBackupError):
+        open_config_backup_archive(backup_env.work_dir, captured["name"])
+
+    assert len(opened) == 1
+    assert opened[0].closed
+
+
+def test_open_streams_the_verified_archive_exactly(backup_env, monkeypatch):
+    """After full verification the returned handle rewinds to offset 0 and
+    streams the exact published bytes."""
+    captured = _captured_archive(backup_env, monkeypatch)
+    archive = backup_env.work_dir / "config-backups" / captured["name"]
+
+    with open_config_backup_archive(backup_env.work_dir, captured["name"]) as handle:
+        assert handle.read() == archive.read_bytes()
 
 
 def test_read_requires_recipe_files_that_are_not_optional(backup_env, monkeypatch):

@@ -1077,50 +1077,33 @@ def list_config_backup_archives(work_dir: Path) -> list[dict[str, Any]]:
 
 
 def open_config_backup_archive(work_dir: Path, name: str) -> BinaryIO:
-    """Open one archive for streaming after validating it end to end.
+    """Open one archive for streaming after verifying it end to end.
 
-    The name must be a published archive name (no traversal), and the tar
-    must contain exactly the manifest plus the recipe's file members. The
-    caller owns the returned handle.
+    The published-name, symlink and permission rules apply, and the same
+    full verification as :func:`read_config_backup_archive` — manifest
+    contract, member set, per-file byte counts and SHA-256 digests — runs
+    before anything streams: a payload tampered after publication raises
+    ``invalid_backup`` instead of reaching the caller. The returned handle
+    is caller-owned and rewound to offset 0.
     """
     handle = None
     try:
         path = _published_archive_path(work_dir, name)
         handle = open(path, "rb")
         with tarfile.open(fileobj=handle, mode="r:") as archive:
-            members = archive.getmembers()
-            manifest_members = [m for m in members if m.name == _MANIFEST_MEMBER]
-            if len(manifest_members) != 1 or not manifest_members[0].isreg():
-                raise ValueError("invalid manifest member")
-            for member in members:
-                if member.name == _MANIFEST_MEMBER:
-                    continue
-                if not member.isreg() or not _ARCHIVE_MEMBER_RE.fullmatch(member.name):
-                    raise ValueError("invalid archive member")
-            manifest_file = archive.extractfile(manifest_members[0])
-            if manifest_file is None:
-                raise ValueError("missing manifest payload")
-            manifest = json.loads(manifest_file.read())
-            if not isinstance(manifest, dict) or manifest.get("version") != 1:
-                raise ValueError("invalid manifest version")
-            declared = {
-                str(entry.get("member"))
-                for entry in manifest.get("files") or []
-                if isinstance(entry, dict)
-            }
-            present = {m.name for m in members} - {_MANIFEST_MEMBER}
-            if declared != present:
-                raise ValueError("manifest does not match archive members")
+            _read_verified_members(archive, archive.getmembers(), name)
         handle.seek(0)
         result, handle = handle, None
         return result
+    except ConfigBackupError:
+        raise
     except OSError as exc:
         raise ConfigBackupError(
             "backup_not_found",
             f"No configuration backup named {name} is available for this node.",
             status=404,
         ) from exc
-    except (ValueError, tarfile.TarError) as exc:
+    except (ValueError, RecursionError, tarfile.TarError) as exc:
         raise ConfigBackupError(
             "invalid_backup",
             f"The configuration backup {name} is not a valid archive.",
