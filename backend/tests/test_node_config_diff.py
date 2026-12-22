@@ -226,6 +226,19 @@ def test_invalid_utf8_is_binary_without_diff():
     assert entry["truncated"] is False
 
 
+def test_under_cap_invalid_utf8_is_binary_not_rewound():
+    # b'\xf0\x9f' opens a 4-byte sequence that never completes: under the
+    # byte cap this is genuinely malformed text, not a cap-cut tail, so it
+    # must be labelled binary — never silently rewound to "abc".
+    left = _source({"/config/config.boot": _version("/config/config.boot", b"abc\xf0\x9f")})
+    right = _source({"/config/config.boot": _version("/config/config.boot", b"abc\xf0\x9f\x80\x80")})
+    entry = diff_sources(left, right)["files"][0]
+    assert entry["status"] == "changed"
+    assert entry["text"] is False
+    assert entry["diff"] is None
+    assert entry["truncated"] is False
+
+
 def test_diff_limited_to_two_hundred_lines_with_truncation_flag():
     left_payload = "".join(f"left-{index}\n" for index in range(300)).encode()
     right_payload = "".join(f"right-{index}\n" for index in range(300)).encode()

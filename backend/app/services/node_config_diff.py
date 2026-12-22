@@ -136,9 +136,10 @@ def _decode_bounded(payload: bytes, limit: int) -> tuple[str | None, bool]:
         try:
             return data.decode("utf-8"), truncated
         except UnicodeDecodeError as exc:
-            if exc.reason == "unexpected end of data":
+            if exc.reason == "unexpected end of data" and truncated:
                 # The byte cap split a multibyte sequence: drop the partial
-                # tail and decode again.
+                # tail and decode again. Under the cap an unfinished
+                # sequence is genuinely malformed text, not a cut tail.
                 data = data[: exc.start]
                 continue
             return None, truncated
