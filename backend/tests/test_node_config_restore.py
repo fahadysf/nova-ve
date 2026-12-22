@@ -38,6 +38,17 @@ WILDCARD_PATH = "/boot/*/rw/opt/vyatta/etc/config/config.boot"
 WILDCARD_TARGET = f"/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot"
 
 
+def _guestfish_int(raw: str) -> int:
+    """guestfish parses integer args with C strtol base 0: ``0x`` hex, a
+    leading ``0`` octal (the legacy form Python's ``int(raw, 0)`` rejects),
+    otherwise decimal. ``chmod 600`` therefore means decimal 600."""
+    if raw.startswith(("0x", "0X")):
+        return int(raw, 16)
+    if raw.startswith("0"):
+        return int(raw, 8)
+    return int(raw, 10)
+
+
 class FakeRestoreDisk:
     """A scripted appliance behind ``subprocess.run`` for the writer.
 
@@ -149,10 +160,11 @@ class FakeRestoreDisk:
                 else:
                     entry = self._require(resolved)
                     if entry is not None:
-                        # The argument is the octal permission string the
-                        # runner formats (e.g. ``640``); the file type bits
-                        # of whatever the upload created are kept.
-                        entry[0] = (entry[0] & ~0o7777) | int(mode, 8)
+                        # guestfish's chmod takes the mode as one integer
+                        # argument parsed strtol base 0: the runner must
+                        # emit the legacy octal form (``0640``), or a bare
+                        # ``640`` would land as decimal 640 (0o1200).
+                        entry[0] = (entry[0] & ~0o7777) | _guestfish_int(mode)
             elif head == "mv":
                 source, _, target = rest.partition(" ")
                 source_resolved = self._resolve(source)
@@ -314,7 +326,7 @@ def test_default_writer_uses_rw_only_on_stage_and_preserves_metadata(
     temp = script[upload].rsplit(" ", 1)[1]
     assert temp.startswith("/1/config/.config-restore-") and temp.endswith(".tmp")
     assert f"chown 1000 1000 {temp}" in script
-    assert f"chmod 640 {temp}" in script
+    assert f"chmod 0640 {temp}" in script
     move = script.index(f"mv {temp} /1/config/config.boot")
     assert upload < move
     assert script[-1] == "exit"
@@ -348,7 +360,7 @@ def test_default_writer_creates_with_root_ownership_and_0600(tmp_path, monkeypat
     temp = script[upload].rsplit(" ", 1)[1]
     assert temp.startswith("/1/config/.config-restore-") and temp.endswith(".tmp")
     assert f"chown 0 0 {temp}" in script
-    assert f"chmod 600 {temp}" in script
+    assert f"chmod 0600 {temp}" in script
     assert script.index(f"mv {temp} /1/config/config.json") > upload
     assert appliance.uploaded["/dev/sda1/config/config.json"] == RESTORED
     assert appliance.stats["/dev/sda1/config/config.json"] == [0o100600, 0, 0]
@@ -456,6 +468,33 @@ def test_default_writer_without_files_runs_no_sessions(tmp_path, monkeypatch):
 
     assert _write(appliance, stage, []) == ()
     assert appliance.commands == []
+
+
+def test_default_writer_emits_octal_modes_that_land_as_intended(
+    tmp_path, monkeypatch
+):
+    """guestfish parses chmod's mode strtol base 0: the runner must emit
+    the legacy octal form, or ``0640`` would be read as decimal 640 and the
+    written file's bits would be 0o1200, not 0o640."""
+    appliance = FakeRestoreDisk(
+        filesystems={"/dev/sda1": "ext4"},
+        stats={"/dev/sda1/config/config.boot": [0o100640, 1000, 1000]},
+    )
+    stage = _stage(tmp_path, appliance, monkeypatch)
+
+    _write(
+        appliance,
+        stage,
+        [RestoreWrite(path="/config/config.boot", payload=_payload(tmp_path), exists=True)],
+    )
+
+    script = appliance.scripts[-1]
+    upload = next(i for i, line in enumerate(script) if line.startswith("upload "))
+    temp = script[upload].rsplit(" ", 1)[1]
+    assert f"chmod 0640 {temp}" in script
+    # The fake applies the mode with guestfish's radix rules: these bits
+    # only equal the staged 0o640 if the runner emitted the octal form.
+    assert appliance.stats["/dev/sda1/config/config.boot"] == [0o100640, 1000, 1000]
 
 
 # ---------------------------------------------------------------------------
@@ -619,6 +658,11 @@ def test_restore_write_rejects_paths_outside_the_recipe_charset():
         RestoreWrite(path="/config/x;!sh", payload=Path("/tmp/p"), exists=False)
     with pytest.raises(ValueError):
         RestoreWrite(path="config/config.boot", payload=Path("/tmp/p"), exists=True)
+
+
+def test_restore_write_rejects_more_than_one_wildcard_segment():
+    with pytest.raises(ValueError):
+        RestoreWrite(path="/boot/*/rw/*/config.boot", payload=Path("/tmp/p"), exists=True)
 
 
 # ---------------------------------------------------------------------------

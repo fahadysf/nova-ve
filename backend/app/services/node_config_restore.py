@@ -94,6 +94,10 @@ class RestoreWrite:
     def __post_init__(self) -> None:
         if not _RESTORE_PATH_RE.fullmatch(self.path):
             raise ValueError(f"invalid restore path: {self.path!r}")
+        # The capture's resolution understands exactly one wildcard segment
+        # (#704); a second one could never be expanded and is refused here.
+        if sum(1 for segment in self.path.split("/") if segment == "*") > 1:
+            raise ValueError(f"invalid restore path (multiple wildcards): {self.path!r}")
 
 
 @dataclass(frozen=True)
@@ -384,7 +388,9 @@ class GuestfishRestoreProcessRunner(GuestfishProcessRunner):
                 script.append(f"statns {plan.appliance_path}")
             script.append(f"upload {plan.write.payload} {temp}")
             script.append(f"chown {plan.uid} {plan.gid} {temp}")
-            script.append(f"chmod {format(plan.mode, 'o')} {temp}")
+            # guestfish parses the mode strtol base 0: the legacy octal
+            # form (``0640``) is required, a bare ``640`` reads as decimal.
+            script.append(f"chmod 0{format(plan.mode, 'o')} {temp}")
             script.append(f"mv {temp} {plan.appliance_path}")
         script.append("exit")
         result = self._session(command, script)
