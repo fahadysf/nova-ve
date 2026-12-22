@@ -1464,6 +1464,237 @@ def test_open_refuses_group_readable_archives(backup_env):
 
 
 # ---------------------------------------------------------------------------
+# Verified reading (the strict loader shared by diff and restore)
+# ---------------------------------------------------------------------------
+
+
+def _captured_archive(backup_env, monkeypatch) -> dict:
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    guestfish = FakeGuestfish({"/config/config.boot": CONFIG_BOOT, "/config/config.json": CONFIG_JSON})
+    return _capture(backup_env, guestfish)
+
+
+def _rebuild_archive(
+    path: Path,
+    *,
+    manifest: dict | None = None,
+    payloads: dict[str, bytes] | None = None,
+    drop: tuple[str, ...] = (),
+) -> None:
+    """Rewrite a crafted tar: replace the manifest and/or per-member payloads,
+    or drop members entirely."""
+    with tarfile.open(path, "r:") as archive:
+        members = [(m.name, archive.extractfile(m).read()) for m in archive.getmembers()]
+    rebuilt = []
+    for name, data in members:
+        if name in drop:
+            continue
+        if name == "manifest.json" and manifest is not None:
+            data = json.dumps(manifest, indent=2, sort_keys=True).encode()
+        if name in (payloads or {}):
+            data = payloads[name]
+        rebuilt.append((name, data))
+    _crafted_archive(path, rebuilt)
+
+
+def test_read_enforces_the_documented_size_limits():
+    assert engine_module.MAX_BACKUP_FILE_BYTES == 16 * 1024 * 1024
+    assert engine_module.MAX_BACKUP_PAYLOAD_BYTES == 64 * 1024 * 1024
+    assert engine_module.MAX_MANIFEST_BYTES == 1024 * 1024
+
+
+def test_read_returns_verified_payloads_provenance_and_digest(backup_env, monkeypatch):
+    """The default runner's scripted disk proves provenance survives the
+    round trip: filesystem device, wildcard-resolved disk path, payload
+    bytes, and the manifest digest over the raw manifest."""
+    _pin_time(monkeypatch, datetime(2026, 12, 13, 12, 34, 56, tzinfo=timezone.utc))
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    staged = _vyos_like_disk()
+    monkeypatch.setattr(engine_module.subprocess, "run", staged.run)
+    monkeypatch.setattr(engine_module, "_guestfish_binary", lambda: "/usr/bin/guestfish")
+    captured = _capture(backup_env, None, recipe=WILDCARD_RECIPE)
+
+    backup = engine_module.read_config_backup_archive(backup_env.work_dir, captured["name"])
+
+    assert isinstance(backup, engine_module.VerifiedBackup)
+    assert backup.name == captured["name"]
+    assert backup.manifest_sha256 == captured["digest"]
+    assert backup.manifest["files"] == captured["files"]
+    assert set(backup.files) == {WILDCARD_PATH}
+    entry = backup.files[WILDCARD_PATH]
+    assert isinstance(entry, engine_module.VerifiedBackupFile)
+    assert entry.path == WILDCARD_PATH
+    assert entry.member == "files/0/config.boot"
+    assert entry.fs == "/dev/sda3"
+    assert entry.disk_path == f"/boot/{VYOS_VERSION}/rw/opt/vyatta/etc/config/config.boot"
+    assert entry.payload == CONFIG_BOOT
+    assert entry.size == len(CONFIG_BOOT)
+    assert entry.sha256 == hashlib.sha256(CONFIG_BOOT).hexdigest()
+
+
+def test_read_refuses_a_tampered_payload_and_redacts_it(backup_env, monkeypatch):
+    """A payload whose digest no longer matches the manifest is refused,
+    and the error names the archive without leaking either payload."""
+    captured = _captured_archive(backup_env, monkeypatch)
+    archive = backup_env.work_dir / "config-backups" / captured["name"]
+    tampered = b"set interfaces ethernet eth0 address 'dhcq'\n"
+    assert len(tampered) == len(CONFIG_BOOT)
+    _rebuild_archive(archive, payloads={"files/0/config.boot": tampered})
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine_module.read_config_backup_archive(backup_env.work_dir, captured["name"])
+
+    assert refused.value.reason == "invalid_backup"
+    assert captured["name"] in refused.value.message
+    assert CONFIG_BOOT.decode() not in refused.value.message
+    assert tampered.decode() not in refused.value.message
+
+
+def test_read_refuses_a_byte_count_mismatch(backup_env, monkeypatch):
+    """Extra bytes appended to a member disagree with the manifest's count."""
+    captured = _captured_archive(backup_env, monkeypatch)
+    archive = backup_env.work_dir / "config-backups" / captured["name"]
+    _rebuild_archive(archive, payloads={"files/0/config.boot": CONFIG_BOOT + b"#extra\n"})
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine_module.read_config_backup_archive(backup_env.work_dir, captured["name"])
+
+    assert refused.value.reason == "invalid_backup"
+    assert captured["name"] in refused.value.message
+
+
+def test_read_requires_recipe_files_that_are_not_optional(backup_env, monkeypatch):
+    """Dropping a required recipe file from the manifest (and its member)
+    is refused even though the archive stays internally consistent."""
+    captured = _captured_archive(backup_env, monkeypatch)
+    archive = backup_env.work_dir / "config-backups" / captured["name"]
+    manifest = json.loads(tarfile.open(archive, "r:").extractfile("manifest.json").read())
+    manifest["files"] = [entry for entry in manifest["files"] if entry["path"] != "/config/config.boot"]
+    _rebuild_archive(archive, manifest=manifest, drop=("files/0/config.boot",))
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine_module.read_config_backup_archive(backup_env.work_dir, captured["name"])
+
+    assert refused.value.reason == "invalid_backup"
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        # unknown recipe key
+        lambda m: {**m, "recipe": {**m["recipe"], "unknown": 1}},
+        # recipe path outside the validated charset/rules
+        lambda m: {**m, "recipe": {**m["recipe"], "files": [{"path": "relative"}]}},
+        # unsupported manifest version
+        lambda m: {**m, "version": 2},
+        # unknown capture method
+        lambda m: {**m, "method": "bogus"},
+        # identity fields must be present and non-empty
+        lambda m: {**m, "template": ""},
+        # a digest that is not 64 lowercase hex chars
+        lambda m: {
+            **m,
+            "files": [{**m["files"][0], "sha256": "not-a-digest"}, *m["files"][1:]],
+        },
+        # duplicate declared recipe path
+        lambda m: {**m, "files": [m["files"][0], m["files"][0]]},
+        # duplicate declared member
+        lambda m: {
+            **m,
+            "files": [
+                m["files"][0],
+                {**m["files"][1], "member": m["files"][0]["member"]},
+            ],
+        },
+    ],
+)
+def test_read_refuses_an_invalid_manifest(backup_env, monkeypatch, transform):
+    captured = _captured_archive(backup_env, monkeypatch)
+    archive = backup_env.work_dir / "config-backups" / captured["name"]
+    manifest = json.loads(tarfile.open(archive, "r:").extractfile("manifest.json").read())
+    _rebuild_archive(archive, manifest=transform(manifest))
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine_module.read_config_backup_archive(backup_env.work_dir, captured["name"])
+
+    assert refused.value.reason == "invalid_backup"
+    assert captured["name"] in refused.value.message
+
+
+def test_read_refuses_duplicate_member_names(backup_env, monkeypatch):
+    captured = _captured_archive(backup_env, monkeypatch)
+    archive = backup_env.work_dir / "config-backups" / captured["name"]
+    with tarfile.open(archive, "r:") as tar:
+        members = [(m.name, tar.extractfile(m).read()) for m in tar.getmembers()]
+    members.append(("files/0/config.boot", CONFIG_BOOT))
+    _crafted_archive(archive, members)
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine_module.read_config_backup_archive(backup_env.work_dir, captured["name"])
+
+    assert refused.value.reason == "invalid_backup"
+
+
+def test_read_refuses_an_oversized_declared_file(backup_env, monkeypatch):
+    """A manifest that declares more than the per-file cap is refused
+    without the payload ever being read."""
+    captured = _captured_archive(backup_env, monkeypatch)
+    archive = backup_env.work_dir / "config-backups" / captured["name"]
+    manifest = json.loads(tarfile.open(archive, "r:").extractfile("manifest.json").read())
+    manifest["files"][0]["bytes"] = engine_module.MAX_BACKUP_FILE_BYTES + 1
+    _rebuild_archive(archive, manifest=manifest)
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine_module.read_config_backup_archive(backup_env.work_dir, captured["name"])
+
+    assert refused.value.reason == "invalid_backup"
+
+
+def test_read_refuses_an_oversized_aggregate_payload(backup_env, monkeypatch):
+    """Five files each under the per-file cap but summing past the 64 MiB
+    payload cap are refused — the declared sizes, not the tar member
+    sizes, drive the aggregate check."""
+    directory = backup_env.work_dir / "config-backups"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "20261213T123456Z-stopped.tar"
+    per_file = 14 * 1024 * 1024  # 5 x 14 MiB = 70 MiB > 64 MiB
+    manifest = {
+        "version": 1,
+        "lab": "lab-cfg",
+        "node_id": 7,
+        "node_name": "vyos-7",
+        "template": "vyos",
+        "image": "vyos-sandbox",
+        "method": "guestfish-ro",
+        "consistency": "stopped-clean",
+        "source_disk": "virtioa.qcow2",
+        "captured_at": "2026-12-13T12:34:56Z",
+        "recipe": {"notes": None, "files": [{"path": f"/f{i}"} for i in range(5)]},
+        "files": [
+            {
+                "path": f"/f{i}",
+                "member": f"files/{i}/f{i}",
+                "bytes": per_file,
+                "sha256": "0" * 64,
+                "fs": "/dev/sda1",
+                "disk_path": f"/f{i}",
+            }
+            for i in range(5)
+        ],
+        "notes": [],
+    }
+    members = [("manifest.json", json.dumps(manifest).encode())]
+    members += [(f"files/{i}/f{i}", b"x") for i in range(5)]
+    _crafted_archive(path, members)
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine_module.read_config_backup_archive(backup_env.work_dir, path.name)
+
+    assert refused.value.reason == "invalid_backup"
+
+
+# ---------------------------------------------------------------------------
 # NodeRuntimeService integration
 # ---------------------------------------------------------------------------
 
