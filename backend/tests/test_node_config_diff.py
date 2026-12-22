@@ -1,31 +1,53 @@
 # Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 
-"""Configuration source diffing (#767, task 3): pure comparisons.
+"""Configuration source diffing (#767): pure comparisons and disk sources.
 
-Everything here is hermetic: sources are built in memory from verified
-backup objects or plain file versions; no archive, disk, subprocess or
-filesystem is involved.
+The pure half is hermetic: sources are built in memory from verified backup
+objects or plain file versions. The disk-source half reuses the capture
+suite's fixtures and fakes: guestfish is injected, no appliance or
+hypervisor is required.
 """
 
 import hashlib
 import json
 
+import psutil
 import pytest
 
 from app.services import node_config_diff as diff_module
 from app.services.node_config_backup import (
+    ConfigBackupError,
     VerifiedBackup,
     VerifiedBackupFile,
 )
 from app.services.node_config_diff import (
     MAX_DIFF_INPUT_BYTES,
     MAX_DIFF_LINES,
+    ConfigDiffEngine,
     ConfigFileVersion,
     ConfigSource,
     diff_sources,
     verified_backup_source,
 )
+from tests.test_node_config_backup import (  # noqa: F401
+    RECIPE,
+    FakeGuestfish,
+    _capture,
+    backup_env,
+)
+
+DISK_OLD = b"set interfaces ethernet eth0 address 'dhcp'\n"
+DISK_NEW = b"set interfaces ethernet eth0 address '10.0.0.1/24'\n"
+
+
+class ProvenanceGuestfish(FakeGuestfish):
+    """A FakeGuestfish that also reports (fs, disk_path) provenance."""
+
+    def extract(self, disk, image_format, files, staging_dir):
+        extracted, _ = super().extract(disk, image_format, files, staging_dir)
+        sources = {path: ("/dev/sda3", path) for path in extracted}
+        return extracted, sources
 
 LEFT_BOOT = b"set interfaces ethernet eth0 address 'dhcp'\n"
 RIGHT_BOOT = b"set interfaces ethernet eth0 address '10.0.0.1/24'\n"
@@ -323,3 +345,172 @@ def test_frozen_dataclasses():
     source = _left_source()
     with pytest.raises(AttributeError):
         source.kind = "disk"
+
+
+# ---------------------------------------------------------------------------
+# Stopped-disk sources and runtime orchestration (#767, task 4)
+# ---------------------------------------------------------------------------
+
+
+def test_archive_against_archive_through_service(backup_env):
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    old = _capture(backup_env, FakeGuestfish({"/config/config.boot": DISK_OLD}))
+    new = _capture(backup_env, FakeGuestfish({"/config/config.boot": DISK_NEW}))
+
+    result = backup_env.service.diff_config_backups(
+        backup_env.lab_data, 7, old["name"], new["name"]
+    )
+
+    assert result["left"]["kind"] == "archive"
+    assert result["right"]["kind"] == "archive"
+    assert result["left"]["identity"]["archive"] == old["name"]
+    assert result["right"]["identity"]["archive"] == new["name"]
+    assert result["counts"] == {"added": 0, "removed": 0, "changed": 1, "unchanged": 0}
+    entry = result["files"][0]
+    assert entry["path"] == "/config/config.boot"
+    assert entry["status"] == "changed"
+    assert "-set interfaces ethernet eth0 address 'dhcp'" in entry["diff"]
+    assert "+set interfaces ethernet eth0 address '10.0.0.1/24'" in entry["diff"]
+
+
+def test_archive_against_stopped_disk_uses_private_extraction(backup_env, monkeypatch):
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _capture(backup_env, FakeGuestfish({"/config/config.boot": DISK_OLD}))
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_NEW})
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(guestfish_runner=reader),
+    )
+
+    result = backup_env.service.diff_config_backups(
+        backup_env.lab_data, 7, archive["name"], None
+    )
+
+    assert result["left"]["kind"] == "archive"
+    assert result["right"]["kind"] == "disk"
+    assert result["right"]["identity"] == {
+        "source_disk": "virtioa.qcow2",
+        "template": "vyos",
+        "image": "vyos-sandbox",
+        "consistency": "stopped-clean",
+    }
+    entry = result["files"][0]
+    assert entry["path"] == "/config/config.boot"
+    assert entry["status"] == "changed"
+    assert entry["left"]["sha256"] == hashlib.sha256(DISK_OLD).hexdigest()
+    assert entry["right"]["sha256"] == hashlib.sha256(DISK_NEW).hexdigest()
+    assert entry["right"]["fs"] == "/dev/sda3"
+    assert entry["right"]["disk_path"] == "/config/config.boot"
+    # The stopped disk was read through the overlay, read-only, qcow2.
+    assert reader.calls[0][0] == backup_env.work_dir / "virtioa.qcow2"
+    assert reader.calls[0][1] == "qcow2"
+    # The private staging directory is gone; no new archive was published.
+    assert not reader.calls[0][3].exists()
+    backups_dir = backup_env.work_dir / "config-backups"
+    assert [path.name for path in backups_dir.iterdir()] == [archive["name"]]
+    assert sorted(path.name for path in backup_env.work_dir.iterdir()) == [
+        "config-backups",
+        "virtioa.qcow2",
+    ]
+
+
+def test_disk_source_reports_fs_and_disk_path_provenance(backup_env):
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_OLD})
+
+    source = ConfigDiffEngine(guestfish_runner=reader).disk_source(
+        backup_env.lab_data["nodes"]["7"], backup_env.work_dir, RECIPE
+    )
+
+    assert source.kind == "disk"
+    assert source.identity == {
+        "source_disk": "virtioa.qcow2",
+        "template": "vyos",
+        "image": "vyos-sandbox",
+        "consistency": "stopped-clean",
+    }
+    version = source.files["/config/config.boot"]
+    assert version.payload == DISK_OLD
+    assert version.fs == "/dev/sda3"
+    assert version.disk_path == "/config/config.boot"
+    # The optional recipe file absent from the disk stays absent.
+    assert "/config/config.json" not in source.files
+    assert not reader.calls[0][3].exists()
+
+
+def test_disk_source_missing_required_file_raises_file_missing(backup_env):
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    engine = ConfigDiffEngine(guestfish_runner=FakeGuestfish({}))
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine.disk_source(
+            backup_env.lab_data["nodes"]["7"], backup_env.work_dir, RECIPE
+        )
+
+    assert refused.value.reason == "file_missing"
+    assert "/config/config.boot" in refused.value.message
+
+
+def test_disk_source_falls_back_to_the_resolved_base_image(backup_env):
+    image = backup_env.images_dir / "qemu" / "vyos-sandbox" / "hda.qcow2"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"base image")
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_OLD})
+
+    source = ConfigDiffEngine(guestfish_runner=reader).disk_source(
+        backup_env.lab_data["nodes"]["7"], backup_env.work_dir, RECIPE
+    )
+
+    assert reader.calls[0][0] == image
+    assert reader.calls[0][1] == "qcow2"
+    assert source.identity["source_disk"] == "hda.qcow2"
+    assert source.files["/config/config.boot"].payload == DISK_OLD
+
+
+def test_disk_source_without_any_disk_refuses(backup_env):
+    engine = ConfigDiffEngine(guestfish_runner=FakeGuestfish({}))
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine.disk_source(
+            backup_env.lab_data["nodes"]["7"], backup_env.work_dir, RECIPE
+        )
+
+    assert refused.value.reason == "no_disk"
+
+
+def test_running_node_is_refused_before_any_disk_read(backup_env, monkeypatch):
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _capture(backup_env, FakeGuestfish({"/config/config.boot": DISK_OLD}))
+    process = psutil.Process()
+    backup_env.service._registry[backup_env.service._key("lab-cfg", 7)] = {
+        "lab_id": "lab-cfg",
+        "node_id": 7,
+        "kind": "qemu",
+        "name": "vyos-7",
+        "console": "telnet",
+        "console_port": 12345,
+        "pid": process.pid,
+        "pid_create_time": process.create_time(),
+        "work_dir": str(backup_env.work_dir),
+        "qmp_socket": str(backup_env.work_dir / "qmp.sock"),
+        "command": [],
+        "started_at": 1.0,
+    }
+    built = []
+
+    def forbidden():
+        built.append(True)
+        raise AssertionError("ConfigDiffEngine must not be built for a running node")
+
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine", forbidden
+    )
+
+    with pytest.raises(ConfigBackupError) as refused:
+        backup_env.service.diff_config_backups(
+            backup_env.lab_data, 7, archive["name"], None
+        )
+
+    assert refused.value.reason == "node_running"
+    assert refused.value.status == 409
+    assert built == []

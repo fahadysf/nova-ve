@@ -65,6 +65,12 @@ from app.services.node_config_backup import (
     ConfigBackupError,
     list_config_backup_archives,
     open_config_backup_archive,
+    read_config_backup_archive,
+)
+from app.services.node_config_diff import (
+    ConfigDiffEngine,
+    diff_sources,
+    verified_backup_source,
 )
 from app.services.console_recording import RECORDINGS_FOLDER
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
@@ -2340,6 +2346,18 @@ class NodeRuntimeService:
         caps = capabilities_map.get((template_type, template_key), ConfigCapabilities())
         return caps.as_dict()
 
+    def _config_backup_node(self, lab_data: dict[str, Any], node_id: int) -> dict[str, Any]:
+        """The node for a config-backup operation, refusing unsupported types."""
+        node = self._node_data(lab_data, node_id)
+        if str(node.get("type") or "") != "qemu":
+            raise ConfigBackupError(
+                "config_backup_unsupported",
+                "Configuration backups are not supported for this node type: "
+                "its configuration does not live on a disk the platform can read.",
+                status=422,
+            )
+        return node
+
     def _config_backup_recipe(self, node: dict[str, Any]) -> "ConfigBackupRecipe | None":
         """The recipe the node's CURRENT template declares, or ``None``.
 
@@ -2377,14 +2395,7 @@ class NodeRuntimeService:
                 key: result[key] for key in keys if isinstance(result, dict) and key in result
             }
         with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if str(node.get("type") or "") != "qemu":
-                raise ConfigBackupError(
-                    "config_backup_unsupported",
-                    "Configuration backups are not supported for this node type: "
-                    "its configuration does not live on a disk the platform can read.",
-                    status=422,
-                )
+            node = self._config_backup_node(lab_data, node_id)
             recipe = self._config_backup_recipe(node)
             if recipe is None:
                 raise ConfigBackupError(
@@ -2414,14 +2425,7 @@ class NodeRuntimeService:
         if entry is not None:
             with self._cluster_errors():
                 return self._cluster().query("config_backups", entry, lab=lab_data)
-        node = self._node_data(lab_data, node_id)
-        if str(node.get("type") or "") != "qemu":
-            raise ConfigBackupError(
-                "config_backup_unsupported",
-                "Configuration backups are not supported for this node type: "
-                "its configuration does not live on a disk the platform can read.",
-                status=422,
-            )
+        node = self._config_backup_node(lab_data, node_id)
         return list_config_backup_archives(self._work_dir(lab_id, node_id))
 
     def open_config_backup(self, lab_data: dict[str, Any], node_id: int, name: str) -> BinaryIO:
@@ -2432,15 +2436,54 @@ class NodeRuntimeService:
             with self._cluster_errors():
                 return self._cluster().open_config_backup(lab_data, entry, name)
         with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if str(node.get("type") or "") != "qemu":
+            self._config_backup_node(lab_data, node_id)
+            return open_config_backup_archive(self._work_dir(lab_id, node_id), name)
+
+    def diff_config_backups(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        left_archive: str,
+        right_archive: str | None = None,
+    ) -> dict[str, Any]:
+        """Compare a verified backup archive against a second source (#767).
+
+        With ``right_archive``, both sides are published archives — each is
+        read with the strict verified loader and compared as-is. Without it,
+        the right side is the node's own disk, read with a read-only
+        guestfish session on its stopped effective disk; no archive is
+        written. A running node is refused before anything touches its disk.
+
+        Only local nodes are handled here; the cluster branch arrives with
+        the diff route (#767, task 5).
+        """
+        lab_id = self._lab_id(lab_data)
+        node = self._config_backup_node(lab_data, node_id)
+        work_dir = self._work_dir(lab_id, node_id)
+        left = verified_backup_source(read_config_backup_archive(work_dir, left_archive))
+        if right_archive is not None:
+            right = verified_backup_source(
+                read_config_backup_archive(work_dir, right_archive)
+            )
+            return diff_sources(left, right)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            if self.is_node_running(lab_id, node_id):
+                raise ConfigBackupError(
+                    "node_running",
+                    "Stop the node before comparing its disk against a backup.",
+                    status=409,
+                )
+            recipe = self._config_backup_recipe(node)
+            if recipe is None:
                 raise ConfigBackupError(
                     "config_backup_unsupported",
-                    "Configuration backups are not supported for this node type: "
-                    "its configuration does not live on a disk the platform can read.",
+                    f"Template {node.get('template') or '<none>'} declares no "
+                    "config_backup recipe, so the node's persisted configuration "
+                    "cannot be compared.",
                     status=422,
                 )
-            return open_config_backup_archive(self._work_dir(lab_id, node_id), name)
+            right = ConfigDiffEngine().disk_source(node, work_dir, recipe)
+            return diff_sources(left, right)
 
     def _ensure_iol_capture_stopped(
         self, pid: int | None, expected_create_time: float | None

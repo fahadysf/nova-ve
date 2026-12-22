@@ -1,19 +1,20 @@
 # Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 
-"""Configuration source diffing (#767, task 3).
+"""Configuration source diffing (#767).
 
 A *source* is one snapshot of a node's declared configuration files: either
-a verified backup archive (:func:`verified_backup_source`) or, in a later
-task, a stopped node's disk. :func:`diff_sources` compares two sources and
-reports every recipe path as ``added`` / ``removed`` / ``changed`` /
-``unchanged`` with the per-file provenance (filesystem device, path on the
-disk, byte count, SHA-256) and, for changed text files, a bounded unified
-diff.
+a verified backup archive (:func:`verified_backup_source`) or a stopped
+node's disk, read read-only by :class:`ConfigDiffEngine`.
+:func:`diff_sources` compares two sources and reports every recipe path as
+``added`` / ``removed`` / ``changed`` / ``unchanged`` with the per-file
+provenance (filesystem device, path on the disk, byte count, SHA-256) and,
+for changed text files, a bounded unified diff.
 
-Everything here is pure: no subprocess, no filesystem, no network. Payload
-bytes never reach logs — only counts, paths, digests and provenance are
-produced.
+The pure half of this module touches nothing: no subprocess, no filesystem,
+no network. The disk half extracts into a private temporary directory and
+never publishes an archive. Payload bytes never reach logs — only counts,
+paths, digests and provenance are produced.
 """
 
 from __future__ import annotations
@@ -21,14 +22,25 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from app.services.node_config_backup import VerifiedBackup
+from app.services.node_config_backup import (
+    _OVERLAY_NAME,
+    ConfigBackupError,
+    ConfigBackupRecipe,
+    GuestfishProcessRunner,
+    GuestfishRunner,
+    _node_boot_disk,
+    _resolve_node_image,
+)
 
 __all__ = [
     "MAX_DIFF_INPUT_BYTES",
     "MAX_DIFF_LINES",
+    "ConfigDiffEngine",
     "ConfigFileVersion",
     "ConfigSource",
     "diff_sources",
@@ -69,9 +81,9 @@ class ConfigFileVersion:
 class ConfigSource:
     """One comparable snapshot of a node's declared configuration files.
 
-    ``kind`` names where the snapshot came from (``archive`` today, a
-    stopped disk later); ``identity`` carries the summary fields that make
-    a diff self-describing (archive name, manifest digest, template, image,
+    ``kind`` names where the snapshot came from (``archive`` or a stopped
+    node's ``disk``); ``identity`` carries the summary fields that make a
+    diff self-describing (archive name, manifest digest, template, image,
     method, consistency, capture stamp). ``files`` is keyed by the declared
     recipe path.
     """
@@ -244,3 +256,85 @@ def diff_sources(left: ConfigSource, right: ConfigSource) -> dict[str, Any]:
         "files": entries,
         "diff_digest": _diff_digest(left, right, entries),
     }
+
+
+# ---------------------------------------------------------------------------
+# Stopped-disk sources (task 4): read-only extraction, no published archive
+# ---------------------------------------------------------------------------
+
+
+class ConfigDiffEngine:
+    """Build a comparable source from a stopped node's effective disk (#767).
+
+    The disk resolution mirrors the stopped half of
+    :meth:`ConfigBackupEngine.capture` exactly: the #701 boot overlay when it
+    exists, else the node's resolved base image, else a ``no_disk`` refusal.
+    ``guestfish_runner`` (a :class:`GuestfishRunner`) is injectable for
+    tests; unlike capture, nothing is ever tarred or published — the
+    extraction lands in a private temporary directory that is removed on
+    every outcome.
+    """
+
+    def __init__(self, guestfish_runner: GuestfishRunner | None = None) -> None:
+        self._guestfish = guestfish_runner or GuestfishProcessRunner()
+
+    def disk_source(
+        self,
+        node: dict[str, Any],
+        work_dir: Path,
+        recipe: ConfigBackupRecipe,
+    ) -> ConfigSource:
+        """Read the node's declared configuration files off its stopped disk.
+
+        Returns a ``kind="disk"`` source whose identity names the disk the
+        files were read from, the node's template/image and the
+        ``stopped-clean`` consistency label. A required recipe file missing
+        from the disk raises the existing ``file_missing`` refusal; a
+        missing optional one simply stays absent.
+        """
+        overlay = _node_boot_disk(node, work_dir) or work_dir / _OVERLAY_NAME
+        image = _resolve_node_image(node)
+        if overlay.is_file():
+            disk, source_disk = overlay, overlay.name
+        elif image is not None and image.is_file():
+            disk, source_disk = image, image.name
+        else:
+            raise ConfigBackupError(
+                "no_disk", "The node has no disk to read its configuration from."
+            )
+
+        files: dict[str, ConfigFileVersion] = {}
+        with tempfile.TemporaryDirectory(prefix=".config-diff-") as staging:
+            extracted, sources = self._guestfish.extract(
+                disk, "qcow2", recipe.files, Path(staging)
+            )
+            for spec in recipe.files:
+                host_path = extracted.get(spec.path)
+                if host_path is None:
+                    if spec.optional:
+                        continue
+                    raise ConfigBackupError(
+                        "file_missing",
+                        f"The required configuration file {spec.path} was not "
+                        "found on the node's disk.",
+                    )
+                # Provenance: which filesystem of the disk held the file,
+                # and the path inside it (wildcards resolved). Informational
+                # — a runner that cannot know reports ("unknown", "").
+                fs, disk_path = sources.get(spec.path, ("unknown", ""))
+                files[spec.path] = ConfigFileVersion(
+                    path=spec.path,
+                    fs=fs,
+                    disk_path=disk_path,
+                    payload=host_path.read_bytes(),
+                )
+        return ConfigSource(
+            kind="disk",
+            identity={
+                "source_disk": source_disk,
+                "template": node.get("template"),
+                "image": node.get("image"),
+                "consistency": "stopped-clean",
+            },
+            files=files,
+        )
