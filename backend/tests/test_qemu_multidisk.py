@@ -79,7 +79,7 @@ def test_an_image_without_a_bus_named_disk_has_one_disk_whose_bus_comes_from_the
     disks, _ = discover_qemu_media(tmp_path, "plain")
 
     assert [(d.bus, d.slot_letter, d.filename) for d in disks] == [("virtio", "a", "alpha.qcow2")]
-    assert plan_qemu_disks({"extras": {"disk_bus": "ide"}}, disks)[0][0].bus == "ide"
+    assert plan_qemu_disks({"extras": {"disk_bus": "ide"}}, disks)[0][0].bus == "hd"
 
 
 def test_discover_sorts_all_seven_buses_deterministically(tmp_path: Path) -> None:
@@ -335,6 +335,26 @@ def test_bootindex_respects_dc_vs_cd_effective_order(tmp_path: Path) -> None:
     assert "ide-cd,bus=ide.1,unit=0,drive=drive-cd-0,id=cd-0,bootindex=2" in cd_joined
 
 
+@pytest.mark.parametrize(
+    ("filename", "bus"),
+    [
+        ("hda.qcow2", "hd"),
+        ("virtioa.qcow2", "virtio"),
+        ("sataa.qcow2", "sata"),
+        ("virtidea.qcow2", "virtide"),
+        ("scsia.qcow2", "scsi"),
+        ("lsia.qcow2", "lsi"),
+        ("megasasa.qcow2", "megasas"),
+        ("other.qcow2", "virtio"),
+    ],
+)
+def test_single_disk_from_image_keeps_overlay_name(tmp_path: Path, filename: str, bus: str) -> None:
+    _touch_qcow2(tmp_path / "qemu" / "router" / filename)
+    disks, _ = discover_qemu_media(tmp_path, "router")
+    [(spec, overlay)] = plan_qemu_disks({"extras": {"disk_bus": "auto"}}, disks)
+    assert (spec.bus, spec.slot_index, overlay) == (bus, 0, "virtioa.qcow2")
+
+
 def test_a_single_disk_keeps_the_virtioa_overlay_and_takes_its_bus_from_the_node(tmp_path: Path) -> None:
     svc = _service(tmp_path)
     base = tmp_path / "images" / "qemu" / "router" / "hda.qcow2"
@@ -346,11 +366,11 @@ def test_a_single_disk_keeps_the_virtioa_overlay_and_takes_its_bus_from_the_node
 
     result = svc._ensure_qemu_overlays(work_dir, {"extras": {"disk_bus": "ide"}}, disks, isos)
 
-    assert [(spec.bus, path) for spec, path in result] == [("ide", work_dir / "virtioa.qcow2")]
+    assert [(spec.bus, path) for spec, path in result] == [("hd", work_dir / "virtioa.qcow2")]
     assert (work_dir / "virtioa.qcow2").read_bytes() == b"EXISTING-CONFIG"
 
 
-@pytest.mark.parametrize("disk_bus", ["virtio", "sata", "ide", "scsi", "lsi", "megasas", "virtide"])
+@pytest.mark.parametrize("disk_bus", ["auto", "virtio", "sata", "ide", "scsi", "lsi", "megasas", "virtide"])
 def test_an_iso_only_image_gets_a_blank_virtioa_overlay_on_the_configured_bus(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disk_bus: str
 ) -> None:
@@ -372,7 +392,8 @@ def test_an_iso_only_image_gets_a_blank_virtioa_overlay_on_the_configured_bus(
 
     result = svc._ensure_qemu_overlays(work_dir, {"extras": {"disk_bus": disk_bus}}, disks, isos)
 
-    assert [(spec.bus, path) for spec, path in result] == [(disk_bus, work_dir / "virtioa.qcow2")]
+    expected_bus = {"ide": "hd", "auto": "virtio"}.get(disk_bus, disk_bus)
+    assert [(spec.bus, path) for spec, path in result] == [(expected_bus, work_dir / "virtioa.qcow2")]
     assert (work_dir / "virtioa.qcow2").read_bytes() == b"BLANK-QCOW2"
 
 
@@ -522,6 +543,27 @@ def test_an_image_that_gained_disks_adopts_the_single_overlay_by_backing_file(
     assert [(path.name, path.read_bytes()) for _, path in result] == [
         ("hda.qcow2", b"KEPT-CONFIG"),
         ("hdb.qcow2", b"FRESH"),
+    ]
+
+
+def test_auto_adopts_ide_overlay_when_image_gains_a_virtio_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc = _service(tmp_path)
+    image_dir = svc.settings.IMAGES_DIR / "qemu" / "router"
+    for name in ("hda.qcow2", "virtioa.qcow2"):
+        _touch_qcow2(image_dir / name)
+    disks, isos = discover_qemu_media(svc.settings.IMAGES_DIR, "router")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "virtioa.qcow2").write_bytes(b"KEPT-CONFIG")
+    monkeypatch.setattr(svc, "_qcow2_backing_file", lambda _: str(image_dir / "hda.qcow2"))
+    monkeypatch.setattr(svc, "_resolve_binary", lambda b: b)
+    _fake_qemu_img(monkeypatch)
+
+    result = svc._ensure_qemu_overlays(work, {"image": "router", "extras": {"disk_bus": "auto"}}, disks, isos)
+
+    assert [(spec.bus, path.name, path.read_bytes()) for spec, path in result] == [
+        ("hd", "hda.qcow2", b"KEPT-CONFIG"),
+        ("virtio", "virtioa.qcow2", b"FRESH"),
     ]
 
 

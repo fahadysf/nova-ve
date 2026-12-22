@@ -48,6 +48,8 @@ QEMU looks for runtime media in a typed per-image directory under the nova-ve im
 
 Each `<image-key>` directory holds its `.qcow2` disks and `.iso` files. QEMU prefers the canonical filenames `hda.qcow2` and `cdrom.iso`, then selects the lexicographically first matching disk or ISO. An image with several disks named `<bus><slot>.qcow2` attaches each of them on the bus in its file name. The exception is the boot disk (`hda.qcow2`, else the first slot-`a` disk by name), which takes the bus in `disk_bus`, as a single disk does — unless another disk of the image already holds that bus's boot slot, in which case the node refuses to start instead of silently booting the disk on its file-name bus. A `cdrom.iso` link to one of those disks, left by an earlier import, is not attached. Runtime media paths include the `qemu/` type directory, as in `/var/lib/nova-ve/images/qemu/<image-key>/`.
 
+**Disk bus** defaults to VirtIO. Choose **From image filenames** (`disk_bus: auto`) to use the bus prefix for single and multiple disks alike. For example, `hda.qcow2` uses IDE and `virtiob.qcow2` uses VirtIO. A nonstandard single filename or an ISO-only installation falls back to VirtIO. Node settings override template defaults, and a bus declared by the template itself applies only when the boot disk's file name carries no canonical prefix. Once you manage disks individually, the saved disk layout determines each bus and slot.
+
 The importer accepts QCOW2 disks and ISO files from EVE-NG, UNetLab, and PNETLab QEMU addon directories and places every supported source import in the typed layout automatically.
 
 ## Plan First

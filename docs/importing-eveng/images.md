@@ -25,6 +25,8 @@ Each vendor directory (`/opt/unetlab/addons/qemu/<vendor-ver>/`) is treated as o
 
 **Media selection** happens at node start, not in the importer: the runtime looks in the image directory for the canonical file names `hda.qcow2` (boot disk) and `cdrom.iso` (ISO) and otherwise takes the lexicographically first `*.qcow2` or `*.iso`. An image with several disks named `<bus><slot>.qcow2` attaches each disk on the bus in its file name (`hd`, `virtio`, `sata`, `virtide`, `scsi`, `lsi`, `megasas`), plus every `*.iso` file that is not a link to one of those disks. The boot disk (`hda.qcow2`, else the first slot-`a` disk by name) takes the bus in the node's `disk_bus` instead; when another disk of the image already holds that bus's boot slot, the node refuses to start rather than silently booting the disk on its file-name bus. See the destination layout in [Migrating from EVE-NG](../migrating-from-eve-ng.md#required-qemu-destination-layout).
 
+The default boot bus is VirtIO even for `hda.qcow2`. To keep the imported bus for every disk, set **Disk bus** to **From image filenames** (`disk_bus: auto`) on the node or its template. This does not change a managed disk layout. A bus declared by the template itself (for example `disk_bus: ide` on the vQFX RE template) is only a fallback: at creation, a canonical boot-disk file name such as `virtioa.qcow2` switches the node to From image filenames, while a nonstandard name keeps the template bus.
+
 A pre-installed VyOS image whose NICs come up as `eth1`, `eth2` needs cleaning first; see [VyOS disk images](../user-guides/adding-nodes.md#vyos-disk-images-interface-names-start-at-eth1).
 
 ## Dynamips images
