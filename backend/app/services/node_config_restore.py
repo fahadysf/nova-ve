@@ -13,11 +13,12 @@ disk** — never the node's current overlay, never a base image:
   base/current disk arguments, no ``-i`` inspection, and no guest console
   or shell commands at any point.
 * Destinations resolve with the capture's own rules — filesystem-relative
-  recipe paths, one optional ``*`` segment, first existing file wins for a
-  replace — in read-only sessions on the stage. A create must land on
-  exactly one filesystem: zero or several candidates is
-  ``path_resolution_failed``, and missing parent directories are never
-  invented (no ``mkdir-p``).
+  recipe paths, one optional ``*`` segment — in read-only sessions on the
+  stage. A replace must match exactly one existing regular file across the
+  candidates and a create exactly one existing parent directory: zero or
+  several is ``path_resolution_failed``, and missing parent directories
+  are never invented (no ``mkdir-p``). The capture's first-wins download
+  rule never applies to a write.
 * The single writable session mounts, writable, only the filesystems that
   hold a resolved target. Each file is uploaded to a unique sibling
   temporary path in its destination directory, given its metadata there —
@@ -81,9 +82,9 @@ class RestoreWrite:
     optional ``*`` segment). ``payload`` is a host-side file holding the
     content; its path is passed as one guestfish ``upload`` argument, so it
     must not contain whitespace. ``exists`` selects replace — the staged
-    file must already exist and keeps its uid/gid/mode — versus create —
-    the parent directory must exist on exactly one filesystem and the new
-    file is set to ``root:root`` mode ``0600``.
+    file must already exist in exactly one place and keeps its uid/gid/mode
+    — versus create — the parent directory must exist on exactly one
+    filesystem and the new file is set to ``root:root`` mode ``0600``.
     """
 
     path: str
@@ -206,12 +207,13 @@ class GuestfishRestoreProcessRunner(GuestfishProcessRunner):
         """Resolve every destination on the staged disk, read-only.
 
         Wildcard paths expand with the capture's own resolver; plain paths
-        are tried at every filesystem root in order. A replace keeps the
-        capture's first-existing-regular-file-wins rule and reuses the
-        staged file's uid/gid/mode; a create must have exactly one existing
-        parent directory across the candidates — zero or several is
-        ``path_resolution_failed``. The archived provenance of a backup is
-        never consulted: destinations resolve fresh on the stage.
+        are tried at every filesystem root in order. A replace must match
+        exactly one existing regular file across all candidates and reuses
+        that file's uid/gid/mode; a create must have exactly one existing
+        parent directory. Zero or several is ``path_resolution_failed`` —
+        unlike the capture's download, a write never guesses between
+        candidates. The archived provenance of a backup is never
+        consulted: destinations resolve fresh on the stage.
         """
         expanded: dict[str, list[_Candidate]] = {}
         if any(_wildcard_segments(entry.path) is not None for entry in files):
@@ -247,30 +249,33 @@ class GuestfishRestoreProcessRunner(GuestfishProcessRunner):
         for index, entry in enumerate(files):
             candidates = per_file[index]
             if entry.exists:
-                chosen = next(
-                    (
-                        (candidate, stats)
-                        for candidate, stats in candidates
-                        if stats is not None and stat.S_ISREG(stats["mode"])
-                    ),
-                    None,
-                )
-                if chosen is None:
+                matches = [
+                    (candidate, probed)
+                    for candidate, probed in candidates
+                    if probed is not None and stat.S_ISREG(probed["mode"])
+                ]
+                if len(matches) != 1:
                     raise ConfigBackupError(
                         "path_resolution_failed",
-                        f"The configuration file {entry.path} does not exist "
-                        "on the staged disk, so it cannot be replaced.",
+                        (
+                            f"The configuration file {entry.path} does not exist "
+                            "on the staged disk, so it cannot be replaced."
+                            if not matches
+                            else f"The configuration file {entry.path} matches "
+                            f"{len(matches)} files on the staged disk; the "
+                            "replace target is ambiguous."
+                        ),
                     )
-                candidate, stats = chosen
+                candidate, probed = matches[0]
                 plans.append(
                     _RestorePlan(
                         write=entry,
                         device=candidate.device,
                         appliance_path=candidate.appliance_path,
                         disk_path=candidate.disk_path,
-                        uid=stats["uid"],
-                        gid=stats["gid"],
-                        mode=stats["mode"] & 0o7777,
+                        uid=probed["uid"],
+                        gid=probed["gid"],
+                        mode=probed["mode"] & 0o7777,
                     )
                 )
                 continue

@@ -560,6 +560,58 @@ def test_default_writer_refuses_to_replace_a_missing_file(tmp_path, monkeypatch)
     assert "does not exist" in caught.value.message
 
 
+def test_default_writer_refuses_a_plain_replace_across_filesystems(
+    tmp_path, monkeypatch
+):
+    """A plain replace whose file exists on two filesystems is ambiguous:
+    refuse instead of silently picking one (the capture's first-wins
+    download rule does not apply to a write)."""
+    appliance = FakeRestoreDisk(
+        filesystems={"/dev/sda1": "ext4", "/dev/sda2": "ext4"},
+        stats={
+            "/dev/sda1/config/config.boot": [0o100640, 0, 0],
+            "/dev/sda2/config/config.boot": [0o100644, 0, 0],
+        },
+    )
+    stage = _stage(tmp_path, appliance, monkeypatch)
+
+    with pytest.raises(ConfigBackupError) as caught:
+        _write(
+            appliance,
+            stage,
+            [RestoreWrite(path="/config/config.boot", payload=_payload(tmp_path), exists=True)],
+        )
+
+    _assert_refused_before_any_write(appliance, caught)
+    assert "ambiguous" in caught.value.message
+
+
+def test_default_writer_refuses_a_wildcard_replace_with_multiple_existing_files(
+    tmp_path, monkeypatch
+):
+    """A wildcard replace that expands to several existing files has no
+    unique target: refuse before any writable session."""
+    appliance = FakeRestoreDisk(
+        filesystems={"/dev/sda1": "ext4"},
+        stats={
+            "/dev/sda1/boot/v1/rw/opt/vyatta/etc/config/config.boot": [0o100600, 0, 0],
+            "/dev/sda1/boot/v2/rw/opt/vyatta/etc/config/config.boot": [0o100600, 0, 0],
+        },
+        listings={"/dev/sda1/boot": "v1\nv2"},
+    )
+    stage = _stage(tmp_path, appliance, monkeypatch)
+
+    with pytest.raises(ConfigBackupError) as caught:
+        _write(
+            appliance,
+            stage,
+            [RestoreWrite(path=WILDCARD_PATH, payload=_payload(tmp_path), exists=True)],
+        )
+
+    _assert_refused_before_any_write(appliance, caught)
+    assert "ambiguous" in caught.value.message
+
+
 def test_restore_write_rejects_paths_outside_the_recipe_charset():
     with pytest.raises(ValueError):
         RestoreWrite(path="/config/../etc/shadow", payload=Path("/tmp/p"), exists=True)
