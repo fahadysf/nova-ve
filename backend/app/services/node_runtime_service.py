@@ -10053,6 +10053,13 @@ class NodeRuntimeService:
         disks: list[QemuDiskSpec],
         isos: list[Path],
     ) -> list[tuple[QemuDiskSpec, Path]]:
+        # #701 Lane 2 / #767: a mutating operation — disk layout or config
+        # restore — that crashed may have left a journal; converge it (files-
+        # only — the runtime never writes lab.json) before either legacy or
+        # managed disks are materialized.
+        from app.services.node_disk_ops import recover_disks_journal
+
+        recover_disks_journal(work_dir)
         # #701: a managed layout is authoritative; image media only supplies the ISOs.
         layout = disk_layout_from_extras(node)
         if layout is not None:
@@ -10085,14 +10092,10 @@ class NodeRuntimeService:
         resolved backing file, or blank when it has none — with a presentation
         symlink at the name its slot's argv has always used. An ISO-only managed
         node gets no implicit blank disk (called-out difference from legacy).
-        Nothing is touched before the whole layout validated.
+        Nothing is touched before the whole layout validated. The work-dir
+        journal is already converged by the common ``_ensure_qemu_overlays``
+        entry, before any disk is materialized.
         """
-        # #701 Lane 2: a mutating operation that crashed after its metadata
-        # write may have left destructive cleanup in the journal; converge it
-        # (files-only — the runtime never writes lab.json) before planning.
-        from app.services.node_disk_ops import recover_disks_journal
-
-        recover_disks_journal(work_dir)
         plan = plan_disks_from_layout(layout, work_dir, self.settings.IMAGES_DIR)
         for disk in plan:
             if disk.file_path.is_symlink() or (disk.file_path.exists() and not disk.file_path.is_file()):

@@ -19,7 +19,9 @@ import pytest
 
 from app.services.node_disk_ops import (
     DISKS_JOURNAL,
+    DiskOpError,
     NodeDiskOperations,
+    publish_config_restore,
     recover_disks_journal,
     _read_journal,
     _write_journal,
@@ -40,6 +42,7 @@ from tests.test_node_disks_api import (  # noqa: F401  (helpers)
     _layout_of,
     _migrated_multi,
     _multi_image,
+    _running,
     _saved,
     _use_image,
     _work,
@@ -285,3 +288,435 @@ def _write_and_advance(work: Path) -> Path:
     journal["phase"] = "cleanup"
     _write_journal(work, journal)
     return work
+
+
+# ---- #767 task 7: publishing a restored boot disk, crash-safely ---------------
+#
+# A config restore republishes the node's one effective disk from a verified
+# staged file. The journal is a ``config-restore`` kind: confined relative
+# names only, no payload. These tests stop the publication at every crash
+# point and demand the documented convergence, for the pure helper, the
+# engine method and the common QEMU start path.
+
+
+def _restore_journal(work: Path, target: str, stage: str, rollback: str, phase="publish") -> dict:
+    journal = {
+        "kind": "config-restore",
+        "phase": phase,
+        "target": target,
+        "stage": stage,
+        "rollback": rollback,
+    }
+    _write_journal(work, journal)
+    return journal
+
+
+def _rollback_names(work: Path) -> list[str]:
+    return [p.name for p in work.iterdir() if p.name.startswith(".config-restore-rollback-")]
+
+
+def test_publish_config_restore_replaces_an_existing_target_and_cleans_up(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "virtioa.qcow2"
+    target.write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    outcome = publish_config_restore(work, target, staged)
+
+    assert outcome["outcome"] == "restored"
+    assert target.read_bytes() == b"RESTORED"
+    assert not staged.exists()
+    assert _rollback_names(work) == []
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+def test_publish_config_restore_creates_the_target_when_none_exists(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "virtioa.qcow2"
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    outcome = publish_config_restore(work, target, staged)
+
+    assert outcome["outcome"] == "restored"
+    assert target.read_bytes() == b"RESTORED"
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+def test_publish_config_restore_refuses_traversal_symlinks_and_nonregular_files(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    outside = tmp_path / "escape.qcow2"
+    outside.write_bytes(b"OUTSIDE")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    with pytest.raises(DiskOpError):
+        publish_config_restore(work, work / ".." / "escape.qcow2", staged)
+    with pytest.raises(DiskOpError):
+        publish_config_restore(work, outside, staged)
+    with pytest.raises(DiskOpError):
+        publish_config_restore(work, work / "virtioa.qcow2", outside)
+    os.symlink("escape.qcow2", work / "linked-target.qcow2")
+    with pytest.raises(DiskOpError):
+        publish_config_restore(work, work / "linked-target.qcow2", staged)
+    os.symlink(".restore-stage", work / "linked-stage.qcow2")
+    with pytest.raises(DiskOpError):
+        publish_config_restore(work, work / "virtioa.qcow2", work / "linked-stage.qcow2")
+    # A symlinked work directory is an escape in itself.
+    symlinked = tmp_path / "linked-work"
+    os.symlink(work, symlinked)
+    with pytest.raises(DiskOpError):
+        publish_config_restore(symlinked, symlinked / "virtioa.qcow2", symlinked / ".restore-stage")
+    # A directory is never a valid stage or target.
+    (work / "a-directory").mkdir()
+    with pytest.raises(DiskOpError):
+        publish_config_restore(work, work / "virtioa.qcow2", work / "a-directory")
+    # Nothing was published and nothing was deleted.
+    assert outside.read_bytes() == b"OUTSIDE"
+    assert staged.read_bytes() == b"RESTORED"
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+def test_publish_config_restore_crashing_before_the_first_rename_leaves_the_original(
+    tmp_path, monkeypatch,
+):
+    import app.services.node_disk_ops as disk_ops
+
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "virtioa.qcow2"
+    target.write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    real_replace = os.replace
+    calls = []
+
+    def crash_on_first_rename(src, dst, *args, **kwargs):
+        if not calls and Path(dst).name != DISKS_JOURNAL:
+            calls.append((src, dst))
+            raise OSError("injected crash")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(disk_ops.os, "replace", crash_on_first_rename)
+
+    with pytest.raises(DiskOpError) as err:
+        publish_config_restore(work, target, staged)
+    assert err.value.reason == "restore_publish_failed"
+    # The original is exactly where it was; the failure reported no success.
+    assert target.read_bytes() == b"ORIGINAL"
+    assert staged.exists()
+
+    # The journal names only confined relative entries, with a unique rollback
+    # name and no payload.
+    journal = _read_journal(work)
+    assert journal["kind"] == "config-restore"
+    assert journal["phase"] == "publish"
+    assert journal["target"] == "virtioa.qcow2"
+    assert journal["stage"] == ".restore-stage"
+    assert journal["rollback"].startswith(".config-restore-rollback-")
+    for name in (journal["target"], journal["stage"], journal["rollback"]):
+        assert not Path(name).is_absolute()
+        assert ".." not in Path(name).parts
+    assert "payload" not in journal
+
+    # Startup (or the next operation) converges: the original target exists,
+    # so the leftover stage is dropped and the journal is removed.
+    monkeypatch.setattr(disk_ops.os, "replace", real_replace)
+    recover_disks_journal(work)
+    assert target.read_bytes() == b"ORIGINAL"
+    assert not staged.exists()
+    assert _rollback_names(work) == []
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+def test_recovery_after_the_first_rename_publishes_the_verified_stage(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".config-restore-rollback-deadbeef").write_bytes(b"ORIGINAL")
+    (work / ".restore-stage").write_bytes(b"RESTORED")
+    _restore_journal(work, "virtioa.qcow2", ".restore-stage", ".config-restore-rollback-deadbeef")
+
+    recover_disks_journal(work)
+
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED"
+    assert not (work / ".restore-stage").exists()
+    assert _rollback_names(work) == []
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+def test_recovery_after_the_second_rename_keeps_the_new_target(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "virtioa.qcow2").write_bytes(b"RESTORED")
+    (work / ".config-restore-rollback-deadbeef").write_bytes(b"ORIGINAL")
+    _restore_journal(work, "virtioa.qcow2", ".restore-stage", ".config-restore-rollback-deadbeef", phase="cleanup")
+
+    recover_disks_journal(work)
+
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED"
+    assert _rollback_names(work) == []
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+def test_recovery_with_no_stage_and_no_target_restores_the_rollback(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".config-restore-rollback-deadbeef").write_bytes(b"ORIGINAL")
+    _restore_journal(work, "virtioa.qcow2", ".restore-stage", ".config-restore-rollback-deadbeef")
+
+    recover_disks_journal(work)
+
+    assert (work / "virtioa.qcow2").read_bytes() == b"ORIGINAL"
+    assert _rollback_names(work) == []
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+def test_a_cleanup_failure_reports_pending_and_startup_recovery_finishes(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "virtioa.qcow2"
+    target.write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    real_unlink = Path.unlink
+    fail_cleanup = {"on": True}
+
+    def flaky_unlink(self, *args, **kwargs):
+        if fail_cleanup["on"] and self.name.startswith(".config-restore-rollback-"):
+            raise OSError("injected cleanup failure")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+
+    outcome = publish_config_restore(work, target, staged)
+
+    # The restore is published; the journal stays for the cleanup that failed.
+    assert outcome["outcome"] == "restored_cleanup_pending"
+    assert target.read_bytes() == b"RESTORED"
+    assert _rollback_names(work) != []
+    journal = _read_journal(work)
+    assert journal["kind"] == "config-restore"
+    assert journal["phase"] == "cleanup"
+
+    fail_cleanup["on"] = False
+    recover_disks_journal(work)
+
+    assert _rollback_names(work) == []
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+def test_recovery_of_a_corrupt_config_restore_journal_preserves_everything(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "virtioa.qcow2").write_bytes(b"ONLY-DISK")
+    _restore_journal(work, "../escape.qcow2", ".restore-stage", ".config-restore-rollback-x")
+
+    with pytest.raises(DiskOpError):
+        recover_disks_journal(work)
+
+    # Nothing was unlinked; the journal is preserved as the recovery record.
+    assert (work / "virtioa.qcow2").read_bytes() == b"ONLY-DISK"
+    assert (work / DISKS_JOURNAL).exists()
+
+    # A journal naming no remaining disk fails the same safe way.
+    (work / "virtioa.qcow2").unlink()
+    _restore_journal(work, "virtioa.qcow2", ".restore-stage", ".config-restore-rollback-x")
+    with pytest.raises(DiskOpError):
+        recover_disks_journal(work)
+    assert (work / DISKS_JOURNAL).exists()
+
+
+def test_the_engine_recovery_completes_a_config_restore_journal(tmp_path):
+    ops = NodeDiskOperations.__new__(NodeDiskOperations)
+    from types import SimpleNamespace
+
+    ops.runtime = SimpleNamespace(settings=SimpleNamespace(IMAGES_DIR=tmp_path / "images"))
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".config-restore-rollback-deadbeef").write_bytes(b"ORIGINAL")
+    _restore_journal(work, "virtioa.qcow2", ".restore-stage", ".config-restore-rollback-deadbeef")
+
+    completed = ops._recover(work)
+
+    assert completed == {"kind": "config-restore", "completed": True}
+    assert (work / "virtioa.qcow2").read_bytes() == b"ORIGINAL"
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+# ---- the engine method: resolution, refusals, lock ----------------------------
+
+
+async def test_publish_config_restore_targets_the_managed_data_file_behind_the_link(
+    client, lab_root, monkeypatch
+):
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"LEGACY-DATA")
+    migrate = await client.post(MIGRATE.format(node_id=1), json={})
+    assert migrate.status_code == 200, migrate.text
+    disk_id = migrate.json()["data"]["attached"][0]["id"]
+    layout_before = _layout_of(lab_root)
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED-DATA")
+
+    outcome = NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged)
+
+    # The #701 data file carries the restored bytes; the presentation link is
+    # untouched and still resolves to it; the layout never changed.
+    assert outcome["outcome"] == "restored"
+    assert (work / f"{disk_id}.qcow2").read_bytes() == b"RESTORED-DATA"
+    assert os.readlink(work / "virtioa.qcow2") == f"{disk_id}.qcow2"
+    assert _layout_of(lab_root) == layout_before
+    assert not (work / DISKS_JOURNAL).exists()
+    assert _rollback_names(work) == []
+
+
+async def test_publish_config_restore_on_a_legacy_node_targets_the_overlay(client, lab_root):
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED-DATA")
+
+    outcome = NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged)
+
+    assert outcome["outcome"] == "restored"
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED-DATA"
+    assert _layout_of(lab_root) is None
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+async def test_publish_config_restore_lands_on_the_new_overlay_when_only_the_base_exists(
+    client, lab_root
+):
+    # Legacy: the base image is the effective disk, so the restore creates the
+    # overlay the node would have started with — never writing the base image.
+    write_lab(lab_root)
+    work = _work(lab_root)
+    staged = work / ".restore-stage"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"RESTORED-DATA")
+
+    outcome = NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged)
+
+    assert outcome["outcome"] == "restored"
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED-DATA"
+    image = lab_root.parent / "images_dir" / "qemu" / "router-1.0" / "hda.qcow2"
+    assert image.read_bytes() == b"test-image"
+
+    # Managed: same, with the disk-id data file the layout already names.
+    migrate = await client.post(MIGRATE.format(node_id=1), json={})
+    assert migrate.status_code == 200, migrate.text
+    disk_id = migrate.json()["data"]["attached"][0]["id"]
+    staged2 = work / ".restore-stage-2"
+    staged2.write_bytes(b"RESTORED-AGAIN")
+
+    outcome = NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged2)
+
+    assert outcome["outcome"] == "restored"
+    assert (work / f"{disk_id}.qcow2").read_bytes() == b"RESTORED-AGAIN"
+    assert os.readlink(work / "virtioa.qcow2") == f"{disk_id}.qcow2"
+
+
+async def test_publish_config_restore_refuses_a_running_node(client, lab_root, monkeypatch):
+    write_lab(lab_root)
+    _running(monkeypatch)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED-DATA")
+
+    with pytest.raises(DiskOpError) as err:
+        NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged)
+
+    assert err.value.code == 409
+    assert err.value.reason == "node_running"
+    assert (work / "virtioa.qcow2").read_bytes() == b"ORIGINAL"
+    assert staged.exists()
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+async def test_publish_config_restore_refuses_a_node_on_another_compute_host(
+    client, lab_root, monkeypatch
+):
+    from app.services.cluster.registry import cluster_registry
+
+    write_lab(lab_root)
+    monkeypatch.setattr(cluster_registry, "remote", lambda lab_id, node_id: {"host_id": "other-host"})
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED-DATA")
+
+    with pytest.raises(DiskOpError) as err:
+        NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged)
+
+    assert err.value.code == 409
+    assert err.value.reason == "cluster_managed"
+    assert (work / "virtioa.qcow2").read_bytes() == b"ORIGINAL"
+
+
+# ---- the common QEMU start path converges a config restore --------------------
+
+
+async def test_the_common_start_path_recovers_a_config_restore_for_a_legacy_node(
+    client, lab_root, monkeypatch
+):
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / ".config-restore-rollback-deadbeef").write_bytes(b"ORIGINAL")
+    (work / ".restore-stage").write_bytes(b"RESTORED")
+    _restore_journal(work, "virtioa.qcow2", ".restore-stage", ".config-restore-rollback-deadbeef")
+    revision = _saved(lab_root)["meta"]["revision"]
+
+    from app.services.node_runtime_service import discover_qemu_media
+
+    runtime = NodeRuntimeService()
+    node = _saved(lab_root)["nodes"]["1"]
+    disks, isos = discover_qemu_media(runtime.settings.IMAGES_DIR, node["image"])
+    runtime._ensure_qemu_overlays(work, node, disks, isos)
+
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED"
+    assert _rollback_names(work) == []
+    assert not (work / DISKS_JOURNAL).exists()
+    assert _saved(lab_root)["meta"]["revision"] == revision
+
+
+async def test_the_common_start_path_recovers_a_config_restore_for_a_managed_node(
+    client, lab_root, monkeypatch
+):
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"LEGACY-DATA")
+    migrate = await client.post(MIGRATE.format(node_id=1), json={})
+    assert migrate.status_code == 200, migrate.text
+    disk_id = migrate.json()["data"]["attached"][0]["id"]
+    # The crash: the original data file is the rollback, the stage survived.
+    (work / f"{disk_id}.qcow2").rename(work / ".config-restore-rollback-deadbeef")
+    (work / ".restore-stage").write_bytes(b"RESTORED")
+    _restore_journal(
+        work, f"{disk_id}.qcow2", ".restore-stage", ".config-restore-rollback-deadbeef"
+    )
+    revision = _saved(lab_root)["meta"]["revision"]
+
+    runtime = NodeRuntimeService()
+    node = _saved(lab_root)["nodes"]["1"]
+    runtime._ensure_qemu_overlays(work, node, [], [])
+
+    assert (work / f"{disk_id}.qcow2").read_bytes() == b"RESTORED"
+    assert os.readlink(work / "virtioa.qcow2") == f"{disk_id}.qcow2"
+    assert _rollback_names(work) == []
+    assert not (work / DISKS_JOURNAL).exists()
+    assert _saved(lab_root)["meta"]["revision"] == revision
