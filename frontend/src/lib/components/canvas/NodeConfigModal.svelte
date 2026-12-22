@@ -1245,174 +1245,174 @@
                  changes that edit these lines would all conflict with a
                  re-indent. #723 tracks that cleanup. -->
             <CollapsibleSection title="General" bind:open={sectionOpen.general} testId="node-config-section-general">
-            <div class="space-y-4">
-            <div class="grid gap-4 md:grid-cols-3">
-              {#if mode === 'create'}
+              <div class="space-y-4">
+              <div class="grid gap-4 md:grid-cols-3">
+                {#if mode === 'create'}
+                  <label class="block">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Template</div>
+                    <select
+                      bind:value={selectedTemplateId}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
+                      on:change={onTemplateChange}
+                    >
+                      {#if !selectedTemplate}
+                        <option value={selectedTemplateId} disabled>
+                          {templatesForType(selectedType).length > 0 ? 'No template of this type has an image installed' : 'Select an available template'}
+                        </option>
+                      {/if}
+                      {#each visibleTemplates as template}
+                        <option value={templateId(template)} disabled={template.images.length === 0}>
+                          {template.images.length === 0 ? `${template.name} (no image)` : template.name}
+                        </option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="block">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Name prefix</div>
+                    <input
+                      bind:value={namePrefix}
+                      on:input={() => markDirty('namePrefix')}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
+                    />
+                  </label>
+                  <label class="block">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Nodes to add</div>
+                    <input
+                      bind:value={count}
+                      type="number"
+                      min="1"
+                      max="24"
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
+                    />
+                  </label>
+                {:else}
+                  <label class="block">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Template</div>
+                    <input
+                      value={selectedTemplate ? `${selectedTemplate.name} (${selectedTemplate.type})` : `${node?.template ?? ''}`}
+                      disabled
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-400"
+                    />
+                  </label>
+                  <label class="block md:col-span-2">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Name</div>
+                    <input
+                      bind:value={name}
+                      on:input={() => markDirty('name')}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
+                    />
+                  </label>
+                {/if}
+              </div>
+
+              <div class="grid gap-4 md:grid-cols-2">
                 <label class="block">
-                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Template</div>
+                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Image</div>
+                  <!-- Firefox desyncs an existing select whose options and bound value change in one
+                       update; the select built for the new list takes its value at mount. -->
+                  {#key selectedTemplateId}
+                    <select
+                      bind:value={image}
+                      on:change={() => markDirty('image')}
+                      disabled={isStoppedOnly('image')}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                    >
+                      {#each selectedTemplate?.images ?? [] as imageOption}
+                        <option value={imageOption.image}>{imageOption.image}</option>
+                      {/each}
+                    </select>
+                  {/key}
+                </label>
+
+                <label class="block">
+                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Icon</div>
                   <select
-                    bind:value={selectedTemplateId}
+                    bind:value={icon}
+                    aria-label="Icon"
                     class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
-                    on:change={onTemplateChange}
                   >
-                    {#if !selectedTemplate}
-                      <option value={selectedTemplateId} disabled>
-                        {templatesForType(selectedType).length > 0 ? 'No template of this type has an image installed' : 'Select an available template'}
-                      </option>
+                    <option value="">
+                      Use template default{defaultIcon && iconAssets.includes(defaultIcon) ? ` (${defaultIcon})` : ''}
+                    </option>
+                    {#if icon && !iconAssets.includes(icon)}
+                      <option value={icon}>{icon} (unavailable)</option>
                     {/if}
-                    {#each visibleTemplates as template}
-                      <option value={templateId(template)} disabled={template.images.length === 0}>
-                        {template.images.length === 0 ? `${template.name} (no image)` : template.name}
-                      </option>
+                    {#each iconAssets as iconOption}
+                      <option value={iconOption}>{iconOption}</option>
                     {/each}
                   </select>
                 </label>
-                <label class="block">
-                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Name prefix</div>
-                  <input
-                    bind:value={namePrefix}
-                    on:input={() => markDirty('namePrefix')}
-                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
-                  />
-                </label>
-                <label class="block">
-                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Nodes to add</div>
-                  <input
-                    bind:value={count}
-                    type="number"
-                    min="1"
-                    max="24"
-                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
-                  />
-                </label>
-              {:else}
-                <label class="block">
-                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Template</div>
-                  <input
-                    value={selectedTemplate ? `${selectedTemplate.name} (${selectedTemplate.type})` : `${node?.template ?? ''}`}
-                    disabled
-                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-400"
-                  />
-                </label>
-                <label class="block md:col-span-2">
-                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Name</div>
-                  <input
-                    bind:value={name}
-                    on:input={() => markDirty('name')}
-                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
-                  />
-                </label>
-              {/if}
-            </div>
-
-            <div class="grid gap-4 md:grid-cols-2">
-              <label class="block">
-                <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Image</div>
-                <!-- Firefox desyncs an existing select whose options and bound value change in one
-                     update; the select built for the new list takes its value at mount. -->
-                {#key selectedTemplateId}
-                  <select
-                    bind:value={image}
-                    on:change={() => markDirty('image')}
-                    disabled={isStoppedOnly('image')}
-                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                  >
-                    {#each selectedTemplate?.images ?? [] as imageOption}
-                      <option value={imageOption.image}>{imageOption.image}</option>
-                    {/each}
-                  </select>
-                {/key}
-              </label>
-
-              <label class="block">
-                <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Icon</div>
-                <select
-                  bind:value={icon}
-                  aria-label="Icon"
-                  class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
-                >
-                  <option value="">
-                    Use template default{defaultIcon && iconAssets.includes(defaultIcon) ? ` (${defaultIcon})` : ''}
-                  </option>
-                  {#if icon && !iconAssets.includes(icon)}
-                    <option value={icon}>{icon} (unavailable)</option>
-                  {/if}
-                  {#each iconAssets as iconOption}
-                    <option value={iconOption}>{iconOption}</option>
-                  {/each}
-                </select>
-              </label>
-            </div>
-            </div>
+              </div>
+              </div>
             </CollapsibleSection>
 
             <CollapsibleSection title="Console access" bind:open={sectionOpen.console} testId="node-config-section-console">
-            <div class="space-y-4">
-            <div class="grid gap-4 md:grid-cols-2">
-              <label class="block">
-                <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Console</div>
-                <select
-                  bind:value={consoleMode}
-                  on:change={() => markDirty('consoleMode')}
-                  disabled={isStoppedOnly('console')}
-                  class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                >
-                  {#each consoleOptions as option}
-                    <option value={option.value}>{option.label}</option>
-                  {/each}
-                </select>
-              </label>
+              <div class="space-y-4">
+              <div class="grid gap-4 md:grid-cols-2">
+                <label class="block">
+                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Console</div>
+                  <select
+                    bind:value={consoleMode}
+                    on:change={() => markDirty('consoleMode')}
+                    disabled={isStoppedOnly('console')}
+                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                  >
+                    {#each consoleOptions as option}
+                      <option value={option.value}>{option.label}</option>
+                    {/each}
+                  </select>
+                </label>
 
-              <label class="block">
-                <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Second console</div>
-                <select
-                  bind:value={secondConsoleChoice}
-                  on:change={() => markDirty('secondConsoleChoice')}
-                  disabled={isStoppedOnly('second_console')}
-                  class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                  data-testid="node-second-console"
-                >
-                  {#each secondConsoleOptions as option}
-                    <option value={option.value}>{option.label}</option>
-                  {/each}
-                </select>
-              </label>
-            </div>
+                <label class="block">
+                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Second console</div>
+                  <select
+                    bind:value={secondConsoleChoice}
+                    on:change={() => markDirty('secondConsoleChoice')}
+                    disabled={isStoppedOnly('second_console')}
+                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                    data-testid="node-second-console"
+                  >
+                    {#each secondConsoleOptions as option}
+                      <option value={option.value}>{option.label}</option>
+                    {/each}
+                  </select>
+                </label>
+              </div>
 
-            {#if mode === 'edit' && node && labPath && ['telnet', 'ssh'].includes(consoleMode)}
-              {#key node.id}
-                <NodeConsoleLogin labId={labPath} nodeId={node.id} />
-              {/key}
-            {/if}
+              {#if mode === 'edit' && node && labPath && ['telnet', 'ssh'].includes(consoleMode)}
+                {#key node.id}
+                  <NodeConsoleLogin labId={labPath} nodeId={node.id} />
+                {/key}
+              {/if}
 
-            {#if mode === 'edit' && node}
-              {#each credentialProtocols as protocol (protocol)}
-                <NodeConsolePassword
-                  {protocol}
-                  {extras}
-                  disabled={isStoppedOnly('extras')}
-                  on:change={(event) => patchExtras(event.detail)}
-                />
-              {/each}
-            {/if}
-            <NodeMgmtNic
-              nodeType={node?.type ?? selectedTemplate?.type}
-              {ethernet}
-              {extras}
-              disabled={isStoppedOnly('extras')}
-              on:change={(event) => patchExtras(event.detail)}
-            />
-
-            {#if ['qemu', 'docker'].includes(node?.type ?? selectedTemplate?.type ?? '')}
-              <NodePortForwards
+              {#if mode === 'edit' && node}
+                {#each credentialProtocols as protocol (protocol)}
+                  <NodeConsolePassword
+                    {protocol}
+                    {extras}
+                    disabled={isStoppedOnly('extras')}
+                    on:change={(event) => patchExtras(event.detail)}
+                  />
+                {/each}
+              {/if}
+              <NodeMgmtNic
                 nodeType={node?.type ?? selectedTemplate?.type}
                 {ethernet}
                 {extras}
                 disabled={isStoppedOnly('extras')}
                 on:change={(event) => patchExtras(event.detail)}
               />
-            {/if}
-            </div>
+
+              {#if ['qemu', 'docker'].includes(node?.type ?? selectedTemplate?.type ?? '')}
+                <NodePortForwards
+                  nodeType={node?.type ?? selectedTemplate?.type}
+                  {ethernet}
+                  {extras}
+                  disabled={isStoppedOnly('extras')}
+                  on:change={(event) => patchExtras(event.detail)}
+                />
+              {/if}
+              </div>
             </CollapsibleSection>
 
             {#if iourcRelevant}
@@ -1423,88 +1423,88 @@
                 attention={iourcNeedsAttention}
                 testId="node-config-section-iourc"
               >
-              <div data-testid="iourc-status-panel">
-                <div class="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    {#if iourcLoading}
-                      <div class="mt-1 text-sm text-slate-400">Checking license status…</div>
-                    {:else if iourcError}
-                      <div class="mt-1 text-sm text-amber-300">{iourcError}</div>
-                    {:else if iourcStatus?.installed}
-                      <div class="mt-1 text-sm text-emerald-300">Installed</div>
-                      <div class="mt-1 text-xs text-slate-500">
-                        {iourcStatus.filename ?? 'iourc'} · {iourcStatus.size ?? 0} bytes
-                      </div>
-                    {:else}
-                      <div class="mt-1 text-sm text-amber-300">Not available</div>
-                      <div class="mt-1 text-xs text-slate-500">
-                        Upload an IOURC file or place one in {iourcStatus?.directory ?? '/var/lib/nova-ve/iourc'}.
-                      </div>
+                <div data-testid="iourc-status-panel">
+                  <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      {#if iourcLoading}
+                        <div class="mt-1 text-sm text-slate-400">Checking license status…</div>
+                      {:else if iourcError}
+                        <div class="mt-1 text-sm text-amber-300">{iourcError}</div>
+                      {:else if iourcStatus?.installed}
+                        <div class="mt-1 text-sm text-emerald-300">Installed</div>
+                        <div class="mt-1 text-xs text-slate-500">
+                          {iourcStatus.filename ?? 'iourc'} · {iourcStatus.size ?? 0} bytes
+                        </div>
+                      {:else}
+                        <div class="mt-1 text-sm text-amber-300">Not available</div>
+                        <div class="mt-1 text-xs text-slate-500">
+                          Upload an IOURC file or place one in {iourcStatus?.directory ?? '/var/lib/nova-ve/iourc'}.
+                        </div>
+                      {/if}
+                    </div>
+                    {#if !iourcStatus?.installed}
+                      <button
+                        type="button"
+                        class="rounded-full border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-sm text-blue-100 transition hover:bg-blue-500/25"
+                        on:click={openIourcUpload}
+                      >
+                        Upload IOURC
+                      </button>
                     {/if}
                   </div>
-                  {#if !iourcStatus?.installed}
-                    <button
-                      type="button"
-                      class="rounded-full border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-sm text-blue-100 transition hover:bg-blue-500/25"
-                      on:click={openIourcUpload}
-                    >
-                      Upload IOURC
-                    </button>
-                  {/if}
                 </div>
-              </div>
               </CollapsibleSection>
             {/if}
 
             <CollapsibleSection title="Resources" bind:open={sectionOpen.resources} testId="node-config-section-resources">
-            <div class="grid gap-4 md:grid-cols-3">
-              <label class="block">
-                <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">CPU</div>
-                <input
-                  bind:value={cpu}
-                  on:input={() => markDirty('cpu')}
-                  type="number"
-                  min="1"
-                  disabled={isStoppedOnly('cpu')}
-                  class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                />
-              </label>
-              <label class="block">
-                <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">RAM (MB)</div>
-                <input
-                  bind:value={ram}
-                  on:input={() => markDirty('ram')}
-                  type="number"
-                  min="128"
-                  step="128"
-                  disabled={isStoppedOnly('ram')}
-                  class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                />
-              </label>
-              {#if selectedTemplate?.type === 'dynamips'}
-                <div class="block">
-                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Ethernet ports</div>
-                  <div class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-1.5 text-sm text-slate-300">
-                    {dynamipsPorts} (derived from slots)
-                  </div>
-                  {#if dynamipsMissingIoCard}
-                    <p class="mt-1 text-xs text-amber-300">Slot 0 is empty. This router has no built-in I/O card.</p>
-                  {/if}
-                </div>
-              {:else}
+              <div class="grid gap-4 md:grid-cols-3">
                 <label class="block">
-                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Ethernets</div>
+                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">CPU</div>
                   <input
-                    bind:value={ethernet}
-                    on:input={() => markDirty('ethernet')}
+                    bind:value={cpu}
+                    on:input={() => markDirty('cpu')}
                     type="number"
                     min="1"
-                    disabled={isStoppedOnly('ethernet')}
+                    disabled={isStoppedOnly('cpu')}
                     class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
                   />
                 </label>
-              {/if}
-            </div>
+                <label class="block">
+                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">RAM (MB)</div>
+                  <input
+                    bind:value={ram}
+                    on:input={() => markDirty('ram')}
+                    type="number"
+                    min="128"
+                    step="128"
+                    disabled={isStoppedOnly('ram')}
+                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                  />
+                </label>
+                {#if selectedTemplate?.type === 'dynamips'}
+                  <div class="block">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Ethernet ports</div>
+                    <div class="w-full rounded-xl border border-slate-800 bg-slate-900/60 px-3 py-1.5 text-sm text-slate-300">
+                      {dynamipsPorts} (derived from slots)
+                    </div>
+                    {#if dynamipsMissingIoCard}
+                      <p class="mt-1 text-xs text-amber-300">Slot 0 is empty. This router has no built-in I/O card.</p>
+                    {/if}
+                  </div>
+                {:else}
+                  <label class="block">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Ethernets</div>
+                    <input
+                      bind:value={ethernet}
+                      on:input={() => markDirty('ethernet')}
+                      type="number"
+                      min="1"
+                      disabled={isStoppedOnly('ethernet')}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                    />
+                  </label>
+                {/if}
+              </div>
             </CollapsibleSection>
 
             {#if mode === 'edit' && node?.type === 'qemu' && labPath}
@@ -1536,155 +1536,155 @@
               attention={advancedNeedsAttention}
               testId="node-config-section-advanced"
             >
-            <div class="space-y-4">
-            <div class="grid gap-4 md:grid-cols-3">
-              <label class="block">
-                <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Delay (s)</div>
-                <input
-                  bind:value={delay}
-                  on:input={() => markDirty('delay')}
-                  type="number"
-                  min="0"
-                  disabled={isStoppedOnly('delay')}
-                  class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                />
-              </label>
-              <label class="block">
-                <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Interface naming</div>
-                <select
-                  value={selectedInterfaceNamingPreset}
-                  on:change={(event) => applyInterfaceNamingPreset((event.currentTarget as HTMLSelectElement).value)}
-                  class="mb-1 w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
-                  aria-label="Interface naming preset"
-                >
-                  {#each INTERFACE_NAMING_PRESETS as preset}
-                    <option value={preset.value}>{preset.label}</option>
-                  {/each}
-                  <option value={INTERFACE_NAMING_CUSTOM}>Custom…</option>
-                </select>
-                <input
-                  bind:value={interfaceNamingScheme}
-                  on:input={() => markDirty('interfaceNamingScheme')}
-                  type="text"
-                  spellcheck="false"
-                  autocomplete="off"
-                  placeholder={'eth{n}  or  mgmt0,eth{n}'}
-                  aria-invalid={interfaceNamingError ? 'true' : 'false'}
-                  class="w-full rounded-xl border bg-slate-900 px-3 py-1.5 font-mono text-sm text-slate-100 {interfaceNamingError ? 'border-red-500/60' : 'border-slate-800'}"
-                />
-                {#if interfaceNamingError}
-                  <div class="mt-1 text-[11px] text-red-400">{interfaceNamingError}</div>
-                {:else}
-                  <div class="mt-1 text-[11px] text-slate-500">
-                    Empty keeps template default. Comma-separated list: only the last entry may use {'{n}'}, {'{slot}'}, {'{port}'}, {'{bay}'}, or {'{unit}'} (4 ports per bay).
-                  </div>
-                {/if}
-              </label>
-              {#if mode === 'create'}
+              <div class="space-y-4">
+              <div class="grid gap-4 md:grid-cols-3">
                 <label class="block">
-                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Placement</div>
-                  <select
-                    bind:value={placement}
-                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
-                  >
-                    <option value="grid">grid</option>
-                    <option value="row">row</option>
-                  </select>
+                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Delay (s)</div>
+                  <input
+                    bind:value={delay}
+                    on:input={() => markDirty('delay')}
+                    type="number"
+                    min="0"
+                    disabled={isStoppedOnly('delay')}
+                    class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                  />
                 </label>
-              {/if}
-            </div>
-
-            {#if placementBoxVisible}
-              <!-- #436 — cluster compute host. Three states (F1): an absent
-                   field on a legacy node is Local (default) and is never
-                   rewritten by an unrelated edit; null is Automatic; a host
-                   id pins the node. Ineligible hosts stay listed with their
-                   reasons; a transient lookup failure keeps the last choices
-                   with an explicit retry (F11). -->
-              <div class="space-y-2 rounded-xl bg-slate-950/60 p-4">
-                {#if placementControlVisible}
-                  <label class="block" for="node-config-host">
-                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Compute host</div>
+                <label class="block">
+                  <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Interface naming</div>
+                  <select
+                    value={selectedInterfaceNamingPreset}
+                    on:change={(event) => applyInterfaceNamingPreset((event.currentTarget as HTMLSelectElement).value)}
+                    class="mb-1 w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
+                    aria-label="Interface naming preset"
+                  >
+                    {#each INTERFACE_NAMING_PRESETS as preset}
+                      <option value={preset.value}>{preset.label}</option>
+                    {/each}
+                    <option value={INTERFACE_NAMING_CUSTOM}>Custom…</option>
+                  </select>
+                  <input
+                    bind:value={interfaceNamingScheme}
+                    on:input={() => markDirty('interfaceNamingScheme')}
+                    type="text"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder={'eth{n}  or  mgmt0,eth{n}'}
+                    aria-invalid={interfaceNamingError ? 'true' : 'false'}
+                    class="w-full rounded-xl border bg-slate-900 px-3 py-1.5 font-mono text-sm text-slate-100 {interfaceNamingError ? 'border-red-500/60' : 'border-slate-800'}"
+                  />
+                  {#if interfaceNamingError}
+                    <div class="mt-1 text-[11px] text-red-400">{interfaceNamingError}</div>
+                  {:else}
+                    <div class="mt-1 text-[11px] text-slate-500">
+                      Empty keeps template default. Comma-separated list: only the last entry may use {'{n}'}, {'{slot}'}, {'{port}'}, {'{bay}'}, or {'{unit}'} (4 ports per bay).
+                    </div>
+                  {/if}
+                </label>
+                {#if mode === 'create'}
+                  <label class="block">
+                    <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Placement</div>
                     <select
-                      id="node-config-host"
-                      bind:value={computeHostChoice}
-                      on:change={onPlacementHostChange}
-                      disabled={placementLockedByDataHost}
-                      title={placementLockedByDataHost
-                        ? `Placement is fixed while the device data lives on ${resolveHostName(node?.data_host_id ?? '')}.`
-                        : undefined}
-                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                      data-testid="node-config-host"
+                      bind:value={placement}
+                      class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100"
                     >
-                      {#if mode === 'edit' && node && node.placement_host_id === undefined}
-                        <option value={PLACEMENT_LOCAL_DEFAULT}>Local (default)</option>
-                      {/if}
-                      <option value="">Automatic</option>
-                      {#each placementHosts as host (host.id)}
-                        <option
-                          value={host.id}
-                          disabled={hostOptionDisabled(host)}
-                          title={host.eligible === false ? placementReasonLines(host).join(' · ') : undefined}
-                        >
-                          {placementHostLabel(host)}{host.eligible === false ? ' — unavailable' : ''}
-                        </option>
-                      {/each}
-                      {#if pinnedHostMissing}
-                        <option value={pinnedHostMissing}>{pinnedHostMissing} (no longer available)</option>
-                      {/if}
+                      <option value="grid">grid</option>
+                      <option value="row">row</option>
                     </select>
                   </label>
-                  {#if placementLockedByDataHost}
-                    <p class="text-[11px] text-slate-500" data-testid="node-config-placement-locked">
-                      Placement is fixed while the device data lives on {resolveHostName(node?.data_host_id ?? '')}.
-                    </p>
-                  {/if}
-                {/if}
-                {#if placementError}
-                  <p class="text-[11px] text-amber-300" role="alert" data-testid="node-config-placement-error">
-                    {placementError}
-                    <button
-                      type="button"
-                      class="ml-1 underline underline-offset-2 hover:text-amber-200"
-                      on:click={() => void fetchPlacementChoices()}
-                      data-testid="node-config-placement-retry"
-                    >Retry</button>
-                    {#if placementCreateBlocked}
-                      <button
-                        type="button"
-                        class="ml-2 underline underline-offset-2 hover:text-amber-200"
-                        on:click={() => (placementLocalConfirmed = true)}
-                        data-testid="node-config-placement-continue-local"
-                      >Continue with the local default</button>
-                    {/if}
-                  </p>
-                {/if}
-                {#if mode === 'edit' && node?.assigned_host_id}
-                  <p class="text-[11px] text-slate-500" data-testid="node-config-assigned-host">
-                    {#if node.status === 2}
-                      Currently running on {resolveHostName(node.assigned_host_id)}.
-                    {:else}
-                      Last placed on {resolveHostName(node.assigned_host_id)} (stopped).
-                    {/if}
-                    {#if node.data_host_id && node.data_host_id !== node.assigned_host_id}
-                      Device data is held by {resolveHostName(node.data_host_id)} — starts pin there.
-                    {/if}
-                  </p>
-                {/if}
-                {#if placementControlVisible}
-                  <p class="text-[11px] leading-relaxed text-slate-500">
-                    Automatic balances available CPU, RAM, and image locality across eligible hosts.
-                    {#if mode === 'edit' && node && node.placement_host_id === undefined}
-                      Local (default) keeps this node on the local host unless you change it.
-                    {/if}
-                    {#if ineligibleHosts.length > 0}
-                      Unavailable: {ineligibleHosts.map((host) => `${placementHostLabel(host)} (${placementReasonLines(host).join('; ') || 'not eligible'})`).join(' · ')}.
-                    {/if}
-                  </p>
                 {/if}
               </div>
-            {/if}
-            </div>
+
+              {#if placementBoxVisible}
+                <!-- #436 — cluster compute host. Three states (F1): an absent
+                     field on a legacy node is Local (default) and is never
+                     rewritten by an unrelated edit; null is Automatic; a host
+                     id pins the node. Ineligible hosts stay listed with their
+                     reasons; a transient lookup failure keeps the last choices
+                     with an explicit retry (F11). -->
+                <div class="space-y-2 rounded-xl bg-slate-950/60 p-4">
+                  {#if placementControlVisible}
+                    <label class="block" for="node-config-host">
+                      <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">Compute host</div>
+                      <select
+                        id="node-config-host"
+                        bind:value={computeHostChoice}
+                        on:change={onPlacementHostChange}
+                        disabled={placementLockedByDataHost}
+                        title={placementLockedByDataHost
+                          ? `Placement is fixed while the device data lives on ${resolveHostName(node?.data_host_id ?? '')}.`
+                          : undefined}
+                        class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                        data-testid="node-config-host"
+                      >
+                        {#if mode === 'edit' && node && node.placement_host_id === undefined}
+                          <option value={PLACEMENT_LOCAL_DEFAULT}>Local (default)</option>
+                        {/if}
+                        <option value="">Automatic</option>
+                        {#each placementHosts as host (host.id)}
+                          <option
+                            value={host.id}
+                            disabled={hostOptionDisabled(host)}
+                            title={host.eligible === false ? placementReasonLines(host).join(' · ') : undefined}
+                          >
+                            {placementHostLabel(host)}{host.eligible === false ? ' — unavailable' : ''}
+                          </option>
+                        {/each}
+                        {#if pinnedHostMissing}
+                          <option value={pinnedHostMissing}>{pinnedHostMissing} (no longer available)</option>
+                        {/if}
+                      </select>
+                    </label>
+                    {#if placementLockedByDataHost}
+                      <p class="text-[11px] text-slate-500" data-testid="node-config-placement-locked">
+                        Placement is fixed while the device data lives on {resolveHostName(node?.data_host_id ?? '')}.
+                      </p>
+                    {/if}
+                  {/if}
+                  {#if placementError}
+                    <p class="text-[11px] text-amber-300" role="alert" data-testid="node-config-placement-error">
+                      {placementError}
+                      <button
+                        type="button"
+                        class="ml-1 underline underline-offset-2 hover:text-amber-200"
+                        on:click={() => void fetchPlacementChoices()}
+                        data-testid="node-config-placement-retry"
+                      >Retry</button>
+                      {#if placementCreateBlocked}
+                        <button
+                          type="button"
+                          class="ml-2 underline underline-offset-2 hover:text-amber-200"
+                          on:click={() => (placementLocalConfirmed = true)}
+                          data-testid="node-config-placement-continue-local"
+                        >Continue with the local default</button>
+                      {/if}
+                    </p>
+                  {/if}
+                  {#if mode === 'edit' && node?.assigned_host_id}
+                    <p class="text-[11px] text-slate-500" data-testid="node-config-assigned-host">
+                      {#if node.status === 2}
+                        Currently running on {resolveHostName(node.assigned_host_id)}.
+                      {:else}
+                        Last placed on {resolveHostName(node.assigned_host_id)} (stopped).
+                      {/if}
+                      {#if node.data_host_id && node.data_host_id !== node.assigned_host_id}
+                        Device data is held by {resolveHostName(node.data_host_id)} — starts pin there.
+                      {/if}
+                    </p>
+                  {/if}
+                  {#if placementControlVisible}
+                    <p class="text-[11px] leading-relaxed text-slate-500">
+                      Automatic balances available CPU, RAM, and image locality across eligible hosts.
+                      {#if mode === 'edit' && node && node.placement_host_id === undefined}
+                        Local (default) keeps this node on the local host unless you change it.
+                      {/if}
+                      {#if ineligibleHosts.length > 0}
+                        Unavailable: {ineligibleHosts.map((host) => `${placementHostLabel(host)} (${placementReasonLines(host).join('; ') || 'not eligible'})`).join(' · ')}.
+                      {/if}
+                    </p>
+                  {/if}
+                </div>
+              {/if}
+              </div>
             </CollapsibleSection>
 
             {#if activeExtrasSchema.length > 0}
@@ -1695,114 +1695,114 @@
                 attention={optionsNeedsAttention}
                 testId="node-config-section-options"
               >
-              <div class="grid gap-4 md:grid-cols-3">
-                  {#each activeExtrasSchema as field (field.key)}
-                    {#if field.type === 'textarea' || field.type === 'env'}
-                      <div class="md:col-span-3">
-                        <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">{field.label}</div>
-                        {#if field.type === 'textarea'}
-                          <textarea
-                            value={String(extras[field.key] ?? '')}
-                            on:input={(event) => setExtra(field.key, (event.target as HTMLTextAreaElement).value)}
-                            placeholder={field.placeholder ?? ''}
-                            aria-label={field.label}
-                            disabled={isExtraDisabled(field)}
-                            rows="3"
-                            class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                          ></textarea>
-                        {:else}
-                          <div class="space-y-2">
-                            {#each envEntries(extras[field.key]) as entry, index}
-                              <div class="flex items-center gap-2">
-                                <input
-                                  value={entry.key}
-                                  on:input={(event) => envUpdate(field.key, index, 'key', (event.target as HTMLInputElement).value)}
-                                  placeholder="KEY"
-                                  aria-label={`${field.label} key ${index + 1}`}
-                                  disabled={isExtraDisabled(field)}
-                                  class="w-1/3 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 text-xs text-slate-100 disabled:text-slate-500"
-                                />
-                                <input
-                                  value={entry.value}
-                                  on:input={(event) => envUpdate(field.key, index, 'value', (event.target as HTMLInputElement).value)}
-                                  placeholder="value"
-                                  aria-label={`${field.label} value ${index + 1}`}
-                                  disabled={isExtraDisabled(field)}
-                                  class="flex-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 text-xs text-slate-100 disabled:text-slate-500"
-                                />
-                                <button
-                                  type="button"
-                                  class="rounded-lg border border-slate-800 px-2 py-1 text-xs text-slate-400 transition hover:border-rose-500/40 hover:text-rose-200"
-                                  on:click={() => envRemove(field.key, index)}
-                                  disabled={isExtraDisabled(field)}
-                                >
-                                  ×
-                                </button>
-                              </div>
-                            {/each}
-                            <button
-                              type="button"
-                              class="rounded-lg border border-slate-800 px-3 py-1.5 text-xs text-slate-300 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
-                              on:click={() => envAdd(field.key)}
+                <div class="grid gap-4 md:grid-cols-3">
+                    {#each activeExtrasSchema as field (field.key)}
+                      {#if field.type === 'textarea' || field.type === 'env'}
+                        <div class="md:col-span-3">
+                          <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">{field.label}</div>
+                          {#if field.type === 'textarea'}
+                            <textarea
+                              value={String(extras[field.key] ?? '')}
+                              on:input={(event) => setExtra(field.key, (event.target as HTMLTextAreaElement).value)}
+                              placeholder={field.placeholder ?? ''}
+                              aria-label={field.label}
                               disabled={isExtraDisabled(field)}
+                              rows="3"
+                              class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                            ></textarea>
+                          {:else}
+                            <div class="space-y-2">
+                              {#each envEntries(extras[field.key]) as entry, index}
+                                <div class="flex items-center gap-2">
+                                  <input
+                                    value={entry.key}
+                                    on:input={(event) => envUpdate(field.key, index, 'key', (event.target as HTMLInputElement).value)}
+                                    placeholder="KEY"
+                                    aria-label={`${field.label} key ${index + 1}`}
+                                    disabled={isExtraDisabled(field)}
+                                    class="w-1/3 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 text-xs text-slate-100 disabled:text-slate-500"
+                                  />
+                                  <input
+                                    value={entry.value}
+                                    on:input={(event) => envUpdate(field.key, index, 'value', (event.target as HTMLInputElement).value)}
+                                    placeholder="value"
+                                    aria-label={`${field.label} value ${index + 1}`}
+                                    disabled={isExtraDisabled(field)}
+                                    class="flex-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 text-xs text-slate-100 disabled:text-slate-500"
+                                  />
+                                  <button
+                                    type="button"
+                                    class="rounded-lg border border-slate-800 px-2 py-1 text-xs text-slate-400 transition hover:border-rose-500/40 hover:text-rose-200"
+                                    on:click={() => envRemove(field.key, index)}
+                                    disabled={isExtraDisabled(field)}
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              {/each}
+                              <button
+                                type="button"
+                                class="rounded-lg border border-slate-800 px-3 py-1.5 text-xs text-slate-300 transition hover:border-blue-500/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+                                on:click={() => envAdd(field.key)}
+                                disabled={isExtraDisabled(field)}
+                              >
+                                Add entry
+                              </button>
+                            </div>
+                          {/if}
+                          {#if field.description}
+                            <div class="mt-1 text-[11px] text-slate-500">{field.description}</div>
+                          {/if}
+                        </div>
+                      {:else}
+                        <label class="block">
+                          <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">{field.label}</div>
+                          {#if field.type === 'select'}
+                            <select
+                              value={selectValue(field, extras)}
+                              on:change={(event) => setExtra(field.key, (event.target as HTMLSelectElement).value)}
+                              aria-label={field.label}
+                              disabled={isExtraDisabled(field)}
+                              class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
                             >
-                              Add entry
-                            </button>
-                          </div>
-                        {/if}
-                        {#if field.description}
-                          <div class="mt-1 text-[11px] text-slate-500">{field.description}</div>
-                        {/if}
-                      </div>
-                    {:else}
-                      <label class="block">
-                        <div class="mb-1 text-[10px] uppercase tracking-[0.05em] text-slate-500">{field.label}</div>
-                        {#if field.type === 'select'}
-                          <select
-                            value={selectValue(field, extras)}
-                            on:change={(event) => setExtra(field.key, (event.target as HTMLSelectElement).value)}
-                            aria-label={field.label}
-                            disabled={isExtraDisabled(field)}
-                            class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                          >
-                            {#each selectOptionsFor(field, selectValue(field, extras)) as option}
-                              <option value={option.value}>{option.label ?? option.value}</option>
-                            {/each}
-                          </select>
-                        {:else if field.type === 'number'}
-                          <input
-                            type="number"
-                            value={Number(extras[field.key] ?? 0)}
-                            on:input={(event) => setExtra(field.key, Number((event.target as HTMLInputElement).value))}
-                            aria-label={field.label}
-                            disabled={isExtraDisabled(field)}
-                            placeholder={field.placeholder ?? ''}
-                            class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                          />
-                        {:else if field.type === 'readonly'}
-                          <input
-                            value={String(extras[field.key] ?? '')}
-                            disabled
-                            aria-label={field.label}
-                            class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-400"
-                          />
-                        {:else}
-                          <input
-                            value={String(extras[field.key] ?? '')}
-                            on:input={(event) => setExtra(field.key, (event.target as HTMLInputElement).value)}
-                            aria-label={field.label}
-                            disabled={isExtraDisabled(field)}
-                            placeholder={field.placeholder ?? ''}
-                            class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
-                          />
-                        {/if}
-                        {#if field.description}
-                          <div class="mt-1 text-[11px] text-slate-500">{field.description}</div>
-                        {/if}
-                      </label>
-                    {/if}
-                  {/each}
-                </div>
+                              {#each selectOptionsFor(field, selectValue(field, extras)) as option}
+                                <option value={option.value}>{option.label ?? option.value}</option>
+                              {/each}
+                            </select>
+                          {:else if field.type === 'number'}
+                            <input
+                              type="number"
+                              value={Number(extras[field.key] ?? 0)}
+                              on:input={(event) => setExtra(field.key, Number((event.target as HTMLInputElement).value))}
+                              aria-label={field.label}
+                              disabled={isExtraDisabled(field)}
+                              placeholder={field.placeholder ?? ''}
+                              class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                            />
+                          {:else if field.type === 'readonly'}
+                            <input
+                              value={String(extras[field.key] ?? '')}
+                              disabled
+                              aria-label={field.label}
+                              class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-400"
+                            />
+                          {:else}
+                            <input
+                              value={String(extras[field.key] ?? '')}
+                              on:input={(event) => setExtra(field.key, (event.target as HTMLInputElement).value)}
+                              aria-label={field.label}
+                              disabled={isExtraDisabled(field)}
+                              placeholder={field.placeholder ?? ''}
+                              class="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-sm text-slate-100 disabled:text-slate-500"
+                            />
+                          {/if}
+                          {#if field.description}
+                            <div class="mt-1 text-[11px] text-slate-500">{field.description}</div>
+                          {/if}
+                        </label>
+                      {/if}
+                    {/each}
+                  </div>
               </CollapsibleSection>
             {/if}
 
@@ -1812,84 +1812,84 @@
               description={detailsDescription}
               testId="node-config-section-details"
             >
-            <div class="space-y-3">
-            {#if selectedTemplate?.type === 'qemu' && mode === 'edit' && node}
-              <div class="rounded-xl bg-slate-950/60 p-3">
-                <div class="mb-2 flex items-center gap-2">
-                  <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Computed command</div>
-                  {#if previewRunning}
-                    <span class="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-[color:var(--fg-on-success-soft)]">live</span>
-                  {/if}
-                </div>
-                {#if previewLoading}
-                  <div class="text-[11px] text-slate-600">Loading…</div>
-                {:else if previewError}
-                  <div class="text-[11px] text-[color:var(--fg-danger-muted)]">Preview unavailable.</div>
-                {:else if previewTokens.length > 0}
-                  <pre class="flex flex-wrap gap-x-1 gap-y-0.5 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed">{#each previewTokens as tok}<span class={tok.source === 'actual' ? 'text-emerald-400' : tok.source === 'user' ? 'text-slate-200' : 'text-slate-500'}>{tok.token} </span>{/each}</pre>
-                {:else}
-                  <div class="text-[11px] text-slate-600">Save changes first, then re-open to refresh preview.</div>
-                {/if}
-              </div>
-            {/if}
-
-            {#if displayedCapabilities}
-              {@const caps = displayedCapabilities}
-              <div class="rounded-xl bg-slate-950/60 p-3" data-testid="capabilities-banner">
-                <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Capabilities</div>
-                <div class="mt-2 flex flex-wrap gap-2 text-[11px]">
-                  {#if caps.hotplug}
-                    <span class="rounded-full border border-emerald-700/50 bg-emerald-900/30 px-2 py-1 text-emerald-300">
-                      Hot-plug supported
-                    </span>
+              <div class="space-y-3">
+              {#if selectedTemplate?.type === 'qemu' && mode === 'edit' && node}
+                <div class="rounded-xl bg-slate-950/60 p-3">
+                  <div class="mb-2 flex items-center gap-2">
+                    <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Computed command</div>
+                    {#if previewRunning}
+                      <span class="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-[color:var(--fg-on-success-soft)]">live</span>
+                    {/if}
+                  </div>
+                  {#if previewLoading}
+                    <div class="text-[11px] text-slate-600">Loading…</div>
+                  {:else if previewError}
+                    <div class="text-[11px] text-[color:var(--fg-danger-muted)]">Preview unavailable.</div>
+                  {:else if previewTokens.length > 0}
+                    <pre class="flex flex-wrap gap-x-1 gap-y-0.5 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed">{#each previewTokens as tok}<span class={tok.source === 'actual' ? 'text-emerald-400' : tok.source === 'user' ? 'text-slate-200' : 'text-slate-500'}>{tok.token} </span>{/each}</pre>
                   {:else}
-                    <span class="rounded-full border border-amber-700/50 bg-amber-900/30 px-2 py-1 text-amber-300">
-                      Live link changes: boot NICs only
-                    </span>
-                  {/if}
-                  <span class="rounded-full border border-slate-700 bg-slate-900 px-2 py-1 text-slate-300">
-                    max NICs: {caps.max_nics}
-                  </span>
-                  {#if caps.machine}
-                    <span class="rounded-full border border-slate-700 bg-slate-900 px-2 py-1 text-slate-300">
-                      machine: {caps.machine}
-                    </span>
+                    <div class="text-[11px] text-slate-600">Save changes first, then re-open to refresh preview.</div>
                   {/if}
                 </div>
-              </div>
-            {/if}
-
-            {#if selectedTemplate}
-              {@const cfg = (mode === 'edit' && node?.config_capabilities) || selectedTemplate.config || { save: 'none', snapshot: 'none', checkpoint: 'none' }}
-              <div class="rounded-xl bg-slate-950/60 p-3" data-testid="config-capabilities-banner">
-                <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Startup configuration</div>
-                <div class="mt-2 flex flex-wrap gap-2 text-[11px]">
-                  {#each (['save', 'snapshot', 'checkpoint'] as const) as axis}
-                    <span
-                      class="rounded-full border px-2 py-1 {cfg[axis] === 'none'
-                        ? 'border-slate-800 bg-slate-900/60 text-slate-500'
-                        : 'border-sky-700/50 bg-sky-900/30 text-sky-300'}"
-                      data-testid="config-axis-{axis}"
-                    >
-                      {axis}: {configAxisLabel(axis, cfg[axis])}
-                    </span>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <div class="rounded-xl bg-slate-950/60 p-3">
-              <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Template summary</div>
-              <div class="mt-2 text-sm text-slate-100">{selectedTemplate?.name ?? 'No template selected'}</div>
-              {#if selectedTemplate?.description}
-                <div class="mt-2 text-xs text-slate-400">{selectedTemplate.description}</div>
               {/if}
-              <div class="mt-3 flex flex-wrap gap-2 text-[11px] text-slate-300">
-                <span class="rounded-full border border-slate-800 px-2 py-1">{selectedTemplate?.type ?? 'n/a'}</span>
-                <span class="rounded-full border border-slate-800 px-2 py-1">{image || 'no image'}</span>
+
+              {#if displayedCapabilities}
+                {@const caps = displayedCapabilities}
+                <div class="rounded-xl bg-slate-950/60 p-3" data-testid="capabilities-banner">
+                  <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Capabilities</div>
+                  <div class="mt-2 flex flex-wrap gap-2 text-[11px]">
+                    {#if caps.hotplug}
+                      <span class="rounded-full border border-emerald-700/50 bg-emerald-900/30 px-2 py-1 text-emerald-300">
+                        Hot-plug supported
+                      </span>
+                    {:else}
+                      <span class="rounded-full border border-amber-700/50 bg-amber-900/30 px-2 py-1 text-amber-300">
+                        Live link changes: boot NICs only
+                      </span>
+                    {/if}
+                    <span class="rounded-full border border-slate-700 bg-slate-900 px-2 py-1 text-slate-300">
+                      max NICs: {caps.max_nics}
+                    </span>
+                    {#if caps.machine}
+                      <span class="rounded-full border border-slate-700 bg-slate-900 px-2 py-1 text-slate-300">
+                        machine: {caps.machine}
+                      </span>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
+
+              {#if selectedTemplate}
+                {@const cfg = (mode === 'edit' && node?.config_capabilities) || selectedTemplate.config || { save: 'none', snapshot: 'none', checkpoint: 'none' }}
+                <div class="rounded-xl bg-slate-950/60 p-3" data-testid="config-capabilities-banner">
+                  <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Startup configuration</div>
+                  <div class="mt-2 flex flex-wrap gap-2 text-[11px]">
+                    {#each (['save', 'snapshot', 'checkpoint'] as const) as axis}
+                      <span
+                        class="rounded-full border px-2 py-1 {cfg[axis] === 'none'
+                          ? 'border-slate-800 bg-slate-900/60 text-slate-500'
+                          : 'border-sky-700/50 bg-sky-900/30 text-sky-300'}"
+                        data-testid="config-axis-{axis}"
+                      >
+                        {axis}: {configAxisLabel(axis, cfg[axis])}
+                      </span>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              <div class="rounded-xl bg-slate-950/60 p-3">
+                <div class="text-[10px] uppercase tracking-[0.05em] text-slate-500">Template summary</div>
+                <div class="mt-2 text-sm text-slate-100">{selectedTemplate?.name ?? 'No template selected'}</div>
+                {#if selectedTemplate?.description}
+                  <div class="mt-2 text-xs text-slate-400">{selectedTemplate.description}</div>
+                {/if}
+                <div class="mt-3 flex flex-wrap gap-2 text-[11px] text-slate-300">
+                  <span class="rounded-full border border-slate-800 px-2 py-1">{selectedTemplate?.type ?? 'n/a'}</span>
+                  <span class="rounded-full border border-slate-800 px-2 py-1">{image || 'no image'}</span>
+                </div>
               </div>
-            </div>
-            </div>
+              </div>
             </CollapsibleSection>
             {/if}
           </div>
