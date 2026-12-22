@@ -287,6 +287,18 @@ def test_the_config_backup_diff_route_needs_the_console_config_scope():
     assert api_tokens.is_session_only(*key) is False
 
 
+def test_the_config_backup_restore_review_route_needs_the_console_config_scope():
+    """#767 task 6: restore previews are console:config reads like capture and diff."""
+    key = (
+        "POST",
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/restore-review",
+    )
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+
+
 # ---------------------------------------------------------------------------
 # Issuance
 # ---------------------------------------------------------------------------

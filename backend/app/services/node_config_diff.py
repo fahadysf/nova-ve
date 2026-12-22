@@ -33,6 +33,8 @@ from app.services.node_config_backup import (
     ConfigBackupRecipe,
     GuestfishProcessRunner,
     GuestfishRunner,
+    VerifiedBackup,
+    VerifiedBackupFile,
     _node_boot_disk,
     _resolve_node_image,
 )
@@ -43,6 +45,7 @@ __all__ = [
     "ConfigDiffEngine",
     "ConfigFileVersion",
     "ConfigSource",
+    "build_restore_review",
     "diff_sources",
     "verified_backup_source",
 ]
@@ -338,3 +341,193 @@ class ConfigDiffEngine:
             },
             files=files,
         )
+
+
+# ---------------------------------------------------------------------------
+# Restore review (task 6): preview exactly what a restore would change
+# ---------------------------------------------------------------------------
+
+#: The one warning a crash-consistent archive always carries into a review.
+_CRASH_WARNING = (
+    "This archive is crash-consistent: it was copied from a running node "
+    "without quiescing the guest, so its files may not reflect a clean "
+    "shutdown state."
+)
+#: The effect summary every review carries: restore writes a stopped disk.
+_DOWNTIME_EFFECT = (
+    "The node must stay stopped while the restore writes its configuration; "
+    "plan for node downtime."
+)
+
+
+def _archive_side(entry: VerifiedBackupFile | None) -> dict[str, Any] | None:
+    """The archive side of a review entry: provenance plus its member name."""
+    if entry is None:
+        return None
+    return {
+        "fs": entry.fs,
+        "disk_path": entry.disk_path,
+        "bytes": entry.size,
+        "sha256": entry.sha256,
+        "member": entry.member,
+    }
+
+
+def _restore_review_digest(
+    node: dict[str, Any],
+    archive: VerifiedBackup,
+    recipe: ConfigBackupRecipe,
+    acknowledged: bool,
+    entries: list[dict[str, Any]],
+) -> str:
+    """The canonical digest of an executable restore review.
+
+    Binds the lab/node identity, the node's current template/image, the
+    archive name and raw manifest digest, the current recipe, the
+    acknowledgement, and every action with its exact current/archive
+    target/path/hash metadata — so any content, provenance, identity or
+    acknowledgement change yields a different digest. No payload or diff
+    text is ever hashed.
+    """
+    canonical = {
+        "node": {"id": node.get("id"), "name": node.get("name")},
+        "template": node.get("template"),
+        "image": node.get("image"),
+        "archive": {
+            "name": archive.name,
+            "manifest_sha256": archive.manifest_sha256,
+        },
+        "recipe": recipe.as_declared(),
+        "acknowledged": acknowledged,
+        "actions": [
+            {
+                "path": entry["path"],
+                "action": entry["action"],
+                "current": entry["current"],
+                "archive": entry["archive"],
+            }
+            for entry in entries
+        ],
+    }
+    blob = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _effect_summary(counts: dict[str, int]) -> str:
+    """A one-line, count-driven summary of what executing the review does."""
+    parts = []
+    if counts["replace"]:
+        parts.append(f'{counts["replace"]} file(s) would be replaced')
+    if counts["create"]:
+        parts.append(f'{counts["create"]} would be created')
+    if counts["unchanged"]:
+        parts.append(f'{counts["unchanged"]} already match')
+    parts.append(
+        f'{counts["disk_only"]} disk-only file(s) would be left untouched'
+    )
+    return "; ".join(parts) + "."
+
+
+def build_restore_review(
+    current: ConfigSource,
+    archive: VerifiedBackup,
+    node: dict[str, Any],
+    recipe: ConfigBackupRecipe,
+    acknowledge_mismatch: bool = False,
+) -> dict[str, Any]:
+    """Preview exactly what restoring ``archive`` onto the node's disk would do.
+
+    ``current`` is the baseline (the node's stopped disk); ``archive`` is the
+    candidate. Every declared recipe path present on either side appears
+    exactly once, in sorted order: ``replace`` (both sides, different
+    digests), ``create`` (archive only), ``unchanged`` (both sides, same
+    digest) or ``disk_only``
+    (current only — informational, never a deletion action). Entries carry
+    per-side provenance, size and digest, plus the archive member; payload
+    bytes and line diffs never appear.
+
+    The archive manifest's declared recipe must equal ``recipe`` exactly —
+    a drifted recipe refuses with ``recipe_mismatch`` (422) whatever else is
+    acknowledged. A template/image mismatch between the archive and the node
+    is reported with both identities; while it is unacknowledged the review
+    stays a non-executable preview (``acknowledgement_required`` true,
+    ``executable`` false, ``review_digest`` None), and acknowledging makes it
+    executable and binds the acknowledgement into the digest. A
+    crash-consistent archive adds an explicit warning, and every review
+    summarizes the stopped-node downtime effect and the action counts.
+    """
+    if archive.manifest.get("recipe") != recipe.as_declared():
+        raise ConfigBackupError(
+            "recipe_mismatch",
+            "The backup's declared recipe no longer matches the node's "
+            "current config_backup recipe, so restoring it is refused.",
+            status=422,
+        )
+
+    mismatches: list[dict[str, Any]] = []
+    for field in ("template", "image"):
+        archived = archive.manifest.get(field)
+        live = node.get(field)
+        if archived != live:
+            mismatches.append({"field": field, "archive": archived, "current": live})
+    acknowledged = bool(acknowledge_mismatch)
+    executable = acknowledged or not mismatches
+
+    entries: list[dict[str, Any]] = []
+    counts = {"create": 0, "replace": 0, "unchanged": 0, "disk_only": 0}
+    for path in sorted(set(current.files) | set(archive.files)):
+        disk_version = current.files.get(path)
+        archive_entry = archive.files.get(path)
+        if disk_version is None:
+            action = "create"
+        elif archive_entry is None:
+            action = "disk_only"
+        elif disk_version.sha256 != archive_entry.sha256:
+            action = "replace"
+        else:
+            action = "unchanged"
+        counts[action] += 1
+        entries.append(
+            {
+                "path": path,
+                "action": action,
+                # A restore only ever writes archive content onto the disk;
+                # nothing on the disk is ever deleted.
+                "deletes": False,
+                "current": _side_metadata(disk_version),
+                "archive": _archive_side(archive_entry),
+            }
+        )
+
+    review: dict[str, Any] = {
+        "current": {"kind": current.kind, "identity": current.identity},
+        "archive": {
+            "name": archive.name,
+            "manifest_sha256": archive.manifest_sha256,
+            "template": archive.manifest.get("template"),
+            "image": archive.manifest.get("image"),
+            "method": archive.manifest.get("method"),
+            "consistency": archive.manifest.get("consistency"),
+            "captured_at": archive.manifest.get("captured_at"),
+        },
+        "mismatches": mismatches,
+        "warnings": [_CRASH_WARNING]
+        if archive.manifest.get("consistency") == "crash-consistent"
+        else [],
+        "effects": {
+            "requires_stopped": True,
+            "downtime": _DOWNTIME_EFFECT,
+            "summary": _effect_summary(counts),
+        },
+        "counts": counts,
+        "files": entries,
+        "acknowledgement_required": bool(mismatches) and not acknowledged,
+        "acknowledged": acknowledged,
+        "executable": executable,
+        "review_digest": (
+            _restore_review_digest(node, archive, recipe, acknowledged, entries)
+            if executable
+            else None
+        ),
+    }
+    return review

@@ -3447,6 +3447,72 @@ async def diff_config_backups(
     }
 
 
+class ConfigBackupRestoreReviewRequest(BaseModel):
+    """Body of the restore-review route (#767): strict, no extra fields.
+
+    The archive name travels in the path and is validated by the strict
+    archive loader itself, so the body carries nothing but the mismatch
+    acknowledgement flag.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    acknowledge_mismatch: bool = Field(
+        default=False,
+        description="Acknowledge a template/image mismatch between the archive and the node.",
+    )
+
+
+@router.post(
+    "/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/restore-review",
+    dependencies=[LAB_ACCESS],
+    summary="Review what restoring a configuration backup would change",
+)
+async def review_config_backup_restore(
+    lab_path: str,
+    node_id: int,
+    backup_name: str,
+    body: ConfigBackupRestoreReviewRequest,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Preview exactly what restoring a verified backup would change (#767).
+
+    The current disk is the baseline and the archive the candidate; the
+    result lists every declared recipe path as a create/replace/unchanged/
+    disk-only action with per-side provenance and digests, and a
+    ``review_digest`` binding the whole review once every mismatch is
+    acknowledged. A preview only: nothing is written to the guest, no
+    archive is published and nothing is restored. Configuration payload
+    bytes never reach logs or the audit trail.
+    """
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+        result, cancelled = await run_mutation(
+            lambda: NodeRuntimeService().review_config_backup_restore(
+                data, node_id, backup_name, body.acknowledge_mismatch
+            )
+        )
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+    except ConfigBackupError as e:
+        return _json_error(e.status, {"code": e.status, "status": "fail", "message": e.message})
+    except NodeRuntimeError as e:
+        return _json_error(400, {"code": 400, "status": "fail", "message": str(e)})
+    except PermissionError as e:
+        return _json_error(403, {"code": 403, "status": "fail", "message": str(e)})
+    if cancelled:
+        raise asyncio.CancelledError
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Node configuration restore review.",
+        "data": result,
+    }
+
+
 @router.get("/{lab_path:path}/nodes/{node_id}/wipe", dependencies=[LAB_ACCESS],
           summary="Wipe a node",
           description="State-changing GET, kept for API compatibility. Stops the node and deletes its runtime files.",

@@ -20,10 +20,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.routers import labs
+from app.services import node_config_backup as engine_module
 from app.services import node_config_diff as diff_module
 from app.services.cluster.protocol import ClusterError
 from app.services.node_config_backup import (
     ConfigBackupError,
+    ConfigBackupFileSpec,
+    ConfigBackupRecipe,
     VerifiedBackup,
     VerifiedBackupFile,
 )
@@ -34,13 +37,17 @@ from app.services.node_config_diff import (
     ConfigDiffEngine,
     ConfigFileVersion,
     ConfigSource,
+    build_restore_review,
     diff_sources,
     verified_backup_source,
 )
+from app.services.template_service import TemplateService, invalidate_template_cache
 from tests.test_node_config_backup import (  # noqa: F401
     RECIPE,
     FakeGuestfish,
+    FakeQmpSession,
     _capture,
+    _write_template,
     backup_env,
 )
 
@@ -736,3 +743,798 @@ def test_remote_diff_reports_the_agents_refusal_as_a_runtime_error(backup_env, m
         backup_env.service.diff_config_backups(
             backup_env.lab_data, 7, "20260101T000000Z-stopped.tar"
         )
+
+
+# ---------------------------------------------------------------------------
+# Restore review (#767, task 6): preview exactly what a restore would change
+# ---------------------------------------------------------------------------
+
+DISK_SHARED = b'{"interfaces": {"eth0": {}}}\n'
+DISK_EXTRA = b"extra archive config\n"
+DISK_ONLY = b"never captured\n"
+
+RESTORE_RECIPE = ConfigBackupRecipe(
+    notes="Restore review",
+    files=(
+        ConfigBackupFileSpec(path="/config/config.boot"),
+        ConfigBackupFileSpec(path="/config/config.json", optional=True),
+        ConfigBackupFileSpec(path="/config/extra.cfg", optional=True),
+        ConfigBackupFileSpec(path="/config/disk-only.cfg", optional=True),
+    ),
+)
+
+RESTORE_NODE = {
+    "id": 7,
+    "name": "vyos-7",
+    "type": "qemu",
+    "template": "vyos",
+    "image": "vyos-sandbox",
+}
+
+RESTORE_TEMPLATE = """\
+type: qemu
+name: Restore
+description: test template for restore review
+icon_type: router
+cpu: 1
+ram: 512
+ethernet: 2
+console_type: telnet
+config_backup:
+  notes: "Restore review"
+  files:
+    - path: /config/config.boot
+    - path: /config/config.json
+      optional: true
+"""
+
+DRIFTED_TEMPLATE = """\
+type: qemu
+name: Restore
+description: test template whose recipe drifted
+icon_type: router
+cpu: 1
+ram: 512
+ethernet: 2
+console_type: telnet
+config_backup:
+  notes: "Restore review (drifted)"
+  files:
+    - path: /config/config.boot
+    - path: /config/config.json
+      optional: true
+    - path: /config/drifted.cfg
+      optional: true
+"""
+
+
+def _restore_backup(
+    files: dict[str, VerifiedBackupFile],
+    *,
+    recipe: ConfigBackupRecipe = RESTORE_RECIPE,
+    node: dict | None = None,
+    name: str = "20260101T000000Z-stopped.tar",
+    consistency: str = "stopped-clean",
+    method: str = "guestfish-ro",
+) -> VerifiedBackup:
+    node = dict(node or RESTORE_NODE)
+    manifest = {
+        "version": 1,
+        "lab": "lab-uuid",
+        "node_id": node["id"],
+        "node_name": node["name"],
+        "template": node["template"],
+        "image": node["image"],
+        "method": method,
+        "consistency": consistency,
+        "source_disk": "virtioa.qcow2",
+        "captured_at": "2026-01-01T00:00:00Z",
+        "recipe": recipe.as_declared(),
+        "files": [
+            {
+                "path": entry.path,
+                "member": entry.member,
+                "bytes": entry.size,
+                "sha256": entry.sha256,
+                "fs": entry.fs,
+                "disk_path": entry.disk_path,
+            }
+            for entry in files.values()
+        ],
+        "notes": [],
+    }
+    raw = json.dumps(manifest, sort_keys=True).encode("utf-8")
+    return VerifiedBackup(
+        name=name,
+        manifest=manifest,
+        manifest_sha256=hashlib.sha256(raw).hexdigest(),
+        files=files,
+    )
+
+
+def _restore_files() -> dict[str, VerifiedBackupFile]:
+    return {
+        "/config/config.boot": _verified_file("/config/config.boot", DISK_NEW),
+        "/config/config.json": _verified_file("/config/config.json", DISK_SHARED),
+        "/config/extra.cfg": _verified_file("/config/extra.cfg", DISK_EXTRA),
+    }
+
+
+def _current_files() -> dict[str, bytes]:
+    return {
+        "/config/config.boot": DISK_OLD,
+        "/config/config.json": DISK_SHARED,
+        "/config/disk-only.cfg": DISK_ONLY,
+    }
+
+
+def _current_source(files: dict[str, bytes] | None = None) -> ConfigSource:
+    return ConfigSource(
+        kind="disk",
+        identity={
+            "source_disk": "virtioa.qcow2",
+            "template": "vyos",
+            "image": "vyos-sandbox",
+            "consistency": "stopped-clean",
+        },
+        files={
+            path: ConfigFileVersion(path=path, fs="/dev/sda3", disk_path=path, payload=payload)
+            for path, payload in (files if files is not None else _current_files()).items()
+        },
+    )
+
+
+def _assert_no_payloads_or_diffs(review: dict):
+    """The review never carries payload bytes, line diffs or text flags."""
+    def walk(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                assert key not in {"payload", "diff", "text", "truncated"}
+                assert not isinstance(child, (bytes, bytearray))
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(review)
+    blob = json.dumps(review)
+    for payload in (DISK_OLD, DISK_NEW, DISK_SHARED, DISK_EXTRA, DISK_ONLY):
+        assert payload.decode("utf-8") not in blob
+
+
+def test_restore_review_covers_all_actions_and_never_deletes():
+    review = build_restore_review(
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+    )
+
+    by_path = {entry["path"]: entry for entry in review["files"]}
+    assert list(by_path) == sorted(by_path)
+    assert by_path["/config/config.boot"]["action"] == "replace"
+    assert by_path["/config/config.json"]["action"] == "unchanged"
+    assert by_path["/config/extra.cfg"]["action"] == "create"
+    assert by_path["/config/disk-only.cfg"]["action"] == "disk_only"
+    assert review["counts"] == {"create": 1, "replace": 1, "unchanged": 1, "disk_only": 1}
+    for entry in review["files"]:
+        assert entry["deletes"] is False
+    assert {entry["action"] for entry in review["files"]}.isdisjoint({"delete", "remove"})
+
+
+def test_restore_review_entries_carry_provenance_without_payloads():
+    review = build_restore_review(
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+    )
+    by_path = {entry["path"]: entry for entry in review["files"]}
+
+    replaced = by_path["/config/config.boot"]
+    assert replaced["current"] == {
+        "fs": "/dev/sda3",
+        "disk_path": "/config/config.boot",
+        "bytes": len(DISK_OLD),
+        "sha256": hashlib.sha256(DISK_OLD).hexdigest(),
+    }
+    assert replaced["archive"]["sha256"] == hashlib.sha256(DISK_NEW).hexdigest()
+    assert replaced["archive"]["member"].startswith("files/")
+    assert "member" not in replaced["current"]
+    created = by_path["/config/extra.cfg"]
+    assert created["current"] is None
+    assert created["archive"]["bytes"] == len(DISK_EXTRA)
+    disk_only = by_path["/config/disk-only.cfg"]
+    assert disk_only["archive"] is None
+    assert disk_only["current"]["sha256"] == hashlib.sha256(DISK_ONLY).hexdigest()
+
+    _assert_no_payloads_or_diffs(review)
+
+
+def test_restore_review_refuses_a_recipe_drift_even_when_acknowledged():
+    backup = _restore_backup(_restore_files())
+    drifted = ConfigBackupRecipe(notes="drifted", files=RESTORE_RECIPE.files)
+
+    for acknowledge in (False, True):
+        with pytest.raises(ConfigBackupError) as refused:
+            build_restore_review(
+                _current_source(), backup, RESTORE_NODE, drifted,
+                acknowledge_mismatch=acknowledge,
+            )
+        assert refused.value.reason == "recipe_mismatch"
+        assert refused.value.status == 422
+
+
+def _mismatched_backup() -> VerifiedBackup:
+    archived = dict(RESTORE_NODE)
+    archived["template"] = "old-vyos"
+    archived["image"] = "vyos-old"
+    return _restore_backup(_restore_files(), node=archived)
+
+
+def test_restore_review_reports_identity_mismatch_and_requires_acknowledgement():
+    review = build_restore_review(
+        _current_source(), _mismatched_backup(), RESTORE_NODE, RESTORE_RECIPE
+    )
+
+    assert review["mismatches"] == [
+        {"field": "template", "archive": "old-vyos", "current": "vyos"},
+        {"field": "image", "archive": "vyos-old", "current": "vyos-sandbox"},
+    ]
+    assert review["acknowledgement_required"] is True
+    assert review["executable"] is False
+    assert review["review_digest"] is None
+
+
+def test_restore_review_binds_acknowledgement_into_the_digest():
+    acknowledged = build_restore_review(
+        _current_source(), _mismatched_backup(), RESTORE_NODE, RESTORE_RECIPE,
+        acknowledge_mismatch=True,
+    )
+    assert acknowledged["acknowledgement_required"] is False
+    assert acknowledged["executable"] is True
+    assert isinstance(acknowledged["review_digest"], str)
+    assert len(acknowledged["review_digest"]) == 64
+
+    clean = build_restore_review(
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+    )
+    assert clean["mismatches"] == []
+    assert clean["acknowledgement_required"] is False
+    assert clean["executable"] is True
+    assert acknowledged["review_digest"] != clean["review_digest"]
+
+
+def test_restore_review_warns_about_crash_consistent_archives():
+    crashy = _restore_backup(
+        _restore_files(), consistency="crash-consistent", method="qmp-blockdev-backup"
+    )
+    review = build_restore_review(_current_source(), crashy, RESTORE_NODE, RESTORE_RECIPE)
+    assert any("crash-consistent" in warning for warning in review["warnings"])
+
+    clean = build_restore_review(
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+    )
+    assert clean["warnings"] == []
+
+
+def test_restore_review_summarizes_effects_and_counts():
+    review = build_restore_review(
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+    )
+
+    assert review["effects"]["requires_stopped"] is True
+    assert "stopped" in review["effects"]["downtime"]
+    summary = review["effects"]["summary"]
+    assert "replace" in summary and "create" in summary and "disk-only" in summary
+    assert review["counts"] == {"create": 1, "replace": 1, "unchanged": 1, "disk_only": 1}
+
+
+def test_restore_review_digest_is_stable_and_sensitive():
+    current = _current_source()
+    backup = _restore_backup(_restore_files())
+    first = build_restore_review(current, backup, RESTORE_NODE, RESTORE_RECIPE)
+    second = build_restore_review(current, backup, RESTORE_NODE, RESTORE_RECIPE)
+    assert first["review_digest"] == second["review_digest"]
+
+    # An archive content change moves the digest.
+    changed = dict(backup.files)
+    changed["/config/config.json"] = _verified_file("/config/config.json", b"other\n")
+    content = build_restore_review(current, _restore_backup(changed), RESTORE_NODE, RESTORE_RECIPE)
+    assert content["review_digest"] != first["review_digest"]
+
+    # So does an archive provenance change with the content held still.
+    moved = dict(backup.files)
+    moved["/config/config.json"] = _verified_file(
+        "/config/config.json", DISK_SHARED, fs="/dev/sda4"
+    )
+    provenance = build_restore_review(current, _restore_backup(moved), RESTORE_NODE, RESTORE_RECIPE)
+    assert provenance["review_digest"] != first["review_digest"]
+
+    # So does a current-disk content or provenance change.
+    disk_changed = _current_source({"/config/config.boot": DISK_NEW})
+    assert build_restore_review(disk_changed, backup, RESTORE_NODE, RESTORE_RECIPE)["review_digest"] != first["review_digest"]
+    disk_moved = _current_source()
+    disk_moved.files["/config/config.boot"] = ConfigFileVersion(
+        path="/config/config.boot", fs="/dev/sda3",
+        disk_path="/boot/9/rw/config/config.boot", payload=DISK_OLD,
+    )
+    assert build_restore_review(disk_moved, backup, RESTORE_NODE, RESTORE_RECIPE)["review_digest"] != first["review_digest"]
+
+    # So do the node identity, the archive identity and the recipe.
+    renamed = dict(RESTORE_NODE, name="vyos-renamed")
+    assert build_restore_review(current, backup, renamed, RESTORE_RECIPE)["review_digest"] != first["review_digest"]
+    renamed_archive = _restore_backup(_restore_files(), name="20260102T000000Z-stopped.tar")
+    assert build_restore_review(current, renamed_archive, RESTORE_NODE, RESTORE_RECIPE)["review_digest"] != first["review_digest"]
+    other_recipe = ConfigBackupRecipe(notes="redeclared", files=RESTORE_RECIPE.files)
+    redeclared = _restore_backup(_restore_files(), recipe=other_recipe)
+    assert build_restore_review(current, redeclared, RESTORE_NODE, other_recipe)["review_digest"] != first["review_digest"]
+
+    _assert_no_payloads_or_diffs(first)
+
+
+# ---------------------------------------------------------------------------
+# Runtime orchestration (#767, task 6): strict read, single disk, stopped node
+# ---------------------------------------------------------------------------
+
+
+def _prepare_restore_node(env) -> ConfigBackupRecipe:
+    """A node whose template recipe matches what the tests capture."""
+    _write_template(env.settings.TEMPLATES_DIR, "restore", RESTORE_TEMPLATE)
+    invalidate_template_cache()
+    node = env.lab_data["nodes"]["7"]
+    node["template"] = "restore"
+    return TemplateService().config_backup_recipe("qemu", "restore")
+
+
+def _managed_extras(*slots: int) -> dict:
+    return {
+        "disks": {
+            "version": 1,
+            "mode": "multi" if len(slots) > 1 else "single",
+            "attached": [
+                {
+                    "id": f"{index + 1:032d}",
+                    "bus": "virtio",
+                    "slot": slot,
+                    "boot": index == 0,
+                }
+                for index, slot in enumerate(slots)
+            ],
+        }
+    }
+
+
+def _review_capture(env, recipe, payload=DISK_OLD, running=False, transport_factory=None):
+    return _capture(
+        env, FakeGuestfish({"/config/config.boot": payload}), recipe=recipe,
+        running=running, transport_factory=transport_factory,
+    )
+
+
+def test_review_config_backup_restore_previews_without_writing(backup_env, monkeypatch):
+    recipe = _prepare_restore_node(backup_env)
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _review_capture(backup_env, recipe)
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_NEW})
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(guestfish_runner=reader),
+    )
+
+    review = backup_env.service.review_config_backup_restore(
+        backup_env.lab_data, 7, archive["name"]
+    )
+
+    assert review["executable"] is True
+    assert review["acknowledgement_required"] is False
+    assert len(review["review_digest"]) == 64
+    entry = review["files"][0]
+    assert entry["path"] == "/config/config.boot"
+    assert entry["action"] == "replace"
+    # The preview read the stopped disk read-only and published nothing.
+    assert reader.calls[0][0] == backup_env.work_dir / "virtioa.qcow2"
+    assert reader.calls[0][1] == "qcow2"
+    assert not reader.calls[0][3].exists()
+    backups_dir = backup_env.work_dir / "config-backups"
+    assert [path.name for path in backups_dir.iterdir()] == [archive["name"]]
+    _assert_no_payloads_or_diffs(review)
+
+
+def test_review_config_backup_restore_accepts_a_managed_single_disk(backup_env, monkeypatch):
+    recipe = _prepare_restore_node(backup_env)
+    backup_env.lab_data["nodes"]["7"]["extras"] = _managed_extras(0)
+    overlay = backup_env.work_dir / "virtioa.qcow2"
+    overlay.write_bytes(b"overlay")
+    archive = _review_capture(backup_env, recipe)
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_NEW})
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(guestfish_runner=reader),
+    )
+
+    review = backup_env.service.review_config_backup_restore(
+        backup_env.lab_data, 7, archive["name"]
+    )
+
+    assert review["executable"] is True
+    assert reader.calls[0][0] == overlay
+
+
+def test_review_config_backup_restore_reads_the_base_image_without_an_overlay(backup_env, monkeypatch):
+    recipe = _prepare_restore_node(backup_env)
+    image = backup_env.images_dir / "qemu" / "vyos-sandbox" / "hda.qcow2"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"base image")
+    archive = _review_capture(backup_env, recipe)
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_NEW})
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(guestfish_runner=reader),
+    )
+
+    review = backup_env.service.review_config_backup_restore(
+        backup_env.lab_data, 7, archive["name"]
+    )
+
+    assert review["executable"] is True
+    assert reader.calls[0][0] == image
+
+
+def test_review_config_backup_restore_refuses_a_managed_node_with_no_attached_disk(backup_env):
+    recipe = _prepare_restore_node(backup_env)
+    backup_env.lab_data["nodes"]["7"]["extras"] = _managed_extras()
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _review_capture(backup_env, recipe)
+
+    with pytest.raises(ConfigBackupError) as refused:
+        backup_env.service.review_config_backup_restore(
+            backup_env.lab_data, 7, archive["name"]
+        )
+
+    assert refused.value.reason == "multi_disk_unsupported"
+    assert refused.value.status == 422
+
+
+def test_review_config_backup_restore_refuses_a_managed_multi_disk_node(backup_env):
+    recipe = _prepare_restore_node(backup_env)
+    backup_env.lab_data["nodes"]["7"]["extras"] = _managed_extras(0, 1)
+    overlay = backup_env.work_dir / "virtioa.qcow2"
+    overlay.write_bytes(b"overlay")
+    (backup_env.work_dir / "virtiob.qcow2").write_bytes(b"second")
+    archive = _review_capture(backup_env, recipe)
+
+    with pytest.raises(ConfigBackupError) as refused:
+        backup_env.service.review_config_backup_restore(
+            backup_env.lab_data, 7, archive["name"]
+        )
+
+    assert refused.value.reason == "multi_disk_unsupported"
+    assert refused.value.status == 422
+
+
+def test_review_config_backup_restore_refuses_a_legacy_multi_disk_image(backup_env):
+    recipe = _prepare_restore_node(backup_env)
+    image_dir = backup_env.images_dir / "qemu" / "vyos-sandbox"
+    image_dir.mkdir(parents=True)
+    (image_dir / "virtioa.qcow2").write_bytes(b"first")
+    (image_dir / "virtiob.qcow2").write_bytes(b"second")
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _review_capture(backup_env, recipe)
+
+    with pytest.raises(ConfigBackupError) as refused:
+        backup_env.service.review_config_backup_restore(
+            backup_env.lab_data, 7, archive["name"]
+        )
+
+    assert refused.value.reason == "multi_disk_unsupported"
+    assert refused.value.status == 422
+
+
+def test_review_config_backup_restore_refuses_a_recipe_drift(backup_env, monkeypatch):
+    recipe = _prepare_restore_node(backup_env)
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _review_capture(backup_env, recipe)
+    _write_template(backup_env.settings.TEMPLATES_DIR, "restore", DRIFTED_TEMPLATE)
+    invalidate_template_cache()
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(guestfish_runner=FakeGuestfish({"/config/config.boot": DISK_OLD})),
+    )
+
+    with pytest.raises(ConfigBackupError) as refused:
+        backup_env.service.review_config_backup_restore(
+            backup_env.lab_data, 7, archive["name"]
+        )
+
+    assert refused.value.reason == "recipe_mismatch"
+    assert refused.value.status == 422
+
+
+def test_review_config_backup_restore_requires_acknowledgement_for_an_identity_mismatch(
+    backup_env, monkeypatch,
+):
+    recipe = _prepare_restore_node(backup_env)
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _review_capture(backup_env, recipe)
+    backup_env.lab_data["nodes"]["7"]["image"] = "vyos-replaced"
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_OLD})
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(guestfish_runner=reader),
+    )
+
+    preview = backup_env.service.review_config_backup_restore(
+        backup_env.lab_data, 7, archive["name"]
+    )
+    assert preview["acknowledgement_required"] is True
+    assert preview["executable"] is False
+    assert preview["review_digest"] is None
+
+    acknowledged = backup_env.service.review_config_backup_restore(
+        backup_env.lab_data, 7, archive["name"], acknowledge_mismatch=True
+    )
+    assert acknowledged["executable"] is True
+    assert len(acknowledged["review_digest"]) == 64
+
+
+def test_review_config_backup_restore_refuses_a_running_node_before_reading_the_disk(
+    backup_env, monkeypatch,
+):
+    recipe = _prepare_restore_node(backup_env)
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _review_capture(backup_env, recipe)
+    process = psutil.Process()
+    backup_env.service._registry[backup_env.service._key("lab-cfg", 7)] = {
+        "lab_id": "lab-cfg",
+        "node_id": 7,
+        "kind": "qemu",
+        "name": "vyos-7",
+        "console": "telnet",
+        "console_port": 12345,
+        "pid": process.pid,
+        "pid_create_time": process.create_time(),
+        "work_dir": str(backup_env.work_dir),
+        "qmp_socket": str(backup_env.work_dir / "qmp.sock"),
+        "command": [],
+        "started_at": 1.0,
+    }
+    built = []
+
+    def forbidden():
+        built.append(True)
+        raise AssertionError("ConfigDiffEngine must not be built for a running node")
+
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine", forbidden
+    )
+
+    with pytest.raises(ConfigBackupError) as refused:
+        backup_env.service.review_config_backup_restore(
+            backup_env.lab_data, 7, archive["name"]
+        )
+
+    assert refused.value.reason == "node_running"
+    assert refused.value.status == 409
+    assert built == []
+
+
+def test_review_config_backup_restore_reports_a_missing_archive(backup_env):
+    recipe = _prepare_restore_node(backup_env)
+    (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+
+    with pytest.raises(ConfigBackupError) as refused:
+        backup_env.service.review_config_backup_restore(
+            backup_env.lab_data, 7, "20260101T000000Z-stopped.tar"
+        )
+
+    assert refused.value.reason == "backup_not_found"
+    assert refused.value.status == 404
+
+
+def test_review_config_backup_restore_is_local_only_until_task_11(backup_env, monkeypatch):
+    recipe = _prepare_restore_node(backup_env)
+    entry = {"lab_id": "lab-cfg", "node_id": 7, "revision": 4}
+    monkeypatch.setattr(NodeRuntimeService, "_routed", lambda self, lab_data, node_id: entry)
+
+    with pytest.raises(NodeRuntimeError, match="another compute host"):
+        backup_env.service.review_config_backup_restore(
+            backup_env.lab_data, 7, "20260101T000000Z-stopped.tar"
+        )
+
+
+# ---------------------------------------------------------------------------
+# The restore-review route (#767, task 6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def restore_api(backup_env, monkeypatch):
+    """The labs router on a test app, with the backup lab written to disk."""
+    (backup_env.settings.LABS_DIR / "cfg.json").write_text(json.dumps(backup_env.lab_data))
+    app = FastAPI()
+    app.include_router(labs.router)
+    app.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
+    app.dependency_overrides[labs.get_db] = lambda: None
+    app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
+        username="alice", role="admin", folder=""
+    )
+    monkeypatch.setattr(labs.audit_service, "record", AsyncMock())
+    client = TestClient(app)
+    yield SimpleNamespace(
+        client=client,
+        env=backup_env,
+        url="/api/labs/cfg.json/nodes/7/config-backups",
+    )
+    app.dependency_overrides.clear()
+
+
+def _rewrite_lab(env):
+    (env.settings.LABS_DIR / "cfg.json").write_text(json.dumps(env.lab_data))
+
+
+def test_route_restore_review_previews_without_audit(restore_api, monkeypatch):
+    env = restore_api.env
+    recipe = _prepare_restore_node(env)
+    _rewrite_lab(env)
+    (env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _review_capture(env, recipe)
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_NEW})
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(guestfish_runner=reader),
+    )
+
+    response = restore_api.client.post(
+        f"{restore_api.url}/{archive['name']}/restore-review", json={}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["code"], body["status"]) == (200, "success")
+    data = body["data"]
+    assert data["executable"] is True
+    assert data["acknowledgement_required"] is False
+    assert len(data["review_digest"]) == 64
+    entry = data["files"][0]
+    assert entry["path"] == "/config/config.boot"
+    assert entry["action"] == "replace"
+    # A preview of secret-bearing config content records no audit event.
+    assert labs.audit_service.record.call_count == 0
+    _assert_no_payloads_or_diffs(data)
+
+
+def test_route_restore_review_reports_mismatch_and_honours_acknowledgement(
+    restore_api, monkeypatch,
+):
+    env = restore_api.env
+    recipe = _prepare_restore_node(env)
+    (env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _review_capture(env, recipe)
+    env.lab_data["nodes"]["7"]["image"] = "vyos-replaced"
+    _rewrite_lab(env)
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(
+            guestfish_runner=ProvenanceGuestfish({"/config/config.boot": DISK_OLD})
+        ),
+    )
+
+    response = restore_api.client.post(
+        f"{restore_api.url}/{archive['name']}/restore-review", json={}
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["mismatches"] == [
+        {"field": "image", "archive": "vyos-sandbox", "current": "vyos-replaced"}
+    ]
+    assert data["acknowledgement_required"] is True
+    assert data["executable"] is False
+    assert data["review_digest"] is None
+    # The preview still succeeded: the mismatch gates execution, not review.
+    assert len(data["files"]) == 1
+
+    response = restore_api.client.post(
+        f"{restore_api.url}/{archive['name']}/restore-review",
+        json={"acknowledge_mismatch": True},
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["executable"] is True
+    assert len(data["review_digest"]) == 64
+
+
+def test_route_restore_review_warns_for_a_crash_consistent_archive(restore_api, monkeypatch):
+    env = restore_api.env
+    recipe = _prepare_restore_node(env)
+    _rewrite_lab(env)
+    (env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    monkeypatch.setattr(engine_module, "_sleep", lambda seconds: None)
+    overlay = env.work_dir / "virtioa.qcow2"
+    transport = FakeQmpSession(overlay, statuses=("running", "concluded"))
+    archive = _review_capture(env, recipe, running=True, transport_factory=lambda _p: transport)
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(
+            guestfish_runner=ProvenanceGuestfish({"/config/config.boot": DISK_OLD})
+        ),
+    )
+
+    response = restore_api.client.post(
+        f"{restore_api.url}/{archive['name']}/restore-review", json={}
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["archive"]["consistency"] == "crash-consistent"
+    assert any("crash-consistent" in warning for warning in data["warnings"])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"acknowledge_mismatch": "maybe"},
+        {"acknowledge_mismatch": None},
+        {"unexpected": True},
+    ],
+)
+def test_route_restore_review_refuses_a_malformed_body(restore_api, body):
+    response = restore_api.client.post(
+        f"{restore_api.url}/20260101T000000Z-stopped.tar/restore-review", json=body
+    )
+
+    assert response.status_code == 422
+
+
+def test_route_restore_review_validates_the_archive_name(restore_api):
+    response = restore_api.client.post(
+        f"{restore_api.url}/not-a-backup.tar/restore-review", json={}
+    )
+
+    assert response.status_code == 400
+    body = response.json()
+    assert body["code"] == 400
+    assert body["status"] == "fail"
+
+
+def test_route_restore_review_reports_a_missing_archive(restore_api):
+    env = restore_api.env
+    recipe = _prepare_restore_node(env)
+    (env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+
+    response = restore_api.client.post(
+        f"{restore_api.url}/20260101T000000Z-stopped.tar/restore-review", json={}
+    )
+
+    assert response.status_code == 404
+    body = response.json()
+    assert body["code"] == 404
+    assert body["status"] == "fail"
+    assert "20260101T000000Z-stopped.tar" in body["message"]
+
+
+def test_route_restore_review_refuses_a_running_node(restore_api):
+    env = restore_api.env
+    recipe = _prepare_restore_node(env)
+    _rewrite_lab(env)
+    (env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _review_capture(env, recipe)
+    process = psutil.Process()
+    env.service._registry[env.service._key("lab-cfg", 7)] = {
+        "lab_id": "lab-cfg",
+        "node_id": 7,
+        "kind": "qemu",
+        "name": "vyos-7",
+        "console": "telnet",
+        "console_port": 12345,
+        "pid": process.pid,
+        "pid_create_time": process.create_time(),
+        "work_dir": str(env.work_dir),
+        "qmp_socket": str(env.work_dir / "qmp.sock"),
+        "command": [],
+        "started_at": 1.0,
+    }
+
+    response = restore_api.client.post(
+        f"{restore_api.url}/{archive['name']}/restore-review", json={}
+    )
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == 409
+    assert body["status"] == "fail"
+    assert "Stop the node" in body["message"]

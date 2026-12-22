@@ -68,6 +68,7 @@ __all__ = [
     "list_config_backup_archives",
     "open_config_backup_archive",
     "read_config_backup_archive",
+    "resolve_single_effective_disk",
 ]
 
 #: Fallback overlay name for legacy single-disk nodes; a node's real boot disk
@@ -147,6 +148,53 @@ def _node_boot_disk(node: dict[str, Any], work_dir: Path) -> Path | None:
     from app.services.node_runtime_service import qemu_boot_disk_overlay  # local: avoid cycles
 
     return qemu_boot_disk_overlay(node, work_dir, get_settings().IMAGES_DIR)
+
+
+def resolve_single_effective_disk(node: dict[str, Any], work_dir: Path) -> Path:
+    """The one attached disk a restore may target (#767, task 6).
+
+    A managed ``extras.disks`` layout must have exactly one attached disk; a
+    legacy node's image media must plan exactly one. Zero or multiple
+    attached disks refuse with ``multi_disk_unsupported`` (422): a restore
+    writes one boot disk and never guesses which. With exactly one, the
+    effective disk mirrors capture and diff: the boot overlay/presentation
+    file when it exists, else the resolved base image, else ``no_disk``.
+    The read-only diff of a stopped multi-disk node stays supported; only
+    restore is restricted to a single disk. Factored here so the restore
+    execution path can reuse the exact same resolution.
+    """
+    from app.services.node_runtime_service import (  # local: avoid cycles
+        discover_qemu_media,
+        disk_layout_from_extras,
+        plan_disks_from_layout,
+        plan_qemu_disks,
+    )
+
+    images_dir = get_settings().IMAGES_DIR
+    layout = disk_layout_from_extras(node)
+    if layout is not None:
+        attached = len(plan_disks_from_layout(layout, work_dir, images_dir))
+    else:
+        image_name = str(node.get("image", "")).strip()
+        disks, _ = discover_qemu_media(images_dir, image_name)
+        attached = len(plan_qemu_disks(node, disks))
+    if attached != 1:
+        raise ConfigBackupError(
+            "multi_disk_unsupported",
+            f"The node has {attached} attached disks; restoring a "
+            "configuration backup writes exactly one boot disk.",
+            status=422,
+        )
+
+    overlay = _node_boot_disk(node, work_dir) or work_dir / _OVERLAY_NAME
+    image = _resolve_node_image(node)
+    if overlay.is_file():
+        return overlay
+    if image is not None and image.is_file():
+        return image
+    raise ConfigBackupError(
+        "no_disk", "The node has no disk to restore its configuration onto."
+    )
 
 
 # ---------------------------------------------------------------------------

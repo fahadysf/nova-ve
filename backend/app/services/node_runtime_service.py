@@ -66,9 +66,11 @@ from app.services.node_config_backup import (
     list_config_backup_archives,
     open_config_backup_archive,
     read_config_backup_archive,
+    resolve_single_effective_disk,
 )
 from app.services.node_config_diff import (
     ConfigDiffEngine,
+    build_restore_review,
     diff_sources,
     verified_backup_source,
 )
@@ -2492,6 +2494,58 @@ class NodeRuntimeService:
                 )
             right = ConfigDiffEngine().disk_source(node, work_dir, recipe)
             return diff_sources(left, right)
+
+    def review_config_backup_restore(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        archive_name: str,
+        acknowledge_mismatch: bool = False,
+    ) -> dict[str, Any]:
+        """Preview exactly what restoring ``archive_name`` would change (#767).
+
+        The archive is read with the strict verified loader and the node's
+        current disk with a read-only guestfish session — both under the
+        node's lifecycle lock, with a running node refused before anything
+        touches its disk. QEMU-type and recipe resolution mirror capture,
+        and the node must resolve to exactly one attached effective disk
+        (``multi_disk_unsupported`` otherwise): a restore writes one boot
+        disk and never guesses which.
+
+        The result is a preview: nothing is written to the guest, no archive
+        is published and nothing is restored. Local only — routing a node's
+        review to its compute agent is a later task.
+        """
+        lab_id = self._lab_id(lab_data)
+        if self._routed(lab_data, node_id) is not None:
+            raise NodeRuntimeError(
+                "Configuration restore review is not yet available for nodes "
+                "owned by another compute host."
+            )
+        node = self._config_backup_node(lab_data, node_id)
+        work_dir = self._work_dir(lab_id, node_id)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            if self.is_node_running(lab_id, node_id):
+                raise ConfigBackupError(
+                    "node_running",
+                    "Stop the node before reviewing a configuration restore.",
+                    status=409,
+                )
+            recipe = self._config_backup_recipe(node)
+            if recipe is None:
+                raise ConfigBackupError(
+                    "config_backup_unsupported",
+                    f"Template {node.get('template') or '<none>'} declares no "
+                    "config_backup recipe, so the node's persisted configuration "
+                    "cannot be restored.",
+                    status=422,
+                )
+            archive = read_config_backup_archive(work_dir, archive_name)
+            resolve_single_effective_disk(node, work_dir)
+            current = ConfigDiffEngine().disk_source(node, work_dir, recipe)
+            return build_restore_review(
+                current, archive, node, recipe, acknowledge_mismatch
+            )
 
     def _ensure_iol_capture_stopped(
         self, pid: int | None, expected_create_time: float | None
