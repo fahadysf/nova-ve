@@ -230,17 +230,36 @@ def _persist_journal(work_dir: Path, payload: dict[str, Any]) -> None:
     _fsync_directory(work_dir)
 
 
-def _confined_restore_path(root: Path, candidate: Path, *, label: str) -> Path:
-    """Resolve *candidate* against *root* (the resolved work directory).
+def _confined_restore_path(work_dir: Path, candidate: Path, *, label: str) -> Path:
+    """Resolve *candidate* against the node's work directory.
 
-    Symlinks — at the name itself or anywhere along it — and any name that
-    resolves outside *root* are refused: a restore must never write through a
-    link or outside the node's own work directory.
+    The lexical position of *candidate* is established against the caller's
+    (possibly unresolved) *work_dir*; the confined path is then anchored on
+    the resolved root, so symlinks in ancestors ABOVE the work directory are
+    honored. A symlink at or below the work directory — the name itself or
+    any segment along it — and any ``..``/absolute escape are refused: a
+    restore must never write through a link or outside the work directory.
     """
     if candidate.is_symlink():
         raise DiskOpError(409, f"Refusing to restore: the {label} is a symlink.", reason="restore_path_refused")
-    resolved = candidate.resolve()
-    if resolved != candidate or not resolved.is_relative_to(root):
+    try:
+        relative = candidate.relative_to(work_dir)
+    except ValueError:
+        raise DiskOpError(
+            409,
+            f"Refusing to restore: the {label} escapes the node's work directory.",
+            reason="restore_path_refused",
+        ) from None
+    if ".." in relative.parts:
+        raise DiskOpError(
+            409,
+            f"Refusing to restore: the {label} escapes the node's work directory.",
+            reason="restore_path_refused",
+        )
+    root = work_dir.resolve()
+    path = root / relative
+    resolved = path.resolve()
+    if resolved != path or not resolved.is_relative_to(root):
         raise DiskOpError(
             409,
             f"Refusing to restore: the {label} escapes the node's work directory.",
@@ -305,8 +324,8 @@ def publish_config_restore(work_dir: Path, target: Path, staged: Path) -> dict[s
             reason="restore_path_refused",
         )
     root = work_dir.resolve()
-    target = _confined_restore_path(root, Path(target), label="restore target")
-    staged = _confined_restore_path(root, Path(staged), label="staged disk")
+    target = _confined_restore_path(work_dir, Path(target), label="restore target")
+    staged = _confined_restore_path(work_dir, Path(staged), label="staged disk")
     if not staged.is_file():
         raise DiskOpError(
             422, "The staged disk does not exist or is not a regular file.", reason="restore_stage_invalid"

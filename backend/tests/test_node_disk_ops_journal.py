@@ -381,6 +381,42 @@ def test_publish_config_restore_refuses_traversal_symlinks_and_nonregular_files(
     assert not (work / DISKS_JOURNAL).exists()
 
 
+def test_publish_config_restore_allows_symlinked_ancestors_above_the_work_dir(tmp_path):
+    # TMP_DIR parents may be symlinks (macOS /var -> /private/var, a data-volume
+    # mount): only symlinks at or below the work directory are an escape.
+    real = tmp_path / "real-storage"
+    work = real / "work"
+    work.mkdir(parents=True)
+    link = tmp_path / "linked-tmp"
+    os.symlink(real, link)
+    linked_work = link / "work"
+
+    target = linked_work / "virtioa.qcow2"
+    staged = linked_work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    outcome = publish_config_restore(linked_work, target, staged)
+
+    assert outcome["outcome"] == "restored"
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED"
+
+    # A symlink at or below the work directory is still refused, for both the
+    # target and the stage, even when it only carries an ancestor segment.
+    os.symlink(tmp_path, work / "linked-subdir")
+    staged2 = linked_work / ".restore-stage-2"
+    staged2.write_bytes(b"RESTORED")
+    with pytest.raises(DiskOpError):
+        publish_config_restore(
+            linked_work, linked_work / "linked-subdir" / "escape.qcow2", staged2
+        )
+    with pytest.raises(DiskOpError):
+        publish_config_restore(
+            linked_work, linked_work / "virtioa.qcow2", linked_work / "linked-subdir" / "stage.qcow2"
+        )
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED"
+    assert staged2.read_bytes() == b"RESTORED"
+
+
 def test_publish_config_restore_crashing_before_the_first_rename_leaves_the_original(
     tmp_path, monkeypatch,
 ):
