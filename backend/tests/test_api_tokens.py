@@ -278,6 +278,15 @@ def test_permits_lab_matches_a_folder_or_a_single_lab(prefix, filename, expected
     assert principal.permits_lab(filename) is expected
 
 
+def test_the_config_backup_diff_route_needs_the_console_config_scope():
+    """#767 task 5: reviewed diffs are a console:config read like capture and download."""
+    key = ("POST", "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/diff")
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+
+
 # ---------------------------------------------------------------------------
 # Issuance
 # ---------------------------------------------------------------------------

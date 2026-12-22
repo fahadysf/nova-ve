@@ -76,6 +76,7 @@ DENIED = [
     f"{LAB}/bundle",  # lab bundle archive: no assistant tooling (#696)
     f"{NODE}/config-backups",  # config backup listing: no assistant tooling (#428)
     f"{NODE}/config-backups/20260101T000000Z-stopped.tar",  # secret-bearing config archive
+    f"{NODE}/config-backups/diff",  # config diff text: no assistant tooling (#767)
     f"{NODE}/console",  # session launchers
     f"{NODE}/telnet",
     f"{NODE}/rdp",

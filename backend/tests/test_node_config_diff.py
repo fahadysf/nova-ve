@@ -11,16 +11,23 @@ hypervisor is required.
 
 import hashlib
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import psutil
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from app.routers import labs
 from app.services import node_config_diff as diff_module
+from app.services.cluster.protocol import ClusterError
 from app.services.node_config_backup import (
     ConfigBackupError,
     VerifiedBackup,
     VerifiedBackupFile,
 )
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 from app.services.node_config_diff import (
     MAX_DIFF_INPUT_BYTES,
     MAX_DIFF_LINES,
@@ -514,3 +521,218 @@ def test_running_node_is_refused_before_any_disk_read(backup_env, monkeypatch):
     assert refused.value.reason == "node_running"
     assert refused.value.status == 409
     assert built == []
+
+
+# ---------------------------------------------------------------------------
+# The diff route (#767, task 5)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def diff_api(backup_env, monkeypatch):
+    """The labs router on a test app, with the backup lab written to disk."""
+    (backup_env.settings.LABS_DIR / "cfg.json").write_text(json.dumps(backup_env.lab_data))
+    app = FastAPI()
+    app.include_router(labs.router)
+    app.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
+    app.dependency_overrides[labs.get_db] = lambda: None
+    app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
+        username="alice", role="admin", folder=""
+    )
+    monkeypatch.setattr(labs.audit_service, "record", AsyncMock())
+    client = TestClient(app)
+    yield SimpleNamespace(
+        client=client,
+        env=backup_env,
+        url="/api/labs/cfg.json/nodes/7/config-backups/diff",
+    )
+    app.dependency_overrides.clear()
+
+
+def test_route_diffs_two_published_archives(diff_api):
+    (diff_api.env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    old = _capture(diff_api.env, FakeGuestfish({"/config/config.boot": DISK_OLD}))
+    new = _capture(diff_api.env, FakeGuestfish({"/config/config.boot": DISK_NEW}))
+
+    response = diff_api.client.post(
+        diff_api.url, json={"left_archive": old["name"], "right_archive": new["name"]}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 200
+    assert body["status"] == "success"
+    data = body["data"]
+    assert data["left"]["kind"] == "archive"
+    assert data["right"]["kind"] == "archive"
+    assert data["left"]["identity"]["archive"] == old["name"]
+    assert data["right"]["identity"]["archive"] == new["name"]
+    assert data["counts"] == {"added": 0, "removed": 0, "changed": 1, "unchanged": 0}
+    entry = data["files"][0]
+    assert entry["path"] == "/config/config.boot"
+    assert "-set interfaces ethernet eth0 address 'dhcp'" in entry["diff"]
+    assert "+set interfaces ethernet eth0 address '10.0.0.1/24'" in entry["diff"]
+    # A read of config content records no audit event.
+    assert labs.audit_service.record.call_count == 0
+
+
+def test_route_diffs_against_the_stopped_disk_when_right_is_omitted(diff_api, monkeypatch):
+    (diff_api.env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _capture(diff_api.env, FakeGuestfish({"/config/config.boot": DISK_OLD}))
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_NEW})
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(guestfish_runner=reader),
+    )
+
+    response = diff_api.client.post(diff_api.url, json={"left_archive": archive["name"]})
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["left"]["kind"] == "archive"
+    assert data["right"]["kind"] == "disk"
+    assert data["right"]["identity"]["source_disk"] == "virtioa.qcow2"
+    entry = data["files"][0]
+    assert entry["status"] == "changed"
+    assert entry["left"]["sha256"] == hashlib.sha256(DISK_OLD).hexdigest()
+    assert entry["right"]["sha256"] == hashlib.sha256(DISK_NEW).hexdigest()
+
+
+def test_route_treats_an_explicit_null_right_archive_as_omitted(diff_api, monkeypatch):
+    (diff_api.env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _capture(diff_api.env, FakeGuestfish({"/config/config.boot": DISK_OLD}))
+    reader = ProvenanceGuestfish({"/config/config.boot": DISK_NEW})
+    monkeypatch.setattr(
+        "app.services.node_runtime_service.ConfigDiffEngine",
+        lambda: ConfigDiffEngine(guestfish_runner=reader),
+    )
+
+    response = diff_api.client.post(
+        diff_api.url, json={"left_archive": archive["name"], "right_archive": None}
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["right"]["kind"] == "disk"
+    assert data["counts"]["changed"] == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"left_archive": "20261213T123456Z-stopped.tar", "unexpected": True},
+        {"left_archive": 7},
+        {"left_archive": "../20261213T123456Z-stopped.tar"},
+        {"left_archive": "config-backups/../../etc/passwd"},
+        {"left_archive": "not-a-backup.tar"},
+        {"left_archive": "20261213T123456Z-stopped.tar", "right_archive": "..\\evil.tar"},
+        {"left_archive": "20261213T123456Z-stopped.tar", "right_archive": "not-a-backup.tar"},
+    ],
+)
+def test_route_refuses_a_malformed_diff_request(diff_api, body):
+    response = diff_api.client.post(diff_api.url, json=body)
+
+    assert response.status_code == 422
+
+
+def test_route_reports_a_missing_archive_with_its_typed_status(diff_api):
+    (diff_api.env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _capture(diff_api.env, FakeGuestfish({"/config/config.boot": DISK_OLD}))
+
+    response = diff_api.client.post(
+        diff_api.url,
+        json={"left_archive": archive["name"], "right_archive": "20260101T000000Z-stopped.tar"},
+    )
+
+    assert response.status_code == 404
+    body = response.json()
+    assert body["code"] == 404
+    assert body["status"] == "fail"
+    assert "20260101T000000Z-stopped.tar" in body["message"]
+
+
+def test_route_refuses_a_running_node_before_reading_its_disk(diff_api):
+    (diff_api.env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    archive = _capture(diff_api.env, FakeGuestfish({"/config/config.boot": DISK_OLD}))
+    process = psutil.Process()
+    diff_api.env.service._registry[diff_api.env.service._key("lab-cfg", 7)] = {
+        "lab_id": "lab-cfg",
+        "node_id": 7,
+        "kind": "qemu",
+        "name": "vyos-7",
+        "console": "telnet",
+        "console_port": 12345,
+        "pid": process.pid,
+        "pid_create_time": process.create_time(),
+        "work_dir": str(diff_api.env.work_dir),
+        "qmp_socket": str(diff_api.env.work_dir / "qmp.sock"),
+        "command": [],
+        "started_at": 1.0,
+    }
+
+    response = diff_api.client.post(diff_api.url, json={"left_archive": archive["name"]})
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == 409
+    assert body["status"] == "fail"
+    assert "Stop the node" in body["message"]
+
+
+# ---------------------------------------------------------------------------
+# Cluster placement: the whole diff runs on the compute agent (#767, task 5)
+# ---------------------------------------------------------------------------
+
+
+def _route_everywhere(monkeypatch, cluster):
+    entry = {"lab_id": "lab-cfg", "node_id": 7, "revision": 4}
+    monkeypatch.setattr(NodeRuntimeService, "_routed", lambda self, lab_data, node_id: entry)
+    monkeypatch.setattr(NodeRuntimeService, "_cluster", staticmethod(lambda: cluster))
+    return entry
+
+
+def test_remote_diff_routes_to_the_agent_before_any_local_read(backup_env, monkeypatch):
+    # No archives are published and the node has no disk: any local read
+    # would refuse, so a result proves the query went to the compute agent.
+    queries = []
+
+    class FakeCluster:
+        loaded = True
+
+        def query(self, name, entry, **args):
+            queries.append((name, dict(entry), args))
+            return {
+                "left": {"kind": "archive"},
+                "right": {"kind": "disk"},
+                "counts": {"added": 0, "removed": 0, "changed": 1, "unchanged": 0},
+                "files": [],
+                "diff_digest": "d" * 64,
+            }
+
+    entry = _route_everywhere(monkeypatch, FakeCluster())
+    left = "20260101T000000Z-stopped.tar"
+
+    for right in ("20260102T000000Z-stopped.tar", None):
+        queries.clear()
+        result = backup_env.service.diff_config_backups(backup_env.lab_data, 7, left, right)
+
+        assert result["diff_digest"] == "d" * 64
+        assert queries == [(
+            "config_backup_diff", entry, {"left_archive": left, "right_archive": right}
+        )]
+
+
+def test_remote_diff_reports_the_agents_refusal_as_a_runtime_error(backup_env, monkeypatch):
+    class FailingCluster:
+        loaded = True
+
+        def query(self, name, entry, **args):
+            raise ClusterError("node_running", "Stop the node first.", status=409)
+
+    _route_everywhere(monkeypatch, FailingCluster())
+
+    with pytest.raises(NodeRuntimeError, match="Stop the node first"):
+        backup_env.service.diff_config_backups(
+            backup_env.lab_data, 7, "20260101T000000Z-stopped.tar"
+        )

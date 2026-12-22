@@ -23,6 +23,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.background import BackgroundTask
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -108,7 +109,7 @@ from app.services.node_catalog_service import NodeCatalogService
 from app.services.cloud_inventory_service import SharedCloudReferenceError
 from app.services.shared_network_service import patch_violation
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService, resolve_template_disk_bus
-from app.services.node_config_backup import ConfigBackupError
+from app.services.node_config_backup import ConfigBackupError, _ARCHIVE_NAME_RE
 from app.services.cluster.protocol import ACTIVE_STATES, ClusterError
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import StartView, cluster_service
@@ -3374,6 +3375,76 @@ async def download_config_backup(
     except PermissionError:
         return _json_error(403, {"code": 403, "status": "fail", "message": "Access denied."})
     return _ConfigBackupDownload(data, node_id, backup_name)
+
+
+class ConfigBackupDiffRequest(BaseModel):
+    """Body of the config-backup diff route (#767): strict, no extra fields.
+
+    Both names must be published backup archive names — the same pattern the
+    readers enforce — so a body can never name a path outside the published
+    set, let alone traverse to one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    left_archive: str = Field(min_length=1, description="Published backup archive, the baseline.")
+    right_archive: str | None = Field(
+        default=None,
+        description="Published archive to compare against; omitted or null reads the stopped disk.",
+    )
+
+    @field_validator("left_archive", "right_archive")
+    @classmethod
+    def _published_archive_name(cls, value: str | None) -> str | None:
+        if value is not None and not _ARCHIVE_NAME_RE.fullmatch(value):
+            raise ValueError("archive names must be published backup archive names")
+        return value
+
+
+@router.post(
+    "/{lab_path:path}/nodes/{node_id}/config-backups/diff",
+    dependencies=[LAB_ACCESS],
+    summary="Compare a configuration backup against another source",
+)
+async def diff_config_backups(
+    lab_path: str,
+    node_id: int,
+    body: ConfigBackupDiffRequest,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Review what changed between a verified backup and a second source (#767).
+
+    With ``right_archive`` both sides are published archives; without it the
+    right side is the node's own stopped disk. The result carries provenance
+    and bounded text diffs; configuration payload bytes never reach logs or
+    the audit trail.
+    """
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+        result, cancelled = await run_mutation(
+            lambda: NodeRuntimeService().diff_config_backups(
+                data, node_id, body.left_archive, body.right_archive
+            )
+        )
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+    except ConfigBackupError as e:
+        return _json_error(e.status, {"code": e.status, "status": "fail", "message": e.message})
+    except NodeRuntimeError as e:
+        return _json_error(400, {"code": 400, "status": "fail", "message": str(e)})
+    except PermissionError as e:
+        return _json_error(403, {"code": 403, "status": "fail", "message": str(e)})
+    if cancelled:
+        raise asyncio.CancelledError
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Node configuration diff.",
+        "data": result,
+    }
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/wipe", dependencies=[LAB_ACCESS],

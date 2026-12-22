@@ -497,6 +497,17 @@ class AgentCore:
                     return runtime.list_config_backups(lab, node_id)
                 except ConfigBackupError as exc:
                     raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
+            if name == "config_backup_diff":
+                from app.services.node_config_backup import ConfigBackupError
+
+                try:
+                    return runtime.diff_config_backups(
+                        lab, node_id,
+                        str(args.get("left_archive") or ""),
+                        args.get("right_archive"),
+                    )
+                except ConfigBackupError as exc:
+                    raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
         except NodeRuntimeError as exc:
             raise ClusterError("runtime_error", str(exc), status=400) from exc
         raise ClusterError("invalid_request", f"Unknown query {name!r}.", status=400)

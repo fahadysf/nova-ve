@@ -2454,10 +2454,18 @@ class NodeRuntimeService:
         guestfish session on its stopped effective disk; no archive is
         written. A running node is refused before anything touches its disk.
 
-        Only local nodes are handled here; the cluster branch arrives with
-        the diff route (#767, task 5).
+        A node owned by another compute host routes the whole comparison to
+        that host — both archive/archive and archive/disk — before anything
+        local is read (#767, task 5).
         """
         lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().query(
+                    "config_backup_diff", entry,
+                    left_archive=left_archive, right_archive=right_archive,
+                )
         node = self._config_backup_node(lab_data, node_id)
         work_dir = self._work_dir(lab_id, node_id)
         left = verified_backup_source(read_config_backup_archive(work_dir, left_archive))

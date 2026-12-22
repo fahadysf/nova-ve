@@ -56,6 +56,43 @@ def request(operation_id, revision, action="start"):
     return {"operation_id": operation_id, "revision": revision, "action": action, "lab": lab, "node_id": 1}
 
 
+def test_config_backup_diff_query_forwards_arguments_and_maps_refusals(cluster_env, monkeypatch):
+    """The diff query answers on the owning host; typed refusals keep their status."""
+    from app.services.node_config_backup import ConfigBackupError
+
+    core = AgentCore(mirror_labs=True)
+    lab = {"id": LAB_ID, "nodes": {"1": node(1)}}
+    calls = []
+
+    def fake_diff(self, lab_data, node_id, left_archive, right_archive=None):
+        calls.append((lab_data, node_id, left_archive, right_archive))
+        return {"left": {"kind": "archive"}, "right": {"kind": "disk"}, "diff_digest": "ab"}
+
+    monkeypatch.setattr(NodeRuntimeService, "diff_config_backups", fake_diff)
+    result = core.query(
+        "config_backup_diff", LAB_ID, 1,
+        {"lab": lab, "left_archive": "20260101T000000Z-stopped.tar", "right_archive": None},
+    )
+
+    assert result["diff_digest"] == "ab"
+    assert calls == [(lab, 1, "20260101T000000Z-stopped.tar", None)]
+
+    def refused(self, lab_data, node_id, left_archive, right_archive=None):
+        raise ConfigBackupError("node_running", "Stop the node before comparing.", status=409)
+
+    monkeypatch.setattr(NodeRuntimeService, "diff_config_backups", refused)
+    with pytest.raises(ClusterError) as caught:
+        core.query(
+            "config_backup_diff", LAB_ID, 1,
+            {"lab": lab, "left_archive": "20260101T000000Z-stopped.tar",
+             "right_archive": "20260102T000000Z-stopped.tar"},
+        )
+
+    assert caught.value.reason == "node_running"
+    assert caught.value.status == 409
+    assert caught.value.message == "Stop the node before comparing."
+
+
 def test_operation_ids_are_idempotent_and_revisions_fence_delayed_requests(cluster_env, runtime):
     core = AgentCore(mirror_labs=True)
     first = core.execute(request("op-1", 1))
