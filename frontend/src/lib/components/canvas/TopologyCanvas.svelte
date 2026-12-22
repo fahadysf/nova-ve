@@ -458,9 +458,11 @@
         x: number;
         y: number;
         targetId: string;
-        targetType: 'node' | 'network' | 'edge' | 'port';
+        targetType: 'node' | 'network' | 'edge' | 'port' | 'pane';
       }
     | null = null;
+  /** Flow position of the empty-pane context menu (#733), for placing new elements. */
+  let paneMenuPosition: { x: number; y: number } | null = null;
   let portMenuTarget: ConnectionPointTarget | null = null;
   /** Nodes awaiting delete confirmation (#338, #527); no DELETE is sent until confirmed. */
   let nodeDeleteConfirm: Array<{ id: number; name: string }> | null = null;
@@ -1349,6 +1351,7 @@
     menu = null;
     menuReturnFocus = null;
     portMenuTarget = null;
+    paneMenuPosition = null;
   }
 
   function closeAddMenu() {
@@ -1365,14 +1368,21 @@
     closeAddMenu();
   }
 
+  function centerFlowPosition(): { x: number; y: number } {
+    return typeof window !== 'undefined'
+      ? screenToFlowPosition(
+          { x: Math.round(window.innerWidth * 0.5), y: Math.round(window.innerHeight * 0.5) },
+          { snapToGrid: true }
+        )
+      : { x: 200, y: 200 };
+  }
+
   function openCreateNodeModal() {
-    nodeCreateAnchor =
-      typeof window !== 'undefined'
-        ? screenToFlowPosition(
-            { x: Math.round(window.innerWidth * 0.5), y: Math.round(window.innerHeight * 0.5) },
-            { snapToGrid: true }
-          )
-        : { x: 200, y: 200 };
+    openCreateNodeModalAt(centerFlowPosition());
+  }
+
+  function openCreateNodeModalAt(anchor: { x: number; y: number }) {
+    nodeCreateAnchor = anchor;
     closeAddMenu();
     closeMenu();
     nodeModalMode = 'create';
@@ -2318,15 +2328,12 @@
   }
 
   function addPaletteItem(item: PaletteItem) {
-    const viewport = typeof window !== 'undefined'
-      ? screenToFlowPosition(
-          { x: Math.round(window.innerWidth * 0.5), y: Math.round(window.innerHeight * 0.5) },
-          { snapToGrid: true }
-        )
-      : { x: 200, y: 200 };
+    addPaletteItemAt(item, centerFlowPosition());
+  }
 
+  function addPaletteItemAt(item: PaletteItem, position: { x: number; y: number }) {
     if (item.kind === 'network') {
-      pendingNetworkPosition = viewport;
+      pendingNetworkPosition = position;
       editingNetwork = null;
       networkSaveError = null;
       networkModalDefaultName = nextAvailableNetworkName();
@@ -2334,6 +2341,7 @@
       networkModalOpen = true;
       if (zenMode) zenDialog = 'network';
       closeAddMenu();
+      closeMenu();
       return;
     }
 
@@ -3080,6 +3088,8 @@
     }}
     on:edgecontextmenu={(event: CustomEvent<{ edge: Edge; event: MouseEvent | TouchEvent }>) => {
       event.detail.event.preventDefault();
+      // Keep the pane's own context menu (#733) out of edge right-clicks.
+      event.detail.event.stopPropagation();
       if (zenMode) return;
       const point = eventPoint(event.detail.event);
       selectedEdgeId = event.detail.edge.id;
@@ -3095,6 +3105,8 @@
     }}
     on:nodecontextmenu={(event: CustomEvent<{ node: Node; event: MouseEvent | TouchEvent }>) => {
       event.detail.event.preventDefault();
+      // Keep the pane's own context menu (#733) out of node right-clicks.
+      event.detail.event.stopPropagation();
       const point = eventPoint(event.detail.event);
       closeAddMenu();
       menu = {
@@ -3118,6 +3130,33 @@
       selectedEdgeId = null;
       closeMenu();
       closeAddMenu();
+    }}
+    on:panecontextmenu={(event: CustomEvent<{ event: MouseEvent | TouchEvent }>) => {
+      const domEvent = event.detail.event;
+      const point = eventPoint(domEvent);
+      // Right-clicks on nodes/edges keep their own context menus (#733).
+      // Native hit-testing can report the pane itself over a node card, so
+      // also check the point against node wrapper geometry.
+      const target = domEvent.target;
+      if (target instanceof Element && target.closest('.svelte-flow__node, .svelte-flow__edge')) {
+        return;
+      }
+      for (const el of document.querySelectorAll('.svelte-flow__node')) {
+        const rect = el.getBoundingClientRect();
+        if (point.x >= rect.left && point.x <= rect.right && point.y >= rect.top && point.y <= rect.bottom) {
+          return;
+        }
+      }
+      domEvent.preventDefault();
+      closeAddMenu();
+      menuReturnFocus = null;
+      paneMenuPosition = screenToFlowPosition(point, { snapToGrid: true });
+      menu = {
+        x: point.x,
+        y: point.y,
+        targetId: '',
+        targetType: 'pane'
+      };
     }}
   >
     <Background patternColor="var(--canvas-grid)" gap={20} />
@@ -3565,7 +3604,7 @@
     </div>
   {/if}
 
-  {#if menu && (!zenMode || menu.targetType === 'node' || menu.targetType === 'network')}
+  {#if menu && (!zenMode || menu.targetType === 'node' || menu.targetType === 'network' || menu.targetType === 'pane')}
     <div
       role="menu"
       tabindex="-1"
@@ -3577,8 +3616,36 @@
       on:click|stopPropagation
     >
       <div class="px-1.5 py-0.5 text-[9px] uppercase tracking-[0.22em] text-gray-500">
-        {menu.targetType === 'node' ? 'Node actions' : menu.targetType === 'network' ? 'Network actions' : menu.targetType === 'port' ? 'Connection point' : 'Link actions'}
+        {menu.targetType === 'node' ? 'Node actions' : menu.targetType === 'network' ? 'Network actions' : menu.targetType === 'port' ? 'Connection point' : menu.targetType === 'pane' ? 'Add to canvas' : 'Link actions'}
       </div>
+      {#if menu?.targetType === 'pane'}
+        <button
+          type="button"
+          class="menu-item"
+          data-testid="pane-menu-add-node"
+          on:click|preventDefault|stopPropagation={() => {
+            if (paneMenuPosition) openCreateNodeModalAt(paneMenuPosition);
+          }}
+        >
+          <span>Add node here</span>
+          <Plus class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+        </button>
+        <div class="px-1.5 pt-1.5 text-[10px] uppercase tracking-[0.22em] text-gray-500">
+          Add network here
+        </div>
+        {#each networkPaletteItems as item}
+          <button
+            type="button"
+            class="menu-item"
+            data-testid={`pane-menu-add-network-${item.networkType}`}
+            on:click|preventDefault|stopPropagation={() => {
+              if (paneMenuPosition) addPaletteItemAt(item, paneMenuPosition);
+            }}
+          >
+            <span>{item.title}</span>
+          </button>
+        {/each}
+      {/if}
       {#if menu?.targetType === 'node'}
         <button type="button" class="menu-item" data-testid="node-menu-focus" on:click|preventDefault|stopPropagation={() => setExplicitFocus(menu?.targetId ?? null)}>
           <span>Focus</span><LocateFixed class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
@@ -3808,7 +3875,7 @@
         <div class="px-2 pt-1 pb-0.5 text-[10px] uppercase tracking-widest text-gray-500">
           Auto-positioned
         </div>
-      {:else}
+      {:else if menu?.targetType === 'edge'}
         <button
           type="button"
           class="menu-item"

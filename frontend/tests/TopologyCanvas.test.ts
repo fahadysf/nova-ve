@@ -11,6 +11,10 @@ import { dragLinkStore } from '$lib/stores/dragLink';
 import { selectedPortInfoStore } from '$lib/stores/portInfo';
 import type { Link, NetworkData, NodeCatalog, NodeData, TemplateCapabilities } from '$lib/types';
 
+const { flowPositionCalls } = vi.hoisted(() => ({
+  flowPositionCalls: [] as Array<{ point: { x: number; y: number }; options: unknown }>,
+}));
+
 vi.mock('@xyflow/svelte', async () => {
   const SvelteFlow = (await import('./mocks/SvelteFlowMock.svelte')).default;
   const SlotStub = (await import('./mocks/SlotStub.svelte')).default;
@@ -25,7 +29,10 @@ vi.mock('@xyflow/svelte', async () => {
     Panel: SlotStub,
     useSvelteFlow: () => ({
       fitView: vi.fn(async () => {}),
-      screenToFlowPosition: vi.fn(() => ({ x: 200, y: 200 })),
+      screenToFlowPosition: vi.fn((point: { x: number; y: number }, options?: unknown) => {
+        flowPositionCalls.push({ point, options });
+        return { x: 200, y: 200 };
+      }),
       zoomIn: vi.fn(async () => {}),
       zoomOut: vi.fn(async () => {}),
     }),
@@ -261,6 +268,81 @@ async function openNetworkMenu() {
   }));
 }
 
+async function openPaneMenu(point = { x: 321, y: 213 }) {
+  await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+    detail: {
+      type: 'panecontextmenu',
+      detail: {
+        event: new MouseEvent('contextmenu', { clientX: point.x, clientY: point.y, bubbles: true }),
+      },
+    },
+  }));
+}
+
+it('opens the add-to-canvas menu on empty-pane right-click and converts with grid snap (#733)', async () => {
+  renderCanvas({});
+  await openPaneMenu();
+
+  expect(screen.getByText('Add to canvas')).toBeTruthy();
+  expect(screen.getByTestId('pane-menu-add-node')).toBeTruthy();
+  expect(screen.getByTestId('pane-menu-add-network-linux_bridge')).toBeTruthy();
+  expect(screen.getByTestId('pane-menu-add-network-nat_cloud')).toBeTruthy();
+  expect(screen.queryByTestId('edge-menu-link-settings')).toBeNull();
+  expect(flowPositionCalls).toContainEqual({
+    point: { x: 321, y: 213 },
+    options: { snapToGrid: true },
+  });
+});
+
+it('adds a node at the right-clicked point from the pane menu (#733)', async () => {
+  renderCanvas({});
+  await openPaneMenu();
+  await fireEvent.click(screen.getByTestId('pane-menu-add-node'));
+
+  expect(screen.getByRole('dialog', { name: 'Add node' })).toBeVisible();
+  expect(screen.queryByTestId('pane-menu-add-node')).toBeNull();
+});
+
+it('adds a network at the right-clicked point from the pane menu (#733)', async () => {
+  renderCanvas({});
+  await openPaneMenu();
+  await fireEvent.click(screen.getByTestId('pane-menu-add-network-linux_bridge'));
+  expect(screen.getByTestId('network-config-modal')).toBeVisible();
+
+  await fireEvent.input(screen.getByTestId('network-name-input'), { target: { value: 'pane-net' } });
+  vi.mocked(apiRequest).mockResolvedValueOnce({
+    network: makeSharingNetwork({ name: 'pane-net', left: 200, top: 200 }), revision: 7,
+  } as never);
+  await fireEvent.click(screen.getByTestId('network-confirm-button'));
+
+  await waitFor(() => expect(screen.queryByTestId('network-config-modal')).toBeNull());
+  const createCall = vi.mocked(apiRequest).mock.calls.find(
+    ([path, options]) => String(path).includes('/networks') && options?.method === 'POST',
+  );
+  expect(createCall?.[1]?.body).toMatchObject({ left: 200, top: 200 });
+});
+
+it('ignores pane right-clicks that land on a node, leaving its menu intact (#733)', async () => {
+  renderCanvas({});
+  const nodeEl = document.createElement('div');
+  nodeEl.className = 'svelte-flow__node';
+  const inner = document.createElement('span');
+  nodeEl.appendChild(inner);
+  document.body.appendChild(nodeEl);
+  try {
+    const event = new MouseEvent('contextmenu', { clientX: 10, clientY: 10, bubbles: true });
+    Object.defineProperty(event, 'target', { value: inner });
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'panecontextmenu', detail: { event } },
+    }));
+
+    expect(screen.queryByTestId('pane-menu-add-node')).toBeNull();
+    expect(screen.queryByRole('menu')).toBeNull();
+  } finally {
+    nodeEl.remove();
+  }
+});
+
 function driveConfirm(source: DragEndpoint, target: DragEndpoint) {
   dragLinkStore.start({ source, pointer: { x: 24, y: 24 } });
   dragLinkStore.move({ pointer: { x: 80, y: 80 } });
@@ -269,6 +351,7 @@ function driveConfirm(source: DragEndpoint, target: DragEndpoint) {
 }
 
 afterEach(() => {
+  flowPositionCalls.length = 0;
   dragLinkStore.cancel();
   selectedPortInfoStore.set(null);
   labState.reset();
