@@ -12,7 +12,14 @@ export default defineConfig({
   use: {
     baseURL: process.env.NOVA_VE_E2E_BASE_URL ?? 'http://localhost:5173',
   },
-  // No webServer block: the backend API test targets the backend directly
-  // via BACKEND_URL env var (default http://127.0.0.1:8000). No browser
-  // needed for the API-only path in lab_v1_rejection.spec.ts.
+  // The browser specs mock every API/WebSocket call, so the Vite dev
+  // server below is the only thing they need; CI starts it from here.
+  // The backend API test targets the backend directly via BACKEND_URL
+  // env var (default http://127.0.0.1:8000) and ignores baseURL.
+  webServer: {
+    command: 'npm run dev',
+    url: 'http://localhost:5173',
+    reuseExistingServer: !process.env.CI,
+    timeout: 120_000,
+  },
 });

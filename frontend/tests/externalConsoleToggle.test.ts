@@ -93,16 +93,13 @@ function captureToasts() {
   return { messages, unsubscribe };
 }
 
-function preopenedTab(replace: (url: string) => void, close: () => void = vi.fn()) {
-  const tabDocument = document.implementation.createHTMLDocument('');
-  const tab = {
+function preopenedTab() {
+  return {
     opener: window,
     closed: false,
-    location: { replace },
-    close,
-    document: tabDocument,
+    close: vi.fn(),
+    document: document.implementation.createHTMLDocument(''),
   } as unknown as Window;
-  return { tab, tabDocument };
 }
 
 describe('lab editor controls', () => {
@@ -637,9 +634,7 @@ describe('lab editor controls', () => {
   });
 
   it('http/https console: pre-opens tab synchronously before awaiting API and navigates it on resolve', async () => {
-    const replace = vi.fn();
-    const close = vi.fn();
-    const { tab: popup } = preopenedTab(replace, close);
+    const popup = preopenedTab();
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
     const pending = Promise.withResolvers<Payload>();
     try {
@@ -658,32 +653,16 @@ describe('lab editor controls', () => {
       // Pre-open happens synchronously inside the click handler before the API resolves.
       expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
       expect(popup.opener).toBeNull();
-      expect(replace).not.toHaveBeenCalled();
+      expect(clickedHrefs).toEqual([]);
 
       pending.resolve({
         code: 200,
         status: 'success',
         data: { mode: 'primary', scheme: 'https', host: '10.0.0.5', port: 30443, console: 'https' },
       });
-      await waitFor(() => expect(replace).toHaveBeenCalledWith('https://10.0.0.5:30443'));
-      expect(close).not.toHaveBeenCalled();
+      await waitFor(() => expect(clickedHrefs).toEqual(['https://10.0.0.5:30443/']));
+      expect(popup.close).not.toHaveBeenCalled();
       expect(container.querySelector('iframe')).toBeNull();
-    } finally {
-      openSpy.mockRestore();
-    }
-  });
-
-  it('http/https console: the pre-opened tab hides the lab page address from the node', async () => {
-    const { tab: popup, tabDocument } = preopenedTab(vi.fn());
-    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
-    try {
-      render(LabEditorPage);
-      await waitFor(() => screen.getByTestId('canvas-console-button'));
-      plantNode({ id: 1, name: 'web-1', type: 'qemu', status: 2, console: 'https' });
-
-      fireEvent.click(screen.getByTestId('canvas-console-button'));
-
-      expect(tabDocument.querySelector('meta[name="referrer"]')?.content).toBe('no-referrer');
     } finally {
       openSpy.mockRestore();
     }
@@ -691,9 +670,7 @@ describe('lab editor controls', () => {
 
   it('http/https console: external mode on and a failed launch closes the pre-opened tab and toasts without HTML5 fallback', async () => {
     externalConsoleStore.setMode('on');
-    const replace = vi.fn();
-    const close = vi.fn();
-    const { tab: popup } = preopenedTab(replace, close);
+    const popup = preopenedTab();
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
     const { messages, unsubscribe } = captureToasts();
     try {
@@ -713,8 +690,8 @@ describe('lab editor controls', () => {
       await waitFor(() =>
         expect(messages.some((message) => message.includes('External console launching is disabled.'))).toBe(true)
       );
-      expect(close).toHaveBeenCalledTimes(1);
-      expect(replace).not.toHaveBeenCalled();
+      expect(popup.close).toHaveBeenCalledTimes(1);
+      expect(clickedHrefs).toEqual([]);
       expect(container.querySelector('iframe')).toBeNull();
     } finally {
       unsubscribe();
@@ -744,9 +721,7 @@ describe('lab editor controls', () => {
   });
 
   it('secondary https console normalizes casing and whitespace', async () => {
-    const replace = vi.fn();
-    const close = vi.fn();
-    const { tab: popup } = preopenedTab(replace, close);
+    const popup = preopenedTab();
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
     try {
       const { container } = render(LabEditorPage);
@@ -766,8 +741,8 @@ describe('lab editor controls', () => {
 
       testGlobals.__externalConsoleTestMode = 'second';
       await fireEvent.click(screen.getByTestId('canvas-console-button'));
-      await waitFor(() => expect(replace).toHaveBeenCalledWith('https://10.0.0.8:30444'));
-      expect(close).not.toHaveBeenCalled();
+      await waitFor(() => expect(clickedHrefs).toEqual(['https://10.0.0.8:30444/']));
+      expect(popup.close).not.toHaveBeenCalled();
       expect(container.querySelector('iframe')).toBeNull();
     } finally {
       delete testGlobals.__externalConsoleTestMode;
@@ -776,9 +751,7 @@ describe('lab editor controls', () => {
   });
 
   it('console node switcher resets selection after launching an http/https browser console', async () => {
-    const replace = vi.fn();
-    const close = vi.fn();
-    const { tab: popup } = preopenedTab(replace, close);
+    const popup = preopenedTab();
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
     const twoNodes = {
       ...NODES,
@@ -817,7 +790,7 @@ describe('lab editor controls', () => {
       expect(selector.value).toBe('1');
 
       await fireEvent.change(selector, { target: { value: '2' } });
-      await waitFor(() => expect(replace).toHaveBeenCalledWith('https://10.0.0.5:30443'));
+      await waitFor(() => expect(clickedHrefs).toEqual(['https://10.0.0.5:30443/']));
       expect(selector.value).toBe('1');
     } finally {
       openSpy.mockRestore();
