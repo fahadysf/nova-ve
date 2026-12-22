@@ -1038,7 +1038,7 @@ def _manifest_of(path: Path) -> dict[str, Any] | None:
                 return None
             manifest = json.loads(member.read())
         return manifest if isinstance(manifest, dict) else None
-    except (OSError, ValueError, tarfile.TarError):
+    except (OSError, ValueError, RecursionError, tarfile.TarError):
         return None
 
 
@@ -1387,7 +1387,7 @@ def read_config_backup_archive(work_dir: Path, name: str) -> VerifiedBackup:
             f"No configuration backup named {name} is available for this node.",
             status=404,
         ) from exc
-    except (ValueError, tarfile.TarError) as exc:
+    except (ValueError, RecursionError, tarfile.TarError) as exc:
         raise ConfigBackupError(
             "invalid_backup",
             f"The configuration backup {name} failed verification: {exc}",

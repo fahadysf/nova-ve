@@ -1651,6 +1651,46 @@ def test_read_refuses_an_oversized_declared_file(backup_env, monkeypatch):
     assert refused.value.reason == "invalid_backup"
 
 
+def _deeply_nested_manifest_bytes(depth: int = 50000) -> bytes:
+    """A manifest well under the 1 MiB cap (9 bytes per level plus the
+    leaf) whose nesting depth trips the JSON parser's recursion limit
+    (pathological input, not a capture). Built by concatenation: the
+    test must not trip the same limit while crafting the payload."""
+    return b'{"child":' * depth + b'"bottom"' + b'}' * depth
+
+
+def test_read_refuses_a_deeply_nested_manifest(backup_env):
+    """RecursionError from the JSON parser must surface as the typed
+    invalid_backup refusal, never as a crash or a payload leak."""
+    directory = backup_env.work_dir / "config-backups"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "20261213T123456Z-stopped.tar"
+    _crafted_archive(path, [("manifest.json", _deeply_nested_manifest_bytes())])
+
+    with pytest.raises(ConfigBackupError) as refused:
+        engine_module.read_config_backup_archive(backup_env.work_dir, path.name)
+
+    assert refused.value.reason == "invalid_backup"
+    assert path.name in refused.value.message
+    assert "bottom" not in refused.value.message
+
+
+def test_listing_skips_a_deeply_nested_manifest(backup_env):
+    """The listing stays best-effort: an unparseable manifest yields a
+    summary with the identity fields left unset, not an exception."""
+    directory = backup_env.work_dir / "config-backups"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "20261213T123456Z-stopped.tar"
+    _crafted_archive(path, [("manifest.json", _deeply_nested_manifest_bytes())])
+
+    listing = list_config_backup_archives(backup_env.work_dir)
+
+    assert [entry["name"] for entry in listing] == [path.name]
+    assert listing[0]["captured_at"] is None
+    assert listing[0]["method"] is None
+    assert listing[0]["files"] is None
+
+
 def test_read_refuses_an_oversized_aggregate_payload(backup_env, monkeypatch):
     """Five files each under the per-file cap but summing past the 64 MiB
     payload cap are refused — the declared sizes, not the tar member
