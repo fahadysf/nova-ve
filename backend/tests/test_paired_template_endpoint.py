@@ -485,6 +485,73 @@ def test_create_imported_vqfx_pair_uses_ide_only_for_re(paired_route_client, pat
     assert bus_by_image == {re_image: "ide", pfe_image: None}
 
 
+def test_create_standalone_vqfx_re_with_virtio_image_uses_auto(paired_route_client, patched_split):
+    patched_split.TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
+    lab_file = _seed_empty_lab(patched_split)
+    image = "vqfxre-10K-F-20.3R1.8"
+    image_dir = patched_split.IMAGES_DIR / "qemu" / image
+    image_dir.mkdir(parents=True)
+    (image_dir / "virtioa.qcow2").touch()
+
+    response = paired_route_client.post(
+        "/api/labs/demo.json/nodes",
+        json={"name": "vQFX RE", "type": "qemu", "template": "vqfxre", "image": image},
+    )
+
+    assert response.json()["code"] == 200, response.text
+    node = json.loads(lab_file.read_text())["nodes"]["1"]
+    assert node["extras"].get("disk_bus") == "auto"
+
+
+def test_create_standalone_vqfx_re_with_unrecognized_image_keeps_ide(paired_route_client, patched_split):
+    patched_split.TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
+    lab_file = _seed_empty_lab(patched_split)
+    image = "vqfxre-10K-F-20.3R1.8"
+    image_dir = patched_split.IMAGES_DIR / "qemu" / image
+    image_dir.mkdir(parents=True)
+    (image_dir / "disk.qcow2").touch()
+
+    response = paired_route_client.post(
+        "/api/labs/demo.json/nodes",
+        json={"name": "vQFX RE", "type": "qemu", "template": "vqfxre", "image": image},
+    )
+
+    assert response.json()["code"] == 200, response.text
+    node = json.loads(lab_file.read_text())["nodes"]["1"]
+    assert node["extras"].get("disk_bus") == "ide"
+
+
+def test_create_imported_vqfx_pair_with_virtio_re_image_uses_auto_only_for_re(
+    paired_route_client, patched_split
+):
+    lab_file = _seed_empty_lab(patched_split)
+    re_image = "vqfxre-10K-F-20.3R1.8"
+    pfe_image = "vqfxpfe-10K-F-20.3R1.8"
+    re_dir = patched_split.IMAGES_DIR / "qemu" / re_image
+    re_dir.mkdir(parents=True)
+    (re_dir / "virtioa.qcow2").touch()
+    paired = JuniperVQFXAdapter().convert(
+        {
+            "image_re": re_image,
+            "image_pfe": pfe_image,
+            "ram_re": 3072,
+            "ram_pfe": 2048,
+        },
+        patched_split.IMAGES_DIR,
+    )
+    _seed_paired_template(patched_split, paired, key="juniper-vqfx")
+
+    response = paired_route_client.post(
+        "/api/labs/demo.json/nodes/from-paired-template",
+        json={"template_key": "juniper-vqfx"},
+    )
+
+    assert response.json()["code"] == 200, response.text
+    nodes = json.loads(lab_file.read_text())["nodes"]
+    bus_by_image = {node["image"]: node["extras"].get("disk_bus") for node in nodes.values()}
+    assert bus_by_image == {re_image: "auto", pfe_image: None}
+
+
 def test_http_transport_returns_422_for_bad_scalar_preflight(
     paired_route_client, patched_split
 ):

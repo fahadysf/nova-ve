@@ -829,7 +829,7 @@ def _qemu_extras_schema() -> list[dict[str, Any]]:
                 {"value": "virtide", "label": "VirtIO IDE alias (virtidea)"},
             ],
             "default": "virtio",
-            "description": "From image filenames uses each disk's prefix (hda for IDE, virtioa for VirtIO). Unrecognized names and blank install disks use VirtIO. A specific bus overrides only the boot disk. If its slot is occupied, the node cannot start.",
+            "description": "From image filenames uses each disk's prefix (hda for IDE, virtioa for VirtIO). Unrecognized names and blank install disks use VirtIO. A specific bus overrides only the boot disk. If its slot is occupied, the node cannot start. A bus pinned by the template applies only when the boot disk's file name carries no canonical prefix; the image's own prefix wins at creation.",
             "stoppedOnly": True,
             "runtime": True,
         },

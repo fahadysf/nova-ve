@@ -733,6 +733,34 @@ async def test_disk_bus_precedence_survives_unrelated_edits(prepared_template_da
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disk_file", "override", "expected"),
+    [
+        ("virtioa.qcow2", {}, "auto"),
+        ("disk.qcow2", {}, "ide"),
+        ("virtioa.qcow2", {"disk_bus": "ide"}, "ide"),
+    ],
+)
+async def test_template_pinned_disk_bus_yields_to_image_filename(
+    prepared_template_data, disk_file, override, expected
+):
+    image_dir = prepared_template_data.IMAGES_DIR / "qemu" / "csr1000v"
+    (image_dir / "hda.qcow2").unlink()
+    (image_dir / disk_file).write_text("image")
+    with (prepared_template_data.TEMPLATES_DIR / "qemu" / "csr.yml").open("a") as template:
+        template.write("disk_bus: ide\n")
+
+    created = await labs.create_node(
+        "demo.json",
+        NodeCreate(name="csr", type="qemu", template="csr", image="csr1000v", extras=override),
+        current_user=SimpleNamespace(username="admin", role="admin"),
+    )
+
+    assert created["code"] == 200, created
+    assert created["data"]["extras"]["disk_bus"] == expected
+
+
+@pytest.mark.asyncio
 async def test_create_node_applies_template_explicit_interface_names(prepared_template_data):
     template_path = prepared_template_data.TEMPLATES_DIR / "qemu" / "csr.yml"
     with template_path.open("a") as template_file:

@@ -300,6 +300,31 @@ def _qemu_boot_disk(disks: list[QemuDiskSpec]) -> QemuDiskSpec:
     return min(disks, key=lambda spec: (spec.filename != "hda.qcow2", spec.slot_index != 0, spec.filename))
 
 
+def resolve_template_disk_bus(images_dir: Path, image_name: str, template_bus: Any) -> str:
+    """Effective ``disk_bus`` for a node created from a template that pins one (#741).
+
+    EVE-NG imports name disks after their bus, so the actual image outranks the
+    template pin: when the boot disk's file name carries a canonical bus prefix
+    that disagrees with the pin, the node gets ``auto`` and the planner keeps the
+    discovered buses. A boot disk without a canonical prefix (or no media yet)
+    keeps the pin as the fallback. Callers apply this only to the template's own
+    declared bus, never to an explicit per-node choice or the schema default.
+    """
+    bus = str(template_bus or "").strip().lower()
+    if bus == "auto" or bus not in _QEMU_DISK_BUS_TO_SPEC or not image_name:
+        return bus
+    try:
+        disks, _ = discover_qemu_media(images_dir, image_name)
+    except NodeRuntimeError:
+        return bus
+    if not disks:
+        return bus
+    boot = _qemu_boot_disk(disks)
+    if _QEMU_DISK_PATTERN.match(boot.filename) is None:
+        return bus
+    return bus if boot.bus == _QEMU_DISK_BUS_TO_SPEC[bus] else "auto"
+
+
 # -- managed disk layout (#701) --------------------------------------------
 #
 # A node with ``extras.disks`` (validated by ``app.schemas.node.validate_disks``)

@@ -100,7 +100,7 @@ from app.services.network_service import NetworkServiceError, network_service
 from app.services.node_catalog_service import NodeCatalogService
 from app.services.cloud_inventory_service import SharedCloudReferenceError
 from app.services.shared_network_service import patch_violation
-from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService, resolve_template_disk_bus
 from app.services.node_config_backup import ConfigBackupError
 from app.services.cluster.protocol import ACTIVE_STATES, ClusterError
 from app.services.cluster.registry import cluster_registry
@@ -650,6 +650,18 @@ def _node_create_config(
     if template_extras is None:
         template_extras = TemplateService().template_extras(request.type, request.template)
     extras = {**template_extras, **request.extras}
+    if request.type == "qemu" and "disk_bus" not in (request.extras or {}):
+        # A bus the template itself declares is only a fallback (#741): an image
+        # whose boot-disk file name carries a canonical bus prefix wins, while
+        # the schema-default VirtIO (not declared by the template) is untouched.
+        pinned_bus = (getattr(template, "raw", None) or {}).get("disk_bus")
+        if pinned_bus is None:
+            pinned_bus = (getattr(template, "extras", None) or {}).get("disk_bus")
+        if pinned_bus is not None:
+            image_name = str(request.image or (getattr(template, "raw", None) or {}).get("image") or "")
+            extras["disk_bus"] = resolve_template_disk_bus(
+                TemplateService().images_dir, image_name, pinned_bus
+            )
     if request.type == "dynamips":
         platform = str(template_extras.get("platform") or "c7200").lower()
         if str(extras.get("platform") or platform).lower() != platform:
@@ -1686,6 +1698,12 @@ def _build_paired_child_payload(
     else:
         ethernet = int(child.get("ethernet", 1))
         extras = dict(child.get("extras") or {})
+    if child_type == "qemu" and "disk_bus" in extras:
+        # The paired definition's bus is the template's pin, so it carries the
+        # same fallback semantics as a standalone template (#741).
+        extras["disk_bus"] = resolve_template_disk_bus(
+            TemplateService().images_dir, str(child.get("image") or ""), extras["disk_bus"]
+        )
     icon_type = str(child.get("icon_type") or "router")
     icon = "" if _custom_icon_filename(child.get("icon")) else _icon_filename_for(icon_type)
 
