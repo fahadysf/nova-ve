@@ -18,6 +18,13 @@ import {
   Users,
 } from 'lucide-svelte';
 
+/**
+ * Narrow-viewport drawer breakpoint (#775). Must equal Tailwind's `md`
+ * screen, which the shell's `md:*` classes use; tests/shell/pageTitle.test.ts
+ * checks the two against the resolved Tailwind config.
+ */
+export const DESKTOP_MIN_WIDTH_PX = 768;
+
 /** Icon constructor type (mirrors the `as const` map pattern in CustomNode). */
 export type NavIcon = typeof FlaskConical;
 

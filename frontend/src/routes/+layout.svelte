@@ -5,6 +5,8 @@
   import '../app.css';
   import { onMount } from 'svelte';
   import { browser } from '$app/environment';
+  import { page } from '$app/stores';
+  import { titleForPath } from '$lib/components/shell/pageTitle';
   import { authStore, checkAuth } from '$lib/stores/auth';
   import ToastStack from '$lib/components/ToastStack.svelte';
   import CaptureStatusBar from '$lib/components/CaptureStatusBar.svelte';
@@ -26,7 +28,17 @@
   // variables in step with activation and with the live preview in
   // Appearance settings.
   $: if (browser) applyThemeToDocument(document, $appearance.effectiveTheme);
+
+  // #774: name every route in the tab and for the route announcer. The lab
+  // editor (null here) names itself after the open lab.
+  $: documentTitle = titleForPath($page.url.pathname);
 </script>
+
+<svelte:head>
+  {#if documentTitle}
+    <title>{documentTitle}</title>
+  {/if}
+</svelte:head>
 
 <div class="h-screen w-screen flex flex-col">
   {#if $authStore.loading}

@@ -79,6 +79,7 @@
   // no independent nodes/networks/topology/links/defaults copies — it reads
   // $labState and writes through the store mutators.
   import { labState } from '$lib/stores/labState';
+  import { labEditorTitle } from '$lib/components/shell/pageTitle';
   import { createConsoleSessionTracker, type ConsoleSession } from '$lib/services/consoleSessions';
 
   let labId = '';
@@ -1624,7 +1625,15 @@
     };
   }
 
+  // #774: the tab and the route announcer name the open lab; a previous
+  // lab's name never shows while the next one loads (the path stands in).
+  $: documentTitle = labEditorTitle($labState.labId === labId ? $labState.meta?.name : null, labId);
+
 </script>
+
+<svelte:head>
+  <title>{documentTitle}</title>
+</svelte:head>
 
 <svelte:window
   on:pointermove={handleWindowPointerMove}
