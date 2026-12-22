@@ -6,7 +6,9 @@ The docs quote endpoints in prose and in ``curl`` examples. When a route is
 renamed or removed, the text keeps quoting it and nothing fails, which is
 how several stale paths survived until the 2026-11-29 documentation pass.
 This test reads the public docs and checks each ``/api/...`` literal against
-the application's routes.
+the application's routes. Implementation plans under
+``docs/superpowers/plans/`` describe routes they will add and are excluded;
+design specs and user documentation remain covered.
 """
 
 from __future__ import annotations
@@ -76,10 +78,27 @@ def documented_api_paths(text: str, routes: Iterable[str]) -> List[Tuple[int, st
     return unknown
 
 
+def is_implementation_plan(path: Path) -> bool:
+    try:
+        path.relative_to(REPO_ROOT / "docs" / "superpowers" / "plans")
+    except ValueError:
+        return False
+    return path.suffix == ".md"
+
+
 def public_docs() -> Sequence[Path]:
-    docs = sorted((REPO_ROOT / "docs").rglob("*.md"))
+    docs = sorted(
+        path for path in (REPO_ROOT / "docs").rglob("*.md")
+        if not is_implementation_plan(path)
+    )
     docs += [REPO_ROOT / name for name in ("README.md", "CONTRIBUTING.md") if (REPO_ROOT / name).is_file()]
     return docs
+
+
+def test_implementation_plan_detection_is_limited_to_the_plan_directory() -> None:
+    assert is_implementation_plan(REPO_ROOT / "docs/superpowers/plans/feature.md")
+    assert not is_implementation_plan(REPO_ROOT / "docs/superpowers/specs/feature.md")
+    assert not is_implementation_plan(REPO_ROOT / "docs/user-guides/plans/feature.md")
 
 
 def test_api_path_literals_in_the_docs_are_served() -> None:
