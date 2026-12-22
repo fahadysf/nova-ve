@@ -399,6 +399,24 @@ def test_acceptance_single_virtio_disk(tmp_path: Path):
     _assert_managed_matches_legacy(tmp_path, ["hda.qcow2"], {})
 
 
+@pytest.mark.parametrize("bus", ["auto", "ide"])
+def test_single_ide_disk_keeps_its_drive_on_migration(tmp_path: Path, bus: str):
+    svc = _service(tmp_path)
+    images = svc.settings.IMAGES_DIR
+    _touch_qcow2(images / "qemu" / "router" / "hda.qcow2")
+    node = _node("router", {"disk_bus": bus})
+    lab = _lab(node)
+    before = _preview_tokens(svc, lab)
+    assert "file=<work-dir>/virtioa.qcow2,if=ide,cache=writeback,format=qcow2" in before
+
+    node["extras"]["disks"] = _managed_layout_equivalent_to(node, images)
+    assert _preview_tokens(svc, lab) == before
+
+
+def test_filename_buses_keep_firmware_priority_on_migration(tmp_path: Path):
+    _assert_managed_matches_legacy(tmp_path, ["sataa.qcow2", "virtioa.qcow2"], {"disk_bus": "auto"})
+
+
 def test_acceptance_single_disk_on_sata_bus(tmp_path: Path):
     # A single-disk node's overlay is always virtioa.qcow2 whatever the bus;
     # the layout's presentation name keeps that argv exactly.

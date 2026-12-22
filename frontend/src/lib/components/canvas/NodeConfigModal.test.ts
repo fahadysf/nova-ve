@@ -43,7 +43,7 @@ const CATALOG: NodeCatalog = {
         extras: {
           architecture: 'x86_64',
           qemu_nic: 'e1000',
-          disk_bus: 'virtio',
+          disk_bus: 'auto',
         },
       },
       extras_schema: [
@@ -67,7 +67,11 @@ const CATALOG: NodeCatalog = {
           key: 'disk_bus',
           label: 'Disk bus',
           type: 'select',
-          options: [{ value: 'virtio', label: 'virtio' }],
+          options: [
+            { value: 'virtio', label: 'VirtIO (virtioa)' },
+            { value: 'ide', label: 'IDE (hda)' },
+            { value: 'auto', label: 'From image filenames' },
+          ],
           default: 'virtio',
           stoppedOnly: true,
         },
@@ -278,6 +282,65 @@ describe('NodeConfigModal live interface naming (#639)', () => {
   });
 });
 
+
+describe('NodeConfigModal QEMU disk bus', () => {
+  it.each([
+    { extras: {}, expectedBus: 'virtio' },
+    { extras: { disk_bus: 'ide' }, expectedBus: 'ide' },
+    { extras: { disk_bus: 'auto' }, expectedBus: 'auto' },
+  ])('shows and saves $expectedBus when editing with persisted extras $extras', async ({ extras, expectedBus }) => {
+    const onSubmit = vi.fn();
+    render(NodeConfigModal, {
+      props: {
+        open: true,
+        mode: 'edit',
+        catalog: CATALOG,
+        node: makeNode({ status: 0, extras }),
+      },
+      events: {
+        submit: (event: CustomEvent) => onSubmit(event.detail),
+      },
+    });
+
+    await fireEvent.click(screen.getByText('QEMU options'));
+    const bus = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Disk bus' });
+    expect(bus.value).toBe(expectedBus);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Save node' }));
+    expect(onSubmit.mock.calls[0][0].payload.extras.disk_bus).toBe(expectedBus);
+  });
+
+  it('lets a legacy node explicitly choose the filename-based bus', async () => {
+    const onSubmit = vi.fn();
+    render(NodeConfigModal, {
+      props: { open: true, mode: 'edit', catalog: CATALOG, node: makeNode({ status: 0 }) },
+      events: {
+        submit: (event: CustomEvent) => onSubmit(event.detail),
+      },
+    });
+
+    await fireEvent.click(screen.getByText('QEMU options'));
+    const bus = screen.getByRole('combobox', { name: 'Disk bus' });
+    const auto = within(bus).getByRole<HTMLOptionElement>('option', { name: 'From image filenames' });
+    await fireEvent.change(bus, { target: { value: auto.value } });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Save node' }));
+    expect(onSubmit.mock.calls[0][0].payload.extras.disk_bus).toBe('auto');
+  });
+
+  it('uses the opt-in template disk bus when creating a node', async () => {
+    const onSubmit = vi.fn();
+    render(NodeConfigModal, {
+      props: { open: true, mode: 'create', catalog: CATALOG },
+      events: {
+        submit: (event: CustomEvent) => onSubmit(event.detail),
+      },
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Add node' }));
+    expect(onSubmit.mock.calls[0][0].payload.extras.disk_bus).toBe('auto');
+  });
+});
 
 describe('NodeConfigModal console credentials', () => {
   it('sends a typed RDP password with the node extras', async () => {
