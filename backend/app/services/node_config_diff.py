@@ -374,6 +374,7 @@ def _archive_side(entry: VerifiedBackupFile | None) -> dict[str, Any] | None:
 
 
 def _restore_review_digest(
+    lab_id: str,
     node: dict[str, Any],
     archive: VerifiedBackup,
     recipe: ConfigBackupRecipe,
@@ -382,14 +383,15 @@ def _restore_review_digest(
 ) -> str:
     """The canonical digest of an executable restore review.
 
-    Binds the lab/node identity, the node's current template/image, the
-    archive name and raw manifest digest, the current recipe, the
-    acknowledgement, and every action with its exact current/archive
-    target/path/hash metadata — so any content, provenance, identity or
-    acknowledgement change yields a different digest. No payload or diff
-    text is ever hashed.
+    Binds the current lab identity, the node identity, the node's current
+    template/image, the archive name and raw manifest digest, the current
+    recipe, the acknowledgement, and every action with its exact
+    current/archive target/path/hash metadata — so any content, provenance,
+    identity or acknowledgement change yields a different digest. No payload
+    or diff text is ever hashed.
     """
     canonical = {
+        "lab": lab_id,
         "node": {"id": node.get("id"), "name": node.get("name")},
         "template": node.get("template"),
         "image": node.get("image"),
@@ -433,12 +435,15 @@ def build_restore_review(
     archive: VerifiedBackup,
     node: dict[str, Any],
     recipe: ConfigBackupRecipe,
+    lab_id: str,
     acknowledge_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Preview exactly what restoring ``archive`` onto the node's disk would do.
 
     ``current`` is the baseline (the node's stopped disk); ``archive`` is the
-    candidate. Every declared recipe path present on either side appears
+    candidate; ``lab_id`` is the current lab's identity, bound into the
+    review digest so the same node and archive review differently in
+    another lab. Every declared recipe path present on either side appears
     exactly once, in sorted order: ``replace`` (both sides, different
     digests), ``create`` (archive only), ``unchanged`` (both sides, same
     digest) or ``disk_only``
@@ -525,7 +530,7 @@ def build_restore_review(
         "acknowledged": acknowledged,
         "executable": executable,
         "review_digest": (
-            _restore_review_digest(node, archive, recipe, acknowledged, entries)
+            _restore_review_digest(lab_id, node, archive, recipe, acknowledged, entries)
             if executable
             else None
         ),

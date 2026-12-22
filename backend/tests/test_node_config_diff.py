@@ -904,7 +904,8 @@ def _assert_no_payloads_or_diffs(review: dict):
 
 def test_restore_review_covers_all_actions_and_never_deletes():
     review = build_restore_review(
-        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE,
+        "lab-cfg",
     )
 
     by_path = {entry["path"]: entry for entry in review["files"]}
@@ -921,7 +922,8 @@ def test_restore_review_covers_all_actions_and_never_deletes():
 
 def test_restore_review_entries_carry_provenance_without_payloads():
     review = build_restore_review(
-        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE,
+        "lab-cfg",
     )
     by_path = {entry["path"]: entry for entry in review["files"]}
 
@@ -953,7 +955,7 @@ def test_restore_review_refuses_a_recipe_drift_even_when_acknowledged():
         with pytest.raises(ConfigBackupError) as refused:
             build_restore_review(
                 _current_source(), backup, RESTORE_NODE, drifted,
-                acknowledge_mismatch=acknowledge,
+                "lab-cfg", acknowledge_mismatch=acknowledge,
             )
         assert refused.value.reason == "recipe_mismatch"
         assert refused.value.status == 422
@@ -968,7 +970,8 @@ def _mismatched_backup() -> VerifiedBackup:
 
 def test_restore_review_reports_identity_mismatch_and_requires_acknowledgement():
     review = build_restore_review(
-        _current_source(), _mismatched_backup(), RESTORE_NODE, RESTORE_RECIPE
+        _current_source(), _mismatched_backup(), RESTORE_NODE, RESTORE_RECIPE,
+        "lab-cfg",
     )
 
     assert review["mismatches"] == [
@@ -983,7 +986,7 @@ def test_restore_review_reports_identity_mismatch_and_requires_acknowledgement()
 def test_restore_review_binds_acknowledgement_into_the_digest():
     acknowledged = build_restore_review(
         _current_source(), _mismatched_backup(), RESTORE_NODE, RESTORE_RECIPE,
-        acknowledge_mismatch=True,
+        "lab-cfg", acknowledge_mismatch=True,
     )
     assert acknowledged["acknowledgement_required"] is False
     assert acknowledged["executable"] is True
@@ -991,7 +994,8 @@ def test_restore_review_binds_acknowledgement_into_the_digest():
     assert len(acknowledged["review_digest"]) == 64
 
     clean = build_restore_review(
-        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE,
+        "lab-cfg",
     )
     assert clean["mismatches"] == []
     assert clean["acknowledgement_required"] is False
@@ -1003,18 +1007,20 @@ def test_restore_review_warns_about_crash_consistent_archives():
     crashy = _restore_backup(
         _restore_files(), consistency="crash-consistent", method="qmp-blockdev-backup"
     )
-    review = build_restore_review(_current_source(), crashy, RESTORE_NODE, RESTORE_RECIPE)
+    review = build_restore_review(_current_source(), crashy, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")
     assert any("crash-consistent" in warning for warning in review["warnings"])
 
     clean = build_restore_review(
-        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE,
+        "lab-cfg",
     )
     assert clean["warnings"] == []
 
 
 def test_restore_review_summarizes_effects_and_counts():
     review = build_restore_review(
-        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE
+        _current_source(), _restore_backup(_restore_files()), RESTORE_NODE, RESTORE_RECIPE,
+        "lab-cfg",
     )
 
     assert review["effects"]["requires_stopped"] is True
@@ -1027,14 +1033,14 @@ def test_restore_review_summarizes_effects_and_counts():
 def test_restore_review_digest_is_stable_and_sensitive():
     current = _current_source()
     backup = _restore_backup(_restore_files())
-    first = build_restore_review(current, backup, RESTORE_NODE, RESTORE_RECIPE)
-    second = build_restore_review(current, backup, RESTORE_NODE, RESTORE_RECIPE)
+    first = build_restore_review(current, backup, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")
+    second = build_restore_review(current, backup, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")
     assert first["review_digest"] == second["review_digest"]
 
     # An archive content change moves the digest.
     changed = dict(backup.files)
     changed["/config/config.json"] = _verified_file("/config/config.json", b"other\n")
-    content = build_restore_review(current, _restore_backup(changed), RESTORE_NODE, RESTORE_RECIPE)
+    content = build_restore_review(current, _restore_backup(changed), RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")
     assert content["review_digest"] != first["review_digest"]
 
     # So does an archive provenance change with the content held still.
@@ -1042,29 +1048,40 @@ def test_restore_review_digest_is_stable_and_sensitive():
     moved["/config/config.json"] = _verified_file(
         "/config/config.json", DISK_SHARED, fs="/dev/sda4"
     )
-    provenance = build_restore_review(current, _restore_backup(moved), RESTORE_NODE, RESTORE_RECIPE)
+    provenance = build_restore_review(current, _restore_backup(moved), RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")
     assert provenance["review_digest"] != first["review_digest"]
 
     # So does a current-disk content or provenance change.
     disk_changed = _current_source({"/config/config.boot": DISK_NEW})
-    assert build_restore_review(disk_changed, backup, RESTORE_NODE, RESTORE_RECIPE)["review_digest"] != first["review_digest"]
+    assert build_restore_review(disk_changed, backup, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")["review_digest"] != first["review_digest"]
     disk_moved = _current_source()
     disk_moved.files["/config/config.boot"] = ConfigFileVersion(
         path="/config/config.boot", fs="/dev/sda3",
         disk_path="/boot/9/rw/config/config.boot", payload=DISK_OLD,
     )
-    assert build_restore_review(disk_moved, backup, RESTORE_NODE, RESTORE_RECIPE)["review_digest"] != first["review_digest"]
+    assert build_restore_review(disk_moved, backup, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")["review_digest"] != first["review_digest"]
 
     # So do the node identity, the archive identity and the recipe.
     renamed = dict(RESTORE_NODE, name="vyos-renamed")
-    assert build_restore_review(current, backup, renamed, RESTORE_RECIPE)["review_digest"] != first["review_digest"]
+    assert build_restore_review(current, backup, renamed, RESTORE_RECIPE, "lab-cfg")["review_digest"] != first["review_digest"]
     renamed_archive = _restore_backup(_restore_files(), name="20260102T000000Z-stopped.tar")
-    assert build_restore_review(current, renamed_archive, RESTORE_NODE, RESTORE_RECIPE)["review_digest"] != first["review_digest"]
+    assert build_restore_review(current, renamed_archive, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")["review_digest"] != first["review_digest"]
     other_recipe = ConfigBackupRecipe(notes="redeclared", files=RESTORE_RECIPE.files)
     redeclared = _restore_backup(_restore_files(), recipe=other_recipe)
-    assert build_restore_review(current, redeclared, RESTORE_NODE, other_recipe)["review_digest"] != first["review_digest"]
+    assert build_restore_review(current, redeclared, RESTORE_NODE, other_recipe, "lab-cfg")["review_digest"] != first["review_digest"]
 
     _assert_no_payloads_or_diffs(first)
+
+
+def test_restore_review_digest_binds_the_current_lab():
+    """The same node and archive in another lab must review differently."""
+    current = _current_source()
+    backup = _restore_backup(_restore_files())
+    here = build_restore_review(current, backup, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")
+    there = build_restore_review(current, backup, RESTORE_NODE, RESTORE_RECIPE, "lab-other")
+
+    assert here["review_digest"] != there["review_digest"]
+    assert there["executable"] is True and len(there["review_digest"]) == 64
 
 
 # ---------------------------------------------------------------------------
@@ -1175,7 +1192,7 @@ def test_review_config_backup_restore_reads_the_base_image_without_an_overlay(ba
     assert reader.calls[0][0] == image
 
 
-def test_review_config_backup_restore_refuses_a_managed_node_with_no_attached_disk(backup_env):
+def test_review_config_backup_restore_reports_a_managed_node_with_no_attached_disk(backup_env):
     recipe = _prepare_restore_node(backup_env)
     backup_env.lab_data["nodes"]["7"]["extras"] = _managed_extras()
     (backup_env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
@@ -1186,8 +1203,7 @@ def test_review_config_backup_restore_refuses_a_managed_node_with_no_attached_di
             backup_env.lab_data, 7, archive["name"]
         )
 
-    assert refused.value.reason == "multi_disk_unsupported"
-    assert refused.value.status == 422
+    assert refused.value.reason == "no_disk"
 
 
 def test_review_config_backup_restore_refuses_a_managed_multi_disk_node(backup_env):
@@ -1324,6 +1340,22 @@ def test_review_config_backup_restore_reports_a_missing_archive(backup_env):
 
     assert refused.value.reason == "backup_not_found"
     assert refused.value.status == 404
+
+
+def test_review_config_backup_restore_reports_a_legacy_node_with_no_media(backup_env):
+    """A legacy node whose overlay and image are both gone is a ``no_disk``."""
+    recipe = _prepare_restore_node(backup_env)
+    overlay = backup_env.work_dir / "virtioa.qcow2"
+    overlay.write_bytes(b"overlay")
+    archive = _review_capture(backup_env, recipe)
+    overlay.unlink()
+
+    with pytest.raises(ConfigBackupError) as refused:
+        backup_env.service.review_config_backup_restore(
+            backup_env.lab_data, 7, archive["name"]
+        )
+
+    assert refused.value.reason == "no_disk"
 
 
 def test_review_config_backup_restore_is_local_only_until_task_11(backup_env, monkeypatch):

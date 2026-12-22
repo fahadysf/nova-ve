@@ -2544,7 +2544,7 @@ class NodeRuntimeService:
             resolve_single_effective_disk(node, work_dir)
             current = ConfigDiffEngine().disk_source(node, work_dir, recipe)
             return build_restore_review(
-                current, archive, node, recipe, acknowledge_mismatch
+                current, archive, node, recipe, lab_id, acknowledge_mismatch
             )
 
     def _ensure_iol_capture_stopped(

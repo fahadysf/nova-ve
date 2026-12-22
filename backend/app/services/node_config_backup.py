@@ -154,14 +154,14 @@ def resolve_single_effective_disk(node: dict[str, Any], work_dir: Path) -> Path:
     """The one attached disk a restore may target (#767, task 6).
 
     A managed ``extras.disks`` layout must have exactly one attached disk; a
-    legacy node's image media must plan exactly one. Zero or multiple
-    attached disks refuse with ``multi_disk_unsupported`` (422): a restore
-    writes one boot disk and never guesses which. With exactly one, the
-    effective disk mirrors capture and diff: the boot overlay/presentation
-    file when it exists, else the resolved base image, else ``no_disk``.
-    The read-only diff of a stopped multi-disk node stays supported; only
-    restore is restricted to a single disk. Factored here so the restore
-    execution path can reuse the exact same resolution.
+    legacy node's image media must plan exactly one. Zero attached disks
+    raise ``no_disk``; more than one refuses with ``multi_disk_unsupported``
+    (422): a restore writes one boot disk and never guesses which. With
+    exactly one, the effective disk mirrors capture and diff: the boot
+    overlay/presentation file when it exists, else the resolved base image,
+    else ``no_disk``. The read-only diff of a stopped multi-disk node stays
+    supported; only restore is restricted to a single disk. Factored here so
+    the restore execution path can reuse the exact same resolution.
     """
     from app.services.node_runtime_service import (  # local: avoid cycles
         discover_qemu_media,
@@ -178,7 +178,11 @@ def resolve_single_effective_disk(node: dict[str, Any], work_dir: Path) -> Path:
         image_name = str(node.get("image", "")).strip()
         disks, _ = discover_qemu_media(images_dir, image_name)
         attached = len(plan_qemu_disks(node, disks))
-    if attached != 1:
+    if attached == 0:
+        raise ConfigBackupError(
+            "no_disk", "The node has no disk to restore its configuration onto."
+        )
+    if attached > 1:
         raise ConfigBackupError(
             "multi_disk_unsupported",
             f"The node has {attached} attached disks; restoring a "
