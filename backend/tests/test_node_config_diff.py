@@ -1084,6 +1084,41 @@ def test_restore_review_digest_binds_the_current_lab():
     assert there["executable"] is True and len(there["review_digest"]) == 64
 
 
+def test_restore_review_digest_binds_the_source_disk_identity():
+    """A base-image read vs an overlay read must review differently even
+    when every per-file hash and provenance field is identical."""
+    backup = _restore_backup(_restore_files())
+    overlay = build_restore_review(
+        _current_source(), backup, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg"
+    )
+    base_files = _current_source()
+    base_identity = dict(base_files.identity)
+    base_identity["source_disk"] = "hda.qcow2"
+    reread = ConfigSource(kind=base_files.kind, identity=base_identity, files=base_files.files)
+
+    again = build_restore_review(reread, backup, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")
+
+    assert again["review_digest"] != overlay["review_digest"]
+
+
+def test_restore_review_ignores_a_gratuitous_acknowledgement():
+    """Acknowledging a mismatch that does not exist binds nothing."""
+    current = _current_source()
+    backup = _restore_backup(_restore_files())
+    plain = build_restore_review(current, backup, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg")
+    gratuitous = build_restore_review(
+        current, backup, RESTORE_NODE, RESTORE_RECIPE, "lab-cfg",
+        acknowledge_mismatch=True,
+    )
+
+    assert plain["mismatches"] == []
+    assert gratuitous["mismatches"] == []
+    assert gratuitous["acknowledged"] is False
+    assert gratuitous["acknowledgement_required"] is False
+    assert gratuitous["executable"] is True
+    assert gratuitous["review_digest"] == plain["review_digest"]
+
+
 # ---------------------------------------------------------------------------
 # Runtime orchestration (#767, task 6): strict read, single disk, stopped node
 # ---------------------------------------------------------------------------

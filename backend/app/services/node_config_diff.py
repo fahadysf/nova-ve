@@ -380,18 +380,21 @@ def _restore_review_digest(
     recipe: ConfigBackupRecipe,
     acknowledged: bool,
     entries: list[dict[str, Any]],
+    current: ConfigSource,
 ) -> str:
     """The canonical digest of an executable restore review.
 
-    Binds the current lab identity, the node identity, the node's current
-    template/image, the archive name and raw manifest digest, the current
-    recipe, the acknowledgement, and every action with its exact
+    Binds the current lab identity, the current source's kind and identity
+    (which disk the baseline was read from), the node identity, the node's
+    current template/image, the archive name and raw manifest digest, the
+    current recipe, the acknowledgement, and every action with its exact
     current/archive target/path/hash metadata — so any content, provenance,
     identity or acknowledgement change yields a different digest. No payload
     or diff text is ever hashed.
     """
     canonical = {
         "lab": lab_id,
+        "current": {"kind": current.kind, "identity": current.identity},
         "node": {"id": node.get("id"), "name": node.get("name")},
         "template": node.get("template"),
         "image": node.get("image"),
@@ -456,8 +459,9 @@ def build_restore_review(
     acknowledged. A template/image mismatch between the archive and the node
     is reported with both identities; while it is unacknowledged the review
     stays a non-executable preview (``acknowledgement_required`` true,
-    ``executable`` false, ``review_digest`` None), and acknowledging makes it
-    executable and binds the acknowledgement into the digest. A
+    ``executable`` false, ``review_digest`` None). Acknowledging an actual
+    mismatch makes the review executable and binds the acknowledgement into
+    the digest; on an exact-match review an acknowledgement binds nothing. A
     crash-consistent archive adds an explicit warning, and every review
     summarizes the stopped-node downtime effect and the action counts.
     """
@@ -475,7 +479,9 @@ def build_restore_review(
         live = node.get(field)
         if archived != live:
             mismatches.append({"field": field, "archive": archived, "current": live})
-    acknowledged = bool(acknowledge_mismatch)
+    # The acknowledgement binds only when an actual mismatch exists: a
+    # gratuitous ack on an exact-match review changes nothing.
+    acknowledged = bool(acknowledge_mismatch) and bool(mismatches)
     executable = acknowledged or not mismatches
 
     entries: list[dict[str, Any]] = []
@@ -530,7 +536,9 @@ def build_restore_review(
         "acknowledged": acknowledged,
         "executable": executable,
         "review_digest": (
-            _restore_review_digest(lab_id, node, archive, recipe, acknowledged, entries)
+            _restore_review_digest(
+                lab_id, node, archive, recipe, acknowledged, entries, current
+            )
             if executable
             else None
         ),
