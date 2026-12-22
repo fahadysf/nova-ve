@@ -443,30 +443,116 @@ def test_publish_config_restore_crashing_before_the_first_rename_leaves_the_orig
     with pytest.raises(DiskOpError) as err:
         publish_config_restore(work, target, staged)
     assert err.value.reason == "restore_publish_failed"
-    # The original is exactly where it was; the failure reported no success.
+    # The failure converged before reporting: the original is exactly where
+    # it was, the leftover stage and the journal are gone, no success was
+    # reported, and no rollback file was left behind.
     assert target.read_bytes() == b"ORIGINAL"
-    assert staged.exists()
+    assert not staged.exists()
+    assert _rollback_names(work) == []
+    assert not (work / DISKS_JOURNAL).exists()
 
-    # The journal names only confined relative entries, with a unique rollback
-    # name and no payload.
+    # Startup recovery has nothing left to do and changes nothing.
+    monkeypatch.setattr(disk_ops.os, "replace", real_replace)
+    recover_disks_journal(work)
+    assert target.read_bytes() == b"ORIGINAL"
+
+
+def test_a_failed_rollback_keeps_recovery_from_publishing_the_stage(tmp_path, monkeypatch):
+    """Stage rename AND rollback rename both fail: the journal must go durable
+    at the rollback phase so recovery boots the ORIGINAL, never the stage."""
+    import app.services.node_disk_ops as disk_ops
+
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "virtioa.qcow2"
+    target.write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    real_replace = os.replace
+    renames = []
+
+    def flaky_rename(src, dst, *args, **kwargs):
+        if Path(dst).name == DISKS_JOURNAL:
+            return real_replace(src, dst, *args, **kwargs)
+        renames.append((Path(src).name, Path(dst).name))
+        if len(renames) in (2, 3):  # stage->target, then rollback->target
+            raise OSError(f"injected failure at rename {len(renames)}")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(disk_ops.os, "replace", flaky_rename)
+
+    with pytest.raises(DiskOpError) as err:
+        publish_config_restore(work, target, staged)
+    assert err.value.reason == "restore_publish_failed"
+
+    # The rollback intent is durable and every byte is where it belongs.
     journal = _read_journal(work)
     assert journal["kind"] == "config-restore"
-    assert journal["phase"] == "publish"
-    assert journal["target"] == "virtioa.qcow2"
-    assert journal["stage"] == ".restore-stage"
+    assert journal["phase"] == "rollback"
+    assert _rollback_names(work) == [journal["rollback"]]
     assert journal["rollback"].startswith(".config-restore-rollback-")
     for name in (journal["target"], journal["stage"], journal["rollback"]):
         assert not Path(name).is_absolute()
         assert ".." not in Path(name).parts
     assert "payload" not in journal
+    assert (work / journal["rollback"]).read_bytes() == b"ORIGINAL"
+    assert staged.read_bytes() == b"RESTORED"
+    assert not target.exists()
 
-    # Startup (or the next operation) converges: the original target exists,
-    # so the leftover stage is dropped and the journal is removed.
+    # The next start boots the ORIGINAL; the stage is never published and the
+    # original is never deleted in its favor.
     monkeypatch.setattr(disk_ops.os, "replace", real_replace)
     recover_disks_journal(work)
+
     assert target.read_bytes() == b"ORIGINAL"
-    assert not staged.exists()
     assert _rollback_names(work) == []
+    assert not staged.exists()
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+def test_a_crash_between_the_rollback_phase_and_the_rollback_rename(tmp_path, monkeypatch):
+    """The process dies after the rollback phase landed but before the
+    rollback rename ran: recovery still boots the ORIGINAL."""
+    import app.services.node_disk_ops as disk_ops
+
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "virtioa.qcow2"
+    target.write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    real_replace = os.replace
+    renames = []
+
+    def crashing_rename(src, dst, *args, **kwargs):
+        if Path(dst).name == DISKS_JOURNAL:
+            return real_replace(src, dst, *args, **kwargs)
+        renames.append((Path(src).name, Path(dst).name))
+        if len(renames) == 2:
+            raise OSError("injected stage rename failure")
+        if len(renames) == 3:
+            raise KeyboardInterrupt  # the process dies mid-converge
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(disk_ops.os, "replace", crashing_rename)
+
+    with pytest.raises(KeyboardInterrupt):
+        publish_config_restore(work, target, staged)
+
+    journal = _read_journal(work)
+    assert journal["phase"] == "rollback"
+    assert (work / journal["rollback"]).read_bytes() == b"ORIGINAL"
+    assert staged.read_bytes() == b"RESTORED"
+    assert not target.exists()
+
+    monkeypatch.setattr(disk_ops.os, "replace", real_replace)
+    recover_disks_journal(work)
+
+    assert target.read_bytes() == b"ORIGINAL"
+    assert _rollback_names(work) == []
+    assert not staged.exists()
     assert not (work / DISKS_JOURNAL).exists()
 
 
@@ -660,6 +746,54 @@ async def test_publish_config_restore_lands_on_the_new_overlay_when_only_the_bas
     assert outcome["outcome"] == "restored"
     assert (work / f"{disk_id}.qcow2").read_bytes() == b"RESTORED-AGAIN"
     assert os.readlink(work / "virtioa.qcow2") == f"{disk_id}.qcow2"
+
+
+async def test_a_new_restore_converges_the_journal_a_crashed_restore_left(
+    client, lab_root, monkeypatch
+):
+    import app.services.node_disk_ops as disk_ops
+
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"ORIGINAL")
+    staged_a = work / ".restore-stage-a"
+    staged_a.write_bytes(b"RESTORED-A")
+
+    # Restore A crashes at the stage rename: the journal stays at publish,
+    # the original sits in the rollback, the stage survived.
+    real_replace = os.replace
+    renames = []
+
+    def crash_stage_rename(src, dst, *args, **kwargs):
+        if Path(dst).name == DISKS_JOURNAL:
+            return real_replace(src, dst, *args, **kwargs)
+        renames.append(1)
+        if len(renames) == 2:
+            raise KeyboardInterrupt  # the process dies mid-publish
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(disk_ops.os, "replace", crash_stage_rename)
+    with pytest.raises(KeyboardInterrupt):
+        NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged_a)
+    monkeypatch.setattr(disk_ops.os, "replace", real_replace)
+
+    assert (work / DISKS_JOURNAL).exists()
+    assert _rollback_names(work) != []
+    assert staged_a.exists()
+    assert not (work / "virtioa.qcow2").exists()
+
+    # Restore B, without any start in between: A's journal converges first.
+    staged_b = work / ".restore-stage-b"
+    staged_b.write_bytes(b"RESTORED-B")
+    outcome = NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged_b)
+
+    assert outcome["outcome"] == "restored"
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED-B"
+    assert _rollback_names(work) == []
+    assert not staged_a.exists()
+    assert not staged_b.exists()
+    assert not (work / DISKS_JOURNAL).exists()
 
 
 async def test_publish_config_restore_refuses_a_running_node(client, lab_root, monkeypatch):

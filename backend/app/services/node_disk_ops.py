@@ -68,8 +68,10 @@ DISKS_JOURNAL = "disks-op.json"
 #: The operations this module implements.
 DISK_OPS = ("migrate", "move", "swap", "detach", "attach", "add", "grow", "delete")
 
-#: The phases a config-restore journal advances through.
-_CONFIG_RESTORE_PHASES = ("publish", "cleanup")
+#: The phases a config-restore journal advances through. ``rollback`` is the
+#: durable intent to put the original back after a failed publication; a
+#: journal at that phase is never completed by publishing the stage.
+_CONFIG_RESTORE_PHASES = ("publish", "rollback", "cleanup")
 
 #: The rollback file's name prefix; the journal keeps the unique full name.
 _CONFIG_RESTORE_ROLLBACK_PREFIX = ".config-restore-rollback-"
@@ -310,8 +312,12 @@ def publish_config_restore(work_dir: Path, target: Path, staged: Path) -> dict[s
     4. the journal re-lands at ``cleanup``; the rollback and any leftover
        stage are unlinked and the journal removed.
 
-    A failure before the new target exists converges immediately — the
-    original target goes back — and reports no success. A failure in the
+    A failure before the new target exists first persists the journal at a
+    durable ``rollback`` phase, then converges immediately — the original
+    target goes back, the leftover stage is dropped, the journal removed —
+    and reports no success. If even the rollback cannot complete, the
+    rollback-phase journal and every byte are left for recovery, which
+    restores the original and never publishes the stage. A failure in the
     post-publication cleanup returns ``restored_cleanup_pending`` with the
     journal retained; startup recovery finishes the deletion. Returns
     ``{"outcome": "restored", "target": <relative name>}``.
@@ -360,13 +366,33 @@ def publish_config_restore(work_dir: Path, target: Path, staged: Path) -> dict[s
             os.replace(target, rollback)
         os.replace(staged, target)
     except OSError as exc:
-        # Converge before reporting: if the original target went aside, bring
-        # it back. The journal stays for recovery to finish the leftovers.
+        # The new target does not exist. Make the rollback intent durable
+        # BEFORE touching anything else: a journal read at ``rollback`` is
+        # completed only by restoring the original, never by publishing the
+        # stage of a restore the API already reported as failed.
+        try:
+            journal["phase"] = "rollback"
+            _persist_journal(root, journal)
+        except OSError:
+            pass  # the publish-phase journal still names the same bytes
         try:
             if rollback.exists() and not target.exists():
                 os.replace(rollback, target)
+        except OSError as rollback_exc:
+            # Leave the rollback-phase journal and every byte for recovery.
+            raise DiskOpError(
+                500,
+                "Publishing the restored disk failed and the original could not "
+                f"be restored automatically: {rollback_exc}",
+                reason="restore_publish_failed",
+            ) from exc
+        # The original is back: drop the leftover stage and the journal.
+        try:
+            staged.unlink(missing_ok=True)
+            _remove_journal(root)
+            _fsync_directory(root)
         except OSError:
-            pass
+            pass  # recovery finishes the leftovers
         raise DiskOpError(
             500, f"Publishing the restored disk failed: {exc}", reason="restore_publish_failed"
         ) from exc
@@ -387,12 +413,15 @@ def publish_config_restore(work_dir: Path, target: Path, staged: Path) -> dict[s
 def _recover_config_restore(work_dir: Path, journal: dict[str, Any]) -> dict[str, Any]:
     """Converge a crashed config restore from the files that survived it.
 
-    * target exists — the original before the first rename, or the published
-      stage after the second: either way the restore converged; only the
-      rollback and any leftover stage are dropped.
-    * target absent, stage present — the verified stage becomes the target,
-      then the rollback and journal are cleaned up.
-    * target and stage absent, rollback present — the original goes back.
+    * target exists — the original before the first rename, the published
+      stage after the second, or the restored original after a failed
+      publication: either way the restore converged; only the rollback and
+      any leftover stage are dropped.
+    * target absent, stage present (``publish`` phase) — the verified stage
+      becomes the target, then the rollback and journal are cleaned up.
+    * target absent, rollback present (``rollback`` phase) — a publication the
+      API reported as failed: the original goes back and the stage is never
+      published.
     * anything else — a corrupt or impossible journal: raise, keep the
       journal and every byte it names for an operator; the only disk is never
       unlinked on a guess.
@@ -415,6 +444,22 @@ def _recover_config_restore(work_dir: Path, journal: dict[str, Any]) -> dict[str
         _remove_journal(root)
         _fsync_directory(root)
         return {"kind": "config-restore", "completed": True}
+    if journal.get("phase") == "rollback":
+        # The failure path persisted the intent before acting on it: restore
+        # the original, drop the stage, and never the other way around.
+        _reject_restore_symlink(rollback, label="rollback")
+        if rollback.exists():
+            os.replace(rollback, target)
+            drop_leftovers()
+            _remove_journal(root)
+            _fsync_directory(root)
+            return {"kind": "config-restore", "completed": True}
+        raise DiskOpError(
+            500,
+            "The config-restore rollback is missing; the node's original data "
+            "cannot be recovered automatically. The journal is preserved.",
+            reason="restore_incomplete",
+        )
     if stage.is_symlink() or stage.exists():
         _reject_restore_symlink(stage, label="stage")
         os.replace(stage, target)
@@ -500,6 +545,9 @@ class NodeDiskOperations:
         with self.runtime._node_lifecycle_lock(lab_id, node_id):
             if self.runtime.is_node_running(lab_id, node_id):
                 raise DiskOpError(409, _RUNNING_MESSAGE, reason="node_running")
+            # A crash may have left a journal (a restore mid-publish, a disk
+            # operation mid-flight): converge it before resolving anything new.
+            self._recover(work_dir)
             target = self._resolve_restore_target(node, work_dir)
             return publish_config_restore(work_dir, target, staged)
 
