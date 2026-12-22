@@ -352,7 +352,9 @@ class GuestfishProcessRunner:
     wildcard) mounts every filesystem read-only and lists the wildcard
     directories, unique ``echo`` markers separating the listings in the
     combined stdout/stderr stream; a final boot mounts them again and
-    downloads every candidate.
+    downloads every candidate. The restore writer subclasses this runner
+    and reuses the enumeration, session and resolution machinery; its
+    writable sessions live in :mod:`app.services.node_config_restore`.
     """
 
     def extract(
@@ -454,15 +456,20 @@ class GuestfishProcessRunner:
         return mounts
 
     @staticmethod
-    def _mount_script(mounts: list[tuple[str, str]]) -> list[str]:
-        """The mount prologue shared by the resolve and download sessions.
+    def _mount_script(
+        mounts: list[tuple[str, str]], read_only: bool = True
+    ) -> list[str]:
+        """The mount prologue shared by the resolve, download and write sessions.
 
         Every command carries guestfish's ignore-errors prefix (``-``): a
         swap partition that slipped through, an unreadable filesystem or
-        a failed mount must never abort the session.
+        a failed mount must never abort the session. The capture always
+        mounts read-only; the restore writer (#767) passes
+        ``read_only=False`` to mount its target filesystems writable.
         """
+        verb = "mount-ro" if read_only else "mount"
         return [f"-mkmountpoint {mountpoint}" for _, mountpoint in mounts] + [
-            f"-mount-ro {device} {mountpoint}" for device, mountpoint in mounts
+            f"-{verb} {device} {mountpoint}" for device, mountpoint in mounts
         ]
 
     def _resolve_wildcards(
