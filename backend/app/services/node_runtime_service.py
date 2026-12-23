@@ -2699,6 +2699,44 @@ class NodeRuntimeService:
             return entry["state"] in ("running", "unknown", "reserved")
         return self._runtime_record(lab_id, node_id) is not None
 
+    def node_may_be_running(self, lab_id: str, node_id: int) -> bool:
+        """Whether this host's runtime record cannot prove the node stopped (#782).
+
+        Unlike ``is_node_running``, anything that cannot be verified counts as running.
+        """
+        try:
+            runtime = self._runtime_record(lab_id, node_id, include_stopped=True, require_valid=True)
+        except NodeRuntimeError:
+            return True
+        if not runtime:
+            return False
+        if runtime.get("kind") == "dynamips":
+            from app.services.runtime.dynamips import DynamipsLauncher
+
+            return DynamipsLauncher.instance().vm_running_state(
+                str(runtime.get("vm_name") or ""),
+                runtime.get("hypervisor_port"),
+                runtime.get("hypervisor_pid"),
+            ) is not False
+        if runtime.get("kind") != "docker":
+            return self._is_runtime_alive(runtime)
+        # ``_is_docker_running`` reads every failed inspect as stopped.
+        docker = self._resolve_binary("docker")
+        name = runtime.get("container_name")
+        if not docker or not name:
+            return True
+        try:
+            result = subprocess.run(
+                [docker, "--host", self.settings.DOCKER_HOST, "inspect", "-f", "{{.State.Running}}", name],
+                capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return True
+        if not result.returncode:
+            return result.stdout.strip() != "false"
+        reason = result.stderr.lower()
+        return "no such object" not in reason and "no such container" not in reason
+
     def runtime_generation(self, lab_id: str, node_id: int) -> str | None:
         """Identity of the node's current runtime instance (#429).
 

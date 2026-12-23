@@ -69,6 +69,7 @@ from app.services.html5_service import Html5SessionError, Html5SessionService, t
 from app.services.lab_annotations import read_annotations
 from app.services.lab_lock import LabLockTimeout, lab_lock_async
 from app.services.lab_paths import find_runtime_lab_path, lab_identity, publish_runtime_event, read_canonical_lab
+from app.services.lab_relocation import follow_moved_labs, relocation_lab_id, require_labs_stopped
 from app.services.mac_address import is_unicast_mac
 from app.services.node_settings import (
     NODE_FIELDS_EDITABLE_WHILE_RUNNING,
@@ -1091,6 +1092,8 @@ async def update_lab(
             "status": "fail",
             "message": str(e),
         }
+    if request.name is not None:
+        await cluster_service.require_state(db)
     async with lab_membership_lock(scoped_path):
         lab = await lab_service.get_lab_by_filename(scoped_path)
         if not lab:
@@ -1106,6 +1109,15 @@ async def update_lab(
                 current = None
             if (refusal := _lab_identity_refusal(current, expected_lab_id)) is not None:
                 return refusal
+        # #782: the name is what consoles and recordings show for running nodes.
+        if request.name is not None and request.name != lab.name:
+            try:
+                data = json.loads(_lab_file_path(lab.filename).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            await require_labs_stopped(
+                [(lab.filename, data if isinstance(data, dict) else None, getattr(lab, "id", None))]
+            )
 
         update_fields = request.model_dump(exclude_unset=True)
         # #300: snapshot the fields about to change for the audit trail.
@@ -5121,6 +5133,8 @@ async def move_lab(
     except (FileNotFoundError, NotADirectoryError):
         return {"code": 409, "status": "fail", "message": "The destination folder changed (60039)."}
 
+    await cluster_service.require_state(db)
+
     # Re-resolve both paths under their membership locks after any folder move.
     cancelled = False
     async with lab_membership_lock(scoped_path, new_relative):
@@ -5146,6 +5160,11 @@ async def move_lab(
         check_authorized_lab_identity(scoped_path, lab_identity(data) if isinstance(data, dict) else None)
         if (refusal := _lab_identity_refusal(data, expected_lab_id)) is not None:
             return refusal
+        row_id = getattr(lab, "id", None)
+        lab_data = data if isinstance(data, dict) else None
+        await require_labs_stopped([(scoped_path, lab_data, row_id)])
+        # Copied now: a failed placement flush expires the row.
+        lab_name = getattr(lab, "name", None)
         try:
             lab_id = recording_lab_id(source, data if isinstance(data, dict) else {})
             source_recordings = lab_recordings_dir(source, lab_id)
@@ -5202,6 +5221,11 @@ async def move_lab(
                 "status": "fail",
                 "message": "Lab move failed (60039).",
             }
+        if moved_id := relocation_lab_id(lab_data, row_id):
+            _, cancelled_in_follow = await wait_for_mutation(
+                asyncio.create_task(follow_moved_labs(db, {moved_id: new_relative}))
+            )
+            cancelled = cancelled or cancelled_in_follow
 
     await notify_after_mutation(
         audit_service.record(
@@ -5210,7 +5234,7 @@ async def move_lab(
             target_type="lab",
             target_id=f"/{new_relative}",
             # The lab row's name, falling back to the file stem for imports.
-            target_name=getattr(lab, "name", None) or source.stem,
+            target_name=lab_name or source.stem,
             lab_path=f"/{new_relative}",
             detail={"from": f"/{scoped_path}", "to": f"/{new_relative}"},
         ),

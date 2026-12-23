@@ -20,6 +20,7 @@ from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import cluster_service
 from app.services.folder_service import FolderService, _normalize_folder_path, folder_mutation_lock
 from app.services.guacamole_db_service import forget_passwords_later
+from app.services.lab_relocation import follow_moved_labs, relocation_lab_id, require_labs_stopped
 from app.services.node_runtime_service import NodeRuntimeError
 from app.services import audit_service
 from app.services.lab_service import LabService, cleanup_folder_lab_runtime, read_folder_labs
@@ -394,6 +395,16 @@ async def rename_folder(
         await _require_folder_mutation_ownership(current_user, old_prefix, descendants)
         if current_user.role != "admin" and new_prefix == "Shared":
             raise PermissionError("Access denied.")
+        row_ids = {lab.filename: getattr(lab, "id", None) for lab in descendants}
+        folder_labs = await asyncio.to_thread(read_folder_labs, old_prefix, unique_ids=False)
+        await require_labs_stopped(
+            [(filename, data, row_ids.get(filename)) for filename, data in folder_labs]
+        )
+        moved = {
+            lab_id: f"{new_prefix}/{filename[len(old_prefix) + 1:]}"
+            for filename, data in folder_labs
+            if (lab_id := relocation_lab_id(data, row_ids.get(filename)))
+        }
         FolderService.rename_folder(old_prefix, new_prefix)
         try:
             for lab in descendants:
@@ -407,10 +418,12 @@ async def rename_folder(
             finally:
                 await db.rollback()
             raise
+        await follow_moved_labs(db, moved)
 
     try:
         old_prefix = _normalize_folder_path(_scoped_folder_path(current_user, folder_path, treat_as_absolute=True))
         new_prefix = _normalize_folder_path(_scoped_folder_path(current_user, request.path, treat_as_absolute=False))
+        await cluster_service.require_state(db)
         async with folder_mutation_lock():
             _, cancelled = await wait_for_mutation(asyncio.create_task(rename_and_commit(old_prefix, new_prefix)))
     except FileNotFoundError as e:
