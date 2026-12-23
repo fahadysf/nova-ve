@@ -1393,12 +1393,57 @@ def test_review_config_backup_restore_reports_a_legacy_node_with_no_media(backup
     assert refused.value.reason == "no_disk"
 
 
-def test_review_config_backup_restore_is_local_only_until_task_11(backup_env, monkeypatch):
-    recipe = _prepare_restore_node(backup_env)
-    entry = {"lab_id": "lab-cfg", "node_id": 7, "revision": 4}
-    monkeypatch.setattr(NodeRuntimeService, "_routed", lambda self, lab_data, node_id: entry)
+def test_remote_restore_review_routes_to_the_agent_before_any_local_read(backup_env, monkeypatch):
+    # No archives are published and the node has no disk: any local read
+    # would refuse, so a result proves the query went to the compute agent.
+    queries = []
+    review = {
+        "archive": {"name": "20260101T000000Z-stopped.tar", "manifest_sha256": "b" * 64},
+        "executable": True,
+        "counts": {"create": 0, "replace": 1, "unchanged": 0, "disk_only": 0},
+        "files": [
+            {
+                "path": "/config/config.boot",
+                "action": "replace",
+                "current_sha256": "e" * 64,
+                "archive_sha256": "d" * 64,
+            }
+        ],
+        "review_digest": "c" * 64,
+    }
 
-    with pytest.raises(NodeRuntimeError, match="another compute host"):
+    class FakeCluster:
+        loaded = True
+
+        def query(self, name, entry, **args):
+            queries.append((name, dict(entry), args))
+            return dict(review)
+
+    entry = _route_everywhere(monkeypatch, FakeCluster())
+
+    result = backup_env.service.review_config_backup_restore(
+        backup_env.lab_data, 7, "20260101T000000Z-stopped.tar", acknowledge_mismatch=True
+    )
+
+    assert result == review
+    assert queries == [(
+        "config_backup_restore_review", entry,
+        {"archive_name": "20260101T000000Z-stopped.tar", "acknowledge_mismatch": True},
+    )]
+
+
+def test_remote_restore_review_reports_the_agents_refusal_as_a_runtime_error(
+    backup_env, monkeypatch
+):
+    class FailingCluster:
+        loaded = True
+
+        def query(self, name, entry, **args):
+            raise ClusterError("node_running", "Stop the node first.", status=409)
+
+    _route_everywhere(monkeypatch, FailingCluster())
+
+    with pytest.raises(NodeRuntimeError, match="Stop the node first"):
         backup_env.service.review_config_backup_restore(
             backup_env.lab_data, 7, "20260101T000000Z-stopped.tar"
         )

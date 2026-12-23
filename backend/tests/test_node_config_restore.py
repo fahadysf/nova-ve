@@ -1368,6 +1368,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.routers import labs
+from app.services.cluster.protocol import ClusterError
 from app.services.node_config_diff import ConfigDiffEngine
 from app.services.node_disk_ops import DiskOpError, NodeDiskOperations
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
@@ -1881,14 +1882,97 @@ def test_restore_with_the_real_publisher_never_deadlocks_on_the_lifecycle_lock(
     assert renamed == [(env.work_dir / "virtioa.qcow2", staged.stage)]
 
 
-def test_restore_is_local_only_until_task_11(backup_env, monkeypatch):
-    env = backup_env
+# ---------------------------------------------------------------------------
+# Cluster placement: the restore runs on the compute agent (#767, task 11)
+# ---------------------------------------------------------------------------
+
+ROUTED_RESTORE_RESULT = {
+    "archive": {"name": "20260101T000000Z-stopped.tar", "manifest_sha256": "b" * 64},
+    "review_digest": "c" * 64,
+    "counts": {"create": 0, "replace": 1, "unchanged": 0, "disk_only": 0},
+    "files": [
+        {
+            "path": "/config/config.boot",
+            "action": "replace",
+            "fs": "/dev/sda3",
+            "disk_path": "/config/config.boot",
+            "sha256": "d" * 64,
+            "bytes": 42,
+        }
+    ],
+    "target": "virtioa.qcow2",
+    "outcome": "restored",
+}
+
+
+def _route_restore_to(cluster, monkeypatch):
     entry = {"lab_id": "lab-cfg", "node_id": 7, "revision": 4}
     monkeypatch.setattr(NodeRuntimeService, "_routed", lambda self, lab_data, node_id: entry)
+    monkeypatch.setattr(NodeRuntimeService, "_cluster", staticmethod(lambda: cluster))
+    return entry
 
-    with pytest.raises(NodeRuntimeError, match="another compute host"):
-        env.service.restore_config_backup(
-            env.lab_data, 7, "20260101T000000Z-stopped.tar", "a" * 64,
+
+def test_remote_restore_routes_the_operation_before_any_local_engine_or_publisher(
+    backup_env, monkeypatch
+):
+    operations = []
+
+    class FakeCluster:
+        loaded = True
+
+        def run_operation(self, action, lab_data, entry, **extra):
+            operations.append((action, lab_data["id"], dict(entry), extra))
+            return {
+                **ROUTED_RESTORE_RESULT,
+                "diff": "payload text must never ride an operation record",
+            }
+
+    entry = _route_restore_to(FakeCluster(), monkeypatch)
+
+    for acknowledge_mismatch in (False, True):
+        operations.clear()
+        engine = RecordingEngine()
+        publisher = RecordingPublisher()
+
+        result = backup_env.service.restore_config_backup(
+            backup_env.lab_data, 7, "20260101T000000Z-stopped.tar", "c" * 64,
+            acknowledge_mismatch=acknowledge_mismatch,
+            engine=engine, publisher=publisher,
+        )
+
+        assert result == ROUTED_RESTORE_RESULT
+        assert operations == [(
+            "config_restore", "lab-cfg", entry,
+            {
+                "archive_name": "20260101T000000Z-stopped.tar",
+                "review_digest": "c" * 64,
+                "acknowledge_mismatch": acknowledge_mismatch,
+            },
+        )]
+        # The local engine and publisher never ran, and nothing but the
+        # metadata/digest/count/outcome fields came back.
+        assert engine.calls == [] and publisher.calls == []
+        assert "payload text" not in json.dumps(result)
+
+
+def test_remote_restore_reports_the_agents_refusal_as_a_runtime_error(
+    backup_env, monkeypatch
+):
+    class FailingCluster:
+        loaded = True
+
+        def run_operation(self, action, lab_data, entry, **extra):
+            raise ClusterError(
+                "stale_review",
+                "The node's configuration changed since the review.",
+                status=409,
+            )
+
+    _route_restore_to(FailingCluster(), monkeypatch)
+
+    with pytest.raises(NodeRuntimeError, match="configuration changed"):
+        backup_env.service.restore_config_backup(
+            backup_env.lab_data, 7, "20260101T000000Z-stopped.tar", "c" * 64,
             engine=RecordingEngine(), publisher=RecordingPublisher(),
         )
 

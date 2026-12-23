@@ -98,7 +98,9 @@ class RemoteAgent:
         return self._request("GET", f"/operations/{operation_id}").json()
 
     def execute(self, request: dict[str, Any]) -> dict[str, Any]:
-        timeout = 900 if request.get("action") in ("start", "iol_snapshot", "config_backup") else 180
+        timeout = 900 if request.get("action") in (
+            "start", "iol_snapshot", "config_backup", "config_restore"
+        ) else 180
         return self._request("POST", "/operations", json=request, timeout=timeout).json()
 
     def query(self, name: str, lab_id: str, node_id: int, args: dict[str, Any]) -> Any:

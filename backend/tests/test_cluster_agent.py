@@ -5,6 +5,7 @@ import asyncio
 import re
 import hashlib
 import io
+import json
 import socket
 import ssl
 import sys
@@ -91,6 +92,121 @@ def test_config_backup_diff_query_forwards_arguments_and_maps_refusals(cluster_e
     assert caught.value.reason == "node_running"
     assert caught.value.status == 409
     assert caught.value.message == "Stop the node before comparing."
+
+
+def test_config_restore_review_query_forwards_arguments_and_maps_refusals(cluster_env, monkeypatch):
+    """The restore review answers on the owning host; refusals keep their status."""
+    from app.services.node_config_backup import ConfigBackupError
+
+    core = AgentCore(mirror_labs=True)
+    lab = {"id": LAB_ID, "nodes": {"1": node(1)}}
+    calls = []
+
+    def fake_review(self, lab_data, node_id, archive_name, acknowledge_mismatch=False):
+        calls.append((lab_data, node_id, archive_name, acknowledge_mismatch))
+        return {"review_digest": "ab" * 32, "executable": True, "files": [], "counts": {}}
+
+    monkeypatch.setattr(NodeRuntimeService, "review_config_backup_restore", fake_review)
+    result = core.query(
+        "config_backup_restore_review", LAB_ID, 1,
+        {"lab": lab, "archive_name": "20260101T000000Z-stopped.tar", "acknowledge_mismatch": True},
+    )
+
+    assert result["review_digest"] == "ab" * 32
+    assert calls == [(lab, 1, "20260101T000000Z-stopped.tar", True)]
+
+    def refused(self, lab_data, node_id, archive_name, acknowledge_mismatch=False):
+        raise ConfigBackupError("node_running", "Stop the node before reviewing.", status=409)
+
+    monkeypatch.setattr(NodeRuntimeService, "review_config_backup_restore", refused)
+    with pytest.raises(ClusterError) as caught:
+        core.query(
+            "config_backup_restore_review", LAB_ID, 1,
+            {"lab": lab, "archive_name": "20260101T000000Z-stopped.tar"},
+        )
+
+    assert caught.value.reason == "node_running"
+    assert caught.value.status == 409
+    assert caught.value.message == "Stop the node before reviewing."
+
+
+def test_config_restore_operation_invokes_the_runtime_with_exact_params_and_redacts(
+    cluster_env, monkeypatch
+):
+    """The action stages and publishes on the owning host; the operation
+    record carries metadata, digests, counts and the outcome only."""
+    from app.services.node_config_backup import ConfigBackupError
+
+    core = AgentCore(mirror_labs=True)
+    calls = []
+
+    def fake_restore(self, lab_data, node_id, archive_name, review_digest,
+                     acknowledge_mismatch=False):
+        calls.append({
+            "node_id": node_id,
+            "archive_name": archive_name,
+            "review_digest": review_digest,
+            "acknowledge_mismatch": acknowledge_mismatch,
+        })
+        return {
+            "archive": {"name": "20260101T000000Z-stopped.tar", "manifest_sha256": "b" * 64},
+            "review_digest": "c" * 64,
+            "counts": {"create": 0, "replace": 1, "unchanged": 0, "disk_only": 0},
+            "files": [
+                {"path": "/config/config.boot", "action": "replace", "sha256": "d" * 64, "bytes": 42}
+            ],
+            "target": "virtioa.qcow2",
+            "outcome": "restored",
+            "diff": "payload text must never ride an operation record",
+        }
+
+    monkeypatch.setattr(NodeRuntimeService, "restore_config_backup", fake_restore)
+    req = request("op-restore-1", 7, "config_restore")
+    req["archive_name"] = "20260101T000000Z-stopped.tar"
+    req["review_digest"] = "c" * 64
+    req["acknowledge_mismatch"] = True
+    record = core.execute(req)
+
+    assert record["state"] == "succeeded"
+    assert calls == [{
+        "node_id": 1,
+        "archive_name": "20260101T000000Z-stopped.tar",
+        "review_digest": "c" * 64,
+        "acknowledge_mismatch": True,
+    }]
+    for key in ("archive", "review_digest", "counts", "files", "target", "outcome"):
+        assert key in record
+    assert "payload text" not in json.dumps(record)
+
+    def refused(self, lab_data, node_id, archive_name, review_digest,
+                acknowledge_mismatch=False):
+        raise ConfigBackupError("stale_review", "The review is stale.", status=409)
+
+    monkeypatch.setattr(NodeRuntimeService, "restore_config_backup", refused)
+    req = request("op-restore-2", 8, "config_restore")
+    req["archive_name"] = "20260101T000000Z-stopped.tar"
+    req["review_digest"] = "c" * 64
+    record = core.execute(req)
+
+    assert record["state"] == "failed"
+    assert "stale" in record["error"]
+
+
+def test_config_restore_uses_the_long_execute_timeout(monkeypatch):
+    seen = []
+
+    def fake_request(self, method, path, *, timeout=15, **kwargs):
+        seen.append(timeout)
+        return SimpleNamespace(json=lambda: {})
+
+    monkeypatch.setattr(RemoteAgent, "_request", fake_request)
+    agent = RemoteAgent(HOST_ID, "127.0.0.1", 443, None)
+
+    agent.execute({"action": "config_restore"})
+    agent.execute({"action": "config_backup"})
+    agent.execute({"action": "stop"})
+
+    assert seen == [900, 900, 180]
 
 
 def test_operation_ids_are_idempotent_and_revisions_fence_delayed_requests(cluster_env, runtime):

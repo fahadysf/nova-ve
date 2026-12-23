@@ -41,7 +41,7 @@ _logger = logging.getLogger("nova-ve.cluster.agent")
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _ACTIONS = (
     "start", "stop", "wipe", "reconcile_links",
-    "iol_snapshot", "nvram_snapshot", "config_backup", "config_purge",
+    "iol_snapshot", "nvram_snapshot", "config_backup", "config_purge", "config_restore",
 )
 
 
@@ -226,6 +226,20 @@ class AgentCore:
                 # The manifest rides back inside the operation record so the
                 # controller can report what was captured (never file contents).
                 outcome.update(runtime.capture_config_backup(lab, node_id) or {})
+            elif action == "config_restore":
+                # Metadata, digests, counts and the outcome only — never
+                # configuration text, which the runtime result never carries.
+                restored = runtime.restore_config_backup(
+                    lab, node_id,
+                    str(request.get("archive_name") or ""),
+                    str(request.get("review_digest") or ""),
+                    acknowledge_mismatch=bool(request.get("acknowledge_mismatch")),
+                ) or {}
+                outcome.update({
+                    key: restored[key]
+                    for key in ("archive", "review_digest", "counts", "files", "target", "outcome")
+                    if key in restored
+                })
             else:
                 outcome["links"] = self._reconcile_links(runtime, lab, lab_id, node_id)
         except Exception as exc:  # noqa: BLE001 - every failure is reported, never lost
@@ -505,6 +519,17 @@ class AgentCore:
                         lab, node_id,
                         str(args.get("left_archive") or ""),
                         args.get("right_archive"),
+                    )
+                except ConfigBackupError as exc:
+                    raise ClusterError(exc.reason, exc.message, status=exc.status) from exc
+            if name == "config_backup_restore_review":
+                from app.services.node_config_backup import ConfigBackupError
+
+                try:
+                    return runtime.review_config_backup_restore(
+                        lab, node_id,
+                        str(args.get("archive_name") or ""),
+                        acknowledge_mismatch=bool(args.get("acknowledge_mismatch")),
                     )
                 except ConfigBackupError as exc:
                     raise ClusterError(exc.reason, exc.message, status=exc.status) from exc

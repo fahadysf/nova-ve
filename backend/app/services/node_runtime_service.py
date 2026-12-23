@@ -2545,15 +2545,18 @@ class NodeRuntimeService:
         """Preview exactly what restoring ``archive_name`` would change (#767).
 
         The result is a preview: nothing is written to the guest, no archive
-        is published and nothing is restored. Local only — routing a node's
-        review to its compute agent is a later task.
+        is published and nothing is restored. A node owned by another compute
+        host routes the whole preview there, before any local archive or disk
+        is read (#767, task 11).
         """
         lab_id = self._lab_id(lab_data)
-        if self._routed(lab_data, node_id) is not None:
-            raise NodeRuntimeError(
-                "Configuration restore review is not yet available for nodes "
-                "owned by another compute host."
-            )
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().query(
+                    "config_backup_restore_review", entry,
+                    archive_name=archive_name, acknowledge_mismatch=acknowledge_mismatch,
+                )
         node = self._config_backup_node(lab_data, node_id)
         work_dir = self._work_dir(lab_id, node_id)
         with self._node_lifecycle_lock(lab_id, node_id):
@@ -2592,9 +2595,11 @@ class NodeRuntimeService:
     ) -> dict[str, Any]:
         """Restore a reviewed configuration archive into the stopped node (#767).
 
-        Local, single-effective-disk QEMU nodes only — cluster routing is a
-        later task. The supplied ``review_digest`` is checked against a
-        review recomputed under the node's lifecycle lock: a missing or
+        A node owned by another compute host routes the whole restore to that
+        host as a ``config_restore`` operation, before anything local is read;
+        only the metadata/digest/count/outcome fields of the result come back
+        (#767, task 11). Locally, the supplied ``review_digest`` is checked
+        against a review recomputed under the node's lifecycle lock: a missing or
         invalid digest is ``review_required`` (422), a digest that no longer
         matches is ``stale_review`` (409), and an unacknowledged identity
         mismatch stays ``mismatch_ack_required`` (409); running, recipe,
@@ -2621,11 +2626,18 @@ class NodeRuntimeService:
         from app.services.node_config_backup import _resolve_node_image
 
         lab_id = self._lab_id(lab_data)
-        if self._routed(lab_data, node_id) is not None:
-            raise NodeRuntimeError(
-                "Configuration restore is not yet available for nodes owned by "
-                "another compute host."
-            )
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
+                result = self._cluster().run_operation(
+                    "config_restore", lab_data, entry,
+                    archive_name=archive_name, review_digest=review_digest,
+                    acknowledge_mismatch=acknowledge_mismatch,
+                )
+            keys = ("archive", "review_digest", "counts", "files", "target", "outcome")
+            return {
+                key: result[key] for key in keys if isinstance(result, dict) and key in result
+            }
         node = self._config_backup_node(lab_data, node_id)
         work_dir = self._work_dir(lab_id, node_id)
         digest = self._require_review_digest(review_digest)
