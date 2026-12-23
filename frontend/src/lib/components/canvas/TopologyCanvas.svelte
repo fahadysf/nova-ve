@@ -6,6 +6,7 @@
   import { onMount } from 'svelte';
   import { writable, get } from 'svelte/store';
   import {
+    Archive,
     Check,
     ChevronLeft,
     Download,
@@ -55,6 +56,7 @@
   import ThemeToggle from '$lib/components/ThemeToggle.svelte';
   import CustomNode from '$lib/components/canvas/CustomNode.svelte';
   import NodeConfigModal from '$lib/components/canvas/NodeConfigModal.svelte';
+  import ConfigBackupsDialog from '$lib/components/canvas/ConfigBackupsDialog.svelte';
   import NetworkNode from '$lib/components/canvas/NetworkNode.svelte';
   import LinkEdge from '$lib/components/canvas/LinkEdge.svelte';
   import AnnotationLayer from '$lib/components/canvas/AnnotationLayer.svelte';
@@ -113,6 +115,7 @@
     type DragLinkSnapshot,
   } from '$lib/stores/dragLink';
   import type {
+    ConfigCapabilities,
     LabDefaults,
     LabViewport,
     Link,
@@ -473,6 +476,8 @@
   /** Node awaiting config-backup purge confirmation (#694). */
   let nodePurgeConfirm: { id: number; name: string } | null = null;
   let nodePurgeBusy = false;
+  /** Node whose configuration backups the dialog is reviewing (#767). */
+  let configBackupsNode: NodeData | null = null;
 
   // #268 — the node the context menu currently targets. The Console entry
   // renders one pill per available console mode from this node's config.
@@ -1727,6 +1732,21 @@
   function supportsIolSnapshots(node: NodeData) {
     if (node.config_capabilities) return node.config_capabilities.snapshot === 'nvram';
     return node.type === 'iol' || node.type === 'iou';
+  }
+
+  /** #767 — the node's own declared config capabilities win; otherwise the resolved template's. */
+  function resolveNodeConfigCapabilities(node: NodeData): ConfigCapabilities | null {
+    return (
+      node.config_capabilities ??
+      findNodeTemplate(nodeCatalog?.templates ?? [], node)?.config ??
+      null
+    );
+  }
+
+  /** Disk config backups (#428) and their comparison exist only for QEMU nodes whose resolved capabilities declare a disk snapshot. */
+  function supportsConfigBackups(node: NodeData) {
+    if (node.type !== 'qemu') return false;
+    return resolveNodeConfigCapabilities(node)?.snapshot === 'disk';
   }
 
   function nvramSnapshotPath(labId: string, nodeId: number, node: NodeData) {
@@ -3707,6 +3727,19 @@
             <span>Purge backups…</span><Trash2 class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
           </button>
         {/if}
+        {#if menuNode && supportsConfigBackups(menuNode)}
+          <button
+            type="button"
+            class="menu-item"
+            data-testid="node-menu-config-backups"
+            on:click|preventDefault|stopPropagation={() => {
+              configBackupsNode = menuNode;
+              closeMenu();
+            }}
+          >
+            <span>Config backups…</span><Archive class="h-3.5 w-3.5 text-gray-400" aria-hidden="true" />
+          </button>
+        {/if}
         <!-- #268: one clickable row per console session — the primary, plus
              a "2nd" row when the node declares a secondary console. The
              console type rides as small right-aligned text next to the
@@ -4016,6 +4049,15 @@
       testId="node-purge-confirm"
       on:confirm={confirmNodePurge}
       on:cancel={() => (nodePurgeConfirm = null)}
+    />
+  {/if}
+  {#if configBackupsNode}
+    <ConfigBackupsDialog
+      labId={labId}
+      nodeId={configBackupsNode.id}
+      nodeName={configBackupsNode.name || `node ${configBackupsNode.id}`}
+      nodeStopped={configBackupsNode.status === 0 && !configBackupsNode.transientStatus}
+      on:close={() => (configBackupsNode = null)}
     />
   {/if}
   <div hidden={hideNetworkModal} inert={hideNetworkModal}>
