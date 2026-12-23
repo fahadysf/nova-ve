@@ -51,7 +51,12 @@ from tests.test_lab_build_api import labs  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.asyncio
 
-NEVER_TOOLS = {"delete_lab", "request_lab_deletion", "move_lab", "clone_lab", "build_lab", "apply_lab_edit", "set_lab_layout"}
+NEVER_TOOLS = {
+    "delete_lab", "request_lab_deletion", "move_lab", "clone_lab", "build_lab", "apply_lab_edit", "set_lab_layout",
+    # #782: folders, sharing and ownership stay with the user.
+    "create_folder", "rename_folder", "request_folder_deletion", "get_folder_deletion_approval", "delete_folder",
+    "rename_lab", "share_lab", "unshare_lab", "transfer_lab_owner", "transfer_folder_owner",
+}
 
 
 # -- helpers ----------------------------------------------------------------------------
