@@ -3526,7 +3526,7 @@ async def review_config_backup_restore(
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
     except ConfigBackupError as e:
-        return _json_error(e.status, {"code": e.status, "status": "fail", "message": e.message})
+        return _json_error(e.status, {"code": e.status, "status": "fail", "message": e.message, "reason": e.reason})
     except NodeRuntimeError as e:
         return _json_error(400, {"code": 400, "status": "fail", "message": str(e)})
     except PermissionError as e:

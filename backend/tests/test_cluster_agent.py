@@ -189,7 +189,56 @@ def test_config_restore_operation_invokes_the_runtime_with_exact_params_and_reda
     record = core.execute(req)
 
     assert record["state"] == "failed"
+    assert record["reason"] == "stale_review"
+    assert record["status"] == 409
     assert "stale" in record["error"]
+
+
+def test_run_operation_raises_with_the_recorded_refusal_status():
+    """A failed config_restore record carries its typed refusal through the
+    registry; records without a status keep the historical 400."""
+    from app.services.cluster.registry import ClusterRegistry
+
+    registry = ClusterRegistry()
+    registry.local_id = "host-a"
+    registry.hosts["host-b"] = {"id": "host-b", "name": "b", "is_local": False}
+    entry = {
+        "lab_id": LAB_ID, "node_id": 1, "state": "stopped",
+        "host_id": "host-b", "data_host_id": "host-b", "revision": 3,
+    }
+    registry.placements[(LAB_ID, 1)] = dict(entry)
+
+    class RefusingAgent:
+        def __init__(self, result):
+            self._result = result
+
+        def execute(self, request):
+            return dict(self._result, operation_id=request["operation_id"])
+
+    refusal = {
+        "state": "failed",
+        "error": "The node's configuration changed since the review.",
+        "reason": "stale_review",
+        "status": 409,
+        "running": False,
+        "has_data": True,
+    }
+    registry.agent_factory = lambda host: RefusingAgent(refusal)
+    with pytest.raises(ClusterError) as caught:
+        registry.run_operation("config_restore", {"id": LAB_ID}, dict(entry))
+    assert caught.value.reason == "stale_review"
+    assert caught.value.status == 409
+    assert "configuration changed" in caught.value.message
+
+    # A record without a recorded status (every other action today) is
+    # unchanged: reason when present, HTTP 400.
+    registry.agent_factory = lambda host: RefusingAgent(
+        {"state": "failed", "error": "boom", "running": False, "has_data": True}
+    )
+    with pytest.raises(ClusterError) as caught:
+        registry.run_operation("config_backup", {"id": LAB_ID}, dict(entry))
+    assert caught.value.reason == "operation_failed"
+    assert caught.value.status == 400
 
 
 def test_config_restore_uses_the_long_execute_timeout(monkeypatch):

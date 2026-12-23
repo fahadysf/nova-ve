@@ -1432,7 +1432,7 @@ def test_remote_restore_review_routes_to_the_agent_before_any_local_read(backup_
     )]
 
 
-def test_remote_restore_review_reports_the_agents_refusal_as_a_runtime_error(
+def test_remote_restore_review_translates_the_agents_refusal_with_reason_and_status(
     backup_env, monkeypatch
 ):
     class FailingCluster:
@@ -1443,10 +1443,14 @@ def test_remote_restore_review_reports_the_agents_refusal_as_a_runtime_error(
 
     _route_everywhere(monkeypatch, FailingCluster())
 
-    with pytest.raises(NodeRuntimeError, match="Stop the node first"):
+    with pytest.raises(ConfigBackupError) as caught:
         backup_env.service.review_config_backup_restore(
             backup_env.lab_data, 7, "20260101T000000Z-stopped.tar"
         )
+
+    assert caught.value.reason == "node_running"
+    assert caught.value.status == 409
+    assert caught.value.message == "Stop the node first."
 
 
 # ---------------------------------------------------------------------------
@@ -1548,6 +1552,31 @@ def test_route_restore_review_reports_mismatch_and_honours_acknowledgement(
     data = response.json()["data"]
     assert data["executable"] is True
     assert len(data["review_digest"]) == 64
+
+
+def test_route_restore_review_reports_a_remote_refusal_identically_to_a_local_one(
+    restore_api, monkeypatch
+):
+    """The cluster hop must not flatten a typed refusal: same status and
+    machine-readable reason as the local preview produces."""
+    class FailingCluster:
+        loaded = True
+
+        def query(self, name, entry, **args):
+            raise ClusterError("node_running", "Stop the node first.", status=409)
+
+    _route_everywhere(monkeypatch, FailingCluster())
+
+    response = restore_api.client.post(
+        f"{restore_api.url}/20260101T000000Z-stopped.tar/restore-review", json={}
+    )
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == 409
+    assert body["status"] == "fail"
+    assert body["reason"] == "node_running"
+    assert body["message"] == "Stop the node first."
 
 
 def test_route_restore_review_warns_for_a_crash_consistent_archive(restore_api, monkeypatch):

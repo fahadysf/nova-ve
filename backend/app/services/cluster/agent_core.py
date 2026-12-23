@@ -30,6 +30,7 @@ from app.config import get_settings
 from app.services import host_net
 from app.services.cluster import artifacts
 from app.services.cluster.protocol import PROTOCOL_VERSION, RELEASE_VERSION, ClusterError
+from app.services.node_config_backup import ConfigBackupError
 from app.services.node_runtime_service import (
     NodeRuntimeError,
     NodeRuntimeService,
@@ -250,6 +251,12 @@ class AgentCore:
                 "error": str(exc) or type(exc).__name__,
                 "reason": getattr(exc, "reason", None) if isinstance(exc, ClusterError) else None,
             }
+            if action == "config_restore" and isinstance(exc, ConfigBackupError):
+                # The typed refusal (review_required 422, stale_review 409, …)
+                # must survive the operation record so the controller answers
+                # the client with the same reason and HTTP status.
+                outcome["reason"] = exc.reason
+                outcome["status"] = exc.status
         # The observed result, not the requested one.
         outcome["running"] = self._liveness(runtime, lab_id, node_id)
         outcome["has_data"] = runtime._work_dir(lab_id, node_id).exists()

@@ -2547,16 +2547,22 @@ class NodeRuntimeService:
         The result is a preview: nothing is written to the guest, no archive
         is published and nothing is restored. A node owned by another compute
         host routes the whole preview there, before any local archive or disk
-        is read (#767, task 11).
+        is read, and the agent's typed refusal keeps its reason and status
+        (#767, task 11).
         """
         lab_id = self._lab_id(lab_data)
         entry = self._routed(lab_data, node_id)
         if entry is not None:
-            with self._cluster_errors():
+            from app.services.cluster.protocol import ClusterError
+
+            try:
                 return self._cluster().query(
                     "config_backup_restore_review", entry,
                     archive_name=archive_name, acknowledge_mismatch=acknowledge_mismatch,
                 )
+            except ClusterError as exc:
+                # The agent's typed refusal answers like a local one.
+                raise ConfigBackupError(exc.reason, exc.message, status=exc.status) from exc
         node = self._config_backup_node(lab_data, node_id)
         work_dir = self._work_dir(lab_id, node_id)
         with self._node_lifecycle_lock(lab_id, node_id):
@@ -2598,7 +2604,8 @@ class NodeRuntimeService:
         A node owned by another compute host routes the whole restore to that
         host as a ``config_restore`` operation, before anything local is read;
         only the metadata/digest/count/outcome fields of the result come back
-        (#767, task 11). Locally, the supplied ``review_digest`` is checked
+        and a refusal keeps its typed reason and HTTP status (#767, task 11).
+        Locally, the supplied ``review_digest`` is checked
         against a review recomputed under the node's lifecycle lock: a missing or
         invalid digest is ``review_required`` (422), a digest that no longer
         matches is ``stale_review`` (409), and an unacknowledged identity
@@ -2628,12 +2635,19 @@ class NodeRuntimeService:
         lab_id = self._lab_id(lab_data)
         entry = self._routed(lab_data, node_id)
         if entry is not None:
-            with self._node_lifecycle_lock(lab_id, node_id), self._cluster_errors():
-                result = self._cluster().run_operation(
-                    "config_restore", lab_data, entry,
-                    archive_name=archive_name, review_digest=review_digest,
-                    acknowledge_mismatch=acknowledge_mismatch,
-                )
+            from app.services.cluster.protocol import ClusterError
+
+            try:
+                with self._node_lifecycle_lock(lab_id, node_id):
+                    result = self._cluster().run_operation(
+                        "config_restore", lab_data, entry,
+                        archive_name=archive_name, review_digest=review_digest,
+                        acknowledge_mismatch=acknowledge_mismatch,
+                    )
+            except ClusterError as exc:
+                # The operation record carried the agent's typed refusal
+                # (#767): answer exactly like a local restore would.
+                raise ConfigBackupError(exc.reason, exc.message, status=exc.status) from exc
             keys = ("archive", "review_digest", "counts", "files", "target", "outcome")
             return {
                 key: result[key] for key in keys if isinstance(result, dict) and key in result

@@ -1955,26 +1955,38 @@ def test_remote_restore_routes_the_operation_before_any_local_engine_or_publishe
         assert "payload text" not in json.dumps(result)
 
 
-def test_remote_restore_reports_the_agents_refusal_as_a_runtime_error(
-    backup_env, monkeypatch
+@pytest.mark.parametrize(
+    "reason,status",
+    [
+        ("review_required", 422),
+        ("stale_review", 409),
+        ("mismatch_ack_required", 409),
+        ("node_running", 409),
+    ],
+)
+def test_remote_restore_translates_the_agents_refusal_with_reason_and_status(
+    backup_env, monkeypatch, reason, status
 ):
+    """A remote refusal answers exactly like a local one: typed reason and
+    HTTP status preserved, message (with any host context) untouched."""
+
     class FailingCluster:
         loaded = True
 
         def run_operation(self, action, lab_data, entry, **extra):
-            raise ClusterError(
-                "stale_review",
-                "The node's configuration changed since the review.",
-                status=409,
-            )
+            raise ClusterError(reason, f"Host b: refusing with {reason}.", status=status)
 
     _route_restore_to(FailingCluster(), monkeypatch)
 
-    with pytest.raises(NodeRuntimeError, match="configuration changed"):
+    with pytest.raises(ConfigBackupError) as caught:
         backup_env.service.restore_config_backup(
             backup_env.lab_data, 7, "20260101T000000Z-stopped.tar", "c" * 64,
             engine=RecordingEngine(), publisher=RecordingPublisher(),
         )
+
+    assert caught.value.reason == reason
+    assert caught.value.status == status
+    assert caught.value.message == f"Host b: refusing with {reason}."
 
 
 def test_restore_confirms_against_the_same_target_it_staged_for(backup_env, monkeypatch):
@@ -2141,6 +2153,43 @@ def test_route_restore_maps_errors_and_audits_the_failure(
     serialized = json.dumps(detail)
     assert DISK_OLD.decode() not in serialized
     assert DISK_NEW.decode() not in serialized
+
+
+@pytest.mark.parametrize(
+    "reason,status",
+    [
+        ("stale_review", 409),
+        ("review_required", 422),
+    ],
+)
+def test_route_restore_reports_a_remote_refusal_identically_to_a_local_one(
+    restore_route_api, monkeypatch, reason, status
+):
+    """The cluster hop must not flatten a typed refusal: the body, reason and
+    audit detail match what the same refusal produces locally."""
+    class FailingCluster:
+        loaded = True
+
+        def run_operation(self, action, lab_data, entry, **extra):
+            raise ClusterError(reason, f"refusing with {reason}", status=status)
+
+    _route_restore_to(FailingCluster(), monkeypatch)
+
+    response = restore_route_api.client.post(
+        f"{restore_route_api.url}/20260101T000000Z-stopped.tar/restore",
+        json={"review_digest": "c" * 64},
+    )
+
+    assert response.status_code == status
+    body = response.json()
+    assert body["code"] == status
+    assert body["status"] == "fail"
+    assert body["reason"] == reason
+    assert body["message"] == f"refusing with {reason}"
+    assert labs.audit_service.record.call_count == 1
+    detail = labs.audit_service.record.call_args.kwargs["detail"]
+    assert detail["outcome"] == "failed"
+    assert detail["reason"] == reason
 
 
 @pytest.mark.parametrize(
