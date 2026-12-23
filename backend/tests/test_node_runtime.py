@@ -5113,6 +5113,53 @@ async def test_external_console_endpoint_advertises_secondary_console(
 
 
 @pytest.mark.asyncio
+async def test_console_endpoint_resolves_secondary_mode(monkeypatch, patched_settings, sample_lab):
+    """#788: the console-details endpoint resolves the secondary session on
+    request, so the Node Info widget can show its mapped port."""
+    _live_runtime(monkeypatch)
+    lab_path = patched_settings.LABS_DIR / "sample.json"
+    lab_data = json.loads(lab_path.read_text())
+    lab_data["nodes"]["1"]["second_console"] = "vnc"
+    lab_path.write_text(json.dumps(lab_data))
+    _seed_runtime(
+        patched_settings,
+        "lab-123",
+        1,
+        kind="qemu",
+        console="telnet",
+        console_port=47501,
+        second_console="vnc",
+        second_console_port=5910,
+    )
+    user = SimpleNamespace(username="admin", role="admin", html5=True, folder="/")
+
+    response = await labs.node_console("sample.json", 1, mode="second", current_user=user)
+
+    assert response["code"] == 200
+    assert response["data"]["mode"] == "second"
+    assert response["data"]["console"] == "vnc"
+    assert response["data"]["port"] == 5910
+    assert response["data"]["url"] == ""
+
+
+@pytest.mark.asyncio
+async def test_console_endpoint_defaults_to_primary_and_rejects_unknown_modes(
+    monkeypatch, patched_settings, sample_lab
+):
+    _live_runtime(monkeypatch)
+    _seed_runtime(patched_settings, "lab-123", 1, kind="qemu", console="telnet", console_port=47501)
+    user = SimpleNamespace(username="admin", role="admin", html5=True, folder="/")
+
+    response = await labs.node_console("sample.json", 1, current_user=user)
+    assert response["code"] == 200
+    assert response["data"]["console"] == "telnet"
+    assert response["data"]["port"] == 47501
+
+    response = await labs.node_console("sample.json", 1, mode="tertiary", current_user=user)
+    assert response["code"] == 422
+
+
+@pytest.mark.asyncio
 async def test_external_console_endpoint_scopes_access_and_missing_lab(
     monkeypatch, patched_settings, sample_lab
 ):
