@@ -796,6 +796,84 @@ async def test_a_new_restore_converges_the_journal_a_crashed_restore_left(
     assert not (work / DISKS_JOURNAL).exists()
 
 
+async def test_publish_config_restore_refuses_while_a_disk_operation_journal_is_pending(
+    client, lab_root, monkeypatch
+):
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"LEGACY-DATA")
+    migrate = await client.post(MIGRATE.format(node_id=1), json={})
+    assert migrate.status_code == 200, migrate.text
+    disk_id = migrate.json()["data"]["attached"][0]["id"]
+    layout = _layout_of(lab_root)
+    final, removed = _layout_without(layout, "virtioa.qcow2")
+
+    # A delete that crashed after its file steps, before the metadata write:
+    # the journal still holds the cleanup that only the metadata authorizes.
+    journal_bytes = json.dumps(
+        {
+            "op": "delete", "node_id": 1, "phase": "metadata", "layout": final,
+            "delete_files": [f"{removed['id']}.qcow2"], "cleanup_links": ["virtioa.qcow2"],
+            "create_blank": [], "resize": [],
+        },
+        indent=2, sort_keys=True,
+    )
+    (work / DISKS_JOURNAL).write_text(journal_bytes)
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    with pytest.raises(DiskOpError) as err:
+        NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged)
+
+    assert err.value.code == 409
+    assert err.value.reason == "disk_op_pending"
+    # The original journal is byte-for-byte intact and nothing was renamed.
+    assert (work / DISKS_JOURNAL).read_text() == journal_bytes
+    assert (work / f"{disk_id}.qcow2").read_bytes() == b"LEGACY-DATA"
+    assert os.readlink(work / "virtioa.qcow2") == f"{disk_id}.qcow2"
+    assert staged.read_bytes() == b"RESTORED"
+    assert _rollback_names(work) == []
+
+    # The disks API's finish later performs the recorded cleanup exactly.
+    NodeDiskOperations().finish(_saved(lab_root), 1)
+    assert not (work / f"{disk_id}.qcow2").exists()
+    assert not (work / "virtioa.qcow2").exists()
+    assert not (work / DISKS_JOURNAL).exists()
+
+
+async def test_publish_config_restore_proceeds_once_a_disk_operation_journal_completed(
+    client, lab_root, monkeypatch
+):
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"LEGACY-DATA")
+    migrate = await client.post(MIGRATE.format(node_id=1), json={})
+    assert migrate.status_code == 200, migrate.text
+    disk_id = migrate.json()["data"]["attached"][0]["id"]
+    layout = _layout_of(lab_root)
+    final, removed = _layout_without(layout, "virtioa.qcow2")
+
+    # Crash after the metadata authorized the destructive steps: recovery
+    # completes the journal, and the restore publishes normally afterwards.
+    _write_journal(work, {
+        "op": "delete", "node_id": 1, "phase": "cleanup", "layout": final,
+        "delete_files": [f"{removed['id']}.qcow2"], "cleanup_links": ["virtioa.qcow2"],
+        "create_blank": [], "resize": [],
+    })
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED")
+
+    outcome = NodeDiskOperations().publish_config_restore(_saved(lab_root), 1, staged)
+
+    assert outcome["outcome"] == "restored"
+    assert (work / f"{disk_id}.qcow2").read_bytes() == b"RESTORED"
+    assert not (work / "virtioa.qcow2").exists()  # the recorded cleanup ran
+    assert not (work / DISKS_JOURNAL).exists()
+    assert _rollback_names(work) == []
+
+
 async def test_publish_config_restore_refuses_a_running_node(client, lab_root, monkeypatch):
     write_lab(lab_root)
     _running(monkeypatch)

@@ -558,7 +558,21 @@ class NodeDiskOperations:
                 raise DiskOpError(409, _RUNNING_MESSAGE, reason="node_running")
             # A crash may have left a journal (a restore mid-publish, a disk
             # operation mid-flight): converge it before resolving anything new.
-            self._recover(work_dir)
+            pending = self._recover(work_dir)
+            if pending is not None and pending.get("layout") is not None:
+                # A regular disk operation is still mid-flight: its journal
+                # carries the cleanup that only its route's metadata write
+                # authorizes. Publishing a restore would overwrite that
+                # journal and strand the recorded cleanup, so refuse and
+                # leave the journal and every file it names for the disks
+                # API to finish.
+                raise DiskOpError(
+                    409,
+                    "A disk operation on this node has not finished: its journal "
+                    "is still pending the layout metadata. Finish it through the "
+                    "disks API before restoring a configuration backup.",
+                    reason="disk_op_pending",
+                )
             target = self._resolve_restore_target(node, work_dir)
             if confirm is not None:
                 confirm(target)
