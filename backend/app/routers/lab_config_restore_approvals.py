@@ -43,6 +43,7 @@ from app.routers import labs
 from app.routers import lab_operations as ops
 from app.routers.labs import LAB_ACCESS, _lab_revision, _node_identity
 from app.schemas.lab_operations import (
+    ConfigRestoreApplyOutcome,
     ConfigRestoreApplyRequest,
     ConfigRestoreApplyResponse,
     ConfigRestoreApproval,
@@ -95,6 +96,11 @@ _STALE_REASONS = frozenset({
     "stale_review", "node_running", "mismatch_ack_required",
     "backup_not_found", "invalid_backup",
 })
+
+# Publication-side refusal reasons with the same meaning: the node started
+# while the staged disk was publishing, or the reviewed target moved. Both
+# consume the approval as stale; the stage is cleaned up by the runtime.
+_PUBLISHER_STALE_REASONS = frozenset({"stale_review", "node_running"})
 
 
 class ApprovalsFull(Exception):
@@ -494,8 +500,8 @@ async def _apply_under_lock(record: _Record, principal: Any, db: AsyncSession,
                 audits.append(_restore_outcome_audit(record, data, actor, body, e.reason))
                 return JSONResponse(status_code=e.status, content=body), "applied", audits
             except DiskOpError as e:
-                if e.reason == "stale_review":
-                    response = await _stale(record, "stale_review", actor, detail=str(e))
+                if e.reason in _PUBLISHER_STALE_REASONS:
+                    response = await _stale(record, str(e.reason), actor, detail=str(e))
                     return response, "stale", audits
                 body = _outcome_body(record, e.code, str(e), e.reason)
                 audits.append(_restore_outcome_audit(record, data, actor, body, e.reason))
@@ -523,6 +529,20 @@ async def _apply_under_lock(record: _Record, principal: Any, db: AsyncSession,
         return _failure(403, "Access denied."), None, audits
 
 
+def _recorded_outcome(record: _Record) -> ConfigRestoreApplyOutcome:
+    """The metadata-only outcome of a finished apply, read back by the approval's GET."""
+    body = record.apply_body or {}
+    if record.apply_status == 200:
+        data = body.get("data") or {}
+        return ConfigRestoreApplyOutcome(
+            status=200, outcome=str(data.get("outcome") or "applied"), counts=data.get("counts"),
+        )
+    return ConfigRestoreApplyOutcome(
+        status=record.apply_status or 500, outcome="failed",
+        reason=str(body.get("reason") or "internal_error"),
+    )
+
+
 async def _apply(record: _Record, principal: Any, db: AsyncSession) -> JSONResponse:
     """Run the approved restore to completion and record its outcome."""
     actor = principal.user.username
@@ -540,9 +560,10 @@ async def _apply(record: _Record, principal: Any, db: AsyncSession) -> JSONRespo
         # The lab lock was unavailable, so nothing was attempted.
         record.approval.state = "approved"
         return response
-    record.apply_status, record.apply_body = response.status_code, json.loads(response.body)
     if terminal == "applied":
+        record.apply_status, record.apply_body = response.status_code, json.loads(response.body)
         _finish(record, "applied")
+        record.approval.apply = _recorded_outcome(record)
         body = record.apply_body
         detail = {
             "approval_id": record.approval.id, "credential_id": record.approval.credential_id,

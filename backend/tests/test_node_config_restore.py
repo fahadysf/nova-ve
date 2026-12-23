@@ -3236,6 +3236,99 @@ def test_the_apply_route_never_stores_credentials_or_payload(approval_api):
     assert "payload" not in serialized
 
 
+# -- the recorded outcome reads back through the approval's GET -------------------
+
+
+def _get_approval(client, approval_id, credential=CI_TOKEN):
+    headers = {"X-Test-Credential": credential} if credential else {}
+    return client.get(f"{RESTORE_APPROVALS}/{approval_id}", headers=headers)
+
+
+def test_a_successful_apply_outcome_reads_back_through_the_approval_get(approval_api):
+    """A client that lost the apply response reads the recorded outcome by GET."""
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    applied = _apply(approval_api.client, approval["id"])
+    assert applied.status_code == 200
+
+    fetched = _get_approval(approval_api.client, approval["id"])
+
+    assert fetched.status_code == 200
+    outcome = fetched.json()["data"]["apply"]
+    assert outcome == {"status": 200, "outcome": "restored",
+                       "reason": None, "counts": {"create": 0, "replace": 1,
+                                                  "unchanged": 0, "disk_only": 0}}
+    assert fetched.json()["data"]["state"] == "applied"
+    # Metadata only: no configuration text in the recorded outcome.
+    serialized = json.dumps(fetched.json()["data"])
+    assert DISK_OLD.decode() not in serialized and DISK_NEW.decode() not in serialized
+    # The repeated apply still replays the recorded result, unchanged.
+    replayed = _apply(approval_api.client, approval["id"])
+    assert (replayed.status_code, replayed.json()["replayed"]) == (200, True)
+    assert replayed.json()["data"] == RESTORE_RESULT
+
+
+@pytest.mark.parametrize("error,status,reason", [
+    (DiskOpError(500, "Publishing failed.", reason="restore_publish_failed"), 500,
+     "restore_publish_failed"),
+    (RuntimeError("boom"), 500, "internal_error"),
+])
+def test_a_failed_apply_outcome_reads_back_through_the_approval_get(
+        approval_api, error, status, reason):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    approval_api.sandbox.restore_error = error
+    failed = _apply(approval_api.client, approval["id"])
+    assert failed.status_code == status
+
+    fetched = _get_approval(approval_api.client, approval["id"])
+
+    assert fetched.status_code == 200
+    outcome = fetched.json()["data"]["apply"]
+    assert outcome["status"] == status
+    assert outcome["outcome"] == "failed"
+    assert outcome["reason"] == reason
+    assert outcome["counts"] is None
+    assert fetched.json()["data"]["state"] == "applied"
+    # No payload or diff text even on the failure outcome.
+    serialized = json.dumps(fetched.json()["data"])
+    assert DISK_OLD.decode() not in serialized and DISK_NEW.decode() not in serialized
+    # And the failure still replays as the exact recorded outcome.
+    replayed = _apply(approval_api.client, approval["id"])
+    assert replayed.status_code == status
+    assert replayed.json()["replayed"] is True
+
+
+def test_a_node_started_mid_publish_consumes_the_approval_stale(approval_api, audit_events):
+    """A publisher-side node_running is the lab no longer being what was
+    approved: the approval is consumed as stale, not recorded as a permanent
+    deterministic failure, and nothing was written."""
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    approval_api.sandbox.restore_error = DiskOpError(
+        409, "The node started while the restore was publishing.", reason="node_running")
+
+    response = _apply(approval_api.client, approval["id"])
+
+    assert (response.status_code, response.json()["reason"]) == (409, "approval_stale")
+    assert response.json()["data"]["reason"] == "node_running"
+    record = restore_approvals.store.get(approval["id"])
+    assert record.approval.state == "stale"
+    assert record.apply_body is None, "a stale refusal is not a recorded apply outcome"
+    # A retry answers the stale state; it never replays as a deterministic failure.
+    retry = _apply(approval_api.client, approval["id"])
+    assert (retry.status_code, retry.json()["reason"]) == (409, "approval_stale")
+    assert retry.json()["data"] == {"reason": "node_running"}
+    # The outcome never appears on the approval read either.
+    fetched = _get_approval(approval_api.client, approval["id"])
+    assert fetched.json()["data"]["apply"] is None
+    assert [(event.event, event.detail.get("reason")) for event in audit_events] == [
+        ("approval.requested", None),
+        ("approval.approved", None),
+        ("approval.stale", "node_running"),
+    ]
+
+
 # -- the approval read binds to its lab, node and archive (#767, task 12b) -------
 
 

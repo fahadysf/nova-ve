@@ -358,6 +358,21 @@ ConfigRestoreApprovalState = Literal[
 ]
 
 
+class ConfigRestoreApplyOutcome(BaseModel):
+    """The recorded result of applying an approval, metadata only.
+
+    A client that lost the apply response reads this back through the
+    approval's GET route. It carries the HTTP status, the restore outcome
+    (or ``failed``) and counts or the typed reason — never configuration
+    payload or diff text.
+    """
+
+    status: int
+    outcome: str
+    reason: str | None = None
+    counts: dict[str, int] | None = None
+
+
 class ConfigRestoreDecision(BaseModel):
     approve: bool
     by: str
@@ -437,6 +452,7 @@ class ConfigRestoreApproval(BaseModel):
     expires_at: str
     decision: ConfigRestoreDecision | None = None
     stale_reason: str | None = None
+    apply: ConfigRestoreApplyOutcome | None = None
 
 
 class ConfigRestoreApprovalResponse(BaseModel):
