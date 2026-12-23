@@ -423,11 +423,11 @@ async def _move_folder_locked(
 ) -> None:
     """Move a folder, its rows (to ``owner`` when given) and its placements; the caller holds the folder lock."""
     row_ids = {lab.filename: getattr(lab, "id", None) for lab in descendants}
-    moved = {
-        lab_id: f"{new_prefix}/{filename[len(old_prefix) + 1:]}"
+    moved = [
+        (lab_id, filename, f"{new_prefix}/{filename[len(old_prefix) + 1:]}")
         for filename, data in folder_labs
         if (lab_id := relocation_lab_id(data, row_ids.get(filename)))
-    }
+    ]
     FolderService.rename_folder(old_prefix, new_prefix)
     try:
         for lab in descendants:
@@ -471,9 +471,9 @@ async def transfer_folder_owner(
         rows = await LabService(db).list_labs()
         descendants = [lab for lab in rows if lab.filename.startswith(f"{folder}/")]
         if not is_admin:
+            if not descendants:
+                raise PermissionError("Only an admin can transfer a folder that has no registered labs.")
             try:
-                if not descendants:
-                    raise PermissionError
                 await _require_sole_ownership(current_user, folder, descendants)
             except PermissionError:
                 raise PermissionError(
@@ -507,10 +507,12 @@ async def transfer_folder_owner(
         if new_folder != folder:
             if new_folder.startswith(f"{folder}/"):
                 return refused(409, "A folder cannot be moved into itself.")
+            # The path would tell a user another account's folder.
+            taken = "The new owner's folder already has a folder with this name."
             if _safe_folder_path(new_folder, for_mutation=True).exists():
-                return refused(409, f"/{new_folder} already exists.")
+                return refused(409, f"/{new_folder} already exists." if is_admin else taken)
             if any(lab.filename.startswith(f"{new_folder}/") for lab in rows):
-                return refused(409, f"Labs are still registered under /{new_folder}.")
+                return refused(409, f"Labs are still registered under /{new_folder}." if is_admin else taken)
         folder_labs = await _require_folder_stopped(folder, descendants)
         if new_folder != folder:
             # Without its parent, the rename would fall back to copying the folder.

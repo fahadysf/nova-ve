@@ -76,7 +76,7 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | `set_lab_layout`, `rename_node`, `add_node`, `connect`, `disconnect` | Edit positions, rename a node, place a template node or change wiring. |
 | `update_node`, `update_interface` | Change a node's settings, planned MAC address or port anchor. Need `labs:write`. The registered `remove_node` tool requires a signed-in session, so token calls are refused. See [Change node settings](#change-node-settings). |
 | `list_node_disks`, `migrate_node_disks`, `move_node_disk`, `swap_node_disks`, `detach_node_disk`, `attach_node_disk`, `add_node_disk`, `grow_node_disk`, `delete_node_disk` | Inspect and manage a stopped QEMU node's disks by identity. Writes need `labs:write`; `delete_node_disk` is destructive. See [Node disks](../user-guides/node-disks.md). |
-| `move_lab`, `clone_lab`, `set_lab_instructions` | Move or copy an authorized lab or update exercise instructions. |
+| `move_lab`, `clone_lab`, `set_lab_instructions` | Move or copy an authorized lab or update exercise instructions. `move_lab` needs every node stopped. |
 | `request_lab_deletion`, `get_lab_deletion_approval`, `delete_lab` | Request, check and apply a human-approved lab deletion. |
 | `list_folders`, `list_shared_labs`, `create_folder`, `rename_folder`, `rename_lab`, `share_lab`, `unshare_lab`, `transfer_lab_owner`, `transfer_folder_owner` | Organize folders, share labs and change owners. See [Folders, sharing and ownership](#folders-sharing-and-ownership). |
 | `request_folder_deletion`, `get_folder_deletion_approval`, `delete_folder` | Request, check and apply a human-approved folder deletion. See [Delete a folder](#delete-a-folder). |
@@ -239,24 +239,27 @@ For synchronous lifecycle, move, rename, lab ownership transfer, instructions an
 
 `list_labs` and `get_lab` report each lab's registered `owner`, or `null` for a lab file with no registration. The tools that change a lab take `lab` and `expected_lab_id` from `get_lab`.
 
-| Tool | Scope | Input | Use |
-| --- | --- | --- | --- |
-| `list_folders` | `labs:read` | optional `path`, `offset`, `limit` | `folders` (`name`, `path`, `owner`), `labs` (`file`, `path`, `owner`, `nodes_running`) and `next_offset`. Without `path`, the whole visible tree; with it, that folder's direct children. `offset` and `limit` page each list separately. |
-| `list_shared_labs` | `labs:read` | `offset`, `limit` | The labs under `Shared/`. |
-| `create_folder` | `labs:write` | `name`, optional parent `path` | Create a folder. |
-| `rename_folder` | `labs:write` | `path`, `new_path` | Rename or move a folder with every lab in it. |
-| `rename_lab` | `labs:write` | `name`, optional `filename` | Change a lab's name and file name in the same folder. |
-| `share_lab` | `labs:write` | optional `subfolder` | Move a lab to `Shared/` or a folder inside it. |
-| `unshare_lab` | `labs:write` | optional `target_folder` | Move a lab out of `Shared/`. Without a target, to the registered owner's folder. |
-| `transfer_lab_owner` | `labs:write` | `owner` (user name) | Give a lab to another account. |
-| `transfer_folder_owner` | `labs:write` | `path`, `owner` | Give a folder and its labs to another account. |
+| Tool | Scope | Input | Use | Who may call it |
+| --- | --- | --- | --- | --- |
+| `list_folders` | `labs:read` | optional `path`, `offset`, `limit` | `folders` (`name`, `path`, `owner`), `labs` (`file`, `path`, `owner`, `nodes_running`) and `next_offset`. Without `path`, the whole visible tree; with it, that folder's direct children. `offset` and `limit` page each list separately. | Any account. One that is not an administrator sees its own folder, `Shared/` and the labs registered to it. |
+| `list_shared_labs` | `labs:read` | `offset`, `limit` | The labs under `Shared/`. | Any account. |
+| `create_folder` | `labs:write` | `name`, optional parent `path` | Create a folder. | Any account. One limited to its own folder can create only there or under `Shared/`. |
+| `rename_folder` | `labs:write` | `path`, `new_path` | Rename or move a folder with every lab in it. | An administrator, or an account to which every lab file in the folder is registered. |
+| `rename_lab` | `labs:write` | `name`, optional `filename` | Change a lab's name and file name in the same folder. | The lab's registered owner or an administrator. |
+| `share_lab` | `labs:write` | optional `subfolder` | Move a lab to `Shared/` or a folder inside it. | The lab's owner or an administrator. A lab already under `Shared/` can be moved inside it by any account. |
+| `unshare_lab` | `labs:write` | optional `target_folder` | Move a lab out of `Shared/`. Without a target, to the registered owner's folder. | The lab's owner or an administrator. |
+| `transfer_lab_owner` | `labs:write` | `owner` (user name) | Give a lab to another account. | The owner, for a lab outside `Shared/`. Otherwise an administrator, with the `admin` scope on a token. |
+| `transfer_folder_owner` | `labs:write` | `path`, `owner` | Give a folder and its labs to another account. | An account whose folder outside `Shared/` holds at least one lab and only its own labs. Otherwise an administrator, with the `admin` scope on a token. |
+| `request_folder_deletion` | `labs:write` | `path` | Ask for approval to delete a folder. | An administrator, or an account to which every lab file in the folder is registered. |
+| `get_folder_deletion_approval` | `labs:write` | `path`, `approval_id` | Read the state of the request. | The token that made the request. |
+| `delete_folder` | `labs:write` | `path`, `approval_id` | Delete the folder once a signed-in user of the account has approved. | The token that made the request. |
 
 The [lab lifecycle guide](../user-guides/lab-lifecycle.md#changes-that-need-stopped-nodes) has the rules for these changes. In short, every affected node must be stopped, and a transfer of another user's lab or of anything under `Shared/` needs an administrator account and, for a token, the `admin` scope as well as `labs:write`. See [Transferring ownership](../user-guides/lab-lifecycle.md#transferring-ownership).
 
 Folder paths are read as follows:
 
 - `path` in `list_folders`, `rename_folder`, `transfer_folder_owner` and the folder deletion tools, and `target_folder` in `unshare_lab`, start at the labs root.
-- `path` in `create_folder` and `new_path` in `rename_folder`: an account limited to its own folder gets a relative path inside that folder, and is refused a leading-slash path outside it. For other accounts, both forms start at the labs root.
+- `path` in `create_folder` and `new_path` in `rename_folder`: an account limited to its own folder gets a relative path inside that folder, and is refused a leading-slash path outside it. For other accounts, both forms start at the labs root. The exception for every account: `Shared`, and any path starting with `Shared/`, always means the top-level Shared folder, which every user can see and change. A relative `Shared/project` does not name a folder inside the account's own folder.
 - `subfolder` in `share_lab` is always inside `Shared/`; a leading slash is ignored.
 
 A token restricted to one folder or lab cannot list, create or rename folders, delete a folder or transfer ownership; these calls answer `lab_prefix_restricted`. It can use `move_lab`, `rename_lab`, `share_lab` and `unshare_lab` only when the new path is inside the restriction. A token restricted to one lab can therefore change that lab's name only by passing its current file name as `filename`.

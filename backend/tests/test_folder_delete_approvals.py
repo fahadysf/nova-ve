@@ -9,10 +9,12 @@ replaced.
 """
 
 import json
+import os
 import shutil
 import uuid
 from types import SimpleNamespace
 
+import psutil
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -184,6 +186,13 @@ async def approved(http, raw, folder=PROJ, user="alice") -> str:
     return approval_id
 
 
+def live(lab_id):
+    NodeRuntimeService()._persist_runtime({
+        "lab_id": lab_id, "node_id": 1, "kind": "qemu",
+        "pid": os.getpid(), "pid_create_time": psutil.Process().create_time(),
+    })
+
+
 def registry(engine) -> dict[str, str]:
     return {row.filename: row.owner for row in rows(engine, LabMeta)}
 
@@ -252,6 +261,33 @@ async def test_an_approved_delete_removes_the_folder_once_and_replays(http, engi
     assert events == ["approval.requested", "approval.approved", "folder.delete", "approval.applied"]
     assert audit[-1].detail["operation"] == "folder_delete"
     assert (audit[-1].target_type, audit[-1].target_id) == ("folder", f"/{PROJ}")
+
+
+@pytest.mark.asyncio
+async def test_a_running_lab_is_shown_as_running_and_torn_down(http, engine, labs_dir, project, host):
+    live(project.first)
+    raw = await mint(engine)
+
+    approval = (await ask(http, raw)).json()["data"]
+    assert [[node["observed"] for node in item["nodes"]] for item in approval["labs"]] == [
+        ["running"], ["stopped"],
+    ]
+    assert (await decide(http, approval["id"])).status_code == 200
+    done = await apply(http, raw, approval["id"])
+
+    assert done.status_code == 200, done.text
+    assert done.json()["data"]["result"] == "deleted"
+    assert FIRST in host.torn_down and not (labs_dir / PROJ).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_signed_in_user_deletes_a_folder_with_a_running_lab(http, engine, labs_dir, project, host):
+    live(project.first)
+
+    response = await as_user(http, "alice", "DELETE", f"/api/folders/{PROJ}")
+
+    assert response.json()["code"] == 200, response.text
+    assert FIRST in host.torn_down and not (labs_dir / PROJ).exists()
 
 
 @pytest.mark.asyncio

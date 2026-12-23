@@ -23,6 +23,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.main import app
 from app.models.lab import LabMeta
+from app.models.user import User
 from app.routers import folder_approvals
 from app.services import api_tokens, lab_service, mcp_tools
 from app.services.node_runtime_service import NodeRuntimeService
@@ -34,6 +35,7 @@ from tests.api_token_fakes import (
     seed,
     session_cookies,
     token_engine,
+    touch,
     with_session,
     write_lab,
 )
@@ -209,6 +211,9 @@ async def test_the_folder_and_ownership_tools_carry_their_scope_and_hints():
     described = mcp_tools.TOOLS["transfer_lab_owner"].description
     assert "any lab under Shared/, needs an admin account" in described
     assert "including one under Shared/, needs an admin account" in mcp_tools.TOOLS["transfer_folder_owner"].description
+    for name in ("create_folder", "rename_folder"):
+        assert "always means the top-level Shared folder" in mcp_tools.TOOLS[name].description, name
+    assert "Every node must be stopped" in mcp_tools.TOOLS["move_lab"].description
 
 
 async def test_whoami_is_unchanged_for_an_admin(engine):
@@ -220,6 +225,17 @@ async def test_whoami_is_unchanged_for_an_admin(engine):
     assert identity == {
         "username": "root", "role": "admin", "scopes": ["admin", "labs:read", "labs:write"], "lab_prefix": None,
     }
+
+
+async def test_whoami_names_admin_only_for_an_administrator_granted_it(engine):
+    user = await mint(engine)
+    ungranted = await admin_token(engine)
+    demoted = await admin_token(engine, "admin")
+
+    for raw in (user, ungranted):
+        assert "admin" not in (await ok(engine, raw, "whoami"))["scopes"]
+    touch(engine, User, "root", role="editor")
+    assert "admin" not in (await ok(engine, demoted, "whoami"))["scopes"]
 
 
 # -- owners --------------------------------------------------------------------
@@ -248,6 +264,7 @@ async def test_folders_and_shared_labs_are_listed_with_owners_and_run_state(engi
     lab("alice/second.json")
     lab("Shared/sample.json", "bob")
     lab("teams/bob/private.json", "bob")
+    lab("Shared/course/deep/nested.json", "bob")
     live(mine)
     raw = await mint(engine)
 
@@ -257,6 +274,7 @@ async def test_folders_and_shared_labs_are_listed_with_owners_and_run_state(engi
 
     assert {(item["path"], item["owner"]) for item in tree_listing["labs"]} == {
         ("/alice/class/mine.json", "alice"), ("/alice/second.json", "alice"), ("/Shared/sample.json", "bob"),
+        ("/Shared/course/deep/nested.json", "bob"),
     }
     assert inside == {
         "folders": [{"name": "class", "path": "/alice/class", "owner": "alice"}],
@@ -265,7 +283,9 @@ async def test_folders_and_shared_labs_are_listed_with_owners_and_run_state(engi
     }
     running = {item["path"]: item["nodes_running"] for item in tree_listing["labs"]}
     assert running["/alice/class/mine.json"] == 1
-    assert [(item["path"], item["owner"]) for item in shared["labs"]] == [("/Shared/sample.json", "bob")]
+    assert {(item["path"], item["owner"]) for item in shared["labs"]} == {
+        ("/Shared/sample.json", "bob"), ("/Shared/course/deep/nested.json", "bob"),
+    }
     first = await ok(engine, raw, "list_folders", limit=1)
     assert (len(first["folders"]), len(first["labs"]), first["next_offset"]) == (1, 1, 1)
     last = await ok(engine, raw, "list_folders", offset=first["next_offset"], limit=100)
@@ -384,6 +404,47 @@ async def test_a_running_lab_refusal_reaches_the_client_with_the_node_names(engi
     assert registry(engine) == {"alice/one.json": "alice"}
 
 
+async def test_a_running_lab_blocks_every_move_of_it(engine, lab, labs_dir):
+    mine = lab("alice/class/one.json")
+    shared = lab("Shared/two.json")
+    live(mine)
+    live(shared)
+    (labs_dir / "alice/elsewhere").mkdir()
+    raw = await mint(engine)
+    before = tree(labs_dir)
+
+    for name, args in (
+        ("move_lab", {"lab": "alice/class/one.json", "expected_lab_id": mine, "target_folder": "alice/elsewhere"}),
+        ("unshare_lab", {"lab": "Shared/two.json", "expected_lab_id": shared}),
+        ("rename_folder", {"path": "alice/class", "new_path": "other"}),
+        ("transfer_folder_owner", {"path": "alice/class", "owner": "bob"}),
+    ):
+        refused, payload = await call(engine, raw, name, **args)
+        assert refused and (payload["code"], payload["reason"]) == (409, "lab_running"), (name, payload)
+        assert "n1" in payload["message"]
+    assert tree(labs_dir) == before
+
+
+async def test_a_folder_refusal_from_the_route_reaches_the_client_as_a_tool_error(engine, lab, labs_dir):
+    raw = await mint(engine)
+    await ok(engine, raw, "create_folder", name="draft")
+
+    assert (await refusal(engine, raw, "create_folder", name="draft"))[0] == 400
+    assert (await refusal(engine, raw, "rename_folder", path="alice/missing", new_path="other"))[0] == 404
+
+
+async def test_a_shared_lab_is_renamed_only_by_its_owner(engine, lab, labs_dir):
+    ident = lab("Shared/one.json")
+    stranger = await mint(engine, "carol")
+    before = tree(labs_dir)
+
+    code, _ = await refusal(
+        engine, stranger, "rename_lab", lab="Shared/one.json", expected_lab_id=ident, name="Two",
+    )
+
+    assert code == 403 and tree(labs_dir) == before
+
+
 # -- ownership -----------------------------------------------------------------
 
 
@@ -409,6 +470,16 @@ async def test_a_user_hands_over_only_their_own_labs_and_none_under_shared(engin
     assert done == {"path": "/teams/bob/one.json", "owner": "bob", "previous_owner": "alice"}
     assert registry(engine)["teams/bob/one.json"] == "bob"
     assert registry(engine)["Shared/mine.json"] == "alice"
+
+
+async def test_a_user_hands_over_their_own_folder(engine, lab, labs_dir):
+    lab("alice/course/one.json")
+    raw = await mint(engine)
+
+    done = await ok(engine, raw, "transfer_folder_owner", path="alice/course", owner="bob")
+
+    assert done == {"old_path": "/alice/course", "new_path": "/teams/bob/course", "owner": "bob", "labs": 1}
+    assert registry(engine) == {"teams/bob/course/one.json": "bob"}
 
 
 async def test_an_admin_needs_the_admin_scope_to_hand_over_other_peoples_labs(engine, lab, labs_dir):

@@ -91,12 +91,14 @@ async def require_labs_stopped(labs: list[tuple[str, dict | None, str | None]]) 
     )
 
 
-async def follow_moved_labs(db: AsyncSession, moved: dict[str, str]) -> None:
-    """Point the placements of relocated labs (lab id -> new relative path) at them.
+async def follow_moved_labs(db: AsyncSession, moved: list[tuple[str, str, str]]) -> None:
+    """Point the placements of relocated labs at them.
+
+    Each lab is (lab id, old relative path, new relative path).
 
     A failed flush expires the session's ORM objects: copy what is needed first.
     """
-    changed = [cluster_registry.relocate_lab(lab_id, path) for lab_id, path in moved.items()]
+    changed = [cluster_registry.relocate_lab(*lab) for lab in moved]
     if not any(changed):
         return
     try:

@@ -1942,7 +1942,8 @@ TOOLS = {
                            "labs:write", ApplyEdit, _edit, False, destructive=True, output=EditResult),
     "set_lab_layout": Tool("Save node and network positions at an expected revision.", "labs:write", Layout,
                            _layout, False, destructive=True, output=EditResult),
-    "move_lab": Tool("Move an authorized lab to another visible folder.", "labs:write", MoveLab, _move_lab, False, False, True),
+    "move_lab": Tool("Move an authorized lab to another visible folder. Every node must be stopped.",
+                     "labs:write", MoveLab, _move_lab, False, False, True),
     "clone_lab": Tool("Copy an authorized lab to a new path with stopped nodes.", "labs:write", CloneLab,
                       _clone_lab, False, output=CloneResult),
     "request_lab_deletion": Tool("Ask the signed-in account to review deletion of a whole lab.",
@@ -1999,11 +2000,14 @@ TOOLS = {
         "labs:read", ListFolders, _list_folders),
     "create_folder": Tool(
         "Create a folder. A relative path is inside the account's own folder; an account limited to its folder "
-        "is refused a leading-slash path outside it.", "labs:write", CreateFolder, _create_folder, False, False),
+        "is refused a leading-slash path outside it. A path that is Shared or starts with Shared/ always means "
+        "the top-level Shared folder, visible to every user.", "labs:write", CreateFolder, _create_folder,
+        False, False),
     "rename_folder": Tool(
         "Rename or move a folder with every lab in it; their nodes must be stopped. path is from the labs root. "
         "A relative new_path is inside the account's own folder; an account limited to its folder is refused a "
-        "leading-slash path outside it.", "labs:write", RenameFolder, _rename_folder, False, False, True),
+        "leading-slash path outside it. A new_path under Shared/ always means the top-level Shared folder, where "
+        "every user can see and change the labs.", "labs:write", RenameFolder, _rename_folder, False, False, True),
     "request_folder_deletion": Tool(
         "Ask the signed-in account to review deletion of a folder and everything in it.",
         "labs:write", FolderTarget, _request_folder_deletion, False, False, output=FolderDeleteApproval),

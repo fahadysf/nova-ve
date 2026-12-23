@@ -7,9 +7,12 @@ The real application, routes, locks, ownership rows, tokens and sessions run
 over SQLite; only the audit trail is captured instead of written.
 """
 
+import errno
 import json
 import os
 import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
@@ -28,7 +31,9 @@ from app.models.user import User
 from app.routers import folders, labs
 from app.schemas.lab_operations import LAB_ID_HEADER
 from app.services import api_tokens
+from app.services.cluster.protocol import ClusterError
 from app.services.cluster.registry import cluster_registry
+from app.services.lab_service import LabService
 from app.services.folder_service import account_folder
 from app.services.node_runtime_service import NodeRuntimeService
 from tests.api_token_fakes import (
@@ -172,6 +177,10 @@ def snapshot(labs_dir) -> dict[str, bytes]:
     }
 
 
+def row_paths(engine) -> dict[str, str]:
+    return {row.filename: row.path for row in rows(engine, LabMeta)}
+
+
 def record_recording(labs_dir, relative, lab_id) -> None:
     path = labs_dir / relative
     directory = path.parent / ".recordings" / path.name / lab_id
@@ -238,6 +247,7 @@ async def test_an_owner_hands_a_lab_over(http, engine, labs_dir, lab, audit, no_
 
     assert response.json()["data"] == {"path": "/teams/bob/lab.json", "owner": "bob", "previous_owner": "alice"}
     assert registry(engine) == {"teams/bob/lab.json": ("bob", "Lab")}
+    assert row_paths(engine) == {"teams/bob/lab.json": "/teams/bob/lab.json"}
     assert not (labs_dir / ALICE_LAB).exists()
     assert (labs_dir / "teams/bob/.recordings/lab.json" / lab_id / "one.cast").is_file()
     assert cluster_registry.get(lab_id, 1)["lab_path"] == "teams/bob/lab.json"
@@ -349,6 +359,8 @@ async def test_a_lab_transfer_needs_a_free_and_usable_destination(http, engine, 
     response = await transfer(http, "alice", ALICE_LAB, owner)
 
     assert response.json()["code"] == 409, response.text
+    if taken != "folder":
+        assert "teams" not in response.text
     assert snapshot(labs_dir) == before and registry(engine) == registered
 
 
@@ -360,11 +372,33 @@ async def test_a_running_lab_is_neither_transferred_nor_renamed(http, engine, la
     for response in (
         await transfer(http, "alice", ALICE_LAB, "bob"),
         await rename(http, "alice", ALICE_LAB, "Other"),
+        await rename(http, "alice", ALICE_LAB, "Core", "lab"),
         await transfer_folder(http, "alice", "alice", "bob"),
     ):
         assert (response.status_code, response.json()["reason"]) == (409, "lab_running"), response.text
         assert "n1" in response.json()["message"]
 
+    assert snapshot(labs_dir) == before and registry(engine) == {ALICE_LAB: ("alice", "Lab")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["owner", "rename", "folder owner"])
+async def test_a_lab_running_on_another_host_is_refused(http, engine, labs_dir, lab, call):
+    ident = lab(ALICE_LAB)
+    cluster_registry.put({
+        "lab_id": ident, "node_id": 1, "lab_path": ALICE_LAB, "state": "running",
+        "host_id": "host-remote", "kind": "qemu", "revision": 1,
+    }, dirty=False)
+    before = snapshot(labs_dir)
+
+    if call == "owner":
+        response = await transfer(http, "alice", ALICE_LAB, "bob")
+    elif call == "rename":
+        response = await rename(http, "alice", ALICE_LAB, "Other")
+    else:
+        response = await transfer_folder(http, "alice", "alice", "bob")
+
+    assert (response.status_code, response.json()["reason"]) == (409, "lab_running"), response.text
     assert snapshot(labs_dir) == before and registry(engine) == {ALICE_LAB: ("alice", "Lab")}
 
 
@@ -410,6 +444,81 @@ async def test_a_failed_commit_restores_files_bytes_and_recordings(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["write", "commit"])
+async def test_a_rename_on_a_full_disk_leaves_the_lab_where_it_was(
+    http, engine, labs_dir, lab, db_fault, monkeypatch, failing,
+):
+    lab(ALICE_LAB)
+    before = snapshot(labs_dir)
+
+    def full(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    # Nothing new can be written from the failure on.
+    if failing == "write":
+        monkeypatch.setattr(LabService, "write_lab_json_static", full)
+        monkeypatch.setattr(Path, "write_bytes", full)
+    else:
+        db_fault.error = RuntimeError("disk full")
+        monkeypatch.setattr(Path, "write_bytes", full)
+
+    response = await rename(http, "alice", ALICE_LAB, "Core")
+
+    assert response.json()["code"] == 500, response.text
+    assert snapshot(labs_dir) == before and registry(engine) == {ALICE_LAB: ("alice", "Lab")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit_fails", [False, True])
+async def test_a_rename_works_when_the_lab_file_cannot_be_hard_linked(
+    http, engine, labs_dir, lab, db_fault, monkeypatch, commit_fails,
+):
+    lab(ALICE_LAB)
+    before = snapshot(labs_dir)
+
+    def refused(*_args, **_kwargs):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", refused)
+    if commit_fails:
+        db_fault.error = RuntimeError("boom")
+
+    response = await rename(http, "alice", ALICE_LAB, "Core")
+
+    assert response.json()["code"] == (500 if commit_fails else 200), response.text
+    assert list(labs_dir.rglob("*.tmp")) == []
+    if commit_fails:
+        assert snapshot(labs_dir) == before and registry(engine) == {ALICE_LAB: ("alice", "Lab")}
+    else:
+        assert json.loads((labs_dir / "alice/Core.json").read_text())["meta"]["name"] == "Core"
+        assert registry(engine) == {"alice/Core.json": ("alice", "Core")}
+
+
+@pytest.mark.asyncio
+async def test_a_lab_moves_back_even_when_its_bytes_cannot_be_restored(
+    http, engine, labs_dir, lab, db_fault, monkeypatch,
+):
+    lab(ALICE_LAB)
+    db_fault.error = RuntimeError("boom")
+    replace = os.replace
+    calls = []
+
+    def replace_once(source, target):
+        calls.append(Path(target).name)
+        if calls.count("Core.json") > 1:  # the restore, after the rewrite
+            raise OSError(errno.EIO, "Input/output error")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_once)
+
+    response = await rename(http, "alice", ALICE_LAB, "Core")
+
+    assert response.json()["code"] == 500, response.text
+    assert (labs_dir / ALICE_LAB).is_file() and not (labs_dir / "alice/Core.json").exists()
+    assert registry(engine) == {ALICE_LAB: ("alice", "Lab")}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["lab", "shared lab", "folder", "shared folder"])
 async def test_an_account_deleted_during_the_transfer_is_a_refusal(
     http, engine, labs_dir, lab, monkeypatch, kind,
@@ -447,6 +556,95 @@ async def test_the_previous_owner_can_be_deleted_after_a_transfer(http, engine, 
         assert session.scalar(select(User).where(User.username == "alice")) is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["lab", "folder", "ghost folder"])
+async def test_only_an_admin_is_told_which_destination_is_taken(http, engine, labs_dir, lab, kind):
+    lab("alice/project/secret.json")
+    if kind == "lab":
+        seed(engine, LabMeta(owner="bob", filename="teams/bob/secret.json", path="/x", name="Ghost"))
+    elif kind == "folder":
+        (labs_dir / "teams/bob/project").mkdir(parents=True)
+    else:
+        seed(engine, LabMeta(owner="bob", filename="teams/bob/project/g.json", path="/x", name="Ghost"))
+
+    async def send(user):
+        if kind == "lab":
+            return await transfer(http, user, "alice/project/secret.json", "bob")
+        return await transfer_folder(http, user, "alice/project", "bob")
+
+    owner, admin = await send("alice"), await send("root")
+
+    assert (owner.json()["code"], admin.json()["code"]) == (409, 409), owner.text
+    assert owner.json()["message"].startswith("The new owner's folder already has a ")
+    assert "teams" not in owner.text and "/teams/bob/" in admin.json()["message"]
+
+
+# -- a start that waited while the lab changed hands --------------------------
+
+
+@pytest.fixture
+def launches(monkeypatch):
+    started = []
+
+    def launch(_self, data, node_id, **_kwargs):
+        started.append((data["id"], node_id))
+
+    monkeypatch.setattr(NodeRuntimeService, "start_node", launch)
+    return started
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["lab", "folder", "bulk"])
+async def test_a_start_that_waited_through_a_transfer_is_refused(
+    http, engine, lab, launches, monkeypatch, kind,
+):
+    # The path stays: the lab already lies in the recipient's folder.
+    path = "teams/bob/project/lab.json"
+    lab(path)
+    real = labs._locked_lab
+    handed_over = []
+
+    @asynccontextmanager
+    async def hand_over_first(lab_path):
+        monkeypatch.setattr(labs, "_locked_lab", real)
+        cookies = dict(http.cookies)
+        if kind == "folder":
+            response = await transfer_folder(http, "alice", "teams/bob/project", "bob")
+        else:
+            response = await transfer(http, "alice", path, "bob")
+        handed_over.append(response.json()["code"])
+        http.cookies.clear()
+        for name, value in cookies.items():
+            http.cookies.set(name, value)
+        async with real(lab_path) as pair:
+            yield pair
+
+    monkeypatch.setattr(labs, "_locked_lab", hand_over_first)
+
+    if kind == "bulk":
+        response = await as_user(http, "alice", "POST", f"/api/labs/{path}/nodes/start")
+    else:
+        response = await as_user(http, "alice", "GET", f"/api/labs/{path}/nodes/1/start")
+
+    assert handed_over == [200]
+    assert "Access denied." in response.text, response.text
+    assert launches == [] and registry(engine) == {path: ("bob", "Lab")}
+
+
+@pytest.mark.asyncio
+async def test_a_cluster_reservation_rechecks_who_may_start(engine, lab):
+    lab("teams/bob/lab.json", "bob")
+    previous = SimpleNamespace(username="alice", role="user", folder="/")
+
+    with pytest.raises(ClusterError) as refused:
+        async with labs._start_admission(
+            AsyncFacade(engine), "teams/bob/lab.json", 1, current_user=previous,
+        ):
+            pytest.fail("the previous owner was admitted")
+
+    assert (refused.value.status, str(refused.value)) == (403, "Access denied.")
+
+
 # -- lab rename --------------------------------------------------------------
 
 
@@ -460,6 +658,7 @@ async def test_rename_changes_the_file_and_the_name(http, engine, labs_dir, lab,
 
     assert response.json()["data"] == {"path": "/alice/Core-Network.json", "name": "Core Network"}
     assert registry(engine) == {"alice/Core-Network.json": ("alice", "Core Network")}
+    assert row_paths(engine) == {"alice/Core-Network.json": "/alice/Core-Network.json"}
     assert not (labs_dir / ALICE_LAB).exists()
     assert json.loads((labs_dir / "alice/Core-Network.json").read_text())["meta"]["name"] == "Core Network"
     assert (labs_dir / "alice/.recordings/Core-Network.json" / lab_id / "one.cast").is_file()
@@ -565,6 +764,17 @@ async def test_restricted_tokens_and_rename(http, engine, lab):
 
 
 @pytest.mark.asyncio
+async def test_an_unregistered_lab_is_not_renamed(http, engine, labs_dir, lab):
+    lab("imports/lab.json", registered=False)
+    before = snapshot(labs_dir)
+
+    response = await rename(http, "root", "imports/lab.json", "Core")
+
+    assert response.json()["code"] == 404, response.text
+    assert snapshot(labs_dir) == before and registry(engine) == {}
+
+
+@pytest.mark.asyncio
 async def test_an_unregistered_lab_reports_no_owner(http, lab):
     lab("imports/lab.json", registered=False)
 
@@ -590,6 +800,10 @@ async def test_an_owner_hands_a_folder_over(http, engine, labs_dir, lab, audit, 
     }
     assert registry(engine) == {
         "teams/bob/project/a.json": ("bob", "Lab"), "teams/bob/project/deep/b.json": ("bob", "Lab"),
+    }
+    assert row_paths(engine) == {
+        "teams/bob/project/a.json": "/teams/bob/project/a.json",
+        "teams/bob/project/deep/b.json": "/teams/bob/project/deep/b.json",
     }
     assert not (labs_dir / "alice/project").exists()
     assert (labs_dir / "teams/bob/project/deep/.recordings/b.json" / second / "one.cast").is_file()
@@ -721,3 +935,22 @@ async def test_folder_tokens(http, engine, lab):
 
     assert deleted.json()["detail"]["reason"] == "session_required"
     assert moved.json()["data"]["new_path"] == "/teams/bob/project", moved.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["folder owner", "folder rename", "lab rename"])
+async def test_moving_a_copy_leaves_the_placements_of_the_original(http, engine, lab, no_flush, call):
+    ident = lab(ALICE_LAB)
+    lab("copies/sub/copy.json", lab_id=ident, registered=False)
+    seed(engine, LabMeta(owner="alice", filename="copies/sub/copy.json", path="/x", name="Copy"))
+    placement(ident, ALICE_LAB)
+
+    if call == "folder owner":
+        response = await transfer_folder(http, "root", "copies", "bob")
+    elif call == "folder rename":
+        response = await as_user(http, "root", "PUT", "/api/folders/copies", json={"path": "moved"})
+    else:
+        response = await rename(http, "root", "copies/sub/copy.json", "Other")
+
+    assert response.json()["code"] == 200, response.text
+    assert cluster_registry.get(ident, 1)["lab_path"] == ALICE_LAB

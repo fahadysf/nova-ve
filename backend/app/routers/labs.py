@@ -24,11 +24,13 @@ from urllib.parse import quote
 from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.database import get_db
+from app.models.lab import LabMeta
 from app.config import get_settings
 from app.dependencies import get_current_user, may_act_as_admin, require_permitted_destination
 from app.routers.folders import _find_account, _scoped_folder_path
@@ -2756,6 +2758,7 @@ async def start_node(
                 db, data, node_id, lab_path=scoped_path, quota=None,
                 admission=partial(
                     _start_admission, db, scoped_path, node_id, selection, expected_lab_id,
+                    current_user=current_user,
                 ),
             )
             cancelled = False
@@ -2766,6 +2769,7 @@ async def start_node(
                 data = lab.data
                 _require_lab_id(data, expected_lab_id)
                 _require_selection(data, node_id, selection)
+                await _require_start_access(db, current_user, scoped_path)
                 # Hold both locks through runtime publication, even if the caller
                 # disconnects during launch. Different owners can start in parallel.
                 async with resource_quota_service.admission(
@@ -2832,10 +2836,27 @@ async def _on_owner(lab_id: str, node_id: int, call):
     return await asyncio.to_thread(call)
 
 
+async def _require_start_access(db: AsyncSession, current_user: UserRead, path: str) -> None:
+    """#782: ``LAB_ACCESS`` ran before the lab lock; the lab may have changed hands since.
+
+    Call under the lab lock, which an owner change also holds.
+    """
+    if can_access_lab(current_user, path, None):
+        return
+    # ``populate_existing``: never an owner this session read before the lock.
+    result = await db.execute(
+        select(LabMeta).where(LabMeta.filename == path).execution_options(populate_existing=True)
+    )
+    lab = result.scalar_one_or_none()
+    # A file with no registration has no owner to have changed.
+    if lab is not None and not can_access_lab(current_user, path, lab.owner):
+        raise ClusterError("access_denied", "Access denied.", status=403)
+
+
 @asynccontextmanager
 async def _start_admission(
     db: AsyncSession, scoped_path: str, node_id: int, selection: tuple[str, list] | None = None,
-    expected_lab_id: str | None = None,
+    expected_lab_id: str | None = None, *, current_user: UserRead,
 ):
     """The lab file and owner quota locks, for one placement reservation."""
     async with _locked_lab(scoped_path) as (lab, error):
@@ -2844,6 +2865,7 @@ async def _start_admission(
         # Before the quota, the reservation and the host assignment.
         _require_lab_id(lab.data, expected_lab_id)
         _require_selection(lab.data, node_id, selection)
+        await _require_start_access(db, current_user, scoped_path)
         async with resource_quota_service.admission(
             db, scoped_path, str(lab.data.get("id", "")).strip(),
         ) as quota:
@@ -5114,7 +5136,7 @@ async def _relocate_lab_locked(
             "message": "A lab or recordings folder already exists at the destination (60039).",
         }, cancelled
     lab_moved = relays_relocated = assistant_moved = False
-    original = None
+    spare = None
     recorder = get_console_recorder()
     try:
         # Lazy-create the target folder, including Shared on first use.
@@ -5122,7 +5144,18 @@ async def _relocate_lab_locked(
         shutil.move(str(source), str(target))
         lab_moved = True
         if name is not None and name != (data.get("meta") or {}).get("name"):
-            original = target.read_bytes()
+            # A second link to the original: putting it back needs no disk space.
+            link = target.with_name(f".{uuid.uuid4().hex}.tmp")
+            try:
+                os.link(target, link)
+            except OSError:
+                # protected_hardlinks refuses a file we neither own nor can write.
+                try:
+                    shutil.copy2(target, link)
+                except OSError:
+                    link.unlink(missing_ok=True)
+                    raise
+            spare = link
             renamed = LabService.read_lab_json_static(new_relative)
             renamed.setdefault("meta", {})["name"] = name
             LabService.write_lab_json_static(new_relative, renamed)
@@ -5152,12 +5185,14 @@ async def _relocate_lab_locked(
         if assistant_moved and target_assistant.exists() and not source_assistant.exists():
             source_assistant.parent.mkdir(parents=True, exist_ok=True)
             target_assistant.rename(source_assistant)
-        if original is not None:
+        if spare is not None:
             # In one step: other labs read this file without its lock (#319).
-            spare = target.with_name(f".{uuid.uuid4().hex}.tmp")
-            spare.write_bytes(original)
-            shutil.copymode(target, spare)
-            os.replace(spare, target)
+            try:
+                os.replace(spare, target)
+                # Replacing a file with a link to itself leaves both names.
+                spare.unlink(missing_ok=True)
+            except OSError:
+                _logger.exception("could not restore %s; its original is at %s", target, spare)
         if lab_moved:
             shutil.move(str(target), str(source))
         if relays_relocated:
@@ -5176,6 +5211,8 @@ async def _relocate_lab_locked(
             "status": "fail",
             "message": "Lab move failed (60039).",
         }, cancelled
+    if spare is not None:
+        spare.unlink(missing_ok=True)
     return None, cancelled
 
 
@@ -5275,7 +5312,7 @@ async def move_lab(
             return refusal
         if moved_id := relocation_lab_id(lab_data, row_id):
             _, cancelled_in_follow = await wait_for_mutation(
-                asyncio.create_task(follow_moved_labs(db, {moved_id: new_relative}))
+                asyncio.create_task(follow_moved_labs(db, [(moved_id, scoped_path, new_relative)]))
             )
             cancelled = cancelled or cancelled_in_follow
 
@@ -5375,7 +5412,7 @@ async def rename_lab(
                 return refusal
             if moved_id := relocation_lab_id(data, row_id):
                 _, cancelled_in_follow = await wait_for_mutation(
-                    asyncio.create_task(follow_moved_labs(db, {moved_id: new_relative}))
+                    asyncio.create_task(follow_moved_labs(db, [(moved_id, scoped_path, new_relative)]))
                 )
                 cancelled = cancelled or cancelled_in_follow
         elif changed:
@@ -5508,7 +5545,12 @@ async def transfer_lab_owner(
                 }
         else:
             if await lab_service.get_lab_by_filename(new_relative) is not None:
-                return {"code": 409, "status": "fail", "message": f"Lab already exists at /{new_relative}."}
+                # The path would tell a user another account's folder.
+                message = (
+                    f"Lab already exists at /{new_relative}." if is_admin
+                    else "The new owner's folder already has a lab with this file name."
+                )
+                return {"code": 409, "status": "fail", "message": message}
             refusal, cancelled = await _relocate_lab_locked(
                 db, lab, data, scoped_path, new_relative, owner=owner,
             )
@@ -5516,7 +5558,7 @@ async def transfer_lab_owner(
                 return refusal
             if moved_id := relocation_lab_id(data, row_id):
                 _, cancelled_in_follow = await wait_for_mutation(
-                    asyncio.create_task(follow_moved_labs(db, {moved_id: new_relative}))
+                    asyncio.create_task(follow_moved_labs(db, [(moved_id, scoped_path, new_relative)]))
                 )
                 cancelled = cancelled or cancelled_in_follow
 

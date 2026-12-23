@@ -118,7 +118,7 @@ Otherwise the request is refused with `409` (reason `lab_running`) and nothing c
 
 Renaming is available through the API (`POST /api/labs/_/{lab}/rename`) and the MCP `rename_lab` tool. The web UI has no action for it. The lab's owner or an administrator can rename a registered lab.
 
-A rename changes the lab's name and its file name in the same folder. Without `filename`, the file name is the lab name with every character other than letters, digits, `-` and `_` replaced by `-`, plus `.json`. A file name containing `/`, `\`, `?`, `#` or `%`, ending in `.v1.bak.json`, or consisting of `.json` alone is refused. So is a file name that already exists in the folder.
+A rename changes the lab's name and its file name in the same folder. Without `filename`, the file name is the lab name with every character other than letters, digits, `-` and `_` replaced by `-`, then with leading and trailing `-` and `_` removed, plus `.json`; a name that leaves nothing becomes `lab.json`. A file name containing `/`, `\`, `?`, `#` or `%`, ending in `.v1.bak.json`, or consisting of `.json` alone is refused. So is a file name that already exists in the folder.
 
 ## Renaming a folder
 
