@@ -105,7 +105,7 @@ describe('LabApprovalPanel restore operation (#767)', () => {
     expect(row.textContent).toContain('1 file(s) would be replaced');
     // Per-file actions are metadata only (path + action, no content).
     expect(row.textContent).toContain('config.boot · replace');
-    expect(row.textContent).toContain('old.conf · disk_only');
+    expect(row.textContent).toContain('old.conf · disk_only (left untouched)');
     expect(row.textContent).not.toContain('set interfaces ethernet');
 
     await fireEvent.click(screen.getByRole('button', { name: 'Approve restore' }));

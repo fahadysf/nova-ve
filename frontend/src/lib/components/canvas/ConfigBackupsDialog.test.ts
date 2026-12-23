@@ -603,6 +603,9 @@ describe('ConfigBackupsDialog restore review (#767)', () => {
     expect(outcome.textContent).toContain('restored');
     expect(outcome.textContent).toContain('replaced 1');
     expect(outcome.textContent).toContain('created 1');
+    // The spent apply button leaves with the outcome; Back remains.
+    expect(screen.queryByTestId('config-restore-apply')).toBeNull();
+    expect(screen.getByTestId('config-restore-back')).toBeTruthy();
     // The canvas refreshes node/disk state through the typed event.
     expect(screen.getByTestId('restored-count').textContent).toBe('1');
     expect(screen.getByTestId('restored-outcome').textContent).toBe('restored');

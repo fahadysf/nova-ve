@@ -686,15 +686,17 @@
         >
           Back to backups
         </button>
-        <button
-          type="button"
-          on:click={() => void applyReview()}
-          disabled={!canApply}
-          data-testid="config-restore-apply"
-          class="rounded-md border border-amber-500/50 bg-amber-500/15 px-3 py-2 text-[10px] uppercase tracking-[0.05em] text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
-        >
-          {restoring ? 'Restoring…' : 'Restore configuration'}
-        </button>
+        {#if !restoreOutcome}
+          <button
+            type="button"
+            on:click={() => void applyReview()}
+            disabled={!canApply}
+            data-testid="config-restore-apply"
+            class="rounded-md border border-amber-500/50 bg-amber-500/15 px-3 py-2 text-[10px] uppercase tracking-[0.05em] text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+          >
+            {restoring ? 'Restoring…' : 'Restore configuration'}
+          </button>
+        {/if}
       {:else}
         <button
           type="button"

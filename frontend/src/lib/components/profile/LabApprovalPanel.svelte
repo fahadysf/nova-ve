@@ -203,7 +203,7 @@
               <ul class="mt-2 list-inside list-disc text-[12px] text-gray-200">
                 {#each approval.files as file (file.path)}
                   <li>
-                    {file.path} · {file.action}{#if file.action === 'disk_only'} (left untouched){/if}
+                    {file.path} · {file.action}{#if file.action === 'disk_only'}{' '}(left untouched){/if}
                   </li>
                 {/each}
               </ul>
