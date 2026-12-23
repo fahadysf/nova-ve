@@ -93,6 +93,7 @@ export const ACTIVITY_ACTIONS: ReadonlyArray<{ value: string; label: string }> =
   { value: 'wipe', label: 'Wiped' },
   { value: 'move', label: 'Moved' },
   { value: 'rename', label: 'Renamed' },
+  { value: 'owner', label: 'Owner changed' },
   { value: 'open', label: 'Console opened' },
   { value: 'close', label: 'Console closed' },
   { value: 'mark', label: 'Marked' },
@@ -238,6 +239,11 @@ function secondConsole(detail: Record<string, unknown>): string {
   return (detail.console_mode ?? detail.console) === 'second' ? ' (second console)' : '';
 }
 
+/** Where an ownership transfer put the lab or folder, when it had to move. */
+function movedPath(detail: Record<string, unknown>): string {
+  return detail.path_from === detail.path_to ? '' : `, now at ${text(detail.path_to)}`;
+}
+
 /**
  * What happened, as one readable phrase — everything after the actor.
  * Unknown events (added by a newer backend) fall back to their raw parts
@@ -276,6 +282,12 @@ export function activityPredicate(entry: ActivityEntry): string {
       return `deleted lab ${target}${detail.orphan ? ' (a file without a database row)' : ''}`;
     case 'lab.move':
       return `moved lab ${target} from ${text(detail.from)} to ${text(detail.to)}`;
+    case 'lab.rename': {
+      const moved = detail.from === detail.to ? '' : ` (${text(detail.from)} to ${text(detail.to)})`;
+      return `renamed lab ${text(detail.name_from)} to ${text(detail.name_to)}${moved}`;
+    }
+    case 'lab.owner':
+      return `transferred lab ${target} from ${text(detail.from)} to ${text(detail.to)}${movedPath(detail)}`;
     case 'lab.stop':
     case 'lab.wipe': {
       const verb = entry.event === 'lab.stop' ? 'stopped' : 'wiped';
@@ -318,6 +330,13 @@ export function activityPredicate(entry: ActivityEntry): string {
       return `renamed folder ${text(detail.from)} to ${text(detail.to)}`;
     case 'folder.delete':
       return `deleted folder ${text(entry.target_id)}`;
+    case 'folder.owner': {
+      // Who held the labs before: none for an empty folder, several for a mixed one.
+      const owners = Array.isArray(detail.from) ? detail.from.map(String) : [];
+      const from = owners.length ? ` from ${joinParts(owners)}` : '';
+      const labs = typeof detail.labs === 'number' ? ` (${detail.labs} lab${detail.labs === 1 ? '' : 's'})` : '';
+      return `transferred folder ${text(detail.path_from)}${from} to ${text(detail.to)}${labs}${movedPath(detail)}`;
+    }
 
     case 'console.open': {
       const kind = inBrackets(detail.protocol);

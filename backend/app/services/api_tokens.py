@@ -994,10 +994,15 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_LAB}/delete",
             "/api/labs/_/{lab_path:path}/move",
             "/api/labs/_/{lab_path:path}/rename",
+            "/api/folders/_/{folder_path:path}/delete-approvals",
+            "/api/folders/_/{folder_path:path}/delete",
         ),
         SCOPE_LABS_WRITE,
     ),
-    **_routes("GET", (f"{_LAB}/delete-approvals/{{approval_id}}",), SCOPE_LABS_WRITE),
+    **_routes("GET", (
+        f"{_LAB}/delete-approvals/{{approval_id}}",
+        "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}",
+    ), SCOPE_LABS_WRITE),
     **_routes(
         "PATCH",
         (
@@ -1236,6 +1241,8 @@ REST_SESSION_ONLY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/labs/_/startup-config-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/console-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/wipe-approvals/{approval_id}/decision"),
+        ("GET", "/api/folders/_/delete-approvals"),
+        ("POST", "/api/folders/_/delete-approvals/{approval_id}/decision"),
         # A node's console sign-in is written by a person, never by a token.
         ("PUT", f"{_NODE}/console-login"),
         ("DELETE", f"{_NODE}/console-login"),
@@ -1284,6 +1291,9 @@ REST_PREFIX_BLOCKED_ROUTES: frozenset[tuple[str, str]] = frozenset(
         # An owner change reaches beyond any one folder; the folder route has no ``lab_path`` to check.
         ("PUT", "/api/labs/_/{lab_path:path}/owner"),
         ("PUT", "/api/folders/_/{folder_path:path}/owner"),
+        ("POST", "/api/folders/_/{folder_path:path}/delete-approvals"),
+        ("GET", "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}"),
+        ("POST", "/api/folders/_/{folder_path:path}/delete"),
         ("GET", "/api/manage/labs"),
         ("GET", "/api/manage/nodes"),
     }

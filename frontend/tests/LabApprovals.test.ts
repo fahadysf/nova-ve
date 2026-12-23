@@ -17,19 +17,26 @@ const OPERATIONS: ReadonlyArray<[string, string]> = [
   ['wipe', 'Node wipe approvals'],
   ['console', 'Console configuration approvals'],
   ['delete', 'Lab deletion approvals'],
+  ['folder', 'Folder deletion approvals'],
   ['startup', 'Startup configuration approvals']
 ];
-const PATHS = OPERATIONS.map(([operation]) => `/labs/_/${operation === 'startup' ? 'startup-config' : operation}-approvals`);
+const PATHS = [
+  '/labs/_/wipe-approvals',
+  '/labs/_/console-approvals',
+  '/labs/_/delete-approvals',
+  '/folders/_/delete-approvals',
+  '/labs/_/startup-config-approvals'
+];
 const empty = { data: { approvals: [] } };
 
 beforeEach(() => request.mockReset());
 
 describe('LabApprovals (#470)', () => {
-  it('lists the four operations as compact rows in one card, with Refresh as their only button', async () => {
+  it('lists the five operations as compact rows in one card, with Refresh as their only button', async () => {
     request.mockResolvedValue(empty);
     render(LabApprovals);
 
-    expect(await screen.findAllByText('No pending requests.')).toHaveLength(4);
+    expect(await screen.findAllByText('No pending requests.')).toHaveLength(5);
     expect(screen.getByRole('heading', { level: 2, name: 'Approvals' })).toBeInTheDocument();
     const rows = OPERATIONS.map(([operation]) => screen.getByTestId(`lab-approvals-${operation}`));
     for (let index = 1; index < rows.length; index += 1) {
@@ -47,14 +54,14 @@ describe('LabApprovals (#470)', () => {
   it('reads every list again on Refresh', async () => {
     request.mockResolvedValue(empty);
     render(LabApprovals);
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(5));
     const paths = () => request.mock.calls.map(([path]) => path);
     expect(paths()).toEqual(PATHS);
 
     await fireEvent.click(screen.getByTestId('lab-approvals-refresh'));
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(8));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(10));
     expect(paths()).toEqual([...PATHS, ...PATHS]);
-    expect(screen.getAllByText('No pending requests.')).toHaveLength(4);
+    expect(screen.getAllByText('No pending requests.')).toHaveLength(5);
   });
 
   it('counts the requests waiting on a row', async () => {
@@ -82,8 +89,45 @@ describe('LabApprovals (#470)', () => {
     expect(await screen.findByTestId('lab-approvals-wipe-pending')).toHaveTextContent('2 requests');
     expect(screen.getByText('/Training/one.json · 1 node')).toBeInTheDocument();
     expect(screen.getByText('/Training/two.json · 1 node')).toBeInTheDocument();
-    expect(screen.getAllByText('No pending requests.')).toHaveLength(3);
+    expect(screen.getAllByText('No pending requests.')).toHaveLength(4);
     expect(screen.getAllByRole('button', { name: 'Deny request' })).toHaveLength(2);
+  });
+
+  it('shows a folder deletion as its labs and their nodes, and decides it on the folder route (#782)', async () => {
+    const router = { node_id: 1, name: 'Router A', observed: 'running' };
+    const approval = {
+      id: 'folder-1', state: 'pending', credential_name: 'Training client', credential_id: 'public-prefix',
+      folder: '/Training/old', effects: ['Permanently deletes the folder /Training/old.'],
+      labs: [
+        { path: '/Training/old/one.json', name: 'One', owner: 'alice', nodes: [router] },
+        // The same node id in another lab is another node.
+        { path: '/Training/old/two.json', name: 'Two', owner: null, nodes: [{ ...router, name: 'Router B' }] }
+      ],
+      expires_at: new Date(Date.now() + 5 * 60_000).toISOString()
+    };
+    request.mockImplementation(async (path: string) =>
+      path === '/folders/_/delete-approvals' ? { data: { approvals: [approval] } } : empty
+    );
+    render(LabApprovals);
+
+    expect(await screen.findByTestId('lab-approvals-folder-pending')).toHaveTextContent('1 request');
+    const row = screen.getByTestId('lab-approvals-folder');
+    expect(screen.getByText('/Training/old · 2 labs')).toBeInTheDocument();
+    expect(row).toHaveTextContent('One · /Training/old/one.json · owner alice');
+    expect(row).toHaveTextContent('Two · /Training/old/two.json');
+    expect(row).toHaveTextContent('Router A · node 1 · running');
+    expect(row).toHaveTextContent('Router B · node 1 · running');
+    expect(row).not.toHaveTextContent('Revision');
+    expect(row).toHaveTextContent('Permanently deletes the folder /Training/old.');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Approve folder deletion' }));
+
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith('/folders/_/delete-approvals/folder-1/decision', {
+        method: 'POST', body: { approve: true }, suppressToast: true
+      })
+    );
+    expect(await screen.findByRole('status')).toHaveTextContent('Folder deletion approved.');
   });
 
   it('says so on the row when a list cannot be read', async () => {
@@ -93,6 +137,6 @@ describe('LabApprovals (#470)', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load approvals.');
     expect(screen.getByTestId('lab-approvals-wipe')).toContainElement(screen.getByRole('alert'));
-    expect(screen.getAllByText('No pending requests.')).toHaveLength(3);
+    expect(screen.getAllByText('No pending requests.')).toHaveLength(4);
   });
 });

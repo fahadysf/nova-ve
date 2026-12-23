@@ -4,17 +4,21 @@
   import { apiRequest } from '$lib/api';
 
   const operationInfo = {
-    wipe: { path: 'wipe-approvals', title: 'Node wipe approvals', action: 'Wipe', button: 'Approve wipe' },
+    wipe: { path: '/labs/_/wipe-approvals', title: 'Node wipe approvals', action: 'Wipe', button: 'Approve wipe' },
     console: {
-      path: 'console-approvals', title: 'Console configuration approvals',
+      path: '/labs/_/console-approvals', title: 'Console configuration approvals',
       action: 'Configuration change', button: 'Approve configuration'
     },
     delete: {
-      path: 'delete-approvals', title: 'Lab deletion approvals',
+      path: '/labs/_/delete-approvals', title: 'Lab deletion approvals',
       action: 'Lab deletion', button: 'Approve lab deletion'
     },
+    folder: {
+      path: '/folders/_/delete-approvals', title: 'Folder deletion approvals',
+      action: 'Folder deletion', button: 'Approve folder deletion'
+    },
     startup: {
-      path: 'startup-config-approvals', title: 'Startup configuration approvals',
+      path: '/labs/_/startup-config-approvals', title: 'Startup configuration approvals',
       action: 'Startup configuration save', button: 'Approve startup configuration save'
     }
   };
@@ -31,8 +35,16 @@
     state: string;
     credential_name: string;
     credential_id: string;
-    lab: string;
-    revision: number;
+    /** A lab operation names its lab; a folder deletion names the folder and lists its labs. */
+    lab?: string;
+    folder?: string;
+    labs?: Array<{
+      path: string;
+      name: string;
+      owner: string | null;
+      nodes: Array<{ node_id: number; name: string; observed: string }>;
+    }>;
+    revision?: number;
     effects: string[];
     purge?: boolean;
     nodes?: Array<{ node_id: number; name: string; observed: string }>;
@@ -42,7 +54,7 @@
   }
 
   $: info = operationInfo[operation];
-  $: path = '/labs/_/' + info.path;
+  $: path = info.path;
   let approvals: Approval[] = [];
   let loading = false;
   let active: string | null = null;
@@ -118,8 +130,10 @@
             <summary class="flex cursor-pointer list-none items-center gap-2 text-[12px] font-medium text-gray-100">
               <ChevronRight class="h-3.5 w-3.5 shrink-0 text-gray-500 transition-transform group-open:rotate-90" aria-hidden="true" />
               <span class="min-w-0 flex-1 truncate">
-                {approval.lab}
-                {#if approval.nodes}
+                {approval.lab ?? approval.folder}
+                {#if approval.labs}
+                  · {approval.labs.length} {approval.labs.length === 1 ? 'lab' : 'labs'}
+                {:else if approval.nodes}
                   · {approval.nodes.length} {approval.nodes.length === 1 ? 'node' : 'nodes'}
                 {:else if approval.node}
                   · {approval.node.name} · node {approval.node.id}
@@ -128,7 +142,9 @@
             </summary>
             <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px] text-gray-300">
               <dt>Requested by</dt><dd>{approval.credential_name || approval.credential_id}</dd>
-              <dt>Revision</dt><dd>{approval.revision}</dd>
+              {#if approval.revision !== undefined}
+                <dt>Revision</dt><dd>{approval.revision}</dd>
+              {/if}
               <dt>Expires</dt><dd>{new Date(approval.expires_at).toLocaleString()}</dd>
               {#if approval.snippet}
                 <dt>Snippet</dt><dd>{approval.snippet.name}</dd>
@@ -139,6 +155,16 @@
                 <li>{node.name} · node {node.node_id} · {node.observed}</li>
               {/each}
             </ul>
+            {#each approval.labs ?? [] as lab (lab.path)}
+              <div class="mt-2 break-words text-[12px] text-gray-200">
+                <p class="font-medium">{lab.name} · {lab.path}{lab.owner ? ` · owner ${lab.owner}` : ''}</p>
+                <ul class="list-inside list-disc">
+                  {#each lab.nodes as node (lab.path + ':' + node.node_id)}
+                    <li>{node.name} · node {node.node_id} · {node.observed}</li>
+                  {/each}
+                </ul>
+              </div>
+            {/each}
             {#each approval.effects as effect}
               <p class="mt-2 whitespace-pre-wrap break-words text-[12px] text-gray-300">{effect}</p>
             {/each}

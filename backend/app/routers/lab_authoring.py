@@ -359,20 +359,21 @@ async def _audit(event: str, record: _Record, actor: str, **detail: Any) -> None
     )
 
 
-async def _stale(record: _Record, problem: str, actor: str, revision: int | None = None) -> JSONResponse:
-    """The lab is no longer what was approved: consume the approval without deleting."""
+async def _stale(record: _Record, problem: str, actor: str, revision: int | None = None, *,
+                 subject: str = "lab", audit: Any = _audit) -> JSONResponse:
+    """The lab or folder is no longer what was approved: consume the approval without deleting."""
     data: dict[str, Any] = {"reason": problem}
     if revision is not None:
         data["current_revision"] = revision
     response = _failure(
         409, "approval_stale",
-        "The lab changed after this deletion was requested, so nothing was deleted. Request a new approval.",
+        f"The {subject} changed after this deletion was requested, so nothing was deleted. Request a new approval.",
         data=data, approval_id=record.approval.id,
     )
     record.approval.stale_reason = problem
     record.apply_status, record.apply_body = 409, json.loads(response.body)
     _finish(record, "stale")
-    await _audit("approval.stale", record, actor, reason=problem)
+    await audit("approval.stale", record, actor, reason=problem)
     return response
 
 
@@ -561,8 +562,8 @@ def _lab_file_present(record: _Record) -> bool:
         return True
 
 
-async def _complete(record: _Record, actor: str, outcome: DeleteOutcome, status: int,
-                    reason: str | None = None) -> JSONResponse:
+async def _complete(record: _Record, actor: str, outcome: Any, status: int,
+                    reason: str | None = None, *, audit: Any = _audit) -> JSONResponse:
     """Consume the approval and keep the answer for replays."""
     body: dict[str, Any] = {
         "code": status, "status": "success" if status == 200 else "fail", "message": outcome.message,
@@ -573,7 +574,7 @@ async def _complete(record: _Record, actor: str, outcome: DeleteOutcome, status:
     record.approval.outcome = outcome
     record.apply_status, record.apply_body = status, body
     _finish(record, "applied")
-    await _audit(
+    await audit(
         "approval.applied", record, actor, result=outcome.result,
         approved_by=record.approval.decision.by if record.approval.decision else None,
         warnings=outcome.warnings,
@@ -603,37 +604,56 @@ async def _interrupted(record: _Record, actor: str, db: AsyncSession, detail: st
     ), 409, "delete_incomplete")
 
 
+_REVOKED = {"code": 403, "status": "fail", "reason": "credential_revoked",
+            "message": "The token can no longer be used; nothing was deleted."}
+
+
+async def _current_principal(record: _Record, token_id: Any, db: AsyncSession) -> Any | None:
+    """The token and its account read again, or ``None`` if they can no longer apply ``record``.
+
+    This reads on the request's own session, so it needs no second pooled
+    connection while the deletion locks are held.
+    """
+    # A select does not refresh rows the session already holds; expire them.
+    for cached in list(db.identity_map.values()):
+        if isinstance(cached, (ApiToken, User)):
+            db.expire(cached)
+    current = await lookup_pat(db, token_id)
+    if (current is None or not _token_matches(record, current)
+            or current.user.username != record.approval.actor):
+        return None
+    return current
+
+
+async def _authority_unavailable(record: _Record, db: AsyncSession) -> dict:
+    """The refusal when the authority could not be read. Call from an ``except`` block."""
+    _logger.warning("Could not verify authority for deletion %s", record.approval.id, exc_info=True)
+    try:
+        # Leave the session usable for the caller's cleanup.
+        await db.rollback()
+    except Exception:  # noqa: BLE001 - the refusal stands; get_db closes the session
+        _logger.warning("Rollback failed for deletion %s", record.approval.id, exc_info=True)
+    return {"code": 503, "status": "fail", "reason": "authorization_unavailable",
+            "message": "Unable to verify the token's authority; nothing was deleted. Retry in a moment."}
+
+
 async def _authority_refusal(record: _Record, token_id: Any, db: AsyncSession, row: Any) -> dict | None:
     """``None`` only if the stored token and account may delete this lab right now.
 
     The principal read when the request began can be out of date after a lock
-    wait. This reads on the request's own session, so it needs no second pooled
-    connection while the deletion locks are held. Anything unverifiable refuses.
+    wait. Anything unverifiable refuses.
     """
     try:
-        # A select does not refresh rows the session already holds; expire them.
-        for cached in list(db.identity_map.values()):
-            if isinstance(cached, (ApiToken, User)):
-                db.expire(cached)
-        current = await lookup_pat(db, token_id)
-        if (current is None or not _token_matches(record, current)
-                or current.user.username != record.approval.actor):
-            return {"code": 403, "status": "fail", "reason": "credential_revoked",
-                    "message": "The token can no longer be used; nothing was deleted."}
+        current = await _current_principal(record, token_id, db)
+        if current is None:
+            return dict(_REVOKED)
         await _authorize_lab(current, current.user, record.path, db)
         if not _may_delete(current.user, row):
             return {"code": 403, "status": "fail", "reason": "access_denied", "message": "Access denied."}
     except authoring.AuthoringError as exc:
         return {"code": exc.status, "status": "fail", "reason": exc.reason, "message": exc.message}
     except Exception:  # noqa: BLE001 - unverified authority is no authority
-        _logger.warning("Could not verify authority for lab deletion %s", record.approval.id, exc_info=True)
-        try:
-            # Leave the session usable for the caller's cleanup.
-            await db.rollback()
-        except Exception:  # noqa: BLE001 - the refusal stands; get_db closes the session
-            _logger.warning("Rollback failed for lab deletion %s", record.approval.id, exc_info=True)
-        return {"code": 503, "status": "fail", "reason": "authorization_unavailable",
-                "message": "Unable to verify the token's authority; nothing was deleted. Retry in a moment."}
+        return await _authority_unavailable(record, db)
     return None
 
 
@@ -720,6 +740,29 @@ async def _delete(record: _Record, principal: Any, db: AsyncSession) -> JSONResp
     return JSONResponse(status_code=status, content=body)
 
 
+def _replay_or_refuse(record: _Record, subject: str) -> JSONResponse | None:
+    """The answer for an approval that cannot be applied now, or ``None``."""
+    state = record.approval.state
+    if state == "applying":
+        return _failure(409, "approval_busy", "This deletion is being applied. Retry shortly to read its outcome.",
+                        headers={"Retry-After": "2"})
+    if state == "applied" and record.apply_body is not None:
+        return JSONResponse(status_code=record.apply_status or 200,
+                            content={**record.apply_body, "replayed": True})
+    if state == "stale":
+        return _failure(409, "approval_stale",
+                        f"The {subject} changed after this deletion was requested. Request a new one.",
+                        data={"reason": record.approval.stale_reason})
+    if state != "approved":
+        messages = {
+            "pending": "The deletion is still waiting for the account's signed-in user.",
+            "denied": "The account's signed-in user denied this deletion.",
+            "expired": "The approval expired. Request a new one.",
+        }
+        return _failure(409, f"approval_{state}", messages.get(state, "The approval cannot be applied."))
+    return None
+
+
 @router.post("/{lab_path:path}/delete",
              responses={409: {"description": "Not approved, stale, expired, in progress or incomplete."}})
 async def apply_delete_approval(
@@ -754,23 +797,9 @@ async def apply_delete_approval(
         except authoring.AuthoringError as exc:
             if record.approval.state != "applied":
                 return _refusal(exc)
-    state = record.approval.state
-    if state == "applying":
-        return _failure(409, "approval_busy", "This deletion is being applied. Retry shortly to read its outcome.",
-                        headers={"Retry-After": "2"})
-    if state == "applied" and record.apply_body is not None:
-        return JSONResponse(status_code=record.apply_status or 200,
-                            content={**record.apply_body, "replayed": True})
-    if state == "stale":
-        return _failure(409, "approval_stale", "The lab changed after this deletion was requested. Request a new one.",
-                        data={"reason": record.approval.stale_reason})
-    if state != "approved":
-        messages = {
-            "pending": "The deletion is still waiting for the account's signed-in user.",
-            "denied": "The account's signed-in user denied this deletion.",
-            "expired": "The approval expired. Request a new one.",
-        }
-        return _failure(409, f"approval_{state}", messages.get(state, "The approval cannot be applied."))
+    refusal = _replay_or_refuse(record, "lab")
+    if refusal is not None:
+        return refusal
 
     record.approval.state = "applying"
     # The approved deletion finishes even if this request goes away; its outcome

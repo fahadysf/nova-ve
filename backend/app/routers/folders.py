@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 
 from fastapi import APIRouter, Depends, Request
@@ -635,13 +636,26 @@ async def rename_folder(
     }
 
 
-@router.delete("/{folder_path:path}")
-async def delete_folder(
+#: ``(folder_prefix, descendant rows, read_folder_labs pairs)`` to a refusal, or ``None``.
+FolderDeletePrecondition = Callable[
+    [str, list[LabMeta], list[tuple[str, dict | None]]], Awaitable[dict | None]
+]
+
+
+async def delete_folder_guarded(
     folder_path: str,
-    current_user: UserRead = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    async def delete_and_commit(folder_prefix: str) -> list[tuple[str, dict | None]]:
+    current_user: UserRead,
+    db: AsyncSession,
+    precondition: FolderDeletePrecondition | None = None,
+) -> dict:
+    """The folder delete, with an optional last check (#782).
+
+    ``precondition`` runs under the same locks that cover the deletion, so what
+    it verified is what gets deleted. Returning a response refuses the delete
+    and nothing is changed. ``SharedCloudReferenceError`` is left to the caller,
+    which decides how much of it the requester may read.
+    """
+    async def delete_and_commit(folder_prefix: str) -> tuple[dict | None, list[tuple[str, dict | None]]]:
         descendants = [
             lab for lab in await LabService(db).list_labs()
             if lab.filename == folder_prefix or lab.filename.startswith(f"{folder_prefix}/")
@@ -675,6 +689,10 @@ async def delete_folder(
                     node_ids = {int(i) for i in nodes if str(i).isdecimal()}
                     node_ids |= cluster_registry.remote_node_ids(lab_id)
                     await exclusives.enter_async_context(cluster_service.exclusive(lab_id, node_ids))
+                if precondition is not None:
+                    refusal = await precondition(folder_prefix, descendants, folder_labs)
+                    if refusal is not None:
+                        return refusal, []
                 async with FolderService.delete_folder(folder_prefix):
                     # #556: stop each lab's nodes and drop its host state
                     # before the files go, the way deleting that lab does.
@@ -690,27 +708,14 @@ async def delete_folder(
         finally:
             if cluster_registry.dirty:
                 await cluster_service.flush(db)
-        return folder_labs
+        return None, folder_labs
 
     try:
         folder_prefix = _normalize_folder_path(_scoped_folder_path(current_user, folder_path, treat_as_absolute=True))
         async with folder_mutation_lock():
-            deleted_labs, cancelled = await wait_for_mutation(
+            (refusal, deleted_labs), cancelled = await wait_for_mutation(
                 asyncio.create_task(delete_and_commit(folder_prefix))
             )
-    except SharedCloudReferenceError as e:
-        if current_user.role != "admin":
-            return {
-                "code": 409,
-                "status": "fail",
-                "message": "Cannot delete: a shared network is used by another lab.",
-            }
-        return {
-            "code": 409,
-            "status": "fail",
-            "message": e.message,
-            "data": {"references": e.references},
-        }
     except ClusterError as e:
         return e.envelope()
     except NodeRuntimeError as e:
@@ -737,6 +742,10 @@ async def delete_folder(
             "status": "fail",
             "message": str(e),
         }
+    if refusal is not None:
+        if cancelled:
+            raise asyncio.CancelledError
+        return refusal
 
     # #556: forget what each deleted lab saved for its consoles, the way
     # deleting that lab does. The Guacamole clear is a background task, so a
@@ -770,3 +779,26 @@ async def delete_folder(
         "status": "success",
         "message": "Folder deleted successfully.",
     }
+
+
+@router.delete("/{folder_path:path}")
+async def delete_folder(
+    folder_path: str,
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await delete_folder_guarded(folder_path, current_user, db)
+    except SharedCloudReferenceError as e:
+        if current_user.role != "admin":
+            return {
+                "code": 409,
+                "status": "fail",
+                "message": "Cannot delete: a shared network is used by another lab.",
+            }
+        return {
+            "code": 409,
+            "status": "fail",
+            "message": e.message,
+            "data": {"references": e.references},
+        }
