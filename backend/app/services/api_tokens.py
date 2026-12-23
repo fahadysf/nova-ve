@@ -1094,6 +1094,9 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_LAB}/bundle",
             f"{_NODE}/config-backups",
             f"{_NODE}/config-backups/{{backup_name}}",
+            # #767 task 12: the token follows its restore approval like the
+            # wipe one; only a person's session lists the queue or decides it.
+            f"{_NODE}/config-backups/{{backup_name}}/restore/approvals/{{approval_id}}",
             f"{_NODE}/recording",
             f"{_NODE}/snippets",
             f"{_LAB}/snippet-catalog",
@@ -1246,6 +1249,11 @@ REST_SESSION_ONLY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/labs/_/wipe-approvals/{approval_id}/decision"),
         ("GET", "/api/folders/_/delete-approvals"),
         ("POST", "/api/folders/_/delete-approvals/{approval_id}/decision"),
+        # The config-restore approval screen (#767 task 12): a token requests
+        # the restore and follows its approval (``console:config``); deciding
+        # stays the signed-in user's.
+        ("GET", "/api/labs/_/config-restore-approvals"),
+        ("POST", "/api/labs/_/config-restore-approvals/{approval_id}/decision"),
         # A node's console sign-in is written by a person, never by a token.
         ("PUT", f"{_NODE}/console-login"),
         ("DELETE", f"{_NODE}/console-login"),
@@ -1345,9 +1353,6 @@ _INTERACTIVE_PAT_ROUTES = {
     ("GET", f"{_NODE}/wipe"),
     ("POST", f"{_NODE}/wipe"),
     ("POST", f"{_NODE}/config-backups/purge"),
-    # Restoring reviewed configuration is a console:config write, but until
-    # the approval flow (#767 task 12) branches it stays a person's decision.
-    ("POST", f"{_NODE}/config-backups/{{backup_name}}/restore"),
     ("POST", "/api/manage/labs/{lab_path:path}/wipe"),
     ("DELETE", "/api/labs/_/{lab_path:path}"),
     ("DELETE", _NODE),

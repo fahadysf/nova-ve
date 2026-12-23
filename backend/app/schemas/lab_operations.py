@@ -346,3 +346,108 @@ def approval_id_of(body: Any) -> str | None:
     if isinstance(value, str) and 0 < len(value) <= 128:
         return value
     return None
+
+
+# ---- config restore approvals ---------------------------------------------------
+# #767 task 12: a token's POST restore does not execute — it asks for a draft
+# bound to itself, exactly like the wipe approvals above. The account's
+# signed-in user reads the effects and decides; applying lands in task 12b.
+
+ConfigRestoreApprovalState = Literal[
+    "pending", "approved", "denied", "expired", "stale", "applying", "applied",
+]
+
+
+class ConfigRestoreDecision(BaseModel):
+    approve: bool
+    by: str
+    at: str
+    note: str = ""
+
+
+class ConfigRestoreDecisionRequest(BaseModel):
+    """A signed-in person's answer to a pending config-restore request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approve: bool
+    note: str = Field(default="", max_length=MAX_APPROVAL_NOTE_CHARS)
+
+
+class ConfigRestoreSide(BaseModel):
+    """One side of a reviewed file: provenance, size and digest only."""
+
+    fs: str | None = None
+    disk_path: str | None = None
+    bytes: int | None = None
+    sha256: str | None = None
+    member: str | None = None
+
+
+class ConfigRestoreFile(BaseModel):
+    """What restoring does to one recipe path — never its content."""
+
+    path: str
+    action: Literal["create", "replace", "unchanged", "disk_only"]
+    deletes: bool = False
+    current: ConfigRestoreSide | None = None
+    archive: ConfigRestoreSide | None = None
+
+
+class ConfigRestoreEffects(BaseModel):
+    requires_stopped: bool
+    downtime: str
+    summary: str
+
+
+class ConfigRestoreArchive(BaseModel):
+    name: str
+    manifest_sha256: str
+    template: str | None = None
+    image: str | None = None
+    consistency: str | None = None
+
+
+class ConfigRestoreApproval(BaseModel):
+    """One config-restore request: what would change, who asked, who decided."""
+
+    id: str
+    operation: Literal["config_restore"] = "config_restore"
+    state: ConfigRestoreApprovalState
+    actor: str
+    credential_id: str
+    credential_name: str
+    lab: str
+    lab_id: str
+    lab_name: str
+    revision: int
+    node_id: int
+    node_name: str
+    node_type: str
+    node_template: str
+    node_image: str
+    stopped: bool
+    archive: ConfigRestoreArchive
+    counts: dict[str, int]
+    files: list[ConfigRestoreFile]
+    acknowledged: bool
+    review_digest: str
+    effects: ConfigRestoreEffects
+    created_at: str
+    expires_at: str
+    decision: ConfigRestoreDecision | None = None
+    stale_reason: str | None = None
+
+
+class ConfigRestoreApprovalResponse(BaseModel):
+    code: int = 200
+    status: Literal["success"] = "success"
+    message: str
+    data: ConfigRestoreApproval
+
+
+class ConfigRestoreApprovalListResponse(BaseModel):
+    code: int = 200
+    status: Literal["success"] = "success"
+    message: str
+    data: dict[str, list[ConfigRestoreApproval]]

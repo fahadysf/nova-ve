@@ -299,19 +299,46 @@ def test_the_config_backup_restore_review_route_needs_the_console_config_scope()
     assert api_tokens.is_session_only(*key) is False
 
 
-def test_the_config_backup_restore_route_is_console_config_but_a_persons_for_now():
-    """#767 task 10: restoring is a console:config write, reserved for a
-    signed-in session until the approval flow (task 12) branches for tokens."""
+def test_the_config_backup_restore_route_is_a_token_approval_request_now():
+    """#767 task 12a: a token's POST restore no longer executes — it creates a
+    pending approval the account's signed-in user must decide."""
     key = (
         "POST",
         "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/restore",
     )
 
     assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
-    assert key in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
     principal = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES))
     denial = api_tokens.rest_access_denial(principal, *key)
-    assert denial is not None and denial["reason"] == "session_required"
+    assert denial is None
+
+
+def test_the_config_restore_approval_read_needs_the_console_config_scope():
+    """#767 task 12a: the token follows its approval like the wipe one."""
+    key = (
+        "GET",
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/"
+        "{backup_name}/restore/approvals/{approval_id}",
+    )
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+
+
+def test_the_config_restore_queue_and_decision_are_session_only():
+    """#767 task 12a: a credential never lists the queue it could be decided from."""
+    list_key = ("GET", "/api/labs/_/config-restore-approvals")
+    decision_key = ("POST", "/api/labs/_/config-restore-approvals/{approval_id}/decision")
+
+    for key in (list_key, decision_key):
+        assert api_tokens.is_session_only(*key) is True
+        assert api_tokens.required_scope(*key) == (False, None)
+        principal = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES))
+        denial = api_tokens.rest_access_denial(principal, *key)
+        assert denial is not None and denial["reason"] == "session_required"
 
 
 # ---------------------------------------------------------------------------

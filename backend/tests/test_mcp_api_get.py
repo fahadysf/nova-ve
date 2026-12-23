@@ -63,6 +63,7 @@ DENIED = [
     "/api/labs/_/console-approvals",
     "/api/labs/_/startup-config-approvals",
     "/api/folders/_/delete-approvals",
+    "/api/labs/_/config-restore-approvals",
     "/api/library/snippets/export",  # exports
     "/api/library/snippets/7/export",
     "/api/library/snippets/files/a.yaml/export",
@@ -237,6 +238,7 @@ READABLE_TEMPLATES = {
     _N,
     f"{_N}/console/headless",
     f"{_N}/console/headless/config/approvals/{{approval_id}}",
+    f"{_N}/config-backups/{{backup_name}}/restore/approvals/{{approval_id}}",
     f"{_N}/disks",
     f"{_N}/interfaces",
     f"{_N}/interfaces/v2",
@@ -276,7 +278,7 @@ def test_the_assistant_readable_routes_are_pinned():
         template for method, template in api_tokens.REST_PAT_ROUTES if method == "GET" and not is_denied(template)
     }
     assert readable == READABLE_TEMPLATES
-    assert len(READABLE_TEMPLATES) == 55
+    assert len(READABLE_TEMPLATES) == 56
 
 
 @pytest.mark.asyncio

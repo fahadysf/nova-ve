@@ -2224,3 +2224,563 @@ def test_route_restore_reports_a_missing_lab(restore_route_api):
     body = response.json()
     assert body["code"] == 404
     assert labs.audit_service.record.call_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Token approvals for configuration restore (#767, task 12a)
+# ---------------------------------------------------------------------------
+# A personal access token cannot restore on its own. Its POST to the restore
+# route computes the executable review and stores a pending approval bound to
+# the actor, the credential, the lab identity, the node, the archive and the
+# review digest. The account's signed-in session lists the queue and decides;
+# nothing is written at request or decision time.
+
+import time
+
+from app.routers import lab_config_restore_approvals as restore_approvals
+
+ARCHIVE_NAME = "20260101T000000Z-stopped.tar"
+RESTORE_URL = f"/api/labs/cfg.json/nodes/7/config-backups/{ARCHIVE_NAME}"
+RESTORE_APPROVALS = f"{RESTORE_URL}/restore/approvals"
+MINE_RESTORE = "/api/labs/_/config-restore-approvals"
+CI_TOKEN, LAPTOP_TOKEN = "nova_ci9f3a", "nova_laptop7b21"
+_PRINCIPALS: dict = {}
+
+
+class _RestoreTokenHeader:
+    """Test stand-in for the auth dependency's ``request.state.api_token``."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            prefix = dict(scope.get("headers") or {}).get(b"x-test-credential")
+            principal = _PRINCIPALS.get(prefix.decode()) if prefix else None
+            if principal is not None:
+                scope.setdefault("state", {})["api_token"] = principal
+        await self.app(scope, receive, send)
+
+
+def _restore_principal(credential: str, username: str = "alice") -> SimpleNamespace:
+    return SimpleNamespace(
+        user=SimpleNamespace(username=username, role="admin", folder=""),
+        id=f"{credential}-id",
+        credential_id=credential,
+        name=credential,
+        scopes=frozenset({"console:config"}),
+        lab_prefix=None,
+    )
+
+
+def _review(*, executable: bool = True, acknowledged: bool = False,
+            digest: str = "c" * 64, marker: str | None = None) -> dict:
+    """An executable restore review as the runtime service returns it."""
+    files = [
+        {
+            "path": "/config/config.boot",
+            "action": "replace",
+            "deletes": False,
+            "current": {"fs": "/dev/sda3", "disk_path": "/config/config.boot",
+                        "bytes": len(DISK_OLD), "sha256": hashlib.sha256(DISK_OLD).hexdigest()},
+            "archive": {"fs": "/dev/sda3", "disk_path": "/config/config.boot",
+                        "bytes": len(DISK_OLD), "sha256": hashlib.sha256(DISK_OLD).hexdigest(),
+                        "member": "files/0"},
+        }
+    ]
+    if marker is not None:
+        files[0][marker] = "payload text must never leave the runtime service"
+    return {
+        "current": {"kind": "disk", "identity": "virtioa.qcow2"},
+        "archive": {
+            "name": ARCHIVE_NAME,
+            "manifest_sha256": "b" * 64,
+            "template": "vyos",
+            "image": "vyos-sandbox",
+            "method": "stopped-clean",
+            "consistency": "stopped-clean",
+            "captured_at": "2026-01-01T00:00:00Z",
+        },
+        "mismatches": [],
+        "warnings": [],
+        "effects": {
+            "requires_stopped": True,
+            "downtime": "The node stays stopped until it is started again.",
+            "summary": "1 file(s) would be replaced; 0 disk-only file(s) would be left untouched.",
+        },
+        "counts": {"create": 0, "replace": 1, "unchanged": 0, "disk_only": 0},
+        "files": files,
+        "acknowledgement_required": False,
+        "acknowledged": acknowledged,
+        "executable": executable,
+        "review_digest": digest if executable else None,
+    }
+
+
+@pytest.fixture
+def approval_api(backup_env, monkeypatch):  # noqa: F811
+    """The labs router on a test app with token principals and a scripted review."""
+    (backup_env.settings.LABS_DIR / "cfg.json").write_text(json.dumps(backup_env.lab_data))
+    sandbox = SimpleNamespace(reviews=[], restores=[], review=None, snapshot="stopped")
+    sandbox.review = _review()
+
+    def fake_review(self, lab_data, node_id, archive_name, acknowledge_mismatch=False):
+        sandbox.reviews.append(
+            {"node_id": node_id, "archive_name": archive_name,
+             "acknowledge_mismatch": acknowledge_mismatch, "lab_id": lab_data.get("id")}
+        )
+        return sandbox.review
+
+    monkeypatch.setattr(NodeRuntimeService, "review_config_backup_restore", fake_review)
+
+    def fake_restore(self, lab_data, node_id, archive_name, review_digest,
+                     acknowledge_mismatch=False, **_):
+        sandbox.restores.append(
+            {"node_id": node_id, "archive_name": archive_name, "review_digest": review_digest,
+             "acknowledge_mismatch": acknowledge_mismatch}
+        )
+        return RESTORE_RESULT
+
+    monkeypatch.setattr(NodeRuntimeService, "restore_config_backup", fake_restore)
+
+    async def fake_snapshot(runtime, lab_id, node_ids):
+        return {node_id: {"state": sandbox.snapshot} for node_id in node_ids}
+
+    monkeypatch.setattr("app.routers.lab_operations._snapshot", fake_snapshot)
+
+    _PRINCIPALS.clear()
+    _PRINCIPALS[CI_TOKEN] = _restore_principal(CI_TOKEN)
+    _PRINCIPALS[LAPTOP_TOKEN] = _restore_principal(LAPTOP_TOKEN)
+    restore_approvals.store.clear()
+
+    app = FastAPI()
+    app.add_middleware(_RestoreTokenHeader)
+    app.include_router(labs.router)
+    app.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
+    app.dependency_overrides[labs.get_db] = lambda: None
+    app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
+        username="alice", role="admin", folder=""
+    )
+    client = TestClient(app)
+    yield SimpleNamespace(client=client, env=backup_env, sandbox=sandbox, app=app)
+    app.dependency_overrides.clear()
+    _PRINCIPALS.clear()
+    restore_approvals.store.clear()
+
+
+def _request(client, body=None, credential: str = CI_TOKEN):
+    headers = {"X-Test-Credential": credential} if credential else {}
+    return client.post(f"{RESTORE_URL}/restore", json=body if body is not None else {},
+                       headers=headers)
+
+
+def _approval_of(response) -> dict:
+    assert response.status_code == 201, response.text
+    return response.json()["data"]
+
+
+# -- request --------------------------------------------------------------------
+
+
+def test_the_approval_routes_sit_ahead_of_the_labs_catch_all():
+    from fastapi.routing import APIRoute
+
+    paths = [route.path for route in labs.router.routes if isinstance(route, APIRoute)]
+    catch_all = paths.index("/api/labs/{lab_path:path}")
+    get_approval = (
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/"
+        "{backup_name}/restore/approvals/{approval_id}"
+    )
+    assert paths.index(get_approval) < catch_all
+    assert paths.index(MINE_RESTORE) < catch_all
+    assert paths.index(f"{MINE_RESTORE}/{{approval_id}}/decision") < catch_all
+
+
+def test_a_token_request_creates_a_pending_approval_and_writes_nothing(approval_api, audit_events):
+    response = _request(approval_api.client, {"acknowledge_mismatch": True})
+
+    approval = _approval_of(response)
+    assert response.json()["code"] == 201
+    assert approval["state"] == "pending"
+    assert (approval["operation"], approval["actor"]) == ("config_restore", "alice")
+    assert (approval["credential_id"], approval["credential_name"]) == (CI_TOKEN, CI_TOKEN)
+    assert (approval["lab"], approval["lab_id"], approval["lab_name"]) == ("/cfg.json", "lab-cfg", "cfg")
+    assert (approval["node_id"], approval["node_name"]) == (7, "vyos-7")
+    assert (approval["node_type"], approval["node_template"], approval["node_image"]) == (
+        "qemu", "vyos", "vyos-sandbox")
+    assert approval["stopped"] is True
+    assert approval["archive"] == {
+        "name": ARCHIVE_NAME, "manifest_sha256": "b" * 64,
+        "template": "vyos", "image": "vyos-sandbox", "consistency": "stopped-clean",
+    }
+    assert approval["counts"] == {"create": 0, "replace": 1, "unchanged": 0, "disk_only": 0}
+    assert approval["review_digest"] == "c" * 64
+    assert approval["acknowledged"] is False
+    assert approval["effects"]["requires_stopped"] is True
+    assert approval["decision"] is None and approval["stale_reason"] is None
+    assert approval["expires_at"] > approval["created_at"]
+    # The request computed the review but never ran the restore.
+    assert approval_api.sandbox.reviews == [
+        {"node_id": 7, "archive_name": ARCHIVE_NAME,
+         "acknowledge_mismatch": True, "lab_id": "lab-cfg"}
+    ]
+    assert approval_api.sandbox.restores == []
+    # The store holds the binding the later steps re-check.
+    record = restore_approvals.store.get(approval["id"])
+    assert record is not None
+    assert record.token_id == f"{CI_TOKEN}-id"
+    assert record.path == "cfg.json"
+    assert record.approval.revision == 0
+    (event,) = audit_events
+    assert (event.event, event.actor, event.target_id) == ("approval.requested", "alice", "/cfg.json")
+    assert event.detail["approval_id"] == approval["id"]
+    assert event.detail["credential_id"] == CI_TOKEN
+    assert event.detail["node"] == {"id": 7, "name": "vyos-7"}
+    assert event.detail["backup"] == ARCHIVE_NAME and event.detail["backup_digest"] == "b" * 64
+    assert event.detail["review_digest"] == "c" * 64
+    assert event.detail["counts"]["replace"] == 1
+
+
+def test_the_summary_carries_file_metadata_and_no_payload(approval_api, audit_events):
+    approval_api.sandbox.review = _review(marker="diff")
+
+    approval = _approval_of(_request(approval_api.client))
+
+    (file,) = approval["files"]
+    assert file["path"] == "/config/config.boot" and file["action"] == "replace"
+    assert file["deletes"] is False
+    assert file["current"]["sha256"] == hashlib.sha256(DISK_OLD).hexdigest()
+    assert file["archive"]["sha256"] == hashlib.sha256(DISK_OLD).hexdigest()
+    assert file["archive"]["member"] == "files/0"
+    serialized = json.dumps(approval) + json.dumps(audit_events[0].detail)
+    assert DISK_OLD.decode() not in serialized
+    assert "payload text must never leave" not in serialized
+    assert "diff" not in json.dumps(approval)
+
+
+def test_a_session_cannot_request_an_approval_and_keeps_the_direct_route(approval_api):
+    response = _request(approval_api.client, credential=None)
+
+    # No token: the direct route answers the missing digest as a validation error.
+    assert response.status_code == 422
+    assert approval_api.sandbox.reviews == []
+    assert approval_api.sandbox.restores == []
+    assert restore_approvals.store.for_actor("alice") == []
+
+
+@pytest.mark.parametrize("body", [
+    {"unexpected": True},
+    {"acknowledge_mismatch": "maybe"},
+])
+def test_a_token_request_with_a_malformed_body_is_refused(approval_api, body):
+    response = _request(approval_api.client, body)
+
+    assert response.status_code == 422
+    assert approval_api.sandbox.reviews == []
+    assert restore_approvals.store.for_actor("alice") == []
+
+
+def test_the_token_request_body_may_carry_no_review_digest(approval_api):
+    """The token never names a digest: the approval binds the review it computed."""
+    approval = _approval_of(_request(approval_api.client, {"acknowledge_mismatch": True}))
+
+    assert approval["review_digest"] == "c" * 64
+    # A gratuitous digest is ignored, not executed against.
+    again = _approval_of(_request(approval_api.client, {"review_digest": "d" * 64}))
+    assert again["id"] != approval["id"]
+    assert approval_api.sandbox.restores == []
+
+
+def test_a_non_executable_review_creates_no_approval(approval_api, audit_events):
+    approval_api.sandbox.review = _review(executable=False, acknowledged=False)
+
+    response = _request(approval_api.client, {"acknowledge_mismatch": False})
+
+    assert (response.status_code, response.json()["reason"]) == (409, "mismatch_ack_required")
+    assert approval_api.sandbox.restores == []
+    assert restore_approvals.store.for_actor("alice") == []
+    assert audit_events == []
+
+
+@pytest.mark.parametrize("error,status,reason", [
+    (ConfigBackupError("node_running", "Stop the node first.", status=409), 409, "node_running"),
+    (ConfigBackupError("config_backup_unsupported", "No recipe.", status=422), 422, "config_backup_unsupported"),
+    (NodeRuntimeError("Local only."), 400, None),
+    (PermissionError("Access denied."), 403, None),
+])
+def test_a_review_refusal_creates_no_approval(approval_api, monkeypatch, error, status, reason):
+    monkeypatch.setattr(
+        NodeRuntimeService, "review_config_backup_restore",
+        lambda self, *args, **kwargs: (_ for _ in ()).throw(error),
+    )
+
+    response = _request(approval_api.client)
+
+    assert response.status_code == status
+    assert response.json().get("reason") == reason
+    assert restore_approvals.store.for_actor("alice") == []
+    assert approval_api.sandbox.restores == []
+
+
+def test_a_request_for_an_unknown_node_or_lab_creates_no_approval(approval_api):
+    missing = approval_api.client.post(
+        f"{RESTORE_URL.replace('/nodes/7/', '/nodes/99/')}/restore",
+        headers={"X-Test-Credential": CI_TOKEN}, json={})
+    gone = approval_api.client.post(
+        f"/api/labs/nope.json/nodes/7/config-backups/{ARCHIVE_NAME}/restore",
+        headers={"X-Test-Credential": CI_TOKEN}, json={})
+
+    assert (missing.status_code, missing.json()["reason"]) == (422, "unknown_node")
+    assert gone.status_code == 404
+    assert restore_approvals.store.for_actor("alice") == []
+
+
+def test_a_lab_without_an_id_cannot_be_bound(approval_api):
+    lab_file = approval_api.env.settings.LABS_DIR / "cfg.json"
+    document = json.loads(lab_file.read_text())
+    document.pop("id")
+    lab_file.write_text(json.dumps(document))
+
+    response = _request(approval_api.client)
+
+    assert (response.status_code, response.json()["reason"]) == (422, "lab_unidentified")
+    assert restore_approvals.store.for_actor("alice") == []
+
+
+def test_a_scoped_account_cannot_request_in_a_foreign_lab(approval_api):
+    from tests.conftest import _unregistered_lab_db
+
+    approval_api.app.dependency_overrides[labs.get_db] = _unregistered_lab_db
+    _PRINCIPALS[CI_TOKEN] = _restore_principal(CI_TOKEN)
+    _PRINCIPALS[CI_TOKEN].user = SimpleNamespace(username="alice", role="user", folder="/team")
+
+    response = _request(approval_api.client)
+
+    assert (response.status_code, response.json()) == (403, {"code": 403, "status": "fail", "message": "Access denied."})
+    assert restore_approvals.store.for_actor("alice") == []
+
+
+# -- read ------------------------------------------------------------------------
+
+
+def test_the_requesting_token_and_the_account_session_can_read_the_approval(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+
+    by_token = approval_api.client.get(f"{RESTORE_APPROVALS}/{approval['id']}",
+                                       headers={"X-Test-Credential": CI_TOKEN})
+    by_session = approval_api.client.get(f"{RESTORE_APPROVALS}/{approval['id']}")
+    by_other_token = approval_api.client.get(f"{RESTORE_APPROVALS}/{approval['id']}",
+                                             headers={"X-Test-Credential": LAPTOP_TOKEN})
+    approval_api.app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
+        username="bob", role="admin", folder="")
+    by_other_account = approval_api.client.get(f"{RESTORE_APPROVALS}/{approval['id']}")
+
+    assert by_token.status_code == 200 and by_token.json()["data"]["id"] == approval["id"]
+    assert by_session.status_code == 200 and by_session.json()["data"]["state"] == "pending"
+    assert (by_other_token.status_code, by_other_token.json()["reason"]) == (404, "approval_unknown")
+    assert (by_other_account.status_code, by_other_account.json()["reason"]) == (404, "approval_unknown")
+
+
+def test_an_unknown_approval_is_a_404_for_every_caller(approval_api):
+    by_token = approval_api.client.get(f"{RESTORE_APPROVALS}/nope",
+                                       headers={"X-Test-Credential": CI_TOKEN})
+    by_session = approval_api.client.get(f"{RESTORE_APPROVALS}/nope")
+
+    assert (by_token.status_code, by_token.json()["reason"]) == (404, "approval_unknown")
+    assert (by_session.status_code, by_session.json()["reason"]) == (404, "approval_unknown")
+
+
+# -- the person's queue ------------------------------------------------------------
+
+
+def test_only_a_signed_in_session_can_list_or_decide(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+
+    listed = approval_api.client.get(MINE_RESTORE, headers={"X-Test-Credential": CI_TOKEN})
+    decided = approval_api.client.post(f"{MINE_RESTORE}/{approval['id']}/decision",
+                                       json={"approve": True},
+                                       headers={"X-Test-Credential": CI_TOKEN})
+
+    assert (listed.status_code, listed.json()["reason"]) == (403, "session_required")
+    assert (decided.status_code, decided.json()["reason"]) == (403, "session_required")
+    assert restore_approvals.store.get(approval["id"]).approval.state == "pending"
+
+
+def test_the_queue_lists_only_the_signed_in_accounts_approvals(approval_api):
+    mine = _approval_of(_request(approval_api.client))
+    _PRINCIPALS["nova_bob"] = _restore_principal("nova_bob", username="bob")
+    theirs = _approval_of(_request(approval_api.client, credential="nova_bob"))
+
+    listed = approval_api.client.get(MINE_RESTORE)
+
+    ids = [approval["id"] for approval in listed.json()["data"]["approvals"]]
+    assert ids == [mine["id"]]
+    assert theirs["id"] not in ids
+
+
+def test_approve_and_deny_are_recorded_once(approval_api, audit_events):
+    first = _approval_of(_request(approval_api.client))
+    second = _approval_of(_request(approval_api.client))
+
+    approved = approval_api.client.post(f"{MINE_RESTORE}/{first['id']}/decision", json={"approve": True})
+    denied = approval_api.client.post(
+        f"{MINE_RESTORE}/{second['id']}/decision",
+        json={"approve": False, "note": "not during the exercise"})
+    again = approval_api.client.post(f"{MINE_RESTORE}/{first['id']}/decision", json={"approve": False})
+
+    assert approved.json()["data"]["state"] == "approved"
+    decision = approved.json()["data"]["decision"]
+    assert (decision["approve"], decision["by"], decision["note"]) == (True, "alice", "")
+    assert denied.json()["data"]["state"] == "denied"
+    assert denied.json()["data"]["decision"]["note"] == "not during the exercise"
+    assert (again.status_code, again.json()["reason"]) == (409, "approval_not_pending")
+    assert [(event.event, event.actor) for event in audit_events[2:]] == [
+        ("approval.approved", "alice"), ("approval.denied", "alice"),
+    ]
+    assert audit_events[2].detail["approval_id"] == first["id"]
+    assert audit_events[2].detail["backup"] == ARCHIVE_NAME
+    assert approval_api.sandbox.restores == []
+
+
+def test_another_account_cannot_decide_someone_elses_request(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+    approval_api.app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
+        username="bob", role="admin", folder="")
+
+    response = approval_api.client.post(f"{MINE_RESTORE}/{approval['id']}/decision", json={"approve": True})
+
+    assert (response.status_code, response.json()["reason"]) == (404, "approval_unknown")
+    assert restore_approvals.store.get(approval["id"]).approval.state == "pending"
+
+
+def test_approving_a_request_the_lab_has_moved_past_marks_it_stale(approval_api, audit_events):
+    approval = _approval_of(_request(approval_api.client))
+    lab_file = approval_api.env.settings.LABS_DIR / "cfg.json"
+    document = json.loads(lab_file.read_text())
+    document["meta"]["revision"] = 4
+    lab_file.write_text(json.dumps(document))
+
+    response = approval_api.client.post(f"{MINE_RESTORE}/{approval['id']}/decision", json={"approve": True})
+
+    assert response.status_code == 409
+    body = response.json()
+    assert (body["reason"], body["data"]) == ("approval_stale", {"reason": "revision", "current_revision": 4})
+    assert restore_approvals.store.get(approval["id"]).approval.state == "stale"
+    (requested, stale) = audit_events
+    assert stale.event == "approval.stale" and stale.detail["reason"] == "revision"
+    assert stale.detail["approval_id"] == approval["id"]
+
+
+@pytest.mark.parametrize(("mutate", "reason"), [
+    (lambda saved: saved["nodes"].pop("7"), "node_missing"),
+    (lambda saved: saved["nodes"]["7"].update(name="vyos-7-renamed"), "node_changed"),
+    (lambda saved: saved["nodes"]["7"].update(uuid="11111111-1111-1111-1111-111111111111"), "node_changed"),
+    (lambda saved: saved.update(id="another-lab"), "lab_identity"),
+])
+def test_a_replaced_or_missing_node_is_not_approved_even_without_a_revision_bump(
+        approval_api, mutate, reason):
+    approval = _approval_of(_request(approval_api.client))
+    lab_file = approval_api.env.settings.LABS_DIR / "cfg.json"
+    document = json.loads(lab_file.read_text())
+    mutate(document)
+    lab_file.write_text(json.dumps(document))
+
+    response = approval_api.client.post(f"{MINE_RESTORE}/{approval['id']}/decision", json={"approve": True})
+
+    assert (response.status_code, response.json()["reason"]) == (409, "approval_stale")
+    data = response.json()["data"]
+    assert data["reason"] == reason
+    if reason == "lab_identity":
+        assert "current_revision" not in data
+    else:
+        assert data["current_revision"] == 0
+    assert restore_approvals.store.get(approval["id"]).approval.state == "stale"
+
+
+def test_denying_does_not_recheck_the_lab_and_needs_no_access(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+    lab_file = approval_api.env.settings.LABS_DIR / "cfg.json"
+    document = json.loads(lab_file.read_text())
+    document["meta"]["revision"] = 4
+    lab_file.write_text(json.dumps(document))
+
+    response = approval_api.client.post(
+        f"{MINE_RESTORE}/{approval['id']}/decision", json={"approve": False, "note": "no"})
+
+    assert response.json()["data"]["state"] == "denied"
+
+
+def test_an_expired_approval_cannot_be_decided(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+    restore_approvals.store.get(approval["id"]).expires_at = time.time() - 1
+
+    decision = approval_api.client.post(f"{MINE_RESTORE}/{approval['id']}/decision", json={"approve": True})
+    fetched = approval_api.client.get(f"{RESTORE_APPROVALS}/{approval['id']}",
+                                      headers={"X-Test-Credential": CI_TOKEN})
+
+    assert (decision.status_code, decision.json()["reason"]) == (409, "approval_not_pending")
+    assert fetched.json()["data"]["state"] == "expired"
+
+
+def test_the_store_is_bounded_and_expires_like_the_wipe_approval_store():
+    store = restore_approvals.ApprovalStore()
+    now = time.time()
+
+    def record(name: str, state: str = "pending") -> restore_approvals._Record:
+        approval = _restore_approvals_store_approval(name, state, now)
+        entry = restore_approvals._Record(
+            approval=approval, path="cfg.json", expires_at=now + 600,
+            token_id=None, finished_at=None,
+        )
+        return entry
+
+    store.add(record("a"))
+    store._records["a"].expires_at = now - 1
+    assert store.get("a").approval.state == "expired"
+    for index in range(restore_approvals.MAX_APPROVALS):
+        store.add(record(f"full-{index}"))
+    overflow = record("overflow")
+    with pytest.raises(restore_approvals.ApprovalsFull):
+        store.add(overflow)
+    # A terminal record is evicted to make room; the new one lands.
+    store._records["full-0"].approval.state = "denied"
+    store._records["full-0"].finished_at = now
+    store.add(overflow)
+    assert store.get("overflow") is not None
+    listed = store.for_actor("alice")
+    assert len(listed) <= restore_approvals.LIST_LIMIT
+
+
+def test_a_busy_or_malformed_decision_body_is_refused(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+
+    extra = approval_api.client.post(
+        f"{MINE_RESTORE}/{approval['id']}/decision", json={"approve": True, "surprise": 1})
+    missing = approval_api.client.post(f"{MINE_RESTORE}/{approval['id']}/decision", json={})
+
+    assert extra.status_code == 422 and missing.status_code == 422
+    assert restore_approvals.store.get(approval["id"]).approval.state == "pending"
+
+
+def _restore_approvals_store_approval(name: str, state: str, now: float):
+    from app.schemas.lab_operations import ConfigRestoreApproval
+
+    return ConfigRestoreApproval(
+        id=name, state=state, actor="alice", credential_id="nova_x", credential_name="x",
+        lab="/cfg.json", lab_id="lab-cfg", lab_name="cfg", revision=0,
+        node_id=7, node_name="vyos-7", node_type="qemu", node_template="vyos",
+        node_image="vyos-sandbox", stopped=True,
+        archive={"name": ARCHIVE_NAME, "manifest_sha256": "b" * 64},
+        counts={"create": 0, "replace": 1, "unchanged": 0, "disk_only": 0},
+        files=[], review_digest="c" * 64, acknowledged=False,
+        effects={"requires_stopped": True, "downtime": "d", "summary": "s"},
+        created_at=restore_approvals._iso(now), expires_at=restore_approvals._iso(now + 600),
+    )
+
+
+def test_a_running_node_is_bound_as_observed(approval_api):
+    approval_api.sandbox.snapshot = "running"
+
+    approval = _approval_of(_request(approval_api.client))
+
+    assert approval["stopped"] is False

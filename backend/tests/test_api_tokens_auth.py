@@ -529,6 +529,9 @@ class TestRestAllowlist:
             # #782: nor its own folder deletion.
             ("GET", "/api/folders/_/delete-approvals"),
             ("POST", "/api/folders/_/delete-approvals/some-id/decision"),
+            # The config-restore approval screen is a person's too (#767).
+            ("GET", "/api/labs/_/config-restore-approvals"),
+            ("POST", "/api/labs/_/config-restore-approvals/some-id/decision"),
             # The lab assistant sends lab text to a model endpoint.
             ("GET", "/api/lab-assistant/status"),
             ("POST", "/api/lab-assistant/turns"),
@@ -622,6 +625,63 @@ class TestRestAllowlist:
         approval = requested.json()["data"]
         assert (approval["state"], approval["credential_name"], approval["actor"]) == ("pending", "runner", "alice")
         assert auth_reason(decided) == "session_required"
+
+    async def test_a_token_requests_a_restore_but_only_a_session_decides_it(self, http, engine, monkeypatch):
+        """#767 task 12a: the token's POST restore stores a pending approval —
+        nothing is restored — and the queue and decision refuse the token."""
+        from app.routers import lab_operations
+
+        async def observed(runtime, lab_id, node_ids):
+            return {node_id: {"state": "stopped"} for node_id in node_ids}
+
+        def fake_review(self, lab_data, node_id, archive_name, acknowledge_mismatch=False):
+            return {
+                "current": {"kind": "disk", "identity": "virtioa.qcow2"},
+                "archive": {
+                    "name": archive_name, "manifest_sha256": "b" * 64,
+                    "template": "docker", "image": None, "method": "stopped-clean",
+                    "consistency": "stopped-clean", "captured_at": "2026-01-01T00:00:00Z",
+                },
+                "mismatches": [], "warnings": [],
+                "effects": {"requires_stopped": True, "downtime": "d", "summary": "s"},
+                "counts": {"create": 0, "replace": 0, "unchanged": 0, "disk_only": 0},
+                "files": [],
+                "acknowledgement_required": False, "acknowledged": False,
+                "executable": True, "review_digest": "c" * 64,
+            }
+
+        reached = []
+
+        def fake_restore(self, lab_data, node_id, archive_name, review_digest,
+                         acknowledge_mismatch=False, **kwargs):
+            reached.append((node_id, archive_name, review_digest))
+            return {"outcome": "restored"}
+
+        monkeypatch.setattr(lab_operations, "_snapshot", observed)
+        monkeypatch.setattr(
+            "app.services.node_runtime_service.NodeRuntimeService.review_config_backup_restore", fake_review)
+        monkeypatch.setattr(
+            "app.services.node_runtime_service.NodeRuntimeService.restore_config_backup", fake_restore)
+        monkeypatch.setattr(
+            "app.routers.lab_config_restore_approvals._recipe_canonical",
+            lambda node: {"notes": "recipe", "files": [{"path": "/config/config.boot", "optional": False}]})
+        seed(engine, user_row("alice"))
+        token = await mint(engine, scopes=["console:config"], name="cfgbot")
+        url = "/api/labs/top.json/nodes/1/config-backups/20260101T000000Z-stopped.tar"
+
+        requested = await http.post(f"{url}/restore", json={}, headers=bearer(token))
+        listed = await http.get("/api/labs/_/config-restore-approvals", headers=bearer(token))
+        decided = await http.post(
+            "/api/labs/_/config-restore-approvals/some-id/decision",
+            json={"approve": True}, headers=bearer(token))
+
+        assert requested.status_code == 201, requested.text
+        approval = requested.json()["data"]
+        assert (approval["state"], approval["operation"], approval["actor"]) == ("pending", "config_restore", "alice")
+        assert approval["review_digest"] == "c" * 64
+        assert reached == []
+        assert (listed.status_code, auth_reason(listed)) == (403, "session_required")
+        assert (decided.status_code, auth_reason(decided)) == (403, "session_required")
 
     async def test_an_unknown_route_is_a_plain_404_not_a_token_error(self, http, engine):
         seed(engine, user_row("alice"))

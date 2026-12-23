@@ -22,6 +22,7 @@ from typing import Annotated, Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.background import BackgroundTask
@@ -3467,17 +3468,23 @@ _RESTORE_DIGEST_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 
 class ConfigBackupRestoreRequest(BaseModel):
-    """Body of the restore route (#767, task 10): strict, no extra fields.
+    """Body of the restore route (#767, task 10; branched for tokens in task 12).
 
-    ``review_digest`` is the digest a restore review returned; it must be 64
-    hexadecimal characters (either case, normalized lower) so the body can
-    only name a review, never smuggle content. The archive name travels in
-    the path and is validated by the strict archive loader itself.
+    A signed-in session must name ``review_digest``: the digest a restore
+    review returned; it must be 64 hexadecimal characters (either case,
+    normalized lower) so the body can only name a review, never smuggle
+    content. A personal access token leaves it out — its POST asks for a
+    pending approval instead of executing (``lab_config_restore_approvals``),
+    and the approval binds the review the server computed. The archive name
+    travels in the path and is validated by the strict archive loader itself.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    review_digest: str = Field(min_length=1, description="Digest of a current restore review.")
+    review_digest: str | None = Field(
+        default=None,
+        description="Digest of a current restore review (signed-in sessions only).",
+    )
     acknowledge_mismatch: bool = Field(
         default=False,
         description="Acknowledge a template/image mismatch between the archive and the node.",
@@ -3485,7 +3492,9 @@ class ConfigBackupRestoreRequest(BaseModel):
 
     @field_validator("review_digest")
     @classmethod
-    def _hex_review_digest(cls, value: str) -> str:
+    def _hex_review_digest(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         if not _RESTORE_DIGEST_RE.fullmatch(value):
             raise ValueError("review_digest must be 64 hexadecimal characters")
         return value.lower()
@@ -3551,21 +3560,38 @@ async def restore_config_backup(
     node_id: int,
     backup_name: str,
     body: ConfigBackupRestoreRequest,
+    request: Request,
     current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Restore a verified backup archive into the node's stopped disk (#767).
 
-    The body's ``review_digest`` must match a review recomputed against the
-    node's current disk under the node lifecycle lock — a changed disk,
-    recipe, archive or unacknowledged identity mismatch refuses with the
-    typed reason before anything is written. The restore writes only through
-    a staged disk published crash-safely over the node's effective disk; a
-    review with nothing to write answers ``unchanged`` without touching the
-    disk. A signed-in session is required for now; personal access tokens
-    are refused until the approval flow (a later task) branches. The audit
-    trail records only archive name/digest, review digest, counts and the
-    outcome — never configuration payload or diff text.
+    A personal access token does not execute the restore: it asks for a
+    pending approval bound to the computed review, which the account's
+    signed-in user decides (``lab_config_restore_approvals``, #767 task 12).
+    A signed-in session executes directly: the body's ``review_digest`` must
+    match a review recomputed against the node's current disk under the node
+    lifecycle lock — a changed disk, recipe, archive or unacknowledged
+    identity mismatch refuses with the typed reason before anything is
+    written. The restore writes only through a staged disk published
+    crash-safely over the node's effective disk; a review with nothing to
+    write answers ``unchanged`` without touching the disk. The audit trail
+    records only archive name/digest, review digest, counts and the outcome —
+    never configuration payload or diff text.
     """
+    from app.routers import lab_config_restore_approvals
+
+    principal = getattr(request.state, "api_token", None)
+    if principal is not None:
+        return await lab_config_restore_approvals.request_restore_approval(
+            lab_path, node_id, backup_name, body.acknowledge_mismatch, principal, db,
+        )
+    if body.review_digest is None:
+        raise RequestValidationError([{
+            "type": "missing", "loc": ("body", "review_digest"),
+            "msg": "Field required", "input": body.model_dump(),
+        }])
+
     from app.services.node_disk_ops import DiskOpError
 
     error: dict[str, Any] | None = None
