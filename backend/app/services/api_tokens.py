@@ -154,7 +154,8 @@ SCOPE_DESCRIPTIONS: dict[str, str] = {
         "startup and running configurations, recordings and packet capture."
     ),
     SCOPE_ADMIN: (
-        "Read controller capacity and selected administrative data while the account is an administrator."
+        "Read controller capacity and selected administrative data while the account is an administrator; "
+        "with Edit topology, transfer other users' labs and folders."
     ),
 }
 
@@ -964,6 +965,9 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_LAB}/networks/{{network_id}}",
             f"{_LAB}/networks/{{network_id}}/sharing",
             _FOLDER,
+            # Handing over another account's lab or folder also needs ``admin``: the handlers check.
+            "/api/labs/_/{lab_path:path}/owner",
+            "/api/folders/_/{folder_path:path}/owner",
         ),
         SCOPE_LABS_WRITE,
     ),
@@ -989,6 +993,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_LAB}/delete-approvals",
             f"{_LAB}/delete",
             "/api/labs/_/{lab_path:path}/move",
+            "/api/labs/_/{lab_path:path}/rename",
         ),
         SCOPE_LABS_WRITE,
     ),
@@ -1276,6 +1281,9 @@ REST_PREFIX_BLOCKED_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/folders/"),
         ("PUT", _FOLDER),
         ("DELETE", _FOLDER),
+        # An owner change reaches beyond any one folder; the folder route has no ``lab_path`` to check.
+        ("PUT", "/api/labs/_/{lab_path:path}/owner"),
+        ("PUT", "/api/folders/_/{folder_path:path}/owner"),
         ("GET", "/api/manage/labs"),
         ("GET", "/api/manage/nodes"),
     }

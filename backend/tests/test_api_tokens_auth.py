@@ -761,6 +761,8 @@ class TestLabPrefix:
             ("POST", "/api/folders/"),
             ("DELETE", "/api/folders/{folder_path:path}"),
             ("PUT", "/api/folders/{folder_path:path}"),
+            ("PUT", "/api/folders/_/{folder_path:path}/owner"),
+            ("PUT", "/api/labs/_/{lab_path:path}/owner"),
         ],
     )
     async def test_a_restricted_token_cannot_list_or_change_collections(self, http, engine, method, template):
@@ -768,9 +770,8 @@ class TestLabPrefix:
         raw = await mint(engine, scopes=["labs:read", "labs:write"], name="collections")
         restrict(engine, raw, "lanes/alpha")
 
-        response = await http.request(
-            method, template.replace("{folder_path:path}", "lanes/alpha/deep"), json={"path": "lanes/alpha"}, headers=bearer(raw)
-        )
+        url = template.replace("{folder_path:path}", "lanes/alpha/deep").replace("{lab_path:path}", "lanes/alpha/lab.json")
+        response = await http.request(method, url, json={"path": "lanes/alpha", "owner": "alice"}, headers=bearer(raw))
 
         # Whole-folder operations that are a person's say so; the rest are
         # refused because a restriction cannot narrow a collection.

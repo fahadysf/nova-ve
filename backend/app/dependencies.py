@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.services.api_tokens import (
     CREDENTIAL_SCOPE_KEY,
+    SCOPE_ADMIN,
     authenticate_pat,
     is_pat_attempt,
     rest_access_denial,
@@ -143,6 +144,14 @@ def require_permitted_destination(request: Request, canonical_filename: str) -> 
             "reason": "lab_prefix_restricted",
         }
     )
+
+
+def may_act_as_admin(request: Request, user: UserRead) -> bool:
+    """An administrator who, through a token, was also granted the ``admin`` scope."""
+    if user.role != "admin":
+        return False
+    principal = getattr(request.state, "api_token", None)
+    return principal is None or SCOPE_ADMIN in principal.scopes
 
 
 async def get_current_user(
