@@ -3544,14 +3544,20 @@ async def node_logs(
 async def node_console(
     lab_path: str,
     node_id: int,
+    mode: str = "primary",
     current_user: UserRead = Depends(get_current_user),
 ):
+    # ``mode="second"`` resolves the secondary console session (#268), the
+    # same selection the external-console endpoint makes (#269).
+    mode = mode.strip().lower()
+    if mode not in ("primary", "second"):
+        return {"code": 422, "status": "fail", "message": "mode must be 'primary' or 'second'."}
     try:
         scoped_path = _existing_lab_path(lab_path)
         data = _read_lab_data(scoped_path)
         console = await _on_owner(
             str(data.get("id")), node_id,
-            lambda: NodeRuntimeService().console_info(data, node_id),
+            lambda: NodeRuntimeService().console_info(data, node_id, mode=mode),
         )
     except LegacyLabSchemaError as exc:
         return _legacy_schema_response(exc)
@@ -3573,7 +3579,8 @@ async def node_console(
             "status": "fail",
             "message": str(e),
         }
-    if str(console.get("console", "")).strip().lower() in {"http", "https"}:
+    if mode == "second" or str(console.get("console", "")).strip().lower() in {"http", "https"}:
+        # The HTML5 launcher applies to the primary console only.
         console["url"] = ""
     else:
         console["url"] = _html5_launcher_url(scoped_path, node_id)
