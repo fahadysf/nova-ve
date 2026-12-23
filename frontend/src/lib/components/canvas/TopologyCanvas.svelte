@@ -2223,6 +2223,25 @@
     openEditNodeModal(targetId);
   }
 
+  // #767 — a reviewed config restore rewrote the node's stopped disk behind
+  // the dialog. Re-read the node so the canvas adopts the server's current
+  // runtime/disk-derived state instead of keeping pre-restore data.
+  async function handleConfigRestored(event: CustomEvent<{ nodeId: number; outcome: string }>) {
+    const { nodeId, outcome } = event.detail;
+    try {
+      const response = await apiRequest<NodeData>(`/labs/${labId}/nodes/${nodeId}`, {
+        suppressToast: true
+      });
+      if (canvasDestroyed || !response.data) return;
+      labState.upsertNode(response.data.id, response.data);
+      publishFlowState();
+      dispatchCanvasChange('config-restore', { nodeId, node: deepClone(response.data) });
+      toastStore.push(`Configuration restore ${outcome} on node ${nodeId}.`, 'success');
+    } catch {
+      // Best-effort refresh; the next lab load reconciles the node's state.
+    }
+  }
+
   function handleNetworkInfo(targetId: string) {
     closeMenu();
     const decoded = decodeId(targetId);
@@ -4058,6 +4077,7 @@
       nodeName={configBackupsNode.name || `node ${configBackupsNode.id}`}
       nodeStopped={configBackupsNode.status === 0 && !configBackupsNode.transientStatus}
       on:close={() => (configBackupsNode = null)}
+      on:restored={handleConfigRestored}
     />
   {/if}
   <div hidden={hideNetworkModal} inert={hideNetworkModal}>

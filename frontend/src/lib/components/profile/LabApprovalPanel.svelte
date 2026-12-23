@@ -20,6 +20,10 @@
     startup: {
       path: '/labs/_/startup-config-approvals', title: 'Startup configuration approvals',
       action: 'Startup configuration save', button: 'Approve startup configuration save'
+    },
+    restore: {
+      path: '/labs/_/config-restore-approvals', title: 'Configuration restore approvals',
+      action: 'Configuration restore', button: 'Approve restore'
     }
   };
   export let operation: keyof typeof operationInfo = 'wipe';
@@ -45,11 +49,33 @@
       nodes: Array<{ node_id: number; name: string; observed: string }>;
     }>;
     revision?: number;
-    effects: string[];
+    effects?: string[] | { requires_stopped?: boolean; downtime?: string; summary?: string };
     purge?: boolean;
     nodes?: Array<{ node_id: number; name: string; observed: string }>;
     node?: { id: number; name: string };
     snippet?: { name: string };
+    // #767 — config-restore requests: identities, counts and effects only,
+    // never configuration payload.
+    node_id?: number | null;
+    node_name?: string;
+    stopped?: boolean;
+    archive?: {
+      name: string;
+      manifest_sha256: string;
+      template?: string | null;
+      image?: string | null;
+      consistency?: string | null;
+    };
+    review_digest?: string;
+    counts?: Record<string, number>;
+    acknowledged?: boolean;
+    files?: Array<{ path: string; action: string }>;
+    apply?: {
+      status: number;
+      outcome: string;
+      reason?: string | null;
+      counts?: Record<string, number> | null;
+    };
     expires_at: string;
   }
 
@@ -137,6 +163,9 @@
                   · {approval.nodes.length} {approval.nodes.length === 1 ? 'node' : 'nodes'}
                 {:else if approval.node}
                   · {approval.node.name} · node {approval.node.id}
+                {:else if approval.node_id != null}
+                  · {approval.node_name} · node {approval.node_id}
+                  {#if approval.stopped != null}· {approval.stopped ? 'stopped' : 'running'}{/if}
                 {/if}
               </span>
             </summary>
@@ -149,7 +178,45 @@
               {#if approval.snippet}
                 <dt>Snippet</dt><dd>{approval.snippet.name}</dd>
               {/if}
+              {#if approval.archive}
+                <dt>Archive</dt><dd class="break-all">{approval.archive.name}</dd>
+                <dt>Archive sha256</dt><dd class="break-all">{approval.archive.manifest_sha256}</dd>
+                {#if approval.archive.consistency}
+                  <dt>Consistency</dt><dd>{approval.archive.consistency}</dd>
+                {/if}
+              {/if}
+              {#if approval.review_digest}
+                <dt>Review digest</dt><dd class="break-all">{approval.review_digest}</dd>
+              {/if}
+              {#if approval.counts}
+                <dt>Actions</dt>
+                <dd>
+                  create {approval.counts.create ?? 0} · replace {approval.counts.replace ?? 0} ·
+                  unchanged {approval.counts.unchanged ?? 0} · disk only {approval.counts.disk_only ?? 0}
+                </dd>
+              {/if}
+              {#if approval.acknowledged}
+                <dt>Identity mismatch</dt><dd>Acknowledged</dd>
+              {/if}
             </dl>
+            {#if approval.files}
+              <ul class="mt-2 list-inside list-disc text-[12px] text-gray-200">
+                {#each approval.files as file (file.path)}
+                  <li>
+                    {file.path} · {file.action}{#if file.action === 'disk_only'} (left untouched){/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if approval.apply}
+              <p class="mt-2 text-[12px] text-gray-300" data-testid="lab-approvals-{operation}-apply">
+                Apply outcome: {approval.apply.outcome} (HTTP {approval.apply.status})
+                {#if approval.apply.reason} — {approval.apply.reason}{/if}
+                {#if approval.apply.counts}
+                  · replaced {approval.apply.counts.replace ?? 0} · created {approval.apply.counts.create ?? 0}
+                {/if}
+              </p>
+            {/if}
             <ul class="mt-2 list-inside list-disc text-[12px] text-gray-200">
               {#each approval.nodes ?? [] as node (node.node_id)}
                 <li>{node.name} · node {node.node_id} · {node.observed}</li>
@@ -165,9 +232,18 @@
                 </ul>
               </div>
             {/each}
-            {#each approval.effects as effect}
-              <p class="mt-2 whitespace-pre-wrap break-words text-[12px] text-gray-300">{effect}</p>
-            {/each}
+            {#if Array.isArray(approval.effects)}
+              {#each approval.effects as effect}
+                <p class="mt-2 whitespace-pre-wrap break-words text-[12px] text-gray-300">{effect}</p>
+              {/each}
+            {:else if approval.effects}
+              <p class="mt-2 whitespace-pre-wrap break-words text-[12px] text-gray-300">
+                {approval.effects.downtime}
+              </p>
+              <p class="mt-1 whitespace-pre-wrap break-words text-[12px] text-gray-300">
+                {approval.effects.summary}
+              </p>
+            {/if}
             <div class="mt-3 flex flex-wrap gap-2">
               <button type="button" class={actionButton}
                 on:click={() => decide(approval, false)} disabled={active !== null}>Deny request</button>

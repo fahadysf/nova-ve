@@ -2,7 +2,8 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 <!-- Test harness: owns the dialog's open state so a close event unmounts it,
-     mirroring how TopologyCanvas mounts the dialog. -->
+     mirroring how TopologyCanvas mounts the dialog. Also records the typed
+     `restored` event the canvas uses to refresh node/disk state. -->
 <script lang="ts">
   import ConfigBackupsDialog from './ConfigBackupsDialog.svelte';
 
@@ -13,14 +14,30 @@
 
   let open = true;
   let closeCount = 0;
+  let restoredCount = 0;
+  let lastRestoreOutcome = '';
 
   function handleClose() {
     closeCount += 1;
     open = false;
   }
+
+  function handleRestored(event: CustomEvent<{ nodeId: number; outcome: string }>) {
+    restoredCount += 1;
+    lastRestoreOutcome = event.detail.outcome;
+  }
 </script>
 
 {#if open}
-  <ConfigBackupsDialog {labId} {nodeId} {nodeName} {nodeStopped} on:close={handleClose} />
+  <ConfigBackupsDialog
+    {labId}
+    {nodeId}
+    {nodeName}
+    {nodeStopped}
+    on:close={handleClose}
+    on:restored={handleRestored}
+  />
 {/if}
 <output data-testid="close-count">{closeCount}</output>
+<output data-testid="restored-count">{restoredCount}</output>
+<output data-testid="restored-outcome">{lastRestoreOutcome}</output>

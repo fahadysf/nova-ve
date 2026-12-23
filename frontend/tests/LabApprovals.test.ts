@@ -18,25 +18,27 @@ const OPERATIONS: ReadonlyArray<[string, string]> = [
   ['console', 'Console configuration approvals'],
   ['delete', 'Lab deletion approvals'],
   ['folder', 'Folder deletion approvals'],
-  ['startup', 'Startup configuration approvals']
+  ['startup', 'Startup configuration approvals'],
+  ['restore', 'Configuration restore approvals']
 ];
 const PATHS = [
   '/labs/_/wipe-approvals',
   '/labs/_/console-approvals',
   '/labs/_/delete-approvals',
   '/folders/_/delete-approvals',
-  '/labs/_/startup-config-approvals'
+  '/labs/_/startup-config-approvals',
+  '/labs/_/config-restore-approvals'
 ];
 const empty = { data: { approvals: [] } };
 
 beforeEach(() => request.mockReset());
 
 describe('LabApprovals (#470)', () => {
-  it('lists the five operations as compact rows in one card, with Refresh as their only button', async () => {
+  it('lists the operations as compact rows in one card, with Refresh as their only button', async () => {
     request.mockResolvedValue(empty);
     render(LabApprovals);
 
-    expect(await screen.findAllByText('No pending requests.')).toHaveLength(5);
+    expect(await screen.findAllByText('No pending requests.')).toHaveLength(OPERATIONS.length);
     expect(screen.getByRole('heading', { level: 2, name: 'Approvals' })).toBeInTheDocument();
     const rows = OPERATIONS.map(([operation]) => screen.getByTestId(`lab-approvals-${operation}`));
     for (let index = 1; index < rows.length; index += 1) {
@@ -54,14 +56,14 @@ describe('LabApprovals (#470)', () => {
   it('reads every list again on Refresh', async () => {
     request.mockResolvedValue(empty);
     render(LabApprovals);
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(5));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(OPERATIONS.length));
     const paths = () => request.mock.calls.map(([path]) => path);
     expect(paths()).toEqual(PATHS);
 
     await fireEvent.click(screen.getByTestId('lab-approvals-refresh'));
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(10));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(OPERATIONS.length * 2));
     expect(paths()).toEqual([...PATHS, ...PATHS]);
-    expect(screen.getAllByText('No pending requests.')).toHaveLength(5);
+    expect(screen.getAllByText('No pending requests.')).toHaveLength(OPERATIONS.length);
   });
 
   it('counts the requests waiting on a row', async () => {
@@ -89,7 +91,7 @@ describe('LabApprovals (#470)', () => {
     expect(await screen.findByTestId('lab-approvals-wipe-pending')).toHaveTextContent('2 requests');
     expect(screen.getByText('/Training/one.json · 1 node')).toBeInTheDocument();
     expect(screen.getByText('/Training/two.json · 1 node')).toBeInTheDocument();
-    expect(screen.getAllByText('No pending requests.')).toHaveLength(4);
+    expect(screen.getAllByText('No pending requests.')).toHaveLength(OPERATIONS.length - 1);
     expect(screen.getAllByRole('button', { name: 'Deny request' })).toHaveLength(2);
   });
 
@@ -137,6 +139,6 @@ describe('LabApprovals (#470)', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load approvals.');
     expect(screen.getByTestId('lab-approvals-wipe')).toContainElement(screen.getByRole('alert'));
-    expect(screen.getAllByText('No pending requests.')).toHaveLength(4);
+    expect(screen.getAllByText('No pending requests.')).toHaveLength(OPERATIONS.length - 1);
   });
 });
