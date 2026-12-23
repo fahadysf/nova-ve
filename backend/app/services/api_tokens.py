@@ -1121,6 +1121,9 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_NODE}/config-backups/diff",
             f"{_NODE}/config-backups/{{backup_name}}/restore-review",
             f"{_NODE}/config-backups/{{backup_name}}/restore",
+            # #767 task 12b: the token that requested the approval applies it
+            # by opaque id, exactly like the wipe flow.
+            f"{_NODE}/config-backups/{{backup_name}}/apply-restore",
             f"{_NODE}/interfaces/{{interface_index}}/capture",
             f"{_NODE}/recording",
             f"{_NODE}/snippets/{{snippet_id}}/preview",

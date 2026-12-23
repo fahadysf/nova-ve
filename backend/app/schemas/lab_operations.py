@@ -451,3 +451,27 @@ class ConfigRestoreApprovalListResponse(BaseModel):
     status: Literal["success"] = "success"
     message: str
     data: dict[str, list[ConfigRestoreApproval]]
+
+
+class ConfigRestoreApplyRequest(BaseModel):
+    """Body of the token's apply route (#767, task 12b).
+
+    Strict and opaque: exactly one ``approval_id`` names the approval to
+    apply. Nothing else may ride the body — no digest, no payload, no flags:
+    the approval already binds the review the server computed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: Annotated[str, Field(min_length=1, max_length=128)]
+
+
+class ConfigRestoreApplyResponse(BaseModel):
+    """Result of applying an approved config restore; a repeat call replays the recorded result."""
+
+    code: int = 200
+    status: Literal["success"] = "success"
+    message: str
+    data: dict[str, Any]
+    approval_id: str
+    replayed: bool = False

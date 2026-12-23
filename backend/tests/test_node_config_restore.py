@@ -2321,7 +2321,9 @@ def _review(*, executable: bool = True, acknowledged: bool = False,
 def approval_api(backup_env, monkeypatch):  # noqa: F811
     """The labs router on a test app with token principals and a scripted review."""
     (backup_env.settings.LABS_DIR / "cfg.json").write_text(json.dumps(backup_env.lab_data))
-    sandbox = SimpleNamespace(reviews=[], restores=[], review=None, snapshot="stopped")
+    sandbox = SimpleNamespace(reviews=[], restores=[], review=None, snapshot="stopped",
+                              restore_error=None, restore_result=RESTORE_RESULT, gate=None,
+                              real_restore=NodeRuntimeService.restore_config_backup, delegate=None)
     sandbox.review = _review()
 
     def fake_review(self, lab_data, node_id, archive_name, acknowledge_mismatch=False):
@@ -2334,12 +2336,19 @@ def approval_api(backup_env, monkeypatch):  # noqa: F811
     monkeypatch.setattr(NodeRuntimeService, "review_config_backup_restore", fake_review)
 
     def fake_restore(self, lab_data, node_id, archive_name, review_digest,
-                     acknowledge_mismatch=False, **_):
+                     acknowledge_mismatch=False, **kwargs):
         sandbox.restores.append(
             {"node_id": node_id, "archive_name": archive_name, "review_digest": review_digest,
              "acknowledge_mismatch": acknowledge_mismatch}
         )
-        return RESTORE_RESULT
+        if sandbox.delegate is not None:
+            return sandbox.delegate(self, lab_data, node_id, archive_name, review_digest,
+                                    acknowledge_mismatch=acknowledge_mismatch, **kwargs)
+        if sandbox.gate is not None:
+            assert sandbox.gate.wait(10)
+        if sandbox.restore_error is not None:
+            raise sandbox.restore_error
+        return sandbox.restore_result
 
     monkeypatch.setattr(NodeRuntimeService, "restore_config_backup", fake_restore)
 
@@ -2394,6 +2403,9 @@ def test_the_approval_routes_sit_ahead_of_the_labs_catch_all():
     assert paths.index(get_approval) < catch_all
     assert paths.index(MINE_RESTORE) < catch_all
     assert paths.index(f"{MINE_RESTORE}/{{approval_id}}/decision") < catch_all
+    assert paths.index(
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/apply-restore"
+    ) < catch_all
 
 
 def test_a_token_request_creates_a_pending_approval_and_writes_nothing(approval_api, audit_events):
@@ -2784,3 +2796,469 @@ def test_a_running_node_is_bound_as_observed(approval_api):
     approval = _approval_of(_request(approval_api.client))
 
     assert approval["stopped"] is False
+
+
+# ---------------------------------------------------------------------------
+# Applying an approved config restore (#767, task 12b)
+# ---------------------------------------------------------------------------
+# The approval is single-use. The token that requested it POSTs the opaque
+# approval_id to the apply route; the lab binding is re-checked under the lab
+# file lock, the runtime recomputes the review under the lifecycle and
+# publication locks, and the recorded outcome replays on every later call.
+
+import threading
+
+APPLY_URL = f"{RESTORE_URL}/apply-restore"
+
+
+def _approve(client, approval):
+    response = client.post(f"{MINE_RESTORE}/{approval['id']}/decision", json={"approve": True})
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+def _approved(approval_api):
+    return _approve(approval_api.client, _approval_of(_request(approval_api.client)))
+
+
+def _apply(client, approval_id, credential=CI_TOKEN, url=APPLY_URL):
+    headers = {"X-Test-Credential": credential} if credential else {}
+    return client.post(url, json={"approval_id": approval_id}, headers=headers)
+
+
+def test_apply_runs_the_approved_restore_once_and_replays_the_recorded_result(approval_api, audit_events):
+    approval = _approval_of(_request(approval_api.client))
+    assert _approve(approval_api.client, approval)["state"] == "approved"
+
+    applied = _apply(approval_api.client, approval["id"])
+
+    assert applied.status_code == 200
+    body = applied.json()
+    assert (body["code"], body["status"], body["replayed"]) == (200, "success", False)
+    assert body["approval_id"] == approval["id"]
+    assert body["data"] == RESTORE_RESULT
+    # Exactly one execution, with the approval's stored binding, no payload.
+    assert approval_api.sandbox.restores == [
+        {"node_id": 7, "archive_name": ARCHIVE_NAME, "review_digest": "c" * 64,
+         "acknowledge_mismatch": False}
+    ]
+    record = restore_approvals.store.get(approval["id"])
+    assert record.approval.state == "applied"
+    # Every step is audited with IDs, digests and counts only.
+    assert [(event.event, event.actor) for event in audit_events] == [
+        ("approval.requested", "alice"),
+        ("approval.approved", "alice"),
+        ("approval.applied", "alice"),
+        ("node.config_backup_restore", "alice"),
+    ]
+    applied_event, restore_event = audit_events[2], audit_events[3]
+    assert applied_event.detail["approval_id"] == approval["id"]
+    assert applied_event.detail["credential_id"] == CI_TOKEN
+    assert applied_event.detail["backup"] == ARCHIVE_NAME
+    assert applied_event.detail["restore_outcome"] == "restored"
+    assert restore_event.detail["backup"] == ARCHIVE_NAME
+    assert restore_event.detail["backup_digest"] == "b" * 64
+    assert restore_event.detail["review_digest"] == "c" * 64
+    assert restore_event.detail["counts"]["replace"] == 1
+    assert restore_event.detail["restore_outcome"] == "restored"
+    assert restore_event.detail["node_type"] == "qemu" and restore_event.detail["template"] == "vyos"
+
+    replayed = _apply(approval_api.client, approval["id"])
+
+    assert replayed.status_code == 200
+    replay_body = replayed.json()
+    assert replay_body == {**body, "replayed": True}
+    assert len(approval_api.sandbox.restores) == 1
+    # No configuration text anywhere in the responses or the audit trail.
+    serialized = json.dumps([body, replay_body] + [event.detail for event in audit_events])
+    assert DISK_OLD.decode() not in serialized and DISK_NEW.decode() not in serialized
+
+
+@pytest.mark.parametrize("body", [
+    {},
+    {"approval_id": 1},
+    {"approval_id": ""},
+    {"approval_id": "x" * 129},
+    {"approval_id": "a" * 24, "extra": True},
+])
+def test_the_apply_body_carries_only_the_opaque_approval_id(approval_api, body):
+    response = approval_api.client.post(
+        APPLY_URL, json=body, headers={"X-Test-Credential": CI_TOKEN})
+
+    assert response.status_code == 422
+    assert approval_api.sandbox.restores == []
+    assert restore_approvals.store.for_actor("alice") == []
+
+
+def test_a_signed_in_session_cannot_apply_a_restore_approval(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+
+    response = _apply(approval_api.client, approval["id"], credential=None)
+
+    assert (response.status_code, response.json()["reason"]) == (403, "credential_required")
+    assert approval_api.sandbox.restores == []
+    assert restore_approvals.store.get(approval["id"]).approval.state == "approved"
+
+
+def test_another_token_or_account_cannot_apply_the_approval(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+
+    by_other_token = _apply(approval_api.client, approval["id"], credential=LAPTOP_TOKEN)
+
+    assert (by_other_token.status_code, by_other_token.json()["reason"]) == (404, "approval_unknown")
+    # The same credential id riding on another account's principal.
+    _PRINCIPALS[CI_TOKEN] = _restore_principal(CI_TOKEN, username="mallory")
+    by_other_account = _apply(approval_api.client, approval["id"])
+
+    assert (by_other_account.status_code, by_other_account.json()["reason"]) == (
+        403, "approval_forbidden")
+    assert approval_api.sandbox.restores == []
+    assert restore_approvals.store.get(approval["id"]).approval.state == "approved"
+
+
+def test_the_apply_url_must_match_the_approved_lab_node_and_archive(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    elsewhere = approval_api.env.settings.LABS_DIR / "elsewhere.json"
+    elsewhere.write_text(json.dumps(approval_api.env.lab_data))
+
+    foreign_lab = _apply(approval_api.client, approval["id"],
+                         url=f"/api/labs/elsewhere.json/nodes/7/config-backups/"
+                             f"{ARCHIVE_NAME}/apply-restore")
+    other_node = _apply(approval_api.client, approval["id"],
+                        url=f"/api/labs/cfg.json/nodes/99/config-backups/"
+                            f"{ARCHIVE_NAME}/apply-restore")
+    other_archive = _apply(
+        approval_api.client, approval["id"],
+        url=f"/api/labs/cfg.json/nodes/7/config-backups/20990101T000000Z-stopped.tar/apply-restore")
+    missing_lab = _apply(approval_api.client, approval["id"],
+                         url=f"/api/labs/nope.json/nodes/7/config-backups/"
+                             f"{ARCHIVE_NAME}/apply-restore")
+
+    assert (foreign_lab.status_code, foreign_lab.json()["reason"]) == (409, "approval_lab_mismatch")
+    assert (other_node.status_code, other_node.json()["reason"]) == (409, "approval_target_mismatch")
+    assert (other_archive.status_code, other_archive.json()["reason"]) == (
+        409, "approval_target_mismatch")
+    assert missing_lab.status_code == 404
+    assert approval_api.sandbox.restores == []
+    assert restore_approvals.store.get(approval["id"]).approval.state == "approved"
+
+    # A lab the caller may not touch refuses before any binding check.
+    from tests.conftest import _unregistered_lab_db
+    approval_api.app.dependency_overrides[labs.get_db] = _unregistered_lab_db
+    _PRINCIPALS[CI_TOKEN] = _restore_principal(CI_TOKEN)
+    _PRINCIPALS[CI_TOKEN].user = SimpleNamespace(username="alice", role="user", folder="/team")
+    denied = _apply(approval_api.client, approval["id"])
+    assert (denied.status_code, denied.json()) == (
+        403, {"code": 403, "status": "fail", "message": "Access denied."})
+
+
+@pytest.mark.parametrize("state,reason", [
+    ("pending", "approval_pending"),
+    ("denied", "approval_denied"),
+    ("stale", "approval_stale"),
+])
+def test_an_approval_that_was_not_approved_cannot_be_applied(approval_api, state, reason):
+    approval = _approval_of(_request(approval_api.client))
+    if state == "denied":
+        approval_api.client.post(f"{MINE_RESTORE}/{approval['id']}/decision", json={"approve": False})
+    else:
+        record = restore_approvals.store.get(approval["id"])
+        record.approval.stale_reason = "revision"
+        restore_approvals._finish(record, state)
+
+    response = _apply(approval_api.client, approval["id"])
+
+    assert (response.status_code, response.json()["reason"]) == (409, reason)
+    if state == "stale":
+        assert response.json()["data"] == {"reason": "revision"}
+    assert approval_api.sandbox.restores == []
+
+
+def test_an_expired_approval_cannot_be_applied(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    restore_approvals.store.get(approval["id"]).expires_at = time.time() - 1
+
+    response = _apply(approval_api.client, approval["id"])
+
+    assert (response.status_code, response.json()["reason"]) == (409, "approval_expired")
+    assert approval_api.sandbox.restores == []
+
+
+def test_a_concurrent_apply_is_told_it_is_busy_and_replays_afterwards(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    approval_api.sandbox.gate = threading.Event()
+    outcomes = {}
+
+    def run():
+        outcomes["first"] = _apply(approval_api.client, approval["id"])
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    deadline = time.time() + 10
+    while not approval_api.sandbox.restores and time.time() < deadline:
+        time.sleep(0.01)
+    assert approval_api.sandbox.restores, "the approved restore never started"
+    busy = _apply(TestClient(approval_api.app), approval["id"])
+
+    assert (busy.status_code, busy.json()["reason"], busy.headers["retry-after"]) == (
+        409, "approval_busy", "2")
+    approval_api.sandbox.gate.set()
+    worker.join(10)
+    assert not worker.is_alive()
+    first = outcomes["first"]
+    assert (first.status_code, first.json()["replayed"]) == (200, False)
+    assert len(approval_api.sandbox.restores) == 1
+    replayed = _apply(approval_api.client, approval["id"])
+    assert (replayed.status_code, replayed.json()["replayed"]) == (200, True)
+    assert len(approval_api.sandbox.restores) == 1
+
+
+def test_a_busy_lab_keeps_the_approval_valid_for_a_retry(approval_api, monkeypatch):
+    import functools
+
+    from app.services import lab_service
+    from app.services.lab_lock import lab_lock, lab_lock_async
+
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    monkeypatch.setattr(lab_service, "lab_lock_async", functools.partial(lab_lock_async, timeout_s=0.2))
+
+    with lab_lock("cfg.json", approval_api.env.settings.LABS_DIR):
+        busy = _apply(approval_api.client, approval["id"])
+
+    assert (busy.status_code, busy.json()["reason"], busy.headers["retry-after"]) == (
+        503, "lab_busy", "2")
+    record = restore_approvals.store.get(approval["id"])
+    assert record.approval.state == "approved"
+    assert approval_api.sandbox.restores == []
+
+    retried = _apply(approval_api.client, approval["id"])
+    assert (retried.status_code, retried.json()["replayed"]) == (200, False)
+    assert len(approval_api.sandbox.restores) == 1
+
+
+def test_a_lab_moved_past_the_approval_is_stale_at_apply_without_restoring(approval_api, audit_events):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    lab_file = approval_api.env.settings.LABS_DIR / "cfg.json"
+    document = json.loads(lab_file.read_text())
+    document["meta"]["revision"] = 4
+    document["nodes"]["7"]["name"] = "vyos-7-renamed"
+    lab_file.write_text(json.dumps(document))
+
+    response = _apply(approval_api.client, approval["id"])
+
+    assert (response.status_code, response.json()["reason"]) == (409, "approval_stale")
+    assert response.json()["data"]["reason"] == "revision"
+    assert response.json()["data"]["current_revision"] == 4
+    # The revision is checked first: the node was never reached, nothing ran.
+    assert approval_api.sandbox.restores == []
+    assert restore_approvals.store.get(approval["id"]).approval.state == "stale"
+    assert [(event.event, event.detail.get("reason")) for event in audit_events] == [
+        ("approval.requested", None),
+        ("approval.approved", None),
+        ("approval.stale", "revision"),
+    ]
+
+
+@pytest.mark.parametrize("mutate,reason", [
+    (lambda saved: saved["nodes"].pop("7"), "node_missing"),
+    (lambda saved: saved["nodes"]["7"].update(name="vyos-7-renamed"), "node_changed"),
+    (lambda saved: saved["nodes"]["7"].update(uuid="11111111-1111-1111-1111-111111111111"), "node_changed"),
+    (lambda saved: saved.update(id="another-lab"), "lab_identity"),
+])
+def test_a_changed_lab_at_apply_consumes_the_approval_stale(approval_api, mutate, reason):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    lab_file = approval_api.env.settings.LABS_DIR / "cfg.json"
+    document = json.loads(lab_file.read_text())
+    mutate(document)
+    lab_file.write_text(json.dumps(document))
+
+    response = _apply(approval_api.client, approval["id"])
+
+    assert (response.status_code, response.json()["reason"]) == (409, "approval_stale")
+    data = response.json()["data"]
+    assert data["reason"] == reason
+    if reason == "lab_identity":
+        assert "current_revision" not in data
+    else:
+        assert data["current_revision"] == 0
+    assert approval_api.sandbox.restores == []
+    assert restore_approvals.store.get(approval["id"]).approval.state == "stale"
+
+
+@pytest.mark.parametrize("error,reason", [
+    (ConfigBackupError("stale_review", "The node's configuration changed since the review.", status=409),
+     "stale_review"),
+    (ConfigBackupError("node_running", "Stop the node first.", status=409), "node_running"),
+    (ConfigBackupError("mismatch_ack_required", "Acknowledge the mismatch.", status=409),
+     "mismatch_ack_required"),
+    (ConfigBackupError("backup_not_found", "No configuration backup named x is available.", status=404),
+     "backup_not_found"),
+    (ConfigBackupError("invalid_backup", "The archive failed verification.", status=422), "invalid_backup"),
+])
+def test_a_runtime_stale_at_apply_consumes_the_approval_before_any_write(
+        approval_api, audit_events, error, reason):
+    """The runtime recomputed the review under its locks and refused: the
+    approval is consumed as stale, nothing was staged or published, and the
+    typed reason rides the stale answer."""
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    approval_api.sandbox.restore_error = error
+
+    response = _apply(approval_api.client, approval["id"])
+
+    assert (response.status_code, response.json()["reason"]) == (409, "approval_stale")
+    assert response.json()["data"]["reason"] == reason
+    assert response.json()["data"]["detail"] == error.message
+    assert restore_approvals.store.get(approval["id"]).approval.state == "stale"
+    assert [(event.event, event.detail.get("reason")) for event in audit_events] == [
+        ("approval.requested", None),
+        ("approval.approved", None),
+        ("approval.stale", reason),
+    ]
+
+
+@pytest.mark.parametrize("error,status,reason", [
+    (DiskOpError(500, "Publishing failed.", reason="restore_publish_failed"), 500,
+     "restore_publish_failed"),
+    (ConfigBackupError("config_backup_unsupported", "No recipe.", status=422), 422,
+     "config_backup_unsupported"),
+    (NodeRuntimeError("Local only."), 400, None),
+    (PermissionError("Access denied."), 403, None),
+])
+def test_a_deterministic_restore_failure_is_recorded_and_replayed(
+        approval_api, audit_events, error, status, reason):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    approval_api.sandbox.restore_error = error
+
+    failed = _apply(approval_api.client, approval["id"])
+
+    assert failed.status_code == status
+    body = failed.json()
+    assert (body["code"], body["status"], body["replayed"]) == (status, "fail", False)
+    if reason is not None:
+        assert body["reason"] == reason
+    record = restore_approvals.store.get(approval["id"])
+    assert record.approval.state == "applied"
+    # The failure is audited as an outcome, IDs/digests/reason only.
+    restore_event = audit_events[-1]
+    assert restore_event.event == "node.config_backup_restore"
+    assert restore_event.detail["outcome"] == "failed"
+    assert restore_event.detail["reason"] == (reason or "error")
+    assert restore_event.detail["backup"] == ARCHIVE_NAME
+    assert restore_event.detail["review_digest"] == "c" * 64
+    serialized = json.dumps([event.detail for event in audit_events])
+    assert DISK_OLD.decode() not in serialized and DISK_NEW.decode() not in serialized
+
+    replayed = _apply(approval_api.client, approval["id"])
+
+    assert replayed.status_code == status
+    assert replayed.json() == {**body, "replayed": True}
+    assert len(approval_api.sandbox.restores) == 1
+
+
+def test_an_unexpected_restore_error_is_recorded_as_a_500_and_replayed(approval_api, audit_events):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    approval_api.sandbox.restore_error = RuntimeError("boom")
+
+    failed = _apply(approval_api.client, approval["id"])
+
+    assert failed.status_code == 500
+    body = failed.json()
+    assert (body["code"], body["status"], body["reason"], body["replayed"]) == (
+        500, "fail", "internal_error", False)
+    assert "data" not in body, "an unexpected error carries no config content"
+    assert restore_approvals.store.get(approval["id"]).approval.state == "applied"
+    # Nothing is audited as a restore outcome: the failure is not deterministic.
+    assert [event.event for event in audit_events] == [
+        "approval.requested", "approval.approved", "approval.applied",
+    ]
+    assert audit_events[-1].detail["outcome"] == "failed"
+    assert audit_events[-1].detail["reason"] == "internal_error"
+
+    replayed = _apply(approval_api.client, approval["id"])
+
+    assert replayed.status_code == 500
+    assert replayed.json() == {**body, "replayed": True}
+    assert len(approval_api.sandbox.restores) == 1
+
+
+def test_apply_on_a_cluster_node_returns_the_operation_metadata(approval_api, monkeypatch):
+    """A node owned by another compute host routes the whole restore; only the
+    metadata/digest/count/outcome fields come back."""
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    operations = []
+
+    class FakeCluster:
+        loaded = True
+
+        def run_operation(self, action, lab_data, entry, **extra):
+            operations.append((action, lab_data["id"], dict(entry), extra))
+            return {**ROUTED_RESTORE_RESULT, "payload": "text must never ride an operation record"}
+
+    approval_api.sandbox.delegate = approval_api.sandbox.real_restore
+    _route_restore_to(FakeCluster(), monkeypatch)
+
+    applied = _apply(approval_api.client, approval["id"])
+
+    assert applied.status_code == 200, applied.text
+    body = applied.json()
+    assert body["data"] == ROUTED_RESTORE_RESULT
+    entry = {"lab_id": "lab-cfg", "node_id": 7, "revision": 4}
+    assert operations == [(
+        "config_restore", "lab-cfg", entry,
+        {"archive_name": ARCHIVE_NAME, "review_digest": "c" * 64, "acknowledge_mismatch": False},
+    )]
+    assert "payload" not in json.dumps(body)
+
+
+def test_the_apply_route_never_stores_credentials_or_payload(approval_api):
+    approval = _approval_of(_request(approval_api.client))
+    _approve(approval_api.client, approval)
+    _apply(approval_api.client, approval["id"])
+
+    record = restore_approvals.store.get(approval["id"])
+    assert record.apply_status == 200
+    assert record.apply_body["approval_id"] == approval["id"]
+    assert record.apply_body["replayed"] is False
+    serialized = json.dumps(record.apply_body)
+    assert DISK_OLD.decode() not in serialized and DISK_NEW.decode() not in serialized
+    assert "payload" not in serialized
+
+
+# -- the approval read binds to its lab, node and archive (#767, task 12b) -------
+
+
+def test_the_approval_read_is_bound_to_its_lab_node_and_archive(approval_api):
+    """#767 task 12a review: the GET must not answer an approval id fetched
+    from another lab path, node or archive in the URL."""
+    approval = _approval_of(_request(approval_api.client))
+    elsewhere = approval_api.env.settings.LABS_DIR / "elsewhere.json"
+    elsewhere.write_text(json.dumps(approval_api.env.lab_data))
+
+    wrong_lab = approval_api.client.get(
+        f"/api/labs/elsewhere.json/nodes/7/config-backups/{ARCHIVE_NAME}/restore/approvals/"
+        f"{approval['id']}", headers={"X-Test-Credential": CI_TOKEN})
+    wrong_node = approval_api.client.get(
+        f"{RESTORE_APPROVALS.replace('/nodes/7/', '/nodes/99/')}/{approval['id']}",
+        headers={"X-Test-Credential": CI_TOKEN})
+    wrong_archive = approval_api.client.get(
+        f"/api/labs/cfg.json/nodes/7/config-backups/20990101T000000Z-stopped.tar/restore/approvals/"
+        f"{approval['id']}", headers={"X-Test-Credential": CI_TOKEN})
+    right = approval_api.client.get(f"{RESTORE_APPROVALS}/{approval['id']}",
+                                    headers={"X-Test-Credential": CI_TOKEN})
+
+    assert (wrong_lab.status_code, wrong_lab.json()["reason"]) == (404, "approval_unknown")
+    assert (wrong_node.status_code, wrong_node.json()["reason"]) == (404, "approval_unknown")
+    assert (wrong_archive.status_code, wrong_archive.json()["reason"]) == (404, "approval_unknown")
+    assert right.status_code == 200 and right.json()["data"]["id"] == approval["id"]

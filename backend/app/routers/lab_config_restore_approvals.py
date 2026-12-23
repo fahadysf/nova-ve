@@ -6,7 +6,15 @@ stores a *pending* approval bound to the exact actor, credential, lab
 identity, revision, node, archive and review digest. The account's
 signed-in user reads what would change — per-file actions and digests,
 never payload or diff text — and approves or denies it in nova-ve.
-Nothing is written at request or decision time; applying is task 12b.
+
+Applying (task 12b) is the requesting token's alone: it POSTs the opaque
+approval_id to the apply route, which re-checks the binding under the lab's
+file lock and runs the restore through the runtime service — the runtime
+recomputes the review under the node's lifecycle and publication locks, so
+a changed disk, archive or running node consumes the approval as stale
+before anything is written. The apply runs as its own task, so a client
+that loses the response reads the recorded outcome back from a repeat
+call, which replays it without executing twice.
 
 Approvals live in the controller process and expire after ten minutes.
 A restart discards in-memory approvals.
@@ -15,6 +23,7 @@ A restart discards in-memory approvals.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import secrets
 import time
@@ -34,6 +43,8 @@ from app.routers import labs
 from app.routers import lab_operations as ops
 from app.routers.labs import LAB_ACCESS, _lab_revision, _node_identity
 from app.schemas.lab_operations import (
+    ConfigRestoreApplyRequest,
+    ConfigRestoreApplyResponse,
     ConfigRestoreApproval,
     ConfigRestoreApprovalListResponse,
     ConfigRestoreApprovalResponse,
@@ -45,7 +56,11 @@ from app.schemas.lab_operations import (
 )
 from app.schemas.user import UserRead
 from app.services import audit_service
+from app.services.async_utils import wait_for_mutation
+from app.services.lab_lock import LabLockTimeout
+from app.services.lab_paths import LabMembershipPathError
 from app.services.node_config_backup import ConfigBackupError
+from app.services.node_disk_ops import DiskOpError
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
 
 _logger = logging.getLogger("nova-ve.lab_config_restore_approvals")
@@ -62,6 +77,24 @@ _SESSION_REQUIRED = (
     "A configuration restore approval is decided by the account's signed-in user; a "
     "personal access token cannot approve or deny it."
 )
+_CREDENTIAL_REQUIRED = (
+    "Apply a configuration restore approval with the personal access token that "
+    "requested it. Nothing was changed."
+)
+_LAB_BUSY = {
+    "code": 503, "status": "fail", "reason": "lab_busy",
+    "message": "The lab is busy; the approval is still valid. Retry in a moment.",
+}
+
+# Runtime refusal reasons that mean the approved target no longer is what was
+# reviewed — a changed disk or current hash, a started node, a replaced or
+# deleted archive, a mismatch that is no longer acknowledged. Each one consumes
+# the approval as stale before any writer or publisher runs; every other
+# refusal is a deterministic outcome the approval records and replays.
+_STALE_REASONS = frozenset({
+    "stale_review", "node_running", "mismatch_ack_required",
+    "backup_not_found", "invalid_backup",
+})
 
 
 class ApprovalsFull(Exception):
@@ -98,6 +131,8 @@ class _Record:
     observed: str = "stopped"
     expires_at: float = 0.0
     token_id: str | None = None
+    apply_status: int | None = None
+    apply_body: dict | None = None
     #: When the approval became decided, stale or applied; for retention.
     finished_at: float | None = None
 
@@ -204,9 +239,12 @@ async def _audit(event: str, record: _Record, actor: str, detail: dict) -> None:
     )
 
 
-async def _stale(record: _Record, problem: str, actor: str, revision: int | None = None) -> JSONResponse:
+async def _stale(record: _Record, problem: str, actor: str, revision: int | None = None,
+                 detail: str | None = None) -> JSONResponse:
     """The lab is no longer what was approved: consume the approval without restoring."""
     body = _stale_body(record, problem, revision)
+    if detail is not None:
+        body["data"]["detail"] = detail
     record.approval.stale_reason = problem
     _finish(record, "stale")
     await _audit("approval.stale", record, actor, {
@@ -215,6 +253,50 @@ async def _stale(record: _Record, problem: str, actor: str, revision: int | None
         "backup": record.approval.archive.name,
     })
     return JSONResponse(status_code=409, content=body)
+
+
+def _outcome_body(record: _Record, code: int, message: str, reason: str | None = None) -> dict:
+    """A recorded apply outcome: the approval id and ``replayed`` ride every
+    body, so a replay answers the exact recorded status and content."""
+    body: dict[str, Any] = {"code": code, "status": "fail", "message": message,
+                            "approval_id": record.approval.id, "replayed": False}
+    if reason is not None:
+        body["reason"] = reason
+    return body
+
+
+def _restore_outcome_audit(record: _Record, data: dict, actor: str, body: dict | None,
+                           reason: str | None, result: dict | None = None):
+    """The thunk that audits ``node.config_backup_restore`` once the lab lock is out.
+
+    IDs, digests, counts and the typed reason only — never configuration
+    payload or diff text.
+    """
+    def run():
+        if result is not None:
+            detail = {
+                "approval_id": record.approval.id,
+                "backup": result["archive"]["name"],
+                "backup_digest": result["archive"]["manifest_sha256"],
+                "review_digest": result["review_digest"],
+                "counts": result["counts"],
+                "restore_outcome": result["outcome"],
+            }
+        else:
+            detail = {
+                "approval_id": record.approval.id,
+                "backup": record.approval.archive.name,
+                "backup_digest": record.approval.archive.manifest_sha256,
+                "review_digest": record.review_digest,
+                "acknowledged_mismatch": record.acknowledged,
+                "outcome": "failed",
+                "reason": reason or "error",
+            }
+        return audit_service.record(
+            "node.config_backup_restore", actor=actor,
+            **audit_service.node_context(data, record.approval.node_id, record.path, detail=detail),
+        )
+    return run
 
 
 # ---- the token's side ---------------------------------------------------------
@@ -334,10 +416,24 @@ async def request_restore_approval(
             dependencies=[LAB_ACCESS], response_model=ConfigRestoreApprovalResponse,
             responses={404: {"description": "No such approval for this credential or session."}})
 async def get_restore_approval(lab_path: str, node_id: int, backup_name: str, approval_id: str,
-                               request: Request, current_user: UserRead = Depends(get_current_user)):
-    """Read one config-restore approval. Only its token or the account's session."""
+                               request: Request, current_user: UserRead = Depends(get_current_user),
+                               db: AsyncSession = Depends(get_db)):
+    """Read one config-restore approval. Only its token or the account's session.
+
+    The lab path, node and archive in the URL must be the ones the approval
+    was requested for: an approval id never answers from another binding.
+    """
     record = store.get(approval_id)
     principal = _token(request)
+    if record is not None:
+        try:
+            path = await labs.authorize_lab_access(
+                principal.user if principal is not None else current_user, lab_path, db)
+        except (labs.LabAccessDenied, FileNotFoundError):
+            path = None
+        if (path is None or path != record.path or node_id != record.approval.node_id
+                or backup_name != record.approval.archive.name):
+            record = None
     if principal is not None:
         allowed = (
             record is not None
@@ -349,6 +445,203 @@ async def get_restore_approval(lab_path: str, node_id: int, backup_name: str, ap
     if not allowed:
         return _failure(404, "No such approval.", reason="approval_unknown")
     return ConfigRestoreApprovalResponse(data=record.approval, message="Approval fetched.")
+
+
+# ---- applying an approved restore (the requesting token only, #767 task 12b) ---
+
+
+async def _apply_under_lock(record: _Record, principal: Any, db: AsyncSession,
+                            actor: str) -> tuple[JSONResponse, str | None, list]:
+    """Validate the binding and restore, holding the lab's file lock throughout.
+
+    Returns the response, the terminal state (``None`` keeps the approval
+    valid for a retry) and the audit thunks to run once the lock is out.
+    Every lab-file writer takes this lock, so between the validation here and
+    the restore's publication the lab cannot be edited; the runtime service
+    recomputes the review under the node's lifecycle and publication locks, so
+    a changed disk, archive or running node refuses before anything is written.
+    """
+    audits: list = []
+    try:
+        async with labs._locked_lab(record.path) as (lab, error):
+            if time.time() >= record.expires_at:
+                _finish(record, "expired")
+                return (_failure(409, "The approval expired. Request a new one.",
+                                 reason="approval_expired"), "expired", audits)
+            try:
+                await labs.authorize_lab_access(principal.user, record.path, db)
+            except labs.LabAccessDenied:
+                return _failure(403, "Access denied."), None, audits
+            if error is not None:
+                response = await _stale(record, "lab_unreadable", actor)
+                return response, "stale", audits
+            problem = _binding_problem(record, lab.data)
+            if problem is not None:
+                response = await _stale(record, problem, actor, _lab_revision(lab.data))
+                return response, "stale", audits
+            data = lab.data
+            try:
+                result, _ = await labs.run_mutation(
+                    lambda: NodeRuntimeService().restore_config_backup(
+                        data, record.approval.node_id, record.approval.archive.name,
+                        record.review_digest, record.acknowledged)
+                )
+            except ConfigBackupError as e:
+                if e.reason in _STALE_REASONS:
+                    response = await _stale(record, e.reason, actor, detail=e.message)
+                    return response, "stale", audits
+                body = _outcome_body(record, e.status, e.message, e.reason)
+                audits.append(_restore_outcome_audit(record, data, actor, body, e.reason))
+                return JSONResponse(status_code=e.status, content=body), "applied", audits
+            except DiskOpError as e:
+                if e.reason == "stale_review":
+                    response = await _stale(record, "stale_review", actor, detail=str(e))
+                    return response, "stale", audits
+                body = _outcome_body(record, e.code, str(e), e.reason)
+                audits.append(_restore_outcome_audit(record, data, actor, body, e.reason))
+                return JSONResponse(status_code=e.code, content=body), "applied", audits
+            except NodeRuntimeError as e:
+                body = _outcome_body(record, 400, str(e))
+                audits.append(_restore_outcome_audit(record, data, actor, body, None))
+                return JSONResponse(status_code=400, content=body), "applied", audits
+            except PermissionError as e:
+                body = _outcome_body(record, 403, str(e))
+                audits.append(_restore_outcome_audit(record, data, actor, body, None))
+                return JSONResponse(status_code=403, content=body), "applied", audits
+            audits.append(_restore_outcome_audit(record, data, actor, None, None, result=result))
+            return JSONResponse(status_code=200, content={
+                "code": 200, "status": "success",
+                "message": "The approved configuration restore was applied.",
+                "data": result,
+                "approval_id": record.approval.id,
+                "replayed": False,
+            }), "applied", audits
+    except LabLockTimeout:
+        return JSONResponse(status_code=503, content=_LAB_BUSY,
+                            headers={"Retry-After": "2"}), None, audits
+    except LabMembershipPathError:
+        return _failure(403, "Access denied."), None, audits
+
+
+async def _apply(record: _Record, principal: Any, db: AsyncSession) -> JSONResponse:
+    """Run the approved restore to completion and record its outcome."""
+    actor = principal.user.username
+    try:
+        response, terminal, audits = await _apply_under_lock(record, principal, db, actor)
+    except Exception:  # noqa: BLE001 - the outcome must be recorded whatever happens
+        _logger.exception("Approved config restore %s failed unexpectedly", record.approval.id)
+        response = JSONResponse(status_code=500, content={
+            "code": 500, "status": "fail", "reason": "internal_error", "approval_id": record.approval.id,
+            "replayed": False,
+            "message": "Unexpected error; see the server log.",
+        })
+        terminal, audits = "applied", []
+    if terminal is None:
+        # The lab lock was unavailable, so nothing was attempted.
+        record.approval.state = "approved"
+        return response
+    record.apply_status, record.apply_body = response.status_code, json.loads(response.body)
+    if terminal == "applied":
+        _finish(record, "applied")
+        body = record.apply_body
+        detail = {
+            "approval_id": record.approval.id, "credential_id": record.approval.credential_id,
+            "approved_by": record.approval.decision.by if record.approval.decision else None,
+            "node": {"id": record.approval.node_id, "name": record.approval.node_name},
+            "backup": record.approval.archive.name,
+            "backup_digest": record.approval.archive.manifest_sha256,
+            "review_digest": record.approval.review_digest,
+        }
+        if response.status_code == 200:
+            detail["counts"] = (body.get("data") or {}).get("counts")
+            detail["restore_outcome"] = (body.get("data") or {}).get("outcome")
+        else:
+            detail["outcome"] = "failed"
+            detail["reason"] = body.get("reason") or "error"
+        await _audit("approval.applied", record, actor, detail)
+        for run in audits:
+            await run()
+    return response
+
+
+def _replay(record: _Record) -> JSONResponse:
+    return JSONResponse(status_code=record.apply_status or 200,
+                        content={**(record.apply_body or {}), "replayed": True})
+
+
+async def apply_restore(approval_id: str, lab_path: str, node_id: int, backup_name: str,
+                        principal: Any, db: AsyncSession) -> JSONResponse:
+    """Apply an approved config restore once, as the credential that requested it."""
+    record = store.get(approval_id)
+    if (record is None or record.approval.credential_id != principal.credential_id
+            or (record.token_id is not None and record.token_id != str(principal.id))):
+        return _failure(404, "No such approval for this credential.", reason="approval_unknown")
+    if record.approval.actor != principal.user.username:
+        return _failure(403, "This approval belongs to another account.", reason="approval_forbidden")
+    try:
+        path = await labs.authorize_lab_access(principal.user, lab_path, db)
+    except labs.LabAccessDenied:
+        return _failure(403, "Access denied.")
+    if not labs.LabService.file_exists(path):
+        return _failure(404, "Lab does not exist (60038).")
+    if path != record.path:
+        return _failure(409, "The approval was requested for another lab.", reason="approval_lab_mismatch",
+                        data={"lab": record.approval.lab})
+    if node_id != record.approval.node_id or backup_name != record.approval.archive.name:
+        return _failure(409, "The approval was requested for another node or archive.",
+                        reason="approval_target_mismatch",
+                        data={"node_id": record.approval.node_id, "backup": record.approval.archive.name})
+
+    state = record.approval.state
+    if state == "applying":
+        return _failure(409, "This configuration restore is being applied. Retry shortly to read "
+                             "its outcome.", reason="approval_busy", headers={"Retry-After": "2"})
+    if state == "applied":
+        return _replay(record)
+    if state == "pending":
+        return _failure(409, "The restore is still waiting for the account's signed-in user.",
+                        reason="approval_pending")
+    if state == "denied":
+        return _failure(409, "The account's signed-in user denied this restore.", reason="approval_denied")
+    if state == "expired":
+        return _failure(409, "The approval expired. Request a new one.", reason="approval_expired")
+    if state == "stale":
+        return _failure(409, "The lab changed after this restore was requested, so it cannot be "
+                             "applied. Request a new one.", reason="approval_stale",
+                        data={"reason": record.approval.stale_reason})
+
+    record.approval.state = "applying"
+    # The approved restore finishes even if this request goes away; its outcome
+    # is then read back by a repeated apply or the approval's GET route.
+    task = asyncio.ensure_future(_apply(record, principal, db))
+    response, cancelled = await wait_for_mutation(task)
+    if cancelled:
+        raise asyncio.CancelledError
+    return response
+
+
+@router.post("/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/apply-restore",
+             dependencies=[LAB_ACCESS], response_model=ConfigRestoreApplyResponse,
+             responses={403: {"description": "Not the requesting personal access token."},
+                        404: {"description": "No such approval for this credential, or no such lab."},
+                        409: {"description": "Not approved, denied, expired, stale, already in progress, "
+                                             "or for another lab, node or archive."},
+                        500: {"description": "Unexpected error; the recorded outcome replays."},
+                        503: {"description": "The lab is busy; the approval stays valid."}})
+async def apply_restore_approval(lab_path: str, node_id: int, backup_name: str,
+                                 body: ConfigRestoreApplyRequest, request: Request,
+                                 db: AsyncSession = Depends(get_db)):
+    """Apply an approved configuration restore. Only the requesting token.
+
+    The strict body carries nothing but the opaque ``approval_id``; the
+    approval itself binds the lab, node, archive, review digest and
+    acknowledgement the runtime executes against. A repeated apply replays
+    the recorded outcome without executing again.
+    """
+    principal = _token(request)
+    if principal is None:
+        return _failure(403, _CREDENTIAL_REQUIRED, reason="credential_required")
+    return await apply_restore(body.approval_id, lab_path, node_id, backup_name, principal, db)
 
 
 # ---- the person's side (signed-in session only) --------------------------------

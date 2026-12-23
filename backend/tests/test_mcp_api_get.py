@@ -281,6 +281,18 @@ def test_the_assistant_readable_routes_are_pinned():
     assert len(READABLE_TEMPLATES) == 56
 
 
+def test_the_config_restore_apply_is_not_an_assistant_read():
+    """#767 task 12b: applying an approved restore is the requesting token's
+    POST. The assistant's ``api_get`` is GET-only, so the apply route adds no
+    readable template and never appears in the assistant's window."""
+    template = (
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/apply-restore"
+    )
+
+    assert ("GET", template) not in api_tokens.REST_PAT_ROUTES
+    assert template not in READABLE_TEMPLATES
+
+
 @pytest.mark.asyncio
 async def test_a_streaming_read_is_refused(rest):
     with pytest.raises(mcp_tools.ToolError) as refused:

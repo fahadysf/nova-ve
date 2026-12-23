@@ -341,6 +341,22 @@ def test_the_config_restore_queue_and_decision_are_session_only():
         assert denial is not None and denial["reason"] == "session_required"
 
 
+def test_the_config_restore_apply_route_is_the_requesting_tokens():
+    """#767 task 12b: applying an approved restore is the token's own write —
+    a token with the scope may call it, and it is neither session-only nor
+    one of a person's interactive routes."""
+    key = (
+        "POST",
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/apply-restore",
+    )
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key not in api_tokens._INTERACTIVE_PAT_ROUTES
+    assert api_tokens.is_session_only(*key) is False
+    principal = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES))
+    assert api_tokens.rest_access_denial(principal, *key) is None
+
+
 # ---------------------------------------------------------------------------
 # Issuance
 # ---------------------------------------------------------------------------

@@ -683,6 +683,74 @@ class TestRestAllowlist:
         assert (listed.status_code, auth_reason(listed)) == (403, "session_required")
         assert (decided.status_code, auth_reason(decided)) == (403, "session_required")
 
+    async def test_a_token_applies_its_approved_restore_end_to_end(self, http, engine, monkeypatch):
+        """#767 task 12b: request → approve (the account's session) → apply
+        (the requesting token) runs exactly once and replays; a session cannot
+        apply, and a token without ``console:config`` is refused at the door."""
+        from app.routers import lab_operations
+
+        async def observed(runtime, lab_id, node_ids):
+            return {node_id: {"state": "stopped"} for node_id in node_ids}
+
+        def fake_review(self, lab_data, node_id, archive_name, acknowledge_mismatch=False):
+            return {
+                "current": {"kind": "disk", "identity": "virtioa.qcow2"},
+                "archive": {
+                    "name": archive_name, "manifest_sha256": "b" * 64,
+                    "template": "docker", "image": None, "method": "stopped-clean",
+                    "consistency": "stopped-clean", "captured_at": "2026-01-01T00:00:00Z",
+                },
+                "mismatches": [], "warnings": [],
+                "effects": {"requires_stopped": True, "downtime": "d", "summary": "s"},
+                "counts": {"create": 0, "replace": 0, "unchanged": 0, "disk_only": 0},
+                "files": [],
+                "acknowledgement_required": False, "acknowledged": False,
+                "executable": True, "review_digest": "c" * 64,
+            }
+
+        reached = []
+
+        def fake_restore(self, lab_data, node_id, archive_name, review_digest,
+                         acknowledge_mismatch=False, **kwargs):
+            reached.append((node_id, archive_name, review_digest, acknowledge_mismatch))
+            return {"archive": {"name": archive_name, "manifest_sha256": "b" * 64},
+                    "review_digest": review_digest, "counts": {}, "outcome": "restored"}
+
+        monkeypatch.setattr(lab_operations, "_snapshot", observed)
+        monkeypatch.setattr(
+            "app.services.node_runtime_service.NodeRuntimeService.review_config_backup_restore", fake_review)
+        monkeypatch.setattr(
+            "app.services.node_runtime_service.NodeRuntimeService.restore_config_backup", fake_restore)
+        monkeypatch.setattr(
+            "app.routers.lab_config_restore_approvals._recipe_canonical",
+            lambda node: {"notes": "recipe", "files": [{"path": "/config/config.boot", "optional": False}]})
+        seed(engine, with_session("alice", "user"))
+        token = await mint(engine, scopes=["console:config"], name="cfgbot")
+        reader = await mint(engine, scopes=["labs:read"], name="reader")
+        url = "/api/labs/top.json/nodes/1/config-backups/20260101T000000Z-stopped.tar"
+        apply_url = f"{url}/apply-restore"
+
+        requested = await http.post(f"{url}/restore", json={}, headers=bearer(token))
+        approval = requested.json()["data"]
+        decided = await http.post(
+            f"/api/labs/_/config-restore-approvals/{approval['id']}/decision",
+            json={"approve": True}, cookies=session_cookies("alice"))
+        applied = await http.post(apply_url, json={"approval_id": approval["id"]}, headers=bearer(token))
+        replayed = await http.post(apply_url, json={"approval_id": approval["id"]}, headers=bearer(token))
+        by_session = await http.post(
+            apply_url, json={"approval_id": approval["id"]}, cookies=session_cookies("alice"))
+        by_reader = await http.post(apply_url, json={"approval_id": approval["id"]}, headers=bearer(reader))
+
+        assert requested.status_code == 201, requested.text
+        assert (decided.status_code, decided.json()["data"]["state"]) == (200, "approved")
+        assert (applied.status_code, applied.json()["replayed"]) == (200, False)
+        assert applied.json()["approval_id"] == approval["id"]
+        assert applied.json()["data"]["outcome"] == "restored"
+        assert (replayed.status_code, replayed.json()["replayed"]) == (200, True)
+        assert reached == [(1, "20260101T000000Z-stopped.tar", "c" * 64, False)]
+        assert (by_session.status_code, by_session.json()["reason"]) == (403, "credential_required")
+        assert (by_reader.status_code, auth_reason(by_reader)) == (403, "insufficient_scope")
+
     async def test_an_unknown_route_is_a_plain_404_not_a_token_error(self, http, engine):
         seed(engine, user_row("alice"))
         raw = await mint(engine)
