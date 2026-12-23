@@ -1341,3 +1341,753 @@ def test_stage_refuses_symlink_and_nonregular_inputs(tmp_path, scenario):
     assert writer.calls == []
     assert reader.calls == []
     assert _restore_scratch(work) == []
+
+
+# ---------------------------------------------------------------------------
+# Restore execution (#767, task 10): reviewed archives into stopped disks
+# ---------------------------------------------------------------------------
+
+"""The execution half of the restore lane (#767, task 10).
+
+Everything here is hermetic: the staging engine and the crash-safe publisher
+are injected fakes, the disk reader is the diff suite's provenance fake, and
+the archive is a real capture into a scratch work directory. The tests pin
+the review-digest discipline (a restore only ever publishes what a current
+review digested), the exact #701 target the stage is built for (never a base
+image, never a presentation link), the idempotent no-op, and the failure
+outcomes: pre-publication errors clean the stage and never publish, publish
+failures propagate typed, and ``restored_cleanup_pending`` is an explicit
+successful published outcome.
+"""
+
+import hashlib
+
+from unittest.mock import AsyncMock
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.routers import labs
+from app.services.node_config_diff import ConfigDiffEngine
+from app.services.node_disk_ops import DiskOpError, NodeDiskOperations
+from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService
+from tests.test_node_config_backup import backup_env  # noqa: F401
+from tests.test_node_config_diff import (
+    DISK_NEW,
+    DISK_OLD,
+    ProvenanceGuestfish,
+    _managed_extras,
+    _prepare_restore_node,
+    _review_capture,
+)
+
+ARCHIVE_SHA = hashlib.sha256(DISK_OLD).hexdigest()
+STAGE_NAME = ".config-restore-stage-fake"
+
+
+class RecordingEngine:
+    """Injects ConfigRestoreEngine.stage; returns a canned StagedRestore."""
+
+    def __init__(self, *, staged=None, error=None):
+        self.calls = []
+        self._staged = staged
+        self._error = error
+
+    def stage(self, work_dir, target, base_image, backup, review):
+        self.calls.append(
+            {
+                "work_dir": work_dir,
+                "target": target,
+                "base_image": base_image,
+                "backup": backup,
+                "review": review,
+            }
+        )
+        if self._error is not None:
+            raise self._error
+        return self._staged
+
+
+class RecordingPublisher:
+    """Injects NodeDiskOperations.publish_config_restore.
+
+    Resolves the publication target the way the real publisher does (here:
+    an explicitly supplied path, defaulting to the stage's own recorded
+    target) and runs the confirmation callback before publishing.
+    """
+
+    def __init__(self, *, outcome=None, error=None, target=None, resolve_target=None, confirm=True):
+        self.calls = []
+        self._outcome = outcome or {"outcome": "restored", "target": "virtioa.qcow2"}
+        self._error = error
+        self._target = target
+        self._resolve = resolve_target
+        self._confirm = confirm
+
+    def _resolve_restore_target(self, node, work_dir):
+        if self._resolve is not None:
+            return self._resolve
+        if self._target is not None:
+            return self._target
+        raise AssertionError("RecordingPublisher needs a target or resolve_target")
+
+    def publish_config_restore(self, lab_data, node_id, staged, *, confirm=None):
+        self.calls.append({"node_id": node_id, "staged": staged, "confirm": confirm})
+        target = self._target if self._target is not None else staged
+        if self._confirm and confirm is not None:
+            confirm(target)
+        if self._error is not None:
+            raise self._error
+        return self._outcome
+
+
+def _staged_restore(work_dir, target, files=()):
+    stage = work_dir / STAGE_NAME
+    stage.write_bytes(b"staged bytes")
+    return StagedRestore(
+        work_dir=work_dir,
+        target=target,
+        stage=stage,
+        files=tuple(files),
+    )
+
+
+def _disk_reader(monkeypatch, payload, recorded=None):
+    """The service's disk source reads ``payload`` from the stopped disk."""
+    reader = ProvenanceGuestfish({"/config/config.boot": payload})
+    factory = (lambda: ConfigDiffEngine(guestfish_runner=reader))
+    monkeypatch.setattr("app.services.node_runtime_service.ConfigDiffEngine", factory)
+    if recorded is not None:
+        recorded.append(reader)
+    return reader
+
+
+def _captured_archive(env, recipe):
+    """A real published archive holding ``DISK_OLD``."""
+    (env.work_dir / "virtioa.qcow2").write_bytes(b"overlay")
+    return _review_capture(env, recipe)
+
+
+def _image_file(env):
+    image = env.images_dir / "qemu" / "vyos-sandbox" / "hda.qcow2"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"base image")
+    return image
+
+
+def test_restore_publishes_the_verified_stage_into_the_overlay(backup_env, monkeypatch):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    image = _image_file(env)
+    overlay = env.work_dir / "virtioa.qcow2"
+    _disk_reader(monkeypatch, DISK_NEW)
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    staged = _staged_restore(
+        env.work_dir,
+        overlay,
+        files=(ResolvedRestoreFile("/config/config.boot", "/dev/sda3", "/config/config.boot"),),
+    )
+    engine = RecordingEngine(staged=staged)
+    publisher = RecordingPublisher(target=overlay)
+
+    result = env.service.restore_config_backup(
+        env.lab_data, 7, archive_name, review["review_digest"],
+        engine=engine, publisher=publisher,
+    )
+
+    assert result["outcome"] == "restored"
+    assert result["archive"] == {"name": archive_name, "manifest_sha256": review["archive"]["manifest_sha256"]}
+    assert result["review_digest"] == review["review_digest"]
+    assert result["counts"] == {"create": 0, "replace": 1, "unchanged": 0, "disk_only": 0}
+    entry = result["files"][0]
+    assert entry["path"] == "/config/config.boot"
+    assert entry["action"] == "replace"
+    assert entry["fs"] == "/dev/sda3"
+    assert entry["disk_path"] == "/config/config.boot"
+    assert entry["sha256"] == ARCHIVE_SHA
+    assert entry["bytes"] == len(DISK_OLD)
+    assert result["target"] == "virtioa.qcow2"
+    # The stage was built for the actual overlay data path, with the base
+    # image named only as the no-overlay creation base — never as the target.
+    assert engine.calls[0]["target"] == overlay
+    assert engine.calls[0]["base_image"] == image
+    assert engine.calls[0]["review"]["review_digest"] == review["review_digest"]
+    assert publisher.calls[0]["staged"] == staged.stage
+    # Metadata only: no payload or diff text anywhere in the result.
+    serialized = json.dumps(result)
+    assert DISK_OLD.decode() not in serialized
+    assert DISK_NEW.decode() not in serialized
+
+
+def test_restore_targets_the_managed_data_file_never_the_presentation_link(
+    backup_env, monkeypatch,
+):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    image = _image_file(env)
+    disk_id = f"{1:032d}"
+    data_file = env.work_dir / f"{disk_id}.qcow2"
+    data_file.write_bytes(b"managed data")
+    (env.work_dir / "virtioa.qcow2").unlink()
+    (env.work_dir / "virtioa.qcow2").symlink_to(data_file.name)
+    env.lab_data["nodes"]["7"]["extras"] = _managed_extras(0)
+    _disk_reader(monkeypatch, DISK_NEW)
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    engine = RecordingEngine(staged=_staged_restore(env.work_dir, data_file))
+
+    env.service.restore_config_backup(
+        env.lab_data, 7, archive_name, review["review_digest"],
+        engine=engine, publisher=RecordingPublisher(target=data_file),
+    )
+
+    assert engine.calls[0]["target"] == data_file
+    assert engine.calls[0]["base_image"] == image
+
+
+def test_restore_creates_the_overlay_against_the_base_image_when_none_exists(
+    backup_env, monkeypatch,
+):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    image = _image_file(env)
+    (env.work_dir / "virtioa.qcow2").unlink()
+    _disk_reader(monkeypatch, DISK_NEW)
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    new_overlay = env.work_dir / "virtioa.qcow2"
+    engine = RecordingEngine(staged=_staged_restore(env.work_dir, new_overlay))
+
+    env.service.restore_config_backup(
+        env.lab_data, 7, archive_name, review["review_digest"],
+        engine=engine, publisher=RecordingPublisher(target=new_overlay),
+    )
+
+    # The target is the overlay path the node would start with — the base
+    # image itself is only the creation backing and is never the target.
+    assert engine.calls[0]["target"] == new_overlay
+    assert engine.calls[0]["base_image"] == image
+    assert engine.calls[0]["target"] != image
+
+
+def test_restore_with_nothing_to_write_is_unchanged_and_never_stages(
+    backup_env, monkeypatch,
+):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    _disk_reader(monkeypatch, DISK_OLD)  # disk already matches the archive
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    engine = RecordingEngine(staged=_staged_restore(env.work_dir, env.work_dir / "virtioa.qcow2"))
+    publisher = RecordingPublisher()
+
+    result = env.service.restore_config_backup(
+        env.lab_data, 7, archive_name, review["review_digest"],
+        engine=engine, publisher=publisher,
+    )
+
+    assert result["outcome"] == "unchanged"
+    assert result["counts"] == {"create": 0, "replace": 0, "unchanged": 1, "disk_only": 0}
+    assert result["files"] == []
+    assert result["review_digest"] == review["review_digest"]
+    assert engine.calls == []
+    assert publisher.calls == []
+
+
+@pytest.mark.parametrize("digest", ["", "not-a-digest", "a" * 63, "g" * 64, 12])
+def test_restore_refuses_a_missing_or_invalid_review_digest(backup_env, digest):
+    env = backup_env
+    engine = RecordingEngine()
+    publisher = RecordingPublisher()
+
+    with pytest.raises(ConfigBackupError) as refused:
+        env.service.restore_config_backup(
+            env.lab_data, 7, "20260101T000000Z-stopped.tar", digest,
+            engine=engine, publisher=publisher,
+        )
+
+    assert refused.value.reason == "review_required"
+    assert refused.value.status == 422
+    assert engine.calls == []
+    assert publisher.calls == []
+
+
+def test_restore_refuses_a_stale_review_digest(backup_env, monkeypatch):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    _disk_reader(monkeypatch, DISK_NEW)
+    engine = RecordingEngine(staged=_staged_restore(env.work_dir, env.work_dir / "virtioa.qcow2"))
+    publisher = RecordingPublisher()
+
+    with pytest.raises(ConfigBackupError) as refused:
+        env.service.restore_config_backup(
+            env.lab_data, 7, archive_name, "a" * 64,
+            engine=engine, publisher=publisher,
+        )
+
+    assert refused.value.reason == "stale_review"
+    assert refused.value.status == 409
+    assert engine.calls == []
+    assert publisher.calls == []
+
+
+def test_restore_refuses_an_unacknowledged_mismatch_even_with_the_digest(
+    backup_env, monkeypatch,
+):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    _disk_reader(monkeypatch, DISK_OLD)
+    env.lab_data["nodes"]["7"]["image"] = "vyos-replaced"
+    review = env.service.review_config_backup_restore(
+        env.lab_data, 7, archive_name, acknowledge_mismatch=True
+    )
+    engine = RecordingEngine(staged=_staged_restore(env.work_dir, env.work_dir / "virtioa.qcow2"))
+    publisher = RecordingPublisher()
+
+    with pytest.raises(ConfigBackupError) as refused:
+        env.service.restore_config_backup(
+            env.lab_data, 7, archive_name, review["review_digest"],
+            acknowledge_mismatch=False,
+            engine=engine, publisher=publisher,
+        )
+
+    assert refused.value.reason == "mismatch_ack_required"
+    assert refused.value.status == 409
+    assert engine.calls == []
+    assert publisher.calls == []
+
+
+def test_restore_with_the_acknowledged_digest_round_trips(backup_env, monkeypatch):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    _disk_reader(monkeypatch, DISK_NEW)
+    env.lab_data["nodes"]["7"]["image"] = "vyos-replaced"
+    review = env.service.review_config_backup_restore(
+        env.lab_data, 7, archive_name, acknowledge_mismatch=True
+    )
+    engine = RecordingEngine(staged=_staged_restore(env.work_dir, env.work_dir / "virtioa.qcow2"))
+    publisher = RecordingPublisher(target=env.work_dir / "virtioa.qcow2")
+
+    result = env.service.restore_config_backup(
+        env.lab_data, 7, archive_name, review["review_digest"],
+        acknowledge_mismatch=True,
+        engine=engine, publisher=publisher,
+    )
+
+    assert result["outcome"] == "restored"
+
+
+def test_restore_refuses_a_running_node_before_anything_is_staged(
+    backup_env, monkeypatch,
+):
+    import psutil
+
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    process = psutil.Process()
+    env.service._registry[env.service._key("lab-cfg", 7)] = {
+        "lab_id": "lab-cfg",
+        "node_id": 7,
+        "kind": "qemu",
+        "name": "vyos-7",
+        "console": "telnet",
+        "console_port": 12345,
+        "pid": process.pid,
+        "pid_create_time": process.create_time(),
+        "work_dir": str(env.work_dir),
+        "qmp_socket": str(env.work_dir / "qmp.sock"),
+        "command": [],
+        "started_at": 1.0,
+    }
+    engine = RecordingEngine()
+    publisher = RecordingPublisher()
+
+    with pytest.raises(ConfigBackupError) as refused:
+        env.service.restore_config_backup(
+            env.lab_data, 7, archive_name, "a" * 64,
+            engine=engine, publisher=publisher,
+        )
+
+    assert refused.value.reason == "node_running"
+    assert refused.value.status == 409
+    assert engine.calls == []
+    assert publisher.calls == []
+
+
+def test_restore_preserves_the_multi_disk_refusal(backup_env, monkeypatch):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    env.lab_data["nodes"]["7"]["extras"] = _managed_extras(0, 1)
+    (env.work_dir / "virtiob.qcow2").write_bytes(b"second")
+    _disk_reader(monkeypatch, DISK_NEW)
+    engine = RecordingEngine()
+    publisher = RecordingPublisher()
+
+    with pytest.raises(ConfigBackupError) as refused:
+        env.service.restore_config_backup(
+            env.lab_data, 7, archive_name, "a" * 64,
+            engine=engine, publisher=publisher,
+        )
+
+    assert refused.value.reason == "multi_disk_unsupported"
+    assert refused.value.status == 422
+    assert engine.calls == []
+    assert publisher.calls == []
+
+
+def test_restore_never_publishes_when_staging_fails(backup_env, monkeypatch):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    _disk_reader(monkeypatch, DISK_NEW)
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    failure = ConfigBackupError(
+        "verification_failed", "The restored file does not match on read-back.", status=500
+    )
+    engine = RecordingEngine(error=failure)
+    publisher = RecordingPublisher(target=env.work_dir / "virtioa.qcow2")
+
+    with pytest.raises(ConfigBackupError) as refused:
+        env.service.restore_config_backup(
+            env.lab_data, 7, archive_name, review["review_digest"],
+            engine=engine, publisher=publisher,
+        )
+
+    assert refused.value.reason == "verification_failed"
+    assert publisher.calls == []
+
+
+def test_restore_propagates_a_publish_failure_and_cleans_the_stage(
+    backup_env, monkeypatch,
+):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    _disk_reader(monkeypatch, DISK_NEW)
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    staged = _staged_restore(env.work_dir, env.work_dir / "virtioa.qcow2")
+    engine = RecordingEngine(staged=staged)
+    publisher = RecordingPublisher(
+        target=env.work_dir / "virtioa.qcow2",
+        error=DiskOpError(500, "Publishing the restored disk failed: injected", reason="restore_publish_failed"),
+    )
+
+    with pytest.raises(DiskOpError) as refused:
+        env.service.restore_config_backup(
+            env.lab_data, 7, archive_name, review["review_digest"],
+            engine=engine, publisher=publisher,
+        )
+
+    assert refused.value.reason == "restore_publish_failed"
+    # The failed publication left the stage to the caller's cleanup.
+    assert not (env.work_dir / STAGE_NAME).exists()
+
+
+def test_restore_reports_cleanup_pending_as_an_explicit_published_outcome(
+    backup_env, monkeypatch,
+):
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    _disk_reader(monkeypatch, DISK_NEW)
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    engine = RecordingEngine(staged=_staged_restore(env.work_dir, env.work_dir / "virtioa.qcow2"))
+    publisher = RecordingPublisher(
+        target=env.work_dir / "virtioa.qcow2",
+        outcome={"outcome": "restored_cleanup_pending", "target": "virtioa.qcow2"},
+    )
+
+    result = env.service.restore_config_backup(
+        env.lab_data, 7, archive_name, review["review_digest"],
+        engine=engine, publisher=publisher,
+    )
+
+    assert result["outcome"] == "restored_cleanup_pending"
+    assert result["target"] == "virtioa.qcow2"
+
+
+def test_restore_revalidates_the_review_under_the_publication_lock(backup_env, monkeypatch):
+    """A disk change between staging and publication aborts before any rename.
+
+    The real Task 7 publisher runs the confirmation callback under the node
+    lifecycle lock after its journal/running/target checks; a changed disk
+    means a changed review digest, and the stage is cleaned up unpublished.
+    """
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    # A stateful factory: the review and the service's own recompute read
+    # the new disk; the confirmation under the publication lock sees a
+    # disk that changed after staging.
+    readings = iter([DISK_NEW, DISK_NEW, DISK_OLD])
+    def factory():
+        return ConfigDiffEngine(
+            guestfish_runner=ProvenanceGuestfish({"/config/config.boot": next(readings)})
+        )
+
+    monkeypatch.setattr("app.services.node_runtime_service.ConfigDiffEngine", factory)
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    staged = _staged_restore(env.work_dir, env.work_dir / "virtioa.qcow2")
+    engine = RecordingEngine(staged=staged)
+    published = []
+    monkeypatch.setattr(
+        "app.services.node_disk_ops.publish_config_restore",
+        lambda work_dir, target, stage: published.append(stage) or {"outcome": "restored", "target": target.name},
+    )
+
+    with pytest.raises(DiskOpError) as refused:
+        env.service.restore_config_backup(
+            env.lab_data, 7, archive_name, review["review_digest"],
+            engine=engine, publisher=NodeDiskOperations(env.service),
+        )
+
+    assert refused.value.reason == "stale_review"
+    assert published == []
+    assert not (env.work_dir / STAGE_NAME).exists()
+    assert (env.work_dir / "virtioa.qcow2").read_bytes() == b"overlay"
+
+
+def test_restore_with_the_real_publisher_never_deadlocks_on_the_lifecycle_lock(
+    backup_env, monkeypatch,
+):
+    """The service releases the lifecycle lock before the Task 7 publisher
+    re-acquires it; holding it would raise a contention error, not complete."""
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    _disk_reader(monkeypatch, DISK_NEW)
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    staged = _staged_restore(env.work_dir, env.work_dir / "virtioa.qcow2")
+    engine = RecordingEngine(staged=staged)
+    renamed = []
+    monkeypatch.setattr(
+        "app.services.node_disk_ops.publish_config_restore",
+        lambda work_dir, target, stage: renamed.append((target, stage))
+        or {"outcome": "restored", "target": target.name},
+    )
+
+    result = env.service.restore_config_backup(
+        env.lab_data, 7, archive_name, review["review_digest"],
+        engine=engine, publisher=NodeDiskOperations(env.service),
+    )
+
+    assert result["outcome"] == "restored"
+    assert renamed == [(env.work_dir / "virtioa.qcow2", staged.stage)]
+
+
+def test_restore_is_local_only_until_task_11(backup_env, monkeypatch):
+    env = backup_env
+    entry = {"lab_id": "lab-cfg", "node_id": 7, "revision": 4}
+    monkeypatch.setattr(NodeRuntimeService, "_routed", lambda self, lab_data, node_id: entry)
+
+    with pytest.raises(NodeRuntimeError, match="another compute host"):
+        env.service.restore_config_backup(
+            env.lab_data, 7, "20260101T000000Z-stopped.tar", "a" * 64,
+            engine=RecordingEngine(), publisher=RecordingPublisher(),
+        )
+
+
+def test_restore_confirms_against_the_same_target_it_staged_for(backup_env, monkeypatch):
+    """A publication target that moved since staging refuses before any rename."""
+    env = backup_env
+    recipe = _prepare_restore_node(env)
+    archive_name = _captured_archive(env, recipe)["name"]
+    _disk_reader(monkeypatch, DISK_NEW)
+    review = env.service.review_config_backup_restore(env.lab_data, 7, archive_name)
+    staged = _staged_restore(env.work_dir, env.work_dir / "virtioa.qcow2")
+    engine = RecordingEngine(staged=staged)
+    publisher = RecordingPublisher(target=env.work_dir / "moved-somewhere-else.qcow2")
+
+    with pytest.raises(DiskOpError) as refused:
+        env.service.restore_config_backup(
+            env.lab_data, 7, archive_name, review["review_digest"],
+            engine=engine, publisher=publisher,
+        )
+
+    assert refused.value.reason == "stale_review"
+    assert not (env.work_dir / STAGE_NAME).exists()
+
+
+# ---------------------------------------------------------------------------
+# The restore route (#767, task 10)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def restore_route_api(backup_env, monkeypatch):
+    """The labs router on a test app, with the backup lab written to disk."""
+    (backup_env.settings.LABS_DIR / "cfg.json").write_text(json.dumps(backup_env.lab_data))
+    app = FastAPI()
+    app.include_router(labs.router)
+    app.add_exception_handler(labs.LabAccessDenied, labs.lab_access_denied_handler)
+    app.dependency_overrides[labs.get_db] = lambda: None
+    app.dependency_overrides[labs.get_current_user] = lambda: SimpleNamespace(
+        username="alice", role="admin", folder=""
+    )
+    monkeypatch.setattr(labs.audit_service, "record", AsyncMock())
+    client = TestClient(app)
+    yield SimpleNamespace(
+        client=client,
+        env=backup_env,
+        url="/api/labs/cfg.json/nodes/7/config-backups",
+    )
+    app.dependency_overrides.clear()
+
+
+RESTORE_RESULT = {
+    "archive": {"name": "20260101T000000Z-stopped.tar", "manifest_sha256": "b" * 64},
+    "review_digest": "c" * 64,
+    "counts": {"create": 0, "replace": 1, "unchanged": 0, "disk_only": 0},
+    "files": [
+        {
+            "path": "/config/config.boot",
+            "action": "replace",
+            "fs": "/dev/sda3",
+            "disk_path": "/config/config.boot",
+            "sha256": "d" * 64,
+            "bytes": 42,
+        }
+    ],
+    "target": "virtioa.qcow2",
+    "outcome": "restored",
+}
+
+
+def _fake_restore(monkeypatch, *, result=None, error=None, calls=None):
+    def fake(self, lab_data, node_id, archive_name, review_digest, acknowledge_mismatch=False, **_):
+        if calls is not None:
+            calls.append(
+                {
+                    "node_id": node_id,
+                    "archive_name": archive_name,
+                    "review_digest": review_digest,
+                    "acknowledge_mismatch": acknowledge_mismatch,
+                }
+            )
+        if error is not None:
+            raise error
+        return result or RESTORE_RESULT
+
+    monkeypatch.setattr(NodeRuntimeService, "restore_config_backup", fake)
+
+
+def test_route_restore_publishes_and_audits_a_redacted_summary(restore_route_api, monkeypatch):
+    calls = []
+    _fake_restore(monkeypatch, calls=calls)
+
+    response = restore_route_api.client.post(
+        f"{restore_route_api.url}/20260101T000000Z-stopped.tar/restore",
+        json={"review_digest": "C" * 64, "acknowledge_mismatch": True},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["code"], body["status"]) == (200, "success")
+    assert body["data"] == RESTORE_RESULT
+    # The uppercase digest is normalized before it reaches the service.
+    assert calls == [
+        {
+            "node_id": 7,
+            "archive_name": "20260101T000000Z-stopped.tar",
+            "review_digest": "c" * 64,
+            "acknowledge_mismatch": True,
+        }
+    ]
+    assert labs.audit_service.record.call_count == 1
+    event = labs.audit_service.record.call_args
+    assert event.args[0] == "node.config_backup_restore"
+    assert event.kwargs["actor"] == "alice"
+    detail = event.kwargs["detail"]
+    assert detail == {
+        "node_type": "qemu",
+        "template": "vyos",
+        "backup": "20260101T000000Z-stopped.tar",
+        "backup_digest": "b" * 64,
+        "review_digest": "c" * 64,
+        "counts": {"create": 0, "replace": 1, "unchanged": 0, "disk_only": 0},
+        "restore_outcome": "restored",
+    }
+
+
+@pytest.mark.parametrize(
+    "error,status,reason",
+    [
+        (ConfigBackupError("review_required", "Review the restore first.", status=422), 422, "review_required"),
+        (ConfigBackupError("stale_review", "The review is stale.", status=409), 409, "stale_review"),
+        (ConfigBackupError("mismatch_ack_required", "Acknowledge the mismatch.", status=409), 409, "mismatch_ack_required"),
+        (ConfigBackupError("node_running", "Stop the node.", status=409), 409, "node_running"),
+        (DiskOpError(500, "Publishing failed.", reason="restore_publish_failed"), 500, "restore_publish_failed"),
+        (NodeRuntimeError("Local only."), 400, None),
+        (PermissionError("Access denied."), 403, None),
+    ],
+)
+def test_route_restore_maps_errors_and_audits_the_failure(
+    restore_route_api, monkeypatch, error, status, reason
+):
+    _fake_restore(monkeypatch, error=error)
+
+    response = restore_route_api.client.post(
+        f"{restore_route_api.url}/20260101T000000Z-stopped.tar/restore",
+        json={"review_digest": "c" * 64},
+    )
+
+    assert response.status_code == status
+    body = response.json()
+    assert body["code"] == status
+    assert body["status"] == "fail"
+    assert ("reason" in body) is (reason is not None)
+    if reason is not None:
+        assert body["reason"] == reason
+    assert labs.audit_service.record.call_count == 1
+    event = labs.audit_service.record.call_args
+    assert event.args[0] == "node.config_backup_restore"
+    detail = event.kwargs["detail"]
+    assert detail["outcome"] == "failed"
+    if reason is not None:
+        assert detail["reason"] == reason
+    # IDs, names, digests and reasons only — never configuration text.
+    assert detail["backup"] == "20260101T000000Z-stopped.tar"
+    assert detail["review_digest"] == "c" * 64
+    serialized = json.dumps(detail)
+    assert DISK_OLD.decode() not in serialized
+    assert DISK_NEW.decode() not in serialized
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"acknowledge_mismatch": True},
+        {"review_digest": "c" * 63},
+        {"review_digest": "c" * 65},
+        {"review_digest": "not-hex"},
+        {"review_digest": None},
+        {"review_digest": "c" * 64, "acknowledge_mismatch": "maybe"},
+        {"review_digest": "c" * 64, "unexpected": True},
+    ],
+)
+def test_route_restore_refuses_a_malformed_body(restore_route_api, body):
+    response = restore_route_api.client.post(
+        f"{restore_route_api.url}/20260101T000000Z-stopped.tar/restore", json=body
+    )
+
+    assert response.status_code == 422
+    assert labs.audit_service.record.call_count == 0
+
+
+def test_route_restore_reports_a_missing_lab(restore_route_api):
+    response = restore_route_api.client.post(
+        "/api/labs/nope.json/nodes/7/config-backups/20260101T000000Z-stopped.tar/restore",
+        json={"review_digest": "c" * 64},
+    )
+
+    assert response.status_code == 404
+    body = response.json()
+    assert body["code"] == 404
+    assert labs.audit_service.record.call_count == 0

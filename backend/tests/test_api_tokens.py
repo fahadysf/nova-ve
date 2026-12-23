@@ -299,6 +299,21 @@ def test_the_config_backup_restore_review_route_needs_the_console_config_scope()
     assert api_tokens.is_session_only(*key) is False
 
 
+def test_the_config_backup_restore_route_is_console_config_but_a_persons_for_now():
+    """#767 task 10: restoring is a console:config write, reserved for a
+    signed-in session until the approval flow (task 12) branches for tokens."""
+    key = (
+        "POST",
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/restore",
+    )
+
+    assert api_tokens.required_scope(*key) == (True, api_tokens.SCOPE_CONSOLE_CONFIG)
+    assert key in api_tokens._INTERACTIVE_PAT_ROUTES
+    principal = api_tokens.PatPrincipal(user=None, id=None, scopes=frozenset(api_tokens.SCOPES))
+    denial = api_tokens.rest_access_denial(principal, *key)
+    assert denial is not None and denial["reason"] == "session_required"
+
+
 # ---------------------------------------------------------------------------
 # Issuance
 # ---------------------------------------------------------------------------

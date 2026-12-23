@@ -1117,6 +1117,7 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_NODE}/config-backup",
             f"{_NODE}/config-backups/diff",
             f"{_NODE}/config-backups/{{backup_name}}/restore-review",
+            f"{_NODE}/config-backups/{{backup_name}}/restore",
             f"{_NODE}/interfaces/{{interface_index}}/capture",
             f"{_NODE}/recording",
             f"{_NODE}/snippets/{{snippet_id}}/preview",
@@ -1344,6 +1345,9 @@ _INTERACTIVE_PAT_ROUTES = {
     ("GET", f"{_NODE}/wipe"),
     ("POST", f"{_NODE}/wipe"),
     ("POST", f"{_NODE}/config-backups/purge"),
+    # Restoring reviewed configuration is a console:config write, but until
+    # the approval flow (#767 task 12) branches it stays a person's decision.
+    ("POST", f"{_NODE}/config-backups/{{backup_name}}/restore"),
     ("POST", "/api/manage/labs/{lab_path:path}/wipe"),
     ("DELETE", "/api/labs/_/{lab_path:path}"),
     ("DELETE", _NODE),

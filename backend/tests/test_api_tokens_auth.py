@@ -552,7 +552,7 @@ class TestRestAllowlist:
     @pytest.mark.parametrize(
         "method, path",
         sorted(
-            (method, path.replace("{lab_path:path}", "top.json").replace("{folder_path:path}", "lanes").replace("{node_id}", "1").replace("{network_id}", "1"))
+            (method, path.replace("{lab_path:path}", "top.json").replace("{folder_path:path}", "lanes").replace("{node_id}", "1").replace("{network_id}", "1").replace("{backup_name}", "20260101T000000Z-stopped.tar"))
             for method, path in api_tokens._INTERACTIVE_PAT_ROUTES
         ),
     )

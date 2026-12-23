@@ -40,6 +40,7 @@ import json
 import os
 import subprocess
 import uuid as uuid_module
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -529,14 +530,24 @@ class NodeDiskOperations:
         return node
 
     def publish_config_restore(
-        self, lab_data: dict[str, Any], node_id: int, staged: Path
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        staged: Path,
+        *,
+        confirm: Callable[[Path], None] | None = None,
     ) -> dict[str, Any]:
         """Publish a verified staged disk as the node's restored boot disk (#767).
 
         Under the node lifecycle lock — with a running node refused first —
-        the node's single effective disk is resolved (the #701 data file of a
-        managed layout, the legacy overlay otherwise; never a base image or a
-        presentation symlink) and the stage is published over it crash-safely.
+        a journal a crash left behind converges, then the node's single
+        effective disk is resolved (the #701 data file of a managed layout,
+        the legacy overlay otherwise; never a base image or a presentation
+        symlink). ``confirm`` (the task 10 restore executor) revalidates its
+        review digest against that resolved target under this same
+        publication lock, after the recovery/running/target checks and
+        before any rename; raising aborts the publication untouched. The
+        stage is published over the resolved target crash-safely.
         ``extras.disks``, disk ids and links are never touched here.
         """
         lab_id = self.runtime._lab_id(lab_data)
@@ -549,6 +560,8 @@ class NodeDiskOperations:
             # operation mid-flight): converge it before resolving anything new.
             self._recover(work_dir)
             target = self._resolve_restore_target(node, work_dir)
+            if confirm is not None:
+                confirm(target)
             return publish_config_restore(work_dir, target, staged)
 
     def _resolve_restore_target(self, node: dict[str, Any], work_dir: Path) -> Path:

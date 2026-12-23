@@ -836,6 +836,114 @@ async def test_publish_config_restore_refuses_a_node_on_another_compute_host(
     assert (work / "virtioa.qcow2").read_bytes() == b"ORIGINAL"
 
 
+# ---- #767 task 10: the publication confirmation callback ----------------------
+#
+# The restore executor (task 10) revalidates its review digest under the same
+# publication lock, after journal convergence, the running check and the
+# target resolution, and before the pure publisher's first rename. The
+# callback receives the resolved target and aborts the publication by raising.
+
+
+async def test_publish_config_restore_confirms_with_the_resolved_target(
+    client, lab_root
+):
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED-DATA")
+    confirmed = []
+
+    outcome = NodeDiskOperations().publish_config_restore(
+        _saved(lab_root), 1, staged, confirm=confirmed.append
+    )
+
+    assert outcome["outcome"] == "restored"
+    assert confirmed == [work / "virtioa.qcow2"]
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED-DATA"
+
+
+async def test_publish_config_restore_confirms_after_journal_convergence(
+    client, lab_root
+):
+    """A crashed restore's journal converges BEFORE the callback runs."""
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"ORIGINAL")
+    # A crash after the stage rename: the target exists, so recovery only
+    # drops the rollback and the leftover stage and removes the journal.
+    _restore_journal(
+        work, "virtioa.qcow2", ".restore-stage-leftover", ".config-restore-rollback-x"
+    )
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED-DATA")
+    seen = []
+
+    def confirm(target):
+        seen.append((target, (work / DISKS_JOURNAL).exists()))
+
+    outcome = NodeDiskOperations().publish_config_restore(
+        _saved(lab_root), 1, staged, confirm=confirm
+    )
+
+    assert outcome["outcome"] == "restored"
+    assert seen == [(work / "virtioa.qcow2", False)]
+    assert (work / "virtioa.qcow2").read_bytes() == b"RESTORED-DATA"
+    assert not (work / ".restore-stage-leftover").exists()
+    assert _rollback_names(work) == []
+
+
+async def test_publish_config_restore_aborts_before_any_rename_when_the_confirmation_refuses(
+    client, lab_root
+):
+    write_lab(lab_root)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED-DATA")
+
+    def refuse(target):
+        raise DiskOpError(409, "The review is stale.", reason="stale_review")
+
+    with pytest.raises(DiskOpError) as err:
+        NodeDiskOperations().publish_config_restore(
+            _saved(lab_root), 1, staged, confirm=refuse
+        )
+
+    assert err.value.code == 409
+    assert err.value.reason == "stale_review"
+    # Nothing was renamed or journaled; the stage is the caller's to clean.
+    assert (work / "virtioa.qcow2").read_bytes() == b"ORIGINAL"
+    assert staged.read_bytes() == b"RESTORED-DATA"
+    assert not (work / DISKS_JOURNAL).exists()
+    assert _rollback_names(work) == []
+
+
+async def test_publish_config_restore_skips_the_confirmation_for_a_running_node(
+    client, lab_root, monkeypatch
+):
+    write_lab(lab_root)
+    _running(monkeypatch)
+    work = _work(lab_root)
+    work.mkdir(parents=True)
+    (work / "virtioa.qcow2").write_bytes(b"ORIGINAL")
+    staged = work / ".restore-stage"
+    staged.write_bytes(b"RESTORED-DATA")
+    confirmed = []
+
+    with pytest.raises(DiskOpError) as err:
+        NodeDiskOperations().publish_config_restore(
+            _saved(lab_root), 1, staged, confirm=confirmed.append
+        )
+
+    assert err.value.reason == "node_running"
+    assert confirmed == []
+    assert (work / "virtioa.qcow2").read_bytes() == b"ORIGINAL"
+
+
 # ---- the common QEMU start path converges a config restore --------------------
 
 
