@@ -165,16 +165,194 @@ VM's NVRAM store (`<platform>_<vm>_rom` on c3725 or `<platform>_<vm>_nvram`
 on c7200, plus optional `_rommon_vars`), verified by SHA-256 before
 materialization.
 
+## Comparing backups and the stopped disk (#767)
+
+`POST /api/labs/{lab}/nodes/{node}/config-backups/diff` compares a verified
+backup archive against a second *source* and reports what changed. The body
+names `left_archive` — the **baseline** — and an optional `right_archive`,
+the **candidate**; when `right_archive` is omitted or null, the candidate is
+the node's own stopped disk. Both archive/archive and archive/disk
+comparisons read the node's declared recipe files only.
+
+- **Archives load strictly.** Both sides pass through the same verified
+  loader as a download: the manifest contract, member set, per-file byte
+  counts and SHA-256 digests must all check out, and a corrupt or tampered
+  archive refuses `invalid_backup` before any comparison runs.
+- **The disk side is read-only and never published.** The node's effective
+  disk (the stopped overlay, else the base image; `no_disk` otherwise) is
+  extracted with a read-only guestfish session into a private temporary
+  directory that is removed on every outcome — a disk comparison produces no
+  archive and writes nothing. A missing required recipe file refuses
+  `file_missing`; a missing optional one is simply absent. A running node is
+  refused `node_running` (409) before anything touches its disk.
+- **Statuses.** Every recipe path in either source appears exactly once, in
+  sorted order: `added` (candidate only), `removed` (baseline only),
+  `changed` (both, different content digest) or `unchanged`. Each side
+  carries its provenance — `fs` (the disk filesystem device), `disk_path`
+  (path inside it, wildcards resolved), true `bytes` and `sha256` — and each
+  source names its identity: an archive's name, manifest digest, template,
+  image, method, consistency and capture stamp, or the disk's source disk,
+  template and image (always `stopped-clean`).
+- **Bounded text diffs.** A `changed` entry whose both payloads decode as
+  strict UTF-8 carries a unified diff headered with each side's disk path.
+  Each side's input is capped at 64 KiB (cut at a UTF-8 sequence boundary,
+  never mid-character) and the diff itself at 200 lines; either bound sets
+  `truncated: true`. Non-UTF-8 payloads report `text: false` with no diff.
+  The side metadata always reports the true size and digest regardless of
+  the bounds, and neither payload bytes nor diff lines ever reach logs or
+  the audit trail.
+- **`diff_digest`.** The result's digest canonicalizes both source identities
+  and, per file, the path, status and side metadata — stable across
+  equivalent runs, and it moves with any content or provenance change.
+
+A node owned by another compute host routes the whole comparison to that
+host before anything local is read. On the canvas, the node's right-click
+**Config backups…** dialog offers the same comparison: pick a baseline
+archive, choose a candidate archive or **stopped disk**, and **Compare**.
+
+## Reviewing and restoring a backup (#767)
+
+### The restore review
+
+`POST /api/labs/{lab}/nodes/{node}/config-backups/{name}/restore-review`
+previews exactly what restoring one archive would change. It is a preview:
+nothing is written to the guest and nothing is restored. The baseline is the
+node's stopped disk, the candidate the archive, and every declared recipe
+path in either appears exactly once with one of four actions:
+
+- **`create`** — the archive holds the file, the disk does not.
+- **`replace`** — both hold it, with different content digests.
+- **`unchanged`** — both hold it, same digest.
+- **`disk_only`** — the disk holds it, the archive does not. Informational
+  only: **a restore never deletes, and no entry ever carries a delete.**
+
+Entries carry per-side provenance, size and digest plus the archive member —
+never payload or diff text. The review also reports:
+
+- **`recipe_mismatch` (422)** — the archive's declared recipe no longer
+  equals the node's current `config_backup` recipe, so restoring is refused
+  whatever else is acknowledged.
+- **Template/image mismatch** — when the archive's template or image differs
+  from the node's, the review lists both identities and stays a
+  non-executable preview (`acknowledgement_required: true`, executable
+  `false`, `review_digest: null`) until the request sets
+  `acknowledge_mismatch: true`. The acknowledgement binds into the review
+  digest only when a real mismatch exists — acknowledging an exact-match
+  review changes nothing.
+- **Warnings and effects** — a crash-consistent archive carries an explicit
+  warning that its files may not reflect a clean shutdown, and every review
+  states that the node must stay stopped while the restore writes, so plan
+  for downtime.
+- **`review_digest`** — present only on an executable review. It binds the
+  lab identity, the baseline disk's identity, the node, the node's current
+  template/image, the archive name and raw manifest digest, the recipe, the
+  acknowledgement, and every action's per-side target/path/hash metadata —
+  any change to the disk, archive, node, lab or acknowledgement digests
+  differently.
+
+A running node is refused `node_running` (409) and a node with more than one
+effective disk `multi_disk_unsupported`; a node owned by another compute
+host routes the whole preview there. On the canvas, **Config backups…** →
+**Restore** on an archive runs this review; a template/image mismatch asks
+for an explicit acknowledgement before the restore can execute, and a
+`stale_review` answer discards the review and loads a fresh one to check
+before retrying.
+
+### Executing a reviewed restore
+
+A signed-in session executes with
+`POST /api/labs/{lab}/nodes/{node}/config-backups/{name}/restore`, naming the
+`review_digest` (64 hex characters) a current review returned. The runtime
+recomputes the review against the node's current disk under the node's
+lifecycle lock: a missing or invalid digest refuses `review_required` (422),
+a digest that no longer matches refuses `stale_review` (409, with the same
+reason re-checked again after staging, just before publication), and an
+unacknowledged identity mismatch refuses `mismatch_ack_required` (409). A
+review with nothing to write answers `unchanged` without touching the disk.
+
+Everything else is staged and verified before the node's real disk changes:
+
+- **Staged QCOW2 only.** The stage is either a byte-for-byte clone of the
+  stopped overlay (mode `0600`, fsynced — the original is never modified) or,
+  when no overlay exists yet, a fresh qcow2 overlay created against the base
+  image, which is only ever opened read-only. The current overlay and the
+  base image are never written in place.
+- **Only reviewed, verified bytes are written.** Solely `create`/`replace`
+  entries write, and only after each entry's archive digest matches the
+  verified backup's record for that path. Payloads are materialized into
+  private `0600` host temporaries and written by a single writable guestfish
+  session that opens only the stage: each file uploads to a unique sibling
+  temporary path in its destination directory, receives its metadata there
+  and is atomically renamed over the destination.
+- **Metadata and resolution.** A replace must match exactly one existing
+  regular file across the disk's filesystems and keeps that file's
+  uid/gid/mode. A create must resolve to exactly one existing parent
+  directory — directories are never created — and the new file lands as
+  `root:root` mode `0600`. Zero or several candidates refuse
+  `path_resolution_failed` (400); at most one wildcard segment is allowed
+  and it must expand uniquely.
+- **Read-back verification.** After the writer closes, an independent
+  read-only runner re-extracts every written path from the stage; each
+  file's size and SHA-256 must equal the verified archive's, else the whole
+  restore refuses `verification_failed` (500).
+- **Crash-safe publication.** Publishing the stage over the node's effective
+  disk is journaled (names only, never payload) through `publish`,
+  `rollback` and `cleanup` phases: the original is renamed aside, the stage
+  takes its place, then the original is deleted. A failure before
+  publication rolls back to the untouched original; a failure during
+  post-publication cleanup answers the explicit successful outcome
+  `restored_cleanup_pending` and keeps the journal — startup recovery
+  finishes the deletion. A journal a crash left behind is converged the next
+  time the disk operations recover; a corrupt or impossible journal is
+  preserved with every byte it names for an operator, never guessed at.
+
+The `node.config_backup_restore` audit event records the archive name and
+digest, the review digest, the action counts and the outcome — never
+configuration text.
+
+### Restores requested by API tokens
+
+A personal access token's POST to the restore route does not execute: the
+server computes the executable review first and stores a **pending
+approval** bound to the exact credential, lab identity and revision, node,
+archive and review digest, answering 201 with the approval. A refusal — a
+running node, an unacknowledged mismatch, a missing archive — answers
+exactly like the direct route and creates nothing. Approvals live in the
+controller process, **expire after ten minutes** and are discarded by a
+restart.
+
+Deciding is the account's signed-in user's alone (a token never attests its
+own approval), from the profile approval panel or
+`POST /api/labs/_/config-restore-approvals/{approval_id}/decision`, with an
+optional note. Approval re-checks the lab identity, revision and node
+identity first; a changed lab consumes the approval as `stale`. The
+requesting token then applies it by opaque id —
+`POST /api/labs/{lab}/nodes/{node}/config-backups/{name}/apply-restore` with
+`{"approval_id": ...}` only — and the runtime re-checks the binding and
+recomputes the review under the locks before writing, so a changed disk,
+archive or started node consumes the approval stale (409 `approval_stale`)
+before anything is written. The apply runs as its own task; a client that
+loses the response reads the recorded outcome back from a repeated apply —
+which replays it without executing twice — or from the approval's GET route.
+
 ## HTTP API
 
-All routes need lab access, and API tokens cover capture, list and download
-under the same scope as IOL snapshots (`console:config`):
+All routes need lab access, and API tokens cover capture, list, download,
+diff, restore review and restore request/apply under the same scope as IOL
+snapshots (`console:config`):
 
 ```text
-POST /api/labs/{lab}/nodes/{node}/config-backup          # capture now
-GET  /api/labs/{lab}/nodes/{node}/config-backups         # list, newest first
-GET  /api/labs/{lab}/nodes/{node}/config-backups/{name}  # download the TAR
-POST /api/labs/{lab}/nodes/{node}/config-backups/purge   # purge backups (interactive session only)
+POST /api/labs/{lab}/nodes/{node}/config-backup                                   # capture now
+GET  /api/labs/{lab}/nodes/{node}/config-backups                                  # list, newest first
+GET  /api/labs/{lab}/nodes/{node}/config-backups/{name}                           # download the TAR
+POST /api/labs/{lab}/nodes/{node}/config-backups/purge                            # purge backups (interactive session only)
+POST /api/labs/{lab}/nodes/{node}/config-backups/diff                             # compare: baseline archive vs candidate archive or stopped disk
+POST /api/labs/{lab}/nodes/{node}/config-backups/{name}/restore-review            # preview a restore (signed-in session or token)
+POST /api/labs/{lab}/nodes/{node}/config-backups/{name}/restore                   # execute (session, review_digest) or request approval (token)
+GET  /api/labs/{lab}/nodes/{node}/config-backups/{name}/restore/approvals/{id}    # read one approval (its token, or the account's session)
+POST /api/labs/{lab}/nodes/{node}/config-backups/{name}/apply-restore             # apply an approved restore (requesting token only)
+GET  /api/labs/_/config-restore-approvals                                         # the account's restore approvals (interactive session only)
+POST /api/labs/_/config-restore-approvals/{approval_id}/decision                  # approve or deny one (interactive session only)
 ```
 
 A capture answers with a summary: archive name, method, consistency,
