@@ -48,3 +48,12 @@ class LabMetaUpdate(BaseModel):
 
 class LabMoveRequest(BaseModel):
     target_folder: str = Field(..., min_length=1)
+
+
+class LabRenameRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255, pattern=r"^[^\x00-\x1f\x7f]+$")
+    filename: Optional[str] = Field(default=None, min_length=1, max_length=255)
+
+
+class OwnerTransferRequest(BaseModel):
+    owner: str = Field(..., min_length=1, max_length=64)

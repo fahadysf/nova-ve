@@ -154,7 +154,8 @@ SCOPE_DESCRIPTIONS: dict[str, str] = {
         "startup and running configurations, recordings and packet capture."
     ),
     SCOPE_ADMIN: (
-        "Read controller capacity and selected administrative data while the account is an administrator."
+        "Read controller capacity and selected administrative data while the account is an administrator; "
+        "with Edit topology, transfer other users' labs and folders."
     ),
 }
 
@@ -964,6 +965,9 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_LAB}/networks/{{network_id}}",
             f"{_LAB}/networks/{{network_id}}/sharing",
             _FOLDER,
+            # Handing over another account's lab or folder also needs ``admin``: the handlers check.
+            "/api/labs/_/{lab_path:path}/owner",
+            "/api/folders/_/{folder_path:path}/owner",
         ),
         SCOPE_LABS_WRITE,
     ),
@@ -989,10 +993,16 @@ REST_PAT_ROUTES: dict[tuple[str, str], str | None] = {
             f"{_LAB}/delete-approvals",
             f"{_LAB}/delete",
             "/api/labs/_/{lab_path:path}/move",
+            "/api/labs/_/{lab_path:path}/rename",
+            "/api/folders/_/{folder_path:path}/delete-approvals",
+            "/api/folders/_/{folder_path:path}/delete",
         ),
         SCOPE_LABS_WRITE,
     ),
-    **_routes("GET", (f"{_LAB}/delete-approvals/{{approval_id}}",), SCOPE_LABS_WRITE),
+    **_routes("GET", (
+        f"{_LAB}/delete-approvals/{{approval_id}}",
+        "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}",
+    ), SCOPE_LABS_WRITE),
     **_routes(
         "PATCH",
         (
@@ -1231,6 +1241,8 @@ REST_SESSION_ONLY_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/labs/_/startup-config-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/console-approvals/{approval_id}/decision"),
         ("POST", "/api/labs/_/wipe-approvals/{approval_id}/decision"),
+        ("GET", "/api/folders/_/delete-approvals"),
+        ("POST", "/api/folders/_/delete-approvals/{approval_id}/decision"),
         # A node's console sign-in is written by a person, never by a token.
         ("PUT", f"{_NODE}/console-login"),
         ("DELETE", f"{_NODE}/console-login"),
@@ -1276,6 +1288,12 @@ REST_PREFIX_BLOCKED_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/api/folders/"),
         ("PUT", _FOLDER),
         ("DELETE", _FOLDER),
+        # An owner change reaches beyond any one folder; the folder route has no ``lab_path`` to check.
+        ("PUT", "/api/labs/_/{lab_path:path}/owner"),
+        ("PUT", "/api/folders/_/{folder_path:path}/owner"),
+        ("POST", "/api/folders/_/{folder_path:path}/delete-approvals"),
+        ("GET", "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}"),
+        ("POST", "/api/folders/_/{folder_path:path}/delete"),
         ("GET", "/api/manage/labs"),
         ("GET", "/api/manage/nodes"),
     }

@@ -16,6 +16,7 @@ from app.routers import (
     cluster,
     docker_images,
     dynamips,
+    folder_approvals,
     folders,
     lab_assistant,
     lab_build,
@@ -127,6 +128,8 @@ app.include_router(cluster.router)
 app.include_router(capture.router)
 app.include_router(docker_images.router)
 app.include_router(dynamips.router)
+# Ahead of the folder routes, whose ``/{folder_path:path}`` would take these.
+app.include_router(folder_approvals.router)
 app.include_router(folders.router)
 # v2 per-resource routers must be included BEFORE labs.router so they take
 # precedence on shared verbs (POST /networks, GET /networks, DELETE /networks).

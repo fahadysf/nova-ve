@@ -90,6 +90,8 @@ From the **Labs** page:
 1. Hover the folder's row → click **Delete**.
 2. Confirm the deletion.
 
+A personal access token deletes a folder only after the account's signed-in user approves the request. See [Delete a folder](../reference/mcp.md#delete-a-folder).
+
 Deleting a folder deletes every lab inside it, nested folders included, each the way **Deleting a lab** describes: the nodes are stopped, the lab's bridges, DHCP/NAT state and Docker volumes are torn down, and every runtime directory is removed before the lab files and database rows go. A lab that cannot be cleaned up — a node is busy, or a compute host still holds nodes of an unreadable lab — refuses the whole deletion and leaves the folder with every lab file exactly as it was.
 
 ## Moving a lab
@@ -99,7 +101,55 @@ From the **Labs** page:
 1. Hover the lab's row → click **Move…**.
 2. Pick the target folder and click **Move**.
 
-The lab keeps its file name and owner when moved. The **Shared** folder is a read-write space visible to every signed-in user. Outside Shared, a lab is accessible to its owner and administrators. Moving a lab never disturbs a running node or its console: runtime state tracks the lab's internal ID, not its file path.
+The lab keeps its file name and owner when moved. Every node must be [stopped](#changes-that-need-stopped-nodes). The **Shared** folder is a read-write space visible to every signed-in user. Outside Shared, a lab is accessible to its owner and administrators.
+
+## Changes that need stopped nodes
+
+These changes need every node of the affected labs to be stopped:
+
+- moving, sharing or unsharing a lab;
+- renaming a lab, or changing its name through the API;
+- renaming a folder;
+- transferring a lab or a folder to another user.
+
+Otherwise the request is refused with `409` (reason `lab_running`) and nothing changes. The message names up to 10 of the nodes and says how many more there are. A node whose state cannot be verified counts as running. Stopped nodes keep their disks, which stay with the lab, including disks on another compute host. Deleting a lab or a folder is not covered by this rule: it stops the nodes itself.
+
+## Renaming a lab
+
+Renaming is available through the API (`POST /api/labs/_/{lab}/rename`) and the MCP `rename_lab` tool. The web UI has no action for it. The lab's owner or an administrator can rename a registered lab.
+
+A rename changes the lab's name and its file name in the same folder. Without `filename`, the file name is the lab name with every character other than letters, digits, `-` and `_` replaced by `-`, then with leading and trailing `-` and `_` removed, plus `.json`; a name that leaves nothing becomes `lab.json`. A file name containing `/`, `\`, `?`, `#` or `%`, ending in `.v1.bak.json`, or consisting of `.json` alone is refused. So is a file name that already exists in the folder.
+
+## Renaming a folder
+
+On the **Labs** page, hover the folder's row and click **Rename**. The API and the MCP `rename_folder` tool do the same. Every lab in the folder moves with it, so all their nodes must be stopped. An account that is not an administrator can rename only a folder whose lab files are all registered to it.
+
+## Sharing a lab
+
+Share a lab by moving it into **Shared** (**Move…**, or the MCP `share_lab` tool). Every signed-in user can then see and change it, and anyone can move it between folders inside Shared. The registered owner does not change, so node starts still count against the owner's quota.
+
+To take a lab out of Shared, move it to another folder or use `unshare_lab`. Only the owner or an administrator can do that. `unshare_lab` without a target returns the lab to the owner's folder.
+
+## Transferring ownership
+
+Transfers are available through the API (`PUT /api/labs/_/{lab}/owner` and `PUT /api/folders/_/{path}/owner`) and the MCP `transfer_lab_owner` and `transfer_folder_owner` tools. The web UI has no action for them. The new owner does not have to accept. The labs root and `Shared` itself cannot be transferred.
+
+| What | Who can transfer it |
+|---|---|
+| Your own lab outside `Shared/` | You. |
+| A folder outside `Shared/` that holds at least one lab, with every lab file in it registered to you | You. |
+| Another user's lab, a folder that is not all yours, an empty folder, or anything under `Shared/` | An administrator. A personal access token also needs the `admin` scope. |
+
+Where the lab or folder ends up:
+
+- Under `Shared/`, or already inside the new owner's folder, it keeps its path.
+- Otherwise it moves into the new owner's folder (the folder configured on the account, or one named after the user), keeping its own file or folder name. The transfer is refused if that name is already taken there, or if the account has no folder of its own to use.
+
+These travel with a lab: node disks, configuration snapshots and backups, console recordings, snippet run history, saved console sign-ins, and the lab assistant's task progress and practice faults. Later node starts count against the new owner's quota. The previous owner loses access unless the lab is under `Shared/` or they are an administrator.
+
+These do not follow a lab or folder to a new path, whether it was transferred, renamed or moved: folder or lab restrictions on personal access tokens, the folder setting on a user account, and the history of lifecycle operations.
+
+In folder listings, a folder's `owner` is taken from its top-level folder name, so it names the new owner only when that account uses the folder named after the user. A lab's `owner` is always the registered one.
 
 ## Files and ownership
 

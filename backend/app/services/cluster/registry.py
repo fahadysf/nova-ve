@@ -124,6 +124,24 @@ class ClusterRegistry:
                 if lab == lab_id and self.target(entry) not in (None, self.local_id)
             }
 
+    def lab_node_ids(self, lab_id: str) -> set[int]:
+        with self.lock:
+            return {node_id for lab, node_id in self.placements if lab == lab_id}
+
+    def relocate_lab(self, lab_id: str, old_path: str, lab_path: str) -> bool:
+        """Point the placements of the lab file at ``old_path`` at ``lab_path``; whether any changed.
+
+        Another file may carry the same id: its placements stay.
+        """
+        changed = False
+        with self.lock:
+            for key, entry in self.placements.items():
+                if key[0] == lab_id and entry.get("lab_path") in (old_path, "", None):
+                    entry["lab_path"] = lab_path
+                    self.dirty.add(key)
+                    changed = True
+        return changed
+
     def remote_active(self, owner: str | None = None) -> list[dict[str, Any]]:
         """Reservations that local runtime records do not account for.
 

@@ -14,11 +14,11 @@ Open **Account → Profile → MCP tab**. Under **Personal access tokens**, choo
 
 | Scope | MCP capabilities |
 | --- | --- |
-| `labs:read` | Identity, accessible labs, topology, annotations, observed node and link state, lifecycle history, layout previews, interfaces, catalog, event cursors and allowlisted API reads. |
-| `labs:write` | Read access plus lab builds and edits, wiring, moving or cloning a lab, instructions and the workflow for approved lab deletion. |
+| `labs:read` | Identity, accessible labs, topology, annotations, observed node and link state, lifecycle history, layout previews, interfaces, catalog, folder and shared lab listings, event cursors and allowlisted API reads. |
+| `labs:write` | Read access plus lab builds and edits, wiring, moving, renaming, sharing or cloning a lab, creating and renaming folders, ownership transfers, instructions and the workflows for approved lab and folder deletion. |
 | `nodes:run` | Read access plus start, stop, durable lifecycle operations, bounded state waits, link controls and the workflow for approved wipes. |
 | `console:config` | Read access plus logs, recordings, snippet runs and captures, [console commands](#run-commands-on-a-console), approved console and startup configuration, and interface packet capture. |
-| `admin` | Controller capacity for an administrator. Lab capabilities require an explicit lab scope. |
+| `admin` | Controller capacity for an administrator. With `labs:write`, also transfer other users' labs and folders, and anything under `Shared/`. Lab capabilities require an explicit lab scope; with one, an administrator's token already reaches every lab its restriction allows. |
 
 Each account can hold up to 20 active tokens. The Profile form offers expiry after 7, 30 (default), 90 or 365 days. A personal token cannot manage other tokens. For scripted bootstrap, a signed-in session or the short-lived login bearer can call `POST /api/account/api-tokens` with `name`, `scopes`, `expires_in_days` and optional `lab_prefix`. The API requires `expires_in_days` from 1 to 365 and has no default. Read the one-time secret from `data.token`. In Profile, **Test connection** checks a newly issued or pasted token's identity and grants through `GET /api/account/api-tokens/connection`. Initialize the client's Streamable HTTP connection to check the complete proxy and protocol path.
 
@@ -76,8 +76,10 @@ To delete an entire lab, call `request_lab_deletion` with its path, then review 
 | `set_lab_layout`, `rename_node`, `add_node`, `connect`, `disconnect` | Edit positions, rename a node, place a template node or change wiring. |
 | `update_node`, `update_interface` | Change a node's settings, planned MAC address or port anchor. Need `labs:write`. The registered `remove_node` tool requires a signed-in session, so token calls are refused. See [Change node settings](#change-node-settings). |
 | `list_node_disks`, `migrate_node_disks`, `move_node_disk`, `swap_node_disks`, `detach_node_disk`, `attach_node_disk`, `add_node_disk`, `grow_node_disk`, `delete_node_disk` | Inspect and manage a stopped QEMU node's disks by identity. Writes need `labs:write`; `delete_node_disk` is destructive. See [Node disks](../user-guides/node-disks.md). |
-| `move_lab`, `clone_lab`, `set_lab_instructions` | Move or copy an authorized lab or update exercise instructions. |
+| `move_lab`, `clone_lab`, `set_lab_instructions` | Move or copy an authorized lab or update exercise instructions. `move_lab` needs every node stopped. |
 | `request_lab_deletion`, `get_lab_deletion_approval`, `delete_lab` | Request, check and apply a human-approved lab deletion. |
+| `list_folders`, `list_shared_labs`, `create_folder`, `rename_folder`, `rename_lab`, `share_lab`, `unshare_lab`, `transfer_lab_owner`, `transfer_folder_owner` | Organize folders, share labs and change owners. See [Folders, sharing and ownership](#folders-sharing-and-ownership). |
+| `request_folder_deletion`, `get_folder_deletion_approval`, `delete_folder` | Request, check and apply a human-approved folder deletion. See [Delete a folder](#delete-a-folder). |
 | `start_nodes`, `stop_nodes`, `wait_for_node` | Operate and observe the selected lab. |
 | `request_node_wipe`, `get_wipe_approval`, `wipe_nodes` | Request, check and apply a human-approved wipe. |
 | `run_console_command`, `run_console_commands`, `read_console`, `get_console_profile` | Run read-only and diagnostic CLI commands on running nodes, read an open console, or see what a node allows. Need `console:config`. See [Run commands on a console](#run-commands-on-a-console). |
@@ -147,7 +149,7 @@ Even for token-readable routes, `api_get` refuses:
 - account, sign-in, user, system settings, IOU license and system log routes (`/api/account`, `/api/auth`, `/api/users`, `/api/system/settings`, `/api/system/iourc`, `/api/system/logs`);
 - downloads and bulk artifacts: recording `cast` files, snippet capture files, IOL snapshots and any `export` or `capture` route;
 - console and session launchers such as `console`, `telnet`, `rdp`, `html5`, `external-console` and `qemu-preview`;
-- the approval queues, for example `/api/labs/_/wipe-approvals`, because an approval is reviewed by a person;
+- the approval queues, for example `/api/labs/_/wipe-approvals` and `/api/folders/_/delete-approvals`, because an approval is reviewed by a person;
 - older `GET` routes that change something, such as starting, stopping or wiping a node, so a read can never act on the lab;
 - responses that are not JSON or never end: icon files, raw recording logs (use `read_recording`) and log requests with `follow`.
 
@@ -224,7 +226,7 @@ Over REST, `POST /api/labs/{lab}/link-runtime` sets one or two link endpoints in
 A wipe deletes the selected nodes' runtime disks. Request a wipe approval for the exact lab and node IDs, then review it in **Account → Profile → MCP tab**, under **Node wipe approvals**. Apply with the returned approval ID only after approval. A change to the lab or an expired or denied request requires a new approval.
 
 For REST, the equivalent bulk endpoints are `POST /api/labs/{lab}/nodes/start` and `POST /api/labs/{lab}/nodes/stop`. The single-node POST endpoints append `/{node_id}/start` or `/{node_id}/stop` after `/nodes`.
-For synchronous lifecycle, move, instructions and wiring, send the expected identity as `X-Nova-Lab-ID`. Durable lifecycle requests carry `expected_lab_id` in the JSON body.
+For synchronous lifecycle, move, rename, lab ownership transfer, instructions and wiring, send the expected identity as `X-Nova-Lab-ID`. Durable lifecycle requests carry `expected_lab_id` in the JSON body.
 
 | Capability | Runtime eligibility |
 | --- | --- |
@@ -232,6 +234,46 @@ For synchronous lifecycle, move, instructions and wiring, send the expected iden
 | Link carrier and impairment | TAP-backed links with supported local QEMU endpoints. Preflight reports required capabilities and the read tool returns observed state. |
 | Headless read or configuration | Matching image filter, running local Telnet node and enabled console snippets. Writes require signed-in approval. |
 | Packet capture | Running TAP-backed QEMU, IOL or Dynamips interface with capture enabled on its execution host. Returns bounded base64 PCAP, packet count and stop reason. |
+
+## Folders, sharing and ownership
+
+`list_labs` and `get_lab` report each lab's registered `owner`, or `null` for a lab file with no registration. The tools that change a lab take `lab` and `expected_lab_id` from `get_lab`.
+
+| Tool | Scope | Input | Use | Who may call it |
+| --- | --- | --- | --- | --- |
+| `list_folders` | `labs:read` | optional `path`, `offset`, `limit` | `folders` (`name`, `path`, `owner`), `labs` (`file`, `path`, `owner`, `nodes_running`) and `next_offset`. Without `path`, the whole visible tree; with it, that folder's direct children. `offset` and `limit` page each list separately. | Any account. One that is not an administrator sees its own folder, `Shared/` and the labs registered to it. |
+| `list_shared_labs` | `labs:read` | `offset`, `limit` | The labs under `Shared/`. | Any account. |
+| `create_folder` | `labs:write` | `name`, optional parent `path` | Create a folder. | Any account. One limited to its own folder can create only there or under `Shared/`. |
+| `rename_folder` | `labs:write` | `path`, `new_path` | Rename or move a folder with every lab in it. | An administrator, or an account to which every lab file in the folder is registered. |
+| `rename_lab` | `labs:write` | `name`, optional `filename` | Change a lab's name and file name in the same folder. | The lab's registered owner or an administrator. |
+| `share_lab` | `labs:write` | optional `subfolder` | Move a lab to `Shared/` or a folder inside it. | The lab's owner or an administrator. A lab already under `Shared/` can be moved inside it by any account. |
+| `unshare_lab` | `labs:write` | optional `target_folder` | Move a lab out of `Shared/`. Without a target, to the registered owner's folder. | The lab's owner or an administrator. |
+| `transfer_lab_owner` | `labs:write` | `owner` (user name) | Give a lab to another account. | The owner, for a lab outside `Shared/`. Otherwise an administrator, with the `admin` scope on a token. |
+| `transfer_folder_owner` | `labs:write` | `path`, `owner` | Give a folder and its labs to another account. | An account whose folder outside `Shared/` holds at least one lab and only its own labs. Otherwise an administrator, with the `admin` scope on a token. |
+| `request_folder_deletion` | `labs:write` | `path` | Ask for approval to delete a folder. | An administrator, or an account to which every lab file in the folder is registered. |
+| `get_folder_deletion_approval` | `labs:write` | `path`, `approval_id` | Read the state of the request. | The token that made the request. |
+| `delete_folder` | `labs:write` | `path`, `approval_id` | Delete the folder once a signed-in user of the account has approved. | The token that made the request. |
+
+The [lab lifecycle guide](../user-guides/lab-lifecycle.md#changes-that-need-stopped-nodes) has the rules for these changes. In short, every affected node must be stopped, and a transfer of another user's lab or of anything under `Shared/` needs an administrator account and, for a token, the `admin` scope as well as `labs:write`. See [Transferring ownership](../user-guides/lab-lifecycle.md#transferring-ownership).
+
+Folder paths are read as follows:
+
+- `path` in `list_folders`, `rename_folder`, `transfer_folder_owner` and the folder deletion tools, and `target_folder` in `unshare_lab`, start at the labs root.
+- `path` in `create_folder` and `new_path` in `rename_folder`: an account limited to its own folder gets a relative path inside that folder, and is refused a leading-slash path outside it. For other accounts, both forms start at the labs root. The exception for every account: `Shared`, and any path starting with `Shared/`, always means the top-level Shared folder, which every user can see and change. A relative `Shared/project` does not name a folder inside the account's own folder.
+- `subfolder` in `share_lab` is always inside `Shared/`; a leading slash is ignored.
+
+A token restricted to one folder or lab cannot list, create or rename folders, delete a folder or transfer ownership; these calls answer `lab_prefix_restricted`. It can use `move_lab`, `rename_lab`, `share_lab` and `unshare_lab` only when the new path is inside the restriction. A token restricted to one lab can therefore change that lab's name only by passing its current file name as `filename`.
+
+### Delete a folder
+
+1. Call `request_folder_deletion` with the folder `path`.
+2. A signed-in user of the account reviews the labs, nodes and effects in **Account → Profile → MCP tab → Folder deletion approvals** and approves or denies the request.
+3. Call `get_folder_deletion_approval` to check the decision.
+4. Call `delete_folder` with the `path` and `approval_id`.
+
+The approval lasts 10 minutes, only the requesting token can apply it, and a backend restart discards it. A lab added, removed or changed in the folder, a new or removed subfolder or a changed owner makes it stale; recordings that grow do not. An account that is not an administrator can delete only a folder whose lab files are all registered to it. A request is refused with `shared_network_in_use` while a lab outside the folder uses a network shared by a lab inside it, and with `folder_too_large` (413) when the review would exceed 200 KiB: delete parts of the folder first, or delete it in the web UI.
+
+The result is `deleted`, or `incomplete` when the folder is still there after the deletion started. Inspect an incomplete folder and request a new approval. Repeating `delete_folder` returns the recorded outcome. A refusal before anything is removed, such as a busy node, leaves the approval usable until it expires.
 
 ## Headless console and configuration
 
@@ -283,6 +325,11 @@ Here `{node}` means `/api/labs/{lab}/nodes/{node_id}` and `{lab}` means the save
 | Preview automatic layout and list notes | `GET /api/labs/{lab}/auto-layout`, `GET /api/labs/{lab}/annotations` |
 | Clone | `POST /api/labs/clone` |
 | Request, inspect and apply deletion | `POST /api/labs/{lab}/delete-approvals`, `GET /api/labs/{lab}/delete-approvals/{id}`, `POST /api/labs/{lab}/delete` |
+| List, create and rename folders | `GET /api/folders/`, `GET /api/folders/{path}`, `POST /api/folders/`, `PUT /api/folders/{path}` |
+| Rename a lab; move, share or unshare it | `POST /api/labs/_/{lab}/rename` with `name` and optional `filename`; `POST /api/labs/_/{lab}/move` with `target_folder` |
+| Transfer ownership | `PUT /api/labs/_/{lab}/owner` or `PUT /api/folders/_/{path}/owner`, with `owner` |
+| Request, inspect and apply folder deletion | `POST /api/folders/_/{path}/delete-approvals`, `GET /api/folders/_/{path}/delete-approvals/{id}`, `POST /api/folders/_/{path}/delete` with `approval_id` |
+| Review folder deletion approvals (signed-in session only) | `GET /api/folders/_/delete-approvals`, `POST /api/folders/_/delete-approvals/{id}/decision` |
 | Durable lifecycle execution and history | `POST` or `GET /api/labs/{lab}/operations`, `GET /api/labs/{lab}/operations/{id}`, `POST /api/labs/{lab}/operations/{id}/cancel` |
 | Link controls | `GET` or `POST /api/labs/{lab}/links/{link_id}/runtime`; both ends of a link: `POST /api/labs/{lab}/link-runtime` |
 | Headless console | `{node}/console/headless` and its `export`, `snippets` and `config` routes |
@@ -290,6 +337,8 @@ Here `{node}` means `/api/labs/{lab}/nodes/{node_id}` and `{lab}` means the save
 | Console sign-in | `GET`, `PUT` or `DELETE {node}/console-login` |
 | Startup configuration | `{node}/startup-config` and its `read`, `reads`, `approvals` and `apply` routes |
 | Interface capture | `POST {node}/interfaces/{interface_index}/capture` |
+
+A token cannot call `DELETE /api/folders/{path}`; it uses the approval routes. The `/api/folders/_/…` routes take precedence over a folder literally named `_` for the matching sub-paths.
 
 See [the console lease and Stop button](../user-guides/lab-assistant.md#if-you-already-have-the-console-open) for browser behavior.
 
@@ -300,6 +349,7 @@ See [the console lease and Stop button](../user-guides/lab-assistant.md#if-you-a
 | 404 on `/mcp` | Check that MCP is enabled and the proxy forwards the exact path. |
 | 401 from the endpoint | Use an unexpired, unrevoked personal access token. |
 | A tool is missing or its call is denied | Check the token's effective scopes and lab restriction. |
+| 409 `lab_running` | Stop the nodes named in the message, then retry. See [Changes that need stopped nodes](../user-guides/lab-lifecycle.md#changes-that-need-stopped-nodes). |
 | 403 from the endpoint or a browser CORS error | Check the allowed role or origin for the reported reason. See [MCP troubleshooting](../lab-assistant/troubleshooting.md#provider-and-setup). |
 | 429 from the endpoint | Honor `Retry-After`. The server limits concurrent calls and repeated invalid credentials. |
 | 405 for `GET /mcp` | Send protocol messages via POST. The lab WebSocket endpoint delivers change cursors. |

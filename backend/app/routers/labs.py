@@ -24,14 +24,17 @@ from urllib.parse import quote
 from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.database import get_db
+from app.models.lab import LabMeta
 from app.config import get_settings
-from app.dependencies import get_current_user, require_permitted_destination
-from app.routers.folders import _scoped_folder_path
-from app.schemas.lab import LabMetaCreate, LabMetaUpdate, LabMoveRequest
+from app.dependencies import get_current_user, may_act_as_admin, require_permitted_destination
+from app.routers.folders import _find_account, _scoped_folder_path
+from app.schemas.lab import LabMetaCreate, LabMetaUpdate, LabMoveRequest, LabRenameRequest, OwnerTransferRequest
 from app.schemas.lab_operations import (
     LAB_IDENTITY_MESSAGE,
     LAB_IDENTITY_REASON,
@@ -66,9 +69,12 @@ from app.services.console_recording import (
 from app.services.docker_image_service import DockerImageError
 from app.services import audit_service, console_logins
 from app.services.html5_service import Html5SessionError, Html5SessionService, terminal_color_scheme
+from app.services.folder_service import account_folder
 from app.services.lab_annotations import read_annotations
+from app.services.lab_authoring import AuthoringError, canonical_lab_file
 from app.services.lab_lock import LabLockTimeout, lab_lock_async
 from app.services.lab_paths import find_runtime_lab_path, lab_identity, publish_runtime_event, read_canonical_lab
+from app.services.lab_relocation import follow_moved_labs, relocation_lab_id, require_labs_stopped
 from app.services.mac_address import is_unicast_mac
 from app.services.node_settings import (
     NODE_FIELDS_EDITABLE_WHILE_RUNNING,
@@ -88,6 +94,7 @@ from app.services.lab_service import (
     _lab_file_path,
     _labs_dir,
     _normalize_relative_lab_path,
+    _safe_lab_filename,
     allocate_network_id,
     allocate_node_id,
     bind_authorized_lab,
@@ -1091,6 +1098,8 @@ async def update_lab(
             "status": "fail",
             "message": str(e),
         }
+    if request.name is not None:
+        await cluster_service.require_state(db)
     async with lab_membership_lock(scoped_path):
         lab = await lab_service.get_lab_by_filename(scoped_path)
         if not lab:
@@ -1106,6 +1115,15 @@ async def update_lab(
                 current = None
             if (refusal := _lab_identity_refusal(current, expected_lab_id)) is not None:
                 return refusal
+        # #782: the name is what consoles and recordings show for running nodes.
+        if request.name is not None and request.name != lab.name:
+            try:
+                data = json.loads(_lab_file_path(lab.filename).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            await require_labs_stopped(
+                [(lab.filename, data if isinstance(data, dict) else None, getattr(lab, "id", None))]
+            )
 
         update_fields = request.model_dump(exclude_unset=True)
         # #300: snapshot the fields about to change for the audit trail.
@@ -2740,6 +2758,7 @@ async def start_node(
                 db, data, node_id, lab_path=scoped_path, quota=None,
                 admission=partial(
                     _start_admission, db, scoped_path, node_id, selection, expected_lab_id,
+                    current_user=current_user,
                 ),
             )
             cancelled = False
@@ -2750,6 +2769,7 @@ async def start_node(
                 data = lab.data
                 _require_lab_id(data, expected_lab_id)
                 _require_selection(data, node_id, selection)
+                await _require_start_access(db, current_user, scoped_path)
                 # Hold both locks through runtime publication, even if the caller
                 # disconnects during launch. Different owners can start in parallel.
                 async with resource_quota_service.admission(
@@ -2816,10 +2836,27 @@ async def _on_owner(lab_id: str, node_id: int, call):
     return await asyncio.to_thread(call)
 
 
+async def _require_start_access(db: AsyncSession, current_user: UserRead, path: str) -> None:
+    """#782: ``LAB_ACCESS`` ran before the lab lock; the lab may have changed hands since.
+
+    Call under the lab lock, which an owner change also holds.
+    """
+    if can_access_lab(current_user, path, None):
+        return
+    # ``populate_existing``: never an owner this session read before the lock.
+    result = await db.execute(
+        select(LabMeta).where(LabMeta.filename == path).execution_options(populate_existing=True)
+    )
+    lab = result.scalar_one_or_none()
+    # A file with no registration has no owner to have changed.
+    if lab is not None and not can_access_lab(current_user, path, lab.owner):
+        raise ClusterError("access_denied", "Access denied.", status=403)
+
+
 @asynccontextmanager
 async def _start_admission(
     db: AsyncSession, scoped_path: str, node_id: int, selection: tuple[str, list] | None = None,
-    expected_lab_id: str | None = None,
+    expected_lab_id: str | None = None, *, current_user: UserRead,
 ):
     """The lab file and owner quota locks, for one placement reservation."""
     async with _locked_lab(scoped_path) as (lab, error):
@@ -2828,6 +2865,7 @@ async def _start_admission(
         # Before the quota, the reservation and the host assignment.
         _require_lab_id(lab.data, expected_lab_id)
         _require_selection(lab.data, node_id, selection)
+        await _require_start_access(db, current_user, scoped_path)
         async with resource_quota_service.admission(
             db, scoped_path, str(lab.data.get("id", "")).strip(),
         ) as quota:
@@ -4922,7 +4960,8 @@ async def get_lab(
     meta["id"] = data.get("id")
     meta["filename"] = relative_path
     meta["path"] = f"/{relative_path}"
-    meta["owner"] = current_user.username
+    # An unregistered file has no owner; naming the caller read as one (#782).
+    meta["owner"] = ""
     meta["defaults"] = data.get("defaults") or {}
     meta["viewport"] = data.get("viewport")
     meta["viewport_authored"] = meta.get("viewport_authored") is True
@@ -5062,6 +5101,121 @@ async def delete_lab_guarded(
     return {"code": 200, "status": "success", "message": "Lab has been deleted (60023)."}
 
 
+async def _relocate_lab_locked(
+    db: AsyncSession,
+    lab: Any,
+    data: Any,
+    scoped_path: str,
+    new_relative: str,
+    *,
+    name: str | None = None,
+    owner: str | None = None,
+) -> tuple[dict | None, bool]:
+    """Move a lab file, what travels with it and its row; the caller holds both locks.
+
+    ``name`` and ``owner`` land with the row's new path. Returns
+    ``(refusal, cancelled)``; after a refusal everything is where it was.
+    """
+    source = _lab_file_path(scoped_path)
+    target = _lab_file_path(new_relative)
+    data = data if isinstance(data, dict) else {}
+    cancelled = False
+    try:
+        source_recordings = lab_recordings_dir(source, recording_lab_id(source, data))
+        # A file without an id is known by its name, which a rename changes.
+        target_recordings = lab_recordings_dir(target, recording_lab_id(target, data))
+        # The assistant's per-lab stores (#564: practice faults and task progress) move with the lab.
+        source_assistant = lab_recordings_sidecar(source) / ASSISTANT_FOLDER
+        target_assistant = lab_recordings_sidecar(target) / ASSISTANT_FOLDER
+    except ValueError as e:
+        return {"code": 400, "status": "fail", "message": str(e)}, cancelled
+    if target.exists() or target_recordings.exists() or (source_assistant.exists() and target_assistant.exists()):
+        return {
+            "code": 409,
+            "status": "fail",
+            "message": "A lab or recordings folder already exists at the destination (60039).",
+        }, cancelled
+    lab_moved = relays_relocated = assistant_moved = False
+    spare = None
+    recorder = get_console_recorder()
+    try:
+        # Lazy-create the target folder, including Shared on first use.
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        lab_moved = True
+        if name is not None and name != (data.get("meta") or {}).get("name"):
+            # A second link to the original: putting it back needs no disk space.
+            link = target.with_name(f".{uuid.uuid4().hex}.tmp")
+            try:
+                os.link(target, link)
+            except OSError:
+                # protected_hardlinks refuses a file we neither own nor can write.
+                try:
+                    shutil.copy2(target, link)
+                except OSError:
+                    link.unlink(missing_ok=True)
+                    raise
+            spare = link
+            renamed = LabService.read_lab_json_static(new_relative)
+            renamed.setdefault("meta", {})["name"] = name
+            LabService.write_lab_json_static(new_relative, renamed)
+        if source_recordings.exists():
+            target_recordings.parent.mkdir(parents=True, exist_ok=True)
+            source_recordings.rename(target_recordings)
+        if source_assistant.exists():
+            target_assistant.parent.mkdir(parents=True, exist_ok=True)
+            source_assistant.rename(target_assistant)
+            assistant_moved = True
+        recorder.relocate_lab(source, target)
+        relays_relocated = True
+        if lab is not None:
+            lab.filename = new_relative
+            lab.path = f"/{new_relative}"
+            if name is not None:
+                lab.name = name
+            if owner is not None:
+                lab.owner = owner
+            _, cancelled = await wait_for_mutation(asyncio.create_task(db.commit()))
+    except (Exception, asyncio.CancelledError) as exc:
+        # A previously idle console can start a recording while the DB
+        # commits. Move any directory it created back with the lab.
+        if lab_moved and target_recordings.exists():
+            source_recordings.parent.mkdir(parents=True, exist_ok=True)
+            target_recordings.rename(source_recordings)
+        if assistant_moved and target_assistant.exists() and not source_assistant.exists():
+            source_assistant.parent.mkdir(parents=True, exist_ok=True)
+            target_assistant.rename(source_assistant)
+        if spare is not None:
+            # In one step: other labs read this file without its lock (#319).
+            try:
+                os.replace(spare, target)
+                # Replacing a file with a link to itself leaves both names.
+                spare.unlink(missing_ok=True)
+            except OSError:
+                _logger.exception("could not restore %s; its original is at %s", target, spare)
+        if lab_moved:
+            shutil.move(str(target), str(source))
+        if relays_relocated:
+            recorder.relocate_lab(target, source)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        if owner is not None and isinstance(exc, IntegrityError):
+            return {
+                "code": 409,
+                "status": "fail",
+                "message": "The new owner's account is gone. Nothing was changed.",
+            }, cancelled
+        _logger.exception("could not move %s to %s", source, target)
+        return {
+            "code": 500,
+            "status": "fail",
+            "message": "Lab move failed (60039).",
+        }, cancelled
+    if spare is not None:
+        spare.unlink(missing_ok=True)
+    return None, cancelled
+
+
 @router.post(
     "/_/{lab_path:path}/move",
     dependencies=[LAB_ACCESS],
@@ -5121,6 +5275,8 @@ async def move_lab(
     except (FileNotFoundError, NotADirectoryError):
         return {"code": 409, "status": "fail", "message": "The destination folder changed (60039)."}
 
+    await cluster_service.require_state(db)
+
     # Re-resolve both paths under their membership locks after any folder move.
     cancelled = False
     async with lab_membership_lock(scoped_path, new_relative):
@@ -5146,62 +5302,19 @@ async def move_lab(
         check_authorized_lab_identity(scoped_path, lab_identity(data) if isinstance(data, dict) else None)
         if (refusal := _lab_identity_refusal(data, expected_lab_id)) is not None:
             return refusal
-        try:
-            lab_id = recording_lab_id(source, data if isinstance(data, dict) else {})
-            source_recordings = lab_recordings_dir(source, lab_id)
-            target_recordings = lab_recordings_dir(target, lab_id)
-            # The assistant's per-lab stores (#564: practice faults and task progress) move with the lab.
-            source_assistant = lab_recordings_sidecar(source) / ASSISTANT_FOLDER
-            target_assistant = lab_recordings_sidecar(target) / ASSISTANT_FOLDER
-        except ValueError as e:
-            return {"code": 400, "status": "fail", "message": str(e)}
-        if target.exists() or target_recordings.exists() or (source_assistant.exists() and target_assistant.exists()):
-            return {
-                "code": 409,
-                "status": "fail",
-                "message": "A lab or recordings folder already exists at the destination (60039).",
-            }
-        lab_moved = relays_relocated = assistant_moved = False
-        recorder = get_console_recorder()
-        try:
-            # Lazy-create the target folder, including Shared on first use.
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            lab_moved = True
-            if source_recordings.exists():
-                target_recordings.parent.mkdir(parents=True, exist_ok=True)
-                source_recordings.rename(target_recordings)
-            if source_assistant.exists():
-                target_assistant.parent.mkdir(parents=True, exist_ok=True)
-                source_assistant.rename(target_assistant)
-                assistant_moved = True
-            recorder.relocate_lab(source, target)
-            relays_relocated = True
-            if lab is not None:
-                lab.filename = new_relative
-                lab.path = f"/{new_relative}"
-                _, cancelled = await wait_for_mutation(asyncio.create_task(db.commit()))
-        except (Exception, asyncio.CancelledError) as exc:
-            # A previously idle console can start a recording while the DB
-            # commits. Move any directory it created back with the lab.
-            if lab_moved and target_recordings.exists():
-                source_recordings.parent.mkdir(parents=True, exist_ok=True)
-                target_recordings.rename(source_recordings)
-            if assistant_moved and target_assistant.exists() and not source_assistant.exists():
-                source_assistant.parent.mkdir(parents=True, exist_ok=True)
-                target_assistant.rename(source_assistant)
-            if lab_moved:
-                shutil.move(str(target), str(source))
-            if relays_relocated:
-                recorder.relocate_lab(target, source)
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            _logger.exception("move_lab: could not move %s to %s", source, target)
-            return {
-                "code": 500,
-                "status": "fail",
-                "message": "Lab move failed (60039).",
-            }
+        row_id = getattr(lab, "id", None)
+        lab_data = data if isinstance(data, dict) else None
+        await require_labs_stopped([(scoped_path, lab_data, row_id)])
+        # Copied now: a failed placement flush expires the row.
+        lab_name = getattr(lab, "name", None)
+        refusal, cancelled = await _relocate_lab_locked(db, lab, data, scoped_path, new_relative)
+        if refusal is not None:
+            return refusal
+        if moved_id := relocation_lab_id(lab_data, row_id):
+            _, cancelled_in_follow = await wait_for_mutation(
+                asyncio.create_task(follow_moved_labs(db, [(moved_id, scoped_path, new_relative)]))
+            )
+            cancelled = cancelled or cancelled_in_follow
 
     await notify_after_mutation(
         audit_service.record(
@@ -5210,7 +5323,7 @@ async def move_lab(
             target_type="lab",
             target_id=f"/{new_relative}",
             # The lab row's name, falling back to the file stem for imports.
-            target_name=getattr(lab, "name", None) or source.stem,
+            target_name=lab_name or source.stem,
             lab_path=f"/{new_relative}",
             detail={"from": f"/{scoped_path}", "to": f"/{new_relative}"},
         ),
@@ -5221,6 +5334,255 @@ async def move_lab(
         "status": "success",
         "message": "Lab has been moved (60039).",
         "data": {"path": f"/{new_relative}"},
+    }
+
+
+@router.post(
+    "/_/{lab_path:path}/rename",
+    dependencies=[LAB_ACCESS],
+    summary="Rename a lab",
+    description="Changes the lab's name and its file name in the same folder. Every node must be stopped.",
+)
+async def rename_lab(
+    lab_path: str,
+    request: LabRenameRequest,
+    http_request: Request,
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    expected_lab_id: ExpectedLabId = None,
+):
+    filename = request.filename if request.filename is not None else _safe_lab_filename(request.name)
+    if not filename.endswith(".json"):
+        filename += ".json"
+    # ``?``, ``#`` and ``%`` break clients that put the path in a URL as it is,
+    # and a bare ``.json`` or a backup name is hidden from folder listings.
+    if (
+        any(char in filename for char in "/\\?#%")
+        or Path(filename).suffix != ".json"
+        or filename.endswith(".v1.bak.json")
+    ):
+        return {"code": 400, "status": "fail", "message": f"{filename} cannot be used as a lab file name."}
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+    except PermissionError as e:
+        return {"code": 403, "status": "fail", "message": str(e)}
+    try:
+        new_relative = canonical_lab_file((Path(scoped_path).parent / filename).as_posix())
+    except AuthoringError as e:
+        return {"code": e.status, "status": "fail", "message": e.message}
+    require_permitted_destination(http_request, new_relative)
+
+    await cluster_service.require_state(db)
+    lab_service = LabService(db)
+    cancelled = False
+    async with lab_membership_lock(scoped_path, new_relative):
+        lab = await lab_service.get_lab_by_filename(scoped_path)
+        if lab is None:
+            return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+        if lab.owner != current_user.username and current_user.role != "admin":
+            return {"code": 403, "status": "fail", "message": "Access denied."}
+        if not _lab_file_path(scoped_path).is_file():
+            return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+        # Read before anything moves: the new name is written into the file.
+        try:
+            data = LabService.read_lab_json_static(scoped_path)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            data = None
+        check_authorized_lab_identity(scoped_path, lab_identity(data) if data is not None else None)
+        if (refusal := _lab_identity_refusal(data, expected_lab_id)) is not None:
+            return refusal
+        if data is None or not isinstance(data.get("meta", {}), dict):
+            return {"code": 422, "status": "fail", "message": "The lab file could not be read."}
+        row_id = getattr(lab, "id", None)
+        await require_labs_stopped([(scoped_path, data, row_id)])
+        # Copied now: a failed placement flush expires the row.
+        name_from = lab.name
+        changed = (
+            new_relative != scoped_path
+            or request.name != name_from
+            or request.name != data.get("meta", {}).get("name")
+        )
+        if new_relative != scoped_path:
+            if await lab_service.get_lab_by_filename(new_relative) is not None:
+                return {"code": 409, "status": "fail", "message": f"Lab already exists at /{new_relative}."}
+            refusal, cancelled = await _relocate_lab_locked(
+                db, lab, data, scoped_path, new_relative, name=request.name,
+            )
+            if refusal is not None:
+                return refusal
+            if moved_id := relocation_lab_id(data, row_id):
+                _, cancelled_in_follow = await wait_for_mutation(
+                    asyncio.create_task(follow_moved_labs(db, [(moved_id, scoped_path, new_relative)]))
+                )
+                cancelled = cancelled or cancelled_in_follow
+        elif changed:
+            _, cancelled = await wait_for_mutation(
+                asyncio.create_task(lab_service.update_lab(lab, locked=True, name=request.name))
+            )
+
+    if changed:
+        await notify_after_mutation(
+            audit_service.record(
+                "lab.rename",
+                actor=current_user.username,
+                target_type="lab",
+                target_id=f"/{new_relative}",
+                target_name=request.name,
+                lab_path=f"/{new_relative}",
+                lab_name=request.name,
+                detail={
+                    "from": f"/{scoped_path}", "to": f"/{new_relative}",
+                    "name_from": name_from, "name_to": request.name,
+                },
+            ),
+            cancelled,
+        )
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Lab has been renamed.",
+        "data": {"path": f"/{new_relative}", "name": request.name},
+    }
+
+
+def _handed_over_path(path: str, owner: str, configured: str) -> str:
+    """Where a lab goes when ``owner`` receives it; Shared labs stay put."""
+    if path.startswith("Shared/"):
+        return path
+    home = account_folder(owner, configured)
+    return path if path.startswith(f"{home}/") else canonical_lab_file(f"{home}/{Path(path).name}")
+
+
+@router.put(
+    "/_/{lab_path:path}/owner",
+    dependencies=[LAB_ACCESS],
+    summary="Transfer a lab to another user",
+    description="The lab moves into the new owner's folder, except under Shared/. Every node must be stopped.",
+)
+async def transfer_lab_owner(
+    lab_path: str,
+    request: OwnerTransferRequest,
+    http_request: Request,
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    expected_lab_id: ExpectedLabId = None,
+):
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+    except PermissionError as e:
+        return {"code": 403, "status": "fail", "message": str(e)}
+    is_admin = may_act_as_admin(http_request, current_user)
+
+    def denial(lab: Any) -> dict | None:
+        if lab is None:
+            return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+        if is_admin:
+            return None
+        if lab.owner != current_user.username:
+            message = "Transferring another user's lab needs an admin account and, for a token, the admin scope."
+        elif scoped_path.startswith("Shared/"):
+            # The path stays, so the sender could still start a lab charged to the new owner.
+            message = "An admin must transfer a lab under Shared/."
+        else:
+            return None
+        return {"code": 403, "status": "fail", "message": message}
+
+    await cluster_service.require_state(db)
+    lab_service = LabService(db)
+    lab = await lab_service.get_lab_by_filename(scoped_path)
+    if (refusal := denial(lab)) is not None:
+        return refusal
+    account = await _find_account(db, request.owner)
+    if account is None:
+        return {"code": 404, "status": "fail", "message": "User not found."}
+    owner, configured = account
+    try:
+        new_relative = _handed_over_path(scoped_path, owner, configured)
+    except (ValueError, AuthoringError) as e:
+        if lab.owner != owner:
+            return {"code": 409, "status": "fail", "message": f"{owner}'s folder cannot take this lab: {e}"}
+        new_relative = scoped_path
+
+    cancelled = False
+    async with lab_membership_lock(scoped_path, new_relative):
+        lab = await lab_service.get_lab_by_filename(scoped_path)
+        if lab is not None:
+            # The row read above is cached in the session.
+            await db.refresh(lab)
+        if (refusal := denial(lab)) is not None:
+            return refusal
+        source = _lab_file_path(scoped_path)
+        try:
+            with source.open(encoding="utf-8") as lab_json:
+                data = json.load(lab_json)
+        except (OSError, ValueError):
+            data = None
+        data = data if isinstance(data, dict) else None
+        check_authorized_lab_identity(scoped_path, lab_identity(data) if data is not None else None)
+        if (refusal := _lab_identity_refusal(data, expected_lab_id)) is not None:
+            return refusal
+        # Copied now: a failed placement flush expires the row.
+        previous, lab_name, row_id = lab.owner, lab.name, getattr(lab, "id", None)
+        if previous == owner:
+            return {
+                "code": 200,
+                "status": "success",
+                "message": "Lab owner unchanged.",
+                "data": {"path": f"/{scoped_path}", "owner": owner, "previous_owner": previous},
+            }
+        if not source.is_file():
+            return {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."}
+        await require_labs_stopped([(scoped_path, data, row_id)])
+        if new_relative == scoped_path:
+            lab.owner = owner
+            try:
+                _, cancelled = await wait_for_mutation(asyncio.create_task(db.commit()))
+            except IntegrityError:
+                return {
+                    "code": 409,
+                    "status": "fail",
+                    "message": "The new owner's account is gone. Nothing was changed.",
+                }
+        else:
+            if await lab_service.get_lab_by_filename(new_relative) is not None:
+                # The path would tell a user another account's folder.
+                message = (
+                    f"Lab already exists at /{new_relative}." if is_admin
+                    else "The new owner's folder already has a lab with this file name."
+                )
+                return {"code": 409, "status": "fail", "message": message}
+            refusal, cancelled = await _relocate_lab_locked(
+                db, lab, data, scoped_path, new_relative, owner=owner,
+            )
+            if refusal is not None:
+                return refusal
+            if moved_id := relocation_lab_id(data, row_id):
+                _, cancelled_in_follow = await wait_for_mutation(
+                    asyncio.create_task(follow_moved_labs(db, [(moved_id, scoped_path, new_relative)]))
+                )
+                cancelled = cancelled or cancelled_in_follow
+
+    await notify_after_mutation(
+        audit_service.record(
+            "lab.owner",
+            actor=current_user.username,
+            target_type="lab",
+            target_id=f"/{new_relative}",
+            target_name=lab_name,
+            lab_path=f"/{new_relative}",
+            lab_name=lab_name,
+            detail={
+                "from": previous, "to": owner,
+                "path_from": f"/{scoped_path}", "path_to": f"/{new_relative}",
+            },
+        ),
+        cancelled,
+    )
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Lab owner changed.",
+        "data": {"path": f"/{new_relative}", "owner": owner, "previous_owner": previous},
     }
 
 

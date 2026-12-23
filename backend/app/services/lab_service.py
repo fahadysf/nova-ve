@@ -851,15 +851,16 @@ def _remove_assistant_stores(filename: str) -> None:
         logger.exception("delete_lab: could not remove the assistant's stores of %s", filename)
 
 
-def read_folder_labs(folder_prefix: str) -> list[tuple[str, dict | None]]:
-    """Read every lab file under a folder that is about to be deleted (#556).
+def read_folder_labs(folder_prefix: str, *, unique_ids: bool = True) -> list[tuple[str, dict | None]]:
+    """Read every lab file under a folder that is about to be deleted (#556) or moved.
 
     Returns ``(filename, data)`` pairs. ``data`` is ``None`` for a file that
     is not a readable v2 lab — unreadable, not a JSON object, or a legacy
     schema — and its cleanup is skipped the way deleting that lab alone
     would be: ``delete_lab_file`` unlinks such files without runtime
     cleanup. The caller reads before anything moves: cleanup needs each
-    lab's nodes and networks, and the files leave with the folder.
+    lab's nodes and networks, and the files leave with the folder. Recording
+    sidecars are not labs. ``unique_ids`` refuses two labs sharing an id.
     """
     labs_dir = _labs_dir()
     if not folder_prefix.strip().replace("\\", "/").strip("/"):
@@ -870,7 +871,7 @@ def read_folder_labs(folder_prefix: str) -> list[tuple[str, dict | None]]:
     pairs: list[tuple[str, dict | None]] = []
     seen_ids: dict[str, str] = {}
     for path in sorted(iter_lab_json_files(folder)):
-        if path.name.endswith(".v1.bak.json"):
+        if path.name.endswith(".v1.bak.json") or RECORDINGS_FOLDER in path.relative_to(folder).parts:
             continue
         filename = path.relative_to(labs_dir).as_posix()
         try:
@@ -882,7 +883,7 @@ def read_folder_labs(folder_prefix: str) -> list[tuple[str, dict | None]]:
             pairs.append((filename, None))
             continue
         lab_id = str(data.get("id") or "").strip()
-        if lab_id:
+        if lab_id and unique_ids:
             other = seen_ids.get(lab_id)
             if other:
                 raise ValueError(

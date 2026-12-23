@@ -34,6 +34,7 @@
       <LabApprovalPanel />
       <LabApprovalPanel operation="console" />
       <LabApprovalPanel operation="delete" />
+      <LabApprovalPanel operation="folder" />
       <LabApprovalPanel operation="startup" />
     </div>
   {/key}

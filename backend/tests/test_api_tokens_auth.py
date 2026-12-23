@@ -526,6 +526,9 @@ class TestRestAllowlist:
             # The approval screen: a credential never decides its own wipe.
             ("GET", "/api/labs/_/wipe-approvals"),
             ("POST", "/api/labs/_/wipe-approvals/some-id/decision"),
+            # #782: nor its own folder deletion.
+            ("GET", "/api/folders/_/delete-approvals"),
+            ("POST", "/api/folders/_/delete-approvals/some-id/decision"),
             # The lab assistant sends lab text to a model endpoint.
             ("GET", "/api/lab-assistant/status"),
             ("POST", "/api/lab-assistant/turns"),
@@ -761,6 +764,11 @@ class TestLabPrefix:
             ("POST", "/api/folders/"),
             ("DELETE", "/api/folders/{folder_path:path}"),
             ("PUT", "/api/folders/{folder_path:path}"),
+            ("PUT", "/api/folders/_/{folder_path:path}/owner"),
+            ("PUT", "/api/labs/_/{lab_path:path}/owner"),
+            ("POST", "/api/folders/_/{folder_path:path}/delete-approvals"),
+            ("GET", "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}"),
+            ("POST", "/api/folders/_/{folder_path:path}/delete"),
         ],
     )
     async def test_a_restricted_token_cannot_list_or_change_collections(self, http, engine, method, template):
@@ -768,9 +776,9 @@ class TestLabPrefix:
         raw = await mint(engine, scopes=["labs:read", "labs:write"], name="collections")
         restrict(engine, raw, "lanes/alpha")
 
-        response = await http.request(
-            method, template.replace("{folder_path:path}", "lanes/alpha/deep"), json={"path": "lanes/alpha"}, headers=bearer(raw)
-        )
+        url = template.replace("{folder_path:path}", "lanes/alpha/deep").replace("{lab_path:path}", "lanes/alpha/lab.json")
+        url = url.replace("{approval_id}", "some-id")
+        response = await http.request(method, url, json={"path": "lanes/alpha", "owner": "alice"}, headers=bearer(raw))
 
         # Whole-folder operations that are a person's say so; the rest are
         # refused because a restriction cannot narrow a collection.
@@ -884,7 +892,10 @@ class TestRouteList:
         reads = {key for key in api_tokens.REST_PAT_ROUTES if key[0] == "GET"}
         write_reviews = {key for key in reads if api_tokens.REST_PAT_ROUTES[key] == api_tokens.SCOPE_LABS_WRITE}
 
-        assert write_reviews == {("GET", "/api/labs/{lab_path:path}/delete-approvals/{approval_id}")}
+        assert write_reviews == {
+            ("GET", "/api/labs/{lab_path:path}/delete-approvals/{approval_id}"),
+            ("GET", "/api/folders/_/{folder_path:path}/delete-approvals/{approval_id}"),
+        }
 
     def test_token_management_is_session_only_including_for_administrators(self):
         management = {key for key in api_tokens.REST_SESSION_ONLY_ROUTES if key[1].startswith("/api/account/api-tokens")}
