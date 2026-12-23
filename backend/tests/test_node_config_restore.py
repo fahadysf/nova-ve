@@ -12,6 +12,10 @@ explicit) metadata, atomic renames — and the typed refusals that must fire
 before any writable session ever runs.
 """
 
+import hashlib
+import json
+import stat
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,12 +23,19 @@ import pytest
 
 from app.services import node_config_backup as backup_module
 from app.services import node_config_restore as restore_module
-from app.services.node_config_backup import ConfigBackupError
+from app.services.node_config_backup import (
+    ConfigBackupError,
+    GuestfishProcessRunner,
+    VerifiedBackup,
+    VerifiedBackupFile,
+)
 from app.services.node_config_restore import (
+    ConfigRestoreEngine,
     GuestfishRestoreProcessRunner,
     GuestfishRestoreRunner,
     ResolvedRestoreFile,
     RestoreWrite,
+    StagedRestore,
 )
 
 STAGE_NAME = "stage.qcow2"
@@ -727,3 +738,606 @@ def test_default_writer_write_failure_is_typed_redacted_and_cleans_up(
     # The target still holds its original bytes and metadata.
     assert "/dev/sda1/config/config.boot" not in appliance.uploaded
     assert appliance.stats["/dev/sda1/config/config.boot"] == [0o100640, 1000, 1000]
+
+
+# ---------------------------------------------------------------------------
+# Task 9: the staging engine — clone or create, write, verify, hand over
+# ---------------------------------------------------------------------------
+#
+# Everything here is hermetic: the writer, reader and overlay copier are
+# fakes, the disks are scratch bytes. The engine under test must stage into a
+# private work-directory temp, write only there, verify a fresh read-back
+# against the verified archive, and leave the original target and base
+# byte-identical on every outcome.
+
+OVERLAY_BYTES = b"QCOW2 overlay bytes\n"
+BASE_BYTES = b"QCOW2 base image bytes\n"
+BOOT_PAYLOAD = b"hostname restored\n"
+NEW_PAYLOAD = b"new file body\n"
+JSON_PAYLOAD = b'{"key": true}\n'
+DISK_ONLY_PAYLOAD = b"only on the disk\n"
+
+REPLACE_PATH = "/config/config.boot"
+CREATE_PATH = "/config/new.cfg"
+UNCHANGED_PATH = "/config/config.json"
+DISK_ONLY_PATH = "/config/disk-only.cfg"
+
+
+def _verified_backup() -> VerifiedBackup:
+    """A fully valid verified backup: manifest entries match the payloads."""
+    payloads = {
+        REPLACE_PATH: BOOT_PAYLOAD,
+        CREATE_PATH: NEW_PAYLOAD,
+        UNCHANGED_PATH: JSON_PAYLOAD,
+    }
+    entries = []
+    files = {}
+    for index, (path, payload) in enumerate(sorted(payloads.items())):
+        member = f"files/{index}/{path.rsplit('/', 1)[1]}"
+        entries.append(
+            {
+                "path": path,
+                "member": member,
+                "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "fs": "/dev/sda3",
+                "disk_path": path,
+            }
+        )
+        files[path] = VerifiedBackupFile(
+            path=path,
+            member=member,
+            fs="/dev/sda3",
+            disk_path=path,
+            payload=payload,
+        )
+    manifest = {
+        "version": 1,
+        "lab": "lab1",
+        "node_id": 1,
+        "node_name": "node1",
+        "template": "vyos",
+        "image": "vyos-rolling",
+        "method": "guestfish-ro",
+        "consistency": "stopped-clean",
+        "source_disk": "virtioa.qcow2",
+        "captured_at": "2026-01-01T00:00:00Z",
+        "recipe": {
+            "notes": "test recipe",
+            "files": [{"path": path} for path in sorted(payloads)],
+        },
+        "files": entries,
+        "notes": [],
+    }
+    raw = json.dumps(manifest, sort_keys=True).encode("utf-8")
+    return VerifiedBackup(
+        name="20260101T000000Z-stopped.tar",
+        manifest=manifest,
+        manifest_sha256=hashlib.sha256(raw).hexdigest(),
+        files=files,
+    )
+
+
+def _entry(path: str, action: str, backup: VerifiedBackup) -> dict:
+    """One review entry in the shape build_restore_review emits."""
+    entry = {
+        "path": path,
+        "action": action,
+        "deletes": False,
+        "current": {
+            "fs": "/dev/sda3",
+            "disk_path": path,
+            "bytes": len(DISK_ONLY_PAYLOAD),
+            "sha256": hashlib.sha256(DISK_ONLY_PAYLOAD).hexdigest(),
+        },
+        "archive": None,
+    }
+    verified = backup.files.get(path)
+    if verified is not None:
+        entry["archive"] = {
+            "fs": verified.fs,
+            "disk_path": verified.disk_path,
+            "bytes": verified.size,
+            "sha256": verified.sha256,
+            "member": verified.member,
+        }
+    return entry
+
+
+def _full_review(backup: VerifiedBackup) -> dict:
+    """A review exercising all four actions."""
+    return {
+        "files": [
+            _entry(REPLACE_PATH, "replace", backup),
+            _entry(CREATE_PATH, "create", backup),
+            _entry(UNCHANGED_PATH, "unchanged", backup),
+            _entry(DISK_ONLY_PATH, "disk_only", backup),
+        ]
+    }
+
+
+class FakeEngineWriter:
+    """Records the writer contract; optionally fails or rewrites resolution."""
+
+    def __init__(self, *, events=None, resolved=None, fail=None):
+        self.events = events
+        self.resolved = dict(resolved or {})
+        self.fail = fail
+        self.calls = []  # (disk, image_format)
+        self.files = []  # list[list[RestoreWrite]] per call
+        self.payload_paths = []  # host payload temps seen at call time
+        self.payload_modes = {}  # payload temp -> mode at call time
+
+    def write(self, disk, image_format, files):
+        disk = Path(disk)
+        self.calls.append((disk, image_format))
+        entries = list(files)
+        self.files.append(entries)
+        for entry in entries:
+            self.payload_paths.append(entry.payload)
+            self.payload_modes[entry.payload] = stat.S_IMODE(
+                entry.payload.stat().st_mode
+            )
+        if self.events is not None:
+            self.events.append(("write", disk))
+        if self.fail is not None:
+            raise self.fail
+        out = []
+        for entry in entries:
+            resolved = self.resolved.get(entry.path)
+            if resolved is None:
+                resolved = ResolvedRestoreFile(
+                    path=entry.path, fs="/dev/sda3", disk_path=entry.path
+                )
+            out.append(resolved)
+        return tuple(out)
+
+
+class FakeEngineReader:
+    """Returns scripted payloads from a private staging dir; records calls."""
+
+    def __init__(self, *, events=None, payloads=None, omit=(), fail=None):
+        self.events = events
+        self.payloads = dict(payloads or {})
+        self.omit = set(omit)
+        self.fail = fail
+        self.calls = []  # (disk, image_format, [paths], staging_dir)
+
+    def extract(self, disk, image_format, files, staging_dir):
+        disk = Path(disk)
+        staging_dir = Path(staging_dir)
+        self.calls.append((disk, image_format, [spec.path for spec in files], staging_dir))
+        if self.events is not None:
+            self.events.append(("read", disk))
+        if self.fail is not None:
+            raise self.fail
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        extracted = {}
+        sources = {}
+        for index, spec in enumerate(files):
+            if spec.path in self.omit:
+                continue
+            host = staging_dir / f"{index}.bin"
+            host.write_bytes(self.payloads.get(spec.path, b""))
+            extracted[spec.path] = host
+            sources[spec.path] = ("/dev/sda3", spec.path)
+        return extracted, sources
+
+
+def _engine(tmp_path, *, writer=None, reader=None, copier=None, events=None):
+    backup = _verified_backup()
+    if writer is None:
+        writer = FakeEngineWriter(events=events)
+    if reader is None:
+        reader = FakeEngineReader(
+            events=events,
+            payloads={
+                REPLACE_PATH: BOOT_PAYLOAD,
+                CREATE_PATH: NEW_PAYLOAD,
+            },
+        )
+    if copier is None:
+        def copier(stage, base):
+            stage.write_bytes(b"fresh overlay of " + Path(base).read_bytes()[:12])
+    work = tmp_path / "work"
+    work.mkdir()
+    base = tmp_path / "base.qcow2"
+    base.write_bytes(BASE_BYTES)
+    engine = ConfigRestoreEngine(writer=writer, reader=reader, overlay_copier=copier)
+    return engine, writer, reader, copier, backup, work, base
+
+
+def _existing_target(work: Path) -> Path:
+    target = work / "virtioa.qcow2"
+    target.write_bytes(OVERLAY_BYTES)
+    return target
+
+
+def _restore_scratch(work: Path) -> list[str]:
+    return sorted(
+        path.name for path in work.iterdir() if path.name.startswith(".config-restore-")
+    )
+
+
+def test_staged_restore_is_frozen_and_cleanup_touches_only_the_stage(tmp_path):
+    stage = tmp_path / ".config-restore-stage-xyz"
+    stage.write_bytes(b"staged")
+    target = tmp_path / "virtioa.qcow2"
+    target.write_bytes(OVERLAY_BYTES)
+    base = tmp_path / "base.qcow2"
+    base.write_bytes(BASE_BYTES)
+    staged = StagedRestore(
+        work_dir=tmp_path,
+        target=target,
+        stage=stage,
+        files=(ResolvedRestoreFile(path="/a", fs="/dev/sda3", disk_path="/a"),),
+    )
+    assert staged.work_dir == tmp_path
+    assert staged.target == target
+    assert staged.stage == stage
+    assert staged.files[0].fs == "/dev/sda3"
+    with pytest.raises(FrozenInstanceError):
+        staged.stage = target  # type: ignore[misc]
+
+    staged.cleanup()
+
+    assert not stage.exists()
+    assert target.read_bytes() == OVERLAY_BYTES
+    assert base.read_bytes() == BASE_BYTES
+    # Cleanup is best-effort and repeatable.
+    staged.cleanup()
+
+
+def test_engine_defaults_to_the_real_runners_and_a_safe_overlay_copier():
+    engine = ConfigRestoreEngine()
+    assert isinstance(engine._writer, GuestfishRestoreProcessRunner)
+    assert isinstance(engine._reader, GuestfishProcessRunner)
+    assert engine._overlay_copier is restore_module._default_overlay_copier
+
+
+def test_stage_clones_an_existing_target_writes_and_verifies_readback(tmp_path):
+    events = []
+    engine, writer, reader, _copier, backup, work, base = _engine(tmp_path, events=events)
+    target = _existing_target(work)
+
+    staged = engine.stage(work, target, base, backup, _full_review(backup))
+
+    # The stage is a private clone in the same directory: same bytes, 0600,
+    # and the original target is untouched.
+    assert staged.work_dir == work.resolve()
+    assert staged.target == target
+    assert staged.stage.parent == work.resolve()
+    assert staged.stage.name.startswith(".config-restore-stage-")
+    assert staged.stage.read_bytes() == OVERLAY_BYTES
+    assert stat.S_IMODE(staged.stage.stat().st_mode) == 0o600
+    assert target.read_bytes() == OVERLAY_BYTES
+    assert base.read_bytes() == BASE_BYTES
+    # The writer ran on the stage only, after which the reader verified the
+    # same stage — never the target or the base.
+    assert [call[0] for call in writer.calls] == [staged.stage]
+    assert [call[0] for call in reader.calls] == [staged.stage]
+    for call in writer.calls + reader.calls:
+        assert call[0].name.startswith(".config-restore-stage-")
+        assert call[0].parent == work.resolve()
+    assert all(call[1] == "qcow2" for call in writer.calls + reader.calls)
+    assert events == [("write", staged.stage), ("read", staged.stage)]
+    # Only create/replace reached the writer, with the right replace/create
+    # flags; unchanged and disk_only were never sent.
+    assert len(writer.files) == 1
+    sent = {entry.path: entry.exists for entry in writer.files[0]}
+    assert sent == {REPLACE_PATH: True, CREATE_PATH: False}
+    # The reader re-extracted exactly the actionable paths into a private
+    # staging directory inside the work directory.
+    assert reader.calls[0][2] == [REPLACE_PATH, CREATE_PATH]
+    assert reader.calls[0][3].parent == work.resolve()
+    assert reader.calls[0][3].name.startswith(".config-restore-extract-")
+    assert not reader.calls[0][3].exists()
+    # Payload host temps were private, 0600 at write time and gone afterwards.
+    assert len(writer.payload_paths) == 2
+    for payload in writer.payload_paths:
+        assert payload.parent == work.resolve()
+        assert payload.name.startswith(".config-restore-payload-")
+        assert writer.payload_modes[payload] == 0o600
+        assert not payload.exists()
+    # The returned record carries the resolved provenance of each write.
+    assert staged.files == (
+        ResolvedRestoreFile(path=REPLACE_PATH, fs="/dev/sda3", disk_path=REPLACE_PATH),
+        ResolvedRestoreFile(path=CREATE_PATH, fs="/dev/sda3", disk_path=CREATE_PATH),
+    )
+    # Exactly one caller-owned stage remains; cleanup drops it, nothing else.
+    assert _restore_scratch(work) == [staged.stage.name]
+    assert sorted(path.name for path in work.iterdir()) == [
+        staged.stage.name,
+        "virtioa.qcow2",
+    ]
+    staged.cleanup()
+    assert sorted(path.name for path in work.iterdir()) == ["virtioa.qcow2"]
+    assert target.read_bytes() == OVERLAY_BYTES
+
+
+def test_stage_creates_a_new_overlay_against_the_base_when_the_target_is_absent(
+    tmp_path,
+):
+    seen = []
+    engine, writer, reader, _copier, backup, work, base = _engine(tmp_path)
+    engine._overlay_copier = lambda stage, base_path: seen.append(
+        (Path(stage), Path(base_path))
+    ) or Path(stage).write_bytes(b"fresh overlay")
+
+    staged = engine.stage(
+        work, work / "virtioa.qcow2", base, backup, _full_review(backup)
+    )
+
+    # The copier was asked for a private stage backed by the base; the base
+    # itself was never opened writable.
+    assert seen == [(staged.stage, base)]
+    assert staged.stage.read_bytes() == b"fresh overlay"
+    assert base.read_bytes() == BASE_BYTES
+    assert [call[0] for call in writer.calls] == [staged.stage]
+    assert [call[0] for call in reader.calls] == [staged.stage]
+    assert _restore_scratch(work) == [staged.stage.name]
+
+
+def test_stage_with_an_all_unchanged_review_writes_nothing_but_still_stages(
+    tmp_path,
+):
+    engine, writer, reader, _copier, backup, work, base = _engine(tmp_path)
+    target = _existing_target(work)
+    review = {
+        "files": [
+            _entry(UNCHANGED_PATH, "unchanged", backup),
+            _entry(DISK_ONLY_PATH, "disk_only", backup),
+        ]
+    }
+
+    staged = engine.stage(work, target, base, backup, review)
+
+    assert writer.files == [[]]
+    assert reader.calls[0][2] == []
+    assert staged.files == ()
+    assert staged.stage.read_bytes() == OVERLAY_BYTES
+    assert _restore_scratch(work) == [staged.stage.name]
+
+
+@pytest.mark.parametrize(
+    "readback",
+    [
+        b"corrupted body\n",
+        BOOT_PAYLOAD[: len(BOOT_PAYLOAD) - 2],
+        BOOT_PAYLOAD + b"extra",
+    ],
+    ids=["wrong-bytes", "wrong-size", "wrong-hash"],
+)
+def test_stage_readback_mismatch_is_verification_failed_and_leaves_no_scratch(
+    tmp_path, readback
+):
+    reader = FakeEngineReader(
+        payloads={REPLACE_PATH: readback, CREATE_PATH: NEW_PAYLOAD}
+    )
+    engine, writer, _reader, _copier, backup, work, base = _engine(
+        tmp_path, reader=reader
+    )
+    target = _existing_target(work)
+
+    with pytest.raises(ConfigBackupError) as caught:
+        engine.stage(work, target, base, backup, _full_review(backup))
+
+    assert caught.value.reason == "verification_failed"
+    assert caught.value.status == 500
+    assert "hostname restored" not in caught.value.message
+    assert target.read_bytes() == OVERLAY_BYTES
+    assert base.read_bytes() == BASE_BYTES
+    assert _restore_scratch(work) == []
+
+
+def test_stage_readback_missing_a_file_is_verification_failed(tmp_path):
+    reader = FakeEngineReader(
+        payloads={CREATE_PATH: NEW_PAYLOAD}, omit={REPLACE_PATH}
+    )
+    engine, _writer, _reader, _copier, backup, work, base = _engine(
+        tmp_path, reader=reader
+    )
+    target = _existing_target(work)
+
+    with pytest.raises(ConfigBackupError) as caught:
+        engine.stage(work, target, base, backup, _full_review(backup))
+
+    assert caught.value.reason == "verification_failed"
+    assert target.read_bytes() == OVERLAY_BYTES
+    assert _restore_scratch(work) == []
+
+
+def test_stage_unresolved_provenance_is_verification_failed(tmp_path):
+    writer = FakeEngineWriter(
+        resolved={
+            REPLACE_PATH: ResolvedRestoreFile(path=REPLACE_PATH, fs="", disk_path="")
+        }
+    )
+    engine, _writer, _reader, _copier, backup, work, base = _engine(
+        tmp_path, writer=writer
+    )
+    target = _existing_target(work)
+
+    with pytest.raises(ConfigBackupError) as caught:
+        engine.stage(work, target, base, backup, _full_review(backup))
+
+    assert caught.value.reason == "verification_failed"
+    assert target.read_bytes() == OVERLAY_BYTES
+    assert _restore_scratch(work) == []
+
+
+def test_stage_cleans_up_when_the_writer_fails(tmp_path):
+    failure = ConfigBackupError("restore_write_failed", "injected writer failure")
+    writer = FakeEngineWriter(fail=failure)
+    engine, _writer, reader, _copier, backup, work, base = _engine(
+        tmp_path, writer=writer
+    )
+    target = _existing_target(work)
+
+    with pytest.raises(ConfigBackupError) as caught:
+        engine.stage(work, target, base, backup, _full_review(backup))
+
+    assert caught.value is failure
+    # The reader never ran, every scratch byte is gone, the original stands.
+    assert reader.calls == []
+    assert target.read_bytes() == OVERLAY_BYTES
+    assert base.read_bytes() == BASE_BYTES
+    assert _restore_scratch(work) == []
+    assert sorted(path.name for path in work.iterdir()) == ["virtioa.qcow2"]
+
+
+def test_stage_cleans_up_when_the_overlay_copier_fails(tmp_path):
+    def failing_copier(stage, base_path):
+        Path(stage).write_bytes(b"partial overlay")
+        raise OSError("injected copier failure")
+
+    engine, writer, reader, _copier, backup, work, base = _engine(
+        tmp_path, copier=failing_copier
+    )
+
+    with pytest.raises(OSError, match="injected copier failure"):
+        engine.stage(work, work / "virtioa.qcow2", base, backup, _full_review(backup))
+
+    assert writer.calls == []
+    assert reader.calls == []
+    assert base.read_bytes() == BASE_BYTES
+    assert _restore_scratch(work) == []
+    assert list(work.iterdir()) == []
+
+
+def test_stage_cleans_up_a_partial_payload_temp_when_its_fsync_fails(
+    tmp_path, monkeypatch
+):
+    """A failed payload write/fsync must not leak the partial host temp. The
+    engine registers the temp in its scratch list only after the helper
+    returns, so the helper must undo its own partial file — the same
+    self-cleanup contract as the overlay clone."""
+    engine, writer, reader, _copier, backup, work, base = _engine(tmp_path)
+
+    def failing_fsync(fd):
+        raise OSError("injected fsync failure")
+
+    monkeypatch.setattr(restore_module.os, "fsync", failing_fsync)
+
+    with pytest.raises(OSError, match="injected fsync failure"):
+        engine.stage(work, work / "virtioa.qcow2", base, backup, _full_review(backup))
+
+    # The original error survived, and every scratch byte — stage, partial
+    # payload temp — is gone; the base is byte-identical.
+    assert writer.calls == []
+    assert reader.calls == []
+    assert base.read_bytes() == BASE_BYTES
+    assert _restore_scratch(work) == []
+    assert list(work.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda review, backup: review["files"][0].update(action="squash"),
+        lambda review, backup: review["files"][0].pop("action"),
+        lambda review, backup: review["files"][1].update(path="/config/absent.cfg"),
+        lambda review, backup: review["files"][0]["archive"].update(
+            sha256="0" * 64
+        ),
+        lambda review, backup: review["files"][0].update(archive=None),
+        lambda review, backup: review["files"][0].update(path="/config/absent.cfg"),
+        lambda review, backup: review["files"].append(
+            dict(review["files"][0], action="create")
+        ),
+        lambda review, backup: review.pop("files"),
+        lambda review, backup: review.update(files="not-a-list"),
+    ],
+    ids=[
+        "unknown-action",
+        "missing-action",
+        "actionable-path-missing-from-backup",
+        "archive-hash-mismatch",
+        "archive-side-missing",
+        "actionable-path-absent",
+        "duplicate-actionable-path",
+        "files-key-missing",
+        "files-not-a-list",
+    ],
+)
+def test_stage_refuses_a_malformed_review_before_anything_is_touched(
+    tmp_path, mutate
+):
+    engine, writer, reader, _copier, backup, work, base = _engine(tmp_path)
+    target = _existing_target(work)
+    review = _full_review(backup)
+    mutate(review, backup)
+
+    with pytest.raises(ConfigBackupError) as caught:
+        engine.stage(work, target, base, backup, review)
+
+    assert caught.value.reason == "invalid_review"
+    assert caught.value.status == 400
+    assert "hostname restored" not in caught.value.message
+    assert writer.calls == []
+    assert reader.calls == []
+    assert target.read_bytes() == OVERLAY_BYTES
+    assert _restore_scratch(work) == []
+
+
+def test_stage_refuses_a_non_dict_review(tmp_path):
+    engine, _writer, _reader, _copier, backup, work, base = _engine(tmp_path)
+    target = _existing_target(work)
+
+    with pytest.raises(ConfigBackupError) as caught:
+        engine.stage(work, target, base, backup, ["not", "a", "review"])
+
+    assert caught.value.reason == "invalid_review"
+    assert _restore_scratch(work) == []
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["symlink-target", "directory-target", "symlink-base", "missing-base", "symlink-work-dir"],
+)
+def test_stage_refuses_symlink_and_nonregular_inputs(tmp_path, scenario):
+    engine, writer, reader, _copier, backup, work, base = _engine(tmp_path)
+    review = _full_review(backup)
+    if scenario == "symlink-work-dir":
+        real = tmp_path / "real-work"
+        real.mkdir()
+        (real / "virtioa.qcow2").write_bytes(OVERLAY_BYTES)
+        linked = tmp_path / "linked-work"
+        linked.symlink_to(real, target_is_directory=True)
+        with pytest.raises(ConfigBackupError) as caught:
+            engine.stage(linked, linked / "virtioa.qcow2", base, backup, review)
+        assert caught.value.reason == "invalid_work_dir"
+        assert (real / "virtioa.qcow2").read_bytes() == OVERLAY_BYTES
+        return
+
+    target = _existing_target(work)
+    if scenario == "symlink-target":
+        real = tmp_path / "real-overlay.qcow2"
+        real.write_bytes(b"real overlay")
+        target.unlink()
+        target.symlink_to(real)
+        reason = "invalid_restore_target"
+    elif scenario == "directory-target":
+        target.unlink()
+        target.mkdir()
+        reason = "invalid_restore_target"
+    elif scenario == "symlink-base":
+        target.unlink()
+        real_base = tmp_path / "real-base.qcow2"
+        real_base.write_bytes(BASE_BYTES)
+        base.unlink()
+        base.symlink_to(real_base)
+        reason = "invalid_restore_base"
+    else:  # missing-base
+        target.unlink()
+        base.unlink()
+        reason = "invalid_restore_base"
+
+    with pytest.raises(ConfigBackupError) as caught:
+        engine.stage(work, target, base, backup, review)
+
+    assert caught.value.reason == reason
+    assert caught.value.status == 400
+    assert writer.calls == []
+    assert reader.calls == []
+    assert _restore_scratch(work) == []
