@@ -1390,18 +1390,24 @@ async def _list_recordings(request, principal, credential, args):
     return {"recordings": [_subset(item, fields) for item in items], "next_offset": offset}
 
 
-def _redact_console_text(node: dict | None, text: str) -> str:
+def _redact_console_text(node: dict | None, text: str, removed: bool = False) -> str:
     """``text`` read from a node's console, redacted before a tool returns it.
 
     The node's console profile, then the patterns of every shipped profile
-    (which also cover a node without a profile). Stored files keep their
-    original text; only what the tools return is redacted. Blocking: call it
-    through :func:`_redact_console`.
+    (which also cover a node without a profile). ``removed`` marks a node no
+    longer in its lab: its platform is unknown, so every profile's own-platform
+    rules apply too. Stored files keep their original text; only what the tools
+    return is redacted. Blocking: call it through :func:`_redact_console`.
     """
     profile = console_profiles.profile_for_node(node) if isinstance(node, dict) else None
     try:
-        if profile is not None:
-            text = console_profiles.redact_output(profile, text)
+        profiles = [profile] if profile is not None else []
+        if removed:
+            profiles = [
+                each for each in console_profiles.load_profiles().values() if each.redact_local or each.keyless_json
+            ]
+        for each in profiles:
+            text = console_profiles.redact_output(each, text)
         return console_profiles.redact_generic(text)
     except console_profiles.ConsoleProfileError:
         raise ToolError(503, "Console text cannot be redacted right now, so it is not returned.") from None
@@ -1411,11 +1417,12 @@ async def _redact_console(principal, filename: str, node_id: object, text: str) 
     """Read the profile only from an authorized snapshot, then redact off-loop."""
     if not text:
         return text
-    node = None
+    node, removed = None, False
     if node_id is not None:
         _, data = await _authorized_snapshot(principal, filename)
         node = (data.get("nodes") or {}).get(str(node_id))
-    return await asyncio.to_thread(_redact_console_text, node, text)
+        removed = node is None
+    return await asyncio.to_thread(_redact_console_text, node, text, removed)
 
 
 _RUN_FIELDS = "id node_id node_name snippet_id status reason started_at finished_at unresolved_settings headless"

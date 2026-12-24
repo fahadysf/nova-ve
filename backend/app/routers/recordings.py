@@ -33,6 +33,7 @@ from app.dependencies import get_current_user
 from app.routers.labs import LAB_ACCESS, _read_lab_data, _recording_lab_file, _existing_lab_path
 from app.schemas.user import UserRead
 from app.services import audit_service
+from app.services.console_snippets import join_wraps
 from app.services.console_recording import (
     RECORDING_FILENAME_RE,
     _slug,
@@ -375,7 +376,8 @@ async def recording_content(
     except (FileNotFoundError, ValueError):
         return {"code": 404, "status": "fail", "message": "Recording not found."}
 
-    text = _ANSI_RE.sub("", raw).replace("\r\n", "\n").replace("\r", "\n")
+    # Wraps are joined before CR becomes a line end, so a secret stays beside its keyword.
+    text = _ANSI_RE.sub("", join_wraps(raw, clipped=truncated)).replace("\r\n", "\n").replace("\r", "\n")
     return {
         "code": 200,
         "status": "success",

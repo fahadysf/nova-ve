@@ -222,15 +222,31 @@ _ESC = re.compile(r"\x1b[=>@-Z\\-_]")
 # A typed line wrapping at the screen edge, inside a word as often as not:
 # " \b", or " \r" before the next character (#790). Joined, so that a keyword is
 # whole again when the line is redacted. Left alone: erasing ("\b \b", spaces
-# then "\b" or "\r") and a short prompt redrawn after a bare CR.
+# then "\b" or "\r") and a bare CR after less than _WRAP_MIN characters: no
+# screen edge is that close, and a prompt redrawn there stays on its own line.
+_WRAP_MIN = 40
 _AUTOWRAP = re.compile(
     r" \x08(?!\x08| \x08)(?<![\x08 ] \x08)"
-    r"| \r(?=[ -~])(?!  )(?<![\x08\r\n] \r)(?<!   \r)(?:(?<![>#$%:\]] \r)|(?<=[^\r\n]{40} \r))"
+    r"| \r(?=[ -~])(?!  )(?<![\x08] \r)(?<!   \r)(?<=[^\r\n]{%d} \r)" % _WRAP_MIN
 )
+# Raw output _Stream keeps to recognise a wrap that two reads split.
+_WRAP_CONTEXT = _WRAP_MIN + 8
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _NEWLINES = re.compile(r"\r\n|\r")
 # An escape sequence cut in half by a read boundary; held back until complete.
 _PARTIAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*)?$")
+
+
+def join_wraps(raw: str, *, clipped: bool = False) -> str:
+    """``raw`` with screen-edge wraps joined and everything else as sent.
+
+    ``clipped`` marks the end of a longer output: a wrap near the cut joins
+    too, and a cut just before its CR does not make that CR end an empty line.
+    """
+    if not clipped:
+        return _AUTOWRAP.sub("", raw)
+    # The padding stands for the part cut off.
+    return _AUTOWRAP.sub("", "x" * _WRAP_MIN + raw.lstrip("\r"))[_WRAP_MIN:]
 
 
 def clean_console_text(raw: str) -> str:
@@ -240,7 +256,11 @@ def clean_console_text(raw: str) -> str:
     a lone CR become LF. A screen-edge wrap is joined. Other whitespace inside
     lines is left exactly as sent.
     """
-    text = _AUTOWRAP.sub("", raw)
+    return _drop_framing(join_wraps(raw))
+
+
+def _drop_framing(text: str) -> str:
+    """:func:`clean_console_text` without joining wraps."""
     text = _CSI.sub("", text)
     text = _OSC.sub("", text)
     text = _ESC.sub("", text)
@@ -251,10 +271,9 @@ def clean_console_text(raw: str) -> str:
 def clean_clipped_text(raw: str) -> str:
     """The cleaned end of a longer output, without its first line.
 
-    That line may start inside a redaction keyword (``cret 0 X``). A cut just
-    before the CR of a wrap must not make that CR end an empty first line.
+    That line may start inside a redaction keyword (``cret 0 X``).
     """
-    return clean_console_text(raw.lstrip("\r")).partition("\n")[2]
+    return _drop_framing(join_wraps(raw, clipped=True)).partition("\n")[2]
 
 
 def tail_line(raw: str) -> str | None:
@@ -365,6 +384,7 @@ class _Stream:
         self.text = ""
         self.version = 0
         self._pending = ""
+        self._raw_tail = ""
         self._event: asyncio.Event | None = None
 
     @property
@@ -383,8 +403,19 @@ class _Stream:
             # into a line break of its own and adds a blank line.
             end -= 1
         if end:
-            self.text += clean_console_text(self._pending[:end])
-            self._pending = self._pending[end:]
+            chunk, self._pending = self._pending[:end], self._pending[end:]
+            context = self._raw_tail
+            self._raw_tail = (context + chunk)[-_WRAP_CONTEXT:]
+            # A screen-edge wrap may depend on, or be split by, earlier reads,
+            # so it is joined here with the raw output before this chunk.
+            combined, kept, done = context + chunk, [], len(context)
+            for wrap in _AUTOWRAP.finditer(combined, max(len(context) - 1, 0)):
+                if wrap.start() < len(context):
+                    # Its padding space is in ``text`` already.
+                    self.text = self.text.removesuffix(" ")
+                kept.append(combined[done:wrap.start()])
+                done = wrap.end()
+            self.text += _drop_framing("".join(kept) + combined[done:])
         self.version += 1
         self.event.set()
 

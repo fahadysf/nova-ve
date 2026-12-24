@@ -29,6 +29,7 @@ from app.services import lab_console_commands as lcc
 from app.services import mcp_tools
 from app.services import snippet_definitions as sd
 from app.services.console_recording import CONSOLE_TAIL_CHARS, ConsoleRecordingService, lab_recordings_dir
+from app.services.lab_assistant import LabAssistantService
 from app.services.node_runtime_service import NodeRuntimeService
 from app.services.template_service import TemplateService
 from app.services.ws_hub import ws_hub
@@ -2725,3 +2726,25 @@ async def test_read_console_redacts_a_keyword_split_by_a_panos_line_wrap(make_en
 
     assert "zzMadeUp1" not in state["text"]
     assert "[redacted]" in state["text"]
+
+
+@pytest.mark.asyncio
+async def test_the_device_view_reads_the_second_telnet_console(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    second_telnet_console(env, monkeypatch, "vnc")
+    _session, viewer = await env.browser(mode="second")
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    await asyncio.sleep(0.2)
+    monkeypatch.setattr(lcc, "get_console_command_service", lambda: env.service)
+    assistant = SimpleNamespace(_node_hosts={}, _host_key=LabAssistantService._host_key)
+
+    view = LabAssistantService._device_view(
+        assistant, ADMIN, env.lab_file.relative_to(get_settings().LABS_DIR).as_posix(), env.lab_data, NODE_ID,
+        console_profiles.get_profile("ios"),
+    )
+
+    assert (view["host"], view["source"]) == ("Router", "your open console")
+    # A caller cannot leave the lab data out and silently read the first console.
+    with pytest.raises(TypeError):
+        env.service.read_console(user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID)

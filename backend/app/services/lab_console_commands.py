@@ -3241,14 +3241,14 @@ class ConsoleCommandService:
 
     def read_console(
         self, *, user: UserRead, lab_file: str | Path, lab_id: str, node_id: int,
-        lab_data: Mapping[str, Any] | None = None,
+        lab_data: Mapping[str, Any],
     ) -> dict:
         """Read the caller's own open console with profile or generic redaction.
 
         With no attached console this returns ``open: false``. A read never
         attaches or sends input, including when the session is leased.
         """
-        node = ((lab_data or {}).get("nodes") or {}).get(str(node_id))
+        node = (lab_data.get("nodes") or {}).get(str(node_id))
         profile = _screen_profile(node)
         recorder = self._automation()._recorder()
         session = recorder.find_attached(Path(lab_file), lab_id, node_id, text_console(node), user.username)

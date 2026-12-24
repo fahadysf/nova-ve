@@ -56,6 +56,7 @@ from app.services.lab_console_commands import (
     NO_PROFILE_READ_NOTE,
     ConsoleCommandError,
     get_console_command_service,
+    text_console,
 )
 
 _logger = logging.getLogger("nova-ve.lab_console_commands")
@@ -406,7 +407,7 @@ async def read_console_screen(
 @router.post("/{lab_path:path}/nodes/{node_id}/console/stop", dependencies=[LAB_ACCESS],
              response_model=StopResponse, responses=_STOP_REFUSALS)
 async def stop_console_run(
-    lab_path: str, node_id: int, request: Request, console: Literal["primary", "second"] = "primary",
+    lab_path: str, node_id: int, request: Request, console: Literal["primary", "second"] | None = None,
     lease_id: str | None = None,
     current_user: UserRead = Depends(get_current_user),
 ):
@@ -416,7 +417,8 @@ async def stop_console_run(
     console is released; the assistant turn the run belongs to is cancelled
     too. Only the run's user or an administrator may stop it. Safe to repeat:
     a call while the run is still backing out answers ``stopped: false``.
-    Supply the ``lease_id`` from the console lease event. An omitted or stale
+    Without ``console`` it is the node's telnet console, the one such a run
+    holds. Supply the ``lease_id`` from the console lease event. An omitted or stale
     id answers ``404 no_active_run``. Signed-in session only.
     """
     if (refusal := _session_required(request)) is not None:
@@ -425,8 +427,10 @@ async def stop_console_run(
     if isinstance(lab, JSONResponse):
         return lab
     scoped, lab_file, lab_data = lab
-    if _node(lab_data, node_id) is None:
+    node = _node(lab_data, node_id)
+    if node is None:
         return _failure(404, _NODE_MISSING)
+    console = console or text_console(node)
     try:
         context, stopped = get_console_command_service().stop_run(
             user=current_user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, lab_data),

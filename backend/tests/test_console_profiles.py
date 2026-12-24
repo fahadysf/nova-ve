@@ -844,6 +844,8 @@ HOSTILE_LINES = {
         "community": " community", "spi": "ipsec spi 1 ", "auth": "authentication ", "colon": "a:",
         "backslash": "\\", "password-colon": "password:", "end": "-----END ", "begin": "-----BEGIN ",
         "env-key-no-value": "key_",
+        "brace-value": "{ value ", "set-words": "set a ",
+        "open-quote": '{ value ""' + "a" * 2040,
     }.items()
 }
 
@@ -863,7 +865,10 @@ def test_every_redact_pattern_is_cheap_on_hostile_lines():
     import re
 
     patterns = list(dict.fromkeys(
-        [pattern for profile in load_profiles(SHIPPED).values() for pattern in profile.redact] + list(GENERIC_REDACT)
+        [
+            pattern for profile in load_profiles(SHIPPED).values()
+            for pattern in (*profile.redact, *profile.redact_local)
+        ] + list(GENERIC_REDACT)
     ))
     for pattern in patterns:
         compiled = re.compile(pattern)
@@ -872,6 +877,14 @@ def test_every_redact_pattern_is_cheap_on_hostile_lines():
             # Linear patterns cost microseconds; the quadratic one this guards against cost ~7 ms.
             # The bound leaves room for slower CI runners.
             assert cost < 0.002, (pattern, name, cost)
+
+
+def test_the_value_rules_do_not_rescan_a_run_of_spaces():
+    import re
+
+    for pattern in load_profiles(SHIPPED)["paloalto"].redact_local:
+        compiled, line = re.compile(pattern), "value" + " " * 2043
+        assert _best_of(3, lambda: compiled.sub("", line)) < 0.0005, pattern
 
 
 def test_redact_generic_handles_512_kib_of_hostile_text_quickly():
@@ -1395,6 +1408,15 @@ def test_paloalto_denied_commands(paloalto, command):
     ("Password : FakePw4", "Password [redacted]"),
     ("scp export configuration from running-config.xml to u1:FakeFtp1@192.0.2.9/path",
      "scp export configuration from running-config.xml to u1:[redacted]@192.0.2.9/path"),
+    ("admin@PA-VM(active)# set shared scep p1 scep-challenge fixed FakeScep1",
+     "admin@PA-VM(active)# set shared scep p1 scep-challenge fixed [redacted]"),
+    ("+     fixed FakeScep2;", "+     fixed [redacted]"),
+    ("<fixed>FakeScep3</fixed>", "<fixed>[redacted]</fixed>"),
+    ('  "fixed": "FakeScep4"', '  "fixed": "[redacted]"'),
+    ("set shared log-settings http h1 format config headers Authorization value FakeToken1",
+     "set shared log-settings http h1 format config headers Authorization value [redacted]"),
+    ('set shared log-settings http h1 format system headers "X Token" value FakeToken2',
+     'set shared log-settings http h1 format system headers "X Token" value [redacted]'),
 ])
 def test_paloalto_redaction_matrix(paloalto, line, expected):
     assert redact_output(paloalto, line) == expected
@@ -1423,6 +1445,70 @@ def test_paloalto_benign_output_is_unchanged(paloalto, ios, vyos):
     assert redact_output(paloalto, PALOALTO_BENIGN) == PALOALTO_BENIGN
     assert redact_generic(PALOALTO_BENIGN) == PALOALTO_BENIGN
     assert redact_output(paloalto, VYOS_BENIGN) == VYOS_BENIGN
+
+
+# How PAN-OS 11.2 prints an uncommitted change in the JSON output format.
+PALOALTO_DIRTY_JSON = """\
+admin@PA-VM# show deviceconfig system snmp-setting
+{
+"@dirtyId":"1",
+"access-setting":
+{
+"version":
+{
+"v2c":
+{
+"@dirtyId":"1",
+"snmp-community-string":
+{
+"@dirtyId":"1",
+"FakeJson1"}
+}
+}
+}
+}
+
+[edit]
+admin@PA-VM# """
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_a_secret_on_its_own_json_line_is_redacted(paloalto, newline):
+    text = PALOALTO_DIRTY_JSON.replace("\n", newline)
+    expected = text.replace('"FakeJson1"}', "[redacted]}")
+
+    assert redact_output(paloalto, text) == expected
+    assert "FakeJson1" not in redact_generic(text)
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    # The brace on the key's line, a nested object and a list; what follows the object is left alone.
+    ('"key": {\n"@dirtyId":"1",\n"key":\n{\n"FakeJson2"\n}\n}\n"name": "r1"',
+     '"key": {\n"@dirtyId":"1",\n"key":\n{\n[redacted]\n}\n}\n"name": "r1"'),
+    ('"community":\n[\n"FakeJson3",\n"FakeJson4"\n]\n"name": "r1"',
+     '"community":\n[\n[redacted],\n[redacted]\n]\n"name": "r1"'),
+    # Without braces: the value is the next line.
+    ('"phash":\n\n"FakeJson5",\n"name": "r1"', '"phash":\n\n[redacted],\n"name": "r1"'),
+    # A pager's line inside the object does not end it.
+    ('"secret":\n{\nlines 1-23 \n"FakeJson6"}\nmodel: PA-VM',
+     '"secret":\n{\n[redacted]\n[redacted]}\nmodel: PA-VM'),
+    # Only the key was matched, or the output was cut off: the prompt ends it.
+    ('"authpwd":\n\n[edit]\nadmin@PA-VM# ', '"authpwd":\n\n[edit]\nadmin@PA-VM# '),
+    ('"privpwd":\n{\nadmin@PA-VM# show clock\nmodel: PA-VM', '"privpwd":\n{\nadmin@PA-VM# show clock\nmodel: PA-VM'),
+])
+def test_secret_json_objects_over_several_lines(paloalto, text, expected):
+    assert redact_output(paloalto, text) == expected
+    # A run redacts more than once, and the brackets of a marker are not JSON.
+    assert redact_output(paloalto, expected) == expected
+
+
+@pytest.mark.parametrize("prompt", [
+    "admin@PA-VM> ", "vyos@vyos:~$ ", "root@h1:~# ", "Router# ", "Router(config-if)#", "R1>",
+])
+def test_a_cut_off_secret_object_ends_at_any_prompt(prompt):
+    text = f'"secret": {{\n"FakeJson7"\n{prompt}\nhostname r1'
+
+    assert redact_generic(text) == f'"secret": {{\n[redacted]\n{prompt}\nhostname r1'
 
 
 @pytest.mark.parametrize("line", [
@@ -1460,3 +1546,98 @@ def test_paloalto_runs_in_scripting_mode_and_offers_no_configuration(paloalto):
     assert paloalto.config is None and paloalto.snapshot is None
     assert paloalto.flows.config_enter == () and paloalto.flows.save == ()
     assert (paloalto.limits.step_timeout, paloalto.limits.run_timeout) == (60, 150)
+
+
+@pytest.mark.parametrize("text", [
+    # An HTTP server header or SCEP fixed challenge as the other output formats print it.
+    "          value FakeHdr7;",
+    "          value FakeHdr7",  # read before its ``;`` arrives
+    '          value "Bearer FakeHdr7";',
+    "          fixed FakeHdr7",
+    '<value admin="admin" dirtyId="1">Bearer FakeHdr7</value>',
+    '"value":\n{\n"@dirtyId":"1",\n"Bearer FakeHdr7"}',
+    '+"snmp-community-string":\n+{\n+"FakeHdr7"}',
+    '+"fixed":\n+"FakeHdr7"}\nadmin@PA-VM# ',
+    # Without the key line: ``| match``, or scrolled out of the tail that is read.
+    '"FakeHdr7"}\nadmin@PA-VM# ',
+    '"Bearer FakeHdr7",\n"x": "y"',
+    '"FakeHdr7"',
+    # Inline in a CSV config log field, and relative commands in an edit context.
+    '1,set,"X-Auth-Token  { value FakeHdr7; }",ok',
+    '1,set,"scep-challenge { fixed FakeHdr7; }",ok',
+    "admin@PA-VM(active)# set fixed FakeHdr7",
+    'set value "Bearer FakeHdr7"',
+])
+def test_panos_header_and_challenge_values_in_every_format(paloalto, text):
+    redacted = redact_generic(redact_output(paloalto, text))
+
+    assert "FakeHdr7" not in redacted
+    assert redact_generic(redact_output(paloalto, redacted)) == redacted
+
+
+@pytest.mark.parametrize("text", [
+    '"member": [\n"ethernet1/1",\n"ethernet1/2"]\n}',
+    '"name": "fw1",\n"model": "PA-VM"',
+])
+def test_ordinary_values_survive_the_header_rules(paloalto, text):
+    assert redact_generic(redact_output(paloalto, text)) == text
+
+
+@pytest.mark.parametrize("text", [
+    # The second value of a diff, or a second ``| match`` hit, after a comma.
+    '"community":\n-"FakeOld7",\n+"FakeHdr7",\n"manager":\n"192.0.2.1"}',
+    '"community":\n"FakeOld7",\n"FakeHdr7"}',
+    # Filtered output: the key line above belongs to something else.
+    'admin@PA-VM# show shared | except fixed\n"v2c":\n{\n"@dirtyId":"1",\n"FakeHdr7"}',
+    'admin@PA-VM(active)# set Authorization value "Bearer FakeHdr7"',
+    'set Authorization value "Bearer FakeHdr7"',
+    # A quoted value keeps its ``;`` and ``{``.
+    '1,set,"X-Auth  { value ""sid=a; tok=FakeHdr7""; }",ok',
+    '1,set,"X-Auth  { value ""{FakeHdr7}""; }",ok',
+    '1,set,"X-Auth  { value ""Token token=\\""FakeHdr7\\""""; } ",ok',
+    '{ value token="FakeHdr7"; }',
+    '{ fixed Fake"FakeHdr7; }',
+    '          fixed "Fake FakeHdr7 pass";',
+])
+def test_panos_secrets_the_key_line_does_not_reach(paloalto, text):
+    redacted = redact_generic(redact_output(paloalto, text))
+
+    assert "FakeHdr7" not in redacted
+    assert redact_generic(redact_output(paloalto, redacted)) == redacted
+
+
+@pytest.mark.parametrize("text", [
+    '[\n  "PATH=/usr/bin",\n  "LANG=C",\n  "TZ=UTC"\n]\nroot@h:~# ',
+    'install_requires=[\n    "requests",\n    "flask",\n]\n',
+    '{\n  "items": [\n    {\n      "a": 1\n    },\n    "eth0",\n    "eth1"\n  ]\n}\n',
+    'args:\n  - "--verbose"',
+    '    "172.17.0.2",\n    "172.17.0.3"\n  ]\n}\nubuntu@h:~$ ',
+    '"running"',
+    'ubuntu@h:~$ cat motd\n"Hello, world"',
+    '{\n  "value": {\n    "type": "counter",\n    "packets": 10\n  },\n  "name": "c1"\n}\n',
+    "awk '{ value = $1 } END { print value }' f",
+    "msg: {{ value | default('a') }}",
+    "mysql> UPDATE t set value = 5 WHERE id = 1;",
+    "Errors:\n  fixed  12\n  total  14\n",
+    "<value>4096</value>",
+    "     value 4096;",
+    " bridge-priority {\n     value 4096\n }",
+])
+def test_the_panos_only_rules_leave_other_platforms_alone(text):
+    vyos = load_profiles(SHIPPED)["vyos"]
+
+    assert redact_generic(text) == text
+    assert redact_generic(redact_output(vyos, text)) == text
+
+
+def test_the_local_redaction_keys_are_validated_and_leave_other_revisions_alone():
+    profiles = load_profiles(SHIPPED)
+
+    assert [name for name, profile in profiles.items() if profile.keyless_json or profile.redact_local] == ["paloalto"]
+    document = (SHIPPED / "paloalto.yml").read_text()
+    with pytest.raises(ConsoleProfileError, match="keyless_json"):
+        load_profile_text(document.replace("keyless_json: true", "keyless_json: 1"), source="x")
+    with pytest.raises(ConsoleProfileError, match=r"redact_local\[0\]"):
+        load_profile_text(
+            document.replace("redact_local:\n", "redact_local:\n  - 'no group'\n"), source="x",
+        )

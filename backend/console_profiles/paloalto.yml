@@ -83,8 +83,8 @@ verbs:
   ]
 # Group 1 is kept; the rest of the match becomes [redacted]. Covers the curly,
 # `set`, XML and JSON forms of the configuration, wherever a console shows
-# them. Line by line: a value the device prints on a line of its own (JSON of
-# an uncommitted change) is not recognised.
+# them. Line by line; the JSON of an uncommitted change, which prints a value
+# on a line of its own, is handled by the server for the secret keys above.
 redact:
   # Values PAN-OS prints encrypted with the master key, after any keyword.
   - '(-AQ==)[A-Za-z0-9+/=]+'
@@ -95,11 +95,32 @@ redact:
   # Longer names the list above cannot reach (its keywords stand alone).
   - '(?i)^(.*?(?<![\w-])(?=[acdnosw])(wmi-password|data-access-password|old-password|new-password|admin-override-password|new-master-key|old-master-key|current-master-key|agent-user-override-key|otp)[ \t]+)\S.*$'
   # XML, with or without attributes: `<phash>X</phash>`.
-  - '(?i)(<(phash|password|bind-password|secure-proxy-password|group-password|uninstall-password|wmi-password|passphrase|passcode|secret|client-secret|secret-access-key|access-key-id|key|api-key|auth-key|authkey|vm-auth-key|auth-code|private-key|master-key|agent-override-key|agent-user-override-key|authentication-key|authpwd|privpwd|community|snmp-community-string|kerberos-keytab)([ \t][^<>]{0,200})?>)[^<]+'
+  - '(?i)(<(phash|password|bind-password|secure-proxy-password|group-password|uninstall-password|wmi-password|passphrase|passcode|secret|client-secret|secret-access-key|access-key-id|key|api-key|auth-key|authkey|vm-auth-key|auth-code|private-key|master-key|agent-override-key|agent-user-override-key|authentication-key|authpwd|privpwd|community|snmp-community-string|kerberos-keytab|fixed)([ \t][^<>]{0,200})?>)[^<]+'
   # JSON keys the shared JSON pattern does not know.
-  - '(?i)("(snmp-community-string|authpwd|privpwd|phash)"[ \t]*:[ \t]*")([^"\\]|\\.)*'
+  - '(?i)("(snmp-community-string|authpwd|privpwd|phash|fixed)"[ \t]*:[ \t]*")([^"\\]|\\.)*'
+  # The SCEP fixed challenge: `set ... scep-challenge fixed X`, `fixed X;`.
+  - '(?i)^(.*?(?<![\w-])scep-challenge[ \t]+fixed[ \t]+)\S.*$'
+  - '(?i)^([+-]?[ \t]*fixed[ \t]+)(?=\S+;[ \t]*$).+$'
+  # HTTP server profile headers (`Authorization` tokens): `headers N value X`.
+  - '(?i)^(.*?(?<![\w-])headers[ \t]+("[^"]{0,128}"|[^" \t]{1,128})[ \t]+value[ \t]+)\S.*$'
   # `Name: value` tables.
   - '(?i)^(.*?\b(?=[acps])(password|passphrase|secret|community string|snmp[ .]community|authentication key|auth key|pre-?shared key)[ \t]*:[ \t]*)\S.*$'
   # `ftp export ... to user:password@host`.
   - '(\bto [A-Za-z0-9._-]{1,64}:)[^ \t]+(?=@)'
+# Applied only to a node that uses this profile: on other platforms these words
+# are ordinary output. An HTTP header value and the SCEP fixed challenge, in
+# the forms that do not name them.
+redact_local:
+  - '(?i)(<value([ \t][^<>]{0,200})?>)[^<]+'
+  - '(?i)^([+-]?[ \t]*+value[ \t]++)\S.*$'
+  - '(?i)^([+-]?[ \t]*+fixed[ \t]++)(?="|\S+;?[ \t]*$).+$'
+  # Inline in a CSV config log field: `{ value X; }`.
+  # Up to the closing `; }`: the value may hold quotes, semicolons and braces.
+  - '(?i)(\{[ \t]*+(?:value|fixed)[ \t]++).+?(?=;[ \t]*+\}|$)'
+  # Relative to an edit context: `set value X`, `set fixed X`, `set <name> value X`.
+  - '(?i)^(.*?(?<![\w-])set[ \t]+(?:value|fixed)[ \t]+)\S.*$'
+  - '(?i)^(.*?(?<![\w-])set[ \t]+("[^"]{0,128}"|[^" \t]{1,128})[ \t]+value[ \t]+)\S.*$'
+# JSON output prints a value on a line of its own, and its key line may be
+# filtered out or already gone from the tail that is read.
+keyless_json: true
 limits: {step_timeout: 60, run_timeout: 150, max_output_bytes: 262144, per_command_chars: 20000}
