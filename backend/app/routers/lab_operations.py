@@ -599,6 +599,7 @@ async def stop_nodes(lab_path: str, body: LifecycleRequest | None = None, timeou
 
 labs.router.include_router(router)
 import app.routers.lab_approvals  # noqa: E402,F401
+import app.routers.lab_config_restore_approvals  # noqa: E402,F401
 
 # ---- durable operations -------------------------------------------------------
 # A separate router: its GET routes must be registered ahead of the labs

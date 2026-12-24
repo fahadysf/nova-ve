@@ -211,10 +211,12 @@ class ClusterRegistry:
             changes["data_host_id"] = None
         self.update(key, **changes)
         if not succeeded:
+            # A recorded status (today: a config_restore's typed refusal)
+            # answers with the agent's HTTP status; anything else keeps 400.
             raise ClusterError(
                 result.get("reason") or "operation_failed",
                 f"Host {self.host_name(host_id)}: {result.get('error') or 'operation failed'}",
-                status=400,
+                status=int(result.get("status") or 400),
             )
         return result
 

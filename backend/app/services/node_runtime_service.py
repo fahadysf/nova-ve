@@ -65,6 +65,14 @@ from app.services.node_config_backup import (
     ConfigBackupError,
     list_config_backup_archives,
     open_config_backup_archive,
+    read_config_backup_archive,
+    resolve_single_effective_disk,
+)
+from app.services.node_config_diff import (
+    ConfigDiffEngine,
+    build_restore_review,
+    diff_sources,
+    verified_backup_source,
 )
 from app.services.console_recording import RECORDINGS_FOLDER
 from app.services.runtime_mutex import RuntimeMutexContention, runtime_mutex
@@ -2340,6 +2348,18 @@ class NodeRuntimeService:
         caps = capabilities_map.get((template_type, template_key), ConfigCapabilities())
         return caps.as_dict()
 
+    def _config_backup_node(self, lab_data: dict[str, Any], node_id: int) -> dict[str, Any]:
+        """The node for a config-backup operation, refusing unsupported types."""
+        node = self._node_data(lab_data, node_id)
+        if str(node.get("type") or "") != "qemu":
+            raise ConfigBackupError(
+                "config_backup_unsupported",
+                "Configuration backups are not supported for this node type: "
+                "its configuration does not live on a disk the platform can read.",
+                status=422,
+            )
+        return node
+
     def _config_backup_recipe(self, node: dict[str, Any]) -> "ConfigBackupRecipe | None":
         """The recipe the node's CURRENT template declares, or ``None``.
 
@@ -2377,14 +2397,7 @@ class NodeRuntimeService:
                 key: result[key] for key in keys if isinstance(result, dict) and key in result
             }
         with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if str(node.get("type") or "") != "qemu":
-                raise ConfigBackupError(
-                    "config_backup_unsupported",
-                    "Configuration backups are not supported for this node type: "
-                    "its configuration does not live on a disk the platform can read.",
-                    status=422,
-                )
+            node = self._config_backup_node(lab_data, node_id)
             recipe = self._config_backup_recipe(node)
             if recipe is None:
                 raise ConfigBackupError(
@@ -2414,14 +2427,7 @@ class NodeRuntimeService:
         if entry is not None:
             with self._cluster_errors():
                 return self._cluster().query("config_backups", entry, lab=lab_data)
-        node = self._node_data(lab_data, node_id)
-        if str(node.get("type") or "") != "qemu":
-            raise ConfigBackupError(
-                "config_backup_unsupported",
-                "Configuration backups are not supported for this node type: "
-                "its configuration does not live on a disk the platform can read.",
-                status=422,
-            )
+        node = self._config_backup_node(lab_data, node_id)
         return list_config_backup_archives(self._work_dir(lab_id, node_id))
 
     def open_config_backup(self, lab_data: dict[str, Any], node_id: int, name: str) -> BinaryIO:
@@ -2432,15 +2438,321 @@ class NodeRuntimeService:
             with self._cluster_errors():
                 return self._cluster().open_config_backup(lab_data, entry, name)
         with self._node_lifecycle_lock(lab_id, node_id):
-            node = self._node_data(lab_data, node_id)
-            if str(node.get("type") or "") != "qemu":
+            self._config_backup_node(lab_data, node_id)
+            return open_config_backup_archive(self._work_dir(lab_id, node_id), name)
+
+    def diff_config_backups(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        left_archive: str,
+        right_archive: str | None = None,
+    ) -> dict[str, Any]:
+        """Compare a verified backup archive against a second source (#767).
+
+        With ``right_archive``, both sides are published archives — each is
+        read with the strict verified loader and compared as-is. Without it,
+        the right side is the node's own disk, read with a read-only
+        guestfish session on its stopped effective disk; no archive is
+        written. A running node is refused before anything touches its disk.
+
+        A node owned by another compute host routes the whole comparison to
+        that host — both archive/archive and archive/disk — before anything
+        local is read (#767, task 5).
+        """
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            with self._cluster_errors():
+                return self._cluster().query(
+                    "config_backup_diff", entry,
+                    left_archive=left_archive, right_archive=right_archive,
+                )
+        node = self._config_backup_node(lab_data, node_id)
+        work_dir = self._work_dir(lab_id, node_id)
+        left = verified_backup_source(read_config_backup_archive(work_dir, left_archive))
+        if right_archive is not None:
+            right = verified_backup_source(
+                read_config_backup_archive(work_dir, right_archive)
+            )
+            return diff_sources(left, right)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            if self.is_node_running(lab_id, node_id):
+                raise ConfigBackupError(
+                    "node_running",
+                    "Stop the node before comparing its disk against a backup.",
+                    status=409,
+                )
+            recipe = self._config_backup_recipe(node)
+            if recipe is None:
                 raise ConfigBackupError(
                     "config_backup_unsupported",
-                    "Configuration backups are not supported for this node type: "
-                    "its configuration does not live on a disk the platform can read.",
+                    f"Template {node.get('template') or '<none>'} declares no "
+                    "config_backup recipe, so the node's persisted configuration "
+                    "cannot be compared.",
                     status=422,
                 )
-            return open_config_backup_archive(self._work_dir(lab_id, node_id), name)
+            right = ConfigDiffEngine().disk_source(node, work_dir, recipe)
+            return diff_sources(left, right)
+
+    def _locked_restore_review(
+        self,
+        lab_id: str,
+        node_id: int,
+        node: dict[str, Any],
+        work_dir: Path,
+        archive_name: str,
+        acknowledge_mismatch: bool,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Recompute the current restore review for ``archive_name``.
+
+        The caller must hold the node's lifecycle lock: a running node is
+        refused before anything touches its disk, QEMU-type and recipe
+        resolution mirror capture, and the node must resolve to exactly one
+        attached effective disk (``multi_disk_unsupported`` otherwise). The
+        archive is read with the strict verified loader and the stopped disk
+        with a read-only guestfish session. Returns ``(archive, review)``.
+        """
+        if self.is_node_running(lab_id, node_id):
+            raise ConfigBackupError(
+                "node_running",
+                "Stop the node before reviewing or restoring a configuration backup.",
+                status=409,
+            )
+        recipe = self._config_backup_recipe(node)
+        if recipe is None:
+            raise ConfigBackupError(
+                "config_backup_unsupported",
+                f"Template {node.get('template') or '<none>'} declares no "
+                "config_backup recipe, so the node's persisted configuration "
+                "cannot be restored.",
+                status=422,
+            )
+        archive = read_config_backup_archive(work_dir, archive_name)
+        resolve_single_effective_disk(node, work_dir)
+        current = ConfigDiffEngine().disk_source(node, work_dir, recipe)
+        return archive, build_restore_review(
+            current, archive, node, recipe, lab_id, acknowledge_mismatch
+        )
+
+    def review_config_backup_restore(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        archive_name: str,
+        acknowledge_mismatch: bool = False,
+    ) -> dict[str, Any]:
+        """Preview exactly what restoring ``archive_name`` would change (#767).
+
+        The result is a preview: nothing is written to the guest, no archive
+        is published and nothing is restored. A node owned by another compute
+        host routes the whole preview there, before any local archive or disk
+        is read, and the agent's typed refusal keeps its reason and status
+        (#767, task 11).
+        """
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            from app.services.cluster.protocol import ClusterError
+
+            try:
+                return self._cluster().query(
+                    "config_backup_restore_review", entry,
+                    archive_name=archive_name, acknowledge_mismatch=acknowledge_mismatch,
+                )
+            except ClusterError as exc:
+                # The agent's typed refusal answers like a local one.
+                raise ConfigBackupError(exc.reason, exc.message, status=exc.status) from exc
+        node = self._config_backup_node(lab_data, node_id)
+        work_dir = self._work_dir(lab_id, node_id)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            _, review = self._locked_restore_review(
+                lab_id, node_id, node, work_dir, archive_name, acknowledge_mismatch
+            )
+        return review
+
+    # -- configuration restore execution (#767, task 10) -------------------
+
+    _REVIEW_DIGEST_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+    @classmethod
+    def _require_review_digest(cls, review_digest: Any) -> str:
+        """A restore must name one executable review digest (422 otherwise)."""
+        if not isinstance(review_digest, str) or not cls._REVIEW_DIGEST_RE.fullmatch(
+            review_digest
+        ):
+            raise ConfigBackupError(
+                "review_required",
+                "Restoring needs a valid review_digest from a current restore "
+                "review; request the review first.",
+                status=422,
+            )
+        return review_digest.lower()
+
+    def restore_config_backup(
+        self,
+        lab_data: dict[str, Any],
+        node_id: int,
+        archive_name: str,
+        review_digest: str,
+        acknowledge_mismatch: bool = False,
+        engine: Any = None,
+        publisher: Any = None,
+    ) -> dict[str, Any]:
+        """Restore a reviewed configuration archive into the stopped node (#767).
+
+        A node owned by another compute host routes the whole restore to that
+        host as a ``config_restore`` operation, before anything local is read;
+        only the metadata/digest/count/outcome fields of the result come back
+        and a refusal keeps its typed reason and HTTP status (#767, task 11).
+        Locally, the supplied ``review_digest`` is checked
+        against a review recomputed under the node's lifecycle lock: a missing or
+        invalid digest is ``review_required`` (422), a digest that no longer
+        matches is ``stale_review`` (409), and an unacknowledged identity
+        mismatch stays ``mismatch_ack_required`` (409); running, recipe,
+        type and disk refusals mirror the preview. A review with nothing to
+        write is an idempotent ``unchanged`` outcome: no stage, no publish.
+
+        Otherwise the archive is staged through :class:`ConfigRestoreEngine`
+        for the node's actual #701 target — a managed layout's ``<disk-id>.qcow2``
+        data file, else the overlay path the node would start with; the base
+        image is only ever the creation backing of a not-yet-existing
+        overlay, never the target. Publication goes through the Task 7
+        publisher, whose confirmation callback recomputes the review digest
+        and the resolved target under the same publication lock after
+        journal convergence, so no start or disk mutation can change the
+        reviewed disk between the final check and the rename. The stage is
+        cleaned up on every pre-publication failure and on a failed
+        publication; ``restored_cleanup_pending`` is an explicit successful
+        published outcome. The result carries archive name and manifest
+        digest, review digest, action counts and per-file provenance
+        metadata only — never payload or diff text.
+        """
+        from app.services.node_config_restore import ConfigRestoreEngine
+        from app.services.node_disk_ops import DiskOpError, NodeDiskOperations
+        from app.services.node_config_backup import _resolve_node_image
+
+        lab_id = self._lab_id(lab_data)
+        entry = self._routed(lab_data, node_id)
+        if entry is not None:
+            from app.services.cluster.protocol import ClusterError
+
+            try:
+                with self._node_lifecycle_lock(lab_id, node_id):
+                    result = self._cluster().run_operation(
+                        "config_restore", lab_data, entry,
+                        archive_name=archive_name, review_digest=review_digest,
+                        acknowledge_mismatch=acknowledge_mismatch,
+                    )
+            except ClusterError as exc:
+                # The operation record carried the agent's typed refusal
+                # (#767): answer exactly like a local restore would.
+                raise ConfigBackupError(exc.reason, exc.message, status=exc.status) from exc
+            keys = ("archive", "review_digest", "counts", "files", "target", "outcome")
+            return {
+                key: result[key] for key in keys if isinstance(result, dict) and key in result
+            }
+        node = self._config_backup_node(lab_data, node_id)
+        work_dir = self._work_dir(lab_id, node_id)
+        digest = self._require_review_digest(review_digest)
+        engine = engine or ConfigRestoreEngine()
+        publisher = publisher or NodeDiskOperations(self)
+        with self._node_lifecycle_lock(lab_id, node_id):
+            archive, review = self._locked_restore_review(
+                lab_id, node_id, node, work_dir, archive_name, acknowledge_mismatch
+            )
+            if not review["executable"]:
+                raise ConfigBackupError(
+                    "mismatch_ack_required",
+                    "The archive and the node no longer match; acknowledge the "
+                    "mismatch in a fresh review before restoring.",
+                    status=409,
+                )
+            if review["review_digest"] != digest:
+                raise ConfigBackupError(
+                    "stale_review",
+                    "The node's configuration changed since the review; request "
+                    "a fresh restore review and retry with its digest.",
+                    status=409,
+                )
+            actions = [
+                entry
+                for entry in review["files"]
+                if entry["action"] in ("create", "replace")
+            ]
+            identity = {
+                "archive": {
+                    "name": archive.name,
+                    "manifest_sha256": archive.manifest_sha256,
+                },
+                "review_digest": review["review_digest"],
+                "counts": review["counts"],
+            }
+            if not actions:
+                # Nothing to write: no clone, no publish, idempotent.
+                return {**identity, "files": [], "outcome": "unchanged"}
+            # The stage is built for the #701 publication target — the data
+            # file a managed layout's link points at, or the overlay path a
+            # legacy node would start with — never the Task 6 effective
+            # base image and never a presentation symlink.
+            target = publisher._resolve_restore_target(node, work_dir)
+            base_image = _resolve_node_image(node)
+            staged = engine.stage(work_dir, target, base_image, archive, review)
+
+        def confirm(resolved_target: Path) -> None:
+            # Runs under the publisher's lifecycle lock, after its journal
+            # convergence, running check and target resolution, before any
+            # rename: the same review must still digest identically against
+            # the same target, so nothing reviewed can have moved.
+            if Path(resolved_target) != Path(staged.target):
+                raise DiskOpError(
+                    409,
+                    "The node's disk changed since the restore was reviewed; "
+                    "request a fresh restore review.",
+                    reason="stale_review",
+                )
+            _, current_review = self._locked_restore_review(
+                lab_id, node_id, node, work_dir, archive_name, acknowledge_mismatch
+            )
+            if (
+                not current_review["executable"]
+                or current_review["review_digest"] != digest
+            ):
+                raise DiskOpError(
+                    409,
+                    "The node's configuration changed since the restore was "
+                    "reviewed; request a fresh restore review.",
+                    reason="stale_review",
+                )
+
+        try:
+            publication = publisher.publish_config_restore(
+                lab_data, node_id, staged.stage, confirm=confirm
+            )
+        except BaseException:
+            staged.cleanup()
+            raise
+        files = [
+            {
+                "path": entry.path,
+                "action": next(
+                    item["action"]
+                    for item in actions
+                    if item["path"] == entry.path
+                ),
+                "fs": entry.fs,
+                "disk_path": entry.disk_path,
+                "sha256": archive.files[entry.path].sha256,
+                "bytes": archive.files[entry.path].size,
+            }
+            for entry in staged.files
+        ]
+        return {
+            **identity,
+            "files": files,
+            "target": publication.get("target"),
+            "outcome": publication["outcome"],
+        }
 
     def _ensure_iol_capture_stopped(
         self, pid: int | None, expected_create_time: float | None
@@ -9948,6 +10260,13 @@ class NodeRuntimeService:
         disks: list[QemuDiskSpec],
         isos: list[Path],
     ) -> list[tuple[QemuDiskSpec, Path]]:
+        # #701 Lane 2 / #767: a mutating operation — disk layout or config
+        # restore — that crashed may have left a journal; converge it (files-
+        # only — the runtime never writes lab.json) before either legacy or
+        # managed disks are materialized.
+        from app.services.node_disk_ops import recover_disks_journal
+
+        recover_disks_journal(work_dir)
         # #701: a managed layout is authoritative; image media only supplies the ISOs.
         layout = disk_layout_from_extras(node)
         if layout is not None:
@@ -9980,14 +10299,10 @@ class NodeRuntimeService:
         resolved backing file, or blank when it has none — with a presentation
         symlink at the name its slot's argv has always used. An ISO-only managed
         node gets no implicit blank disk (called-out difference from legacy).
-        Nothing is touched before the whole layout validated.
+        Nothing is touched before the whole layout validated. The work-dir
+        journal is already converged by the common ``_ensure_qemu_overlays``
+        entry, before any disk is materialized.
         """
-        # #701 Lane 2: a mutating operation that crashed after its metadata
-        # write may have left destructive cleanup in the journal; converge it
-        # (files-only — the runtime never writes lab.json) before planning.
-        from app.services.node_disk_ops import recover_disks_journal
-
-        recover_disks_journal(work_dir)
         plan = plan_disks_from_layout(layout, work_dir, self.settings.IMAGES_DIR)
         for disk in plan:
             if disk.file_path.is_symlink() or (disk.file_path.exists() and not disk.file_path.is_file()):

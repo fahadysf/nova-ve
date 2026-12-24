@@ -1139,6 +1139,62 @@ describe('TopologyCanvas lab controls', () => {
   });
 
   it.each([
+    { snapshot: 'disk' as const, visible: true },
+    { snapshot: 'nvram' as const, visible: false },
+    { snapshot: 'none' as const, visible: false },
+  ])('shows Config backups… for QEMU disk-snapshot nodes only (snapshot $snapshot, #767)', async ({ snapshot, visible }) => {
+    const node = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      type: 'qemu' as const,
+      config_capabilities: { save: 'console' as const, snapshot, checkpoint: 'none' as const },
+    };
+    renderCanvas({ '1': node });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    const menu = within(screen.getByRole('menu'));
+    if (visible) {
+      await fireEvent.click(menu.getByTestId('node-menu-config-backups'));
+      expect(await screen.findByRole('dialog', { name: 'Config backups for edge-a' })).toBeTruthy();
+      await waitFor(() => expect(apiMock).toHaveBeenCalledWith(`${nodesPath}/1/config-backups`, expect.anything()));
+    } else {
+      expect(menu.queryByTestId('node-menu-config-backups')).toBeNull();
+    }
+  });
+
+  it('hides Config backups… for non-QEMU nodes and closes the dialog on request (#767)', async () => {
+    const iol = { ...makeNode(1, 'edge-a', 0, capabilities), type: 'iol' as const };
+    const first = renderCanvas({ '1': iol });
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(catalogPath, expect.anything()));
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    expect(within(screen.getByRole('menu')).queryByTestId('node-menu-config-backups')).toBeNull();
+    first.unmount();
+
+    const qemu = {
+      ...makeNode(1, 'edge-a', 0, capabilities),
+      config_capabilities: { save: 'console' as const, snapshot: 'disk' as const, checkpoint: 'none' as const },
+    };
+    const view = renderCanvas({ '1': qemu });
+    await view.rerender({ labId: 'Shared/folder/nested' });
+    await fireEvent(screen.getByTestId('svelte-flow-mock'), new CustomEvent('mock-flow-event', {
+      detail: { type: 'nodecontextmenu', detail: { node: { id: 'node1' }, event: new MouseEvent('contextmenu') } },
+    }));
+    await fireEvent.click(within(screen.getByRole('menu')).getByTestId('node-menu-config-backups'));
+    await waitFor(() => expect(apiMock).toHaveBeenCalledWith(
+      '/labs/Shared/folder/nested/nodes/1/config-backups',
+      expect.anything()
+    ));
+    expect(await screen.findByText('No configuration backups for this node yet.')).toBeTruthy();
+
+    await fireEvent.click(screen.getByTestId('config-backups-close'));
+    expect(screen.queryByRole('dialog', { name: 'Config backups for edge-a' })).toBeNull();
+  });
+
+  it.each([
     { type: 'iou' as const, status: 2 as const },
     { type: 'iol' as const, status: 0 as const },
   ])('downloads one snapshot for $type status $status in a nested lab', async ({ type, status }) => {

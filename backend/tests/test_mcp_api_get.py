@@ -63,6 +63,7 @@ DENIED = [
     "/api/labs/_/console-approvals",
     "/api/labs/_/startup-config-approvals",
     "/api/folders/_/delete-approvals",
+    "/api/labs/_/config-restore-approvals",
     "/api/library/snippets/export",  # exports
     "/api/library/snippets/7/export",
     "/api/library/snippets/files/a.yaml/export",
@@ -76,6 +77,7 @@ DENIED = [
     f"{LAB}/bundle",  # lab bundle archive: no assistant tooling (#696)
     f"{NODE}/config-backups",  # config backup listing: no assistant tooling (#428)
     f"{NODE}/config-backups/20260101T000000Z-stopped.tar",  # secret-bearing config archive
+    f"{NODE}/config-backups/diff",  # config diff text: no assistant tooling (#767)
     f"{NODE}/console",  # session launchers
     f"{NODE}/telnet",
     f"{NODE}/rdp",
@@ -236,6 +238,7 @@ READABLE_TEMPLATES = {
     _N,
     f"{_N}/console/headless",
     f"{_N}/console/headless/config/approvals/{{approval_id}}",
+    f"{_N}/config-backups/{{backup_name}}/restore/approvals/{{approval_id}}",
     f"{_N}/disks",
     f"{_N}/interfaces",
     f"{_N}/interfaces/v2",
@@ -275,7 +278,19 @@ def test_the_assistant_readable_routes_are_pinned():
         template for method, template in api_tokens.REST_PAT_ROUTES if method == "GET" and not is_denied(template)
     }
     assert readable == READABLE_TEMPLATES
-    assert len(READABLE_TEMPLATES) == 55
+    assert len(READABLE_TEMPLATES) == 56
+
+
+def test_the_config_restore_apply_is_not_an_assistant_read():
+    """#767 task 12b: applying an approved restore is the requesting token's
+    POST. The assistant's ``api_get`` is GET-only, so the apply route adds no
+    readable template and never appears in the assistant's window."""
+    template = (
+        "/api/labs/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/apply-restore"
+    )
+
+    assert ("GET", template) not in api_tokens.REST_PAT_ROUTES
+    assert template not in READABLE_TEMPLATES
 
 
 @pytest.mark.asyncio

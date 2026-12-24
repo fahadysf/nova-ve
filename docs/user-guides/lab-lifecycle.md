@@ -57,12 +57,28 @@ Choose **Export snapshot** in the node's right-click menu to download the existi
 
 ### Backing up node configuration
 
-Templates that declare a configuration recipe — VyOS does, for the saved `config.boot` in its live-boot persistence filesystem — offer **Back up configuration** in the node's right-click menu. The backup downloads the recipe's files from the node's own disk as a TAR archive with a manifest (capture time, method, per-file checksums, and which filesystem each file came from), so a recovery can be verified. Recipe paths are relative to a filesystem on the node's disk and may contain one wildcard segment (the VyOS recipe uses it for the boot version directory), so the capture also reaches files that live outside an inspectable operating system — the shipped VyOS rolling images included. The action needs `libguestfs-tools` installed on the host running the node — and on Ubuntu, the kernel images made readable for the service user (`sudo chmod 0644 /boot/vmlinuz-*`; kernel upgrades restore the restriction). No guest agent is required. See the [node configuration backup reference](../reference/node-config-backup.md) for the recipe schema, archive format and API.
+Templates that declare a configuration recipe — VyOS does, for the saved `config.boot` in its live-boot persistence filesystem — can have that configuration captured on demand with `POST /api/labs/{lab}/nodes/{node}/config-backup`. Capture is API-only; the node's right-click **Config backups…** dialog lists and downloads the captured archives and drives compare and restore, but never captures. The capture downloads the recipe's files from the node's own disk as a TAR archive with a manifest (capture time, method, per-file checksums, and which filesystem each file came from), so a recovery can be verified. Recipe paths are relative to a filesystem on the node's disk and may contain one wildcard segment (the VyOS recipe uses it for the boot version directory), so the capture also reaches files that live outside an inspectable operating system — the shipped VyOS rolling images included. The action needs `libguestfs-tools` installed on the host running the node — and on Ubuntu, the kernel images made readable for the service user (`sudo chmod 0644 /boot/vmlinuz-*`; kernel upgrades restore the restriction). No guest agent is required. See the [node configuration backup reference](../reference/node-config-backup.md) for the recipe schema, archive format and API.
 
 - **Stopped node:** the files are read from the node's disk (its overlay, or the base image before the first start). The capture is labelled `stopped-clean` in the manifest.
 - **Running node:** the platform first takes a point-in-time copy of the live disk through the hypervisor, then reads that copy. The guest is not paused, so the manifest labels the capture `crash-consistent` — like recovering configuration after a power cut. Save the configuration inside the guest first.
 
 The backup is read-only: the node's disk is never written to, and the platform never issues a command inside the guest. Missing optional recipe files are noted in the manifest; a missing required file fails the backup. Each node keeps its backups under its runtime directory, a new capture never overwrites an earlier one, and **wipe** keeps them; **Purge backups…** or deleting the node or lab removes them. The archive can contain private device configuration, so store and share it accordingly.
+
+### Comparing backups and the disk
+
+**Config backups…** in the node's right-click menu also compares sources. Pick a **baseline** archive and a **candidate** — another archive, or the node's **stopped disk** — and **Compare**. Every recipe file is listed as added, removed, changed or unchanged with its size, checksum and which disk filesystem it came from; changed text files show a bounded diff (at most 64 KiB per side and 200 diff lines, flagged `truncated` when cut). A disk comparison needs the node stopped and never creates an archive. If the files you expected differ from the backup, capture a fresh backup via the API after saving in the guest.
+
+### Restoring a configuration backup
+
+To put a node's configuration back from a backup — for example after a **wipe** reset the node but kept the archives. The recovery flow is **capture via the API → Wipe → Restore via Config backups… → Start**:
+
+1. **Stop the node.** Restoring reads and rewrites the stopped disk; a running node is refused, and the node stays down for the restore, so plan the downtime.
+2. Open **Config backups…** and choose **Restore** on the archive. The review lists every recipe file as **create**, **replace**, **unchanged** or **disk only** — restore never deletes, and files only on the disk are left untouched.
+3. Read the warnings. A `crash-consistent` archive (captured from a running node) may not reflect a clean shutdown. If the archive's template or image differs from the node's, the review says so and asks for an explicit acknowledgement before it can execute.
+4. **Restore.** The platform writes the reviewed files onto a staged copy of the disk, verifies each one reads back exactly as the archive's checksums, and only then swaps the disk — replaced files keep their ownership and permissions, newly created ones land `root:root` `0600`. If the node's configuration changed since the review, the restore refuses as stale: review again and retry.
+5. **Start the node** and check the configuration came back.
+
+A restore requested by an API token works differently: the token's request waits in the **Configuration restore approvals** panel of your profile, you approve or deny it there, and the token then applies it by id within ten minutes of the request.
 
 ## Exporting and importing a lab bundle
 

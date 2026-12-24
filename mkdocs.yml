@@ -144,6 +144,9 @@ nav:
       - Multi-host clusters: development/cluster.md
       - Design system adoption: development/design-system.md
       - Deployment contract: development/deployment-contract.md
+      - Design specs:
+          - T3 configuration diff and restore: superpowers/specs/2026-12-22-t3-config-diff-restore-design.md
+          - T3 implementation plan: superpowers/plans/2026-12-22-t3-config-diff-restore.md
       - Research notes:
           - Directional link impairment: development/link-research/link-impairment.md
           - Endpoint packet capture: development/link-research/endpoint-packet-capture.md

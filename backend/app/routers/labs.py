@@ -22,7 +22,9 @@ from typing import Annotated, Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.background import BackgroundTask
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -108,7 +110,7 @@ from app.services.node_catalog_service import NodeCatalogService
 from app.services.cloud_inventory_service import SharedCloudReferenceError
 from app.services.shared_network_service import patch_violation
 from app.services.node_runtime_service import NodeRuntimeError, NodeRuntimeService, resolve_template_disk_bus
-from app.services.node_config_backup import ConfigBackupError
+from app.services.node_config_backup import ConfigBackupError, _ARCHIVE_NAME_RE
 from app.services.cluster.protocol import ACTIVE_STATES, ClusterError
 from app.services.cluster.registry import cluster_registry
 from app.services.cluster.service import StartView, cluster_service
@@ -3374,6 +3376,293 @@ async def download_config_backup(
     except PermissionError:
         return _json_error(403, {"code": 403, "status": "fail", "message": "Access denied."})
     return _ConfigBackupDownload(data, node_id, backup_name)
+
+
+class ConfigBackupDiffRequest(BaseModel):
+    """Body of the config-backup diff route (#767): strict, no extra fields.
+
+    Both names must be published backup archive names — the same pattern the
+    readers enforce — so a body can never name a path outside the published
+    set, let alone traverse to one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    left_archive: str = Field(min_length=1, description="Published backup archive, the baseline.")
+    right_archive: str | None = Field(
+        default=None,
+        description="Published archive to compare against; omitted or null reads the stopped disk.",
+    )
+
+    @field_validator("left_archive", "right_archive")
+    @classmethod
+    def _published_archive_name(cls, value: str | None) -> str | None:
+        if value is not None and not _ARCHIVE_NAME_RE.fullmatch(value):
+            raise ValueError("archive names must be published backup archive names")
+        return value
+
+
+@router.post(
+    "/{lab_path:path}/nodes/{node_id}/config-backups/diff",
+    dependencies=[LAB_ACCESS],
+    summary="Compare a configuration backup against another source",
+)
+async def diff_config_backups(
+    lab_path: str,
+    node_id: int,
+    body: ConfigBackupDiffRequest,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Review what changed between a verified backup and a second source (#767).
+
+    With ``right_archive`` both sides are published archives; without it the
+    right side is the node's own stopped disk. The result carries provenance
+    and bounded text diffs; configuration payload bytes never reach logs or
+    the audit trail.
+    """
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+        result, cancelled = await run_mutation(
+            lambda: NodeRuntimeService().diff_config_backups(
+                data, node_id, body.left_archive, body.right_archive
+            )
+        )
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+    except ConfigBackupError as e:
+        return _json_error(e.status, {"code": e.status, "status": "fail", "message": e.message})
+    except NodeRuntimeError as e:
+        return _json_error(400, {"code": 400, "status": "fail", "message": str(e)})
+    except PermissionError as e:
+        return _json_error(403, {"code": 403, "status": "fail", "message": str(e)})
+    if cancelled:
+        raise asyncio.CancelledError
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Node configuration diff.",
+        "data": result,
+    }
+
+
+class ConfigBackupRestoreReviewRequest(BaseModel):
+    """Body of the restore-review route (#767): strict, no extra fields.
+
+    The archive name travels in the path and is validated by the strict
+    archive loader itself, so the body carries nothing but the mismatch
+    acknowledgement flag.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    acknowledge_mismatch: bool = Field(
+        default=False,
+        description="Acknowledge a template/image mismatch between the archive and the node.",
+    )
+
+
+_RESTORE_DIGEST_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+
+class ConfigBackupRestoreRequest(BaseModel):
+    """Body of the restore route (#767, task 10; branched for tokens in task 12).
+
+    A signed-in session must name ``review_digest``: the digest a restore
+    review returned; it must be 64 hexadecimal characters (either case,
+    normalized lower) so the body can only name a review, never smuggle
+    content. A personal access token leaves it out — its POST asks for a
+    pending approval instead of executing (``lab_config_restore_approvals``),
+    and the approval binds the review the server computed. The archive name
+    travels in the path and is validated by the strict archive loader itself.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    review_digest: str | None = Field(
+        default=None,
+        description="Digest of a current restore review (signed-in sessions only).",
+    )
+    acknowledge_mismatch: bool = Field(
+        default=False,
+        description="Acknowledge a template/image mismatch between the archive and the node.",
+    )
+
+    @field_validator("review_digest")
+    @classmethod
+    def _hex_review_digest(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _RESTORE_DIGEST_RE.fullmatch(value):
+            raise ValueError("review_digest must be 64 hexadecimal characters")
+        return value.lower()
+
+
+@router.post(
+    "/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/restore-review",
+    dependencies=[LAB_ACCESS],
+    summary="Review what restoring a configuration backup would change",
+)
+async def review_config_backup_restore(
+    lab_path: str,
+    node_id: int,
+    backup_name: str,
+    body: ConfigBackupRestoreReviewRequest,
+    current_user: UserRead = Depends(get_current_user),
+):
+    """Preview exactly what restoring a verified backup would change (#767).
+
+    The current disk is the baseline and the archive the candidate; the
+    result lists every declared recipe path as a create/replace/unchanged/
+    disk-only action with per-side provenance and digests, and a
+    ``review_digest`` binding the whole review once every mismatch is
+    acknowledged. A preview only: nothing is written to the guest, no
+    archive is published and nothing is restored. Configuration payload
+    bytes never reach logs or the audit trail.
+    """
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+        result, cancelled = await run_mutation(
+            lambda: NodeRuntimeService().review_config_backup_restore(
+                data, node_id, backup_name, body.acknowledge_mismatch
+            )
+        )
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+    except ConfigBackupError as e:
+        return _json_error(e.status, {"code": e.status, "status": "fail", "message": e.message, "reason": e.reason})
+    except NodeRuntimeError as e:
+        return _json_error(400, {"code": 400, "status": "fail", "message": str(e)})
+    except PermissionError as e:
+        return _json_error(403, {"code": 403, "status": "fail", "message": str(e)})
+    if cancelled:
+        raise asyncio.CancelledError
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Node configuration restore review.",
+        "data": result,
+    }
+
+
+@router.post(
+    "/{lab_path:path}/nodes/{node_id}/config-backups/{backup_name}/restore",
+    dependencies=[LAB_ACCESS],
+    summary="Restore a reviewed configuration backup into a stopped node",
+)
+async def restore_config_backup(
+    lab_path: str,
+    node_id: int,
+    backup_name: str,
+    body: ConfigBackupRestoreRequest,
+    request: Request,
+    current_user: UserRead = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Restore a verified backup archive into the node's stopped disk (#767).
+
+    A personal access token does not execute the restore: it asks for a
+    pending approval bound to the computed review, which the account's
+    signed-in user decides (``lab_config_restore_approvals``, #767 task 12).
+    A signed-in session executes directly: the body's ``review_digest`` must
+    match a review recomputed against the node's current disk under the node
+    lifecycle lock — a changed disk, recipe, archive or unacknowledged
+    identity mismatch refuses with the typed reason before anything is
+    written. The restore writes only through a staged disk published
+    crash-safely over the node's effective disk; a review with nothing to
+    write answers ``unchanged`` without touching the disk. The audit trail
+    records only archive name/digest, review digest, counts and the outcome —
+    never configuration payload or diff text.
+    """
+    from app.routers import lab_config_restore_approvals
+
+    principal = getattr(request.state, "api_token", None)
+    if principal is not None:
+        return await lab_config_restore_approvals.request_restore_approval(
+            lab_path, node_id, backup_name, body.acknowledge_mismatch, principal, db,
+        )
+    if body.review_digest is None:
+        raise RequestValidationError([{
+            "type": "missing", "loc": ("body", "review_digest"),
+            "msg": "Field required", "input": body.model_dump(),
+        }])
+
+    from app.services.node_disk_ops import DiskOpError
+
+    error: dict[str, Any] | None = None
+    data: dict[str, Any] | None = None
+    scoped_path = None
+    cancelled = False
+    try:
+        scoped_path = _existing_lab_path(lab_path)
+        data = await run_in_threadpool(_read_lab_data, scoped_path)
+        result, cancelled = await run_mutation(
+            lambda: NodeRuntimeService().restore_config_backup(
+                data, node_id, backup_name, body.review_digest, body.acknowledge_mismatch
+            )
+        )
+    except ConfigBackupError as e:
+        error = {"code": e.status, "status": "fail", "message": e.message, "reason": e.reason}
+    except DiskOpError as e:
+        error = {"code": e.code, "status": "fail", "message": str(e), "reason": e.reason}
+    except NodeRuntimeError as e:
+        error = {"code": 400, "status": "fail", "message": str(e)}
+    except PermissionError as e:
+        error = {"code": 403, "status": "fail", "message": str(e)}
+    except LegacyLabSchemaError as exc:
+        return _legacy_schema_response(exc)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _json_error(404, {"code": 404, "status": "fail", "message": "Lab does not exist (60038)."})
+
+    if error is not None:
+        if data is not None:
+            # The failure is audited with IDs, digests and the typed reason
+            # only, then the original error is answered unchanged.
+            await audit_service.record(
+                "node.config_backup_restore",
+                actor=current_user.username,
+                **audit_service.node_context(
+                    data,
+                    node_id,
+                    scoped_path,
+                    detail={
+                        "backup": backup_name,
+                        "review_digest": body.review_digest,
+                        "acknowledged_mismatch": body.acknowledge_mismatch,
+                        "outcome": "failed",
+                        "reason": error.get("reason") or "error",
+                    },
+                ),
+            )
+        return _json_error(error["code"], error)
+    if cancelled:
+        raise asyncio.CancelledError
+    detail = {
+        "backup": result["archive"]["name"],
+        "backup_digest": result["archive"]["manifest_sha256"],
+        "review_digest": result["review_digest"],
+        "counts": result["counts"],
+        "restore_outcome": result["outcome"],
+    }
+    await notify_after_mutation(
+        audit_service.record(
+            "node.config_backup_restore",
+            actor=current_user.username,
+            **audit_service.node_context(data, node_id, scoped_path, detail=detail),
+        ),
+        cancelled,
+    )
+    return {
+        "code": 200,
+        "status": "success",
+        "message": "Node configuration backup restored.",
+        "data": result,
+    }
 
 
 @router.get("/{lab_path:path}/nodes/{node_id}/wipe", dependencies=[LAB_ACCESS],

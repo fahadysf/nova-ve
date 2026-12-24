@@ -13,7 +13,9 @@ so a pull request fails on them instead of on a later audit:
                   and ``CONTRIBUTING.md``. The strict build checks neither
                   anchors nor the two root files.
 ``tables``        every Markdown table row has the header's number of cells.
-``paths``         repository paths quoted in inline code exist.
+``paths``         repository paths quoted in inline code exist. Implementation
+                  plans under ``docs/superpowers/plans/`` may name files they
+                  will create and are exempt from this existence check.
 ``private-terms`` none of the terms in the file named by
                   ``NOVA_VE_DOCS_DENYLIST`` occurs in the public docs. The
                   list is never committed: committing it would publish what
@@ -319,10 +321,20 @@ def _repo_path(root: Path, token: str) -> Optional[Path]:
     return root / str(candidate).rstrip("/")
 
 
+def _is_implementation_plan(root: Path, path: Path) -> bool:
+    try:
+        path.relative_to(root / "docs" / "superpowers" / "plans")
+    except ValueError:
+        return False
+    return path.suffix == ".md"
+
+
 def check_paths(root: Path, files: Optional[Sequence[Path]] = None) -> List[Finding]:
     findings: List[Finding] = []
     files = list(files) if files is not None else markdown_files(root)
     for path in files:
+        if _is_implementation_plan(root, path):
+            continue
         where = relative(root, path)
         for number, line in prose_lines(path):
             for span in _CODE_SPAN.finditer(line):
