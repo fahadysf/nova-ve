@@ -67,9 +67,18 @@ message that names the interface.
 
 ## Templates that attach one
 
-The FortiGate, Palo Alto and Aruba CX templates attach a management NIC on
-interface 0 and add an HTTPS console. A node created from one of them reaches
-its web interface through the NIC; see [Console access](console-access.md).
+These templates reserve interface 0 for management and add a second
+[web console](console-access.md). For static addresses, the forwarding
+target must match the address configured in the guest.
+
+| Template | Management address | Web console |
+| --- | --- | --- |
+| FortiGate, FortiAnalyzer, FortiManager, FortiWeb, Palo Alto | DHCP client | HTTPS |
+| Check Point Security Gateway | `10.0.0.111/24` | HTTPS |
+| FortiADC | `192.168.1.99/24` | HTTPS |
+| Huawei USG6000v | `192.168.0.1/24` | HTTPS on port 8443 |
+| OPNsense | `192.168.1.1/24` | HTTPS |
+| Cisco vWLC | `192.168.1.1/24` | HTTP |
 
 ## Limits
 
