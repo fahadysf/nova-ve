@@ -178,7 +178,7 @@ Running commands requires a template with a [console profile](../reference/conso
 | Cisco IOS family (IOS, IOS-XE, IOL, IOSv) | `show` followed by up to 15 words, optionally filtered once with `include`, `exclude`, `begin`, `section` or `count` | `ping` and `traceroute` to an address or a dotted name, with bounded options: at most 20 `repeat` probes and a `timeout` of 1 to 5 seconds |
 | VyOS | `show` followed by up to 15 words, optionally filtered with `match`, `no-match`, `count`, `no-more` or `strip-private` | `ping` with a **count** from 1 to 20, which VyOS needs or the ping never ends, and `traceroute` |
 
-Console commands require a local node with a telnet console. A command request on a node without a supported console profile is refused with `no_profile`.
+Console commands require a local node with a telnet console. It may be the node's first or second console: the assistant opens, reads, probes and types on whichever one is telnet, for example on a node whose first console is HTTPS or VNC. A command request on a node without a supported console profile is refused with `no_profile`.
 
 The read-only and diagnostic command tool rejects configuration commands, anything that reloads, erases, copies or writes, `debug`, `clear`, `terminal`, `enable` and `configure` typed as a command, anything that starts another session such as `ssh` or `telnet`, and any command with characters such as `;`, `&`, `$`, quotes or redirections. A command the profile does not recognize is refused. If one command is refused, none of the commands run on that node. Other nodes in a batch can still run.
 
@@ -203,7 +203,7 @@ With no console open, a command run opens a hidden session and closes it afterwa
 
 ### Reading a console
 
-The assistant can read up to 4,000 characters from the tail of your own open primary console on a node with or without a console profile. It uses the existing session without typing or opening a console. If you have no console open on that node, the assistant has no screen to read.
+The assistant can read up to 4,000 characters from the tail of your own open telnet console (the node's first or second one) on a node with or without a console profile. It uses the existing session without typing or opening a console. If you have no console open on that node, the assistant has no screen to read.
 
 For profile-less nodes, see [how screen reads are redacted](../lab-assistant/security.md#redaction-and-untrusted-output).
 
@@ -267,7 +267,7 @@ In Review mode, with console access on, you can ask the assistant for a troubles
 
 You can point the assistant at something you are looking at, instead of copying it into the message.
 
-- **Ask about this output.** Each built-in console tab (the primary console, not the second one) has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values redacted, up to 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
+- **Ask about this output.** Each built-in text console tab, for a node's first or second console, has an **Ask the assistant about this output** button. It opens the assistant with the request "Explain this output." and a chip, for example "Console: R1". The chip names the console; it is not the text. When you send, the server reads the screen of your own open console on that node (the last lines, with secret-looking values redacted, up to 4000 characters) and gives it to the model as data. The browser never sends screen text. Remove the chip to ask without it.
 - **Needs the tools and the console tools.** Asking about a screen needs both settings. Summarizing a recording needs tools and a model that can call them. While the assistant is enabled, the buttons remain visible and are disabled when a required tool setting is off. The console **Ask** button shows the reason beside it. The recording **Summarize** button shows the reason in a tooltip and also displays tool-related reasons beside the button. If you have no console open on that node, the assistant says so.
 - **Summarize a recording.** In the recordings list, select a recording and choose **Summarize with the assistant**. The chip names the recording. The server checks you may view it (administrators and the lab's owner see every recording, other users only their own; anything else is "not found"), and the assistant reads it with its recording tool, which is redacted and paged.
 - **Always observe.** A question about a screen or a recording runs in Observe mode whatever mode the panel shows, with no change tools and no Autonomous grant, like a hint.

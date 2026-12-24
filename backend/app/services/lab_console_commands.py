@@ -16,6 +16,9 @@ Safety rules, in order:
 * Nothing reaches the console before every precondition holds: the console
   snippets switch, the node, its profile, every command's class, a running node
   hosted here, a telnet console on loopback and a free console.
+* **Which console.** The server picks the node's telnet console, first or
+  second (:func:`text_console`), for runs, opening, probing and reading; no
+  request and no profile names one.
 * **One run per user.** A second run of the same user (or one while their
   snippet run is live) refuses (``run_in_progress``) before anything attaches.
 * **Relay.** The caller's own ready browser console on the node is used
@@ -791,6 +794,15 @@ def _console_screen(profile: console_profiles.ConsoleProfile | None, session: Re
         "profile": profile.id if profile is not None else None,
         "note": NO_PROFILE_READ_NOTE if profile is None else None,
     }
+
+
+def text_console(node: Mapping[str, Any] | None) -> str:
+    """The role of the node's telnet console (a node's two consoles differ in type).
+
+    ``primary`` for a node without a telnet second console, so a node with no
+    telnet console at all is refused (``console_not_telnet``) as before.
+    """
+    return "second" if str((node or {}).get("second_console") or "") == "telnet" else "primary"
 
 
 def _endpoint_in_use(
@@ -2252,7 +2264,7 @@ class ConsoleCommandService:
         return values, saved
 
     def _node_profile(self, user: UserRead, lab_data: Mapping[str, Any], node_id: int) -> tuple[dict, Any]:
-        """The node and its console profile, or the refusal that comes first."""
+        """The node and its console profile, bound to the node's telnet console, or the refusal that comes first."""
         if not get_settings().CONSOLE_SNIPPETS_ENABLED:
             raise ConsoleCommandError("feature_disabled")
         if not getattr(user, "html5", True):
@@ -2263,7 +2275,7 @@ class ConsoleCommandService:
         profile = console_profiles.profile_for_node(node)
         if profile is None:
             raise ConsoleCommandError("console_unsupported")
-        return node, profile
+        return node, dataclasses.replace(profile, console=text_console(node))
 
     def _context(
         self, *, user: UserRead, credential_id: str | None, lab_file: Path, lab_id: str, lab_data: Mapping[str, Any],
@@ -2909,11 +2921,12 @@ class ConsoleCommandService:
 
     async def open_console(
         self, *, user: UserRead, lab_file: str | Path, lab_id: str, lab_data: Mapping[str, Any], node_id: int,
-        request_open: Callable[[dict[str, Any]], AbstractContextManager[None]], console: str = "primary",
+        request_open: Callable[[dict[str, Any]], AbstractContextManager[None]],
         audit: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
-        """Ask the lab page to attach its built-in console, then wake a silent new relay."""
+        """Ask the lab page to attach its built-in text console, then wake a silent new relay."""
         lab_file, username = Path(lab_file), user.username
+        console = text_console((lab_data.get("nodes") or {}).get(str(node_id)))
         detail = {"node_id": node_id, "console": console, "outcome": "error", "already_open": False, "presses": 0}
         opened = False
         reason = None
@@ -3071,7 +3084,8 @@ class ConsoleCommandService:
         audit: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
         """Observe repeated idle lines with Enter and, on silence, the profile's redisplay key."""
-        lab_file, console, username = Path(lab_file), "primary", user.username
+        lab_file, username = Path(lab_file), user.username
+        console = text_console((lab_data.get("nodes") or {}).get(str(node_id)))
         detail: dict[str, Any] = {
             "node_id": node_id, "via": None, "presses": 0, "redisplay": False, "outcome": "error", "profile": None,
         }
@@ -3111,7 +3125,7 @@ class ConsoleCommandService:
                 )
                 detail["outcome"] = reason or "success"
                 return {
-                    "node_id": node_id, "via": detail["via"], "observed_line": observed, "exact": exact,
+                    "node_id": node_id, "console": console, "via": detail["via"], "observed_line": observed, "exact": exact,
                     "suggested": suggested, "lines": lines, "presses": detail["presses"], "profile": detail["profile"],
                     "note": "This node has no console profile. The probe used best-effort generic redaction."
                     if profile is None else None,
@@ -3237,7 +3251,7 @@ class ConsoleCommandService:
         node = ((lab_data or {}).get("nodes") or {}).get(str(node_id))
         profile = _screen_profile(node)
         recorder = self._automation()._recorder()
-        session = recorder.find_attached(Path(lab_file), lab_id, node_id, "primary", user.username)
+        session = recorder.find_attached(Path(lab_file), lab_id, node_id, text_console(node), user.username)
         screen = _console_screen(profile, session)
         if session is None:
             return {"open": False, "output_age_s": None, "input_pending": False, "leased": False, **screen}

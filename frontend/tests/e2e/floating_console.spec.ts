@@ -15,7 +15,8 @@ async function setUpConsoleLab(
   secondNode = false,
   onWebSocket?: (socket: WebSocketRoute) => void,
   onNodes?: (nodes: Record<string, { id: number; name: string; left: number }>) => void,
-  assistantToolsOff = false
+  assistantToolsOff = false,
+  assistantOn = false
 ) {
   const router = {
     id: 1, name: nodeName, type: 'qemu', template: 'linux', image: 'linux',
@@ -25,10 +26,12 @@ async function setUpConsoleLab(
   await page.route('**/api/**', async (route) => {
     const { pathname } = new URL(route.request().url());
     const ok = (data: unknown) => route.fulfill({ json: { code: 200, status: 'success', data } });
-    if (assistantToolsOff && pathname === '/api/lab-assistant/status') return ok({
+    if ((assistantToolsOff || assistantOn) && pathname === '/api/lab-assistant/status') return ok({
       enabled: true, configured: true, provider: { url: 'http://llm.test', model: 'm' }, usage: null,
       active_requests: 0, limits: {}, can_send: true, blocked_reason: null, target: null,
-      tools: { enabled: false, modes: [], max_tool_calls: 0 }
+      tools: assistantOn
+        ? { enabled: true, modes: ['observe'], max_tool_calls: 24, console: true }
+        : { enabled: false, modes: [], max_tool_calls: 0 }
     });
     if (pathname === '/api/auth') return ok({ username: 'admin', role: 'admin', html5: true });
     if (pathname === labApi) return ok({ id: 'lab-id', name: 'Console fixture lab', path: labPath, revision: 1 });
@@ -590,6 +593,39 @@ test('a snippet lease has no Stop button, and a refused stop shows its reason', 
   await captureLeaseBanner(page, 'dark-floating-390-error');
   expect(stops).toHaveLength(1);
 });
+
+// #790 — the assistant reads the node's telnet console, first or second.
+for (const [theme, layout, width] of [
+  ['dark', 'Floating', 1440], ['light', 'Floating', 1440], ['dark', 'Floating', 390], ['light', 'Tabbed', 390]
+] as const) {
+  test(`a second telnet console offers Ask about this output (${theme}, ${layout}, ${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    await page.context().addCookies([{
+      name: 'novaVeConsoleMode', value: layout.toLowerCase(), url: test.info().project.use.baseURL!
+    }]);
+    if (theme === 'light') {
+      await page.addInitScript(() => {
+        localStorage.setItem('nova-ve.appearance', JSON.stringify({ activeThemeId: 'light', themes: [] }));
+      });
+    }
+    await setUpConsoleLab(page, false, undefined, (nodes) => {
+      Object.assign(nodes['1'], { console: 'vnc', second_console: 'telnet' });
+    }, false, true);
+    await clickNodeConsole(page, 1, 'second');
+    const dialog = layout === 'Tabbed'
+      ? page.getByRole('dialog', { name: 'Console workspace' })
+      : page.getByRole('dialog', { name: `Console window for ${nodeName} (second)` });
+    await expect(dialog.frameLocator('iframe').getByRole('textbox', { name: 'Console input' })).toBeVisible();
+    const ask = dialog.getByTestId('console-ask-assistant');
+    await expect(ask).toBeVisible();
+    await expect(ask).toBeEnabled();
+    const box = (await ask.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+    const directory = process.env.NOVA_VE_E2E_SCREENSHOTS;
+    if (directory) await page.screenshot({ path: join(directory, `nova790-${theme}-${layout.toLowerCase()}-${width}.png`) });
+  });
+}
 
 test('the agent banner dot pulses only without reduced motion', async ({ page }) => {
   const { dialog, lease } = await openLeasedConsole(page, 'Floating', 'dark');

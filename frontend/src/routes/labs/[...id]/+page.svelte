@@ -2062,7 +2062,7 @@
                     nodeName={activeConsoleTabState.nodeName}
                     onRun={() => activeConsoleTabState && openSnippetRunner(activeConsoleTabState)}
                   />
-                  {#if assistantStatus?.enabled && activeConsoleTabState.mode === 'primary'}
+                  {#if assistantStatus?.enabled}
                     <AskAssistantButton
                       nodeName={activeConsoleTabState.nodeName}
                       blockedReason={askOutputBlockedReason(assistantStatus)}
@@ -2278,7 +2278,7 @@
                       onToggle={() => toggleRecording(tab)}
                     />
                     <SnippetRunButton nodeName={tab.nodeName} onRun={() => openSnippetRunner(tab)} />
-                    {#if assistantStatus?.enabled && tab.mode === 'primary'}
+                    {#if assistantStatus?.enabled}
                       <AskAssistantButton
                         nodeName={tab.nodeName}
                         blockedReason={askOutputBlockedReason(assistantStatus)}

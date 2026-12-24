@@ -1893,8 +1893,8 @@ TOOLS = {
         "console:config", RunConsoleCommands, _run_console_commands,
         False, False),
     "read_console": Tool(
-        "Read the redacted tail of the user's own open console, including on nodes without a console profile. "
-        "This never attaches or types. open is false when no console is open. profile is null for read-only console "
+        "Read the redacted tail of the user's own open telnet console (the node's first or second one), including "
+        "on nodes without a console profile. This never attaches or types. open is false when no console is open. profile is null for read-only console "
         "access with best-effort generic redaction.", "console:config", NodeTarget, _read_console),
     "export_running_config": Tool("Export running configuration using the packaged read-only snippet.", "console:config", HeadlessExport, _export_running_config, idempotent=False),
     "run_readonly_snippet": Tool("Run a supported, read-only snippet matching the node's image.", "console:config", HeadlessRun, _run_readonly_snippet, idempotent=False),

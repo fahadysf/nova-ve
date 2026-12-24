@@ -165,10 +165,10 @@ class Env:
             node_id=NODE_ID, commands=commands, allowed=allowed, audit=self.audit,
         )
 
-    async def browser(self, username="admin"):
+    async def browser(self, username="admin", mode="primary"):
         session = await self.recorder.start_session(
             lab_id=LAB_ID, lab_file=self.lab_file, lab_name="Test Lab", node_id=NODE_ID, node_name="r1",
-            target_host="127.0.0.1", target_port=self.fake.port, username=username, mode="primary",
+            target_host="127.0.0.1", target_port=self.fake.port, username=username, mode=mode,
             listen_host="127.0.0.1", attachment=secrets.token_hex(16),
         )
         reader, writer = await telnetlib3.open_connection(host="127.0.0.1", port=session.listen_port, term="xterm")
@@ -2548,3 +2548,75 @@ def test_a_missing_echo_still_fails_the_capture():
     with pytest.raises(cs.RunFailure) as failure:
         runner._capture(None, step, "something else\n")
     assert failure.value.reason == "echo_missing"
+
+
+# ---------------------------------------------------------------------------
+# The telnet console, first or second (#790)
+# ---------------------------------------------------------------------------
+
+
+def second_telnet_console(env, monkeypatch, primary):
+    """Give the node a ``primary`` console that is not telnet and the stand-in as its second console."""
+    env.lab_data["nodes"][str(NODE_ID)].update(console=primary, second_console="telnet")
+    env.lab_file.write_text(json.dumps(env.lab_data))
+    seed_runtime(monkeypatch, 1, console=primary, second_console="telnet", second_console_port=env.fake.port)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary", ["https", "vnc"])
+async def test_a_telnet_second_console_is_used_to_run_probe_read_and_configure(make_env, monkeypatch, primary):
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    second_telnet_console(env, monkeypatch, primary)
+    head = ws_hub.head_seq(EVENT_KEY)
+
+    headless = await env.run(["show vrrp"])
+    probed = await env.service.probe_prompt(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+    )
+    assert (headless.via, headless.status) == (lcc.VIA_HEADLESS, "succeeded")
+    assert (probed["console"], probed["via"], probed["observed_line"]) == ("second", "headless", "Router#")
+    await env.settled()
+
+    session, viewer = await env.browser(mode="second")
+    await viewer.type("\r")
+    await viewer.wait_for("Router#")
+    shared = await env.run(["show vrrp"])
+    read = env.service.read_console(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )
+    configured = await env.service.apply_config(
+        user=ADMIN, credential_id=None, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data,
+        node_id=NODE_ID, lines=["interface Loopback0"], save=False,
+    )
+
+    assert (shared.via, shared.status) == (lcc.VIA_SHARED, "succeeded")
+    assert read["open"] is True and "Router#" in read["text"]
+    assert (configured.status, env.fake.config_lines) == (lcc.CONFIG_APPLIED, ["interface Loopback0"])
+    assert await until(lambda: not session.console_busy)
+    assert {event["console"] for event in lease_events(head)} == {"second"}
+
+
+@pytest.mark.asyncio
+async def test_a_node_without_a_telnet_console_is_refused_as_before(make_env, monkeypatch):
+    env = await make_env(FakeIol(setup=False, mode="privileged"))
+    env.lab_data["nodes"][str(NODE_ID)].update(console="https", second_console="vnc")
+    seed_runtime(monkeypatch, env.fake.port, console="https", second_console="vnc", second_console_port=env.fake.port)
+
+    with pytest.raises(lcc.ConsoleCommandError) as run:
+        await env.run(["show vrrp"])
+    with pytest.raises(lcc.ConsoleCommandError) as probed:
+        await env.service.probe_prompt(
+            user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+        )
+    with pytest.raises(lcc.ConsoleCommandError) as opened:
+        await env.service.open_console(
+            user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, lab_data=env.lab_data, node_id=NODE_ID,
+            request_open=None,
+        )
+    read = env.service.read_console(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )
+
+    assert {error.value.reason for error in (run, probed, opened)} == {"console_not_telnet"}
+    assert read["open"] is False and not env.fake.received

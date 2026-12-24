@@ -797,16 +797,13 @@ def _local_specs() -> list[model.ToolSpec]:
             ),
             model.ToolSpec(
                 "open_console",
-                "Open or reconnect a running node's local built-in text console in the user's lab page. "
+                "Open or reconnect a running node's local built-in text console in the user's lab page. The server "
+                "picks the node's telnet console, first or second. "
                 "A newly attached blank console may receive up to three Enter presses. Returns opened, already_open, "
                 "presses, a redacted screen, and a reason if attachment timed out (not_opened) or the wake stopped. "
                 "If the console cannot be requested, returns a tool error.",
                 {
-                    "type": "object",
-                    "properties": {
-                        "node_id": {"type": "integer", "minimum": 1},
-                        "console": {"type": "string", "enum": ["primary", "second"], "default": "primary"},
-                    },
+                    "type": "object", "properties": {"node_id": {"type": "integer", "minimum": 1}},
                     "required": ["node_id"], "additionalProperties": False,
                 },
             ),
@@ -816,9 +813,9 @@ def _local_specs() -> list[model.ToolSpec]:
                 # error-by-error discovery it took before; kept short enough that the
                 # tool definitions stay within their size bound.
                 "Check a snippet draft (YAML); saves/runs nothing. "
-                "Skeleton (console: primary|second; errors: 1-32 regexes; step key command, not commands/send/expect): "
+                "Skeleton (console: primary|second, the telnet one; errors: 1-32 regexes; step key command, not commands/send/expect): "
                 "version: 1, id: show-if, name: Show interfaces, console: primary, prompt: '^R1#', "
-                "errors: ['^%'], steps: [{command: show interfaces}]. Pass probe node_id to check prompt.",
+                "errors: ['^%'], steps: [{command: show interfaces}]. Pass node_id to check prompt.",
                 {
                     "type": "object",
                     "properties": {
@@ -1676,12 +1673,11 @@ class AgentLoop:
             await self._autonomy(call, plan)
 
     async def _open_console(self, call: _Call) -> None:
-        node_id, console = call.args.get("node_id"), call.args.get("console", "primary")
-        if (set(call.args) - {"node_id", "console"} or type(node_id) is not int or node_id < 1
-                or console not in ("primary", "second")):
-            call.body = _error(422, 'Send a positive integer "node_id" and optionally "console" ("primary" or "second").')
+        node_id = call.args.get("node_id")
+        if set(call.args) != {"node_id"} or type(node_id) is not int or node_id < 1:
+            call.body = _error(422, 'Send exactly one argument, "node_id", as a positive integer.')
             return
-        await self._current_lab_console(call, node_id, console=console)
+        await self._current_lab_console(call, node_id, opening=True)
 
     async def _probe_console_prompt(self, call: _Call) -> None:
         node_id = call.args.get("node_id")
@@ -1690,7 +1686,7 @@ class AgentLoop:
             return
         await self._current_lab_console(call, node_id)
 
-    async def _current_lab_console(self, call: _Call, node_id: int, *, console: str | None = None) -> None:
+    async def _current_lab_console(self, call: _Call, node_id: int, *, opening: bool = False) -> None:
         """Run a local console tool against the open lab with its lab-bound grant."""
         from app.services import lab_console_commands, lab_tasks
         from app.services.console_recording import recording_lab_id
@@ -1716,9 +1712,9 @@ class AgentLoop:
                     user=user, lab_file=lab_file, lab_id=recording_lab_id(lab_file, data), lab_data=data, node_id=node_id,
                     audit=svc._console_audit(user, scoped, data, node_id),
                 )
-                if console is not None:
+                if opening:
                     result = await commands.open_console(
-                        **kwargs, console=console, request_open=lambda data: svc._console_open_request(self.turn, data),
+                        **kwargs, request_open=lambda data: svc._console_open_request(self.turn, data),
                     )
                 else:
                     result = await commands.probe_prompt(**kwargs)
@@ -1728,7 +1724,7 @@ class AgentLoop:
         except lab_console_commands.ConsoleCommandError as exc:
             call.body = _error(exc.code, exc.message, reason=exc.reason)
             return
-        if console is None:
+        if not opening:
             if result.get("reason") == "redacted":
                 self.prompt_observations[node_id] = None
             elif result.get("observed_line"):

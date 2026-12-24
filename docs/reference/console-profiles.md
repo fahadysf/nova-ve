@@ -18,7 +18,7 @@ console_type: telnet
 console_profile: vyos
 ```
 
-The value must match `^[a-z0-9][a-z0-9-]{0,63}$`. A malformed value rejects the template. An id that names no shipped profile is logged and kept, and the node is treated as having no profile. Running commands requires a supported profile and its declared text console. Reading your own open primary console works without a profile. The profile comes from the server-side template, never from the node's own data or the caller.
+The value must match `^[a-z0-9][a-z0-9-]{0,63}$`. A malformed value rejects the template. An id that names no shipped profile is logged and kept, and the node is treated as having no profile. Running commands requires a supported profile and a telnet console, first or second. The server picks the node's telnet console; a node's two consoles differ in type, so there is at most one. Reading your own open telnet console works without a profile. The profile comes from the server-side template, never from the node's own data or the caller.
 
 An imported or edited template that overrides a shipped template of the same type and name keeps the shipped template's `console_profile` unless it sets the key itself. Set `console_profile:` with no value to turn console commands off for the override.
 
@@ -31,7 +31,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | `version` | yes | The schema version, `1`. |
 | `id` | yes | The profile id, as above. |
 | `name` | yes | A display name, up to 80 characters. |
-| `console` | yes | Which declared console the profile drives: `primary` or `second`. |
+| `console` | yes | `primary` or `second`. Still required, but it no longer selects anything: every run uses the node's telnet console, whichever it is. |
 | `prompt` | yes | The idle prompt that means the console is ready to take a command. |
 | `modes` | yes | One to 16 named console states, each a pattern for its last line. Names match `^[a-z][a-z0-9_-]{0,31}$`; `prompt` is reserved. Flow steps refer to these names. Typical modes are `exec`, `config`, `login`, `password` and `setup`. A mode's pattern may name a capture group `host`: the part of a sign-in prompt that names the device's host, which binds a saved sign-in to the node (see the `login` flow). |
 | `pager` | no | A pattern for the "more" prompt of a pager. |
