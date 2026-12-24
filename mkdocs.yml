@@ -147,6 +147,7 @@ nav:
       - Design specs:
           - T3 configuration diff and restore: superpowers/specs/2026-12-22-t3-config-diff-restore-design.md
           - T3 implementation plan: superpowers/plans/2026-12-22-t3-config-diff-restore.md
+          - NVRAM recovery points: superpowers/specs/2026-12-24-nvram-recovery-points-design.md
       - Research notes:
           - Directional link impairment: development/link-research/link-impairment.md
           - Endpoint packet capture: development/link-research/endpoint-packet-capture.md
