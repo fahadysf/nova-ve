@@ -12,6 +12,7 @@ cpu: 4
 ram: 8192
 ethernet: 4
 console_type: telnet
+console_profile: paloalto
 second_console: https
 architecture: x86_64
 qemu_nic: virtio-net-pci

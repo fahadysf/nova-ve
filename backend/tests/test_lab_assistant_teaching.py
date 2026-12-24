@@ -38,7 +38,7 @@ from tests.test_lab_assistant_agent import (  # noqa: F401 - fixtures
 from tests.test_lab_assistant import parse_sse
 from tests.test_lab_assistant_review import said
 from tests.test_lab_build_api import labs  # noqa: F401 - fixture
-from tests.test_lab_tasks import LAB, console, seed, turn  # noqa: F401 - fixtures
+from tests.test_lab_tasks import LAB, console, seed, turn, write_lab  # noqa: F401 - fixtures
 from tests.test_snippet_library_api import RUNNING, store  # noqa: F401 - fixture
 
 pytestmark = pytest.mark.asyncio
@@ -344,7 +344,10 @@ async def test_probe_refusal_tells_the_model_to_use_the_open_console(client, who
 async def test_assistant_streams_open_console_while_waiting_and_reports_precondition_errors(
     client, labs, console, make_service, monkeypatch, audit_events, running,
 ):
-    seed(labs)
+    lab = seed(labs)
+    # A telnet second console behind a graphical primary: the server picks it (#790).
+    lab["nodes"]["1"].update(console="vnc", second_console="telnet")
+    write_lab(labs, LAB, lab)
     for mode in agent.MODES:
         assert "open_console" in agent.allowed_tools(mode, console=True)
         assert "open_console" not in agent.allowed_tools(mode, console=False)
@@ -358,7 +361,9 @@ async def test_assistant_streams_open_console_while_waiting_and_reports_precondi
     recorder = lcc.ConsoleRecordingService()
     commands = lcc.ConsoleCommandService(automation=lca.LabConsoleAutomationService(recorder=recorder))
     monkeypatch.setattr(lcc, "get_console_command_service", lambda: commands)
-    service = make_service(use(call("open_console", node_id=1, console="second")), say("The console did not attach."))
+    spec, = (item for item in agent.tool_specs("observe", True) if item.name == "open_console")
+    assert list(spec.parameters["properties"]) == ["node_id"]
+    service = make_service(use(call("open_console", node_id=1)), say("The console did not attach."))
     response = await client.post(f"{BASE}/turns", json={"message": "Open the second console.", "lab": LAB})
     assert response.status_code == 202, response.text
     record_ = service._turns[response.json()["data"]["id"]]

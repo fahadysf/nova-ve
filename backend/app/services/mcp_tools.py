@@ -40,7 +40,7 @@ from app.schemas.lab_operations import LAB_ID_HEADER, OperationDetail, Operation
 from app.schemas.network import NetworkType
 from app.schemas.node import ConsoleMode, PrimaryConsoleMode
 from app.services import console_profiles
-from app.services.console_snippets import clean_console_text
+from app.services.console_snippets import clean_clipped_text, clean_console_text
 from app.services.folder_service import _normalize_folder_path, account_folder
 from app.services.lab_auto_layout import LayoutOptions
 from app.services.lab_authoring import CloneRequest
@@ -1390,18 +1390,24 @@ async def _list_recordings(request, principal, credential, args):
     return {"recordings": [_subset(item, fields) for item in items], "next_offset": offset}
 
 
-def _redact_console_text(node: dict | None, text: str) -> str:
+def _redact_console_text(node: dict | None, text: str, removed: bool = False) -> str:
     """``text`` read from a node's console, redacted before a tool returns it.
 
     The node's console profile, then the patterns of every shipped profile
-    (which also cover a node without a profile). Stored files keep their
-    original text; only what the tools return is redacted. Blocking: call it
-    through :func:`_redact_console`.
+    (which also cover a node without a profile). ``removed`` marks a node no
+    longer in its lab: its platform is unknown, so every profile's own-platform
+    rules apply too. Stored files keep their original text; only what the tools
+    return is redacted. Blocking: call it through :func:`_redact_console`.
     """
     profile = console_profiles.profile_for_node(node) if isinstance(node, dict) else None
     try:
-        if profile is not None:
-            text = console_profiles.redact_output(profile, text)
+        profiles = [profile] if profile is not None else []
+        if removed:
+            profiles = [
+                each for each in console_profiles.load_profiles().values() if each.redact_local or each.keyless_json
+            ]
+        for each in profiles:
+            text = console_profiles.redact_output(each, text)
         return console_profiles.redact_generic(text)
     except console_profiles.ConsoleProfileError:
         raise ToolError(503, "Console text cannot be redacted right now, so it is not returned.") from None
@@ -1411,11 +1417,12 @@ async def _redact_console(principal, filename: str, node_id: object, text: str) 
     """Read the profile only from an authorized snapshot, then redact off-loop."""
     if not text:
         return text
-    node = None
+    node, removed = None, False
     if node_id is not None:
         _, data = await _authorized_snapshot(principal, filename)
         node = (data.get("nodes") or {}).get(str(node_id))
-    return await asyncio.to_thread(_redact_console_text, node, text)
+        removed = node is None
+    return await asyncio.to_thread(_redact_console_text, node, text, removed)
 
 
 _RUN_FIELDS = "id node_id node_name snippet_id status reason started_at finished_at unresolved_settings headless"
@@ -1445,11 +1452,10 @@ async def _read_recording(request, principal, credential, args):
     )
     # The id is "<node id>--<file>": the route above has already validated it.
     node_dir = args.recording_id.partition("--")[0]
-    text = clean_console_text(result["data"]["text"])
-    if result["data"].get("truncated"):
-        # Only the end of a long log is read: its first line may start inside
-        # a keyword (``cret 0 X``) that no redaction recognizes. Drop it.
-        text = text.partition("\n")[2]
+    # Only the end of a long log is read: its first line may start inside a
+    # keyword that no redaction recognizes, so it is dropped.
+    clean = clean_clipped_text if result["data"].get("truncated") else clean_console_text
+    text = clean(result["data"]["text"])
     text = await _redact_console(principal, filename, int(node_dir) if node_dir.isdigit() else None, text)
     end = args.offset + args.limit
     return {
@@ -1893,8 +1899,8 @@ TOOLS = {
         "console:config", RunConsoleCommands, _run_console_commands,
         False, False),
     "read_console": Tool(
-        "Read the redacted tail of the user's own open console, including on nodes without a console profile. "
-        "This never attaches or types. open is false when no console is open. profile is null for read-only console "
+        "Read the redacted tail of the user's own open telnet console (the node's first or second one), including "
+        "on nodes without a console profile. This never attaches or types. open is false when no console is open. profile is null for read-only console "
         "access with best-effort generic redaction.", "console:config", NodeTarget, _read_console),
     "export_running_config": Tool("Export running configuration using the packaged read-only snippet.", "console:config", HeadlessExport, _export_running_config, idempotent=False),
     "run_readonly_snippet": Tool("Run a supported, read-only snippet matching the node's image.", "console:config", HeadlessRun, _run_readonly_snippet, idempotent=False),

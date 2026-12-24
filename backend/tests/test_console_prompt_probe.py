@@ -83,6 +83,7 @@ async def test_probe_stops_at_two_idle_redraws_and_releases(make_env, shared):
 
     via, profile = ("shared", "ios") if shared else ("headless", None)
     assert (result["via"], result["presses"], result["profile"]) == (via, 2, profile)
+    assert result["console"] == "primary"
     assert result["observed_line"] == result["lines"][-1] == "Router#"
     assert result["suggested"] == r"^[\w.-]+\#\s*$"
     assert fake.received[received:] == ["\r", "\r"]
