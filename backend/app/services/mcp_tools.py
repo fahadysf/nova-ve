@@ -40,7 +40,7 @@ from app.schemas.lab_operations import LAB_ID_HEADER, OperationDetail, Operation
 from app.schemas.network import NetworkType
 from app.schemas.node import ConsoleMode, PrimaryConsoleMode
 from app.services import console_profiles
-from app.services.console_snippets import clean_console_text
+from app.services.console_snippets import clean_clipped_text, clean_console_text
 from app.services.folder_service import _normalize_folder_path, account_folder
 from app.services.lab_auto_layout import LayoutOptions
 from app.services.lab_authoring import CloneRequest
@@ -1445,11 +1445,10 @@ async def _read_recording(request, principal, credential, args):
     )
     # The id is "<node id>--<file>": the route above has already validated it.
     node_dir = args.recording_id.partition("--")[0]
-    text = clean_console_text(result["data"]["text"])
-    if result["data"].get("truncated"):
-        # Only the end of a long log is read: its first line may start inside
-        # a keyword (``cret 0 X``) that no redaction recognizes. Drop it.
-        text = text.partition("\n")[2]
+    # Only the end of a long log is read: its first line may start inside a
+    # keyword that no redaction recognizes, so it is dropped.
+    clean = clean_clipped_text if result["data"].get("truncated") else clean_console_text
+    text = clean(result["data"]["text"])
     text = await _redact_console(principal, filename, int(node_dir) if node_dir.isdigit() else None, text)
     end = args.offset + args.limit
     return {

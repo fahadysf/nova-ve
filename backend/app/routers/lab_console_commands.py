@@ -80,6 +80,13 @@ _EXAMPLES = (
     "show running-config", "show configuration commands", "show log",
     "ping 10.0.0.1", "ping 10.0.0.1 repeat 3", "ping 10.0.0.1 count 3", "traceroute 10.0.0.1",
 )
+# Platforms whose command syntax the list above does not fit, by profile id.
+_PLATFORM_EXAMPLES = {
+    "paloalto": (
+        "show system info", "show interface all", "show routing route", "show arp all", "show session info",
+        "show log system receive_time in last-15-minutes", "ping count 3 host 10.0.0.1", "traceroute host 10.0.0.1",
+    ),
+}
 _BLOCKED_WORDS_SHOWN = 200
 # How long a stop waits for the run to back out before it answers (#611).
 _STOP_SETTLE = 2.0
@@ -304,7 +311,7 @@ def _profile_view(node: dict, lab_id: str) -> ProfileView:
             login=_flags(lab_id, node), note=NO_PROFILE_READ_NOTE,
         )
     shown: dict[str, list[str]] = {console_profiles.READ_ONLY: [], console_profiles.DIAGNOSTIC: []}
-    for example in _EXAMPLES:
+    for example in _PLATFORM_EXAMPLES.get(profile.id, _EXAMPLES):
         try:
             kind = console_profiles.classify_command(profile, example)
         except ValueError:

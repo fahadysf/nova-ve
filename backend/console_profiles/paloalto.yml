@@ -1,0 +1,105 @@
+# Copyright (c) 2026 Fahad Yousuf <fahadysf@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# Console profile (#790): Palo Alto PAN-OS operational mode, read-only. There
+# is no config, save or snapshot section: configuration stays in #584.
+# Checked against PAN-OS 11.2.5. In its default CLI mode PAN-OS redraws the
+# echo and completes abbreviated words on space, so every run first switches
+# scripting mode on: the echo is then literal, `?` and Tab do nothing,
+# abbreviations are not accepted and the pager is off.
+version: 1
+id: paloalto
+name: Palo Alto PAN-OS
+console: primary
+# Ready = the operational mode prompt, `admin@PA-VM> `, with an HA state or a
+# virtual system in parentheses: `admin@PA-VM(active)> `.
+prompt: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+(\([A-Za-z0-9._-]+\)){0,3}>[ \t]*$'
+modes:
+  # Configuration mode: `admin@PA-VM# `, after an `[edit]` line.
+  config: '(?m)^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+(\([A-Za-z0-9._-]+\)){0,3}#[ \t]*$'
+  # The host group binds a saved sign-in to the node's own host name (#619).
+  # `Last login: ...`, printed after a sign-in, is not a sign-in prompt.
+  login: '(?m)^(?!Last login:)(?P<host>[A-Za-z0-9._-]+) login:[ \t]*$'
+  password: '(?m)^Password:[ \t]*$'
+  # A question nothing answers: a yes/no confirmation (`(y or n)`, the
+  # `(y/n)[n]?` of zero touch provisioning) and the password change forced at
+  # the first sign-in or on expiry.
+  confirm: '(?m)^(.*\((y or n|y/n|yes/no)\)(\[[^\]]{0,10}\])?[ \t]*\??|(Enter (old|new)|Confirm|Old|New|Retype new) password[ \t]*:)[ \t]*$'
+pager: '(?m)^[ \t]*(lines [0-9]+-[0-9]+|\(END\)|--more--)[ \t]*$'
+errors:
+  - '(?m)^[ \t]*Invalid syntax\.[ \t]*$'
+  - '(?m)^[ \t]*Unknown command: .*$'
+  - '(?m)^[ \t]*(Server|Validation) [Ee]rror ?:.*$'
+flows:
+  login:
+    - {when: login, send: "{{username}}"}
+    - {when: password, send: "{{password}}", secret: true}
+  # `set` is a blocked word ad hoc; it runs only here. Scripting mode turns
+  # the pager off, and leaving it turns the pager back on.
+  paging_off: [set cli scripting-mode on]
+  paging_restore: [set cli scripting-mode off]
+  config_exit: [exit]
+verbs:
+  # An allow list of `show` subtrees: anything else, including a future
+  # command, is refused. One `match` or `except` filter with a plain word.
+  read_only:
+    - '^show (clock|ntp|jobs (all|pending|processed|id [0-9]{1,10})|system (info|resources|logdb-quota|software status|disk-space( files)?|environmentals( (fans|power|thermal))?))( \| (match|except) [A-Za-z0-9][A-Za-z0-9._:/+-]*)?$'
+    - '^show (interface|arp|mac|vlan|virtual-wire) [A-Za-z0-9][A-Za-z0-9._/-]*( \| (match|except) [A-Za-z0-9][A-Za-z0-9._:/+-]*)?$'
+    - '^show (neighbor|lldp|lacp|zone-protection|dhcp (client|server)|counter (global|interface))( [A-Za-z0-9][A-Za-z0-9._:/+-]*){0,12}( \| (match|except) [A-Za-z0-9][A-Za-z0-9._:/+-]*)?$'
+    - '^show (routing|advanced-routing|high-availability)( [A-Za-z0-9][A-Za-z0-9._:/+-]*){1,12}( \| (match|except) [A-Za-z0-9][A-Za-z0-9._:/+-]*)?$'
+    - '^show vpn (gateway|tunnel|ike-sa|ipsec-sa)( [A-Za-z0-9][A-Za-z0-9._:/+-]*){0,6}( \| (match|except) [A-Za-z0-9][A-Za-z0-9._:/+-]*)?$'
+    - '^show session (info|meter|id [0-9]{1,10}|all( filter( [A-Za-z0-9][A-Za-z0-9._:/+-]*){2,12})?)( \| (match|except) [A-Za-z0-9][A-Za-z0-9._:/+-]*)?$'
+    - '^show running (security-policy|nat-policy|pbf-policy|qos-policy|decryption-policy|authentication-policy|application-override-policy|dos-policy|ippool|global-ippool|resource-monitor|rule-use)( [A-Za-z0-9][A-Za-z0-9._:/+-]*){0,12}( \| (match|except) [A-Za-z0-9][A-Za-z0-9._:/+-]*)?$'
+    # Named forms only: other `show user` forms take a server and credentials
+    # on the line and connect to it.
+    - '^show user (ip-user-mapping (all( option (count|detail))?( type [A-Za-z-]+)?|ip [0-9A-Fa-f.:/]+)|group (list|name [A-Za-z0-9._:/+-]+)|group-mapping (statistics|state [A-Za-z0-9._-]+))( \| (match|except) [A-Za-z0-9][A-Za-z0-9._:/+-]*)?$'
+    # A time window is required: without one the whole log is printed.
+    # Filters are listed: `csv-output` adds the changed values to a config log.
+    - '^show log (system|config|traffic|threat)( direction equal (backward|forward))? receive_time in last-(60-seconds|15-minutes|hour)( (direction|src|dst|sport|dport|app|rule|action|severity|subtype|eventid|object|client|cmd|result) (in|not-in|equal|not-equal) [A-Za-z0-9][A-Za-z0-9._:/+-]*){0,4}( \| (match|except) [A-Za-z0-9][A-Za-z0-9._:/+-]*)?$'
+  # `count` is required: PAN-OS ping otherwise runs until interrupted. Every
+  # allowed ping ends inside the step timeout; a slow traceroute is interrupted.
+  diagnostic:
+    - '^ping( source [0-9A-Fa-f.:]{2,45})? count ([1-9]|1[0-9]|20)( (source [0-9A-Fa-f.:]{2,45}|interval [12]|size [0-9]{1,4}|ttl [0-9]{1,3}|tos [0-9]{1,3}|no-resolve yes|do-not-fragment yes|inet6 yes)){0,6} host [A-Za-z0-9:][A-Za-z0-9._:-]*$'
+    - '^traceroute( (source [0-9A-Fa-f.:]{2,45}|no-resolve yes|ipv4 yes|ipv6 yes|max-ttl ([1-9]|[12][0-9]|30)|wait [1-5])){0,5} host [A-Za-z0-9:][A-Za-z0-9._:-]*$'
+  # None of these matches an allow pattern; they are named so the refusal
+  # says why, and so a later, wider allow pattern cannot reach them.
+  deny:
+    # The configuration, with password hashes, keys and SNMP communities.
+    - '(?i)^show config( .*)?$'
+    - '(?i)^show system state( .*)?$'
+    # Endless.
+    - '(?i)^show system resources follow( .*)?$'
+    - '(?i)^show netstat( .*)?$'
+    # Contact a directory server named (or credentialed) on the line.
+    - '(?i)^show user group-selection( .*)?$'
+    - '(?i)^show user group-mapping naming-context( .*)?$'
+    # Session cookies and keys.
+    - '(?i)^show [^|]*cookie[^|]*$'
+    - '(?i)^show system setting ssl-decrypt( .*)?$'
+  blocked_words: [
+    configure, set, commit, delete, clear, request, debug, test, check, load, save, revert, edit,
+    rename, copy, move, run, validate, diff, find, ls, less, tail, grep, view-pcap, tcpdump, schedule,
+    scp, tftp, ftp, ssh, telnet, target, exit, quit, logout, reboot, restart, shutdown,
+  ]
+# Group 1 is kept; the rest of the match becomes [redacted]. Covers the curly,
+# `set`, XML and JSON forms of the configuration, wherever a console shows
+# them. Line by line: a value the device prints on a line of its own (JSON of
+# an uncommitted change) is not recognised.
+redact:
+  # Values PAN-OS prints encrypted with the master key, after any keyword.
+  - '(-AQ==)[A-Za-z0-9+/=]+'
+  # Password hashes (crypt), after any keyword.
+  - '(\$(1|5|6|2[aby])\$)[A-Za-z0-9./$=,]+'
+  # `phash X;`, `set ... pre-shared-key key X`, `snmp-community-string X;`.
+  - '(?i)^(.*?(?<![\w-])(?=[abcgkmpsuv])(phash|password|bind-password|secure-proxy-password|group-password|uninstall-password|passphrase|passcode|secret|client-secret|secret-access-key|access-key-id|key|api-key|auth-key|authkey|vm-auth-key|auth-code|private-key|master-key|agent-override-key|authentication-key|authpwd|privpwd|community|snmp-community-string|kerberos-keytab)[ \t]+)\S.*$'
+  # Longer names the list above cannot reach (its keywords stand alone).
+  - '(?i)^(.*?(?<![\w-])(?=[acdnosw])(wmi-password|data-access-password|old-password|new-password|admin-override-password|new-master-key|old-master-key|current-master-key|agent-user-override-key|otp)[ \t]+)\S.*$'
+  # XML, with or without attributes: `<phash>X</phash>`.
+  - '(?i)(<(phash|password|bind-password|secure-proxy-password|group-password|uninstall-password|wmi-password|passphrase|passcode|secret|client-secret|secret-access-key|access-key-id|key|api-key|auth-key|authkey|vm-auth-key|auth-code|private-key|master-key|agent-override-key|agent-user-override-key|authentication-key|authpwd|privpwd|community|snmp-community-string|kerberos-keytab)([ \t][^<>]{0,200})?>)[^<]+'
+  # JSON keys the shared JSON pattern does not know.
+  - '(?i)("(snmp-community-string|authpwd|privpwd|phash)"[ \t]*:[ \t]*")([^"\\]|\\.)*'
+  # `Name: value` tables.
+  - '(?i)^(.*?\b(?=[acps])(password|passphrase|secret|community string|snmp[ .]community|authentication key|auth key|pre-?shared key)[ \t]*:[ \t]*)\S.*$'
+  # `ftp export ... to user:password@host`.
+  - '(\bto [A-Za-z0-9._-]{1,64}:)[^ \t]+(?=@)'
+limits: {step_timeout: 60, run_timeout: 150, max_output_bytes: 262144, per_command_chars: 20000}

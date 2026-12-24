@@ -724,6 +724,88 @@ IOS_REPLACE_LOGS = (
 )
 
 
+PANOS_COLUMNS = 80
+PANOS_INFO = ["hostname: r1", "ip-address: 192.0.2.10", "model: PA-VM", "sw-version: 11.2.5"]
+PANOS_PING = ["1 packets transmitted, 1 received, 0% packet loss, time 0ms"]
+
+
+class FakePanos(_Console):
+    """A PAN-OS VM's serial console (#790).
+
+    ``<host> login:``, ``Password:`` without echo, ``Last login: ...`` and the
+    operational prompt ``admin@<host>>``. Until ``set cli scripting-mode on`` it
+    is in its default mode: a typed line wraps at the screen edge (space, CR,
+    inside a word too) and output is framed by the pager's sequences. ``^C`` at
+    an idle prompt draws nothing. ``configure`` enters ``admin@<host>#`` until
+    ``exit``.
+    """
+
+    SILENT_MODES = frozenset({"password"})
+
+    def __init__(self, *, username: str = "admin", password: str = "Pw-1", host: str = "r1") -> None:
+        super().__init__()
+        self.username = username
+        self.password = password
+        self.host = host
+        self.mode = "login"
+        self.login_name = ""
+        self.scripting = False
+
+    def prompt(self) -> str:
+        return {
+            "login": f"{self.host} login: ", "password": "Password: ",
+            "op": f"admin@{self.host}> ", "config": f"admin@{self.host}# ",
+        }[self.mode]
+
+    async def on_connect(self, send) -> None:
+        await send("\r\n\r\n" + self.prompt())
+
+    async def interrupt(self, send) -> None:
+        pass
+
+    async def echo(self, char, send) -> None:
+        await send(char)
+        if not self.scripting and (len(self.prompt()) + len(self.typed) + 1) % PANOS_COLUMNS == 0:
+            await send(" \r")
+
+    async def output(self, send, lines: list[str]) -> None:
+        text = "".join(line + "\r\n" for line in lines)
+        if self.scripting:
+            await send(text + "\r\n")
+        else:
+            await send("\x1b[?1h\x1b=\r\r\n" + text + "\r\x1b[K\x1b[?1l\x1b>\r\n")
+
+    async def answer(self, line: str, send) -> None:
+        if self.mode == "login":
+            if line:
+                self.login_name, self.mode = line, "password"
+            await send(self.prompt())
+            return
+        if self.mode == "password":
+            if (self.login_name, line) == (self.username, self.password):
+                self.mode = "op"
+                await send("Last login: Thu Jan  1 00:00:00 on ttyS0\r\n\r\n\r\n" + self.prompt())
+            else:
+                self.mode = "login"
+                await send("\r\nLogin incorrect\r\n" + self.prompt())
+            return
+        if line in ("set cli scripting-mode on", "set cli scripting-mode off"):
+            self.scripting = line.endswith(" on")
+        elif line == "configure" and self.mode == "op":
+            self.mode = "config"
+            await send("Entering configuration mode\r\n[edit]                    \r\n")
+        elif line == "exit" and self.mode == "config":
+            self.mode = "op"
+            await send("Exiting configuration mode\r\n")
+        elif line == "show system info":
+            await self.output(send, PANOS_INFO)
+        elif line.startswith("ping count "):
+            await self.output(send, PANOS_PING)
+        elif line:
+            await send("\r\n\r\nInvalid syntax.\r\n")
+        await send(self.prompt())
+
+
 class CheckpointIol(FakeIol):
     """An IOL router whose ``unix:`` file system holds configuration checkpoints (#563).
 

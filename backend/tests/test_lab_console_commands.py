@@ -35,7 +35,7 @@ from app.services.ws_hub import ws_hub
 from tests.console_fakes import IOL_BANNER as IOL_BANNER_TEXT
 from tests.console_fakes import IOS_CONFIG_LOG
 from tests.console_fakes import IOL_VRRP
-from tests.console_fakes import FakeIol, FakeVyos
+from tests.console_fakes import FakeIol, FakePanos, FakeVyos
 from tests.test_console_snippets import LAB_ID, NODE_ID, FakeLibrary, seed_runtime, until
 
 OBSERVE = frozenset({console_profiles.READ_ONLY, console_profiles.DIAGNOSTIC})
@@ -106,7 +106,7 @@ limits: {step_timeout: 2, run_timeout: 30, max_output_bytes: 65536, per_command_
 <DEFAULTS>
 """
 
-TEMPLATE_PROFILES = {"iol": "ios", "vyos": "vyos", "vyos-bare": "vyos-bare"}
+TEMPLATE_PROFILES = {"iol": "ios", "vyos": "vyos", "vyos-bare": "vyos-bare", "paloalto": "paloalto"}
 SHIPPED_PROFILES = Path(console_profiles.__file__).resolve().parents[2] / "console_profiles"
 SHIPPED_SILENT_WAKE_WAIT = lcc.SILENT_WAKE_WAIT
 
@@ -2620,3 +2620,108 @@ async def test_a_node_without_a_telnet_console_is_refused_as_before(make_env, mo
 
     assert {error.value.reason for error in (run, probed, opened)} == {"console_not_telnet"}
     assert read["open"] is False and not env.fake.received
+
+
+# ------------------------------------------------------------------ PAN-OS
+
+
+async def panos_env(make_env, monkeypatch) -> Env:
+    """A node on the shipped PAN-OS profile, with the shipped profiles loaded."""
+    monkeypatch.setattr(console_profiles, "PROFILES_DIR", SHIPPED_PROFILES)
+    return await make_env(FakePanos(), template="paloalto", node_type="qemu")
+
+
+async def panos_sign_in(env):
+    session, viewer = await env.browser()
+    await viewer.wait_for("r1 login:")
+    await viewer.type("admin\r")
+    await viewer.wait_for("Password:")
+    await viewer.type("Pw-1\r")
+    await viewer.wait_for("admin@r1> ")
+    return session, viewer
+
+
+@pytest.mark.asyncio
+async def test_panos_headless_signs_in_and_runs_in_scripting_mode(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+    console_logins.set_login(LAB_ID, NODE_UUID, username="admin", password="Pw-1")
+
+    result = await env.run(["show system info", "ping count 1 host 192.0.2.1"])
+
+    assert (result.via, result.status) == ("headless", "succeeded"), result
+    info, ping = result.outputs
+    assert "sw-version: 11.2.5" in info.output and "1 received" in ping.output
+    assert result.prompt == "admin@r1>"
+    assert env.fake.submitted == [
+        "admin", "set cli scripting-mode on", "show system info", "ping count 1 host 192.0.2.1",
+        "set cli scripting-mode off",
+    ]
+    assert env.fake.secrets == ["Pw-1"] and env.fake.scripting is False
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_panos_without_a_saved_sign_in_is_login_required(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+
+    with pytest.raises(lcc.ConsoleCommandError) as refused:
+        await env.run(["show system info"])
+
+    assert refused.value.reason == "login_required"
+    assert env.fake.submitted == [] and env.fake.secrets == []
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_panos_shared_console_runs_after_paged_output(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+    _session, viewer = await panos_sign_in(env)
+    # Default mode: the pager leaves its keypad sequences around the output.
+    await viewer.type("show system info\r")
+    await viewer.wait_for("sw-version")
+    await asyncio.sleep(0.2)
+
+    result = await env.run(["show system info"])
+
+    assert (result.via, result.status) == ("shared", "succeeded"), result
+    assert "sw-version: 11.2.5" in result.outputs[0].output
+    assert env.fake.submitted[-3:] == ["set cli scripting-mode on", "show system info", "set cli scripting-mode off"]
+    await env.settled()
+
+
+@pytest.mark.asyncio
+async def test_panos_console_left_in_configuration_mode_gets_no_keystroke(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+    session, viewer = await panos_sign_in(env)
+    await viewer.type("configure\r")
+    await viewer.wait_for("admin@r1# ")
+    await asyncio.sleep(0.2)
+    typed = list(env.fake.received)
+
+    with pytest.raises(lcc.ConsoleCommandError):
+        await env.run(["show system info"])
+
+    assert env.fake.received == typed and not session.console_busy
+    assert env.fake.mode == "config"
+
+
+@pytest.mark.asyncio
+async def test_read_console_redacts_a_keyword_split_by_a_panos_line_wrap(make_env, monkeypatch):
+    env = await panos_env(make_env, monkeypatch)
+    _session, viewer = await panos_sign_in(env)
+    await viewer.type("configure\r")
+    await viewer.wait_for("admin@r1# ")
+    await viewer.type(
+        "set deviceconfig system snmp-setting access-setting version v2c snmp-community-string zzMadeUp1\r"
+    )
+    await viewer.wait_for("Invalid syntax.")
+    await asyncio.sleep(0.2)
+    # The echo wrapped inside the keyword.
+    assert "snmp-c \rommunity-string" in viewer.seen.replace("\r\x00", "\r")
+
+    state = env.service.read_console(
+        user=ADMIN, lab_file=env.lab_file, lab_id=LAB_ID, node_id=NODE_ID, lab_data=env.lab_data,
+    )
+
+    assert "zzMadeUp1" not in state["text"]
+    assert "[redacted]" in state["text"]

@@ -218,7 +218,15 @@ class RunCancelled(Exception):
 
 _CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_ESC = re.compile(r"\x1b[@-Z\\-_]")
+_ESC = re.compile(r"\x1b[=>@-Z\\-_]")
+# A typed line wrapping at the screen edge, inside a word as often as not:
+# " \b", or " \r" before the next character (#790). Joined, so that a keyword is
+# whole again when the line is redacted. Left alone: erasing ("\b \b", spaces
+# then "\b" or "\r") and a short prompt redrawn after a bare CR.
+_AUTOWRAP = re.compile(
+    r" \x08(?!\x08| \x08)(?<![\x08 ] \x08)"
+    r"| \r(?=[ -~])(?!  )(?<![\x08\r\n] \r)(?<!   \r)(?:(?<![>#$%:\]] \r)|(?<=[^\r\n]{40} \r))"
+)
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _NEWLINES = re.compile(r"\r\n|\r")
 # An escape sequence cut in half by a read boundary; held back until complete.
@@ -229,13 +237,24 @@ def clean_console_text(raw: str) -> str:
     """Drop terminal framing; keep lines, tabs and every other character.
 
     ANSI CSI/OSC sequences and stray control characters disappear; CRLF and
-    a lone CR become LF. Whitespace inside lines is left exactly as sent.
+    a lone CR become LF. A screen-edge wrap is joined. Other whitespace inside
+    lines is left exactly as sent.
     """
-    text = _CSI.sub("", raw)
+    text = _AUTOWRAP.sub("", raw)
+    text = _CSI.sub("", text)
     text = _OSC.sub("", text)
     text = _ESC.sub("", text)
     text = _CONTROLS.sub("", text)
     return _NEWLINES.sub("\n", text)
+
+
+def clean_clipped_text(raw: str) -> str:
+    """The cleaned end of a longer output, without its first line.
+
+    That line may start inside a redaction keyword (``cret 0 X``). A cut just
+    before the CR of a wrap must not make that CR end an empty first line.
+    """
+    return clean_console_text(raw.lstrip("\r")).partition("\n")[2]
 
 
 def tail_line(raw: str) -> str | None:

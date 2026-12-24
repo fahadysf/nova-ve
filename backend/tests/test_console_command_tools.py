@@ -634,6 +634,22 @@ async def test_the_profile_route_shows_what_may_run_and_which_sign_in_fields_are
 
 
 @pytest.mark.asyncio
+async def test_the_profile_route_shows_panos_examples(api, session, monkeypatch):
+    session(ALICE)
+    monkeypatch.setattr(console_profiles, "profile_for_node", lambda node: console_profiles.get_profile("paloalto"))
+
+    response = await api.get(PROFILE_URL)
+
+    data = response.json()["data"]
+    assert (data["supported"], data["id"], data["name"]) == (True, "paloalto", "Palo Alto PAN-OS")
+    # Every example of the platform's own list is one the profile allows.
+    shown = data["read_only_examples"] + data["diagnostic_examples"]
+    assert sorted(shown) == sorted(router._PLATFORM_EXAMPLES["paloalto"])
+    assert data["diagnostic_examples"] == ["ping count 3 host 10.0.0.1", "traceroute host 10.0.0.1"]
+    assert "configure" in data["never_allowed_first_words"]
+
+
+@pytest.mark.asyncio
 async def test_a_node_without_a_profile_says_commands_are_unsupported(api, session):
     session(ALICE)
 

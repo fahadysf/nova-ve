@@ -2,12 +2,13 @@
 
 A console profile describes how nova-ve drives one platform family's serial console, and which ad hoc commands may run on it. The [lab assistant](../user-guides/lab-assistant.md) and the [console command tools](mcp.md#run-commands-on-a-console) use it. The server checks every command against the profile before it types anything, so neither a model nor a browser decides that a command is safe.
 
-Profiles ship with nova-ve as YAML files in `backend/console_profiles/`. Two ship today:
+Profiles ship with nova-ve as YAML files in `backend/console_profiles/`. Three ship today:
 
-| Profile id | Platforms |
-| --- | --- |
-| `ios` | Cisco IOS, IOS-XE, IOL and IOSv |
-| `vyos` | VyOS |
+| Profile id | Platforms | Allows |
+| --- | --- | --- |
+| `ios` | Cisco IOS, IOS-XE, IOL and IOSv | Commands and configuration lines |
+| `paloalto` | Palo Alto PAN-OS | Commands only, [read-only](#pan-os) |
+| `vyos` | VyOS | Commands and configuration lines |
 
 ## Name a profile in a template
 
@@ -51,7 +52,7 @@ A profile is a strict, versioned document: unknown keys are errors, and lists an
 | Flow | Form | Use |
 | --- | --- | --- |
 | `ready` | Steps | Bring the console to the idle `prompt`, for example by answering a setup dialog or entering privileged mode. |
-| `login` | Steps | Sign in at a login prompt. Where the profile's `login` mode extracts the prompt's host (a `host` group, VyOS `<hostname> login:`), a sign-in that would type a saved field is typed only at a prompt that names the node itself; a prompt for another device is refused with nothing typed. A profile whose sign-in prompt carries no host (IOS `Username:`) is not bound. The profile's public `defaults` are typed wherever the prompt matches. |
+| `login` | Steps | Sign in at a login prompt. Where the profile's `login` mode extracts the prompt's host (a `host` group, VyOS and PAN-OS `<hostname> login:`), a sign-in that would type a saved field is typed only at a prompt that names the node itself; a prompt for another device is refused with nothing typed. A profile whose sign-in prompt carries no host (IOS `Username:`) is not bound. The profile's public `defaults` are typed wherever the prompt matches. |
 | `paging_off`, `paging_restore` | Commands | Turn paging off before a run and back on after it. |
 | `config_enter`, `config_exit` | Commands with `expect` | Enter configuration mode from the idle prompt, and return to it. |
 | `save` | Commands with `expect` | Save the running configuration, starting and ending at the idle prompt. |
@@ -102,7 +103,36 @@ The shipped profiles deny these commands:
 | Profile | Denied |
 | --- | --- |
 | `ios` | `show tech-support`, `show crypto isakmp key`, `show snmp community`, `show snmp host`, `show snmp group`, `show vtp password`, `show archive config differences` or `incremental-diffs` with a file argument, any command with the word `to-file`, `redirect`, `append`, `tee` or `format`, and any command with a URL (`tftp://…`) or file system prefix (`flash:`, `nvram:…`). |
+| `paloalto` | `show config`, `show system state`, `show system resources follow`, `show netstat`, `show user group-selection`, `show user group-mapping naming-context`, anything with `cookie` before the pipe, and `show system setting ssl-decrypt`. |
 | `vyos` | `show log tail`, `show log follow`, `show log file` with a path that contains `/` or `..`, `show tech-support`, `show snmp community` and `show snmp community-mapping`, `show pki … private`, `show pki openvpn shared-secret`, `show wireguard keypairs privkey`, `show vpn ike secrets` and `show configuration json`. In JSON, SNMP community names are object keys on lines of their own, where redaction cannot recognize them. |
+
+## PAN-OS
+
+The `paloalto` profile runs operational commands only. It has no `config` or `snapshot` section, so no configuration line is typed and no save, restore or practice fault is offered. It was checked against PAN-OS 11.2.
+
+**Scripting mode.** In its default CLI mode PAN-OS redraws what is typed and completes abbreviated words, so every run first types `set cli scripting-mode on` and ends with `set cli scripting-mode off`. In scripting mode the echo is literal, `?` and Tab do nothing, abbreviations are rejected and the pager is off.
+
+**Read-only commands.** Only the named `show` forms below are allowed, each with at most one `| match <word>` or `| except <word>`. Any other command, including one a later PAN-OS release adds, is refused.
+
+| Subject | Allowed |
+| --- | --- |
+| System | `show clock`, `show ntp`, `show jobs all\|pending\|processed\|id <n>`, `show system info\|resources\|logdb-quota\|software status\|disk-space [files]\|environmentals [fans\|power\|thermal]` |
+| Network | `show interface\|arp\|mac\|vlan\|virtual-wire <name>`; `show neighbor`, `lldp`, `lacp`, `zone-protection`, `dhcp client\|server` and `counter global\|interface` with their arguments |
+| Routing, HA and VPN | `show routing …`, `show advanced-routing …`, `show high-availability …`, `show vpn gateway\|tunnel\|ike-sa\|ipsec-sa …` |
+| Sessions and policy | `show session info\|meter\|id <n>\|all [filter …]`; `show running` with `security-policy`, `nat-policy` and the other rule bases, `ippool`, `resource-monitor` or `rule-use` |
+| User-ID | `show user ip-user-mapping all [option count\|detail] [type <t>]`, `… ip <address>`, `show user group list`, `group name <name>`, `group-mapping statistics` and `group-mapping state <name>` |
+| Logs | `show log system\|config\|traffic\|threat [direction equal backward\|forward] receive_time in last-60-seconds\|15-minutes\|hour`, with up to four filters from a fixed list |
+
+`show user` is limited to named forms because other forms take a server address and credentials on the line and connect to it.
+
+**Diagnostics.** `ping` requires `count` 1 to 20 (with `interval` 1 or 2 if given) and ends with `host <name or address>`. `traceroute` accepts `max-ttl` up to 30 and `wait` up to 5, and is interrupted when it reaches the 60 second step timeout.
+
+**Sign-in.** The profile has no default account: save a sign-in for the node. A saved sign-in is typed only at a `<hostname> login:` prompt that names the node, so set the firewall's host name to the node's name; a new VM shows `PA-VM login:`. The forced password change at first sign-in and `(y or n)` or `(y/n)` questions are never answered. A console left in configuration mode is refused.
+
+**Redaction.** Encrypted values (`-AQ==…`), password hashes, and passwords, keys, pre-shared keys and SNMP communities in curly-brace, `set`, XML, JSON and `Name: value` forms are replaced, as is the password in `ftp export … to user:password@host`. Redaction works line by line, so these remain visible:
+
+- a value the device prints on a line of its own, as in the JSON output format of an uncommitted change;
+- a value typed in default mode when the line wraps at the screen edge next to two or more spaces, or when the line is edited or recalled so that PAN-OS redraws only part of it.
 
 ## Configuration lines
 
@@ -206,7 +236,7 @@ The checkpoint file name is masked as `nova-[redacted]` in the run record and wh
 
 ## Redaction
 
-The assistant can read the tail of the caller's own open console even when the node has no profile. Running commands requires a profile. Console text the assistant reads is processed in two steps:
+The assistant can read the tail of the caller's own open console even when the node has no profile. Running commands requires a profile. Terminal framing is removed first: escape sequences, control characters, and the space and carriage return or backspace a console writes where a typed line wraps at the screen edge, so a keyword split by the wrap is whole again. Console text the assistant reads is then processed in two steps:
 
 1. Every private key block becomes one `[redacted private key]` line, from its `-----BEGIN … PRIVATE KEY-----` line (any key type) or `-----BEGIN OpenVPN Static key V1-----` line through the matching END line. A block without its END line is withheld to the end of the text. An END line whose BEGIN line is missing, for example because it scrolled out of a console tail, withholds every line before it. This pass applies to every profile and needs no pattern.
 2. The `redact` patterns run on each line on its own. Each pattern replaces every match on the line: group 1 is kept, and the rest of the match becomes `[redacted]`. A line longer than 2048 characters is withheld whole.
@@ -224,7 +254,7 @@ Write patterns that do not depend on where a line starts, so they also catch ech
 
 IOS accepts abbreviated commands, so a command echoed at a configuration prompt, such as `pass …` or `snmp-server comm …`, escapes keyword patterns. The shipped profiles keep the prompt and the first word of such a line and redact the rest. The `ios` profile does the same for the command column of `show archive log config`, the `CMD: '…'` lines of `show history all` and `logged command:` log messages.
 
-Redaction runs on the server for every line of output, so keep patterns linear. Anchor a pattern at the line start where you can, use possessive quantifiers (`*+`, `++`) where backtracking cannot help, and put a cheap lookahead in front of a long list of keywords, such as `(?=[cps])` for words that start with `c`, `p` or `s`. A shipped test checks that every pattern handles a hostile 2048-character line in under 0.5 ms.
+Redaction runs on the server for every line of output, so keep patterns linear. Anchor a pattern at the line start where you can, use possessive quantifiers (`*+`, `++`) where backtracking cannot help, and put a cheap lookahead in front of a long list of keywords, such as `(?=[cps])` for words that start with `c`, `p` or `s`. A shipped test checks that every pattern handles a hostile 2048-character line in under 2 ms.
 
 When a command prints secrets that no line pattern can recognize, such as a table of pre-shared keys, add the command to `deny` instead.
 

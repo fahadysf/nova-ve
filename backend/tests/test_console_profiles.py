@@ -69,7 +69,7 @@ def _mutated(**changes) -> str:
 
 
 def test_shipped_profiles_load(ios, vyos):
-    assert set(load_profiles(SHIPPED)) == {"ios", "vyos"}
+    assert set(load_profiles(SHIPPED)) == {"ios", "paloalto", "vyos"}
     assert ios.console == vyos.console == "primary"
     assert ios.flows.paging_off == ("terminal length 0",)
     assert ios.flows.paging_restore == ("terminal length 24",)
@@ -1259,6 +1259,7 @@ def test_shipped_templates_name_the_shipped_profiles(settings):
         ("qemu", "cat9kv"): "ios",
         ("dynamips", "c7200"): "ios",
         ("qemu", "vyos"): "vyos",
+        ("qemu", "paloalto"): "paloalto",
     }
     for (kind, key), profile_id in expected.items():
         target = settings.TEMPLATES_DIR / kind / f"{key}.yml"
@@ -1277,3 +1278,185 @@ def test_shipped_templates_name_the_shipped_profiles(settings):
 
 def test_module_constants():
     assert console_profiles.PROFILES_DIR == SHIPPED
+
+
+# ------------------------------------------------------------------ PAN-OS
+
+
+@pytest.fixture(scope="module")
+def paloalto():
+    return load_profiles(SHIPPED)["paloalto"]
+
+
+@pytest.mark.parametrize("command", [
+    "show clock", "show ntp", "show jobs all", "show jobs id 12", "show system info", "show system info | match model",
+    "show system resources", "show system logdb-quota", "show system software status", "show system disk-space",
+    "show system disk-space files", "show system environmentals", "show system environmentals fans",
+    "show interface all", "show interface ethernet1/1", "show arp all", "show mac all", "show vlan all",
+    "show virtual-wire all", "show neighbor interface all", "show lldp neighbors all", "show counter global",
+    "show counter global filter severity drop", "show dhcp server lease interface all", "show routing route",
+    "show routing protocol bgp summary", "show advanced-routing route", "show high-availability state",
+    "show vpn gateway", "show vpn ike-sa", "show vpn ipsec-sa tunnel t1", "show session info", "show session all",
+    "show session id 12", "show session all filter source 192.0.2.1", "show running security-policy",
+    "show running nat-policy | except disabled", "show user ip-user-mapping all",
+    "show user ip-user-mapping all option count", "show user ip-user-mapping all option detail type XMLAPI",
+    "show user ip-user-mapping ip 192.0.2.1", "show user group list", "show user group name lab/admins",
+    "show user group-mapping statistics", "show user group-mapping state all",
+    "show log system receive_time in last-15-minutes", "show log config receive_time in last-hour | match admin",
+    "show log traffic direction equal backward receive_time in last-60-seconds src in 192.0.2.1",
+    "show log threat receive_time in last-hour severity equal critical",
+])
+def test_paloalto_read_only_commands(paloalto, command):
+    assert explain_command(paloalto, command) == (READ_ONLY, "The command only displays state.")
+
+
+@pytest.mark.parametrize("command", [
+    "ping count 3 host 192.0.2.1", "ping source 192.0.2.2 count 20 host 2001:db8::1",
+    "ping count 1 interval 2 size 100 host r1.example.com", "ping count 5 inet6 yes host 2001:db8::1",
+    "traceroute host 192.0.2.1", "traceroute max-ttl 30 wait 5 host r1",
+])
+def test_paloalto_diagnostic_commands(paloalto, command):
+    assert classify_command(paloalto, command) == DIAGNOSTIC
+
+
+@pytest.mark.parametrize("command", [
+    # Unbounded or out of bounds, then outside the named forms.
+    "ping host 192.0.2.1", "ping count 0 host 192.0.2.1", "ping count 21 host 192.0.2.1",
+    "ping count 3 interval 3 host 192.0.2.1", "traceroute max-ttl 31 host 192.0.2.1", "traceroute wait 6 host r1",
+    "show log system", "show log system receive_time in last-24-hrs",
+    "show log config receive_time in last-hour csv-output equal yes",
+    "show log url receive_time in last-hour",
+    # Outside the named subtrees.
+    "show", "show devices connected", "show admins", "show interface all | match a | match b",
+    "show interface all | count", "show user user-id-agent config name a1", "show user server-monitor state all",
+    "show user ip-port-user-mapping all", "show user ts-agent state", "show user group-mapping naming",
+    "show user group-mapping naming-c server 192.0.2.1", "show user group-m naming-context server 192.0.2.1",
+    # Other commands, their abbreviations and chaining.
+    "configure", "conf", "set cli scripting-mode off", "request restart system", "debug cli on",
+    "test security-policy-match", "show system info; configure", "show system info > x", "show system info ?",
+])
+def test_paloalto_blocked_commands(paloalto, command):
+    # A command that matches no allow pattern counts as configuration, which
+    # command runs refuse and this profile has no rules to apply.
+    assert classify_command(paloalto, command) in (BLOCKED, CONFIG)
+
+
+@pytest.mark.parametrize("command", [
+    "show config running", "SHOW CONFIG candidate", "show config pushed-shared-policy", "show system state",
+    "show system state filter cfg.general", "show system resources follow", "show netstat all yes",
+    "show user group-selection list", "show user group-mapping naming-context server 192.0.2.1",
+    "show vpn ike-sa cookie", "show session id 1 | match cookie extra", "show system setting ssl-decrypt certificate",
+])
+def test_paloalto_denied_commands(paloalto, command):
+    kind, reason = explain_command(paloalto, command)
+    assert kind == BLOCKED
+    if "extra" not in command:
+        assert DENIED_REASON in reason, reason
+
+
+@pytest.mark.parametrize(("line", "expected"), [
+    ("    phash $1$fakesalt$FakeHashValue00;", "    phash [redacted]"),
+    ("set mgt-config users u1 phash $5$fakesalt$FakeHashValue00", "set mgt-config users u1 phash [redacted]"),
+    ("<phash>$1$fakesalt$FakeHashValue00</phash>", "<phash>[redacted]</phash>"),
+    ("    password -AQ==RmFrZVZhbHVl;", "    password [redacted]"),
+    ("    private-key -AQ==RmFrZVZhbHVl;", "    private-key [redacted]"),
+    ("    some-new-field -AQ==RmFrZVZhbHVl;", "    some-new-field -AQ==[redacted];"),
+    ("+       snmp-community-string FakeComm1;", "+       snmp-community-string [redacted]"),
+    ("set deviceconfig system snmp-setting access-setting version v2c snmp-community-string FakeComm1",
+     "set deviceconfig system snmp-setting access-setting version v2c snmp-community-string [redacted]"),
+    ("set network ike gateway g1 authentication pre-shared-key key FakePsk1",
+     "set network ike gateway g1 authentication pre-shared-key key [redacted]"),
+    ("set shared server-profile ldap l1 bind-password FakeBind1",
+     "set shared server-profile ldap l1 bind-password [redacted]"),
+    ("set shared server-profile radius r1 server s1 secret FakeRad1",
+     "set shared server-profile radius r1 server s1 secret [redacted]"),
+    ("set shared log-settings snmptrap t1 version v3 server s1 authpwd FakeAuth1 privpwd FakePriv1",
+     "set shared log-settings snmptrap t1 version v3 server s1 authpwd [redacted]"),
+    ("set shared log-settings snmptrap t1 version v2c server s1 community FakeTrap1",
+     "set shared log-settings snmptrap t1 version v2c server s1 community [redacted]"),
+    ("  authentication-key FakeNtp1;", "  authentication-key [redacted]"),
+    ("set deviceconfig system secure-proxy-password FakeProxy1",
+     "set deviceconfig system secure-proxy-password [redacted]"),
+    ("set shared server-profile ldap l1 wmi-password FakeWmi1",
+     "set shared server-profile ldap l1 wmi-password [redacted]"),
+    ("set deviceconfig setting management admin-override-password FakeOver1",
+     "set deviceconfig setting management admin-override-password [redacted]"),
+    ("set deviceconfig system new-master-key FakeMaster1", "set deviceconfig system new-master-key [redacted]"),
+    ("set user-id-agent a1 agent-user-override-key FakeKey1",
+     "set user-id-agent a1 agent-user-override-key [redacted]"),
+    ("request license otp FakeOtp1", "request license otp [redacted]"),
+    ("<snmp-community-string>FakeComm2</snmp-community-string>",
+     "<snmp-community-string>[redacted]</snmp-community-string>"),
+    ('  "snmp-community-string": "FakeComm3",', '  "snmp-community-string": "[redacted]",'),
+    ('"authpwd": "FakeAuth3", "privpwd": "FakePriv3", "phash": "FakeHash3"',
+     '"authpwd": "[redacted]", "privpwd": "[redacted]", "phash": "[redacted]"'),
+    ("Community String: FakeComm4", "Community [redacted]"),
+    ("SNMP community    : FakeComm5", "SNMP community    [redacted]"),
+    ("Password : FakePw4", "Password [redacted]"),
+    ("scp export configuration from running-config.xml to u1:FakeFtp1@192.0.2.9/path",
+     "scp export configuration from running-config.xml to u1:[redacted]@192.0.2.9/path"),
+])
+def test_paloalto_redaction_matrix(paloalto, line, expected):
+    assert redact_output(paloalto, line) == expected
+    # The same when the node's platform is unknown.
+    assert "Fake" not in redact_generic(line) and "RmFrZVZhbHVl" not in redact_generic(line)
+
+
+PALOALTO_BENIGN = """\
+admin@PA-VM> show system info
+hostname: PA-VM
+ip-address: 192.0.2.10
+netmask: 255.255.255.0
+model: PA-VM
+sw-version: 11.2.5
+app-version: 8000-1234
+operational-mode: normal
+flags: A:active, ?:loose, C:connect, H:host, S:static, ~:internal, R:rip, O:ospf, B:bgp,
+ethernet1/1            16    1     untrust          vr:default       0      192.0.2.1/24
+application/service [0:any/any/any/any];
+2026/01/01 00:00:00 general informational User admin logged in via CLI
+admin@PA-VM> ping count 1 host 192.0.2.1
+"""
+
+
+def test_paloalto_benign_output_is_unchanged(paloalto, ios, vyos):
+    assert redact_output(paloalto, PALOALTO_BENIGN) == PALOALTO_BENIGN
+    assert redact_generic(PALOALTO_BENIGN) == PALOALTO_BENIGN
+    assert redact_output(paloalto, VYOS_BENIGN) == VYOS_BENIGN
+
+
+@pytest.mark.parametrize("line", [
+    "admin@PA-VM> ", "admin@PA-VM(active)> ", "admin@PA-VM(passive)(vsys1)> ", "lab.admin@fw-1>",
+])
+def test_paloalto_operational_prompts(paloalto, line):
+    import re
+
+    assert re.fullmatch(paloalto.prompt, line)
+    assert not re.fullmatch(paloalto.modes["config"], line)
+    assert re.fullmatch(paloalto.modes["config"], line.replace(">", "#"))
+
+
+def test_paloalto_sign_in_and_question_lines(paloalto):
+    import re
+
+    modes = {name: re.compile(pattern) for name, pattern in paloalto.modes.items()}
+    assert modes["login"].fullmatch("PA-VM login: ").group("host") == "PA-VM"
+    assert modes["password"].fullmatch("Password: ")
+    # Printed after a sign-in; it is not a sign-in prompt.
+    assert not any(pattern.search("Last login: ") for pattern in modes.values())
+    for question in (
+        "Do you want to continue? (y or n)", "Do you want to exit Zero Touch Provisioning mode (y/n)[n]?",
+        "Continue? (yes/no) ", "Enter old password : ", "Enter new password : ", "Confirm password   : ",
+        "New password:", "Retype new password: ",
+    ):
+        assert modes["confirm"].fullmatch(question), question
+    assert not modes["confirm"].search("Password complexity: disabled")
+
+
+def test_paloalto_runs_in_scripting_mode_and_offers_no_configuration(paloalto):
+    definition = build_command_definition(paloalto, ["show system info"], definition_id="assistant-5")
+    assert [step.command for step in definition.steps] == ["set cli scripting-mode on", "show system info"]
+    assert [step.command for step in definition.restore] == ["set cli scripting-mode off"]
+    assert paloalto.config is None and paloalto.snapshot is None
+    assert paloalto.flows.config_enter == () and paloalto.flows.save == ()
+    assert (paloalto.limits.step_timeout, paloalto.limits.run_timeout) == (60, 150)

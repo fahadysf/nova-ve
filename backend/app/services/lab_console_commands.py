@@ -142,6 +142,7 @@ from app.services.console_snippets import (
     SnippetRunService,
     SnippetStartError,
     _sanitize_line,
+    clean_clipped_text,
     clean_console_text,
     lab_event_key,
     line_behind_logs,
@@ -760,8 +761,7 @@ def _require_probe_idle(
 
 def _clean_recording_tail(tail: str) -> str:
     """Drop a clipped first line, which may start inside a redaction keyword."""
-    text = clean_console_text(tail)
-    return text.partition("\n")[2] if len(tail) >= CONSOLE_TAIL_CHARS else text
+    return clean_clipped_text(tail) if len(tail) >= CONSOLE_TAIL_CHARS else clean_console_text(tail)
 
 
 def _probe_patterns(profile: console_profiles.ConsoleProfile | None) -> tuple[
