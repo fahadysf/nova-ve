@@ -12,6 +12,7 @@ from typing import BinaryIO
 
 from .iol import IolError, IolLauncher, IolSource
 from .nvram_recovery import (
+    MAX_ARCHIVE_BYTES,
     MAX_COMPONENT_BYTES,
     NativeCapture,
     NativeComponent,
@@ -36,14 +37,14 @@ class IolNvramAdapter:
         try:
             return self._read_native()
         except NvramRecoveryError as exc:
-            if exc.code == "native_missing":
+            if exc.code == "nvram_missing":
                 return None
             raise
 
     def legacy(self) -> NativeCapture | None:
         snapshot_path = self.work_dir / self.legacy_name
         try:
-            info = snapshot_path.lstat()
+            snapshot_path.lstat()
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -58,13 +59,22 @@ class IolNvramAdapter:
             ) from exc
         with handle:
             try:
-                raw = handle.read()
-                name, data = self._extract_member(raw)
-            except (OSError, tarfile.TarError) as exc:
+                info = os.fstat(handle.fileno())
+                raw = handle.read(MAX_ARCHIVE_BYTES + 1)
+            except OSError as exc:
                 raise NvramRecoveryError(
                     "invalid_archive", "The legacy IOL NVRAM archive is invalid."
                 ) from exc
-        self._check_application_id(application_id)
+        if len(raw) > MAX_ARCHIVE_BYTES:
+            raise NvramRecoveryError(
+                "invalid_archive", "The legacy IOL NVRAM archive exceeds the size limit."
+            )
+        try:
+            name, data = self._extract_member(raw)
+        except (ValueError, tarfile.TarError) as exc:
+            raise NvramRecoveryError(
+                "invalid_archive", "The legacy IOL NVRAM archive is invalid."
+            ) from exc
         captured_at = datetime.fromtimestamp(int(info.st_mtime), tz=timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
@@ -94,16 +104,22 @@ class IolNvramAdapter:
     def _read_native(self) -> NativeCapture:
         try:
             source_dir = IolLauncher.source_directory(self.work_dir, self.source)
-            native = IolLauncher._open_native_file(source_dir, nonempty=True)
+            native = IolLauncher._open_native_file(source_dir, nonempty=False)
         except IolError as exc:
-            raise self._typed_native_error(exc) from exc
+            raise NvramRecoveryError(
+                "native_unavailable", "The native IOL NVRAM file is unavailable."
+            ) from exc
         if native is None:
-            raise NvramRecoveryError("native_missing", "The native IOL NVRAM file is missing.")
+            raise NvramRecoveryError("nvram_missing", "The native IOL NVRAM file is missing.")
         native_file, native_path, application_id = native
         with native_file:
             self._check_application_id(application_id)
             try:
                 size_before = os.fstat(native_file.fileno()).st_size
+                if size_before == 0:
+                    raise NvramRecoveryError(
+                        "native_empty", "The native IOL NVRAM file is empty."
+                    )
                 data = native_file.read(MAX_COMPONENT_BYTES + 1)
                 size_after = os.fstat(native_file.fileno()).st_size
             except OSError as exc:
@@ -126,7 +142,7 @@ class IolNvramAdapter:
     def _check_application_id(self, application_id: int) -> None:
         if self.source.application_id is not None and self.source.application_id != application_id:
             raise NvramRecoveryError(
-                "application_id_mismatch",
+                "source_mismatch",
                 "The IOL NVRAM application ID does not match the last launch.",
             )
 
@@ -135,22 +151,18 @@ class IolNvramAdapter:
         return {"platform": None, "application_id": application_id, "vm_name": None, "vm_id": None}
 
     @staticmethod
-    def _typed_native_error(exc: IolError) -> NvramRecoveryError:
-        if "nonempty" in str(exc):
-            return NvramRecoveryError("native_empty", "The native IOL NVRAM file is empty.")
-        return NvramRecoveryError(
-            "native_unavailable", "The native IOL NVRAM file is unavailable."
-        )
-
-    @staticmethod
     def _extract_member(raw: bytes) -> tuple[str, bytes]:
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
             member = archive.next()
             if member is None or not member.isreg():
                 raise tarfile.TarError("invalid legacy archive member")
+            if member.size > MAX_COMPONENT_BYTES:
+                raise tarfile.TarError("legacy archive member exceeds the size limit")
             extracted = archive.extractfile(member)
             if extracted is None:
                 raise tarfile.TarError("missing legacy archive payload")
             with extracted:
-                data = extracted.read()
+                data = extracted.read(MAX_COMPONENT_BYTES + 1)
+            if len(data) != member.size:
+                raise tarfile.TarError("legacy archive payload size mismatch")
         return member.name, data

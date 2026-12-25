@@ -1,4 +1,5 @@
 import hashlib
+import io
 import os
 import tarfile
 from datetime import datetime, timezone
@@ -8,6 +9,7 @@ import pytest
 from app.services.runtime.iol import IolLauncher, IolSource
 from app.services.runtime.iol_nvram_adapter import IolNvramAdapter
 from app.services.runtime.nvram_recovery import (
+    MAX_ARCHIVE_BYTES,
     MAX_COMPONENT_BYTES,
     NativeCapture,
     NvramRecoveryError,
@@ -40,7 +42,7 @@ def test_iol_adapter_capture_missing_native_source_is_typed(tmp_path):
     adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
     with pytest.raises(NvramRecoveryError) as excinfo:
         adapter.capture()
-    assert excinfo.value.code == "native_missing"
+    assert excinfo.value.code == "nvram_missing"
     assert adapter.current() is None
 
 
@@ -49,7 +51,7 @@ def test_iol_adapter_current_returns_none_only_for_missing_native(tmp_path):
     adapter = IolNvramAdapter(tmp_path, IolSource(application_id=2))
     with pytest.raises(NvramRecoveryError) as excinfo:
         adapter.current()
-    assert excinfo.value.code == "application_id_mismatch"
+    assert excinfo.value.code == "source_mismatch"
 
 
 def test_iol_adapter_application_id_mismatch_is_typed(tmp_path):
@@ -57,7 +59,7 @@ def test_iol_adapter_application_id_mismatch_is_typed(tmp_path):
     adapter = IolNvramAdapter(tmp_path, IolSource(application_id=7))
     with pytest.raises(NvramRecoveryError) as excinfo:
         adapter.capture()
-    assert excinfo.value.code == "application_id_mismatch"
+    assert excinfo.value.code == "source_mismatch"
 
 
 def test_iol_adapter_empty_native_data_is_typed(tmp_path):
@@ -139,6 +141,42 @@ def test_iol_adapter_missing_legacy_returns_none(tmp_path):
 
 def test_iol_adapter_corrupt_legacy_raises_invalid_archive(tmp_path):
     (tmp_path / "iol-snapshot.tar").write_bytes(b"not a tar archive")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        adapter.legacy()
+    assert excinfo.value.code == "invalid_archive"
+
+
+def test_iol_adapter_legacy_keeps_archive_application_id(tmp_path):
+    saved = tmp_path / ".saved-launch"
+    saved.mkdir()
+    (saved / "nvram_00001").write_bytes(b"config-a")
+    IolLauncher.capture_snapshot(tmp_path, IolSource(workspace=".saved-launch", application_id=1))
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=2))
+    legacy = adapter.legacy()
+    assert legacy is not None
+    assert legacy.runtime["application_id"] == 1
+    assert legacy.components[0].name == "nvram_00001"
+    assert legacy.components[0].data == b"config-a"
+
+
+def test_iol_adapter_oversized_legacy_member_is_typed(tmp_path):
+    with tarfile.open(tmp_path / "iol-snapshot.tar", "w:") as archive:
+        member = tarfile.TarInfo("nvram_00001")
+        member.size = MAX_COMPONENT_BYTES + 1
+        member.mode = 0o600
+        archive.addfile(member, io.BytesIO(b"\0" * (MAX_COMPONENT_BYTES + 1)))
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        adapter.legacy()
+    assert excinfo.value.code == "invalid_archive"
+
+
+def test_iol_adapter_oversized_legacy_archive_is_typed(tmp_path):
+    (tmp_path / "nvram_00001").write_bytes(b"config-a")
+    IolLauncher.capture_snapshot(tmp_path, IolSource(application_id=1))
+    with (tmp_path / "iol-snapshot.tar").open("ab") as handle:
+        handle.truncate(MAX_ARCHIVE_BYTES + 1)
     adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
     with pytest.raises(NvramRecoveryError) as excinfo:
         adapter.legacy()
