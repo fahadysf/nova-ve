@@ -3,6 +3,7 @@ import io
 import json
 import os
 import tarfile
+import types
 
 import pytest
 
@@ -590,8 +591,10 @@ def test_read_rejects_whole_archive_tampering(tmp_path):
     store = NvramRecoveryStore(tmp_path)
     published = publish(store)
     target = tmp_path / "nvram-recovery" / "points" / published["name"]
+    with tarfile.open(target, mode="r:") as archive:
+        offset = archive.getmember("files/nvram_00001").offset_data
     tampered = bytearray(target.read_bytes())
-    tampered[600] ^= 0xFF
+    tampered[offset] ^= 0xFF
     target.write_bytes(bytes(tampered))
     with pytest.raises(NvramRecoveryError):
         store.read(published["name"])
@@ -808,3 +811,87 @@ def test_selection_returns_verified_active_summary(tmp_path):
     assert selection["name"] == published["name"]
     assert selection["sha256"] == published["sha256"]
     assert selection["manifest_sha256"] == published["manifest_sha256"]
+
+
+# --- Task 2 quality review: typed errors for hostile store state ---
+
+
+def test_publish_points_symlink_is_typed_and_preserves_target(tmp_path):
+    target_dir = tmp_path / "elsewhere"
+    target_dir.mkdir()
+    (target_dir / "keep.bin").write_bytes(b"keep")
+    root = tmp_path / "nvram-recovery"
+    root.mkdir()
+    os.symlink(target_dir, root / "points", target_is_directory=True)
+    store = NvramRecoveryStore(tmp_path)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        publish(store)
+    assert excinfo.value.code == "store_unavailable"
+    assert excinfo.value.status == 409
+    assert (target_dir / "keep.bin").read_bytes() == b"keep"
+    assert list(target_dir.iterdir()) == [target_dir / "keep.bin"]
+
+
+def test_publish_stale_temp_collision_is_typed_and_preserves_archive(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    stale = tmp_path / "nvram-recovery" / "points" / ".20261224T120100Z-next.tar.tmp"
+    stale.write_bytes(b"stale")
+    manifest = iol_manifest()
+    manifest["name"] = "20261224T120100Z-next.tar"
+    manifest["files"] = [dict(manifest["files"][0], sha256=hashlib.sha256(b"next").hexdigest())]
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        store.publish(manifest["name"], manifest, (NativeComponent("nvram_00001", "nvram", b"next"),))
+    assert excinfo.value.code == "point_exists"
+    assert excinfo.value.status == 409
+    assert stale.read_bytes() == b"stale"
+    assert [item["name"] for item in store.list()] == [published["name"]]
+
+
+def test_activate_root_symlink_is_typed_and_preserves_pointer(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    root = tmp_path / "nvram-recovery"
+    real_root = tmp_path / "real-root"
+    os.rename(root, real_root)
+    os.symlink(real_root, root, target_is_directory=True)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        store.activate(published["name"])
+    assert excinfo.value.code == "store_unavailable"
+    assert excinfo.value.status == 409
+    assert not (real_root / "active.json").exists()
+    assert (real_root / "points" / published["name"]).exists()
+
+
+def test_activate_stale_pointer_temp_collision_is_typed_and_preserves_pointer(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    stale = tmp_path / "nvram-recovery" / ".active.json.tmp"
+    stale.write_bytes(b"stale")
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        store.activate(published["name"])
+    assert excinfo.value.code == "store_busy"
+    assert excinfo.value.status == 409
+    assert stale.read_bytes() == b"stale"
+    assert not (tmp_path / "nvram-recovery" / "active.json").exists()
+    assert store.selection() is None
+
+
+def test_pointer_read_cap_cannot_be_bypassed_by_racing_append(tmp_path, monkeypatch):
+    store = NvramRecoveryStore(tmp_path)
+    published = publish(store)
+    payload = json.dumps(
+        {"version": 1, "name": published["name"], "sha256": published["sha256"]},
+        sort_keys=True) + " " * 5000
+    pointer = tmp_path / "nvram-recovery" / "active.json"
+    pointer.write_text(payload, encoding="utf-8")
+    os.chmod(pointer, 0o600)
+    real_fstat = os.fstat
+
+    def racing_fstat(fd):
+        info = real_fstat(fd)
+        return types.SimpleNamespace(st_mode=info.st_mode, st_size=100)
+
+    monkeypatch.setattr("app.services.runtime.nvram_recovery.os.fstat", racing_fstat)
+    with pytest.raises(NvramRecoveryError, match="selection"):
+        store.open_active()

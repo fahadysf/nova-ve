@@ -221,25 +221,40 @@ def _add_member(archive: tarfile.TarFile, name: str, data: bytes) -> None:
 
 
 def _atomic_private_write(path: Path, payload: bytes) -> None:
-    directory_fd = _open_private_dir(path.parent)
-    temporary = f".{path.name}.tmp"
     try:
-        descriptor = os.open(
-            temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-            dir_fd=directory_fd,
-        )
+        directory_fd = _open_private_dir(path.parent)
+    except NvramRecoveryError:
+        raise
+    except OSError as exc:
+        raise NvramRecoveryError(
+            "store_unavailable", "The NVRAM recovery store is unavailable.", status=409
+        ) from exc
+    temporary = f".{path.name}.tmp"
+    created = False
+    try:
+        try:
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=directory_fd,
+            )
+        except FileExistsError as exc:
+            raise NvramRecoveryError(
+                "store_busy", "The NVRAM recovery selection is being updated.", status=409
+            ) from exc
+        created = True
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
     finally:
-        try:
-            os.unlink(temporary, dir_fd=directory_fd)
-        except FileNotFoundError:
-            pass
+        if created:
+            try:
+                os.unlink(temporary, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
         os.close(directory_fd)
 
 
@@ -271,8 +286,18 @@ def _read_pointer(path: Path) -> dict[str, Any] | None:
                 "invalid_selection", "The active NVRAM recovery selection is invalid."
             )
         try:
-            value = json.loads(handle.read().decode("utf-8"))
-        except (OSError, UnicodeError, ValueError) as exc:
+            payload = handle.read(MAX_POINTER_BYTES + 1)
+        except OSError as exc:
+            raise NvramRecoveryError(
+                "invalid_selection", "The active NVRAM recovery selection is invalid."
+            ) from exc
+        if len(payload) > MAX_POINTER_BYTES:
+            raise NvramRecoveryError(
+                "invalid_selection", "The active NVRAM recovery selection is invalid."
+            )
+        try:
+            value = json.loads(payload.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
             raise NvramRecoveryError(
                 "invalid_selection", "The active NVRAM recovery selection is invalid."
             ) from exc
@@ -320,15 +345,31 @@ class NvramRecoveryStore:
         validate_point_name(name)
         manifest = {**manifest, "name": name}
         validate_manifest(manifest, components)
-        directory_fd = _open_private_dir(self.points)
-        temporary = f".{name}.tmp"
         try:
-            descriptor = os.open(
-                temporary,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-                dir_fd=directory_fd,
-            )
+            directory_fd = _open_private_dir(self.points)
+        except NvramRecoveryError:
+            raise
+        except OSError as exc:
+            raise NvramRecoveryError(
+                "store_unavailable", "The NVRAM recovery store is unavailable.", status=409
+            ) from exc
+        temporary = f".{name}.tmp"
+        created = False
+        try:
+            try:
+                descriptor = os.open(
+                    temporary,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=directory_fd,
+                )
+            except FileExistsError as exc:
+                raise NvramRecoveryError(
+                    "point_exists",
+                    "The NVRAM recovery point already exists or is being published.",
+                    status=409,
+                ) from exc
+            created = True
             with os.fdopen(descriptor, "wb") as raw:
                 with tarfile.open(fileobj=raw, mode="w:") as archive:
                     _add_member(archive, "manifest.json", manifest_bytes(manifest))
@@ -353,10 +394,11 @@ class NvramRecoveryStore:
                     pass
                 raise
         finally:
-            try:
-                os.unlink(temporary, dir_fd=directory_fd)
-            except FileNotFoundError:
-                pass
+            if created:
+                try:
+                    os.unlink(temporary, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
             os.close(directory_fd)
 
     def read(self, name: str) -> VerifiedRecoveryPoint:
