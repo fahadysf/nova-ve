@@ -107,24 +107,44 @@ def test_missing_manifest_key_is_refused():
 
 
 @pytest.mark.parametrize("key,value", [
+    ("version", True),
     ("version", 2),
     ("kind", "snapshot"),
     ("name", "iol-snapshot.tar"),
-    ("label", "base label with spaces"),
     ("label", ""),
-    ("label", None),
+    ("label", "   "),
+    ("label", "base\nlabel"),
+    ("label", "x" * 65),
+    ("label", 7),
     ("captured_at", "not-a-timestamp"),
     ("captured_at", "2026-12-24 12:00:00"),
     ("legacy_source", "yes"),
     ("legacy_source", 1),
     ("lab_id", ""),
     ("lab_id", None),
-    ("lab_id", "lab a"),
 ])
 def test_malformed_manifest_scalars_are_refused(key, value):
     manifest = {**iol_manifest(), key: value}
     with pytest.raises(NvramRecoveryError):
         validate_manifest(manifest, (NativeComponent("nvram_00001", "nvram", b"test"),))
+
+
+@pytest.mark.parametrize("label", [
+    "Legacy snapshot",
+    "Before Upgrade",
+    "before.upgrade_1-test",
+    "a" * 64,
+    " base ",
+])
+def test_optional_labels_are_accepted(label):
+    manifest = {**iol_manifest(), "label": label}
+    validate_manifest(manifest, (NativeComponent("nvram_00001", "nvram", b"test"),))
+
+
+@pytest.mark.parametrize("label", [None, "9", "x" * 63])
+def test_label_boundaries_are_accepted(label):
+    manifest = {**iol_manifest(), "label": label}
+    validate_manifest(manifest, (NativeComponent("nvram_00001", "nvram", b"test"),))
 
 
 @pytest.mark.parametrize("key,value", [
@@ -134,9 +154,8 @@ def test_malformed_manifest_scalars_are_refused(key, value):
     ("id", None),
     ("name", ""),
     ("name", None),
-    ("name", "R 1"),
     ("type", ""),
-    ("type", "qemu"),
+    ("type", None),
     ("template", ""),
     ("template", None),
     ("image", ""),
@@ -147,6 +166,22 @@ def test_malformed_node_identity_is_refused(key, value):
     manifest["node"] = {**manifest["node"], key: value}
     with pytest.raises(NvramRecoveryError):
         validate_manifest(manifest, (NativeComponent("nvram_00001", "nvram", b"test"),))
+
+
+@pytest.mark.parametrize("key,value", [
+    ("name", "R 1"),
+    ("template", "c3725 adventerprise"),
+    ("image", "c3725 image.bin"),
+])
+def test_node_metadata_with_spaces_is_accepted(key, value):
+    manifest = iol_manifest()
+    manifest["node"] = {**manifest["node"], key: value}
+    validate_manifest(manifest, (NativeComponent("nvram_00001", "nvram", b"test"),))
+
+
+def test_lab_uuid_identity_is_accepted():
+    manifest = {**iol_manifest(), "lab_id": "3f6f8f2e-3f0b-4b6e-9f6a-2f1c4a7d9e01"}
+    validate_manifest(manifest, (NativeComponent("nvram_00001", "nvram", b"test"),))
 
 
 def test_unknown_node_key_is_refused():

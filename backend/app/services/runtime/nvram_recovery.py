@@ -10,10 +10,9 @@ from typing import Any, BinaryIO
 
 POINT_NAME_RE = re.compile(r"^\d{8}T\d{6}Z(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.tar$")
 HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-LABEL_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+LABEL_RE = re.compile(r"[A-Za-z0-9 ._-]+")
 CAPTURED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-LAB_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+MAX_LABEL_CHARS = 64
 MANIFEST_KEYS = {
     "version", "kind", "name", "label", "captured_at", "legacy_source", "lab_id",
     "node", "runtime", "files",
@@ -70,19 +69,18 @@ def _invalid(message: str) -> NvramRecoveryError:
 def validate_manifest(manifest: Any, components: tuple[NativeComponent, ...]) -> None:
     if not isinstance(manifest, dict) or set(manifest) != MANIFEST_KEYS:
         raise _invalid("The recovery point has unknown manifest keys or is incomplete.")
-    if manifest["version"] != 1 or manifest["kind"] != "nvram-recovery-point":
+    if (
+        type(manifest["version"]) is not int or manifest["version"] != 1
+        or manifest["kind"] != "nvram-recovery-point"
+    ):
         raise _invalid("The recovery point schema is unsupported.")
     validate_point_name(manifest["name"])
-    if (
-        not isinstance(manifest["label"], str)
-        or not LABEL_RE.fullmatch(manifest["label"])
-    ):
-        raise _invalid("The recovery point label is invalid.")
+    _validate_label(manifest["label"])
     if not isinstance(manifest["captured_at"], str) or not CAPTURED_AT_RE.fullmatch(manifest["captured_at"]):
         raise _invalid("The recovery point capture timestamp is invalid.")
     if type(manifest["legacy_source"]) is not bool:
         raise _invalid("The recovery point legacy source flag is invalid.")
-    if not isinstance(manifest["lab_id"], str) or not LAB_ID_RE.fullmatch(manifest["lab_id"]):
+    if not isinstance(manifest["lab_id"], str) or not manifest["lab_id"].strip():
         raise _invalid("The recovery point lab identity is invalid.")
     _validate_node(manifest["node"])
     if not isinstance(manifest["runtime"], dict) or set(manifest["runtime"]) != RUNTIME_KEYS:
@@ -115,13 +113,23 @@ def validate_manifest(manifest: Any, components: tuple[NativeComponent, ...]) ->
     _validate_runtime(manifest)
 
 
+def _validate_label(label: Any) -> None:
+    if label is None:
+        return
+    if not isinstance(label, str):
+        raise _invalid("The recovery point label is invalid.")
+    trimmed = label.strip()
+    if not 1 <= len(trimmed) <= MAX_LABEL_CHARS or not LABEL_RE.fullmatch(trimmed):
+        raise _invalid("The recovery point label is invalid.")
+
+
 def _validate_node(node: Any) -> None:
     if not isinstance(node, dict) or set(node) != NODE_KEYS:
         raise _invalid("The recovery point node identity is invalid.")
     if type(node["id"]) is not int or node["id"] <= 0:
         raise _invalid("The recovery point node identity is invalid.")
     for key in ("name", "type", "template", "image"):
-        if not isinstance(node[key], str) or not IDENT_RE.fullmatch(node[key]):
+        if not isinstance(node[key], str) or not node[key].strip():
             raise _invalid("The recovery point node identity is invalid.")
 
 
