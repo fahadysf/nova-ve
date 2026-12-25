@@ -273,33 +273,46 @@ class DynamipsSnapshotStore:
 
         if source_dir.is_symlink():
             raise DynamipsSnapshotError("Dynamips source directory must not be a symlink")
-        directory_fd = _open_dir_no_follow(source_dir)
+        try:
+            directory_fd = _open_dir_no_follow(source_dir)
+        except OSError as exc:
+            raise DynamipsSnapshotError("could not open the Dynamips source directory") from exc
         components: list[NativeComponent] = []
         total_bytes = 0
         try:
             for artifact, suffix in artifacts:
                 if artifact.parent != source_dir:
                     raise DynamipsSnapshotError("Dynamips artifact escaped its source directory")
-                fd = os.open(
-                    artifact.name,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK,
-                    dir_fd=directory_fd,
-                )
+                try:
+                    fd = os.open(
+                        artifact.name,
+                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK,
+                        dir_fd=directory_fd,
+                    )
+                except OSError as exc:
+                    raise DynamipsSnapshotError(
+                        f"could not read Dynamips artifact {artifact.name}"
+                    ) from exc
                 with os.fdopen(fd, "rb") as handle:
-                    info = os.fstat(handle.fileno())
-                    if (
-                        not stat.S_ISREG(info.st_mode)
-                        or info.st_size <= 0
-                        or info.st_size > MAX_MEMBER_BYTES
-                    ):
-                        raise DynamipsSnapshotStateError(
-                            "source_changed", "Dynamips artifact changed while capturing"
-                        )
-                    data = handle.read(MAX_MEMBER_BYTES + 1)
-                    if len(data) != info.st_size or not data:
-                        raise DynamipsSnapshotStateError(
-                            "source_changed", "Dynamips artifact changed while capturing"
-                        )
+                    try:
+                        info = os.fstat(handle.fileno())
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or info.st_size <= 0
+                            or info.st_size > MAX_MEMBER_BYTES
+                        ):
+                            raise DynamipsSnapshotStateError(
+                                "source_changed", "Dynamips artifact changed while capturing"
+                            )
+                        data = handle.read(MAX_MEMBER_BYTES + 1)
+                        if len(data) != info.st_size or not data:
+                            raise DynamipsSnapshotStateError(
+                                "source_changed", "Dynamips artifact changed while capturing"
+                            )
+                    except OSError as exc:
+                        raise DynamipsSnapshotError(
+                            f"could not read Dynamips artifact {artifact.name}"
+                        ) from exc
                 total_bytes += len(data)
                 if total_bytes > MAX_ARCHIVE_BYTES - 64 * 1024:
                     raise DynamipsSnapshotStateError(

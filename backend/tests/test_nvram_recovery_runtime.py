@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app.services.runtime.dynamips_snapshot import (
+    DynamipsSnapshotError,
     DynamipsSnapshotStore,
     DynamipsSource,
 )
@@ -501,3 +502,106 @@ def test_dynamips_adapter_native_export_round_trips_through_legacy(tmp_path):
     assert [(item.component, item.data) for item in legacy.components] == [
         (item.component, item.data) for item in capture.components
     ]
+
+
+def test_dynamips_adapter_component_open_oserror_maps_to_native_unavailable(tmp_path, monkeypatch):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    real_open = os.open
+
+    def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None:
+            raise PermissionError(13, "denied")
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", fake_open)
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        adapter.current()
+    assert excinfo.value.code == "native_unavailable"
+    with pytest.raises(DynamipsSnapshotError):
+        DynamipsSnapshotStore.capture(tmp_path, vm_root=vm_root, platform="c3725", vm_name=vm_name)
+
+
+def test_dynamips_adapter_component_read_oserror_maps_to_native_unavailable(tmp_path, monkeypatch):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+
+    def fake_fstat(fd):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        adapter.current()
+    assert excinfo.value.code == "native_unavailable"
+    with pytest.raises(DynamipsSnapshotError):
+        DynamipsSnapshotStore.capture(tmp_path, vm_root=vm_root, platform="c3725", vm_name=vm_name)
+
+
+def test_dynamips_adapter_legacy_resolves_recorded_vm_id(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    DynamipsSnapshotStore.capture(tmp_path, vm_root=vm_root, platform="c3725", vm_name=vm_name)
+    source = DynamipsSource(platform="c3725", vm_name=vm_name, vm_id=7)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    assert adapter.legacy().runtime["vm_id"] == 7
+    DynamipsSnapshotStore.publish_source(
+        tmp_path, DynamipsSource(platform="c3725", vm_name=vm_name)
+    )
+    assert adapter.legacy().runtime["vm_id"] == 7
+    DynamipsSnapshotStore.publish_source(
+        tmp_path, DynamipsSource(platform="c3725", vm_name=vm_name, vm_id=3)
+    )
+    assert adapter.legacy().runtime["vm_id"] == 3
+    assert adapter.capture().runtime["vm_id"] == 3
+
+
+def test_dynamips_adapter_legacy_rejects_malformed_captured_at(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    DynamipsSnapshotStore.capture(tmp_path, vm_root=vm_root, platform="c3725", vm_name=vm_name)
+    snapshot = tmp_path / "dynamips-snapshot.tar"
+    with tarfile.open(snapshot, "r:") as src:
+        members = src.getmembers()
+        manifest = json.loads(src.extractfile("manifest.json").read())
+        payloads = [(member.name, src.extractfile(member).read()) for member in members]
+    manifest["captured_at"] = "not-a-timestamp"
+    payloads[0] = ("manifest.json", json.dumps(manifest, indent=2, sort_keys=True).encode())
+    with tarfile.open(snapshot, "w:") as dst:
+        for name, data in payloads:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o600
+            info.mtime = 0
+            dst.addfile(info, io.BytesIO(data))
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        adapter.legacy()
+    assert excinfo.value.code == "invalid_archive"
+
+
+def test_dynamips_adapter_legacy_rejects_permissive_archive_mode(tmp_path):
+    vm_root = tmp_path / "vm"
+    vm_root.mkdir()
+    vm_name = "nv_lab_n1"
+    (vm_root / f"c3725_{vm_name}_rom").write_bytes(b"rom-a")
+    DynamipsSnapshotStore.capture(tmp_path, vm_root=vm_root, platform="c3725", vm_name=vm_name)
+    snapshot = tmp_path / "dynamips-snapshot.tar"
+    snapshot.chmod(0o644)
+    source = DynamipsSource(platform="c3725", vm_name=vm_name)
+    adapter = DynamipsNvramAdapter(tmp_path, vm_root, source)
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        adapter.legacy()
+    assert excinfo.value.code == "invalid_archive"

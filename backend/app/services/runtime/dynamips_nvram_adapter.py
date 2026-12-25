@@ -12,6 +12,7 @@ from typing import BinaryIO
 
 from .dynamips_snapshot import (
     MANIFEST_NAME,
+    MAX_ARCHIVE_BYTES as DYNAMIPS_MAX_ARCHIVE_BYTES,
     DynamipsSnapshotError,
     DynamipsSnapshotStateError,
     DynamipsSnapshotStore,
@@ -19,7 +20,6 @@ from .dynamips_snapshot import (
 )
 from .nvram_recovery import (
     CAPTURED_AT_RE,
-    MAX_ARCHIVE_BYTES,
     MAX_COMPONENT_BYTES,
     NativeCapture,
     NativeComponent,
@@ -74,10 +74,10 @@ class DynamipsNvramAdapter:
             raise self._invalid_archive() from exc
         try:
             try:
-                raw = handle.read(MAX_ARCHIVE_BYTES + 1)
+                raw = handle.read(DYNAMIPS_MAX_ARCHIVE_BYTES + 1)
             except OSError as exc:
                 raise self._invalid_archive() from exc
-            if len(raw) > MAX_ARCHIVE_BYTES:
+            if len(raw) > DYNAMIPS_MAX_ARCHIVE_BYTES:
                 raise NvramRecoveryError(
                     "invalid_archive", "The legacy Dynamips NVRAM archive exceeds the size limit."
                 )
@@ -107,7 +107,7 @@ class DynamipsNvramAdapter:
                 "platform": manifest["platform"],
                 "application_id": None,
                 "vm_name": manifest["vm_name"],
-                "vm_id": self.source.vm_id,
+                "vm_id": self._resolved_vm_id(),
             },
             components=tuple(components),
             captured_at=captured_at,
@@ -165,7 +165,6 @@ class DynamipsNvramAdapter:
             raise NvramRecoveryError(
                 "source_mismatch", "The Dynamips launch source does not match the last launch."
             )
-        vm_id = recorded.vm_id if recorded.vm_id is not None else self.source.vm_id
         try:
             source_dir = DynamipsSnapshotStore.source_directory(
                 self.work_dir, recorded, vm_root=self.vm_root
@@ -174,7 +173,20 @@ class DynamipsNvramAdapter:
             raise NvramRecoveryError(
                 "native_unavailable", _STATE_MESSAGES["native_unavailable"]
             ) from exc
-        return source_dir, vm_id
+        return source_dir, self._vm_id_from(recorded)
+
+    def _resolved_vm_id(self) -> int | None:
+        """Resolve the launch vm_id the way capture() does; the archive has none."""
+        try:
+            recorded = DynamipsSnapshotStore.read_source(self.work_dir)
+        except DynamipsSnapshotError:
+            recorded = None
+        return self._vm_id_from(recorded)
+
+    def _vm_id_from(self, recorded: DynamipsSource | None) -> int | None:
+        if recorded is None or recorded.vm_id is None:
+            return self.source.vm_id
+        return recorded.vm_id
 
     def _read_components(
         self, source_dir: Path, vm_id: int | None
