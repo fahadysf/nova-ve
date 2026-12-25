@@ -740,12 +740,14 @@ def test_label_is_trimmed_and_slugified_for_the_point_name(tmp_path):
     assert point["name"].endswith("-base-config-1.tar")
 
 
-def test_empty_label_normalizes_to_none_and_whitespace_only_is_rejected(tmp_path):
+def test_none_label_means_no_label_and_empty_or_whitespace_labels_are_rejected(tmp_path):
     (tmp_path / "nvram_00001").write_bytes(b"a")
     adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
     engine = engine_for(tmp_path, adapter)
-    assert engine.capture("")["label"] is None
     assert engine.capture(None)["label"] is None
+    with pytest.raises(NvramRecoveryError) as excinfo:
+        engine.capture("")
+    assert excinfo.value.code == "invalid_label"
     with pytest.raises(NvramRecoveryError) as excinfo:
         engine.capture("   ")
     assert excinfo.value.code == "invalid_label"
@@ -1027,3 +1029,15 @@ def test_dynamips_open_legacy_active_without_pointer_returns_legacy_archive(tmp_
         assert manifest["kind"] == "dynamips-nvram-snapshot"
         assert archive.extractfile(f"files/c3725_{vm_name}_rom").read() == b"rom-a"
     assert not (tmp_path / "nvram-recovery").exists()
+
+
+def test_capture_history_is_newest_first_within_one_timestamp_second(tmp_path, monkeypatch):
+    freeze_clock(monkeypatch)
+    (tmp_path / "nvram_00001").write_bytes(b"a")
+    adapter = IolNvramAdapter(tmp_path, IolSource(application_id=1))
+    engine = engine_for(tmp_path, adapter)
+    older = engine.capture("bbb")
+    newer = engine.capture("aaa")
+    history = engine.list()
+    assert [item["name"] for item in history] == [newer["name"], older["name"]]
+    assert [item["label"] for item in history] == ["aaa", "bbb"]

@@ -63,8 +63,6 @@ def validate_label(label: str | None) -> str | None:
         raise NvramRecoveryError(
             "invalid_label", "Use 1-64 letters, digits, spaces, dots, underscores, or hyphens."
         )
-    if label == "":
-        return None
     trimmed = label.strip()
     if not 1 <= len(trimmed) <= MAX_LABEL_CHARS or not LABEL_RE.fullmatch(trimmed):
         raise NvramRecoveryError(

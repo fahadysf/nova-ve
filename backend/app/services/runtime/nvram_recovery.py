@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 POINT_NAME_RE = re.compile(r"^\d{8}T\d{6}Z(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.tar$")
+POINT_STAMP_LEN = len("20000101T000000Z")
 HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 LABEL_RE = re.compile(r"[A-Za-z0-9 ._-]+")
 CAPTURED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -343,6 +344,25 @@ def _read_pointer(path: Path) -> dict[str, Any] | None:
         os.close(directory_fd)
 
 
+def _list_order_key(path: Path) -> tuple[int, int, str]:
+    """Newest-first ordering key: publication mtime, collision suffix, then name.
+
+    Point names only carry one-second timestamps, so the persistent file
+    metadata is the primary key. The numeric collision suffix and the name
+    keep the order deterministic when mtimes tie (for example after a
+    bundle import or on coarse-mtime filesystems).
+    """
+    try:
+        mtime_ns = path.lstat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    stem = path.name[: -len(".tar")]
+    suffix = stem[POINT_STAMP_LEN:]
+    tail = suffix.rsplit("-", 1)[-1] if suffix else ""
+    number = int(tail) if tail.isdigit() else 1
+    return (-mtime_ns, -number, path.name)
+
+
 class NvramRecoveryStore:
     """Publishes, verifies, selects, lists, and deletes versioned recovery points."""
 
@@ -553,9 +573,12 @@ class NvramRecoveryStore:
         selected = self.selection()
         active_name = selected["name"] if selected else None
         summaries = []
-        for path in sorted(self.points.iterdir(), reverse=True):
-            if path.name.startswith(".") or not POINT_NAME_RE.fullmatch(path.name):
-                continue
+        paths = [
+            path
+            for path in self.points.iterdir()
+            if not path.name.startswith(".") and POINT_NAME_RE.fullmatch(path.name)
+        ]
+        for path in sorted(paths, key=_list_order_key):
             try:
                 with self.read(path.name) as point:
                     summaries.append({**self.summary(point), "active": path.name == active_name})

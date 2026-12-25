@@ -895,3 +895,43 @@ def test_pointer_read_cap_cannot_be_bypassed_by_racing_append(tmp_path, monkeypa
     monkeypatch.setattr("app.services.runtime.nvram_recovery.os.fstat", racing_fstat)
     with pytest.raises(NvramRecoveryError, match="selection"):
         store.open_active()
+
+
+def test_list_orders_same_second_points_by_publication_time(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    first = iol_manifest()
+    first["name"] = "20261224T120000Z-bbb.tar"
+    store.publish(first["name"], first, (NativeComponent("nvram_00001", "nvram", b"test"),))
+    second = iol_manifest()
+    second["name"] = "20261224T120000Z-aaa.tar"
+    store.publish(second["name"], second, (NativeComponent("nvram_00001", "nvram", b"test"),))
+    points = tmp_path / "nvram-recovery" / "points"
+    older = 1_600_000_000_000_000_000
+    os.utime(points / first["name"], ns=(older, older))
+    assert [item["name"] for item in store.list()] == [second["name"], first["name"]]
+
+
+def test_list_orders_equal_mtime_collisions_by_numeric_suffix_newest_first(tmp_path):
+    store = NvramRecoveryStore(tmp_path)
+    names = []
+    for index in range(1, 11):
+        data = f"data-{index}".encode()
+        manifest = iol_manifest()
+        name = "20261224T120000Z-dup.tar" if index == 1 else f"20261224T120000Z-dup-{index}.tar"
+        manifest["name"] = name
+        manifest["files"] = [dict(
+            manifest["files"][0], bytes=len(data), sha256=hashlib.sha256(data).hexdigest()
+        )]
+        store.publish(name, manifest, (NativeComponent("nvram_00001", "nvram", data),))
+        names.append(name)
+    points = tmp_path / "nvram-recovery" / "points"
+    fixed = 1_700_000_000_000_000_000
+    for path in points.iterdir():
+        os.utime(path, ns=(fixed, fixed))
+    stat_before = {path.name: path.lstat() for path in points.iterdir()}
+    summaries = store.list()
+    assert [item["name"] for item in summaries] == list(reversed(names))
+    for path in points.iterdir():
+        info = path.lstat()
+        before = stat_before[path.name]
+        assert (info.st_mtime_ns, info.st_size) == (before.st_mtime_ns, before.st_size)
