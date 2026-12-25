@@ -28,6 +28,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from .nvram_recovery import NativeComponent
+
 
 _logger = logging.getLogger("nova-ve.runtime.dynamips_snapshot")
 
@@ -48,6 +50,14 @@ _MEMBER_RE = re.compile(
 
 class DynamipsSnapshotError(RuntimeError):
     """Raised when a Dynamips snapshot cannot be captured, read or applied."""
+
+
+class DynamipsSnapshotStateError(DynamipsSnapshotError):
+    """Component state failure carrying a stable code for typed error translation."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -212,7 +222,9 @@ class DynamipsSnapshotStore:
             _logger.warning("could not remove superseded Dynamips Saved work %r: %s", path.name, exc)
 
     @staticmethod
-    def _find_artifact(directory: Path, platform: str, vm_name: str, vm_id: int | None, suffix: str) -> Path | None:
+    def _find_artifact(
+        directory: Path, platform: str, vm_name: str, vm_id: int | None, suffix: str
+    ) -> tuple[Path, str] | None:
         names = [f"{platform}_{vm_name}_{suffix}"]
         if vm_id is not None:
             names.append(f"{platform}_i{vm_id}_{suffix}")
@@ -224,12 +236,79 @@ class DynamipsSnapshotStore:
                 continue
             except OSError as exc:
                 raise DynamipsSnapshotError(f"could not inspect Dynamips artifact {name}") from exc
-            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > MAX_MEMBER_BYTES:
-                raise DynamipsSnapshotError(
-                    f"Dynamips artifact {name} must be a regular nonempty file within the size limit"
-                )
-            return candidate
+            detail = f"Dynamips artifact {name} must be a regular nonempty file within the size limit"
+            if not stat.S_ISREG(info.st_mode):
+                raise DynamipsSnapshotStateError("native_unavailable", detail)
+            if info.st_size <= 0:
+                raise DynamipsSnapshotStateError("native_empty", detail)
+            if info.st_size > MAX_MEMBER_BYTES:
+                raise DynamipsSnapshotStateError("native_too_large", detail)
+            return candidate, suffix
         return None
+
+    @classmethod
+    def read_components(
+        cls, source_dir: Path, platform: str, vm_name: str, vm_id: int | None = None
+    ) -> tuple[NativeComponent, ...]:
+        """Read the native NVRAM component files without modifying them."""
+        if not _valid_platform(platform) or not _valid_vm_name(vm_name):
+            raise DynamipsSnapshotError("invalid Dynamips platform or VM name")
+        rom = cls._find_artifact(source_dir, platform, vm_name, vm_id, "rom")
+        nvram = cls._find_artifact(source_dir, platform, vm_name, vm_id, "nvram")
+        primary = rom or nvram
+        if primary is None:
+            raise DynamipsSnapshotStateError(
+                "nvram_missing",
+                "no Dynamips NVRAM state is available to capture. "
+                "Start and stop the node once so the emulator writes its NVRAM file, then retry.",
+            )
+        primary_suffix = primary[1]
+        artifacts = [primary]
+        for suffix in OPTIONAL_SUFFIXES:
+            if suffix == primary_suffix:
+                continue
+            extra = cls._find_artifact(source_dir, platform, vm_name, vm_id, suffix)
+            if extra is not None:
+                artifacts.append(extra)
+
+        if source_dir.is_symlink():
+            raise DynamipsSnapshotError("Dynamips source directory must not be a symlink")
+        directory_fd = _open_dir_no_follow(source_dir)
+        components: list[NativeComponent] = []
+        total_bytes = 0
+        try:
+            for artifact, suffix in artifacts:
+                if artifact.parent != source_dir:
+                    raise DynamipsSnapshotError("Dynamips artifact escaped its source directory")
+                fd = os.open(
+                    artifact.name,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK,
+                    dir_fd=directory_fd,
+                )
+                with os.fdopen(fd, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_size <= 0
+                        or info.st_size > MAX_MEMBER_BYTES
+                    ):
+                        raise DynamipsSnapshotStateError(
+                            "source_changed", "Dynamips artifact changed while capturing"
+                        )
+                    data = handle.read(MAX_MEMBER_BYTES + 1)
+                    if len(data) != info.st_size or not data:
+                        raise DynamipsSnapshotStateError(
+                            "source_changed", "Dynamips artifact changed while capturing"
+                        )
+                total_bytes += len(data)
+                if total_bytes > MAX_ARCHIVE_BYTES - 64 * 1024:
+                    raise DynamipsSnapshotStateError(
+                        "native_too_large", "Dynamips artifacts exceed the snapshot size limit"
+                    )
+                components.append(NativeComponent(artifact.name, suffix, data))
+        finally:
+            os.close(directory_fd)
+        return tuple(components)
 
     @classmethod
     def capture(
@@ -257,59 +336,14 @@ class DynamipsSnapshotStore:
         else:
             source_dir = vm_root
 
-        rom = cls._find_artifact(source_dir, platform, vm_name, vm_id, "rom")
-        nvram = cls._find_artifact(source_dir, platform, vm_name, vm_id, "nvram")
-        primary = rom or nvram
-        if primary is None:
-            raise DynamipsSnapshotError(
-                "no Dynamips NVRAM state is available to capture. "
-                "Start and stop the node once so the emulator writes its NVRAM file, then retry."
-            )
-        primary_suffix = primary.name.rsplit("_", 1)[1]
-        artifacts = [primary]
-        for suffix in OPTIONAL_SUFFIXES:
-            if suffix == primary_suffix:
-                continue
-            extra = cls._find_artifact(source_dir, platform, vm_name, vm_id, suffix)
-            if extra is not None:
-                artifacts.append(extra)
+        components = cls.read_components(source_dir, platform, vm_name, vm_id)
 
         captured_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
         snapshot_path = work_dir / SNAPSHOT_NAME
         tmp_path: Path | None = None
         try:
             work_dir.mkdir(parents=True, exist_ok=True)
-            if source_dir.is_symlink():
-                raise DynamipsSnapshotError("Dynamips source directory must not be a symlink")
-            directory_fd = _open_dir_no_follow(source_dir)
-            payloads: list[tuple[str, bytes, str]] = []
-            total_bytes = 0
-            try:
-                for artifact in artifacts:
-                    if artifact.parent != source_dir:
-                        raise DynamipsSnapshotError("Dynamips artifact escaped its source directory")
-                    fd = os.open(
-                        artifact.name,
-                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK,
-                        dir_fd=directory_fd,
-                    )
-                    with os.fdopen(fd, "rb") as handle:
-                        info = os.fstat(handle.fileno())
-                        if (
-                            not stat.S_ISREG(info.st_mode)
-                            or info.st_size <= 0
-                            or info.st_size > MAX_MEMBER_BYTES
-                        ):
-                            raise DynamipsSnapshotError("Dynamips artifact changed while capturing")
-                        data = handle.read(MAX_MEMBER_BYTES + 1)
-                        if len(data) != info.st_size or not data:
-                            raise DynamipsSnapshotError("Dynamips artifact changed while capturing")
-                    total_bytes += len(data)
-                    if total_bytes > MAX_ARCHIVE_BYTES - 64 * 1024:
-                        raise DynamipsSnapshotError("Dynamips artifacts exceed the snapshot size limit")
-                    payloads.append((artifact.name, data, artifact.name.rsplit("_", 1)[1]))
-            finally:
-                os.close(directory_fd)
+            payloads = [(item.name, item.data, item.component) for item in components]
             with tempfile.NamedTemporaryFile(
                 prefix=".dynamips-snapshot-", suffix=".tmp", dir=work_dir, delete=False
             ) as raw_tmp:
@@ -350,7 +384,7 @@ class DynamipsSnapshotStore:
                 "bytes": snapshot_path.stat().st_size,
                 "captured_at": captured_at,
                 "platform": platform,
-                "files": len(artifacts),
+                "files": len(components),
             }
         except DynamipsSnapshotError:
             raise
