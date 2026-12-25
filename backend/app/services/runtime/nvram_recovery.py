@@ -46,6 +46,16 @@ class NativeComponent:
 
 
 @dataclass(frozen=True)
+class NativeCapture:
+    runtime: dict[str, Any]
+    components: tuple[NativeComponent, ...]
+    captured_at: str | None = None
+    archive_name: str | None = None
+    archive_sha256: str | None = None
+    archive_bytes: int | None = None
+
+
+@dataclass(frozen=True)
 class VerifiedRecoveryPoint:
     name: str
     path: Path
